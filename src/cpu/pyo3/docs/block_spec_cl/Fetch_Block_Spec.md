@@ -9,34 +9,55 @@
 
 ## 1. Interfaces and Signals
 
-### 1.1 FTQ → Fetch: `ftq_to_fetch` (Combinational)
+### 1.1 FTQ → Fetch: head delivery — DELETED (ADR-0052 D13 ruling 1, 2026-10-18)
 
-Provides the current fetch target (PC range, predicted target, branch metadata) from the FTQ head entry. Fetch uses this to determine which instructions to extract and when to transition between fetch targets.
+**What was removed.** `ftq_to_fetch` (the combinational head delivery: `ftq_head_entry`, `ftq_head_valid`,
+`ftq_entry_count`, `ftq_empty`, `ftq_head_ready`) and, on Fetch's side, the per-thread **cached head** that held
+the last delivered entry — Fetch's `_state_ftq_head`, its pending buffer, `_pending_clear_ftq_head`,
+`_head_ft_stamp` and the `_pending_ftq_*` head latch. `FTQHeadEntry` survives as the type of the peek response
+and of BAC's own `read_head`, not as anything Fetch stores.
 
-| Signal                       | Width              | Description                                                                                                        |
-| ---------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `ftq_head_entry`             | FetchTarget struct | Head fetch target: `start_pc`, `end_pc`, `pred_target`, `is_branch`, `branch_taken`, `bb_idx`, `bpu_history_valid` |
-| `ftq_head_valid`             | 1                  | Head entry is valid and ready for consumption                                                                      |
-| `ftq_entry_count`            | log2(FTQSize+1)    | Number of valid entries for the active thread                                                                      |
-| `ftq_empty[MaxThreads]`      | MaxThreads         | Per-thread FTQ is empty                                                                                            |
-| `ftq_head_ready[MaxThreads]` | MaxThreads         | Per-thread head entry ready for consumption. Primary gating signal                                                 |
+**What replaced it.** Two things, and neither is a head view:
+
+- **The request cursor's presentation** (FTQ §1.2): the front end's only read of the queue. A seated cursor *is*
+  an unconsumed presentation, and requesting from it — allocate the prefetch entry, raise the I-cache request,
+  consume the cursor — happens in one cycle or not at all (ADR-0052 D15).
+- **The assemble stage's FT stamp** (§2.1, §2.6): the `{start_pc, end_pc, bb_idx, window_base, slots_valid,
+  pred_target, is_branch, branch_taken}` created when the target was *requested* and travelling with its bytes
+  into `AB0`/`AB1`. The stamp is what says which fetch target a stage holds, and it is the only head view the
+  walk has: the FT boundary, the exit test, the stop-and-jump and the attribution all read it (Fetch §3.1).
+
+**Why, not what.** The cached head was a copy of a target the queue could destroy. The FTQ's push ran earlier in
+the cycle than Fetch dispatched a squash, so a delivery could name the very head the redirect was killing;
+ADR-0052 D11 made the clear consume the in-flight push, D12's registered ledger still livelocked `median` on the
+same class, and D13's ruling is the user's model statement: *"in my model there should be no cached FTQ head,
+only the AB (assembly buffer)"*. With no copy there is nothing to keep honest, and the compensations that existed
+to hide the disagreement — an in-flight name ban with a two-cycle age, a walk skip, `_stage_names_head`, and
+`FtqWait`'s veto of the request port — went with it. See FTQ §8 for the same deletion from the queue's side.
+
+**Consequences for the interface.** There is no `ftq_head_ready` gating signal and no "FTQ empty" status for
+Fetch to park in: a cycle whose `AB0` is empty or does not serve the PC simply writes no status (ADR-0052 D9.4
+ruling (1), D14 rule 1) — the refusal lives at the request port, not in a state. The per-thread tick request
+carries only the **peek** fields (`pt_ftq_peek_*`); the head fields (`pt_ftq_head_valid`,
+`pt_ftq_head_start_pc`, …) are deleted (D13 ruling 1).
 
 ### 1.2 Fetch → FTQ: Dequeue Control (Combinational)
 
 | Signal                               | Width              | Description                                                                                                                                     |
 | ------------------------------------ | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pop_head_req_valid`                 | 1                  | Request to pop the head entry                                                                                                                   |
+| `pop_head_req_valid`                 | 1                  | Request to free the queue's head position. **Raised by exactly one event: an assemble-stage fill** (§2.6, ADR-0052 D13 ruling 3, D14 rule 3). Consumption, retirement, abandonment, stop-and-jump and resteers raise nothing |
 | `pop_head_req_tid`                   | ThreadIdWidth      | Thread ID                                                                                                                                       |
-| `pop_head_resp_valid`                | 1                  | Pop completed this cycle                                                                                                                        |
-| `pop_head_resp_success`              | 1                  | Pop succeeded (1) or failed (0)                                                                                                                 |
-| `pop_head_resp_fail_reason`          | 1                  | 0: bpu_history_valid still set                                                                                                                  |
-| `ftq_clear_head_history[MaxThreads]` | MaxThreads         | Clear `bb_idx` and `bpu_history_valid` on FTQ head entry. Asserted by Fetch before `popHead()` on normal match                                  |
-| `ftq_invalidate[MaxThreads]`         | MaxThreads         | Invalidate FTQ for this thread. Asserted by `bacResteer()`                                                                                      |
-| `ftq_peek_peek[MaxThreads]`          | FetchTarget struct | FTQ peek read — the next-FT entry at the SM 2nd (peek) read port's position (ADR 0017). Used by Fetch to issue the next-FT-line I-cache request |
-| `ftq_peek_valid[MaxThreads]`         | MaxThreads         | FTQ peek is positioned on an entry                                                                                                              |
-| `ftq_peek_read_stall[MaxThreads]`    | MaxThreads         | FTQ SM 1st port is read-stalled (a pop may not advance past the peek)                                                                           |
-| `ftq_peek_advance[MaxThreads]`       | MaxThreads         | Advance the FTQ peek one entry (routed to the SM 2nd port). Paired with every FTQ-pop (same-cycle 3-action)                                     |
-| `ftq_peek_reset[MaxThreads]`         | MaxThreads         | Reset the FTQ peek to the current head + clear read-stall (on squash/reset)                                                                     |
+| `pop_head_req_end_pc`                | AddrWidth          | **Report only.** The keying boundary of the target the fill claims, compared with the queue head to count `pop_name_mismatch`. It may not choose, refuse or retry an entry — the pop is positional, because a fetch target's endpoints are not identities (a redirect moves `start_pc`, a re-form under a newer prediction moves `end_pc`) |
+| ~~`pop_head_resp_valid`~~            | — | **DELETED (ADR-0052 D13 ruling 5).** See FTQ §1.4: the pop's only failure case read a bit that only the pop's own same-cycle clear could clear, and its response was read by nobody. The pop is unconditional, so a request is the whole conversation |
+| ~~`pop_head_resp_success`~~          | — | **DELETED (ADR-0052 D13 ruling 5)** |
+| ~~`pop_head_resp_fail_reason`~~      | — | **DELETED (ADR-0052 D13 ruling 5)** — its one encoding was "0: `bpu_history_valid` still set", and that field no longer exists (FTQ §3.1) |
+| ~~`ftq_clear_head_history[MaxThreads]`~~ | — | **DELETED (ADR-0052 D13 ruling 5).** It cleared `bb_idx` and `bpu_history_valid` on the head entry before `popHead()`. Neither is clearable now, and the law it protected — never zero `bb_idx`, because a cleared row silently trains row 0 — survives as a prohibition (FTQ §4.5) |
+| ~~`ftq_invalidate[MaxThreads]`~~     | — | **No producer.** The FTQ keeps an `invalidate_ifc` callee (it is the only writer of the `Invalid` status), but nothing in the composed front end asserts it: Fetch's resteer does not carry an "invalidate the FTQ" flag, and a squash reaches the queue through BAC's `ftq_squash` (FTQ §3.4, §5.2 T9) |
+| `ftq_peek_peek[MaxThreads]`          | `FTQHeadEntry` | **The presentation** — the fetch target at the request cursor's seat (FTQ §1.2). It is Fetch's only read of the queue, and it is what the requester stamps its prefetch entry from. Three cursor seat states, one observable: NEVER-SEATED names the head, SEATED names its node, PARKED names nothing (ADR-0052 D13 ruling 2 and its measurement) |
+| `ftq_peek_valid[MaxThreads]`         | MaxThreads         | The presentation names an entry. `0` covers both "queue empty" and "cursor parked on a non-empty queue" — the two are different states and are distinguished inside the storage manager, not by Fetch |
+| ~~`ftq_peek_read_stall[MaxThreads]`~~ | — | **Deleted (ADR-0052 D9.2):** the pop no longer consults the request cursor, so there is no stall to report |
+| `ftq_peek_advance[MaxThreads]`       | MaxThreads         | Consume the presentation and move the cursor. Raised **only** in the same cycle as the allocation and the I-cache request for the target it names (ADR-0052 D15) — so it is the handshake's accept, never a step-over. See §3.10 |
+| `ftq_peek_reset[MaxThreads]`         | MaxThreads         | Re-seat the request cursor on the current head (squash / ledger destroy); idempotent per thread and honoured as a **standing request** when a head exists (ADR-0052 D9.2) |
 
 ### 1.3 Fetch → Decode: `fetch_to_decode` (Registered, 1-cycle)
 
@@ -64,7 +85,7 @@ Per-instruction field bundle. Fields marked with (D) are populated by Decode, no
 | `fd_inst_pred_pc`                    | AddrWidth              | Predicted next PC                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Fetch  |
 | `fd_inst_pred_taken`                 | 1                      | Branch predicted taken                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Fetch  |
 | `fd_inst_fault`                      | FaultWidth (8–16)      | Fault encountered during fetch/translation (`NoFault` for normal)                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Fetch  |
-| `fd_inst_bb_idx`                     | log2(ftq_entries) bits | Basic-block-history anchor (the FTQ entry's propagated `bb_idx`) — carried on every DynInst so Decode can forward the BTB-miss placeholder's anchor to BAC (`dec_bpu_bb_idx`) and the ROB can carry it to Commit for the `bc_commit_bb_idx` BTB-training walk. **2026-08-16 (rv64vv arc):** this field was previously undocumented (a spec gap — Decode §3.3 used `inst.bb_idx` but the Fetch carrier was missing); it is now populated by `build_inst` from the FTQ head's propagated `bb_idx` (the `pt_ftq_bb_idx` signal). | Fetch  |
+| `fd_inst_bb_idx`                     | log2(ftq_entries) bits | The BB row the instruction is attributed to — carried on every DynInst so Decode can forward the anchor to BAC (`dec_bpu_bb_idx`) and the ROB can carry it to Commit for the `bc_commit_bb_idx` BTB-training walk. **Populated by `build_inst` from the assemble stage's FT stamp**, i.e. the row of the generation that was *requested* (ADR-0052 D13 ruling 4), not from a copy of the queue's head (deleted, §1.1) and not inherited from an earlier branch (deleted, delta §1.2: every FT carries the index the BPU returned for it). One consequence is accepted rather than discovered: when BAC re-forms the same range under a fresh row, Fetch assembles it with the row of the generation that got requested and does not notice. For the straddle the row comes from the **successor's** stage stamp, which is sound because a target cannot be re-formed before its predecessor is released (§3.3, FTQ §1.2). **2026-08-16 (rv64vv arc):** this field was previously undocumented (a spec gap — Decode §3.3 used `inst.bb_idx` but the Fetch carrier was missing). | Fetch  |
 | `fd_inst_size`                       | InstSizeWidth (8)      | Instruction byte size                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Fetch  |
 | `fd_inst_fetch_tick`                 | TickWidth              | Cycle timestamp when fetched                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Fetch  |
 | `fd_inst_is_macroop`                 | 1                      | Part of a macro-op sequence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Fetch  |
@@ -82,9 +103,9 @@ Per-instruction field bundle. Fields marked with (D) are populated by Decode, no
 
 ### 1.5 Fetch ↔ I-Cache
 
-Fetch issues requests with virtual PC addresses. The I-cache handles ITLB translation internally and returns cache line data or fault information in the response. Supports multiple outstanding requests per thread with transaction IDs; responses may arrive out-of-order.
-
-> **Update (ADR o3_core 0003, 2026-07-23):** The claim that "the I-cache handles ITLB translation internally" is stale. FrontendCL does NOT instantiate ICacheCL; ITLB translation is handled by the **external memory system** (pyo3_cpu_cl.py). Fetch's `icache_req` carries the VA directly to the external MMU/cache model, which translates and returns data. The interface signal names (`icache_req`, `icache_resp`) and the VA-carrying request semantics remain correct per ADR o3_core 0002 and are unchanged — only the *who handles translation* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
+Fetch issues requests at a **fetch-target window** granularity, not a cache-line one, and receives that many
+bytes back. The line is not a front-end concept (ADR-0052 D7): Fetch aligns to and asks for `FT_SIZE`, and the
+memory system's line width never enters a Fetch decision.
 
 **Fetch → I-Cache (request):**
 
@@ -92,19 +113,26 @@ Fetch issues requests with virtual PC addresses. The I-cache handles ITLB transl
 | ------------------- | ------------- | ------------------------------------------------- |
 | `icache_req_valid`  | 1             | Cache request valid                               |
 | `icache_req_ready`  | 1             | Cache ready to accept                             |
-| `icache_req_vaddr`  | AddrWidth     | Virtual address (cache-line-aligned)              |
+| `icache_req_vaddr`  | AddrWidth     | Virtual address, **aligned to the requested width** — for the front end, `align_down(start_pc, FT_SIZE)` (ADR-0052 D1/D2) |
+| `icache_req_size`   | log2(CacheBlkSize)+1 | **The width wanted** (ADR-0052 D2). A power-of-two divisor of the line. It is a memory fact, not a fetch-target fact: the cache is never told about fetch targets, BB rows or predictions, and the FT's own byte count is computed locally by Fetch from the stamp it holds |
 | `icache_req_tid`    | ThreadIdWidth | Thread ID                                         |
-| `icache_req_txn_id` | TxnIdWidth    | Transaction ID for out-of-order response matching |
+| `icache_req_txn_id` | TxnIdWidth    | Transaction ID for out-of-order response matching. **In this model the allocated prefetch-buffer index IS the `txn_id`** (ADR-0052 D9.1/D14), which is what makes "which entry does this response belong to" a lookup rather than an inference — and why a slot may not be freed while its transaction is outstanding |
 
 **I-Cache → Fetch (response):**
 
 | Signal               | Width          | Description                      |
 | -------------------- | -------------- | -------------------------------- |
-| `icache_resp_valid`  | 1              | Cache line data valid            |
-| `icache_resp_ready`  | 1              | Fetch ready to accept data       |
-| `icache_resp_data`   | CacheLineWidth | Cache line data                  |
+| `icache_resp_valid`  | 1              | Response valid                   |
+| `icache_resp_ready`  | 1              | Fetch ready to accept           |
+| `icache_resp_data`   | CacheLineWidth | The requested **window** of the line, as a shift-and-mask of a full-line payload (ADR-0052 D2); the fill from memory is always a whole line |
 | `icache_resp_txn_id` | TxnIdWidth     | Transaction ID (matches request) |
 | `icache_resp_fault`  | FaultWidth     | Translation fault (0 = no fault) |
+| `icache_resp_fault_addr` | AddrWidth | The faulting VA, so a fetch page fault carries `mtval` = the window's address rather than the current PC |
+
+**One request per fetch target** (ADR-0052 D8): two fetch targets that name the same window each get their own
+request and their own prefetch-buffer entry. Duplicate fetches of one window are **legal traffic**, not a bug, and
+Fetch's address dedup that used to suppress them is deleted — any correctness argument that leaned on "we would
+never ask twice" is void. Coalescing survives only inside the cache (same line, same width).
 
 Valid/Ready handshake:
 
@@ -195,16 +223,17 @@ Internal Frontend signals for early mispredict from Decode. These are NOT on the
 
 | Variable                    | Type                     | Description                                                                                                                                                   |
 | --------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fetchStatus[tid]`          | 4-bit enum               | FSM state (9 states, see Section 6)                                                                                                                           |
-| `pc[tid]`                   | PCStateWidth             | Current PC                                                                                                                                                    |
-| `fetchOffset[tid]`          | AddrWidth                | Byte offset from PC to next decoder byte (persistent across cycles)                                                                                           |
-| `fetchBuf[tid][2]`          | CacheLineWidth bytes × 2 | Double-buffered instruction byte buffer: `fetchBuf[0]` = active (being consumed by pre-decode), `fetchBuf[1]` = shadow (being filled by I-cache or next line) |
-| `fetchBufPC[tid][2]`        | AddrWidth × 2            | Aligned PC of each buffered cache line                                                                                                                        |
-| `fetchBufValid[tid][2]`     | 2                        | Per-buffer valid flags                                                                                                                                        |
-| `fetchBufActive[tid]`       | 1                        | Which buffer is active (0 or 1). Swaps on line boundary crossing                                                                                              |
-| `fetchBufMerge[tid]`        | CacheLineWidth bytes     | Merge register for instructions spanning cache line boundary                                                                                                  |
-| `fetchBufMergeValid[tid]`   | 1                        | Merge register contains valid partial tail bytes from previous line                                                                                           |
-| `fetchBufMergeLen[tid]`     | log2(CacheLineWidth+1)   | Number of valid bytes in merge register                                                                                                                       |
+| `fetchStatus[tid]`          | 4-bit enum               | FSM state (see Section 6 — `FtqWait` is deleted, so the state count is not the v1 nine)                                                                        |
+| `pc[tid]`                   | PCStateWidth             | The per-thread **assembly PC**. It is the arbiter of what is assembled and of which slot is useful next cycle (§3.1, ADR-0052 D14 rule 4) — not a pointer into a buffer |
+| `fetchOffset[tid]`          | AddrWidth                | Byte offset of `pc[tid]` within the slot being assembled (persistent across cycles)                                                                            |
+| `AB0` / `AB1` (`fetchBuf[2]`) | window bytes × 2       | **The two assemble stages, with FIXED roles** (ADR-0052 D14 rule 1, D3): `AB0` always holds the older bytes — the fetch target being assembled — and `AB1` always holds the successor whose first granule completes a straddle. Each holds one target's bytes, one window's worth (`FT_SIZE`), and that target's **FT stamp** |
+| `fetchBufPC[2]`             | AddrWidth × 2            | The window each stage's bytes were fetched for (`align_down(start_pc, FT_SIZE)`)                                                                                |
+| `fetchBufValid[2]`          | 2                        | The slot's **stored state: `E` or `V` only**. `E` holds no valid information; a `V` slot holds a fetch target. `C` — "this valid slot's target was used by the assembly in THIS cycle" — is a *combinational* condition, cleared at the top of every tick and never registered (ADR-0052 D14 rule 1) |
+| `abUsed[2]`                 | 2                        | The `C` flags above. `E\|V → V` on a fill; `V → E` when the slot is `C` and no fill lands in it. **Abandonment counts as used**: a resteer, a taken-exit redirect, a pass-over of a range the PC has left, or a retired fault all set `C`. Only `do_squash` forces a slot to `E` directly (D14 rule 2) |
+| ~~`fetchBufActive[tid]`~~   | —                        | **DELETED (ADR-0052 D14 rule 1).** The rotating "which stage is active" index. The roles are the stages, so there is no index to keep in step with anything; say `AB0`, not "the active slot" |
+| ~~`fetchBufMerge[tid]`~~    | —                        | **DELETED (ADR-0052 C1/D9.4).** The merge register that stitched an instruction spanning a **cache-line** boundary. A line is not a front-end granularity (§1.5, ADR-0052 D7), and the crossing case that actually happens — an instruction spanning a **fetch-target** boundary — is the straddle, assembled from `AB1` in the predecessor's cycle (§3.3) |
+| ~~`fetchBufMergeValid[tid]`~~, ~~`fetchBufMergeLen[tid]`~~ | — | **DELETED with the merge register** (`_pending_fetch_buf_merge{,_valid,_len}`, `_prepare_merge` and the `remaining == 0` boundary rotation). ADR-0052 C1 deletes them rather than proving them unreachable |
+| ~~FT carry (`_hold_ft_carry` / `_carry_due` / `_complete_ft_carry`)~~ | — | **DELETED (ADR-0052 D9.4; CONTEXT.md, "FT carry").** The two-byte residue plus its latch/complete/drop cycle. It was a third place bytes lived; `AB0`/`AB1` hold everything the walk reads, and a straddle completes from `AB1` in the predecessor's cycle |
 | `macroop[tid]`              | MacroopIdWidth           | Current macro-op being expanded (0 if none)                                                                                                                   |
 | `delayedCommit[tid]`        | 1                        | Prevents interrupt handling during micro-op sequences                                                                                                         |
 | `resteering[tid]`           | 1                        | Outstanding `bac_resteer` awaiting acknowledgment                                                                                                             |
@@ -215,6 +244,10 @@ Internal Frontend signals for early mispredict from Decode. These are NOT on the
 | `issuePipelinedIfetch[tid]` | 1                        | Pipelined I-cache prefetch requested this cycle                                                                                                               |
 | `_bac_resteer_ack_buf[tid]` | 1                        | Buffered BAC resteer acknowledgment (set by `bac_resteer_from_bac` CalleeIfcCL)                                                                               |
 
+**No cached FTQ head appears in this table** — that is the point (§1.1, ADR-0052 D13 ruling 1). The only thing
+in Fetch that says "the fetch target now" is the stamp latched off `AB0` when the walk settles a slot, and it is
+a copy of the bytes' own provenance, not a copy of the queue.
+
 ### 2.2 Global State
 
 | Variable            | Type              | Description                                                                                                                                                                                   |
@@ -223,10 +256,10 @@ Internal Frontend signals for early mispredict from Decode. These are NOT on the
 | `numInst`           | log2(MaxWidth+1)  | Instructions fetched this cycle (shared budget across threads)                                                                                                                                |
 | `wroteToTimeBuffer` | 1                 | Activity flag: instructions were fetched or drained                                                                                                                                           |
 | `interruptPending`  | 1                 | Interrupt pending (FullSystem only)                                                                                                                                                           |
-| `globalStatus`      | 1                 | Active/Inactive (any thread in Running, Squashing, or IcacheAccessComplete)                                                                                                                   |
+| `globalStatus`      | 1                 | Active/Inactive (§6.4)                                                                                                                                                                        |
 | `fetchQueue`        | StorageManager    | Shared DynInst FIFO pool with per-thread linked lists (see Section 2.3)                                                                                                                       |
-| `icacheLinkedBuf`   | LinkedBuffer      | Shared I-cache outstanding request pool with per-thread linked lists (see Section 2.6)                                                                                                        |
-| `nextTxnId`         | TxnIdWidth        | Global transaction ID counter (globally unique across all threads) — multi-thread generalization; the single-thread CL model encodes txn_id as the allocated transaction-buffer index instead |
+| `icacheLinkedBuf`   | LinkedBuffer      | The **prefetch data buffer** — the ledger (§2.6). Shared pool with per-thread linked lists                                                                                                    |
+| `nextTxnId`         | TxnIdWidth        | Global transaction ID counter (globally unique across all threads) — multi-thread generalization; the single-thread CL model encodes txn_id as the allocated transaction-buffer index instead (ADR-0052 D9.1/D14 (b): the index IS the `txn_id`, so freeing a slot whose transaction is still outstanding lets a late response write the old target's bytes into the new target's entry) |
 
 ### 2.3 Fetch Queue (Shared StorageManager)
 
@@ -290,31 +323,55 @@ Pre-decoder for instruction size and type extraction. For RISC-V, supports both 
 > become `misa.C`-dependent: `minInstSize = 2 if misa.C else 4`.
 
 
-### 2.6 I-Cache Outstanding Request Mechanism
+### 2.6 The Ledger (Prefetch Data Buffer) and the Fill
 
-Fetch supports multiple outstanding I-cache requests per thread with out-of-order responses, managed by a shared modified linked-buffer StorageManager. All threads share a common SRAM pool with per-thread linked lists (same soft quota pattern as FTQ). The linked buffer uses `txn_id` to match each response to its allocated entry and supports two-phase allocation (request → response), bypass to shadow fetchBuf, and O(1) squash with background cleanup.
+Fetch supports multiple outstanding I-cache requests per thread with out-of-order responses, managed by a shared
+modified linked-buffer StorageManager. All threads share a common SRAM pool with per-thread linked lists (same soft
+quota pattern as FTQ). The linked buffer uses `txn_id` to match each response to its allocated entry, supports
+two-phase allocation (request → response) and O(1) squash with background cleanup.
+
+**It is read as the Ledger** (CONTEXT.md): the record of which fetch targets have been asked for and are not yet
+staged, and simultaneously the byte store. One fetch target, one transaction, one entry — the PDB is **1:1 with the
+FTQ** by construction, because the one requester asks in fetch-target order (ADR-0052 D8, D9). A staged target has
+**no** entry: the fill freed it (§2.6 "The fill").
 
 **Key properties:**
 
-- 1 I-cache request per cycle per thread — **demand XOR peek (ADR 0017)**: the demand path (`_fetch_cache_line`, current line) and the FTQ-peek path (`_issue_peek_icache_request`, next-FT line) are mutually exclusive, so the single-slot request buffer is never a two-writer race
-- Shared SRAM pool with per-thread linked lists and soft quota
-- `txn_id` uniquely identifies an outstanding request entry — I-cache response carries `txn_id` only, no `tid` needed. In the single-thread CL model the `txn_id` IS the allocated transaction-buffer index (`txn_id = free_idx`); the globally-unique `nextTxnId++` counter is the multi-thread generalization
-- Responses may arrive out-of-order (matched by `txn_id`)
-- Bypass optimization: when response matches thread's head `txn_id`, write directly to shadow fetchBuf (skip buffer storage)
-- Squash: O(1) — mark all entries Discarded, allocate new head; Discarded entries free on their (out-of-order) response; delivery is head-ordered per chain
+- **1 I-cache request per cycle per thread — one requester (ADR-0052 D6/D9.2)**: `_request_next_ft` is the only
+  source, so the single-slot request buffer has exactly one writer. The demand path is gone; what replaces it is
+  the cursor's presentation, not a second allocator.
+- Shared SRAM pool with per-thread linked lists and soft quota.
+- **`txn_id` is the allocated entry index** (`txn_id = free_idx`), so "which entry does this response belong to" is
+  a lookup rather than an inference (ADR-0052 D9.1). Two consequences of that identity: a slot may not be freed
+  while its transaction is outstanding — a re-allocated index would let the late response write the old target's
+  bytes into the new target's entry, which is why the pop is gated on delivery (`pair_pop_undelivered`) — and the
+  request port is never blocked by an outstanding or completed transaction, because `IcacheAccessComplete` is set
+  *by* a response arriving (D14 ruling (c)).
+- **A response marks its own entry and NOTHING else** (ADR-0052 D9.1). There is no order-blind write into a stage
+  and no bypass: bytes reach a stage by one route only, the **fill** of the ledger's FIFO head. A non-head
+  response records data and claims nothing.
+- **Squash: O(1)** — mark the chain's entries Discarded, start a fresh chain, and re-arm the cursor. Discarded
+  entries free on their (out-of-order) response and never deliver data; `DataValid` entries are freed immediately,
+  because their response has already been consumed and nothing would drain them.
+- **Coverage is a protocol fact about the cursor, not a lookup** (ADR-0052 D15). The by-name ledger test
+  (`_icache_buf_names_ft`) is deleted, not widened: keyed on `end_pc` it matched a different live target sharing the
+  boundary and stepped the cursor past an entry never requested (measured false 3/3 on `add`, 12/12 on `memcpy`,
+  53/53 on `median`). "Was THIS target asked for?" is answered by the seat: a seated cursor *is* an unconsumed
+  presentation.
 
 **Linked buffer StorageManager:**
 
-Based on the StorageManager design in Frontend_Block_Spec Section 2.2, with modifications for two-phase allocation, discard support, and per-thread linked lists over a shared SRAM pool.
+Based on the StorageManager design in Frontend_Block_Spec Section 2.2, with modifications for two-phase allocation,
+discard support, and per-thread linked lists over a shared SRAM pool.
 
 | Component    | Description                                                                                                                                                                        |
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `data[N]`    | Payload SRAM: `{vaddr, data[CacheLineWidth], fault[FaultWidth]}`                                                                                                                   |
+| `data[N]`    | Payload SRAM: `{vaddr, data[window bytes], fault[FaultWidth], fault_addr, ft}` — `ft` is the **FT stamp**, created at allocation from the target the request was made for (ADR-0052 D9.1) |
 | `next[N]`    | Link SRAM: `log2(N)`-bit next-pointer                                                                                                                                              |
 | `state[N]`   | 2-bit entry state per entry (see state encoding below)                                                                                                                             |
-| `head[tid]`  | Index of oldest entry for thread `tid` (`INVALID` if empty)                                                                                                                        |
+| `head[tid]`  | Index of oldest entry for thread `tid` (`INVALID` if empty) — the entry a fill takes                                                                                                 |
 | `tail[tid]`  | Index of newest entry for thread `tid` (`INVALID` if empty)                                                                                                                        |
-| `count[tid]` | Number of non-Free entries for thread `tid`                                                                                                                                        |
+| `count[tid]` | Number of entries on the live chain. It must mean the live chain: discarded entries' increments were left in it once, and that phantom occupancy starved the requester (ADR-0052 D14 ruling (c)) |
 | `nextTxnId`  | Global transaction ID counter (globally unique, shared across threads) — multi-thread generalization; single-thread CL model uses the allocated transaction-buffer index as txn_id |
 
 **Entry state encoding:**
@@ -322,278 +379,334 @@ Based on the StorageManager design in Frontend_Block_Spec Section 2.2, with modi
 | State       | Code | Description                                                        |
 | ----------- | ---- | ------------------------------------------------------------------ |
 | `Free`      | 00   | Entry unoccupied, available for allocation                         |
-| `Allocated` | 01   | I-cache request sent, waiting for response                         |
-| `DataValid` | 10   | I-cache response received, data ready for pop                      |
-| `Discarded` | 11   | Marked for discard on squash; waiting for I-cache response to free |
+| `Allocated` | 01   | Request sent, waiting for its response. **`Allocated` IS coverage**: the target has been asked for; a stage holding bytes is not |
+| `DataValid` | 10   | Response received; the entry's bytes are in hand, so a fill of this entry can land |
+| `Discarded` | 11   | Marked for discard on squash, off the live chain; waits for its own response to free |
 
-**Two-phase allocate:**
+**The request and the two-phase allocate:**
 
 ```
-// Phase 1: Allocate entry and issue I-cache request
-allocate(tid, vaddr) -> txn_id:
-    free_idx = priority_encode(~state[] == Free)    // find free entry
+// The ONLY requester — the cursor's presentation (see §3.10 for its vetoes).
+requestNextFt(tid, presentation):
+    if no presentation names an entry: return      // cursor PARKED, or an empty queue
+    if the request slot is taken, or the thread cannot use a new target: return
+                                                   // the cursor STAYS — a presentation
+                                                   // is held, never double-claimed
+    if free_list_head == EMPTY: return             // the bound is a free slot, nothing else
+    window = align_down(presentation.start_pc, FT_SIZE)
+    txn_id = allocate(window, stamp(presentation)) // entry index IS txn_id
+    icache_req = {window, FT_SIZE, txn_id}
+    consume the presentation                       // allocate + request + consume are ONE act
+    return
+
+allocate(vaddr, stamp) -> txn_id:
+    free_idx = pop free list
     state[free_idx] = Allocated
-    data[free_idx].vaddr = vaddr
-    data[free_idx].data = 0
-    data[free_idx].fault = 0
-    // Link into thread's chain
-    if count[tid] > 0:
-        next[tail[tid]] = free_idx
-    else:
-        head[tid] = free_idx
-    next[free_idx] = INVALID
-    tail[tid] = free_idx
-    count[tid]++
-    // Single-thread CL model: txn_id IS the allocated transaction-buffer
-    // index (unique by construction — the index is the entry).  The
-    // nextTxnId++ global-counter encoding is the multi-thread generalization.
-    txn_id = free_idx      // (generalization: txn_id = nextTxnId++)
+    data[free_idx] = {vaddr, 0, 0, 0, stamp}       // stamped BEFORE the bytes exist (D9.1)
+    link at tail of the chain; count++
+    txn_id = free_idx
     return txn_id
 
-// Phase 2: I-cache response arrives, write data to storage
+// Phase 2: the response arrives.
 writeResponse(txn_id, resp):
-    entry = lookup by txn_id
-
-    if state[entry] == Discarded:
-        // Stale response: ack + free
-        state[entry] = Free
-        count[tid]--
-        return
-
-    // Bypass optimization: if this is the head entry, write directly to shadow fetchBuf
-    if entry == head[tid]:
-        shadow = !fetchBufActive[tid]    // write to inactive (shadow) buffer
-        if resp.fault != 0:
-            handleFault(tid, resp.fault)
-        else:
-            fetchBuf[tid][shadow] = resp.data
-            fetchBufPC[tid][shadow] = resp.vaddr
-            fetchBufValid[tid][shadow] = 1
-            fetchStatus[tid] = IcacheAccessComplete
-        // Free the entry (bypass: no need to store in buffer)
-        state[entry] = Free
-        head[tid] = next[entry]
-        count[tid]--
-        if count[tid] == 0: tail[tid] = INVALID
-        return
-
-    // Normal path: store data in buffer for later pop
-    data[entry].data = resp.data
-    data[entry].fault = resp.fault
-    state[entry] = DataValid
+    entry = lookup by txn_id                       // the index IS the id
+    if entry == 0: return                          // stale
+    if state[entry] == Discarded: free it; return  // drains, delivers nothing
+    data[entry] = resp.data; fault[entry] = resp.fault
+    state[entry] = DataValid                       // and NOTHING else: no stage is written here
+    if entry == head: status = IcacheAccessComplete  // it is the head's arrival that wakes a walk
 ```
 
-**Pop (head entry with DataValid):**
+**The fill — the only writer of a stage, and the front end's only pop:**
 
 ```
-popHead(tid):
-    // Precondition: state[head[tid]] == DataValid
-    entry = head[tid]
-    shadow = !fetchBufActive[tid]    // write to inactive (shadow) buffer
-    if data[entry].fault != 0:
-        handleFault(tid, data[entry].fault)
-    else:
-        fetchBuf[tid][shadow] = data[entry].data
-        fetchBufPC[tid][shadow] = data[entry].vaddr
-        fetchBufValid[tid][shadow] = 1
-        fetchStatus[tid] = IcacheAccessComplete
-    // Free entry
-    state[entry] = Free
-    head[tid] = next[entry]
-    count[tid]--
-    if count[tid] == 0: tail[tid] = INVALID
+// Run ONCE per cycle, at the end of the tick, whether or not the walk did anything
+// (ADR-0052 D14 rule 3). Inputs are the CYCLE-ENTRY E/V states plus this cycle's C flags.
+serviceStages():
+    shift    = (AB0 == E or C) and (AB1 == V and not C)
+    fillAB0  = (AB0 == E) or (AB0 == C and (AB1 == E or C))
+    fillAB1  = (AB0 != E) and ((AB0 == C and AB1 == V and not C)     // refill after the shift
+                               or (AB0 not C and AB1 == E))         // the straddle's pre-fill
+    assert not (fillAB0 and fillAB1)               // exclusivity is a property of the case table
+    if shift:   copy AB1 → AB0 and EMPTY AB1       // a MOVE: one target in two slots would put
+                                                  // a live claim where its pop has already been paid
+    if fillAB0: landed0 = fill(AB0)
+    if fillAB1: landed1 = fill(AB1)
+    if AB0 == C and not landed0: AB0 = E
+    if AB1 == C and not landed1: AB1 = E
+
+fill(stage):
+    if the ledger's FIFO head has no bytes yet (Allocated/Discarded): return false   // a fill needs bytes
+    stage.bytes, stage.window, stage.fault, stage.stamp = head's bytes, window, fault, stamp
+    pairPop()                                       // free the ledger head AND raise the queue's
+                                                    // pop for the same target, this cycle
+    return true
 ```
+
+**Bypass-to-shadow-buffer — DELETED (ADR-0052 D9.1).** The old `writeResponse` arm that, when the response
+matched the thread's head `txn_id`, wrote the bytes **straight into the inactive fetch buffer and freed the entry
+in the same breath** is gone, and so is the separate `popHead(tid)` that used to do the same thing a cycle later.
+Three reasons, each measured:
+
+- It was **order-blind**: a response for a *later* fetch target could clobber the stage while an earlier one was
+  still outstanding. Its negative control is a single pin — a later target's response must fill no stage.
+- Freeing at **delivery** made the ledger forget a target whose bytes had then been overwritten in the two slots
+  by a younger delivery, and the only path that could re-ask such a target needed it to become the queue head
+  first — a recovery that deadlocked (`memcpy`, 59,986 deferred releases out of 60,000 cycles).
+- It put one target's bytes in a slot without that target's stamp, so nothing downstream could say which fetch
+  target the slot held (ADR-0052 D9.1/D9.3; CONTEXT.md, **FT stamp**).
+
+Today a response marks its entry and stops. The entry lives until the **fill** of the target it names, and the
+fill is a stage's only writer.
 
 **Squash (O(1) with background cleanup):**
 
-> **ADR 0011 flush interaction (2026-08-28):** on a committed store  
-> (`icacheFlush`), the fetch path squashes the linked buffer (mark-Discarded)  
-> and fires an I-Cache flush request.  It does NOT drop a pending I-Cache  
-> response: with `txn_id = idx` + the Discarded-drain, a stale response routed  
-> to a Discarded entry is consumed to FREE it (never delivers data).  Dropping  
-> the pending response would orphan the Discarded entry (its response never  
-> arrives, the free list stays empty, fetch livelocks).
+> **Squash is the ONLY path that destroys these entries** (amended 2026-10-14,  
+> ADR-0052 D10).  ADR 0011 used to run the same invalidation on **every retired  
+> store** as well as firing an I-Cache flush request; the store trigger was  
+> over-specification — without `fence.i` the ISA promises only eventual  
+> visibility (Ziccid) — and the flush request was never live, because the  
+> configuration that runs the suite answers fetch from live memory.  
+> `fence.i` reaches this code through its serialize-after squash.  
+> The law this note was really about is unchanged: a squash does NOT drop a  
+> pending I-Cache response — with `txn_id = idx` + the Discarded-drain, a stale  
+> response routed to a Discarded entry is consumed to FREE it (never delivers  
+> data).  Dropping the pending response would orphan the Discarded entry (its  
+> response never arrives, the free list stays empty, fetch livelocks).
 
 ```
 onSquashOrResteer(tid, new_pc):
-    // Mark ALL entries as Discarded (including head)
-    saved_head = head[tid]
-    saved_chain = walk from head[tid] following next[] pointers
+    // Mark the live chain's entries Discarded, start a FRESH chain.
+    // Outstanding transactions cannot be cancelled, so each discarded entry
+    // frees on its own response and delivers nothing.
+    mark every entry on the chain Discarded
+    head = INVALID; tail = INVALID; count = 0     // the new chain starts empty
 
-    // Reset: allocate new head for squash PC
-    head[tid] = INVALID
-    tail[tid] = INVALID
-    count[tid] = 0
+    // Both assemble stages go to `E` DIRECTLY. This is the ONE event that does
+    // that (ADR-0052 D14 rule 2); everywhere else a slot becomes empty only via `C`.
+    fetchBufValid[0] = 0
+    fetchBufValid[1] = 0
+    (and every field of both slots — bytes, window, fault, stamp — is cleared,
+     so nothing downstream can read a target out of a slot the protocol emptied)
 
-    // Issue new I-cache request for squash PC
-    txn_id = allocate(tid, cacheLineAlignPC(new_pc))
-    icache_req_valid = 1
-    icache_req_vaddr = cacheLineAlignPC(new_pc)
-    icache_req_tid = tid
-    icache_req_txn_id = txn_id
+    // Re-arm the request cursor: a STANDING request, honoured when a head exists.
+    // Raised on the spot it lost a step-ordering race with the FTQ clear that runs
+    // later in the same pass, and the re-seat is idempotent per thread (D9.2).
+    peek_reset = 1
 
-    // Invalidate double buffer
-    fetchBufValid[tid][0] = 0
-    fetchBufValid[tid][1] = 0
-    fetchBufMergeValid[tid] = 0
-
-    // Background FSM: walk saved_chain, mark each entry as Discarded
-    // When I-cache response arrives for a Discarded entry: ack + free
-    // Entries that never receive a response remain Discarded until
-    //   background FSM times them out or I-cache guarantees no further responses
+    // Issue NOTHING here. The requester (§3.10) asks for the re-seated cursor's
+    // target on the next cycle; a squash never allocates a ledger entry itself.
 ```
 
-**Wait condition:**
+**The stage law (what a walk may assemble from):**
 
-- Pre-decode checks `fetchBufValid[tid][fetchBufActive[tid]]` (fast path)
-- If active buffer invalid, check shadow buffer: if valid, swap `fetchBufActive[tid]`
-- If both invalid, checks if head entry state is `DataValid` → pop to shadow buffer
-- If head entry state is `Allocated` → stall (waiting for I-cache response)
-- If no entry for current PC's cache line → issue new I-cache request via `allocate()`
-- Thread has "enough data" when: `fetchBufValid[tid][active]` AND remaining bytes in active buffer ≥ `minInstSize` (2 for RVC, 4 for standard)
+- The walk starts every cycle at **`AB0`** — always the older bytes — and continues into `AB1`; the per-thread
+  **assembly PC** decides what is next, advancing by the execution model of the instructions actually assembled
+  (ADR-0052 D14 rule 4). There is no rotating "active" index and no adjacency test to consult.
+- `AB0` is usable when it is `V` and its stamp's **range** covers the PC (`start_pc <= pc < end_pc`). Nothing
+  else. The gate that used to sit here — "the stage's stamp must **name** the queue head (by `end_pc`)"
+  (`_stage_names_head`) — is **deleted** (ADR-0052 D13 ruling 1): there is no head copy to name, and requiring
+  one is what deadlocked `median` and `memcpy` while it existed.
+- A slot that is `E` is a **STALL**, not a bypass: the cycle ends without writing a status, and the fill that
+  could end the stall happens at the end of the same cycle in the two-slot protocol (§2.6). No third state, no
+  carried bytes around it (D14 rule 1).
+- A PC **past** the staged target's `end_pc` is a pass-over of a range the PC has left, so the slot is marked
+  **used** (`C`) and the cycle's fill may replace it. A PC **below** `start_pc` has not left the range, it has
+  not reached it: the slot keeps its target, nothing pops, and the cycle stalls (`pc_below_stage` counts this
+  row; it reads **0 on all six programs**, which retires it as a live state — ADR-0052 D15's pairing law).
+- **Bytes reach a stage by one route only**: the fill of the ledger's FIFO head, and only when that head has its
+  data (`DataValid`). A response that is not the head's marks its own entry and touches no stage.
+- **The fill is the front end's only pop.** Freeing the ledger entry and releasing the queue's head position are
+  one act, in one cycle, for whichever slot the target went into — `AB0` or the look-ahead `AB1` both pop
+  (ADR-0052 D13 ruling 3, D14 rule 3). The `end_pc` carried with the pop is a report, never a selector.
+- Consumption never touches the queue: retiring a target, a stop-and-jump at a taken exit, a control-miss resteer
+  and an abandonment are all `C`, nothing more. That is why an entry that can never be filled can never be freed
+  either — D13's `memcpy` freeze — and why D14 rule 2 counts abandonment as *used*.
+- A thread has "enough data" when its `AB0` is `V` and covers the PC with at least `minInstSize` bytes remaining
+  in the window (`minInstSize = 2` if `misa.C` else 4, §2.5). Whether the *successor's* bytes are in hand is a
+  question the straddle asks, not the walk (§3.3).
 
 **Buffer sizing:**
 
 - Total depth `N` = `maxOutstandingIcacheReqs × numThreads` (shared pool)
-- Soft quota: `maxOutstandingIcacheReqs` entries per thread (default 4)
+- Soft quota: `maxOutstandingIcacheReqs` entries per thread — **one per fetch target requested**, so the count is
+  a fetch-target depth, not a line depth (ADR-0052 D8/D9.2). It is sized in BYTES of lookahead
+  (`FetchLookaheadBytes / FT_SIZE`, `FetchPdbEntries` in `params.py`), because an entry is a window and counting
+  entries would silently halve the covered address range when the request width moves from a line to a window.
+  The depth matches the I-cache's outstanding capacity, since responses may land out of order.
 - `TxnIdWidth` = `log2(N)` bits
+- The FTQ is sized above this (FTQ §6), and the pairing PDB↔FTQ is 1:1 per fetch target.
 
 ---
 
 ## 3. Functionalities
 
-### 3.1 FTQ Consumption and Fetch Target Processing
+### 3.1 The Fetch Target the Walk Assembles (was "FTQ consumption")
 
-**Description:** Consume FTQ entries to obtain fetch targets (start PC, end PC, predicted target, bb_idx). Primary gating signal is `ftq_head_ready[tid]`.
+**Description:** Establish which fetch target this cycle assembles from, and where in it the PC stands. There is
+**no FTQ consumption** here any more and no head to gate on: the fetch target is the one the staged `AB0` was
+*requested* for, read from that slot's own stamp (ADR-0052 D13 ruling 1, D14 rule 4).
 
-**Trigger:** `fetchStatus[tid] == Running || IcacheAccessComplete` and `ftq_head_ready[tid] == 1`.
+**Trigger:** `fetchStatus[tid] == Running || IcacheAccessComplete`. There is no `ftq_head_ready` precondition —
+that signal gated a head copy Fetch no longer holds (§1.1).
 
-**Input data:** `ftq_head_entry` from FTQ.
+**Input data:** `AB0`'s bytes, window and **FT stamp**; the per-thread assembly PC.
 
-**Output data:** `curFT` (current fetch target pointer), `fetchAddr`.
+**Output data:** the latched FT view the rest of the cycle reads — `start_pc`, `end_pc`, `bb_idx`, `window_base`,
+`slots_valid`, `pred_target`, `is_branch`, `branch_taken` — and the byte offset into the slot.
 
 **Pseudo code:**
 
 ```
-if !ftq_head_ready[tid]:
-    fetchStatus[tid] = FtqWait
-    return
-
-curFT = ftq_head_entry
-
-// Range check
-if !curFT.inRange(pc[tid].instAddr()):
-    bacResteer(pc[tid], tid)
-    fetchStatus[tid] = FtqWait
-    return
-
-// Fetch target exhausted → pop and reload
-if curFT.hasExceeded(pc[tid].instAddr()):
-    if num_ft < maxFTPerCycle && num_taken < maxTakenPredPerCycle:
-        resp = popHead(tid)
-        if !resp.success:
-            mispredict = true
-            bacResteer(pc[tid], tid)
-            return
-        curFT = readHead(tid)    // 1-cycle SRAM bubble if non-empty
+ensureAb0(tid):                              // a PURE PREDICATE — it fills nothing
+    if interruptPending and not delayedCommit:
+        status = TrapPending; return false
+    if not AB0 valid:            return false        // `E`: a STALL. No status is written;
+                                                     // the fill at the end of THIS cycle
+                                                     // (`_service_stages`) is what can change it
+    if AB0.stamp == None:        return false        // cannot be produced by the machine
+    if AB0.stamp.start_pc <= pc < AB0.stamp.end_pc:
+        latch AB0's stamp as this cycle's FT view    // the ONLY head view Fetch has
+        fetchOffset = pc - AB0.window
+        return true
+    if pc >= AB0.stamp.end_pc:
+        mark AB0 used (C)                            // D14 rule 2: the pass-over of a range
+                                                     // the PC has left is an ABANDONMENT, and
+                                                     // only a fill can move it on
+    else:
+        pc_below_stage++                             // the PC has not REACHED the range: keep V,
+                                                     // pop nothing, stall
+    return false
 ```
+
+**The three things this replaced, and why each is gone:**
+
+| Deleted | Why |
+|---|---|
+| Reading a **cached FTQ head** to learn `end_pc`/`pred_target`/`bb_idx` | The copy could name a target the queue had destroyed (ADR-0052 D11/D12/D13 ruling 1). The stage's stamp says the same thing and cannot be stale, because it was created for the bytes it travels with |
+| The gate "a stage is usable only if its stamp **names the queue head** (by `end_pc`)" (D9.3c law 1) | It was an identity test against a copy. With no copy there is nothing to disagree with, and requiring the match is what deadlocked `median` (157/661 name mismatches) and `memcpy` (D13 ruling 1, CONTEXT.md **Assemble stage**) |
+| Parking the thread in **`FtqWait`** when it could not proceed | ADR-0052 D9.4 ruling (1): a cycle that cannot proceed writes **no status**. The state's only load-bearing function was to veto the request port, and a thread-wide veto closed the port on the one cycle the prefetch had, at one FT consumed and one request slot per cycle. The refusal now lives at the port (§3.10), and under D15 even that disappears |
+
+**The FT boundary the walk obeys** (unchanged in law, restated without a head): assembly stops at the staged
+target's exclusive `end_pc`; the walk never emits an instruction whose PC is past it, so the fetch queue can only
+ever hold in-range instructions and a taken redirect never carries stale wrong-path bytes. At the boundary the
+uniform **stop-and-jump** applies the FT's own terminal (§3.3).
 
 ### 3.2 I-Cache Access
 
-**Description:** Issue I-cache requests for missing cache lines. Uses virtual PC addresses; ITLB translation is handled by the I-cache. Supports multiple outstanding requests with transaction IDs. Double-buffered: I-cache responses fill the shadow buffer while pre-decode consumes the active buffer.
+**Description:** Carry the I-cache request/response exchange that pre-decode uses.
+Uses virtual PC addresses. Supports multiple outstanding requests with transaction
+IDs, one per fetch target, each entry stamped for the target it was requested for
+(ADR-0052 D9).
+
+**This section issues nothing** (ADR-0052 D9.2). It used to describe a demand
+requester — "issue a new I-cache request when no entry covers the PC's line" — and
+that path is deleted: with two requesters, the prefetch buffer recorded the order
+requests happened to go out in rather than fetch-target order, which is what the
+pair pop of §2.6/D9 needs. A request goes out only from `_request_next_ft` (§3.10),
+and a response only ever marks the entry its `txn_id` names (§2.6). The test the walk asks in its place is a
+**pure predicate** (`_ensure_ab0`, §3.1): since ADR-0052 D14 rule 3 the walk neither fills nor swaps, so there
+is no "handover is a register move, continue this cycle" arm left — the slot motion is the end-of-cycle
+protocol's decision and nothing else's.
 
 > **Update (ADR o3_core 0003, 2026-07-23):** The "ITLB translation is handled by the I-cache" claim is stale. ITLB translation is handled by the **external memory system** (pyo3_cpu_cl.py), not an I-Cache sub-component — FrontendCL does not instantiate ICacheCL. Fetch's `icache_req` carries the VA to the external MMU/cache model. The interface signal names (`icache_req`, `icache_resp`) and VA-carrying request semantics remain correct per ADR o3_core 0002 and are unchanged; only the *who handles translation* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
 
-**Trigger:** Active buffer invalid or PC doesn't match, and no pending request for this cache line. Also triggered by `prepareMerge()` when shadow buffer needs the next cache line.
+**Trigger:** none — see the description above.
 
-**Input data:** Aligned virtual fetch address (`cacheLineAlignPC(vaddr)`).
+**Input data:** the **window-aligned** virtual fetch address of the fetch target the cursor is presenting
+(`align_down(start_pc, FT_SIZE)`; ADR-0052 D1/D7). The names `cacheLineAlignPC` / `_align_to_buffer` are
+historical: since D1 the buffer boundary **is** the window boundary, and the cache line is not a front-end
+concept — Fetch never reasons in lines.
 
-**Output data:** I-cache request with `txn_id`; response fills shadow `fetchBuf[tid][shadow]` (see Section 2.6 bypass/pop).
+**Output data:** an I-cache request carrying the requested **width** (`FT_SIZE`) and a `txn_id` equal to the
+allocated entry index (§1.5). The response marks the entry named by that `txn_id` and nothing else; a stage is
+filled only when that entry was at the head of the buffer, and only by the fill (§2.6).
 
 **Pseudo code:**
 
 ```
-issueIcacheRequest(tid, vaddr):
-    aligned_addr = cacheLineAlignPC(vaddr)
-
-    // Check if request already pending for this cache line
-    if hasPendingRequest(tid, aligned_addr): return
-
-    // Check if shadow buffer already has this line
-    shadow = !fetchBufActive[tid]
-    if fetchBufValid[tid][shadow] && fetchBufPC[tid][shadow] == aligned_addr: return
-
-    // Issue request via linked buffer (Section 2.6)
-    txn_id = allocate(tid, aligned_addr)
-    icache_req_valid = 1
-    icache_req_vaddr = aligned_addr
-    icache_req_tid = tid
-    icache_req_txn_id = txn_id
-
 processIcacheResponses():
-    // Process all arrived responses (see Section 2.6 response flow)
-    // Bypass/pop fills shadow fetchBuf[tid][shadow]
+    idx = bufEntryNamingTxn(resp.txn_id)          // the response names ONE entry, and only one
+    if idx == 0: return                           // stale
+    if entryState[idx] == Discarded: free(idx); return   // drains, delivers no data, creates no fault DynInst
+    entryData[idx]  = resp.data                   // the requested window of the line
+    entryFault[idx] = resp.fault                  // with fault_addr = the window's VA, so a fetch
+                                                  // page fault reports mtval for THE window requested
+    entryState[idx] = DataValid
+    if head == idx: status = IcacheAccessComplete // it is the HEAD's arrival that can wake a walk;
+                                                  // a non-head response claims nothing
+    // NO stage is written here. `serviceStages()` (§2.6) is a stage's only writer.
 ```
+
+The **test** the walk asks instead of a request: "does a staged slot serve this PC?" (§3.1). The v1/v2 form of
+that question — `fetchCacheLine()`, which answered it by checking a shadow buffer's tagged line, swapping the
+active index and, if all else failed, allocating a request on the spot — is deleted, because two requesters
+cannot be kept in fetch-target order and the ledger is the record of that order (§2.6, §3.10).
 
 
 ### 3.3 Pre-Decode and Instruction Extraction
 
-**Description:** Extract instructions from double-buffered fetch buffer, handle line boundary merging, feed bytes to decoder, create DynInst entries, push to fetchQueue. If a thread lacks enough raw data, skip it and select another thread.
+**Description:** Extract instructions from the two **assemble stages** — starting at `AB0`, continuing into `AB1` —
+pre-decode them, create DynInst entries, push them to the fetchQueue, and apply the staged fetch target's terminal
+at its boundary. If a thread has no usable stage, the cycle ends without a status write and without a request from
+this side (§2.6, §3.1); the thread-selection layer (§3.11) simply finds it not producing.
 
-**Trigger:** `fetchStatus[tid] == Running` and `fetchBufValid[tid][active] == 1` and enough bytes available.
+**Trigger:** `fetchStatus[tid] == Running` (or `IcacheAccessComplete`, which resolves to `Running` at the top of
+the loop) **and** `AB0` is `V` with a stamp whose range covers the assembly PC (§3.1).
 
-**Input data:** `fetchBuf[tid][active]` bytes at `blkOffset`, plus `fetchBufMerge[tid]` for spanning instructions.
+**Input data:** `AB0`'s bytes at `fetchOffset`, its FT stamp; `AB1`'s bytes and stamp **only** for the straddle
+(below). There is no merge register and no shadow buffer to consult.
 
 **Output data:** DynInst entries pushed to `fetchQueue`.
 
-**"Enough data" check (per thread):**
+**"Enough data" check (per thread), restated without the merge register:**
 
 ```
 hasEnoughData(tid):
-    active = fetchBufActive[tid]
-    if !fetchBufValid[tid][active]: return False
-    remaining = CacheLineWidth - fetchOffset[tid]
-    // Need at least minInstSize bytes (2 for RVC, 4 for standard)
+    if !AB0 valid: return False                     // `E` — a STALL, not a partial-line condition
+    if !AB0.stamp covers pc: return False           // §3.1 decides stall vs abandonment
+    remaining = FT_SIZE - (pc - AB0.window)
     if remaining >= minInstSize: return True
-    // Partial: check if merge register has tail bytes + shadow buffer has head bytes
-    if fetchBufMergeValid[tid]: return True    // merge already prepared
-    shadow = !active
-    if remaining > 0 && fetchBufValid[tid][shadow]:
-        // Can merge tail of active + head of shadow
-        return True
-    return False
+    return False                                    // no merge register to fall back on:
+                                                   // the instruction the old code would have
+                                                   // stitched is the STRADDLE, and it is the
+                                                   // SUCCESSOR's instruction (§3.3 below)
 ```
 
-**Line boundary merge:**
+**The two boundary mechanisms the v1/v2 text described here are DELETED.** ADR-0052 C1 and D9.4 removed them
+rather than proving them unreachable:
+
+| Deleted | What it did | What does that now |
+|---|---|---|
+| `prepareMerge` / the **merge register** (`fetchBufMerge{,Valid,Len}`) | Stitched a 4-byte instruction whose head sat in the active line's last bytes to its tail in the next line, and rotated the double buffer at `remaining == 0` | The only crossing that exists at this geometry is a fetch-target crossing, and that instruction belongs to the **successor** (BAC §0.2(1)/(6), delta §5.2). It is assembled from `AB1` (§3.3 straddle below) |
+| The **line boundary** as a fetch event ("a line end is also a window end", ADR-0051 C7) | Justified the geometry raise `cfg_cache_blk_size >= FT_SIZE` and made the tail-merge unreachable | ADR-0052 D7 inverts the check to `FT_SIZE <= CacheBlkSize` read as a bound on `MaxWidth` (≤ 16); the line is a memory-system fact and Fetch never names one (§1.5) |
+
+**The straddle — completed from `AB1`, in the predecessor's cycle:**
+
+An instruction whose *key* (`pc + inst_size − 2`, the last-2-byte address, BAC §0.2(1)) is the staged target's
+exclusive `end_pc` is a 4-byte instruction starting at `end_pc − 2`. Its tail, its BTB record, its BB row and its
+prediction all belong to the **successor**, so it is emitted with the **successor's** facts — taken from `AB1`'s
+stamp, which is the one place a stage's own row is authoritative, because a queued target cannot be re-formed
+before its predecessor is released (ADR-0052 D4, D11's closing note, D13 ruling 4's exception).
 
 ```
-prepareMerge(tid):
-    active = fetchBufActive[tid]
-    remaining = CacheLineWidth - fetchOffset[tid]
-    if remaining == 0:
-        // Exactly at line boundary: swap buffers
-        fetchBufActive[tid] = !fetchBufActive[tid]
-        fetchOffset[tid] = 0
-        // Issue prefetch for next line into now-shadow buffer
-        nextLinePC = fetchBufPC[tid][active] + CacheLineWidth
-        if !fetchBufValid[tid][!fetchBufActive[tid]] ||
-           fetchBufPC[tid][!fetchBufActive[tid]] != nextLinePC:
-            allocate(tid, nextLinePC)    // prefetch next line
-        return
-
-    if remaining > 0 && remaining < maxInstSize:
-        // Partial instruction at line boundary: merge with next line
-        shadow = !active
-        if fetchBufValid[tid][shadow] &&
-           fetchBufPC[tid][shadow] == fetchBufPC[tid][active] + CacheLineWidth:
-            // Shadow has the next line: build merged instruction bytes
-            fetchBufMerge[tid] = fetchBuf[tid][active][fetchOffset[tid]:] +
-                                 fetchBuf[tid][shadow][0:maxInstSize-remaining]
-            fetchBufMergeLen[tid] = remaining + min(CacheLineWidth, maxInstSize - remaining)
-            fetchBufMergeValid[tid] = 1
-        else:
-            // Shadow not ready: stall this thread, select another
-            stall_thread(tid)
+if inst_size == 4 and pc + 2 == ft.end_pc:
+    if no room in the budget or the fetchQueue:
+        break                       // emit NO half instruction, release nothing; the boundary
+                                    // is re-reached next cycle with the predecessor still in place
+    if not (AB1 valid and AB1.stamp.start_pc == pc + 2 and AB1.window == pc + 2):
+        straddle_waited++           // a WAIT, never a guess and never a mis-attribution
+        break
+    emit buildInst(pc, pc+4, machInst = AB0.low_halfword : AB1.granule0,
+                   attribution = AB1's stamp, fault = AB1's fault)
+    // D14 rule 4: the assembly PC is the arbiter. If this emission SPENT the
+    // look-ahead's whole target (next_pc >= AB1.end_pc), the straddle applies that
+    // target's OWN terminal — jump to its pred_target if taken, else to its end_pc.
+    // The ordinary walk's stop-and-jump, which the straddle used to bypass by owning
+    // the PC as start+2, and which then made the claim untouchable forever (D14).
+    mark AB0 used
+    if spent: mark AB1 used
+    break
 ```
 
 **Loop termination conditions:**
@@ -604,14 +717,31 @@ prepareMerge(tid):
 | `fetchQueue[tid].size >= fetchQueueSize`                               | `fq_full_stall`                         |
 | `predictedBranch`                                                      | `branch_stall`                          |
 | `quiesce`                                                              | `quiesce_stall`                         |
-| `blkOffset >= numInsts`                                                | `buf_exhausted`                         |
-| `!fetchBufValid[active]` or block mismatch                             | `buf_miss`                              |
-| Not enough data (partial line, shadow not ready)                       | `data_stall`                            |
-| FTQ exhausted (decoupled)                                              | `ftq_stall`                             |
-| Interrupt pending                                                      | `intr_stall`                            |
-| FT end reached at a branch (`pc == ftq_end_pc` and `pred_target != 0`) | `ftq_end_stall` (uniform stop-and-jump) |
+| Byte offset past the staged window (the pass-over of a range the PC left) | `buf_exhausted` — marks the slot **used**, never empty (§2.6) |
+| `AB0` is `E` (no valid information in the slot)                          | `buf_miss` — the cycle writes **no status** (§3.1); there is no `FtqWait` to enter. The stall ends at the cycle's **fill**, never by a walk-side bypass (D14 rule 1) |
+| The PC is FORWARD of the staged target (`pc >= AB0.end_pc`)                | `abandon` — a pass-over of a range the PC has left: the slot is marked **used** (`C`), so the end-of-cycle protocol may replace or drain it (D14 rule 2). It raises no pop: the claim left the queue at the fill |
+| The PC is BELOW the staged target (`pc < AB0.start_pc`)                    | `pc_below` — **the row with no act.** Neither `E` nor used, so no fill condition fires and the slots keep their targets: the cycle stalls and writes no status. Counted as `pc_below_stage`; **open (task: D14's owed rider)** — nothing in the front end detects "the queue has nothing at or ahead of the PC", so escape depends on a squash arriving, which forces both slots `E`. Measured 0 on six programs, but reachable on demand when the backward bus is not driven |
+| The straddle's successor granule is not in `AB1`                        | `data_stall` — a wait, and the request port is NOT vetoed by it (§3.10) |
+| Interrupt / trap pending                                                | `intr_stall`                            |
+| FT end reached with a terminal (`pc + inst_size == ft.end_pc` and `pred_target != 0`) | `ftq_end_stall` (uniform stop-and-jump) |
 
-> **FTQ-bounded fetch — uniform stop-and-jump at the FT end (grill 2026-08-27, FINAL — "fetch follows the FTQ"):** fetch's forward progress is bounded by the current FTQ head's range. When the extraction loop consumes the FT's EXIT instruction — i.e. `pc == ftq_end_pc` AND the FT ends at a branch (`ftq_pred_target != 0`, which BAC sets to the branch target when taken, to `end_pc + instSize` when not-taken) — the fetch STOPS and jumps: `pc[tid] = ftq_pred_target` (the next FT's start), a per-cycle `redirected` flag is set, `pt_ftq_pop_req = 1`, `pt_ftq_clear_head_history = 1`, `fetchStatus[tid] = FtqWait`, and the loop breaks. This applies at BOTH hard-stop sites (the normal main-path site and the merge-path site when the exit instruction spans a cache-line boundary), and to BOTH taken and not-taken exits (the not-taken case's `pred_target = end_pc + instSize` is the next sequential FT; the taken case's `pred_target` is the branch target — especially a BACKWARD target BEFORE `end_pc`, which the linear continuation would skip). Fetch NEVER emits an instruction whose PC is past `ftq_end_pc`; the FQ can only ever hold in-range instructions, so a taken redirect never carries stale wrong-path bytes. The post-loop commit `pc[tid] = current_pc` (the normal linear-stop commit) must NOT clobber the deliberate redirect — it is guarded by `if insts_fetched > 0 and not redirected`. The `current_pc > ftq_end_pc` post-loop pop remains for the no-branch FTs (`pred_target == 0`). Decode Case-1 control-miss and Case-2 mispredict squashes remain the correction path for prediction errors; this mechanism only fixes the correctly-predicted redirect (fetch follows the FTQ).
+> **FT-bounded fetch — uniform stop-and-jump at the FT end (grill 2026-08-27 "fetch follows the FTQ", restated
+> 2026-10-19 for ADR-0052 D13/D14):** fetch's forward progress is bounded by the range on the staged target's
+> **stamp**, not by a head copy (§3.1). When the extraction loop consumes the FT's EXIT instruction — the
+> instruction ending at `ft.end_pc` — and the target has a terminal (`pred_target != 0`, the A-3 sentinel; BAC
+> sets it to the branch target when taken and to `end_pc + instSize` when not-taken), the fetch STOPS and jumps:
+> `pc = pred_target`, the per-cycle `redirected` flag is set, the staged slot is marked **used**, and the loop
+> breaks. **It raises nothing**: no `pt_ftq_pop_req` (the pair left the queue and the ledger at the slot's *fill*,
+> ADR-0052 D13 ruling 3 / D14 rule 3), no `pt_ftq_clear_head_history` (the signal is deleted, FTQ §4.5), and no
+> `FtqWait` (the state is deleted, §6.2). Applies to BOTH taken and not-taken exits — the not-taken case's
+> `pred_target = end_pc + instSize` is the next sequential target, the taken case's `pred_target` may be a
+> BACKWARD target before `end_pc`, which the linear continuation would skip. There is no second site for this:
+> the merge path it used to duplicate on ("the exit instruction spans a cache-line boundary") no longer exists,
+> and the straddle's own version of the jump is the one above. Fetch NEVER emits an instruction whose PC is past
+> `ft.end_pc`, so the fetch queue can only hold in-range instructions and a taken redirect never carries stale
+> wrong-path bytes. The post-loop commit `pc = current_pc` must not clobber a deliberate redirect, so it is
+> guarded by `not redirected`. Decode Case-1 control-miss and Case-2 mispredict squashes remain the correction
+> path for prediction errors; this mechanism only fixes the correctly-predicted redirect.
 
 **Thread selection (SMT):**
 
@@ -627,35 +757,26 @@ selectThread():
 
 ```
 tid = selectThread()
-if tid == INVALID: return    // all threads waiting for I-cache data
+if tid == INVALID: return    // no thread has a usable stage (§3.1: a stall, not a wait state)
 
-active = fetchBufActive[tid]
 while numInst < fetchWidth && fetchQueue.size < fetchQueueSize
       && !predictedBranch && !quiesce:
 
     fetchAddr = pc[tid].instAddr()
-    fetchOffset[tid] = fetchAddr - fetchBufPC[tid][active]
-    remaining = CacheLineWidth - fetchOffset[tid]
+    fetchOffset[tid] = fetchAddr - AB0.window          // offset within the STAGED WINDOW
+    remaining = FT_SIZE - fetchOffset[tid]
 
-    // Handle line boundary
-    if remaining < maxInstSize:
-        if fetchBufMergeValid[tid]:
-            // Use merged bytes spanning line boundary
-            machInst = fetchBufMerge[tid]
-            instSize = decode_inst_size(machInst)
-        else:
-            prepareMerge(tid)
-            if !fetchBufMergeValid[tid]:
-                break    // shadow not ready, stall this thread
-    else:
-        // Normal: extract from active buffer
-        machInst = fetchBuf[tid][active][fetchOffset[tid] : fetchOffset[tid] + maxInstSize]
-        instSize = decode_inst_size(machInst)
+    // No line-boundary handling exists here. The bytes come from one fetch target's
+    // window; an instruction that overruns the window is the STRADDLE and is taken
+    // from AB1, in this same cycle (§3.3). `prepareMerge` and the merge register are
+    // deleted (ADR-0052 C1/D9.4).
+    machInst = AB0.bytes[fetchOffset : fetchOffset + maxInstSize]
+    instSize = decode_inst_size(machInst)
 
     // Decode instruction
     staticInst = decoder.decode_inst(machInst)
 
-    // Build DynInst
+    // Build DynInst, attributing from AB0's stamp (the request-time row, §1.4)
     inst = buildInst(tid, staticInst, pc[tid], next_pc)
     fetchQueue.push(inst)
     numInst++
@@ -663,57 +784,51 @@ while numInst < fetchWidth && fetchQueue.size < fetchQueueSize
     // Advance PC and offset
     pc[tid] += instSize
     fetchOffset[tid] += instSize
-    if fetchBufMergeValid[tid] && fetchOffset[tid] >= CacheLineWidth:
-        // Consumed past merge point: swap buffers
-        fetchBufActive[tid] = !fetchBufActive[tid]
-        fetchOffset[tid] = instSize - remaining    // offset into shadow buffer
-        fetchBufMergeValid[tid] = 0
-        // Prefetch next line into now-shadow buffer
-        nextLinePC = fetchBufPC[tid][active] + CacheLineWidth
-        allocate(tid, nextLinePC)
+    if fetchOffset[tid] >= FT_SIZE:
+        // The pass-over of a range the PC has left (ADR-0052 D14 rule 2): the slot is
+        // USED, not emptied, and NOTHING is requested here — the next window is
+        // `_request_next_ft`'s to ask for, in fetch-target order (§3.10).
+        mark AB0 used
+        pc = current_pc; fetchOffset = 0
+        return
 
     // PC update
     set(next_pc, pc[tid])
     predictedBranch |= pc[tid].branching()
-    // Pre-decode reconciliation: compare with FTQ entry prediction
+    // Pre-decode reconciliation: compare with the STAGED target's prediction (§3.4)
     if decoder.isBranch:
         if decoder.isUncond || decoder.isCall || decoder.isReturn:
-            // Unconditional: target is known from pre-decode
             actual_taken = 1
             actual_target = computeTarget(staticInst, pc[tid])
         else:
             // Conditional: taken/not-taken unknown at fetch; trust prediction
-            actual_taken = curFT.pred_taken
-            actual_target = curFT.pred_target
-        if actual_taken != curFT.pred_taken || (actual_taken && actual_target != curFT.pred_target):
+            actual_taken = ft.pred_taken
+            actual_target = ft.pred_target
+        if actual_taken != ft.pred_taken || (actual_taken && actual_target != ft.pred_target):
             // Mismatch: resteer BAC with correct target
             bacResteer(actual_target, tid)
             break
-        // Match: continue normally; Fetch calls clear_head_history() before popHead()
+        // Match: continue normally. There is no per-target history clear and no pop
+        // to do here: the target left the queue at its FILL (§2.6).
     else:
-        // Control miss: pre-decoded instruction is non-branch but FTQ predicted taken
-        if curFT.pred_taken:
-            // Resteer BAC with fallthrough PC, pop FTQ head, clear head history
+        // Control miss: pre-decoded instruction is non-branch but the staged target
+        // was predicted taken
+        if ft.pred_taken:
             pt_bac_resteer_req_valid = 1
             pt_bac_resteer_req_pc = pc[tid] + instSize
-            pt_ftq_pop_req = 1
-            pt_ftq_clear_head_history = 1
-            break
+            pt_bac_resteer_req_bb_idx = inst.fd_inst_bb_idx   // mandatory, §3.7
+            retire AB0 (mark used)   // NOT a pop: the pair went at the fill
+            discard the whole ledger + re-arm the cursor   // every entry in it names a
+                                     // target along the path just abandoned (§2.6)
+            break                    // the resteer becomes a squash; no waiting state
 
-    // FTQ-bounded uniform stop-and-jump (grill 2026-08-27 FINAL — fetch
-    // follows the FTQ): when the fetched instruction IS the FT's exit branch
-    // (pc == ftq_end_pc) and the FT ends at a branch (pred_target != 0),
-    // stop, redirect pc[tid] to the predicted target (the next FT's start),
-    // pop the consumed head, and wait.  Applies at BOTH the main-path site
-    // (here) and the merge-path site (exit instruction spanning a line).
-    // Runs AFTER the pre-decode reconciliation so mispredictions still
-    // resteer via the correction path.
-    if ftq_head_valid && pc[tid] == ftq_end_pc && pred_target != 0:
-        pc[tid] = pred_target          // next FT's start
-        redirected = 1                 // per-cycle flag
-        pt_ftq_pop_req = 1
-        pt_ftq_clear_head_history = 1
-        fetchStatus[tid] = FtqWait
+    // FT-bounded uniform stop-and-jump (§3.3 above): when the fetched instruction
+    // ENDS the staged target and the target has a terminal. It marks the slot used
+    // and raises nothing — no pop, no clear, no FtqWait.
+    if pc[tid] + instSize == ft.end_pc and ft.pred_target != 0:
+        pc[tid] = ft.pred_target          // the next FT's start
+        redirected = 1                    // per-cycle flag
+        retire AB0 (mark used)
         break
 
     newMacro |= pc[tid].instAddr() != next_pc.instAddr()
@@ -721,34 +836,48 @@ while numInst < fetchWidth && fetchQueue.size < fetchQueueSize
 
     if newMacro:
         fetchAddr = pc[tid].instAddr() & pcMask
-        blkOffset = (fetchAddr - fetchBufPC[tid][fetchBufActive[tid]]) / instSize
+        fetchOffset = fetchAddr - AB0.window
         pcOffset = 0
         macroop[tid] = NULL
 ```
 
 ### 3.4 Pre-Decode Reconciliation
 
-**Description:** Verify BPU prediction against pre-decoded instruction. Fetch reads the prediction directly from the FTQ entry and compares with pre-decode results. If they disagree, Fetch calls `bacResteer()` with the correct target. BAC handles all BPU state management (bb_idx, hist_buf, bpu_history_valid) internally — Fetch never manipulates these fields.
+**Description:** Verify the prediction against the pre-decoded instruction. The prediction is read from the
+**assemble stage's FT stamp** — the facts of the fetch target whose bytes are staged — not from a copy of the
+FTQ's head (§1.1, §3.1). If they disagree, Fetch calls `bacResteer()` with the correct target. BAC handles all
+BPU state management (`bb_idx`, `hist_buf`) internally — Fetch never manipulates these fields, and there is no
+per-entry history permit left for it to manipulate (FTQ §4.5).
 
 **Trigger:** After instruction extraction in F1 stage (combinational, same-cycle).
 
-**Input data:** Pre-decoded instruction type from decoder (`is_branch`, `is_call`, `is_return`, `is_uncond`, `branch_type`); FTQ entry prediction (`pred_taken`, `pred_target`).
+**Input data:** Pre-decoded instruction type from the decoder (`is_branch`, `is_call`, `is_return`, `is_uncond`, `branch_type`); the **staged target's** prediction (`pred_taken`, `pred_target`), read from `AB0`'s FT stamp (§3.1) — not from a copy of the FTQ head.
 
-**Output data:** None to BAC directly. If mismatch detected, `bacResteer()` is called (see Section 3.7). On control miss (non-branch predicted taken), uses `pt_bac_resteer_req_valid`, `pt_bac_resteer_req_pc`, `pt_ftq_pop_req`, `pt_ftq_clear_head_history` in PerThreadFetchTickResp.
+**Output data:** None to BAC directly. If mismatch detected, `bacResteer()` is called (see Section 3.7). On a control miss (non-branch predicted taken), the per-thread response uses `pt_bac_resteer_req_valid`, `pt_bac_resteer_req_pc` and `pt_bac_resteer_req_bb_idx` — and **nothing else**: no `pt_ftq_pop_req` (the pair left the queue at the stage's **fill**, §2.6) and no `pt_ftq_clear_head_history` (deleted, FTQ §4.5). It does discard the ledger and raise the cursor re-arm, because after abandoning a path every entry in it names a target on that path.
 
 **Reconciliation logic:**
 
 ```
-reconcilePreDecode(tid, decoder, curFT):
+reconcilePreDecode(tid, decoder, ft):        // ft = AB0's stamp, latched in §3.1
     if !decoder.isBranch:
-        // Control miss: non-branch but FTQ predicted taken
-        if curFT.pred_taken:
-            // Resteer BAC with fallthrough PC
+        // Control miss: non-branch but the staged target was predicted taken
+        if ft.pred_taken:
+            // Resteer BAC with the fall-through PC
             pt_bac_resteer_req_valid = 1
             pt_bac_resteer_req_pc = pc[tid] + instSize
-            pt_ftq_pop_req = 1
-            pt_ftq_clear_head_history = 1
+            pt_bac_resteer_req_bb_idx = inst.fd_inst_bb_idx  // MANDATORY: the row of the
+                  // instruction that caused this resteer — the FT's exit, which carried the
+                  // bogus taken prediction. BAC validates it and FAILS on absent/unreachable
+                  // (2026-09-25 anchor law, BAC §1.4). There is no anchor-less resteer.
+            retire AB0                        // mark it USED; not a pop, not a force-to-E (§2.6)
+            discard the ledger; raise the cursor re-arm   // the same act `do_squash` performs;
+                  // an outstanding transaction cannot be cancelled, so a discarded entry
+                  // drains on its own response and delivers no data
+            // The resteer becomes a squash, which is where the thread goes next;
+            // it needs no waiting state on the way there (ADR-0052 D9.4).
         return
+    // (There is no pt_ftq_pop_req and no pt_ftq_clear_head_history to raise: the first
+    //  belongs to the fill, the second does not exist. §1.2, FTQ §4.3, FTQ §4.5.)
 
     // Determine actual behavior from pre-decode
     if decoder.isUncond || decoder.isCall || decoder.isReturn:
@@ -758,26 +887,32 @@ reconcilePreDecode(tid, decoder, curFT):
     else:
         // Conditional branch: taken/not-taken unknown at fetch time
         // Trust the BPU prediction; actual resolution happens in Execute
-        actual_taken = curFT.pred_taken
-        actual_target = curFT.pred_target
+        actual_taken = ft.pred_taken
+        actual_target = ft.pred_target
 
-    // Compare with FTQ entry prediction
-    if actual_taken != curFT.pred_taken
-       || (actual_taken && actual_target != curFT.pred_target):
+    // Compare with the staged target's prediction
+    if actual_taken != ft.pred_taken
+       || (actual_taken && actual_target != ft.pred_target):
         // Mismatch: resteer BAC with correct target
         bacResteer(actual_target, tid)
-    // else: match — no action needed; BAC auto-cleanup on popHead()
+    // else: match — no action needed, and nothing to clean up: the fetch target was
+    // released when its stage was FILLED (§2.6). The v1/v2 "call clear_head_history()
+    // then popHead()" on a match is gone with both signals (§1.2).
 ```
 
 | Scenario                                    | Condition                                               | Fetch Action                                                                    | BAC Internal Handling                                                                 |
 | ------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | Non-branch instruction, not predicted taken | `!is_branch && !pred_taken`                             | Continue normally                                                               | No action                                                                             |
-| Control miss (non-branch predicted taken)   | `!is_branch && pred_taken`                              | `pt_bac_resteer_req_valid=1`, `pt_ftq_pop_req=1`, `pt_ftq_clear_head_history=1` | BAC resteer with fallthrough PC                                                       |
-| Prediction matches pre-decode               | `actual_taken == pred_taken && target matches`          | Continue normally                                                               | Fetch calls `clear_head_history()` then `popHead()`                                   |
-| Unconditional branch target mismatch        | `is_uncond \|\| is_call \|\| is_return`, target differs | `bacResteer(actual_target, tid)`                                                | BAC: `squashBpuHistories()` + `predict()` + FTQ invalidate + `generateFetchTargets()` |
+| Control miss (non-branch predicted taken)   | `pred_taken && !is_branch` on the exit instruction      | `pt_bac_resteer_req_valid` + `_pc` + `_bb_idx`; slot marked used; ledger discarded, cursor re-armed. **No pop, no clear, no wait state** | Resteer with the fall-through PC, anchored at the named row                            |
+| Prediction matches pre-decode               | `actual_taken == pred_taken && target matches`          | Continue normally                                                               | Nothing Fetch-triggered. The target was released at its **fill**; `clear_head_history()` and Fetch's `popHead()` are deleted (§1.2, FTQ §4.3, §4.5) |
+| Unconditional branch target mismatch        | `is_uncond \|\| is_call \|\| is_return`, target differs | `bacResteer(actual_target, tid)`                                                | BAC: BPU squash at the causing row + `predict()` + `ftq_squash` + regenerate the chain |
 | Conditional branch taken/not-taken mismatch | Conditional, `actual_taken != pred_taken`               | `bacResteer(actual_target, tid)`                                                | Same as above                                                                         |
 
-> **Key design principle:** Fetch never directly manipulates BPU state (`bb_idx`, `hist_buf`, `bpu_history_valid`). All BPU state management is handled internally by BAC. Fetch's only interface to BAC for misprediction recovery is `bacResteer()`.
+> **Key design principle:** Fetch never directly manipulates BPU state (`bb_idx`, `hist_buf`) and never did
+> manipulate a per-entry history permit — `bpu_history_valid` is deleted (FTQ §3.1, §4.5). All BPU state
+> management is handled internally by BAC. Fetch's only interface to BAC for misprediction recovery is
+> `bacResteer()`, and that request must **name a row**: BAC has no fallback anchor to borrow from the queue
+> (§3.7, FTQ §4.8, delta §1.2).
 
 ### 3.5 DynInst Creation (`buildInst`)
 
@@ -843,22 +978,21 @@ if fd_tid_sel_valid:
 
 **Description:** Redirect BAC after misprediction or PC mismatch. Uses dedicated `bac_resteer` bundle with acknowledgment. The acknowledgment is a single-cycle registered pulse: set in `bac_resteer()`, committed by @update_ff, cleared next cycle. FetchCL buffers the ack via `bac_resteer_from_bac` CalleeIfcCL into `_bac_resteer_ack_buf[tid]`.
 
-**Trigger:** PC out of FTQ range, or `popHead()` failure (`bpu_history_valid=True`).
+**Trigger:** A prediction that disagrees with pre-decode — a control miss (§3.4) or a branch-direction/target mismatch. **`popHead()` failure is no longer a trigger**: the pop has no failure case (ADR-0052 D13 ruling 5, FTQ §1.4/§4.3), and Fetch's own pop-raising sites are deleted (§2.6). The PC-below-range case that used to produce a resteer here was withdrawn for the opposite reason: it duplicated a squash BAC had already taken and had no causing instruction to name, so it now **waits** (delta §2.5).
 
-**Input data:** Corrected `next_pc`, `tid`.
+**Input data:** Corrected `next_pc`, `tid`, and the **mandatory anchor row** of the causing instruction.
 
-**Output data:** `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_invalidate_ftq`.
+**Output data:** `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_bb_idx`. There is no `bac_resteer_req_invalidate_ftq` field on the interface and no `ftq_invalidate` signal asserted by Fetch (§1.2): a resteer reaches the queue through BAC's own `ftq_squash`.
 
 **Pseudo code:**
 
 ```
-bacResteer(new_pc, tid):
+bacResteer(new_pc, tid, bb_idx):
     if resteering[tid]: return   // wait for ack
     bac_resteer_req_valid = 1
     bac_resteer_req_pc = new_pc
     bac_resteer_req_tid = tid
-    bac_resteer_req_invalidate_ftq = 1
-    ftq_invalidate[tid] = 1
+    bac_resteer_req_bb_idx = bb_idx    // absent or unreachable => BAC FAILS the run
     resteering[tid] = 1
 ```
 
@@ -868,20 +1002,22 @@ bacResteer(new_pc, tid):
 
 **Trigger:** Backward bus signals in `checkSignalsAndUpdate()`.
 
-**Priority order:**
+**Priority order** (restated for ADR-0052 D9.4/D13/D14 — the `FtqWait` arms are removed, because a thread that
+cannot proceed writes no status at all and there is no state to arrive at or recover from):
 
 | Priority | Condition                                                       | Action                                                                                                                      |
 | -------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | 1        | `bc_decode_block` / `bc_decode_unblock`                         | Update `stalls[tid].decode`                                                                                                 |
-| 2        | `bc_commit_squash`                                              | `squashFromCommit()` → `doSquash()` + `removeInstsNotInROB`                                                                 |
+| 2        | `bc_commit_squash`                                              | `squashFromCommit()` → `doSquash()` + `removeInstsNotInROB`                                                                  |
 | 3        | `bc_trap_pending`                                               | `fetchStatus[tid] = TrapPending`                                                                                            |
-| 3a       | `TrapPending` && `trap_pending` cleared && not drain (10aeb168) | `fetchStatus[tid] = Running` (or `FtqWait` if FTQ empty) — requires the thread to be fetch-eligible (§3.11) so it is ticked |
-| 4        | `dec_squash_valid` (if not already squashing)                   | `squashFromDecode()` → `doSquash()` + `removeInstsUntil`                                                                    |
-| 5        | `checkStall(tid)`                                               | `fetchStatus[tid] = Blocked`                                                                                                |
-| 6        | `Blocked`/`Squashing` → `Running`                               | Transition (or `FtqWait` if FTQ empty)                                                                                      |
-| 7        | `FtqWait` && FTQ non-empty                                      | `Running`                                                                                                                   |
+| 3a       | `TrapPending` && `trap_pending` cleared && not `Squashing`-with-`delayedCommit` (R1/R1-EXT) | `fetchStatus[tid] = Running` — requires the thread to be fetch-eligible (§3.11) so it is ticked. There is no "or `FtqWait` if the FTQ is empty" alternative: whether the queue has a target is not a status, it is whether a fill can land (§2.6) |
+| 4        | `dec_squash_valid` (if not already squashing)                   | `squashFromDecode()` → `doSquash()` + `removeInstsUntil` (dispatched at FetchCL level) |
+| 5        | drain stall                                                   | `fetchStatus[tid] = Idle` (`Blocked` was removed from the FSM: a drain stall goes to `Idle`) |
+| 6        | `Squashing` → `Running`                                        | Transition on the next cycle, and clear `delayedCommit`. Gated on the **committed** status so the `Squashing` transient survives one edge; it yields to a same-cycle commit squash (R1) and defers `TrapPending` while the transient is live (R1-EXT) |
+| 8        | `Idle` → `Running`                                             | When the **request cursor presents an entry** (`pt_ftq_peek_valid`) — ADR-0052 D13: that presentation is the only target-availability signal Fetch can see, replacing the `ftq_head_ready` / non-empty-FTQ gate |
+| ~~7~~    | ~~`FtqWait` && FTQ non-empty → `Running`~~                      | **DELETED (ADR-0052 D9.4 ruling (1)).** There is no state to leave. The refusal that needed it lives at the request port (§3.10), keyed per presentation, not per thread |
 
-**`doSquash()` actions:**
+**`doSquash()` actions** (the one event that forces slots empty rather than used, ADR-0052 D14 rule 2):
 
 ```
 doSquash(new_pc, tid):
@@ -890,15 +1026,20 @@ doSquash(new_pc, tid):
     macroop[tid] = NULL
     decoder[tid].reset()
     fetchStatus[tid] = Squashing
-    fetchQueue.flush_all(tid)         // StorageManager flush: head/tail reset, background FSM clears valid bits
+    fetchQueue.flush_all(tid)         // StorageManager flush: head/tail reset, background clears valid bits
     delayedCommit[tid] = true         // conservative: prevent interrupts during recovery
     resteering[tid] = false           // squash invalidates any pending resteer
-    fetchBufValid[tid][0] = false     // invalidate both double-buffer entries
-    fetchBufValid[tid][1] = false
-    fetchBufMergeValid[tid] = false   // invalidate merge register
+    AB0 = E; AB1 = E                  // BOTH assemble stages to `E` directly, every field of each
+                                      // (bytes, window, fault, stamp) — not a merge register and
+                                      // not a "double buffer" pair (§2.1). This is the only place
+                                      // a slot is forced empty; everywhere else it is via `C`.
+    // no cached FTQ head to null: Fetch holds none (§1.1, ADR-0052 D13 ruling 1).
+    // A squash is whole-thread, so Fetch carries no squash position and needs none.
     faultPendingValid[tid] = false    // squash cancels deferred faults
     faultPendingData[tid] = 0
-    onSquashOrResteer(tid)            // mark outstanding I-cache txn_ids for discard
+    onSquashOrResteer(tid)            // discard the ledger's chain, free `DataValid` entries,
+                                      // mark the rest Discarded to drain on their responses,
+                                      // and raise the cursor re-arm as a STANDING request (§2.6)
 ```
 
 ### 3.9 Fault Handling
@@ -931,37 +1072,103 @@ if fault_pending_valid[tid] && fetchQueue.size < fetchQueueSize && numInst < fet
     fetchStatus[tid] = TrapPending
 ```
 
-### 3.10 FTQ-Peek-Driven I-Cache Request (replaces Pipelined I-Cache Prefetch)
+### 3.10 The Fetch-Target Requester — the Presentation Handshake
 
-**Description:** Issue the (optional) second I-cache request from the **FTQ peek** — the next fetch target's `start_pc` line — so the I-cache request is ALWAYS the next FT's line, INCLUDING non-sequential targets (branch targets). This replaces the blind linear prefetch (`current_line + blkSize`), which was wrong whenever the next FT was non-sequential. **One request source per cycle per thread: demand XOR peek** — the single-slot `_next_caller_icache_req` is never a two-writer race.
+**Description:** ONE I-cache request per cycle per thread, made for a **fetch target** rather than for an
+address. It is the front end's only requester: the demand path inside the walk (`_fetch_cache_line`) and the
+demand/peek port arbitration are deleted (ADR-0052 D6/D9.2), because two sources could not be kept in
+fetch-target order, and the ledger's order is what the pair pop reads (§2.6).
 
-**Trigger:** end of `tick()`, after the demand path. Suppressed if the demand path already issued this cycle (XOR invariant), or in wait states / resteering.
+**Trigger:** end of `tick()`, after the walk (so the walk's own state — status, resteer — is settled) and before
+the two-slot protocol runs (which needs the walk's `C` flags). It is the only writer of the single request slot.
 
-**Pre-conditions (all must hold):** peek valid AND NOT peek read-stall AND peek line != current fetch line (skip duplicate) AND no pending request for the peek line AND the peek line is not behind the current fetch position AND the I-cache linked buffer holds fewer than `max_outstanding - 1` requests (reserve a slot for demand).
+**THE LAW (ADR-0052 D15, replacing every signature test).** *A seated cursor IS an unconsumed presentation.
+Request if presented, not vetoed, and a free ledger slot exists — and then allocate, raise the I-cache request and
+raise the consume in the same cycle. A cycle that cannot grant leaves the cursor on the node, so a presentation is
+held, never double-claimed. Asking is what moves the cursor, so it cannot be asked for twice.*
+
+Every alternative basis for the request was measured and rejected:
+
+| Rejected basis | Why |
+|---|---|
+| `end_pc` coverage in the ledger ("no live entry names this target, so ask") | `end_pc` is a keying **boundary** shared by different live targets, so it matched a target that had never been requested and stepped the cursor past it — this is the law that deadlocked `median`. Its step-overs were false positives **every time they fired**: 3/3 on `add`, 12/12 on `memcpy`, 53/53 on `median`. Deleted, not widened (`_icache_buf_names_ft`) |
+| The wider `(start_pc, end_pc)` signature | A *newly created* queue node can carry an *old address* — 17, 169 and 526 post-clear presentations name a range seen before the clear, and `memcpy` shows a re-form with a byte-identical range — so no widening separates a re-form from a fresh claim |
+| Reordering the cycle so a fill frees a name before any act asks for it | Bought nothing: `median` halted at 47,925 with a PC-stream identical to canonical, and the name test itself is the defect — the reorder only changed which entry the false match found |
+| A per-thread insert serial as the entry's identity | Designed, then found unnecessary: presentations and distinct nodes are **equal** on all three probed programs (1859/1859, 6549/6549, 3867/3867) — no node is ever presented twice. `bb_idx` cannot serve (a generation label that re-forms) and the SM slot index cannot (slots recycle through the free list) |
+
+**What the requester reads, and what it does not.** Only the cursor's presentation. It does **not** read the FTQ
+head: since ADR-0052 D13 ruling 2 the cursor is the front end's only queue read, and the head branch that used to
+exist for one case — "a target the walk is standing on that nothing has asked for" — is covered by construction,
+because a squash is whole-thread (no "squash to an entry"), the cursor is re-seated by a reset, and an **unseated
+cursor names the head**. Cold start, post-squash recovery and steady-state prefetch are therefore one rule, which
+is what lets Fetch carry no squash position and no head copy.
+
+**The cursor's three seats** (D13 ruling 2, amended by its own measurement — the ruling's premise that "the only
+thing that un-seats the cursor is a clear" was false):
+
+| Seat | Names | How it arises |
+|---|---|---|
+| NEVER-SEATED | the queue's head | reset, cold start |
+| SEATED | the node it sits on | a grant moved it forward onto a node |
+| PARKED | **nothing** | an advance from the tail landed on the free-list pointer. It is re-seated by the next append that lands past it, and it is NOT the same as "queue empty": reading the head from a parked position would re-name a target the ledger already backs, and because the fill is the only pop, that re-claim is a **second pop for one queue entry** (measured: `ziccid` 32 pops against 29 inserts, asserting on an empty queue) |
+
+**Pre-conditions for the request (all must hold):** the cursor names an entry; no squash re-arm is pending or
+unapplied; the thread is not in `QuiescePending`/`TrapPending` and is not resteering; the cycle's single request
+port is still free; **a free ledger slot exists**. There is deliberately **no address test** — two fetch targets
+naming one window each get their own request and their own entry (ADR-0052 D8) — and **no outstanding-transaction
+test**: a request is never blocked by an outstanding or completed transaction, because `IcacheAccessComplete` is
+set *by* a response arriving, so closing the port on it closed the port on the one cycle a transaction finished
+(D14 ruling (c)). The bound was therefore moved from "fewer than `max_outstanding` entries" to "a free slot", and
+`count` had to be fixed to mean the **live chain**, because discarded entries' increments were still in it —
+phantom occupancy that starved the requester.
+
+A **veto stops the request and leaves the cursor where it is** — that is the whole point: a vetoed target is asked
+for next cycle, not skipped.
 
 **Pseudo code:**
 
 ```
-issuePeekIcacheRequest(tid):
-    if fetchStatus[tid] in {FtqWait, QuiescePending, IcacheAccessComplete}: return
-    if resteering[tid]: return
-    if icache_req_valid (demand already issued this cycle): return
-    if !ftq_peek_valid(tid) || ftq_peek_read_stall(tid): return
-    peek_line = cacheLineAlignPC(ftq_peek_start_pc)
-    if peek_line == cacheLineAlignPC(pc[tid]): return      // duplicate of current line
-    if peek_line < cacheLineAlignPC(pc[tid]): return       // peek behind
-    if hasPendingRequest(tid, peek_line): return
-    if icacheLinkedBuf.count >= max_outstanding - 1: return // reserve demand slot
-    txn_id = allocate(tid, peek_line)
-    icache_req_valid = 1; icache_req_vaddr = peek_line; icache_req_txn_id = txn_id
-    // The peek advances via the same-cycle 3-action at the FTQ-pop sites
-    // (each pop pairs with a peek-advance), NOT here — bounding the peek at
-    // most ONE FT ahead of the head.
+requestNextFetchTarget(tid, presentation):
+    if same-cycle squash raised the re-arm: return      // the queue this presentation came from
+                                                        // is about to be destroyed; asking now
+                                                        // would append an orphan AHEAD of the
+                                                        // real successor
+    if reArmPending:                                    // a STANDING request, D9.2
+        peek_reset = 1                                  // seat the cursor on the head
+        reArmPending = 0                                // (it stands until a head exists)
+        return
+    if !presentation.namesAnEntry: return               // empty queue, or cursor PARKED
+    if fetchStatus in {QuiescePending, TrapPending}: return
+    if resteering: return
+    if icache_req_valid_this_cycle: return              // one request slot
+    if freeListEmpty: return                            // the ONLY capacity bound (D14 (c))
+    window = alignToFetchWindow(presentation.start_pc)  // the START's window, not end_pc - 1
+    txn_id = allocate(window, stamp(presentation))      // the entry names its target (D9.1)
+    if txn_id == 0: return
+    icache_req = {valid, window, txn_id}
+    peek_advance = 1                                    // CONSUME — same cycle as the allocation
+                                                        // and the request, or neither (D15)
 ```
 
-**Read-stall coupling (StorageManager 2nd peek port):** the SM's 1st read port (`pop_front`) may not advance the head PAST the peek. When the peek is positioned on the same entry as the head and no peek-advance is pending, the SM asserts an INTERNAL read-stall and the 1st port's `rdy` DEASSERTS (head is read but not advanced). When a peek-advance IS pending the same cycle, the **same-cycle 3-action** advances BOTH heads and deasserts the stall. See Frontend_Block_Spec §2.2 and ADR 0017.
+**Coupling to the pop: none, by design.** The storage manager's head port (`pop_front`) does not consult the
+request cursor. It used to refuse a pop whose entry was the cursor's position, assert an internal read-stall,
+deassert `rdy`, and then clear the buffered pop anyway — a refused pop is a **lost** pop, which is the deadlock
+ADR-0052 D6a measured. The whole read-stall surface is deleted (`_next_read_stall`, `get_read_stall`,
+`ftq_peek_read_stall`, `pt_ftq_peek_read_stall`) and `pop_front.rdy()` is now only a buffer-capacity test. What
+remains is one directional rule: **a pop that takes the entry the cursor sits on moves the cursor to the new
+head** — the popped node's forward link becomes the free-list pointer, so a cursor left there would walk into it.
 
-**Dequeue coupling:** every FTQ-pop site (FT exhausted / control-miss) pairs the pop with a peek-advance so the SM performs the 3-action and never drops a pop.
+**Re-seat is idempotent per thread.** Both the FTQ (on squash/reset) and Fetch (after a path destroyed the
+prefetch buffer) can ask for the cursor to be seated on the head in the same cycle, and the buffer for that action
+is one deep. They ask for the same value, so the duplicate is dropped rather than stacked.
+
+**Dequeue coupling:** none. No pop site raises the cursor, and no consumption raises a pop (§2.6).
+
+**The pairing is now a number, not an inference** (ADR-0052 D15's pairing law): `peek_consumes == pdb_allocs ==
+icache_requests`, `allocs − fills − discarded − pdb_live == 0`, and `ab_fills == pair_pop_releases`, all reading
+**0/eq on all six measured programs**. Its stated limit matters: these counters count **acts**, not placement —
+moving the pop from the fill back to consumption would leave every residual at 0, so where the pop belongs is a
+reading of the case table (§2.6), not something the counters settle.
 
 ### 3.11 SMT Fetch Policy
 
@@ -973,9 +1180,9 @@ issuePeekIcacheRequest(tid):
 
 **Output data:** Selected `tid` for fetch.
 
-**Eligibility:** Thread must be in `Running`, `IcacheAccessComplete`, `Idle`, `FtqWait`, `Squashing`, or `TrapPending`.
+**Eligibility:** Thread must be in `Running`, `IcacheAccessComplete`, `Idle`, `Squashing`, or `TrapPending`. (`FtqWait` is deleted, §6.1 — it is gone from this list, and the reason it was on the list is served by `Idle` being eligible instead.)
 
-> **Eligibility notes (10aeb168):** `Squashing` and `FtqWait` are eligible so the thread is ticked and can take the transient-exit transitions (Squashing→Running/FtqWait, FtqWait→Running) — excluding them causes permanent deadlock. `TrapPending` is eligible so the per-thread fetch is ticked and can take the Priority-3a `TrapPending → Running/FtqWait` transition once the trap clears (see §3.8 and §6.3); otherwise `rv64ui-p-sd` deadlocks with the thread stuck in `TrapPending`.
+> **Eligibility notes (10aeb168, restated 2026-10-19):** `Squashing` is eligible so the thread is ticked and can take its transient exit (Squashing→Running, Priority 6) — excluding it causes permanent deadlock. `TrapPending` is eligible so the per-thread fetch is ticked and can take the Priority-3a `TrapPending → Running` transition once the trap clears (see §3.8 and §6.3); otherwise `rv64ui-p-sd` deadlocks with the thread stuck in `TrapPending`. `FtqWait`'s old eligibility existed for the same reason — a parked thread has to be ticked to notice the queue is non-empty — and that job is now `Idle`'s: an `Idle` thread is ticked and moves to `Running` when the request cursor presents an entry (§6.3).
 
 **`fetchWidth` is a total per-cycle budget** shared across all threads. When `numFetchingThreads > 1`, sum of instructions across all selected threads must not exceed `fetchWidth`.
 
@@ -993,11 +1200,11 @@ issuePeekIcacheRequest(tid):
 
 **Trigger:** `stalls_drain[tid]` from CPU (same-cycle, no pipeline register).
 
-**Action:** `stalls[tid].drain = true`, `fetchStatus[tid] = Blocked`.
+**Action:** `stalls[tid].drain = true`, `fetchStatus[tid] = Idle`. (`Blocked` was removed from the FSM — a drain stall goes to `Idle` and Priority 8 returns it to `Running` on a presentation, §3.8, §6.2.)
 
 **Release:** `stalls_drain[tid]` deasserted by CPU.
 
-**Drain sanity:** `isDrained()` checks: all fetchQueue per-thread lists empty, all threads Idle or Blocked with drain set, no `fault_pending_valid[tid]`, no `interruptPending`, `icacheLinkedBuf` all entries Free.
+**Drain sanity:** `isDrained()` checks: all fetchQueue per-thread lists empty, all threads `Idle` (or in a drain stall with drain set), no `fault_pending_valid[tid]`, no `interruptPending`, `icacheLinkedBuf` all entries Free.
 
 ---
 
@@ -1008,7 +1215,8 @@ issuePeekIcacheRequest(tid):
 | Stage                                  | Cycles | Function                                                                                                                                                                                                                                                                                       |
 | -------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **F0: PC Select + Buffer Check**       | 1      | Select thread with `hasEnoughData(tid)` (SMT policy). Compute `fetchAddr` from `pc[tid] + fetchOffset[tid]`. Check `fetchBufValid[tid][active]` and PC match. If miss or partial line needing shadow, issue I-cache request                                                                    |
-| **F1: Pre-Decode + Build + PC Update** | 1      | Extract instruction bytes from `fetchBuf[tid][active]` at `fetchOffset`, merge with shadow if spanning line boundary, pre-decode (size/type), create DynInst, push to `fetchQueue`, compare pre-decode with FTQ entry prediction (combinational). Swap double-buffer on line boundary crossing |
+| **F1: Pre-Decode + Build + PC Update** | 1      | Extract instruction bytes from `AB0` at `fetchOffset` (continuing into `AB1` when the instruction's key is the staged target's `end_pc` — the straddle), pre-decode (size/type), create DynInst, push to `fetchQueue`, compare pre-decode with the **staged target's** prediction (combinational). No buffer swap and no merge: slot motion is the end-of-cycle protocol's (§2.6) |
+| **F2: Slot motion (end of tick)** | 1 (same cycle) | The two-slot assembly protocol: shift `AB1→AB0`, **fill** `AB0` or `AB1` (at most one, and the fill is the only pop), then `V and C → E`. Runs whether or not F1 did anything (§2.6, §4.2) |
 
 ### 4.2 Per-Cycle Phase Ordering
 
@@ -1019,27 +1227,37 @@ Cycle N (tick):
     - Update fetchStatus[tid]
     - Process drain stall (same-cycle from Commit)
   Phase 2: I-Cache Response Processing
-    - Process all arrived I-cache responses (reorder, stale check)
-    - Populate shadow fetchBuf when next-in-order response available
+    - Process arrived responses; each marks the entry its txn_id names and nothing else
     - IcacheAccessComplete → Running transition
-  Phase 3: Fetch Execution (fetch)
-    - FTQ head read / range check
-    - Inner instruction extraction loop (F0–F1)
-  Phase 4: FTQ-Peek I-Cache Request (issuePeekIcacheRequest)
-    - Issue the next-FT-line I-cache request from the FTQ peek (demand XOR peek;
-      the linear prefetch pipelineIcacheAccesses was deleted by ADR 0017)
-  Phase 5: Output Drain
+  Phase 3: Fetch Execution (the walk)
+    - Settle `AB0`: does the staged target serve the assembly PC? (§3.1 — a predicate;
+      it fills nothing and reads no FTQ head)
+    - Inner instruction extraction loop over `AB0`, continuing into `AB1` for the straddle
+  Phase 4: The Requester (`_request_next_ft`) — §3.10
+    - One request for the cursor's presentation; allocate + request + consume in one cycle
+  Phase 5: The two-slot assembly protocol (`_service_stages`) — §2.6
+    - Runs UNCONDITIONALLY, whether or not the walk did anything: shift / fill `AB0` / fill
+      `AB1`, at most one fill, and the fill is the only pop in the front end
+  Phase 6: Output Drain
     - Drain fetchQueue → toDecode (up to decodeWidth)
     - Round-robin across active, non-stalled threads
 ```
+
+The order of phases 4 and 5 is the built order and it matters to the reading, not to the
+correctness: running the protocol **before** the requester (so a fill frees a name before any act asks
+whether the ledger covers it) made `median` halt at 47,925 with a PC-stream identical to canonical and was
+superseded the same day, because the name test itself was the defect — the reorder only changed which entry
+the false match found (ADR-0052 D14, "one reordering that bought nothing"). Under D15 there is no name test
+left to reorder around.
 
 ### 4.3 I-Cache Access Latency
 
 | Event                | Latency           | Notes                                                                          |
 | -------------------- | ----------------- | ------------------------------------------------------------------------------ |
-| I-cache hit (L1I)    | 2–3 cycles        | Request → response (ITLB + cache access handled by I-cache)                    |
-| I-cache miss         | Variable (10–40+) | Fetch continues with other cache lines; reorder buffer holds pending responses |
-| Multiple outstanding | Pipelined         | 1 request/cycle/thread; responses arrive out-of-order, reordered by `txn_id`   |
+| I-cache hit (L1I)    | 2–3 cycles        | Request → response; translation is the external memory system's (§1.5)          |
+| I-cache miss         | Variable (10–40+) | Other fetch targets proceed from the ledger; the entry for a missing window simply stays `Allocated` until its response lands |
+| Multiple outstanding | Pipelined         | 1 request/cycle/thread; responses arrive out-of-order and are matched by `txn_id`, which is the entry index (§2.6) |
+| A miss in hand        | —                 | An unfilled head is a **wait for the fill**, not a wait state: the walk writes no status that cycle, and the request port is not vetoed thread-wide because of it (§3.10, §6.2) |
 
 ### 4.4 Backward Bus Signal Delays
 
@@ -1064,12 +1282,18 @@ Cycle N+2: Fetch: Running → resumes from corrected PC
 **Fetch-originated redirect (bacResteer):**
 
 ```
-Cycle N:   Fetch: popHead() failure or PC out of range
-           bacResteer() → bac_resteer_req_valid, ftq_invalidate
-Cycle N+1: BAC: squashBpuHistories() + ftq.squash()
+Cycle N:   Fetch: pre-decode disagrees with the staged target's prediction (§3.4)
+           bacResteer(pc, tid, bb_idx) — no ftq_invalidate, no pop, no clear
+           (the ledger is discarded and the cursor re-armed in the same act, §2.6)
+Cycle N+1: BAC: BPU squash at the named row + ftq.squash()
            BAC asserts bac_resteer_ack (single-cycle registered pulse)
 Cycle N+2: BAC resumes generateFetchTargets() from corrected PC
 ```
+
+There is no "popHead() failure" entry to this timeline any more: the pop is unconditional and its response was
+deleted (FTQ §1.4, ADR-0052 D13 ruling 5). The other historical entry, the PC-below-range arm, now **waits**
+instead of resteering (delta §2.5) — it duplicated a squash already in flight and had no causing instruction to
+name.
 
 **Squash-to-resume latency:** 2 cycles minimum (1 cycle squash processing + 1 cycle state transition to `Running`).
 
@@ -1082,14 +1306,24 @@ Cycle N+2: BAC resumes generateFetchTargets() from corrected PC
 ```
 BAC.generateFetchTargets() → predict() → FTQ.insert()
     ↓
-FTQ.head → Fetch.readHead() → curFT
+the request cursor PRESENTS that entry to the requester (§3.10) — Fetch reads no head
     ↓
-Fetch: I-cache request (vaddr, txn_id) → I-cache response → icacheLinkedBuf → shadow fetchBuf
+requester: allocate a ledger entry, STAMP it with this target, one I-cache request
+for the target's window, and consume the presentation — all in the same cycle (D15)
     ↓
-Fetch: Pre-decode from active fetchBuf (merge with shadow at line boundary) → buildInst() → fetchQueue
+I-cache response → marks its own entry only (D9.1)
+    ↓
+_service_stages: THE FILL moves bytes + stamp into AB0 or AB1 and pops the pair
+    ↓
+walk: settle AB0 against the assembly PC → pre-decode from the staged window
+(into AB1 for a straddle) → buildInst() → fetchQueue
     ↓
 Fetch: Drain fetchQueue → fetch_to_decode → Decode
 ```
+
+The three arrows that used to read "FTQ.head → Fetch.readHead() → curFT", "→ shadow fetchBuf" and
+"pre-decode from active fetchBuf (merge with shadow at line boundary)" are the deleted head copy (§1.1), the
+deleted order-blind delivery write (§2.6) and the deleted merge register (§3.3).
 
 ### 5.2 I-Cache Miss Flow
 
@@ -1098,13 +1332,20 @@ Fetch: Drain fetchQueue → fetch_to_decode → Decode
 > **Update (ADR o3_core 0003, 2026-07-23):** The wording "performed entirely by the external I-cache" is stale. ITLB translation and I-cache miss handling are performed by the **external memory system** (pyo3_cpu_cl.py), not an I-Cache sub-component inside FrontendCL — FrontendCL does not instantiate ICacheCL. Fetch's `icache_req`/`icache_resp` are aliased directly to O3CoreCL's external I-side interface. The signal names and the VA-only request / response semantics remain correct per ADR o3_core 0002 and are unchanged; only the *who handles translation* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
 
 ```
-Fetch detects buffer miss (active fetchBuf invalid or PC mismatch)
-    → issue I-cache request (vaddr, txn_id) via icacheLinkedBuf.allocate()
-    → select other thread with hasEnoughData() — this thread stalls
-    → I-cache response arrives (out-of-order, matched by txn_id)
-    → bypass: write directly to shadow fetchBuf if head entry
-    → swap active/shadow → IcacheAccessComplete → Running → instruction extraction resumes
+the walk finds AB0 does not serve the PC
+    → it STALLS: no status is written, no request is raised, no state is entered (§3.1)
+    → the requester keeps asking for later targets, because a request is bounded only by
+      a free ledger slot — never by an outstanding transaction (§3.10, ADR-0052 D14 (c))
+    → another thread may be selected this cycle (§3.11)
+    → the response arrives (out-of-order, matched by txn_id = the entry index)
+    → it marks its own entry; if that entry is the ledger head, its arrival sets
+      IcacheAccessComplete, and the end-of-cycle FILL moves bytes+stamp into a slot
+      and pops the pair (§2.6)
+    → next cycle the walk settles the stage and extracts
 ```
+
+There is no "bypass: write directly to shadow fetchBuf" step and no "swap active/shadow" step — both deleted
+(§2.6, §2.1).
 
 ### 5.3 Mispredict Recovery Flow
 
@@ -1121,10 +1362,13 @@ Commit detects mispredict
 
 ```
 Fetch extracts instruction -> pre-decode (is_branch, is_call, is_return, is_uncond, branch_type)
-    -> read prediction from FTQ entry (pred_taken, pred_target)
-    -> compare pre-decode with prediction
-    Non-branch + pred_taken:  control miss -> pt_bac_resteer_req_valid, pt_ftq_pop_req, pt_ftq_clear_head_history
-    Match:                    continue normally (BAC auto-cleanup on popHead())
+    -> read the prediction from the STAGED target's FT stamp (pred_taken, pred_target)
+    -> compare pre-decode with the prediction
+    Non-branch + pred_taken:  control miss -> pt_bac_resteer_req_valid/_pc/_bb_idx,
+                              AB0 marked used, ledger discarded + cursor re-armed
+                              (no pop, no clear, no wait state — §3.4)
+    Match:                    continue normally; there is nothing to clean up, because the
+                              target was released when its stage was FILLED (§2.6)
     Mismatch:                 bacResteer(correct_target, tid) -> BAC handles all BPU state internally
 ```
 
@@ -1145,99 +1389,98 @@ I-cache response with fault != 0
 
 ## 6. Control FSM States, Transitions and Actions
 
-### 6.1 Per-Thread Fetch FSM (9 States)
+### 6.1 Per-Thread Fetch FSM
 
 ```
-                        +-----------+
-                        |   Idle    |<------------------+
-                        +-----+-----+                   |
-                              | thread activated        |
-                              v                         |
-          +-------------------+-------------------+     |
-          |                   |                   |     |
-     +----v----+    +---------v--------+    +-----v-------+
-     | Running  |--->|IcacheAccessComplete|  | Squashing   |<-------+
-     +----+----+    +---------+--------+    +-----+-------+        |
-          |                   |                   |                 |
-          | buffer miss       | data ready        | squash done     |
-          | (no pending)      | (next cycle)      |                 |
-          +-------> ?         v                   |                 |
-          |         |    +----+----+               |                 |
-          |         |    | Running |<--------------+                 |
-          |         |    +---------+                                 |
-          |                                                     |
-          +---->+--------+                                      |
-                | Blocked |<-------------------------------------+
-                +---+----+
-                    |
-                +---v--------+
-                | FtqWait    |
-                +------------+
-                    |
-                +---v--------+    squash
-                | NoGoodAddr |-----------+
-                +------------+           |
-                +---v--------+           |
-                |QuiescePending|---------+
-                +------------+     squash
-                +---v--------+
-                |TrapPending |---------+
-                +------------+         |
-                                       |
-                       +---------------+
+    +---------------------+
+    | Initial             |
+    +---------------------+
+         | clearStates(tid)
+         v
+    +---------+   buffer miss / no staged target   +------------------+
+    | Running |----------------------------------->| (no transition:  |
+    +---------+                                    |  the cycle writes |
+      ^   |                                        |  NO status at all |
+      |   | commit/decode squash                   +------------------+
+      |   v                                              ^  |
+      | +-----------+                                    |  | wake / clearStates
+      | |Squashing  |---next cycle---+                   |  |
+      | +-----------+                |                   |  v
+      |     ^                        v               +-------+
+      |     +---- Running <------- Idle ------------| Idle  |
+      |         ^                    ^   presentation at the +-------+
+      |         |                    |   request cursor (§3.11)  ^
+      |         | no drain stall     |                           |
+      |         |                    +--- drain stall ------------+
+      |         |                                                (Idle)
+      |    IcacheAccessComplete (transient, resolves to Running
+      |    at the next edge; the walk falls through and extracts)
+      |
+      +--- QuiescePending / TrapPending exit on their own clear
 ```
 
-> **Note:** `ItlbWait`, `IcacheWaitResponse`, and `IcacheWaitRetry` states are removed. ITLB and I-cache miss handling are external to the Fetch block. Fetch issues I-cache requests and consumes responses via the reorder buffer mechanism (Section 2.6). `IcacheAccessComplete` is the only I-cache-related state — a transient state indicating data is available.
+> **States removed, and why (ADR-0052 D9.4 ruling (1), deleted again by D13/D14):**
+>
+> | Removed | What it did | What replaced it |
+> |---|---|---|
+> | `FtqWait` (11) | Parked the thread when it could not proceed against the FTQ head, so the request port could not re-ask the target whose pair pop was still in flight | **Nothing — no state was ever needed.** A cycle that cannot assemble simply does not assemble and **writes no status**; the refusal lives at the request port (§3.10), keyed by the presentation, not by a thread-wide veto. A thread-wide veto was actively costly: it closed the port on the one cycle the prefetch had, at one FT consumed and one request slot per cycle. The in-flight window it guarded disappeared when the pop moved **to** the fill (D13 ruling 3): there is no cycle in which Fetch names a target it has already freed |
+> | `Blocked` (3) | Drain stall | `Idle` (a drain stall now parks the thread in `Idle`, and Priority 8 wakes it on a presentation) |
+> | `ItlbWait` (7), `IcacheWaitResponse` (8), `IcacheWaitRetry` (9) | ITLB / I-cache miss waits | Nothing: translation and miss handling are outside this block (§1.5). A missing response is an `Allocated` ledger entry and a stalled cycle, not a state (§2.6) |
+
+> **Note:** `IcacheAccessComplete` is the only I-cache-related state — a transient meaning *a fetch target's bytes were
+> delivered into the head's slot*: an arrived response marks its own entry, and only the ledger head's arrival can
+> reach the stages (ADR-0052 D9.1, §2.6). It resolves to `Running` at the next edge and the walk falls through to
+> extraction in the same cycle.
 
 ### 6.2 State Descriptions
 
 | State                  | Encoding | Description                                                                                                                      |
 | ---------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `Running`              | 0        | Normal fetch. Instructions extracted from fetch buffer, pushed to fetchQueue. May issue I-cache requests for missing cache lines |
-| `Idle`                 | 1        | No work. Transitions to `Running` on activation                                                                                  |
-| `Squashing`            | 2        | Being squashed/redirected. FetchQueue flushed, decoder reset. Transitions to `Running`/`FtqWait` next cycle                      |
-| `Blocked`              | 3        | Drain stall from Commit. No fetchQueue drain                                                                                     |
-| `TrapPending`          | 5        | Fault pending. Stalls until Commit handles or squash redirects                                                                   |
+| `Running`              | 0        | Normal fetch. Instructions extracted from `AB0` (continuing into `AB1` for a straddle), pushed to fetchQueue. Issues no request of its own (§3.10 is the only requester) |
+| `Idle`                 | 1        | No work. Transitions to `Running` when the **request cursor presents an entry** (§3.11) or on activation. Also where a drain stall leaves a thread (replaces the deleted `Blocked`) |
+| `Squashing`            | 2        | Being squashed/redirected. FetchQueue flushed, decoder reset, **both slots forced to `E`**, ledger discarded, cursor re-armed (§3.8). Transitions to `Running` next cycle |
+| `TrapPending`          | 5        | Fault pending. Stalls until Commit handles it or a squash redirects                                                               |
 | `QuiescePending`       | 6        | Quiesce instruction detected. Woken by `wakeFromQuiesce(tid)`                                                                    |
-| `IcacheAccessComplete` | 10       | Transient: I-cache data available for the next-in-order cache line. Resolves to `Running` at next cycle boundary                 |
-| `FtqWait`              | 11       | Waiting for FTQ entry (decoupled mode). Transitions to `Running` when FTQ non-empty                                              |
-| `NoGoodAddr`           | 12       | Translated address outside physical memory. Stalls until squash                                                                  |
+| `IcacheAccessComplete` | 10       | Transient: a fetch target's bytes were DELIVERED — its entry was at the head of the ledger and could be moved into a stage (ADR-0052 D9.1). A response that only marks a non-head entry does not reach this state. Resolves to `Running` at the next cycle boundary |
+| `NoGoodAddr`           | 12       | Translated address outside physical memory. Stalls until squash                                                                   |
+| ~~`FtqWait`~~          | — (11)   | **DELETED (ADR-0052 D9.4 ruling (1), final at D13/D14).** See §6.1's table: a cycle that cannot proceed writes no status, and the refusal it existed to express moved to the request port, where it is keyed per presentation and not per thread |
+| ~~`Blocked`~~          | — (3)    | **Removed earlier:** a drain stall goes to `Idle`                                                                                  |
 
 ### 6.3 State Transition Table
 
 | Current State          | Condition                                                   | Next State             | Action                                                                                    |
 | ---------------------- | ----------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------- |
-| `Running`              | I-cache buffer miss, no pending request for this line       | `Running`              | Issue I-cache request (vaddr, txn_id); continue fetching from other available cache lines |
-| `Running`              | I-cache buffer miss, pending request exists                 | `Running`              | Wait for response; continue fetching from other available cache lines                     |
-| `Running`              | I-cache response with fault                                 | `TrapPending`          | Create fault-carrying NOP DynInst                                                         |
-| `Running`              | Commit squash                                               | `Squashing`            | `doSquash()`                                                                              |
-| `Running`              | Decode squash                                               | `Squashing`            | `doSquash()`                                                                              |
-| `Running`              | Drain stall                                                 | `Blocked`              | `checkStall()` returns true                                                               |
-| `Running`              | Quiesce instruction                                         | `QuiescePending`       | Halt fetch                                                                                |
-| `IcacheAccessComplete` | Next cycle boundary                                         | `Running`              | Single-phase FSM: registered transition                                                   |
-| `Squashing`            | Next cycle, no squash/block                                 | `Running` or `FtqWait` | `FtqWait` if FTQ empty                                                                    |
-| `Blocked`              | Drain stall released                                        | `Running` or `FtqWait` | `FtqWait` if FTQ empty                                                                    |
-| `FtqWait`              | FTQ non-empty                                               | `Running`              | `ftq_empty[tid]=0`                                                                        |
-| `TrapPending`          | Commit squash                                               | `Squashing`            | New squash overrides                                                                      |
-| `TrapPending`          | `trap_pending` cleared && not drain (Priority 3a, 10aeb168) | `Running` or `FtqWait` | `FtqWait` if FTQ empty; requires the thread to be fetch-eligible (§3.11) so it is ticked  |
-| `QuiescePending`       | `wakeFromQuiesce(tid)`                                      | `Running`              | Per-thread wake                                                                           |
-| `NoGoodAddr`           | Squash arrives                                              | `Squashing`            | New PC redirect                                                                           |
-| `Idle`                 | Thread activated                                            | `Running`              | Via `clearStates(tid)`                                                                    |
-| Any                    | `bc_trap_pending[tid]`                                      | `TrapPending`          | If not in wait state                                                                      |
+| `Running`              | `AB0` is `E`, or its stamp does not serve the PC             | `Running` (unchanged)  | **Nothing.** The cycle ends with no status write and no request from this side (§3.1); the end-of-cycle protocol may still fill (§2.6) |
+| `Running`              | Requester granted a presentation                             | `Running`              | One I-cache request raised by §3.10 — never by the walk                                    |
+| `Running`              | Ledger head's response arrives                              | `IcacheAccessComplete` | Marks its own entry; the head's arrival is what can wake the walk                          |
+| `Running`              | Response with fault                                         | `TrapPending`          | Create a fault-carrying DynInst (deferred if the queue is full, §3.9)                      |
+| `Running`              | Commit / decode squash                                       | `Squashing`            | `doSquash()`                                                                               |
+| `Running`              | Drain stall                                                 | `Idle`                 | (deleted `Blocked` arm)                                                                    |
+| `Running`              | Quiesce instruction                                         | `QuiescePending`       | Halt fetch; §3.10 also refuses to request while quiescing/trap-pending                      |
+| `IcacheAccessComplete` | Next cycle boundary                                         | `Running`              | Single-phase FSM: registered transition; falls through to extraction                        |
+| `Squashing`            | Next cycle, no new squash                                   | `Running`              | Priority 6, read against the **committed** status so the transient survives one edge; clears `delayedCommit`. The v1 alternative "`FtqWait` if FTQ empty" is deleted (§6.1) |
+| `Idle`                 | The request cursor presents an entry                          | `Running`              | **Replaces both v1 arms** "…or `FtqWait` if the FTQ is empty" and "`FtqWait` && FTQ non-empty → `Running`" (§3.8, ADR-0052 D13 ruling 2) |
+| `TrapPending`          | Commit squash                                               | `Squashing`            | New squash overrides (R1)                                                                  |
+| `TrapPending`          | `trap_pending` cleared && not a live `Squashing` transient (Priority 3a) | `Running` | Requires the thread to be fetch-eligible (§3.11) so it is ticked. **No "`FtqWait` if FTQ empty" alternative** |
+| `QuiescePending`       | `wakeFromQuiesce(tid)`                                      | `Running`              | Per-thread wake                                                                            |
+| `NoGoodAddr`           | Squash arrives                                              | `Squashing`            | New PC redirect                                                                            |
+| `Idle`                 | `clearStates(tid)`                                          | `Running`              | Thread activation                                                                          |
+| Any                    | `bc_trap_pending[tid]`                                      | `TrapPending`          | Deferred while a `Squashing`+`delayedCommit` transient is live (R1-EXT)                     |
 
 ### 6.4 Global Status
 
 | Status     | Condition                                                                                 |
 | ---------- | ----------------------------------------------------------------------------------------- |
-| `Active`   | Any thread in `Running`, `Squashing`, `IcacheAccessComplete`, `FtqWait`, or `TrapPending` |
-| `Inactive` | All threads in `Idle`, `Blocked`, `NoGoodAddr`, or `QuiescePending`                       |
+| `Active`   | Any thread in `Running`, `Squashing`, `IcacheAccessComplete` or `TrapPending`              |
+| `Inactive` | All threads in `Idle`, `NoGoodAddr` or `QuiescePending`                                    |
 
-> **10aeb168:** `FtqWait` and `TrapPending` were added to the `Active` list (and  
-> removed from `Inactive`) so a thread in either state is ticked and can take  
-> its exit transition — mirroring the eligibility change in §3.11. A thread  
-> parked in `TrapPending` after the faulting NOP flows to Commit must still be  
-> ticked so the Priority-3a transition can fire once `trap_pending` clears;  
-> otherwise the thread is never restored and the core deadlocks.
+> **10aeb168:** `TrapPending` was added to the `Active` list (and removed from `Inactive`) so a thread in it is
+> ticked and can take its exit transition — mirroring the eligibility change in §3.11. A thread parked in
+> `TrapPending` after the faulting NOP flows to Commit must still be ticked so the Priority-3a transition can fire
+> once `trap_pending` clears; otherwise the thread is never restored and the core deadlocks. **`FtqWait` no longer
+> appears on either list**: the state is deleted (§6.1), and the reason it was on the list — that a parked thread
+> must be ticked to observe the queue becoming non-empty — is answered instead by the `Idle → Running` arm on the
+> cursor's presentation, since an un-ticked `Idle` thread could never see one.
 
 ### 6.5 Reset and Initialization
 
@@ -1246,11 +1489,12 @@ I-cache response with fault != 0
 | `fetchStatus[tid]`         | `Idle`                   |
 | `pc[tid]`                  | `cpu->pcState(tid)`      |
 | `fetchOffset[tid]`         | 0                        |
-| `fetchBufPC[tid][0..1]`    | 0                        |
-| `fetchBufValid[tid][0..1]` | false                    |
-| `fetchBufActive[tid]`      | 0                        |
-| `fetchBufMergeValid[tid]`  | false                    |
-| `fetchBufMergeLen[tid]`    | 0                        |
+| `fetchBufPC[0..1]`           | 0                        |
+| `fetchBufValid[0..1]`        | false (`AB0 = AB1 = E`)  |
+| `abUsed[0..1]`               | false — `C` is combinational and is cleared at the top of every tick (§2.1) |
+| ~~`fetchBufActive[tid]`~~    | — **deleted field** (ADR-0052 D14 rule 1); there is no index to reset |
+| ~~`fetchBufMergeValid[tid]`~~, ~~`fetchBufMergeLen[tid]`~~ | — **deleted fields** (ADR-0052 C1/D9.4) |
+| `pc[tid]` reset value        | the redirect / start address handed to `doSquash` / `clearStates` |
 | `macroop[tid]`             | NULL                     |
 | `delayedCommit[tid]`       | false                    |
 | `stalls[tid].decode`       | false                    |

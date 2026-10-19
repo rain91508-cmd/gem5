@@ -29,7 +29,11 @@
   — `row.ckpt.ghr` — never the live register. This is what makes the corrective
   train (BPU v2 §3.4-1) reproduce the corrected branch's own lookup image.
 - **FT exit and BB termination.** `is_exit = pc + inst_size >= end_pc`
-  identifies the instruction at the FT's exclusive end.
+  identifies the instruction at the FT's exclusive end. `end_pc` is `l2b + 2` for
+  a member-bearing FT (§0.2(2)) and the window edge for a fall-through FT — and
+  **the window edge is not necessarily an instruction boundary**, so the two tests
+  can select an instruction that *crosses* it; §0.2(6) rules which FT owns such an
+  instruction and §0.2(5) which FT reads the row that contains it.
   **`ftq_is_branch` means "this FT ends the BB"**, NOT "this FT contains a
   branch": an FT whose members are all predicted not-taken *is* its BB's ending
   FT and terminates the BB at the aligned window edge (§3.3). Whether the exit
@@ -38,8 +42,17 @@
   **No end-of-BB bit exists** (see §0.1 requirement 3).
 - **k_cnt** — **not an interface field; a BPU-derived local.** The BPU computes
   it from the BB row's bitmap at the corrective (BPU v2 §3.4-2):
-  `ft_off = (pc − row.ft_wbase) >> 1` (guarded: 0 when
-  `align_down(pc, FT_SIZE) ≠ row.ft_wbase`), then
+  `ft_off = (l2b − row.ft_wbase) >> 1` — the **key**, not the start, because
+  §0.2(1) makes the bitmap's bit position the key slot, and a start-derived index
+  is one slot low for every 32-bit branch and two slots low for a 32-bit branch
+  that straddles its window. `l2b = pc + sz − 2` is formed from the resolve's own
+  `pc`/`inst_size`, so nothing new is carried. Guarded: 0 when
+  `align_down(l2b, FT_SIZE) ≠ row.ft_wbase`, which for a BTB-resident member of
+  the row is unreachable and for a straddling branch **holds only by accident on
+  the start form** — `pc` is in the previous window there, so the start-derived
+  guard fires and returns 0, and the value happens to match because the straddler
+  is its BB's only member (§0.2(8)). Deriving from the key makes the agreement
+  structural instead of lucky, then
   `k_cnt = popcount(row.ft_bitmap[0 : ft_off])`. Width
   `ceil(log2(cfg_ft_max_branches + 1))` = **5 bits** at the default cap of 16.
   BAC neither computes nor carries it; the definition lives here only so the
@@ -94,6 +107,17 @@ freed is exactly the exception.
 
 ## 0.2 The last-2-byte addressing convention (normative; user ruling 2026-09-22)
 
+**This section is the base of how BAC works. Any change to the identifier, to the slot a record
+occupies, to the FT membership law or to the Fetch/Decode carry that follows from them requires
+the user's audit — it is not a local parameter of the BTB, the counter table or the fetch
+geometry, and it may not be amended as a side effect of a package that touches one of them.**
+The FT-boundary consequences of that ruling — an FT may begin on an instruction's tail, the
+two-fetch carry, and the cost of a straddling branch — are ruled 2026-10-09 and stated as
+**(5)–(8)** below. The audit that found the nine contradicting statements they replaced is
+`../superpowers/plans/2026-10-09-plan-set-last2byte-keying.md` §2, the ruling's authority is
+ADR-0051, and `test_spec_last2byte_keying.py` scans this file plus its two dependents so a
+start-slot formulation cannot re-enter silently.
+
 **The BTB is indexed, tagged, allocated and installed at the branch's LAST
 2-byte address, not its start.** One rule, stated once, consumed everywhere:
 
@@ -110,7 +134,8 @@ l2b(pc, inst_size) = (pc + sz - 1) & ~1        # sz = 4 if inst_size else 2
    (branch **start**) is **superseded** — it is off by one slot for a 32-bit
    branch and for a 16-bit branch on a 4-byte boundary.
    *Start recovery* (only needed where a consumer wants the start, which after
-   this ruling is **nowhere in the frontend**): `pc = l2b − (sz − 2)`, i.e.
+   this ruling is **nowhere in BAC** — see (6): Decode does recover it, from the
+   instruction bytes and never from a BTB field): `pc = l2b − (sz − 2)`, i.e.
    `l2b` for 16-bit and `l2b − 2` for 32-bit.
 2. **An FT's `end_pc` is the record's exclusive end, computed uniformly as
    `window_base + 2*offset + 2`,** for every branch class and both sizes. This
@@ -127,6 +152,62 @@ l2b(pc, inst_size) = (pc + sz - 1) & ~1        # sz = 4 if inst_size else 2
    record's `offset`** (`ft_bitmap` / `ftq_slots_valid`, §1.1). With (1) the
    bit position is the **last-2-byte** slot. Leading members below an offset
    push 0 (invariant I-B) unchanged.
+5. **An FT is a fetch range for raw bytes, and its members are exactly the
+   records whose `l2b` falls in that range**: `l2b ∈ [start_pc, window_base +
+   FT_SIZE)`. The range and the row's slot space are the same 16 slots, which is
+   what makes **one** window read name the complete member set. There is no
+   exception for a branch whose bytes leave the window, because the branch is not
+   in the window that reads it — see (6).
+6. **A window edge is not necessarily an instruction boundary, so an FT may
+   begin on an instruction's tail bytes.** (2) makes every *terminal* end
+   (`l2b + 2`) a boundary, but a fall-through FT ends at the window edge, and a
+   32-bit instruction starting in the window's last slot runs past it. **BAC
+   neither knows nor needs this** — it emits byte ranges, and the address the
+   following pipeline assigns to an instruction is outside its scope. The
+   obligation belongs to Fetch/Decode, and since ADR-0052 D9.4/D14 Fetch performs
+   it **in the predecessor's cycle**: the head half is in `AB0` and the tail half in
+   `AB1`, both are read in one assembly step, and nothing is held across the
+   boundary — the half-instruction register this clause used to assign to Fetch is
+   deleted with the FT carry. Fetch assigns the instruction's **start**
+   as `fd_inst_pc` from those bytes (never from a BTB field — this is where an
+   earlier reading of (1) was wrong: start recovery *is* needed, in Decode, not in
+   BAC), and attaches the **key-owning FT's** `bb_idx` so the resolve names the
+   row that predicted the branch. The two FTs share that index by §1.3 (a
+   member-free FT carries the index the BPU returned), so the duty is precisely
+   *not to re-derive it from the FT that fetched the head*. **One part of the duty is not yet met**: the ordinary walk
+   compares a taken prediction against the instruction it actually predecoded and
+   resteers when they disagree, and the crossing-instruction path does not, so a BTB
+   false hit on a straddling terminal would be followed uncorrected (ADR-0052 D15's
+   recorded open defect; task #108). Unexercised in every workload measured so far
+   (`fetch_resteer_to_bac` = 0 on all six programs), which is why stream identity
+   against the older tree does not exonerate it.
+7. **The cost is one FT, and it is stated rather than discovered.** A 32-bit
+   *branch* in a window's last slot is fetched by two FTs and predicted by the
+   second, whose whole byte range is its 2-byte tail: +1 FTQ entry, +1 predict
+   access, +1 read of a row its successor reads again. **The fourth cost this
+   clause used to state — "predecode cannot emit that branch until the next FT's
+   bytes arrive" — is gone (ADR-0052 D9.4/D14): the branch is emitted in the
+   predecessor's cycle from the look-ahead stage, and it waits for DATA, never for a
+   queue position. Measured on this tree: `straddle_emitted` 624 (`memcpy`), 322
+   (`rv64uc-p-rvc`), 55 (`median`), of which `straddle_waited` 24 / 21 / 34 — the
+   honest residue. Static population of the class
+   across the 395 `riscv-tests` dumps: 73 conditional branches whose `l2b` leaves
+   their own window, 16 dumps containing at least one, 3 in `memcpy` — one of them
+   inside its byte-copy inner loop.
+8. **What the convention does *not* change: the row's member vectors.** Invariant
+   I-A ("BB = its leading member-free FTs + exactly one ending FT", BPU §2.1) is a
+   consequence of **termination**, not of placement — an FT holding any
+   BTB-resident member ends its BB even when every member is predicted not-taken
+   (§0) — so a BB never has members in two FTs, BPU §3.1 step 6 keeps writing
+   `ft_bitmap` / `sat_bitmap` by full-vector overwrite, and a straddling branch is
+   simply slot 0 of the FT that ends its BB, with `k_cnt = 0`.
+
+**Superseded by (6)** (2026-10-09): the `FTQ_Fetch_Decode_CL_v2_Delta_Spec.md` §5.2
+ruling that "the instruction crossing the FT's aligned end boundary is *that* FT's
+ending instruction". Its **`>=` form of `is_exit` is kept** — it is still what
+releases the BB row for a terminal-less FT — but the *attribution* moves to the FT
+holding the key, per (5)/(6). The two disagreed only for the straddling case, and
+only the newer ruling can say which FT owns it.
 
 **Why this matters for requirement 4 (the BB boundary).** BAC has no
 instruction-byte access, so it cannot itself decide where a branch ends. Under
@@ -156,8 +237,8 @@ consumes. Any change to slot consumption is a separate spec decision.
 | `ftq_is_branch`    | 1                     | **This FT ends the BB** (≥1 member; an all-NT member set still ends the BB at the window edge). Attach derives mark ① from it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `ftq_branch_taken` | 1                     | Terminal predicted taken                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `ftq_bb_idx`       | BBRowIdxWidth         | The BB row idx from `predict_ft` (shared across the BB's FTs; never a per-FT value)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `ftq_slots_valid`  | 16 bits               | **Member bitmap at 2B granularity of the window**, indexed **absolutely**: bit *i* = a BTB-resident member starts at byte offset `2i` from `window_base`. **This is bit-for-bit the same encoding as the BPU row's `ft_bitmap` (BPU v2 §2.1) — one representation for the whole frontend, no conversion.** Member `i` of the prediction request sets bit `records[i].offset`, where `offset = (pc − window_base) >> 1 ∈ 0..15`; **this is NOT the FT-relative index `i`** (`records[]` is FT-relative 0..count−1). BAC pre-filters bits below `start_pc` (A-1). Leading members are not-taken direct conds by construction → per-slot type/pred redundant; terminal facts are the FT-level fields above. Absolute indexing is **required**, not merely convenient: the row bitmap's prefix popcount (BPU v2 §3.4-2) must be absolute for an over-cap split, where two FTs share one window and each row must mark only its own members |
-| `ftq_slot_size`    | 32 bits (2 bits × 16) | Per-slot instruction size for the set bits of `ftq_slots_valid`: field *i* = `0` (2 bytes) or `1` (4 bytes), BPU v2 §1.2's one convention. An **array of per-slot fields**, so it is *not* the flat 16-bit mask — it is the one place where a per-slot field survives, because `inst_size` cannot be implied by the presence bit                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `ftq_slots_valid`  | 16 bits               | **Member bitmap at 2B granularity of the window**, indexed **absolutely**: bit *i* = a BTB-resident member's **LAST-2-BYTE address** is at byte offset `2i` from `window_base` (§0.2(1)) — so the member's *start* is `2i` for a 16-bit branch and `2i − 2` for a 32-bit one, and a bit can name a member whose first two bytes were fetched by the previous FT (§0.2(6)). **This is bit-for-bit the same encoding as the BPU row's `ft_bitmap` (BPU v2 §2.1) — one representation for the whole frontend, no conversion.** Member `i` of the prediction request sets bit `records[i].offset`, where `offset = (l2b − window_base) >> 1 ∈ 0..15`; **this is NOT the FT-relative index `i`** (`records[]` is FT-relative 0..count−1). BAC pre-filters bits whose **key** is below `start_pc` (A-1, §0.2(5)). Leading members are not-taken direct conds by construction → per-slot type/pred redundant; terminal facts are the FT-level fields above. Absolute indexing is **required**, not merely convenient: the row bitmap's prefix popcount (BPU v2 §3.4-2) must be absolute for an over-cap split, where two FTs share one window and each row must mark only its own members |
+| ~~`ftq_slot_size`~~ | — | **DELETED by ADR-0051's OQ-2 ruling (2026-10-09).** The field existed because `inst_size` cannot be implied by a presence bit, and it died for the reason §0.2 gives: after §0.2(2) no range endpoint reads a size, after §0.2(1) no key does, and Fetch's attach takes the length from its own pre-decode of the instruction (delta §2.1). The audit that settled it is blunt — the payload was carried by four files and read by none.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 
 Notes: `bpu_history_valid` implicit 1 at insert (as v1). Non-branch FTs carry
@@ -440,7 +521,12 @@ if ftq_full[tid]:                  # ENTRY TEST: no FT this cycle
     status ← FTQFull; return       #   (v1 §3.3 P9 equivalent; P7 re-arms)
 wbase = align_down(bacPC, FT_SIZE)
 resp  = btb_window_req(bacPC, tid)
-recs  = [r ∈ resp.records | wbase + r.offset ≥ bacPC]     # start filter
+recs  = [r ∈ resp.records | wbase + 2*r.offset ≥ bacPC]   # KEY filter (§0.2(5)): the slot
+                                                           #   address IS the key, so this
+                                                           #   reads "key ≥ start". Equality is
+                                                           #   a real member — the 32-bit branch
+                                                           #   whose head the previous FT fetched
+                                                           #   (§0.2(6)) — not an artifact.
 trunc = len(recs) > cfg_ft_max_branches
 recs  = recs[:cfg_ft_max_branches]                          # slice
 presp = predict_ft(start=bacPC, wbase, recs, len, tid)
@@ -451,11 +537,11 @@ if not presp.valid:                     # hist_full reject = TRUE backpressure
     return
 term = presp.terminal_idx
 if term ≥ 0:
-    end_pc = recs[term].pc + size(recs[term])              # exclusive
+    end_pc = wbase + 2*recs[term].offset + 2               # exclusive = l2b+2 (§0.2(2))
     next_pc = presp.pred_target
     is_branch, branch_taken = 1, 1
 else:
-    if trunc:      end_pc = recs[-1].pc + size(recs[-1])   # A-2
+    if trunc:      end_pc = wbase + 2*recs[-1].offset + 2  # A-2, same key form
     elif len(recs):end_pc = wbase + FT_SIZE                # edge, all-NT
     else:          end_pc = wbase + FT_SIZE                # branch-less
     next_pc = end_pc
@@ -641,9 +727,13 @@ modeled in the transition table as "Running + predict reject → Running
 
 ## 7. Assumed decisions (grill-reversible, localized)
 
-- **A-1** BAC pre-filters slots below `start_pc`; attach = pure index. Slots are
+- **A-1** BAC pre-filters slots below `start_pc` **by key** (`l2b >= start_pc`,
+  §0.2(5)); attach = pure index. Slots are
   **absolute window indices**, not FT-relative (§1.1) — required by the row
-  bitmap's prefix popcount.
+  bitmap's prefix popcount. The equality case is not an artifact: it is the branch
+  whose bytes straddle into this window, and it **is** a member of this FT
+  (§0.2(6)) — under the superseded start-slot reading the same equality was a
+  false member and had to be filtered away.
 - **A-2** over-cap truncated FT ends at last included member's exclusive end;
   plain edge FT ends at the window edge. **DEAD at the default**
   (`cfg_ft_max_branches = 16 = FT_SIZE/minInstSize` ⇒ `len(recs) ≤ cap` always,
@@ -669,7 +759,7 @@ modeled in the transition table as "Running + predict reject → Running
 | type-2/PlaceholderOnly + retry buffer + `get_last_valid_bb_idx`                  | deleted                                                                                                                                                                            |
 | `ftq_get_by_bb_idx`, `update_predecode`                                          | deleted (dead)                                                                                                                                                                     |
 | `bc_commit_end_of_bb` (FT-exit)                                                  | **no counterpart** — no end-of-BB bit exists (§0.1-3)                                                                                                                              |
-| FT entry `{start,end,pred_target,is_branch,branch_taken,bb_idx}`                 | + `window_base`, `slots_valid` (16-bit member bitmap, **same encoding as the BPU's `ft_bitmap`**) + `slot_size` (2 bits × 16); `bb_idx` = BB row                                   |
+| FT entry `{start,end,pred_target,is_branch,branch_taken,bb_idx}`                 | + `window_base`, `slots_valid` (16-bit member bitmap, **same encoding as the BPU's `ft_bitmap`**); `bb_idx` = BB row                                   |
 | ≤1 branch/FT, FT end = `start+32` unaligned or branch end                        | ≤16 members/FT; ending FT: terminal exclusive end; edge FT: aligned window edge                                                                                                    |
 | `k_cnt` carried on the decode/commit squash bundles                              | **deleted** — BPU derives it from the row bitmap (§0)                                                                                                                              |
 | type-0 anchor = BAC's `_last_valid_bb_idx` / FTQ head                            | the squash's **flush point** (BPU v2 §1.4) — never the live in-flight row                                                                                                          |
@@ -680,7 +770,7 @@ modeled in the transition table as "Running + predict reject → Running
 
 | Parameter                      | Default          | Description                                                                                                                                                                                                                                                           |
 | ------------------------------ | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `FT_SIZE`                      | 32               | Window = max FT bytes; single source of truth shared (asserted equal) with BPU_v2; replaces v1 `fetchTargetWidth`                                                                                                                                                     |
+| `FT_SIZE`                      | `next_pow2(MaxWidth*4)` → 32 | **Derived (ADR-0052 D7), not a literal.** Window = max FT bytes, from the dispatch width; shared with BPU_v2 and replaces v1 `fetchTargetWidth`. The only geometry raise is `FT_SIZE <= cfg_cache_blk_size` (a window never exceeds a cache line), and `cfg_cache_blk_size` is NOT a Fetch concept any more — the cache line stopped being a front-end unit (delta §2.1a) | `minInstSize`                                                                                                                                                     |
 | `minInstSize`                  | 2                | RVC granularity (16-bit); slot count = FT_SIZE/2 = 16                                                                                                                                                                                                                 |
 | `cfg_ft_max_branches`          | **16**           | Slice cap = `FT_SIZE/minInstSize` (all FT slots may be NT members) = max corrective shift. No 4-bit `k_cnt` field exists; the BPU-derived local is **5 bits** = `ceil(log2(cap+1))`. At this default `len(recs) ≤ cap` always, so A-2's over-cap split is unreachable |
 | `maxFTPerCycle`                | 1                | Asserted (v1 CL kept ≤1 too)                                                                                                                                                                                                                                          |

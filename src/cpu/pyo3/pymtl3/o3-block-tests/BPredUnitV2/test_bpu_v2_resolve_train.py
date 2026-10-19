@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import pytest  # noqa: E402
 from o3.interfaces.bpu_cpred_ifc_v2 import SLOT_FOLD_MASK  # noqa: E402
 from o3.interfaces.types import BranchType  # noqa: E402
-from test_bpu_v2_btb_install import correct, one_member_bb  # noqa: E402
+from test_bpu_v2_btb_install import correct, key_slot, one_member_bb  # noqa: E402
 from test_bpred_unit_v2_cl import (  # noqa: E402
     INST_SHIFT,
     ckpt_ghr_of,
@@ -87,6 +87,22 @@ def seed(dut, key, ghr, value):
 
 def read(dut, key, ghr):
     return dut.cpred._state_counters[cidx(dut, key, ghr)]
+
+
+def member_bb(dut, pc=WBASE, target=0x9000, inst_size=1):
+    """A BB whose one member IS the branch these tests resolve.
+
+    ADR-0051 pairs them and the pairing is the fixture's whole job here:
+    `one_member_bb` places the record at an ABSOLUTE key slot, and under BAC
+    §0.2(1) that slot is the branch's last-2-byte key's slot — so it has to be
+    derived from the same `(pc, inst_size)` the resolve later names.  `rec_offset`
+    left at 0 while the resolve carries a 4-byte branch at `pc` describes the
+    SUPERSEDED start-keyed placement; the row then reports that branch as not a
+    member, and the residency-gated leg (a resident conditional resolving
+    NOT-taken) silently stops training. That is what this helper exists to prevent,
+    not to paper over.
+    """
+    return one_member_bb(dut, pc, target, rec_offset=key_slot(pc, inst_size))
 
 
 def resolve_only(
@@ -164,7 +180,7 @@ class TestCounterStrengthensOnCorrectResolutions:
         # Fresh BPU: the live GHR is 0, and the H0 image the row will carry is the
         # register as the predict finds it, so 0 is the index the predict reads.
         seed(bpu, key, 0, WEAK_TAKEN)
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
+        bb = member_bb(bpu).bb_idx
         h0 = ckpt_ghr_of(bpu, bb)
         assert read(bpu, key, h0) == WEAK_TAKEN, (
             "the row's own predict did not read the seeded cell — the test's "
@@ -190,7 +206,7 @@ class TestCounterStrengthensOnCorrectResolutions:
         as predicted weakens its counter instead of being silent."""
         key = last2byte_key(WBASE, 1)
         seed(bpu, key, 0, WEAK_NOT_TAKEN)
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
+        bb = member_bb(bpu).bb_idx
         h0 = ckpt_ghr_of(bpu, bb)
         assert read(bpu, key, h0) == WEAK_NOT_TAKEN
 
@@ -209,7 +225,7 @@ class TestTrainHasNoCheckpointSideEffect:
         the old arm flag. Once training moved to the resolve, either would have
         destroyed checkpoint state hundreds of cycles before the row retires.
         The observable symptom is the anchor row losing its H0."""
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
+        bb = member_bb(bpu).bb_idx
         h0 = ckpt_ghr_of(bpu, bb)
         assert h0 is not None
 
@@ -224,7 +240,7 @@ class TestTrainHasNoCheckpointSideEffect:
 
 class TestCensusIsNonVacuous:
     def test_the_census_counts_every_counter_write_the_arm_performs(self, bpu):
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
+        bb = member_bb(bpu).bb_idx
         assert census(bpu)[0] == 0, "census must start clean"
         for _ in range(5):
             resolve_only(bpu, bb, WBASE, 0x9000, taken=True)
@@ -240,7 +256,7 @@ class TestCensusIsNonVacuous:
         unconditional branch still resolves and still installs, but §0 note 7
         forces an always-taken class to 1 "regardless of what its counter says",
         so its counter is unreadable and must not be written."""
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
+        bb = member_bb(bpu).bb_idx
         resolve_only(
             bpu,
             bb,
@@ -259,14 +275,14 @@ class TestCensusIsNonVacuous:
         the hist StorageManager's data array directly, so without the range test
         an out-of-range anchor dies as `IndexError: list index out of range`
         inside a child block, naming no stage."""
-        one_member_bb(bpu, WBASE, 0x9000)
+        member_bb(bpu)
         with pytest.raises(AssertionError, match="not live or not reachable"):
             resolve_only(bpu, 31, WBASE, 0x9000, taken=True)
 
     def test_a_none_anchor_raises_rather_than_naming_row_zero(self, bpu):
         """`robhi_bb_idx` is Optional[int] and 0 is a LEGAL row index, so a
         `None` coerced to 0 would silently train against the wrong row's image."""
-        one_member_bb(bpu, WBASE, 0x9000)
+        member_bb(bpu)
         with pytest.raises(AssertionError, match="not live or not reachable"):
             resolve_only(bpu, None, WBASE, 0x9000, taken=True)
 
@@ -277,7 +293,7 @@ class TestTrainingPredicate:
     ):
         """Not in the BTB, resolves not-taken, allocates nothing -- nothing to
         train and nothing to repair."""
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
+        bb = member_bb(bpu).bb_idx
         miss_pc = WBASE + 16  # same window, NOT a member of the row
         key = last2byte_key(miss_pc, 1)
         h0 = ckpt_ghr_of(bpu, bb)
@@ -292,7 +308,7 @@ class TestTrainingPredicate:
     ):
         """The `arms` leg: the install asserts a taken direction, so an
         untrained counter would contradict the record being created."""
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
+        bb = member_bb(bpu).bb_idx
         miss_pc = WBASE + 16
         key = last2byte_key(miss_pc, 1)
         h0 = ckpt_ghr_of(bpu, bb)
@@ -307,7 +323,7 @@ class TestOneWriterPerOccurrence:
     def test_a_mispredict_produces_exactly_one_counter_write(self, bpu):
         """The resolve and its corrective share one message and the corrective
         no longer trains, so a doubled census means a second writer came back."""
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
+        bb = member_bb(bpu).bb_idx
         seed(bpu, last2byte_key(WBASE, 1), ckpt_ghr_of(bpu, bb), WEAK_NT)
 
         correct(bpu, bb, WBASE, 0x9000, True)
@@ -321,7 +337,7 @@ class TestOneWriterPerOccurrence:
         the census flat while still doing its repair work."""
         from o3.interfaces.bpu_squash_ifc import BPUSquashReq
 
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
+        bb = member_bb(bpu).bb_idx
         bpu.squash_req(
             BPUSquashReq(
                 bpu_squash_valid=True,

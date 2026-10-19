@@ -6,8 +6,985 @@
 
 ***
 
-Last updated: 2026-10-08 (**the armed gate was green on traffic that cannot reach the laws it was
-gating, and the new leg found a pre-existing crash in its first two programs.**). Measured from the
+Last updated: 2026-10-19 (**ADR-0052 D13/D14/D15 — the front end is AB-only, the fill is the only pop, and the
+request is decided by protocol. GATED, not yet merged; two open riders at the end.**)
+
+**What was ruled, in the order that binds.** D12 (the prefetch ledger gets a register) was **built, gated and
+then reverted**: it fixed `memcpy`/`ziccid` and livelocked `median`, and the instrument that said "the pop is
+lost at the edge" was itself wrong (a print in an `elif` re-reading an index it never reset: 2,005 → 0; a
+`PAIR-DIVERGE` sighting that did not reproduce). What D12 was really probing was a **copy** — D13 ruling 1
+deleted it: `FetchCL._state_ftq_head`, the FTQ's `_state_head_reg`/`_head_valid`/`_sram_read_pending`, the
+`ftq_to_fetch`/`ftq_from` delivery, §1.4's idempotent head re-push, ADR-0052 D11's clear-consumes-push,
+`PerThreadFetchCL._head_ft_stamp`/`_stage_names_head`, and `bpu_history_valid`/`clear_head_history`/`PopHeadResp`
+(the pop became unconditional, which also retires D6a's "a refused pop is a lost pop" hazard). Fetch now reads
+the queue only through the **peek cursor**, which has **three seat states** — NEVER-SEATED names the head,
+SEATED names its node, PARKED names nothing — because ruling 2's "only a clear un-seats the cursor" was false:
+an advance off the tail re-names a backed target and under fill-pop that is a second pop for one entry
+(`ziccid` 32 pops against 29 inserts, assert on an empty queue at c=1074). D13 ruling 3 moved the pop to the
+**fill**; `memcpy` then falsified that ruling's "(and the look-ahead `AB1`)" — a taken exit's successor can be
+a **one-granule** target (`memcpy` `0x8000277e` → `[0x80002780,0x80002782)`) that the straddle spends as a view,
+so its claim had no removing act, the queue filled to 8 re-forms and BAC stalled on `sm_is_full()`. D14 is the
+replacement law (user's own): stored state is only `E`/`V`, `C` is combinational "used by this cycle's
+assembly", abandonment counts as `C`, **at most one fill per cycle and the fill is the only pop** (mutually
+exclusive conditions — verified as a case table), the per-thread assembly PC is the arbiter, and the ledger
+checks against the FTQ only. `FtqWait` was deleted as a state in the same increment: its only load-bearing
+function was to veto the request port, so a thread-wide veto closed the port on the one cycle the prefetch had.
+D15 then removed the last signature test: coverage by `end_pc` matched a different live target sharing the
+boundary (the `median` stall) and was a false positive every time it fired (3/3 `add`, 12/12 `memcpy`, 53/53
+`median`), so `_icache_buf_names_ft` is deleted and the law is the handshake — allocate, request and consume
+the cursor in one cycle, or none of them. A per-thread insert serial was designed for this and **proved
+unnecessary by measurement** (presentations == distinct nodes on all three programs; the Step-5 pop-re-seat
+branch unreachable: 0 firings against 1,651/5,886/2,133 pops).
+
+**The pairing is now counted, not inferred** (`o3/perf_counters.py`, read through `get_perf()`): FTQ residual
+`inserts − pops − cleared − live`, Fetch residual `allocs − fills − discarded − live`, and
+`fill_pop_residual = fills − (pops + suppressed + dropped)` evaluated in `FrontEndCL.get_perf()` because the
+parent is the only component that sees both children. Plus `pc_below_stage` (D14's act-less row). All three
+residuals and `ftq_pops_dropped` read **0 on all six programs**, `peek_consumes == pdb_allocs ==
+icache_requests` exactly, and `ab_fills` equals the independent `pair_pop_releases` on all six
+(1652/962/972/4035/5885/28947). `pop_name_mismatch`, counted-but-never-gated under D13 at 87 on `median`, now
+reads **0 everywhere** — the order invariant has name-level corroboration it did not have. Falsification:
+deleting only the FTQ's `cleared` term moves the residual to 243 on `add` and fails the pin.
+
+| program | cycles (canonical → tree) | committed stream | inserts/pops/cleared | allocs/fills/discarded | residuals |
+|---|---|---|---|---|---|
+| `rv64ui-p-add` | 2455 → 2456 | IDENTICAL (857 lines) | 1902/1652/247 | 1844/1652/190 | 0, 0, 0 |
+| `rv64uc-p-rvc` | 1670 → 1699 | IDENTICAL (505) | 1433/962/468 | 1273/962/309 | 0, 0, 0 |
+| `rv64ud-p-structural` | 2024 → 2026 | IDENTICAL (277) | 1644/972/669 | 1440/972/466 | 0, 0, 0 |
+| `rv64uziccid-p-ziccid` | 7492 → 7491 | 18 fewer, **ruled a gate-criterion error** (both PASS/EXIT=1) | 6349/4035/2311 | 5300/4035/1263 | 0, 0, 0 |
+| `memcpy` | 37856 → 37793 | IDENTICAL (42,860) | 6756/5885/868 | 6366/5885/479 | 0, 0, 0 |
+| `median` | 48219 → **47,935 halts** | IDENTICAL (18,290) | 41052/28947/12102 | 35968/28947/7019 | 0, 0, 0 |
+
+Commands. Residual table: `PYO3_PYMTL3_COPY=$PWD/sa-d13-abonly-pymtl3 PYMTL3_DETERMINISTIC_SCHED=1
+PYMTL3_SCHED_PERM_SEED=1 PYMTL3_SEED=0 PYTHONHASHSEED=0 venv/bin/python _run_one_test_worker.py <elf>
+--max-cycles 120000` (read the `PERF` line; cycles on this harness are NOT comparable with
+`run_o3_trace.py`'s — #57). Streams: `tools/run_o3_trace.py <elf> --no-ifc-trace --no-line-trace --seed 1
+--max-cycles 120000`, canonical with `PYO3_PYMTL3_COPY` unset vs the copy, normalised by dropping `seq=`;
+artefacts `/tmp/d15pair/streams/`. `-p-` **204/204 PASS dark and 204/204 PASS armed**
+(`PATH=/home/chenpeng/gem5/venv/bin:$PATH [PYO3_L2=1] ./run_regression_status.sh 1800 20000 -j 8`; the first
+attempt with bare `python3` produced 204 bogus FAIL rows — `ModuleNotFoundError: No module named 'py'` — and is
+archived as `p_dark_INVALID_python3.txt`, not as a result). Block suites, one session per directory with
+`PYTHONDONTWRITEBYTECODE=1`: **ICache 63, BACV2 109, Decode 115, Commit 70, O3Control 45, Testbench 120 + 1
+xfail (5 new pairing pins), FTQ 151 (was 16 failed), FrontEnd 19 (was 5 failed)**; **Fetch 253 passed (was 71 failed / 191 passed), BPredUnitV2 561 + 1 xfail** — the whole set re-run after the strip and from INSIDE each directory (running a session from the parent breaks `import conftest` and shows up as 4 collection errors, not as real failures). Fetch's restatements: 9 tests deleted because their subject is a deleted surface (`test_fetch_v2_head_cache_squash.py` outright, the two carry-lifetime pins, the pop-refusal/clear pairing pins), 6 restated onto the current law, 2 added (the D12-revert anti-aliasing pin and the free-list/occupancy one); net 262 → 253, checked by name-diff so nothing silently vanished. FrontEnd's "no progress after the redirect" turned out to be a **stale fixture**, not a model defect: the fixture drove BAC's own port but never fired `FrontendV2.backward_ctrl`, so the correction sat unconsumed and the run sat in D14's act-less row (`D14STALL pc=0x1008`, c=7→24) — driving the parent bus, which is what `O3ControlCL` does every cycle, recovers it (evidence in the plan's qualification below).
+`cl_checker --fv-strict` on the four front-end files: **0 errors / 9 warnings** (canonical 0/0), the 9 all R32
+on the throwaway diagnostic calls the strip removes; two errors were fixed with the counters — R15
+(`pop_name_mismatch` written in `@update_once` → buffered and committed in `up_ftq`) and R20 (`pop_head`'s
+`rdy()` guarded only the tid while the method writes `end_pc` too; the pop is a one-slot buffer whose slot is
+BOTH fields). Both behaviour-neutral: `add` identical at 2453 with every counter unchanged and
+`fill_pop_residual` still 0, which is the direct test that the stricter `rdy()` refuses no legitimate pop.
+**Docs (I6).** ADR-0052 now ends at **D12 (built and reverted), D13, D14, D15** including the pairing law, its limit and its falsification; CONTEXT.md gained **Presentation**, **Prefetch cursor** (three seat states) and **Fill**, restated **Assemble stage**/**Ledger**/**FT stamp**/**Pair pop**, and marked **Head view** and **FT carry** retired; ADR-0051 gained the closure notice for its "one question remains" freshness block (D10 deleted the flush, D14 deleted the carry) and its governance clause now protects the crossing-instruction assembly instead of the carry; the block specs (FTQ, Fetch, delta §2.1/§2.2/§2.4, Frontend, ICache, BAC §0.2(6)/(7) and its derived `FT_SIZE` row) are restated. New pins: `o3-block-tests/Testbench/test_o3_core_v2.py::TestFetchTargetPairingLaw` (5) and the counter arm in
+`o3-block-tests/Fetch/test_fetch_v2_d14_two_slot_fill.py`.
+
+**The diagnostics strip, and a process error of mine recorded here because it produced a bogus number.**
+`o3/_abdiag.py` and `o3/_peekprobe.py` are deleted, and with them every instrument they served: 41 + 20
+diagnostic call statements across `per_thread_fetch_cl.py`, `ftq_cl.py`, `fetch_cl.py`, `bac_v2_cl.py` and
+`storage_manager_cl.py` (AST-driven: a call is removed only when the whole statement is that call), the
+`D13*`/`D14*`/`PEEKHS`/`STRADDLE-*` printers, the `_d13_chain_str`/`_d14_stamp_str`/`_ab_wait_reason`/
+`_d13_sm_chain` helpers, and the `PYO3_D14_ORDER=serve` toggle whose ordering hypothesis ADR-0052 D15 already
+rejected — the order between the requester and the slot protocol is no longer a law, so the branch and its
+env read are gone. Two dead surfaces went with them because they *lied* rather than merely sat unused:
+`get_cache_line_valid()`/`get_cache_line_pc()` returned constants and three Fetch tests asserted those
+constants, and `_cache_line_alignPC` was an alias whose name claimed a cache line where the code aligns to the
+**window**; the tests now read `get_stage_valid/get_stage_pc(_AB0|_AB1)` and the caller uses
+`_align_to_buffer`. Six stale comments ("Double-buffered fetchBuf with merge register for line boundary
+spanning", in the class docstring and five more) are restated to the two-stage law. `cl_checker --fv-strict`
+now reports **No violations found** on all six changed model files (26 waivers) — and widening the sweep from
+four files to six exposed a real R17 the narrower gate had missed: `_next_peek_parked`, added by D13 ruling 2,
+was declared but never reset in the SM's `if s.reset:` arm; fixed beside `_next_peek_head` and shown inert by
+re-measurement (`add` 2453 unchanged, every residual 0). **My error:** I edited model files while a `-p-` run
+was in flight, and one worker read a half-written `per_thread_fetch_cl.py` — `rv64ui-p-sllw` reported
+`ERROR … IndentationError … line 584`, which was not a model result at all but my own race. The 203/1 row is
+discarded, not explained away; `204/204` below is a re-run on a frozen tree.
+
+**Two riders this record does not paper over.** (1) **D14's act-less row is not retired.** `pc_below_stage` is
+0 on six programs, but the FrontEnd restater reached it on demand: with a Case-2 redirect at `pc=0x1008` and a
+driver that ticks BAC's port without firing `FrontendV2.backward_ctrl`, BAC is never told, the queue fills 8/8,
+the cursor parks, both slots sit `V`-and-unused and `D14STALL` prints c=7→24. Driving the parent bus — what
+`O3ControlCL` does every cycle — recovers it. So recovery depends on a squash arriving (D14 rule 2's own
+warning), and the rescue that used to let the fixture pass unaided (Fetch's lower-bound arm popping the head and
+resteering BAC) was deliberately deleted. Nothing detects "the queue has nothing at or ahead of the PC". (2)
+**The straddle has no control-miss check.** `_complete_straddle` emits with `AB1`'s prediction and steers
+`_pending_pc` by `ab1.pred_target`, but never compares it against the predecoded instruction, while the ordinary
+walk does (`:1605-1618`). `is_branch` on a predict record means *a BTB record was hit*; `fd_inst_is_branch`
+comes from the bits — so a false hit on a straddling terminal is followed uncorrected. Unexercised here
+(`fetch_resteer_to_bac = 0` on all six), and stream identity proves only that canonical shares the hole, since
+straddles are frequent (624 `memcpy`, 322 `rvc`, 55 `median`). See plan §"Open defect", ADR-0052 D15, tasks #108
+(straddle check), #109 (`read_head` mixes a live chain view with a one-cycle-behind count), #110
+(`_pending_ftq_*` is now the stage-stamp latch and should say so).
+
+
+***
+
+**Prior: 2026-10-14 (D11 — the cached FTQ head was holding a fetch target the squash had already
+destroyed, and `pair_pop_stale_release` was the symptom.** One statement in `fetch_cl.py`'s
+`@update_ff`: a squash-triggered head clear also consumes the head push in flight.
+`pair_pop_stale_release` goes **memcpy 6 → 0, structural 37 → 0, ziccid 155 → 0, rvc 29 → 0,
+add 1 → 0** and the release accounting becomes exact for the first time — pop-requested equals
+pop-applied (memcpy 5,470/5,470, structural 485/485) instead of 5,505/5,499 and 548/511. Six
+committed streams byte-identical, `rv64uc-p-rvc` 12 cycles **faster**, `median` +35, `memcpy`
++2 inside the band; `-p-` 204/204 dark and armed; 3 new pins, two of them failing on a control
+with the line removed.** I also correct two things I wrote earlier today: that the residual
+count was "a note rather than a defect" (it was a defect), and that D11 explained `memcpy`'s 32
+stage-row disagreements (it explains 2 of them; the rest is genuine stage age, so the
+constraint it puts on the attribution leg stands).
+
+**D11 — the head view is a copy, and the redirect outranks the delivery (2026-10-14, merged).** Fetch does not
+read the FTQ every cycle; it assembles against `_state_ftq_head`, a cache the FTQ refills by pushing. Logging
+the whole path (push taken and the value it carried, the squash bit, the clear armed, the latched head at the
+pop — throwaway `sa-stalepop-pymtl3`) showed the race on `rv64ud-p-structural`:
+
+```
+cycle 8   FTQ pushes head end_pc=0x80000040      PT-SQUASH -> 0x80000050, clear armed
+cycle 9   FTQ squash applied: queue empty        the push still commits and re-seats 0x80000040
+cycle 10  UPPER-POP head=0x80000020..0x80000040  pc=0x80000050  ledger=0
+```
+
+The FTQ's push runs earlier in the cycle than Fetch's squash dispatch, so in the squash cycle the head already
+in flight is the head that cycle destroys; `fetch_cl.py`'s `@update_ff` applied the clear *before* the pending
+push — deliberately, so BAC's regenerated head could override the clear — and so the destroyed head won. The
+law is now the other way round, and the regeneration case is covered by the FTQ's own idempotent re-delivery
+(delta §1.4), which refills a dropped cache the next cycle. `pair_pop_stale_release` is now **0 on all 204
+`-p-` tests in both configurations** (grep of the full log: 204 × `pair_pop_stale_release=0`), where 189 of
+them used to read 1 — the counter's new label says `want 0`, and it holds. **Rejected and recorded**: suppressing the push in the cycle the
+FTQ's squash bit is set was built first and changed nothing (37 → 37, 155 → 155) — it is aimed one cycle late,
+because the bit appears the cycle *after* the offending push.
+
+| program | stale before → after | pair pops before → after | cycles (census) | cycles (trace) | stream |
+|---|---|---|---|---|---|
+| `memcpy` | 6 → **0** | 5,498 → 5,469 | 37,849 → 37,853 | 37,854 → 37,856 | identical (42,860) |
+| `median` | 6 → **0** | 12,328 → 11,997 | 48,181 → 48,216 | 48,184 → 48,219 | identical (18,290) |
+| `rv64ud-p-structural` | 37 → **0** | 511 → 485 | 2,020 → 2,021 | 2,023 → 2,024 | identical (277) |
+| `rv64uziccid-p-ziccid` | 155 → **0** | 1,570 → 1,556 | 7,489 → 7,489 | 7,492 → 7,492 | identical (1,920) |
+| `rv64uc-p-rvc` | 29 → **0** | 405 → 391 | 1,679 → **1,667** | 1,682 → 1,670 | identical (505) |
+| `rv64ui-p-add` | 1 → **0** | 751 → 750 | 2,452 → 2,452 | 2,455 → 2,455 | identical (857) |
+
+Commands are the ones recorded for D9.3c above (same harnesses, same pins; the legs print the module they
+loaded). `pair_pop_mismatch` and `stage_unstamped` stay 0 on all six and on all 204 `-p-` tests in both
+configurations. `perf_counters.py`'s label for the counter is restated to `want 0` — it previously described
+the pop as a legitimate consequence of the PC moving past a head, which was the pre-D11 reading.
+
+Pins: `pymtl3/o3-block-tests/Fetch/test_fetch_v2_head_cache_squash.py` (3 new) — push-and-clear-in-one-cycle
+empties the cache; a push with no clear still commits; a cleared cache is refilled by the next push. The first
+and third fail on `sa-headcache-neg-pymtl3` (the merged tree with the consuming line removed: 2 failed, 1
+passed), so neither a "fix" that drops every head nor one that never lets go of the destroyed one can pass.
+Post-merge canonical: Fetch 234, structural 485 pair pops / 0 unpaired.
+
+***
+
+Previous (2026-10-14): **ADR-0052 D9.3c — a stage is consumed by the fetch target its bytes were fetched
+for, laws 1+2, LANDED. This closes the class D10 left open: `pair_pop_stale_release` falls
+**memcpy 4,576 → 6** and **median 8,940 → 6**, pair pops rise **928 → 5,498** and **6,732 → 12,328**, all six
+committed streams byte-identical, `-p-` 204/204 dark **and** armed with `pair_pop_mismatch=0` and
+`stage_unstamped=0` on every test. Two things recorded as falsified rather than deleted: **(a) the (range, row)
+key** — keying the stage gate on the BB row as well as the range deadlocks the front end, because BAC re-forms
+a loop body under a fresh row over the *same range* every generation (`memcpy`: 907 FTQ pushes, 89 distinct
+ranges, one range 49 times); the row is a generation label, not half of an identity. **(b) my "orphan"** — the
+surviving entry at the FIFO head was not an orphan but the previous generation of the same target, and the
+residual 6/37/155 stale events are the stale-head pop taken one cycle across a squash, which closes
+arithmetically: pop-requested − pop-applied = the counter exactly**).
+
+**D9.3c — the stage gate (2026-10-14, merged).** Two laws in
+`pymtl3/o3/per_thread_fetch_cl.py`: `_stage_names_head` (a stage serves only when its stamp names the queue
+head, by `end_pc`) added to the pre-loop test, the swap and `_load_stage_from_head`; `_retire_stages_for` (a
+release retires the stage of the target it releases). The class they remove: a re-formed target's bytes were
+still in the active stage, the walk assembled the new target from them and released it, and no entry had ever
+been requested for it — the wait the gate introduces is what gives the requester the cycle in which to ask.
+
+| program | pair pops before → after | unpaired before → after | mismatch | cycles before → after | committed stream |
+|---|---|---|---|---|---|
+| `memcpy` | 928 → **5,498** | 4,576 → **6** | 0 → 0 | 37,854 → 37,854 (trace); 37,849 → 37,851 (census) | identical (42,860 lines) |
+| `median` | 6,732 → **12,328** | 8,940 → **6** | 0 → 0 | 48,056 → 48,184 (trace); 48,053 → 48,181 (census) | identical (18,290 lines) |
+| `rv64ud-p-structural` | — | — → **37** | 0 | 2,023 → 2,023 | identical (277 lines) |
+| `rv64uziccid-p-ziccid` | — | — → **155** | 0 | 7,493 → 7,492 | identical (1,920 lines) |
+| `rv64uc-p-rvc` | — | — → 29 | 0 | 1,682 → 1,682 | identical (505 lines) |
+| `rv64ui-p-add` | — | — → 1 | 0 | 2,455 → 2,455 | identical (857 lines) |
+
+Commands. Matched pair, each leg printing which module it loaded and whether the gate is in it (the check that
+was missing when a −40 and a +2 got attributed last time):
+
+```
+# census leg (mem_latency=0, pair-pop counters)
+env -u PYO3_PYMTL3_COPY PYMTL3_DETERMINISTIC_SCHED=1 PYMTL3_SCHED_PERM_SEED=1 PYMTL3_SEED=0 PYTHONHASHSEED=0 \
+  venv/bin/python /tmp/_ftpair.py riscv-tests/benchmarks/memcpy.riscv 120000
+PYO3_PYMTL3_COPY=$PWD/sa-stage-gate-pymtl3 <same env> venv/bin/python /tmp/_ftpair.py …
+# stream leg
+<same env> venv/bin/python tools/run_o3_trace.py riscv-tests/benchmarks/memcpy.riscv \
+  --no-ifc-trace --no-line-trace --seed 1 --max-cycles 120000 -o /tmp/ab14/can
+# regression
+PYO3_PYMTL3_COPY=$PWD/sa-stage-gate-pymtl3 PATH=$PWD/../../venv/bin:$PATH ./run_regression_status.sh   # and PYO3_L2=1
+```
+
+**Falsified: keying the stage on (range, row).** Built in the throwaway `sa-orphan-diag-pymtl3` behind
+`PYO3_STAGE_ROW_KEY=1` with an event ring over FTQ push / FTQ pop **applied** (`storage_manager_cl.py:803-834`)
+/ SM clear / every PDB allocate+free with its stamp. `memcpy` produced **no event of any kind from cycle 1012
+to the 20,003-cycle cutoff**, ledger `count=8 / free=0`, the FIFO head holding row 1 against a queue head on
+row 0. The reason is in the ring: BAC re-forms the loop body `0x80002724→0x80002740→0x80002742` under a new
+row on every generation — **907 FTQ pushes over 89 distinct ranges, one range pushed 49 times, that pair
+re-pushed six times across cycles 998-1011 carrying rows 6,1,5,3,4,7 with no squash between** — while the
+ledger's coverage test names a range, so the requester called the new generation "already asked for" and
+allocated nothing for it. The range keys the coverage test, the release's assertion, the gate and the retire
+alike; matching the retire by row instead of range changes nothing measurable (37,849 vs 37,851, identical
+counters), so there is one key. `bb_idx` has exactly one writer (`ftq_cl.py:286`, at entry construction), so
+no live FTQ entry is ever edited — "BAC pushed an FT and then modified it in place" is false.
+
+**The residual `stale` count: right mechanism, wrong verdict, now fixed.** I called it "not a 1:1 violation, a
+note on the pop's arm" because the pop it raises is dropped by an already-empty queue. The mechanism was right
+— a release taken against a head the walk latched one cycle before the squash cleared the queue — and the
+verdict was wrong: the latch is a cache, and a cache holding a destroyed fetch target is a defect whatever the
+queue does with the pop. **ADR-0052 D11** found why the latch was stale (`fetch_cl.py`'s head-cache commit
+order: the FTQ's push of the dying head and the squash's clear commit on the same edge, and the push won) and
+closed the counter to **0** on every program measured and every `-p-` test. The arithmetic that identified it
+also closed: `pop-requested − pop-applied` was memcpy 5,505−5,499=6, structural 548−511=37, ziccid
+1,725−1,570=155, and is now 5,470−5,470=0 and 485−485=0.
+
+Pins (`pymtl3/o3-block-tests/Fetch/test_fetch_v2_ft_stamped_pdb.py::TestStageIdentity`, 2 new), each proven to
+fail on exactly the tree that violates it and nowhere else:
+`test_a_stage_that_names_another_fetch_target_is_refused` fails on `sa-gateneg2-pymtl3` (1 failed, 230 passed),
+built from the merged tree by deleting the pre-loop gate arm and the retire call. `median` on that control runs
+48,223 against the merged tree's 48,184, so the arm is load-bearing on a program and not just in a fixture —
+but note what the control is: the swap gate and the stage-load gate stay in it, so it is a partial removal and
+its numbers are NOT the before/after pair. The cost is read only from the pinned pair in the table above.
+`test_a_re_formed_target_over_the_same_range_keeps_the_stage_usable` — the falsification pin, asserting the row
+is NOT in the key — fails on the row-keyed tree (`sa-orphan-diag-pymtl3`, `PYO3_STAGE_ROW_KEY=1`) and passes on
+the range-keyed one. Both throwaway trees are left on disk because the numbers above are cited from them.
+Suites on the merged canonical, one pytest session per directory: Fetch 231,
+ICache 63, FTQ 167, BACV2 109, FrontEnd 19, Decode 115, Commit 70, O3Control 45, Testbench 115+1 xfail,
+BPredUnitV2 561+1 xfail. `cl_checker --fv-strict` clean on `per_thread_fetch_cl.py` and `fetch_cl.py` (1
+waiver, unchanged). `-p-` 204/204 dark and armed on the merged tree. Post-merge canonical reproduces the
+merged counters exactly (memcpy 5,498/6, structural 511/37, ziccid 1,570/155, rvc 405/29, add 751/1) and
+`memcpy` census cycles 37,849 — the same code measuring 37,849 in canonical and 37,851 in the copy, which is
+the ±4 band stated in the plan.
+
+***
+
+Previous: **ADR-0052 D10 — two rulings, both taken from measurement, one of which kills an
+attribution I made last session. (1) The prefetch ledger is the ONLY coverage test: treating "a stage holds
+this window" as coverage was a coalescer, and it is what produced **157 pair-pop name mismatches across
+`-p-` and 661 on `median`** — now **0** everywhere, streams byte-identical. (2) ADR 0011's store-to-fetch
+flush is **deleted as over-specification**, together with the audit that shows its I-cache half never ran at
+all. Landed with them: D9.3's storage model — a prefetch entry is the byte store and lives until its
+*target* is released, `_load_stage_from_head` is a stage's only writer, `_release_head` is the pair pop. My
+own earlier claim that the flush caused the `pair_pop_stale_release` class is **refuted below**, and that
+class is now closed by D9.3c**).
+
+**Ruling 1 — coverage by name only (2026-10-13/14).** The requester asks for a fetch target when no live
+entry names it, and for nothing else. Deleting the stage clause is what the 1:1 model requires: an entry
+carries a stamp, not data. Counted by the pair-pop assertion (a throwaway instrument, `sa-d93-count-pymtl3`,
+merged as the `pair_pop_*` perf counters):
+
+| scope | with "a stage holds the window" as coverage | name-only ledger |
+|---|---|---|
+| `-p-` 204 tests (dark, then armed) | 157 name mismatches | **0** |
+| `median` | 661 (one event, repeated) | **0** |
+| committed streams | — | byte-identical between the two |
+
+The tempting repair — make the stage clause symmetric across both branches — was built and is wrong for the
+same reason: it folds D8's two-fetch-targets-in-one-window back into one entry.
+`test_a_stage_holding_the_windows_bytes_is_not_coverage` (new) **fails on a tree that restores the stage
+clause** and passes on canonical; `test_two_fetch_targets_naming_one_line_yield_two_requests` fails on the
+symmetric version.
+
+**Ruling 2 — the store-to-fetch flush removed (user directive, 2026-10-14).** ADR 0011 items 1 and 3 are
+withdrawn; item 2 (fence.i) is what remains and is delivered by the squash. Deleted end to end:
+`CommitInfo.icacheFlush` (+ its serializer), commit's `_batch_has_store` and `_next_bc_icache_flush` and the
+store-gated raise, `O3ControlCL`'s bus write, Fetch's `icache_flush` CallerIfcCL + `FLUSH_INVALIDATE_ALL`
+request + `"flush_fetch"` command + the per-cycle buffers, `PerThreadFetchCL.flush_fetch_buffers`, and the
+`icache_flush` alias on Frontend and O3Core. **Audit findings**:
+
+* The I-cache half **never ran in the configuration that executes the suite**. `o3_core_bare_metal_tb_cl.py:236-304`
+  replaces the I-cache: it intercepts `core.icache_req` and answers from `mem_read` — live memory, no tags.
+  `o3_core_cl.py` said of the flush port "the bare-metal testbench leaves it unwired (fetch guards the call)".
+  Proven, not read: an env-gated hit/miss/flush probe on `ICacheCL` printed **nothing** during a ziccid run —
+  the class is never instantiated.
+* So the front end's only instruction copies are the prefetch buffer and the two stages, and after this change
+  the only event that destroys them is a **squash** — which is exactly the shape `fence.i` takes
+  (serialize-after → `SquashAfterPending` → commit squash → BAC `_squash` → `ftq_squash(tid)` for every FT of
+  the thread, plus Fetch `do_squash` → stages cleared, `_icache_buf_squash()` empties the chain and marks
+  outstanding entries `Discarded`, cursor re-armed).
+* Evidence the ISA property still holds:
+
+| program | why it is the right witness | result |
+|---|---|---|
+| `rv64uziccid-p-ziccid` | Ziccid **eventuality**, no `fence.i` inside the spin loop; delivered by D8's per-target re-request against live memory | PASS, 7490 cycles, 107 stores committed |
+| `rv64ui-p-fence_i` | case 3 stores into `0x8000200c`, which lies in window `0x80002000` — the very window case 1 had already fetched and executed | PASS; commit trace retires the **modified** instructions: `0x80002004` writes `a3=444`, `0x8000200c` writes `a3=777`. Stale bytes would give 333 and 555 |
+
+* **A control that does not isolate what I wanted.** In a throwaway tree with `do_squash`'s two halves
+  separately gated off (`sa-fencei-audit-pymtl3`, `PYO3_KEEP_STAGES` / `PYO3_KEEP_PDB`), all four legs of
+  `rv64ui-p-fence_i`: stages survive → PASS 1955; chain survives → TIMEOUT @8000; both survive → TIMEOUT.
+  So the *chain* clear is load-bearing, but it breaks forward progress before it breaks freshness, and this
+  control therefore cannot separate the two. Stated as such rather than filed as proof.
+* **Refuted attribution, mine.** I recorded the `pair_pop_stale_release` class (memcpy 4,052 / median 7,259 /
+  ziccid 389) as caused by the store flush, estimated arithmetically from invalidation counts. Direct A/B on
+  one tree with one boolean (`PYO3_STORE_FLUSH=1|0`, throwaway `sa-no-store-flush-pymtl3`): the counter is
+  **unchanged** (fence_i 126 → 126, ziccid 389 → 389) while releases move (447 → 453, 1311 → 1358) because
+  the stores stopped destroying targets mid-run. The flush was not the cause; the cause of the 1:1 violation
+  is **open**.
+
+**Gate (all of it after the removals).** Block suites, one pytest session per directory:
+Fetch **229** (8 stale pins restated for the name-only ledger, +1 new pin, 1 pin deleted with its subject),
+ICache **63**, FTQ **167**, BACV2 **109**, FrontEnd **19**, Decode **115**, Commit **70**, O3Control **45**,
+Testbench **115 + 1 xfail** (its port-surface pin drops `icache_flush`).
+`-p-`: **204/204 PASS dark and 204/204 armed**, `pair_pop_mismatch=0` on all 408 rows (totals: dark
+releases 117,856 / stale 5,971; armed 114,438 / 5,881), `i1_violation=0` and `assertion_a_violation=0` on
+every row. `rv64ui-p-fence_i` armed 1961, `rv64uziccid-p-ziccid` armed 7751.
+`cl_checker --fv-strict` on the seven touched files: **3 errors / 4 warnings, the identical set** (commit's
+pre-existing R17 on `_next_bc_resolve` + two unwaivable R_FV02 walks) — one waiver marker disappeared with
+the deleted `ICacheFlushReq(` constructor.
+Committed streams vs `sa-d93-restore-pymtl3` (the pre-D9.3 tree, flush still live): **byte-identical on all
+five** — add 857 lines, rvc 505, ziccid 1,920, memcpy 42,860, median 18,290. Cycles vs that control:
+add 2455=2455, rvc 1682=1682, memcpy 37854 vs 37853 (inside the ±2 band), ziccid 7493 vs 7482, median 48056
+vs 47953. The latter two are the D9.3+D10 package, not the flush alone; the flush-only A/B was
+ziccid 7479 → 7490, fence_i 1955 → 1955/1959. **Counter-intuitive and recorded**: removing a destructive
+flush made ziccid *slower* by ~11 cycles, consistent with entries now occupying buffer slots until release.
+
+**First event of the stale class, traced (2026-10-14, throwaway `sa-stale-first-pymtl3`, `PYO3_STALE=1`).**
+Not a flush artifact and not an ordering defect: every recorded event has the same shape — **the ledger empty
+(`chain: []`, `count: 0`) and the released head far BEHIND the walk's PC.** `add` cyc 10: head
+`0x80000020→0x80000040`, pc `0x80000050`. `ziccid` cyc 59/124/165: the SAME head `0x80000200→0x80000220`
+while pc sits at `0x80020020` (its self-modifying `insn:`), three times, stages both invalid, no re-arm
+standing. `memcpy` cyc 142/180/215/439: head `0x80000140→0x80000160`, pc `0x80002566`. So a release site is
+firing against a latched `pt_ftq_end_pc` the walk left behind, over and over, and the post-loop
+`current_pc >= end_pc` test is the shape that fits (far-past PC, the same head every time, nothing consumed).
+The instrument is behavior-neutral: with `PYO3_STALE` unset the same tree reports the merged counters
+exactly (memcpy stale 4,576, median 8,940).
+
+**The ratio is the finding.** On the current tree `memcpy` counts **928 paired releases against 4,576
+releases on an empty ledger**, and `median` 6,732 against 8,940 (`add` 1, `rvc` 30, `ziccid` 390; these are
+the values now — the flush-era record of 4,052/7,259 was overtaken by D10). A release fires ~5.9× more often
+than the buffer can pair with one, while `pair_pop_mismatch=0` says the ones that do pair are all in the
+right order. So this is neither an ordering defect nor a stall: the queue is being asked to release targets
+the front end never held bytes for, repeatedly, against the same latched head. **That is the defect D9.3b
+removes by construction** — attribution and release reading the *stage's* stamp instead of the
+`tick_req.pt_ftq_*` latching, which is the plan's named legacy item ("the FTQ head cache + `pt_ftq_peek_*`
+as the stamp source"). Re-tuning the counter would be the wrong move: the class is evidence that the queue
+and the walk are not aligned.
+
+**ROOT CAUSE of the stale class, established from the emit trace (2026-10-14, `sa-stale-first-pymtl3`,
+`PYO3_STALE=1`, `memcpy` copy loop at `0x80002764`).** It is **not** the carry path and not an ordering
+defect: **a release fires for a fetch target whose bytes the walk goes on using, so the ledger is empty
+before the stage that names that target is finished.** The per-emit log (cyc, pc, size, key, active stage's
+window+stamp, other stage, latched head, ledger count):
+
+```
+1003 0x8000277a key 0x277c  AB=1 win 0x80002760 stamp_end 0x80002780  latch=(0x2764,0x2780)  bufcnt=2
+1003 RELEASE site=post-loop(:1765)  head(0x2764,0x2780) next=0x2780  bufcnt=2   -> frees the entry
+1005 0x8000277e key 0x2780  AB=0 win 0x80002780 stamp_end 0x80002782  latch=(0x2780,0x2782)  bufcnt=1
+1007 0x80002764 … 0x80002772  AB=1 win 0x80002760 stamp_end 0x80002780  latch=(0x2764,0x2780)  bufcnt=0  <==
+1008 0x80002776 0x8000277a  AB=1 (same stage, same stamp)  bufcnt=1
+1010 0x8000277e key 0x2780  AB=0 win 0x80002780 stamp_end 0x80002782  bufcnt=0
+1010 RELEASE site=stop-and-jump(:2525) head(0x2780,0x2782) next=0x2764  bufcnt=0  <== the stale event
+```
+
+Lines at 1007/1008 are the predecessor FT (`stamp_end 0x80002780`) **still being consumed with an empty
+ledger** — its entry was popped at 1003 by the post-loop test, which reads `tick_req.pt_ftq_end_pc`, the
+queue head *as latched for this cycle*, while the walk had not finished the bytes that head names. The
+release at 1010 then finds nothing to pair, and `pair_pop_stale_release` counts it. The 2,022/2,022 pairing
+of the post-loop and stop-and-jump sites on `memcpy` (and 6,878 on `median`) is that pattern, iteration
+after iteration.
+
+**That reading was wrong, and the histogram says so (same tree, same run, `memcpy`).** Counting at every
+release the triple *(stage's stamp end, latched head end, ledger empty)* and then adding row and window
+identity: of **5,505** releases, the stage and the queue **agree on the target in 5,499** — so the release is
+not firing against a stale latch. But grouped by row:
+
+| ledger | stage row vs head row | stage window vs head window | count |
+|---|---|---|---|
+| **empty** | **different row** | same window | **4,428** |
+| not empty | different row | same window | 512 |
+| not empty | same row | same window | 417 |
+| empty | same row | same window | 142 |
+| empty | different row | different window | 6 |
+
+**Corrected root cause: the stage outlives the fetch target it was loaded for, and a re-formed target at the
+same window is consumed out of it.** BAC re-forms the loop's branch as a **new BB row over the same range**
+each iteration; the active stage still holds that window and the stamp of the **previous** row; the walk
+executes the new target from those bytes, releases it, and the ledger has nothing to pop because no entry was
+ever allocated for the new row (the requester never had a cycle in which that head was both the head and
+unnamed — it enters, is served from the old stage, and leaves inside one tick). So the pair-pop `stale` class
+is a **stage-lifetime defect, not a release-identity defect**, and it is exactly the case the plan's ruling
+"stamp *the FT I hold*, never *the range I cover*" was written for — the range is not the identity when a
+re-form keeps the range and changes the row.
+
+**My attempted attribution step is therefore falsified as a step, and it is kept as evidence, not merged**
+(throwaway `sa-attrib-pymtl3`: release and redirect keyed to `AB0`'s stamp instead of the latch). It is
+stream-identical and cycle-identical on `add`/`rvc`/`memcpy`, and it **hangs `median`** (no halt by 120k, with
+`0x80002046/4a/4e` missing from the commit stream) and **deadlocks `ziccid`** on the BPU arena-saturation
+assert (512 cycles, ROB empty, no squash). Both are explained by the histogram above: pointing the release at
+a stage whose row is *older* than the head's releases a target the queue has already released, and the walk
+then stops making progress. Attribution cannot be re-pointed at the stage until the stage is *refused* when
+its row differs from the head's.
+
+**Next step, from the evidence**: gate a stage on **row identity**, not window identity — `_stage_holds_pc`
+and `_load_stage_from_head` currently compare the window, which is exactly the "range I cover" the ruling
+rejects — and clear the active stage at the release so a re-formed row cannot be served from bytes fetched
+for its predecessor. The 4,428 become a wait for a fresh entry (the 1:1 discipline), which will cost cycles on
+branch-dense loops and is the first number that must be measured after the change, not argued.
+
+**Commands.**
+
+```
+cd src/cpu/pyo3/pymtl3/o3-block-tests/<Dir> && /home/chenpeng/gem5/venv/bin/python -m pytest -q
+cd src/cpu/pyo3 && PATH=/home/chenpeng/gem5/venv/bin:$PATH ./run_regression_status.sh          # dark
+cd src/cpu/pyo3 && PYO3_L2=1 PATH=/home/chenpeng/gem5/venv/bin:$PATH ./run_regression_status.sh # armed
+cd src/cpu/pyo3 && ./_streams_ab.sh $PWD/sa-d93-restore-pymtl3     # 5-program stream + cycle A/B
+cd src/cpu/pyo3 && env PYMTL3_DETERMINISTIC_SCHED=1 PYMTL3_SEED=0 PYTHONHASHSEED=0 \
+  /home/chenpeng/gem5/venv/bin/python _run_one_test_worker.py rv64ui-p-fence_i --max-cycles 8000
+cd src/cpu/pyo3/pymtl3 && /home/chenpeng/gem5/venv/bin/python -m cl_checker --fv-strict \
+  o3/per_thread_fetch_cl.py o3/fetch_cl.py o3/commit_cl.py o3/o3_control_cl.py \
+  o3/frontend_cl.py o3/o3_core_cl.py o3/interfaces/backward_ctrl_ifc.py
+```
+
+Docs touched: ADR-0052 gains **D10**; ADR 0011 carries the partial-supersession notice with its original text
+preserved; `Fetch_Block_Spec` §3.10 (coverage by name, the step-over subsection, the port row, the ADR 0011
+blockquote), `FTQ_Block_Spec` port row, `ICache_Block_Spec` §3.8 (who drives the flush), delta spec §2.1 (the
+carry's lifetime, and the freshness question that closes with it), CONTEXT.md (**FT stamp**, **Pair pop**).
+Model comments in `per_thread_fetch_cl.py`, `storage_manager_cl.py`, `ftq_cl.py`, `per_thread_fetch_ifc.py`,
+`btb_v2_cl.py` corrected — five of them asserted the store flush was live.
+
+***
+
+Last updated: 2026-10-13 (**ADR-0052 D9.2 AMENDED — the positional order D9.3 pops on was instrumented
+*before* it was built on. It holds across `-p-` in both configurations, and it broke on `memcpy` ten times
+at one site. Fixed in the request path, where it was created; the measurement also voids two cycle claims I
+made mid-session, recorded below**).
+
+**The check D9.3 asked for, run first.** D9.3's first act is "pop positionally, compare against the name,
+count a mismatch", so before writing it I instrumented the order claim itself (throwaway tree
+`sa-d93-check-pymtl3`, `PYO3_D93_CHECK=1`, diagnostics never merged). The event that breaks the claim is
+precise: the requester has only two things it can ask for — the FTQ head (the oldest live target) and the
+cursor's target (forward of wherever it sits) — so **appending the head's target while the chain is
+non-empty** *is* an older target landing behind a younger one, not a proxy for one. Second check: walk the
+chain at every grant and count two live entries carrying one `end_pc`.
+
+| scope | head appended over a non-empty chain | two entries, one target |
+|---|---|---|
+| `-p-` 204 tests, dark | 0 on every row | 0 |
+| `-p-` 204 tests, armed | 0 on every row | 0 |
+| `rvc` / `ziccid` / `median` / `add` / `dhrystone` | 0 | 0 |
+| **`memcpy`** | **10** | 0 |
+
+All ten are one site, one shape: `head=(0x80002764→0x80002780)`, `pc=0x80002776`, the chain already holding
+the successor's entry `(stamp 0x80002782, window 0x80002780)`, and stage 0 holding the head's window
+`0x80002760` valid. The cursor had run ahead and fetched the successor; the head's entry was then delivered,
+**which frees it**; and the cursor came back to name the head. The ledger — "does a live entry carry this
+name?" — answered *never asked for* about a target the front end already holds. D9.2's head rule guards
+against exactly that with a second clause ("and no stage holds its window"); the cursor rule had only the
+first, and the head branch's guard means the cursor branch runs *only* when the head is covered.
+
+**The fix is positional, not about bytes.** The cursor passes over a target that is the head's target, the
+way it passes over one an entry names. The alternative — extend the stage clause so both askers use one
+coverage test — was built first and is **wrong**: it silences D8's two-fetch-targets-in-one-window, whose
+second entry is wanted because an entry carries a *stamp*, not data. `test_two_fetch_targets_naming_one_line_yield_two_requests`
+failed on that version and passes on this one.
+
+| program | before | after | stream |
+|---|---|---|---|
+| `memcpy` | 37853 (copy) / 37851 (canonical), 10 violations | 37853 / **37851**, **0** | byte-identical |
+| `rv64uc-p-rvc` | 1682, 0 | 1682, 0 | byte-identical |
+| `rv64uziccid-p-ziccid` | 7482, 0 | 7482, 0 | byte-identical |
+| `median` | 48098, 0 | **47953** (−145), 0 | byte-identical |
+
+Matched pair: one tree, one env boolean (`PYO3_D93_FIX` unset / `=1`), diagnostics identical on both legs.
+Gate after the change: `-p-` **204/204 dark AND armed**, `i1_violation=0`, `assertion_a_violation=0`,
+`ziccid` armed 7670; Fetch **229** (+1 pin
+`test_a_cursor_pointing_back_never_appends_behind_a_younger_target`, and
+`test_the_head_is_not_asked_for_twice_while_its_bytes_are_in_hand` strengthened to assert the step-over, not
+merely the absence of a request) — **both pins fail on a tree differing solely by this clause**;
+`cl_checker --fv-strict` clean on `per_thread_fetch_cl.py`.
+
+**Two claims of mine from earlier today are withdrawn, both from the same bug.** I first read the
+*stage-clause* version's `median −40` as its gain and `memcpy +2` as a tree artifact, because the flag was
+parsed as `bool(os.environ.get("PYO3_D93_FIX"))` and `"0"` is a truthy string — the off leg ran the fixed
+law, so the A/B compared the fix with itself. Rebuilt as a real pair, `median`'s gain is −145 (ordering
+rule) and `memcpy` is unchanged. What does survive the re-check: identical code produces 37851 in canonical
+and 37853 in a byte-identical copy, `memcpy` only, reproducibly — so **cycle deltas under ~10 cycles on that
+program are not attributable even with the schedule pinned**, which puts this ADR's earlier ±1/±2/+9
+figures (D9.1's "+2 is the price of ordered delivery", D9.2's "−6 on memcpy", "+9 on rvc") inside the noise
+band rather than on the ledger as costs. Stream equality remains the load-bearing gate, and it holds.
+
+**D9.3 builds on this.** The residual way to append out of order is the head branch itself: the head's entry
+delivered, then *both* stages overwritten while its target is still unconsumed. Not observed anywhere in the
+above; and the pair pop removes it by construction, because an entry would then be freed when its **target**
+is released rather than when its bytes land — which is what stops the ledger forgetting a target the queue
+still holds.
+
+***
+
+**D9.2, landed 2026-10-12, and the design claim it reversed.** The step list said: make the cursor the
+sole allocator, advance it only on a grant, and fetch-target order follows. Built that way it
+**deadlocked `rv64uc-p-rvc`** — the run stopped committing at `0x8000019c` with the cursor naming
+nothing, the prefetch buffer empty and eight entries queued. The cause is structural, not an edge case:
+a storage-manager node's forward link becomes the **free-list pointer** the moment the node is recycled,
+so a cursor advance can step off a live chain — and the only thing that could re-seat it in that design
+was a new FTQ append, which cannot happen while the FTQ is full and BAC is waiting on fetch. A cursor
+that free-runs cannot name the next target (I4.2b's lesson); a cursor that moves only on a grant cannot
+even *find* it. So the requester keeps **D6's head-first rule, tested by NAME**: ask for the walk's own
+target when nothing covers it — no ledger entry names its `end_pc`, and no stage holds its window — and
+otherwise ask for the cursor's target, the cursor stepping *over* one the ledger already names rather
+than sitting on it, because staying there is a livelock. `end_pc` is a sound name: a thread's queued
+ranges are strictly ordered, so no two share one.
+
+**What was deleted.** The demand allocator in `_fetch_cache_line`, which is now `_stage_holds_pc()` —
+the swap test and nothing else. `_icache_buf_has_pending()` went with it, and so did the latch-based
+`_head_ft_stamp()`: the head's stamp is now built from this cycle's tick request, because the requester
+can run in a cycle where the walk latched nothing. On the storage manager's side the **pop no longer
+consults the cursor at all**: the read-stall (`_next_read_stall`, `get_read_stall`,
+`ftq_peek_read_stall`, `pt_ftq_peek_read_stall`), the refusal that dropped a buffered pop, and the
+`rdy()` that made a dropped pop look like back-pressure are gone — **D6a's pairing answered by deleting
+its premise**, and #98's retriable pop is no longer something anyone must build. A pop that takes the
+entry the cursor sits on **moves the cursor with it**, which is the one property the cursor still needs,
+since a stale cursor would advance into the free list.
+
+**Two bugs the gate caught, recorded rather than smoothed over.** (1) The re-seat cannot be issued in
+the cycle that raises it: the FTQ's own clear runs **later** in the same `_compute_next` pass, so an
+immediate seat left the cursor on a chain about to be emptied and the entries appended afterwards were
+never asked for — the first `rv64uc-p-rvc` failure above. It is now a **standing request**, raised by
+whichever path destroys the prefetch buffer and honoured once a head exists to seat on. (2) The
+one-deep reset buffer then **asserted**, because a squash's own re-seat and Fetch's re-arm legitimately
+land in the same cycle; the re-seat is idempotent per thread, so the duplicate is dropped rather than
+stacked.
+
+**Measured.** `-p-` **204/204 dark AND armed** on the gated tree, which is byte-identical to the merged
+canonical files. Committed streams **byte-identical** on `memcpy`, `median`, `rv64ui-p-add` and
+`rv64uc-p-rvc`. Cycles:
+
+| program | canonical (D9.1) | D9.2 | delta |
+|---|---|---|---|
+| `memcpy` | 37859 | **37853** | −6 |
+| `median` | 48187 | **48098** | **−89** |
+| `rv64ui-p-add` | 2454 | 2455 | +1 |
+| `rv64uc-p-rvc` | 1673 | 1682 | +9 |
+| `rv64uziccid-p-ziccid` dark | 7095 | **7479** | **+384** |
+| `rv64uziccid-p-ziccid` armed | 7353 | **7670** | **+317** |
+
+`median`'s −89 is this package's first **gain**: one requester means the single port is no longer
+stolen from the mechanism whose job is to keep a target ahead. `ziccid`'s +384 is the cost, concentrated
+exactly where D9 rule (i) bites — the self-modifying path, where every committed store destroys the
+bytes behind the cursor and the prefetch depth has to be rebuilt from the head. **The rebuild is the
+open item**: if it matters, the flush should clear the ledger by name and leave the cursor's position
+alone. Named, measured, not assumed away.
+
+**Gates.** Canonical suites: Fetch **228**, ICache 63, FTQ 167, BACV2 109, FrontEnd 19, Decode 115,
+StorageManager **33** (+5 new), BPredUnitV2 561+1 xfailed, Commit 70, O3Control 45, Testbench 115+1
+xfailed; `cl_checker --fv-strict` clean on all six edited files, 21 waivers and none new. **New
+coverage**: `o3-block-tests/StorageManager/test_storage_manager_v2_request_cursor.py` is the first test
+of the peek/cursor port that exists anywhere — the pop whose entry is the cursor fires instead of being
+dropped, the cursor follows a pop that takes it and is left by one that does not, and a re-seat is
+idempotent. `test_fetch_v2_peek_requester.py` was **rewritten, not deleted**: three pins asserted the
+decoupled advance, which D9.2 inverts (a wait state now vetoes the request *and* the advance; an
+unseated cursor asks for the head and seats itself; the walk asks for nothing by itself), and two D8
+pins had to give their second target a distinct *range* — under a name ledger, a new `start_pc` with an
+old `end_pc` is the same target and is correctly refused a second entry. One FrontEnd pin restated: it
+asserted Fetch's cached FTQ head is non-empty whenever the FTQ holds entries, which D9.2 exposed as a
+sampling artifact of two registered copies (cycle 14 empty, cycle 15 agreeing, PC moving between them);
+it now asserts what L9a means — agreement wherever both name a head, and no empty-cache streak longer
+than one cycle.
+
+**D9.3's obligation, RULED 2026-10-12 (user), correcting what I wrote here an hour earlier.** The
+positional correspondence — FTQ head and prefetch-buffer head are the same target *by position* — **is
+the mechanism and must hold**. The stamped name may be consulted only to **assert** it and for debug; a
+mismatch is a request-path defect fixed where it is created, never something the release path papers over.
+So D9.3's first act is the check, not a lookup: pop positionally, compare the buffer head's stamp against
+the FTQ head's, and count a mismatch as a release-accounting failure in the same class as
+`release_accounting_mismatch`. D9.2's head-first rule is the one place order could break, and its
+`not stageHoldsWindow` clause is what closes the window where it would — the assertion is how we find out
+whether it does, instead of me asserting it from the argument as I just did.
+
+**D9.1, landed earlier the same day, is unchanged by this** — the entry still carries the stamp, and
+delivery is still ordered; what changed underneath it is who may allocate. Its record follows.
+
+**D9's build order, corrected (2026-10-12) and why.** The step list had the pair pop second and the single
+requester last. That is impossible: `head <-> head` is asserted *by construct*, and the construct is one
+allocator requesting each FT in FTQ order. Today two sites allocate, and the requester runs at the **end**
+of `tick()` (after the walk) and never names the head's own range — the unpositioned cursor seats itself and
+asks for nothing, then advances once per cycle whatever consumption does. So the entry for the FT the walk
+stands on is appended by **demand**, possibly several cycles after the cursor already appended younger
+targets': the buffer is in *request* order, which this model does not guarantee to be FT order. New order:
+**D9.1** stamp + ordered delivery → **D9.2** one requester (cursor advances only on a granted allocation,
+demand stops allocating, flush re-seats by name, SM read-stall retired — D6a's pairing answered by deleting
+its premise) → **D9.3** the pair pop + stamped stages + attribution from the stage → **D9.4** the straddle
+and the deletion of the carry/merge/rotation/handover → **D9.5** the geometry with I6. Task #95 carries it.
+
+**D9.1, landed 2026-10-12.** `FetchTargetStamp` (frozen) is created at allocation from the FTQ entry the
+requester names — the latched head at the demand site, the cursor's entry at the peek site, which needed six
+new `pt_ftq_peek_*` fields on the tick req (read from the same `_peek_entry` object as `start_pc`/`end_pc`,
+so no new FTQ port). `_process_cache_completion` now marks that entry and **nothing else**: the order-blind
+direct shadow write is deleted, so a stage's only writer is the head-ordered `_icache_buf_pop_head`, which
+returns whether it delivered and gates the `IcacheAccessComplete` transition. Nothing reads the stamp yet —
+that is D9.3 — but the ordering law already costs something, and the cost is attributed rather than assumed.
+
+| tree | `memcpy` cycles | `memcpy` stream | `median` |
+|---|---|---|---|
+| canonical before D9 (I4.1+I4.2a) | 37857 | reference | 48187 |
+| + stamp only (order-blind write restored) | **37857** | — | — |
+| D9.1 (stamp + ordered delivery) | **37859** | **byte-identical**, 28630 rows | **48187**, trace file identical |
+
+The middle row is the control tree `sa-d91-neg-pymtl3`, which differs from D9.1 *only* by the clobber: so the
+stamp is free and **the +2 is the price of no longer letting a later fetch target's bytes serve an earlier
+one**. Same +2 on `rv64uziccid-p-ziccid` (7093→7095 dark, 7351→7353 armed); `rv64uc-p-rvc` 1673 and
+`rv64ui-p-add` 2454 are unchanged with byte-identical traces. `-p-` **204/204 dark AND armed** on the merged
+tree (the gated tree differs from it by one blank line, verified whitespace-only); `release_accounting_mismatch`
+and `multimember_ft` unchanged in kind (dark total 522, armed 540). Suites on canonical: Fetch **227** (218 +9
+new pins in `o3-block-tests/Fetch/test_fetch_v2_ft_stamped_pdb.py`), ICache 63, FTQ 167, BACV2 109, FrontEnd 19,
+Decode 115 (BPredUnitV2/Commit/O3Control/Testbench running at merge). `cl_checker --fv-strict` clean on
+`per_thread_fetch_cl.py`, `fetch_cl.py`, `interfaces/per_thread_fetch_ifc.py`.
+
+Two facts this step settled by reading, now pinned rather than assumed: **(a)** `tick()` refuses to call
+`_fetch` at all when `pt_ftq_head_valid` is false (the 2026-09-10 directive), and the demand site is the only
+other allocator, so **every outstanding buffer entry names a fetch target** — that is the property D9.3's pair
+pop is allowed to depend on, and `test_no_entry_is_allocated_without_a_fetch_target` owns it. **(b)** the
+non-vacuity of the delivery pin is exact: the control tree fails **one** pin,
+`test_a_later_fts_response_fills_no_stage`, and passes the other eight, so the pin isolates the delivery law
+from the stamp. The stamp pins have no prior tree to fail against beyond the symbol not existing.
+
+**I5 is now closed by construction, not by repair** — its remaining content was the order-blind clobber in
+`_process_cache_completion`, deleted here; what was left of I5 after ADR-0052 D8 killed the `DataValid` dedup
+clause is nothing. #96 closes.
+
+**D9, ruled 2026-10-12 (user), and the measurement that forced it.** The plan claimed the successor
+fetch target's `bb_idx` "arrives with its data one FT early, so Fetch needs no read-ahead into the FTQ".
+Built that way, it failed on the program that exists to exercise it: on `rv64uc-p-rvc` the never-mis-
+attribute guard fired 17,105 times and the straddle completed **zero** times, stuck at
+`head=(0x80001ffe, 0x80002000)`, `key=0x80002000`, `peek=0x80002040` — because the peek is a free-running
+prefetch cursor that advances once per cycle whatever consumption does, so it drifts past `head+1` on any
+stall. A cursor that free-runs cannot be "the next fetch target". D9 instead makes the identity **travel**:
+each prefetch-buffer entry is created for a specific fetch target and carries its stamp; consuming the
+target in `AB0` pops the FTQ head **and** the buffer head together into `AB1`, and into `AB0` directly when
+`AB0` is empty (cold start, post-flush, post-redirect). Retired by this: the SM read-stall and its pop
+refusal (which cleared a refused pop — a lost pop), and with them **D6a's deadlock trigger, #98 and #88**
+(dissolved, not fixed). Accepted consequence, to be measured and not assumed: an FTQ entry cannot be
+released before its bytes land, so memory latency propagates into FTQ occupancy and `ftq_full` stalls BAC's
+finalize (delta §3.9) — which is why the **armed** configuration is part of every D9 gate. The four build
+steps are in task #95; `CONTEXT.md` gains **Assemble stage**, **FT stamp**, **Pair pop**, retires **FT
+carry** (straddle ownership survives unchanged — it is a consequence of the key), and corrects **Fetch
+claim**, whose old wording said the successor's bytes are "not fetched early".
+
+**I4.1, landed — the fetch unit is the window.** `icache_req_size = FtSize` at both of Fetch's request
+sites, and every Fetch byte computation rebased from `cfg_cache_blk_size` onto a new
+`s._cfg_fetch_window` (the buffer align, the in-loop `remaining`, the exhausted-buffer bound, the merge
+region, `_read_inst_from_buffer`). The line survives inside Fetch only as the raise that a window must
+fit in one. Measured on `memcpy` against a tree differing *solely* in the width: **37839 → 37797**, PASS,
+exit 1.
+
+**I4.2a, landed and NOT a win — the swap-and-continue.** `_fetch_cache_line` now returns whether the
+active stage holds `_pending_pc` (True only on the shadow swap), and the pre-loop buffer test falls
+through on True instead of returning unconditionally. Three pins in
+`o3-block-tests/Fetch/test_fetch_v2_stage_handover.py`; non-vacuity proved by running them against
+`sa-i42a-neg-pymtl3` — a tree identical except for this one law — where two of the three fail.
+
+Same-harness A/B, one env block, seeds pinned
+(`PYMTL3_DETERMINISTIC_SCHED=1 PYMTL3_SCHED_PERM_SEED=1 PYMTL3_SEED=0 PYTHONHASHSEED=0
+tools/run_o3_trace.py riscv-tests/benchmarks/<elf>.riscv --no-ifc-trace --no-line-trace --seed 1
+--max-cycles 120000`):
+
+| program | line fetch (pre-I4) | I4.1 window fetch | I4.1 + swap-and-continue | delta |
+|---|---|---|---|---|
+| `memcpy` | 37839 | 37797 | **37857** | **+60** |
+| `median` | — | 48095 | **48187** | **+92** |
+
+**What this refutes.** I0's conclusion 2 read the free-swap class (21.3% of `median`, 4.9% of `memcpy`)
+as "the cheapest thing in the package", on the argument that a handover with the data already in hand
+should emit instructions in that same cycle. It does — and the cycles do not come back, on both
+programs, consistent in sign. The forfeited cycle was not idle: what the walk would have emitted in it
+is absorbed elsewhere (FT supply through BAC, or decode back-pressure on the earlier emit), so removing
+the forfeit moves work rather than removing latency. **A cycle that emits nothing is not necessarily a
+wasted cycle.** Whether I4.2a stays is an open decision (the user asked what it means before ruling);
+I4.2b is where the mechanism gets its proper justification — there `AB1` *is known* to hold the
+successor FT, so the handover happens at the FT boundary inside the walk, not at a top-of-cycle address
+test.
+
+**Ruling recorded (user, 2026-10-12): fetch faults are window-keyed.** I4.1 moved the attribution unit
+with the buffer; the alternative — keeping a line concept alive inside Fetch to preserve ADR-0018's
+wording — contradicts D7. A faulted line yields two faulted windows and the trap fires at the first the
+walk reaches. This closes **#87 by argument** and leaves **#90** (`rv64uc-v-rvc`) as the missing
+evidence; `-v-` is not run locally, so nothing here demonstrates the equivalence. ADR-0018 carries the
+supersession notice, and I4.2b may delete `_prepare_merge` without an open fault question.
+
+Evidence for I4.1+I4.2a: suites (one session per directory) Fetch **218** (215 + the 3 handover pins),
+ICache **63**, BACV2 **109**, FTQ **167**, FrontEnd **19**, Decode **115**; `cl_checker --fv-strict
+o3/per_thread_fetch_cl.py` → no violations. One FrontEnd pin restated rather than deleted:
+`test_the_path_does_not_park_before_the_end_of_the_run` asserted the run *ends* in `Running`, which was
+an artifact of the forfeited cycle; the L9a law it guards is progress, so it now samples the PC at cycle
+6 and at cycle 12 and requires it to have advanced. `-p-`: **PASS 204 / FAIL 0 dark**, and
+**204/204 armed** (`ziccid` 7093 dark / 7351 armed, `multimember_ft=434`, `release_accounting_mismatch=0`).
+A third A/B point on the handover law: `rv64ui-p-add` 2456 → **2454** (−2, the fetch-bound case), while
+`dhrystone` is inconclusive — it reaches the 120k cap either way (#80, unchanged).
+
+**I0 measured first, on a diagnostic copy, and the instrument was proved inert before it was trusted**:
+`PYO3_PYMTL3_COPY=$PWD/sa-ft-coupling-pymtl3 PYMTL3_DETERMINISTIC_SCHED=1 PYMTL3_SCHED_PERM_SEED=1
+PYMTL3_SEED=0 PYTHONHASHSEED=0 python /tmp/ft_census.py <elf> --max-cycles 60000` — canonical and the
+copy produce **identical** committed streams on `rv64ui-p-add`/`rv64uc-p-rvc`. Two findings reverse this
+board's earlier reading:
+
+1. **The one-FT-per-cycle coupling is second-order.** The FT-boundary stop fires with budget left on
+   2.2–9.6% of cycles, and `add`/`dhrystone` average **9.24/9.85 instructions per fetch target — above
+   `MaxWidth = 8`**, so consuming one FT per cycle costs them nothing. It binds only on branch-dense
+   code (`median` 4.30, `memcpy` 5.28).
+2. **The biggest byte-side number is a control artifact, not a memory-system limit.** The pre-loop
+   buffer test (`per_thread_fetch_cl.py:1273`) calls `_fetch_cache_line` and returns *unconditionally*,
+   so cycles where the shadow buffer already held the wanted line — no request issued — still produce
+   zero instructions: 15% of `add`, 21% of `median`. That is what the `AB0 ← AB1` register move buys.
+
+`miss_no_slot == 0` on all five programs, so the linked-buffer dedup defect (a `DataValid` entry is
+invisible to `_icache_buf_has_pending`, which matches only `Allocated`) is **unexercised**, not
+disproved — I5 may not claim a fix from these runs. And `dhrystone` did not halt in 120000 cycles
+(#80), so its row is a partial-run measurement.
+
+**I3, landed — but not the increment the plan asked for, and the reason is a measured deadlock.** What
+shipped is ADR-0052 **D8** (Fetch's address dedup deleted: two FTs naming one line get two requests and
+two PDB entries), the peek's line taken from the FT's **start** instead of from `end_pc − 1`, the PDB
+depth derived (`FetchPdbEntries = 8`) and its bound stated as `count >= cfg_num_icache_entries` rather
+than the inherited `− 1`. What did **not** ship is the plan's "advance-on-issue": building it and
+running it turned `rv64uziccid-p-ziccid` into an ERROR — the arena-saturation forward-progress assert,
+reached through a **hole in the FT stream** (Fetch's PC left *behind* the head's `start_pc`, thread
+parked in the lower-bound arm of `_fetch`) — and `memcpy` stopped halting. Cause, in one line: **the
+storage manager refuses a pop whose head is the peek cursor and then clears the buffered pop request
+anyway** (`storage_manager_cl.py:820-828` vs `:849-853`), so a refused pop is a *lost* pop, and Fetch's
+one-cycle owner tag retries it against a head that may already have moved. ADR-0018's unconditional
+advance is what made refusal unreachable; restoring it gives ziccid **PASS 7466**, `memcpy` **HALTED
+EXIT=1 CYCLES=37839** and `add` **2453**, the latter two identical to pre-I3. Recorded as **ADR-0052
+D6a**, which makes {advance-on-issue, retriable pop} an atomic pair for I4 — neither half alone is
+correct. Diagnostic copy `sa-i3-deadlock-pymtl3` (19 instrumentation sites) held the evidence and is
+deleted; canonical has none.
+
+Evidence for I3: `PATH=/home/chenpeng/gem5/venv/bin:$PATH ./run_regression_status.sh` → **PASS 204 /
+FAIL 0**, and `PATH=/home/chenpeng/gem5/venv/bin:$PATH PYO3_L2=1 ./run_regression_status.sh` → **204/204**
+(the runner calls bare `python3`, so the venv must be on `PATH`; a gate run without it reports 204 import
+crashes as 204 FAILs, which is how this section's first attempt read). Suites, one pytest session per
+directory: Fetch **215** (207 + the 8 new peek-requester pins), ICache **63**, BACV2 **109**, FTQ **167**,
+FrontEnd **19**, Decode **115**. `cl_checker --fv-strict o3/per_thread_fetch_cl.py` → no violations.
+`memcpy` **HALTED=True EXIT=1 CYCLES=37839**, `rv64ui-p-add` **2453** — both exactly the pre-I3 figures,
+which is the intended outcome for an increment that changes only how many requests the front end makes.
+
+**Open parameter, unresolved:** the PDB now holds 8 FT-sized entries — 256 B of coverage at double the
+request rate — while `icache_cl.cfg_num_mshrs` is still 4. With two FTs per line the cache's MSHRs can
+become the limiting stage; the number is not yet measured, only noted.
+
+**I2, landed — the request carries a WIDTH, and Fetch no longer coalesces at all** (ADR-0052 D2 as
+ruled 2026-10-11, plus new **D8**). `FetchToICacheReq.icache_req_size` (default = the line, so every
+current caller is untouched); `ICacheCL._extract_window` applied on **both** the hit path (`:608`) and
+the memory-fill path (`:504`) — they are separate code paths and would otherwise answer one request at
+two different widths; `_MSHREntry.size`; `o3-block-tests/ICache/test_icache_v2_sized_read.py`, 10 pins.
+**D8:** one FT = one request and one PDB entry **even when two FTs share a cache line or a window** —
+Fetch's dedup (`_icache_buf_has_pending`, `:2695-2714`) is *deleted* by I3 rather than repaired, which
+cancels half of what I5 was for, and the price is stated as accepted: double the requests on the L1 port
+for a PDB that is 1:1 with the FTQ. **AB2 is not needed**: the PDB pop is same-cycle
+(`_icache_buf_pop_head` reads `_state_icache_buf_data[head]` combinationally), so only I-cache→PDB
+latency remains, and that is I3's problem, not a staging-register problem.
+
+Two defects this increment found and fixed in itself, both mine: a coalesced MSHR answered *every*
+waiter with the first one's window (`m.vaddr` instead of per-waiter `waiter_vaddrs`) — and the case that
+triggers it is consecutive windows of one line, i.e. the straddle itself, not an exotic path; and my
+new alignment rule was applied to full-line requests too, which `test_i27` (a waiter at `base + 4`)
+refused, so the law now binds narrower-than-line requests only. Both rules are in D8/D2 rather than
+only in code.
+
+Sequencing ruling: **I4 proceeds with faults staying line-keyed**, so #87 no longer blocks it — but
+#87 stays open and is now honestly described: once I4 deletes the merge arm, ADR-0018's `mcause` 12
+attribution has **no passing evidence at all** until #90 (`rv64uc-v-rvc`, `exit=5` @30707) is root-caused.
+
+Evidence: ICache **63** (53+10), Fetch **207** (204+3 from I1), BPredUnitV2 **561+1 xfail**, BACV2
+**109**, FTQ **167**, FrontEnd **19**, Decode **115**, Commit **70**, O3Control **45**, Testbench
+**115+1 xfail**; `./run_regression_status.sh` → **204/204**; `memcpy` **HALTED=True EXIT=1
+CYCLES=37839** (unchanged, as intended — nothing requests `FT_SIZE` until I4). `cl_checker --fv-strict`:
+`icache_cl.py`, `types.py`, `fetch_icache_ifc.py` clean; the testbench file at its pre-existing 79/15,
+verified identical before and after against the untouched copy.
+
+**I1, landed and neutral.** `O3Params.CacheBlkSize = 64`, `O3Params.FtSize = next_pow2(MaxWidth*4)`,
+`FtSizeSlots`; the four bare `64` literals in `o3_core_cl`/`frontend_cl`/`fetch_cl`/`per_thread_fetch_cl`
+read the constant; `bac.FT_SIZE`, `bpu.FT_SIZE`, `bpu.FT_MAX_BRANCHES`, `bac.CFG_FT_MAX_BRANCHES` and
+`fetch.FT_SIZE_BYTES` all derive from one number and agree on 32/16. A bridge assert at the BPU refuses
+a derived slot count other than 16, because the predictor's bitmap widths (`& 0xF`, `& 0xFFFF`) are still
+baked and a wider window would otherwise truncate them silently. New pins:
+`o3-block-tests/Fetch/test_fetch_v2_geometry.py`.
+
+Evidence: `./run_regression_status.sh` → **PASS 204 / FAIL 0**; `PYO3_L2=1 ./run_regression_status.sh` →
+**204/204**; `tools/run_o3_trace.py riscv-tests/benchmarks/memcpy.riscv --no-ifc-trace --no-line-trace
+--seed 1 --max-cycles 120000` → **HALTED=True EXIT=1 CYCLES=37839**, exactly the pre-change figure;
+suites Fetch **204**, BPredUnitV2 **561+1 xfail**, BACV2 **109**, FTQ **167**, FrontEnd **19**,
+Decode **115**, Commit **70**, O3Control **45**, Testbench **115+1 xfail**, **ICache 53** — a suite
+earlier gates in this file had never run, now baselined before I2 touches the cache.
+`cl_checker --fv-strict`: `bpred_unit_v2_cl.py` 39 errors/3 warnings *unchanged before and after*;
+`per_thread_fetch_cl.py` reported **R17 on `s._pending_ftq_start_pc`** — the latch added with #89's
+named-owner rule was cleared per-cycle but never in the `@update_ff` reset arm while its siblings at
+`:615-616` are. Fixed. **This contradicts the 2026-10-10 entry below, which recorded that file as
+violation-free: a checker that has not been re-run is not a green result.**
+
+Not committed or pushed. ADR-0051 C5/C7 are declared void in ADR-0052's Consequences; the spec and
+code-comment sweep that makes the rest of the tree say the same thing is I6, and I4 is blocked by #90
+(`rv64uc-v-rvc`, `exit=5` @30707) because fault attribution moves from line to fetch target.
+
+***
+
+Last updated: 2026-10-10 (**the carry's lifetime is structural, ADR-0051's fetch geometry is an
+enforced invariant, and `rv64uc-v-rvc` fails for a reason nobody has looked at**).
+
+Two changes, both ruled rather than inferred:
+
+1. **The carry names the FT that owes it** (#89, was a convention). The merge fires only when the
+   FTQ's current head *is* the latched `carry_next_ft`, and the only other event that ends a carry is
+   **supersession** — an FT that emits the instruction itself — plus a squash. The first version of
+   that rule ("drop whenever the head differs from the owed FT") was wrong and a program caught it:
+   at that instant the head is still the FT that latched the carry because the pop has not landed, so
+   every legitimate carry was destroyed. `rv64uc-p-rvc` failed with `exit=5` at cycle 1046 and passes
+   at 1666 (three perm seeds) once the drop moved. Three pins in `test_fetch_v2_window.py`'s
+   `TestFTCarryLifetime` — a store flush leaves it intact, a squash drops it with the path that owed
+   it, an FT that claims the instruction supersedes it — each verified against the mutation it forbids.
+2. **Option 2: the FT's byte range is Fetch's entire claim.** `cfg_cache_blk_size >= FT_SIZE` (32B) is
+   now a construction `ValueError`, the FTQ peek asks for `line(peek_start_pc)` instead of the line
+   covering the FT's last byte, and ADR-0018's tail-merge arm raises as a should-never-fire. At one
+   window per line a line end *is* a window end, so an instruction crossing a line crossing is the
+   successor's by BAC §0.2(1)/(3) — the carry owns that boundary, not the merge. Documented as
+   FTQ/Fetch/Decode delta **§2.1a** and **ADR-0051 C7** (which also retires C5's "once the carry is
+   proven", because it now is).
+
+Evidence: `./run_regression_status.sh` → **204/204**; `PYO3_L2=1 ./run_regression_status.sh` →
+**204/204**; `tools/run_o3_trace.py riscv-tests/benchmarks/memcpy.riscv --no-ifc-trace --no-line-trace
+--seed 1 --max-cycles 120000` → **HALTED=True EXIT=1 CYCLES=37839**; Fetch **201**
+(`python -m pytest o3-block-tests/Fetch -q -p no:cacheprovider`, 9.8s), with BPredUnitV2 **561+1xfail**,
+BACV2 **109**, FrontEnd **19**, FTQ **167**, Decode **115**, Commit **70**, O3Control **45** from the
+same tree; `cl_checker --fv-strict` clean on `per_thread_fetch_cl.py`, `fetch_cl.py`,
+`interfaces/bpu_btb_ifc_v2.py`.
+
+**A new open issue, and it blocks WP4.** `rv64uc-v-rvc` fails **pre-existing**: `exit=5 cycles=30707`,
+byte-identical with and without the option-2 edit. The equivalence was measured by swapping the file in
+and out, so it means the change is inert on that path — not that anything passes. That program is the
+named gate for deleting the merge register *and* for ADR-0018's line-attributed fetch fault, so the
+deletion is now blocked on an unexplained `-v-` defect rather than on the argument for it. The other
+WP4 residual is #85's two census columns (`straddle_carries` / `straddle_extra_fts`), whose
+non-vacuity program is `rv64uc-p-rvc` at 77 latched / 67 completed against `rv64ui-p-add` at 0.
+
+***
+
+Last updated: 2026-10-09 (**WP2's carry is landed and `memcpy` runs to completion: HALTED, EXIT=1,
+37,839 cycles**). `per_thread_fetch_cl.py` gained a one-halfword FT carry — `_hold_ft_carry` stops the
+walk at the granule before an instruction whose last 2 bytes lie past `end_pc`, `_complete_ft_carry`
+assembles it in the SUCCESSOR FT under that FT's `bb_idx`, member bit and prediction, and the walk then
+resumes at `start_pc + 2`, because the carried instruction occupies the successor's first granule.
+Evidence, each with its command: `tools/run_o3_trace.py riscv-tests/benchmarks/memcpy.riscv
+--no-ifc-trace --no-line-trace --seed 1 --max-cycles 120000` → **HALTED=True EXIT=1 CYCLES=37839**
+(was: a forward-progress deadlock at its first straddling branch); `./run_regression_status.sh` →
+**204/204**; `PYO3_L2=1 ./run_regression_status.sh` → **204/204**; suites Fetch **198**, FrontEnd **19**,
+BACV2 **109**, BPredUnitV2 **561**, FTQ **167**, Decode **115**, Commit **70**, O3Control **45**;
+`cl_checker --fv-strict o3/per_thread_fetch_cl.py` → **no violations**.
+
+Three things this found, none of which was visible from the design:
+
+1. **The successor must not decode at its own `start_pc`.** Doing that emitted
+   `pc=0x80002780 mach=0x4501fed7` — the `bne`'s tail halfword fused with the next instruction's head —
+   and the decoder called it a `vsetvl`, dying in the functional unit 1,300 instructions in. A due carry
+   is therefore *either completed or stalls the walk*; never skipped, never deferred past the position.
+2. **The carry must survive `flush_fetch_buffers` (ADR 0011).** Dropping it there was the first attempt
+   and it is wrong: a committed store fires that flush constantly, memcpy has 591 carries in a run, and
+   dropping one loses the instruction (which is how (1) was reached). **What is NOT settled is the
+   halfword's freshness when the store rewrote the code itself** — ADR-0051 records that as an open
+   question. `-p-` reaches the *carry* (rvc: 77 latched, 67 completed — see the correction below) but
+   never rewrites code, so 204/204 verifies this path and not that question. `rv64uziccid-*` is the
+   program that would settle it; whether it creates a carry at all is unmeasured.
+3. **The FT-range guard needs no exception.** Its lower-bound test is against `_pending_pc`, which the
+   carry leaves exactly at the successor's `start_pc`, so the carried instruction's start (one granule
+   below) never reaches it — the plan's third WP2 item retires as a non-issue rather than being
+   implemented.
+
+Pins: `test_fetch_v2_window.py`'s two F-29 crossing-exit pins are restated (the earlier FT now supplies
+**no** exit instruction, which is ADR-0051 C1's claim with a pin), and
+`test_the_successor_ft_completes_the_carry_with_its_own_row` asserts the attribution end-to-end —
+`bb_idx` = the successor's row, `is_member` at key slot 6, and the FT's prediction riding the carried
+instruction. `-p-`'s 204/204 in both configurations and every suite above were produced by the tree with
+the carry's overwrite assert in place; the assert never fired.
+
+Earlier today: **the composed front end is 204/204 in BOTH configurations, and the fixtures
+were the last place the two addressing conventions still coexisted**).
+`./run_regression_status.sh` → **PASS 204 / FAIL 0**; `PYO3_L2=1 ./run_regression_status.sh` → **PASS
+204 / FAIL 0** (per-test processes, `PYMTL3_SEED=0 PYTHONHASHSEED=0`, `max_cycles=20000`, wall-clock
+perm base, so the schedules are this run's). `rv64ui-p` 54/54 and `rv64ua-p` 19/19 through their own
+runners are a subset of that, not a second result. Neither number closes WP2: `-p-` executes no
+straddling branch — **that claim was wrong, and the same day proved it**: `rv64uc-p-rvc` latches 77
+carries and completes 67, and it is the program that caught the lifetime bug above. `memcpy`'s stop was
+real, and is fixed.
+Armed `rv64uziccid-p-ziccid` runs `multimember_ft=446` at `cyc=7742` with `retry_total=0` and
+`l2_abstain_fallback=4238`: those programs are exercising §3.9's abstention arm, not its retry.
+
+`BPredUnitV2` went 42 failures → **561 passed / 1 xfailed**
+(`python -m pytest o3-block-tests/BPredUnitV2 -q -p no:cacheprovider`, 64s), `BACV2` **109**, `FrontEnd`
+**19**, `Fetch` **197**, by restating fixtures to BAC §0.2(1) rather than by relaxing a pin — and the
+pattern in every one of them was the same arithmetic: a helper that took a record's **slot address** and
+ran it through `last2byte_key` a second time, so the array held the member one slot **above** the
+`mk_rec` payload beside it. `arm_records`, `_arm_scripted_window`, `FrontendV2Driver.install_member` and
+the v6/v7/v8c/v8d `PC_*` constants all did it; the fix names the two quantities — the suites now export
+`KEY_*` for arming and hashing and keep `PC_*` for what a resolve names — rather than re-tuning numbers.
+The consequence was never a crash: an unarmed §3.9 compare vetoes the window (`finalized_record` →
+`None`), a residency test reads the bit of the neighbour slot, and a D6 pin asserts on a row its own
+fixture had made unreachable. `cl_checker --fv-strict` reports **no violations** on
+`per_thread_fetch_cl.py`, `fetch_cl.py` and `interfaces/bpu_btb_ifc_v2.py`.
+
+**Three real findings, not fixture noise.** (1) `_btb_resident` was already fixed to key on §0.2(1); the
+resolve-train pins now reach it — `test_a_stably_not_taken_member_pulls_its_counter_down` had been
+passing while the *resident* conjunct was false, because `arms = taken` hides that on the taken leg.
+(2) **ADR-0051 leaves §3.9's triple with no independent `end_pc` producer**: with `end = key + 2` for
+both sizes and no length stored, two arrays that agree on the terminal slot cannot disagree on the FT
+end, so `test_the_shape_reason_names_end_pc_too` became `test_end_pc_cannot_differ_where_the_terminal_slot_agrees`
+(asserting 0, not 1) — the field stays because Fetch needs the FT's end, not because the compare can
+learn from it. If a future package makes the two stages end the same FT differently, that pin is the one
+that has to change. (3) **WP2's first leg is landed**: Fetch's attach index is now
+`slot = (key_from_bytes(pc, bytes) − window_base) >> 1` (`per_thread_fetch_cl.py:1945`), the delta §2.1
+law, with the raw-byte producer added to the contract next to the enum one; before it the composed
+FrontEnd stamped `fd_inst_is_member=False` for every 32-bit member. **The carry and the `bb_idx`
+attribution have since landed too** — `memcpy` halts at 37,839 cycles with EXIT=1; see the top entry.
+
+Earlier today: **WP1 — the re-keying is in the code, and a straddle now fails where
+the plan said it would, not where #81 did**. `BTBUpdateReqV2.pc`/`BTBInstallV2.pc` are **`key`**,
+converted once at each producer (the install from a resolve, the fill from an L2 slot that is already
+a key) and never re-derived inside the array, so the ROW and the SLOT cannot come from different
+addresses; `_cell_off` became `_slot_of_key`, whose `off >= cfg_slots → return 0` silent drop is now
+an assertion — that guard was unreachable only while both halves shared a base, so a half-migration
+would have lost straddling records **without any error**. `key + 2` replaced every `pc + _size_bytes(...)`
+FT-end and RAS-push site in BPU and BAC (both `_size_bytes` helpers deleted), the vet leg selects by
+the record's own slot (asserted) where #81 raised `IndexError`, and `_member_ft_off`/`kcnt_of` take the
+key, which matters because `ft_bitmap`'s bit position *is* the key slot — a start-derived `ft_off`
+reads the bit below every 32-bit member.
+
+**Measured, both configurations, one command each.** A program with zero straddling branch records is
+unchanged: `tools/run_o3_trace.py riscv-tests/isa/rv64ui-p-add --seed 1 --max-cycles 20000` →
+**HALTED=True EXIT=1 CYCLES=2456**, the pre-change number. `memcpy` (3 straddling branches,
+`0x8000227e`/`0x8000263e`/`0x8000277e`) deadlocked **dark and armed** at its first executed one — the
+commit trace ended at `0x8000277e` — on the forward-progress assertion rather than the `IndexError`:
+the branch's head is fetched by one FT and predicted by the next, so the DynInst carried the fetching
+FT's absent prediction and mispredicted forever. **That was WP2's carry and `bb_idx` attribution; it
+has landed** (top entry), which is also why WP1 alone was never gateable on a program containing a
+straddle. BTB-level suites are green after restating their fixtures to the law
+(`test_btb_v2_cl.py` 45, `test_bpred_unit_v2_cl.py` 81, `test_ifc_btb_v2.py` 10, plus the ports and
+install files); the `test_bpu_v5/v6/v7/v8*` fixtures were the same pc-versus-key class and are now
+restated — see the top entry.
+
+Earlier today: **the front end's addressing scheme is the base of how BAC works, and the
+spec set said it four different ways — now it says it once, and a test keeps it that way.** Ruled:
+a branch is named by its **last 2 bytes**, the BTB record's slot **is** that key, and FT ranges follow
+(`end = key + 2`, so no range site reads `inst_size`). The consequence the model had been avoiding is
+that a window edge is then not always an instruction boundary, so **an FT may begin on an
+instruction's tail**: Fetch holds the half, the next FT completes it, and the completed instruction
+carries the **key-owning FT's `bb_idx`**. What that buys: ADR-0051's most useful sentence — the FT's
+member set lies inside its own 16-slot read, so there is no 17th cell, and **#81 closes as a
+consequence of the definition rather than as a patch**. What it costs, stated before paying it: one
+extra FT per straddling branch, measured statically at **73 conditional branches across 395 dumps,
+16 dumps affected, 3 in `memcpy` including its inner loop**.
+
+**WP0 (docs) landed; WP1/WP2 are the code.** The audit found the convention *present* in BAC §0.2 but
+described as a pending migration in four places while nine other normative-looking statements used
+start-slot arithmetic — BAC's own §1.1 contradicting §0.2 sixty lines later, the BPU's §1.1 citing the
+contradicting row rather than §0.2, and the FTQ delta's Fetch attach law deriving the slot from `pc`.
+Also superseded, by name: delta §5.2's ruling that the instruction *crossing* an FT's end belongs to
+that FT — indistinguishable from the new law until records move, which is why it needed an explicit
+supersession rather than an edit. `o3-block-tests/BPredUnitV2/test_spec_last2byte_keying.py` now scans
+the three v2 frontend specs: **10 forbidden phrase instances at HEAD (5 BAC, 3 BPU, 2 delta) → 0 in
+the working tree, 21 passed**. A doc-scan pin because the defect was documentary: two conventions with
+one name is how a comment asserting "no member can select a cell this read did not fetch" survived
+review. ADR-0051 records the scheme, the rejected alternatives (including the 17-cell read #81 was
+first patched toward) and the governance clause; OQ-1 of the plan was closed by the user pointing at
+I-A's own justification — a member-bearing FT ends its BB, so no BB ever had members in two FTs.
+
+Carried forward (**the armed gate was green on traffic that cannot reach the laws it was gating, and
+the new leg found a pre-existing crash in its first two programs**). Measured from the
 armed `-p-` rows: 193,952 predicted FTs contain **520 multi-member windows (0.27%)**, in **3 of 204**
 programs. R11's way-hit loss, the `ways(L2) >= ways(L1)` capacity law and 2A.7e's abstention are all
 about states only a multi-member window can produce, so that gate proved less than it appeared to.

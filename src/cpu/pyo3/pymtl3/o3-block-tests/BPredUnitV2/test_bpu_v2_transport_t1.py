@@ -128,7 +128,6 @@ def taken_member(cond_offset=0, term_offset=4, target=0x9000):
             target=target,
             br_type=BranchType.DirectUncond,
             is_uncond=True,
-            inst_size=0,
         ),
     ]
 
@@ -350,13 +349,13 @@ class TestT1FinalizeAllocatesOnce:
             "branch_taken",
             "window_base",
             "slots_valid",
-            "slot_size",
         }
         have = {f.name for f in dataclasses.fields(BPUFinalizedRecord)}
         assert need <= have, f"§1.8's finalized payload missing {need - have}"
         # The FTQInsertReq correspondence: the record's fields are that
         # message's fields minus the `ftq_` prefix (plus the carried terminal
-        # index and the slot identity).  `terminal_idx` is §1.8's provisional
+        # index).  `slot_size` is gone from both — ADR-0051's OQ-2 ruling deleted
+        # a field four files carried and none read.  `terminal_idx` is §1.8's provisional
         # triple, which the record must keep so the T3 compare can run.
         ftq = {f.name for f in dataclasses.fields(FTQInsertReq)}
         assert {f"ftq_{n}" for n in need} <= ftq
@@ -364,10 +363,6 @@ class TestT1FinalizeAllocatesOnce:
         assert rec.slots_valid == (1 << 0) | (1 << 4), (
             "§1.1: ABSOLUTE 2B-slot member bitmap, bit-for-bit the row's "
             "`ft_bitmap` (one member-set representation, no conversion)"
-        )
-        assert rec.slot_size == (1 << (2 * 0)), (
-            "2 bits per slot, 1 = 4B: the conditional is 4B (inst_size 1), "
-            "the uncond terminal was built 2B (inst_size 0)"
         )
         assert rec.window_base == WBASE and rec.start_pc == WBASE
         # §3.1's step-6 write landed on the row finalize created, fully merged.

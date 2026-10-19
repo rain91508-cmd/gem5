@@ -61,6 +61,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from conftest import tick  # noqa: E402
 from o3.btb_v2_cl import BTBv2CL  # noqa: E402
 from o3.interfaces.bpu_btb_ifc_v2 import (  # noqa: E402
+    last2byte_key,
     BTBWindowRecord,
     BTBWindowReq,
     BTBWindowResp,
@@ -114,7 +115,8 @@ def install(dut, pc, target=0x9000):
     bank.update_req(
         BTBUpdateReqV2(
             valid=True,
-            pc=pc,
+            # ADR-0051: install by the branch's LAST-2-BYTE key (inst_size=1).
+            key=last2byte_key(pc, 1),
             target=target,
             tid=0,
             br_type=int(BranchType.DirectUncond),
@@ -122,7 +124,6 @@ def install(dut, pc, target=0x9000):
             is_return=False,
             is_indirect=False,
             is_uncond=False,
-            inst_size=1,
         )
     )
 
@@ -139,7 +140,6 @@ def fill_window(dut, wbase, count, target0=0x9000):
             offset=off,
             target=target0 + 0x10 * off,
             br_type=int(BranchType.DirectUncond),
-            inst_size=1,
         )
         for off in range(count)
     ]
@@ -477,7 +477,12 @@ def test_fill_records_do_not_merge_with_an_install_group():
         "install merged into the fill's group"
     )
     offs = sorted(r.offset for r in resp.records)
-    assert offs == [0, 1]
+    # Slots [0, 2], not [0, 1].  The fill's record is keyed at W0 (slot 0); the
+    # install is a 4-byte branch at W0+2, and BAC §0.2(1) places a record at its
+    # LAST-2-BYTE granule, key = pc + sz - 2 = W0+4, which is slot 2.  The subject
+    # here is that a fill and a same-window install coalesce into ONE merged window
+    # write holding BOTH members; the slots are whatever the law assigns them.
+    assert offs == [0, 2]
 
 
 # ---------------------------------------------------------------------------
@@ -522,11 +527,11 @@ def test_a_bank_raises_on_a_set_it_does_not_own():
         dut2.banks[b].update_req(
             BTBUpdateReqV2(
                 valid=True,
-                pc=W0,
+                # ADR-0051: key-addressed install (inst_size=1).
+                key=last2byte_key(W0, 1),
                 target=0x9000,
                 tid=0,
                 br_type=int(BranchType.DirectUncond),
-                inst_size=1,
             )
         )
         with pytest.raises(AssertionError, match="misrouted"):

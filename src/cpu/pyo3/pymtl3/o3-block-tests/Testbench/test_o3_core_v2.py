@@ -145,7 +145,6 @@ class TestCoreBuildsV2Frontend:
         for name in (
             "icache_req",
             "icache_resp",
-            "icache_flush",
             "decode_to_rename",
             "backward_ctrl",
             "lsq_dtlb_req",
@@ -245,6 +244,125 @@ class TestElfOnV2Core:
         assert perf["store_committed"] >= 1, (
             f"no store committed on the v2 frontend — the ELF's tohost write "
             f"never reached Commit.  {perf}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2b. ADR-0052 D15: the fetch-target pairing is a COUNTED law
+# ---------------------------------------------------------------------------
+
+_PAIRING_PERF: dict = {}
+
+
+def _pairing_perf():
+    """`rv64ui-p-add` to halt, then every D15 counter at once (cached).
+
+    The run is the cost here, so the four pins share one board instead of each
+    paying for it.
+    """
+    if not _PAIRING_PERF:
+        from o3_testbench.o3_core_bare_metal_tb_cl import read_elf_entry
+        from pymtl3 import DefaultPassGroup
+
+        elf = _elf("rv64ui-p-add")
+        entry = read_elf_entry(elf)
+        dut = O3CoreBareMetalTbCL(
+            exit_addr=EXIT_ADDR, max_threads=1, cfg_initial_pc=entry
+        )
+        dut.apply(DefaultPassGroup())
+        dut.sim_reset()
+        dut.wire_handlers()
+        dut.load_elf(elf)
+        cycles = 0
+        while not dut.halted and cycles < STALL_PROBE_CYCLES:
+            dut.sim_tick()
+            cycles += 1
+        assert dut.halted, f"rv64ui-p-add did not halt in {cycles} cycles"
+        _PAIRING_PERF.update(dut.get_perf_counters())
+    return _PAIRING_PERF
+
+
+class TestFetchTargetPairingLaw:
+    """Every fetch target the queue accepted is requested once, staged once and
+    leaves once (ADR-0052 D13 ruling 3, D14 rule 3, D15).
+
+    The three residuals are evaluated by the block that owns both of their terms,
+    except `fill_pop_residual`, which only FrontEndCL can evaluate: D13 moved the
+    pop to the fill, so Fetch's fill count and the FTQ's pop count are ONE act seen
+    from two children.  Before this law existed, a broken pairing was only visible
+    as a program that stopped halting, which localizes nothing; these are numbers a
+    gate can require to be 0.
+    """
+
+    def test_every_queued_fetch_target_leaves_the_queue_exactly_once(self):
+        perf = _pairing_perf()
+        # Non-vacuity first: a run that never fills a stage satisfies every
+        # residual at 0 without exercising the law at all.
+        assert perf["ftq_inserts"] > 0 and perf["ab_fills"] > 0, perf
+        assert perf["ftq_pairing_residual"] == 0, (
+            "inserts - pops - cleared - live != 0: an entry left the queue with no "
+            "pop and no clear (a skip), or the queue was popped past empty. "
+            f"{ {k: v for k, v in perf.items() if k.startswith('ftq')} }"
+        )
+        assert perf["ftq_pops_dropped"] == 0, (
+            "a pop reached the apply phase with no head: its fill freed nothing, so "
+            "one target is now staged without ever having left the queue. "
+            f"{perf['ftq_pops_dropped']}"
+        )
+
+    def test_every_claim_becomes_a_stage_or_is_destroyed_once(self):
+        perf = _pairing_perf()
+        assert perf["pdb_pairing_residual"] == 0, (
+            "allocs - fills - discarded - live != 0: a prefetch entry was staged "
+            "twice, freed without being staged, or leaked. "
+            f"{ {k: v for k, v in perf.items() if k.startswith('pdb')} }"
+        )
+
+    def test_the_fill_is_the_only_pop(self):
+        perf = _pairing_perf()
+        assert perf["fill_pop_residual"] == 0, (
+            "fills != pops + suppressed + dropped: D14 rule 3 makes the fill the "
+            "queue's only pop, so any difference is a pop raised and lost between "
+            "Fetch and the FTQ, or a pop the queue took on its own. "
+            f"fills={perf['ab_fills']} pops={perf['ftq_pops']} "
+            f"suppressed={perf['ftq_pops_suppressed']} "
+            f"dropped={perf['ftq_pops_dropped']}"
+        )
+
+    def test_one_request_per_fetch_target_presented(self):
+        """The foundation, on the port side (the user's 'prefetch keeps icache
+        request 1:1 to the FTQ entries'): D15's handshake law raises the cursor
+        advance, the allocation and the request together or not at all, so the
+        three counts cannot differ — and if the cursor ever advances without a
+        grant, or a target is passed over, this is the number that moves."""
+        perf = _pairing_perf()
+        assert (
+            perf["peek_consumes"]
+            == perf["pdb_allocs"]
+            == perf["icache_requests"]
+        ), (
+            "the requester claimed without consuming, consumed without requesting, "
+            f"or allocated without a request: consumes={perf['peek_consumes']} "
+            f"allocs={perf['pdb_allocs']} "
+            f"requests={perf['icache_requests']}"
+        )
+
+    def test_d14s_act_less_row_is_never_reached(self):
+        """`AB0` valid and unused with the assembly PC below its `start_pc` is the
+        one row of D14's case table with no act, so the cycle stalls and only
+        another event (a squash, which forces the slots empty) can rescue it.
+
+        Under D13 that state was the deadlock on `median` and `memcpy`; D15's
+        handshake law removes the skip that created it. Requiring 0 here is the
+        claim that the two-slot protocol now has no unreachable-in-practice state —
+        not a hope, but a counted one.
+        """
+        perf = _pairing_perf()
+        assert perf["pc_below_stage"] == 0, (
+            "the walk spent cycles with its PC below the staged target: D14's "
+            "case table gives that state no act, so every one of those cycles was "
+            "rescued by something outside the protocol. "
+            f"{perf['pc_below_stage']}"
         )
 
 

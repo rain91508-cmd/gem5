@@ -8,10 +8,10 @@ SMT round-robin arbitration. Decoupled front-end mode only.
 Interface Contract:
   - sim_tick():  Drive one cycle (up_dispatch -> up_fetch)
   - sim_reset(): Reset state for one cycle
-  - CalleeIfcCL: ftq_from, icache_resp, backward_ctrl, bac_resteer_from_bac,
+  - CalleeIfcCL: icache_resp, backward_ctrl, bac_resteer_from_bac,
     decode_drain_sel, decode_squash_to_fetch
   - CallerIfcCL: fetch_to_decode, icache_req, bac_resteer_to_bac,
-    ftq_pop_head, ftq_clear_head_history, pt_tick_*, pt_squash_*,
+    ftq_pop_head, pt_tick_*, pt_squash_*,
     pt_control_*, pt_drain_*
 
 State Invariants:
@@ -39,15 +39,12 @@ from .interfaces.fetch_icache_ifc import (
     FetchToICacheReq,
     ICacheToFetchResp,
 )
+
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
 )
 from .interfaces.ftq_read_head_ifc import (
     FTQHeadEntry,
-)
-from .interfaces.icache_flush_ifc import (
-    FLUSH_INVALIDATE_ALL,
-    ICacheFlushReq,
 )
 from .interfaces.per_thread_fetch_ifc import (
     PerThreadFetchCtrlReq,
@@ -111,7 +108,8 @@ class FetchCL(Component):
         cfg_max_threads=P.MaxThreads,
         cfg_fetch_queue_size=P.FetchQueueDepth,
         cfg_fetch_buffer_size=16,
-        cfg_cache_blk_size=64,
+        cfg_cache_blk_size=P.CacheBlkSize,
+        cfg_ft_size=P.FtSize,
         cfg_inst_size=P.InstSizeBytes,
         cfg_decode_width=P.MaxWidth,
         cfg_initial_pc=0,
@@ -120,6 +118,9 @@ class FetchCL(Component):
         s._cfg_max_threads = cfg_max_threads
         s._cfg_fetch_queue_size = cfg_fetch_queue_size
         s._cfg_cache_blk_size = cfg_cache_blk_size
+        # ADR-0052 D1: Fetch asks the I-cache for one FETCH WINDOW, not a line.
+        # The line stays a cache concept; this is the width the front end claims.
+        s._cfg_ft_size = cfg_ft_size
         s._cfg_inst_size = cfg_inst_size
         s._cfg_decode_width = cfg_decode_width
 
@@ -259,7 +260,9 @@ class FetchCL(Component):
         )  # Tail of free list (for appending freed entries)
 
         # Per-thread cached state (latched from pending buffers in @update_ff)
-        s._state_ftq_head = [None] * cfg_max_threads
+        # ADR-0052 D13: `_state_ftq_head` is deleted with it -- the only cached
+        # per-thread FTQ state left is the response buffers below.
+
         s._state_bc_snapshot = [None] * cfg_max_threads
         s._state_icache_resp_buf = [None] * cfg_max_threads
         s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
@@ -284,22 +287,21 @@ class FetchCL(Component):
         # applied to state in @update_ff
         # ===================================================================
 
-        s._pending_ftq_head = [None] * cfg_max_threads
-        s._pending_ftq_head_valid = [False] * cfg_max_threads
         s._pending_icache_resp = [None] * cfg_max_threads
         s._pending_icache_resp_valid = [False] * cfg_max_threads
         s._pending_bc = None
         s._pending_bc_valid = False
         s._pending_bac_resteer_ack = [None] * cfg_max_threads
         s._pending_bac_resteer_ack_valid = [False] * cfg_max_threads
-        s._pending_ftq_clear_head_history = [False] * cfg_max_threads
         s._pending_ftq_pop_req = [False] * cfg_max_threads
-        s._pending_clear_ftq_head = [False] * cfg_max_threads
+        s._pending_ftq_pop_end_pc = [0] * cfg_max_threads
         s._pending_decode_squash = None
         s._pending_decode_squash_valid = False
         # Plan-set 2026-08-28 round 4: buffered FTQ peek-advance requests
         # (set by _process_per_thread_resp, dispatched in Step 7).
         s._pending_ftq_peek_advance = [False] * cfg_max_threads
+        # ADR-0052 D9 rule (i): buffered request-cursor re-arms.
+        s._pending_ftq_peek_reset = [False] * cfg_max_threads
 
         # Pending icache response consumed flags (R15: avoid clearing state from @update_once)
         s._pending_icache_resp_consumed = [False] * cfg_max_threads
@@ -311,10 +313,6 @@ class FetchCL(Component):
 
         s._next_caller_icache_req = None
         s._next_caller_icache_req_valid = False
-        # ADR 0011: store-to-fetch coherence I-Cache flush request (buffered
-        # in Step 2, dispatched in Step 7 with rdy() check).
-        s._next_caller_icache_flush = None
-        s._next_caller_icache_flush_valid = False
         s._next_caller_bac_resteer_req = None
         s._next_caller_bac_resteer_req_valid = False
         s._next_caller_fetch_to_decode_req = None
@@ -359,59 +357,15 @@ class FetchCL(Component):
         # CalleeIfcCL --- incoming interfaces (buffer into pending wires)
         # ===================================================================
 
-        # FTQ -> Fetch (Fetch Block Spec Section 3.2)
-        def ftq_from_method(req):
-            """Receive FtqToFetchReq from FTQ.  Buffer into pending wires.
+        # ADR-0052 D13: `ftq_from` is gone.  Fetch used to be handed a COPY of
+        # the FTQ's head entry by the queue and cache it, and the walk assembled
+        # against that copy.  The copy was the defect: the FTQ pushes earlier in
+        # the cycle than Fetch dispatches a squash, so a cache could name a target
+        # the queue had already destroyed (D11 was written to patch that, and the
+        # in-flight release refusal to hide it).  There is now no head view in
+        # Fetch at all: the assemble stage carries the stamp of the target it
+        # holds, and the requester reads the queue only through the peek cursor.
 
-            Spec reference: Fetch Block Spec Section 3.2 FTQ -> Fetch interface.
-            Uses ftq_tid for per-thread routing (-1 = apply to all threads).
-
-            NOTE: Invalid head pushes (head_valid=False or head_entry is None)
-            are NOT buffered because:
-              1. The squash path already clears _state_ftq_head via
-                 _pending_clear_ftq_head in up_dispatch.
-              2. Buffering an invalid head would block the rdy() for a
-                 subsequent valid head push from the same @update_once cycle
-                 (e.g., FTQ squash + bac_to_ftq insert in the same cycle).
-            """
-            if req is None:
-                return
-            if not req.ftq_head_valid or req.ftq_head_entry is None:
-                return  # Skip invalid pushes (handled by _pending_clear_ftq_head)
-            if req.ftq_tid == -1:
-                for tid in range(s._cfg_max_threads):
-                    s._pending_ftq_head[tid] = req.ftq_head_entry
-                    s._pending_ftq_head_valid[tid] = True
-            else:
-                tid = req.ftq_tid
-                s._pending_ftq_head[tid] = req.ftq_head_entry
-                s._pending_ftq_head_valid[tid] = True
-
-        def _ftq_from_rdy():
-            # R20: rdy references _pending_ftq_head and _pending_ftq_head_valid
-            # (both written by ftq_from_method). rdy is True when every per-tid
-            # slot is empty: either data is None (never pushed) or the valid
-            # flag is False (consumed by @update_ff, which clears valid but
-            # leaves stale data). _pending_ftq_head_valid is the source of
-            # truth for occupancy; touching _pending_ftq_head satisfies R20
-            # (the method writes the data array, so rdy must reference it).
-            for tid in range(s._cfg_max_threads):
-                if s._pending_ftq_head_valid[tid]:
-                    return False
-            # R20 reference: read _pending_ftq_head so the checker sees it
-            # referenced (data is overwritten on each valid push, so its
-            # state is not authoritative for capacity).
-            for tid in range(s._cfg_max_threads):
-                if s._pending_ftq_head[tid] is not None:
-                    # Stale data from a prior cycle is fine — @update_ff
-                    # cleared valid; the slot is logically empty.
-                    continue
-            return True
-
-        s.ftq_from = CalleeIfcCL(
-            method=ftq_from_method,
-            rdy=_ftq_from_rdy,
-        )
 
         # I-Cache -> Fetch (Fetch Block Spec Section 3.3.17)
         def icache_resp_method(req):
@@ -530,16 +484,10 @@ class FetchCL(Component):
         s.fetch_to_decode = CallerIfcCL(Type=FetchToDecodeReq)
         # Fetch -> I-Cache (Fetch Block Spec Section 3.3.17)
         s.icache_req = CallerIfcCL(Type=FetchToICacheReq)
-        # Fetch -> I-Cache flush (ICache_Block_Spec Section 3.8, ADR 0011).
-        # Issued on any committed store / fence.i so the I-Cache invalidates
-        # its cached lines (self-modifying-code coherence).
-        s.icache_flush = CallerIfcCL(Type=ICacheFlushReq)
         # Fetch -> BAC resteer (Fetch Block Spec Section 3.6)
         s.bac_resteer_to_bac = CallerIfcCL(Type=FetchToBACResteerReq)
         # Fetch -> FTQ: pop_head (Fetch Block Spec Section 3.2)
         s.ftq_pop_head = CallerIfcCL(Type=PopHeadReq)
-        # Fetch -> FTQ: clear_head_history (Fetch Block Spec Section 3.2)
-        s.ftq_clear_head_history = CallerIfcCL(Type=None)
         # Plan-set 2026-08-28 round 4 (FTQ-peek-driven I-cache request):
         # Fetch reads the FTQ peek (next-FT entry) and advances / resets it.
         # Wired at the Frontend to FTQ.ftq_peek_*.
@@ -547,7 +495,6 @@ class FetchCL(Component):
             Type=None
         )  # Returns FTQHeadEntry or None
         s.ftq_peek_advance = CallerIfcCL(Type=None)
-        s.ftq_peek_read_stall = CallerIfcCL(Type=None)  # Returns bool
         s.ftq_peek_valid = CallerIfcCL(Type=None)  # Returns bool
         # Exported for parent-level wiring: FrontEnd connects this to BAC's
         # FTQ (frontend_cl.py:162 `s.fetch.ftq_peek_reset //= s.bac.ftq.ftq_peek_reset`).
@@ -570,17 +517,11 @@ class FetchCL(Component):
         def _do_icache_req_send(req):
             s.icache_req(req)
 
-        def _do_icache_flush_send(req):
-            s.icache_flush(req)
-
         def _do_bac_resteer_send(req):
             s.bac_resteer_to_bac(req)
 
         def _do_fetch_to_decode_send(req):
             s.fetch_to_decode(req)
-
-        def _do_ftq_clear_head_history(tid):
-            s.ftq_clear_head_history(tid)
 
         def _do_ftq_pop_head(req):
             s.ftq_pop_head(req)
@@ -594,17 +535,15 @@ class FetchCL(Component):
         def _make_ctrl_req(cmd_val, val_bool):
             return PerThreadFetchCtrlReq(cmd=cmd_val, val=val_bool)
 
-        def _make_pop_head_req(tid_val):
-            return PopHeadReq(tid=tid_val)
+        def _make_pop_head_req(tid_val, ft_end_pc_val=0):
+            return PopHeadReq(tid=tid_val, ft_end_pc=ft_end_pc_val)
 
         def _make_stall_flags(decode_val):
             return StallFlags(decode=decode_val)
 
         s._do_icache_req_send = _do_icache_req_send
-        s._do_icache_flush_send = _do_icache_flush_send
         s._do_bac_resteer_send = _do_bac_resteer_send
         s._do_fetch_to_decode_send = _do_fetch_to_decode_send
-        s._do_ftq_clear_head_history = _do_ftq_clear_head_history
         s._do_ftq_pop_head = _do_ftq_pop_head
         s._do_ftq_peek_advance = _do_ftq_peek_advance
         s._make_squash_req = _make_squash_req
@@ -644,17 +583,16 @@ class FetchCL(Component):
             for tid in range(s._cfg_max_threads):
                 s._next_stalls_decode[tid] = s._state_stalls[tid].decode
                 s._next_thread_skip[tid] = False
-                s._pending_ftq_clear_head_history[tid] = False
                 s._pending_ftq_pop_req[tid] = False
+                s._pending_ftq_pop_end_pc[tid] = 0
                 s._pending_ftq_peek_advance[tid] = False
+                s._pending_ftq_peek_reset[tid] = False
 
             # Reset CallerIfcCL buffers for this cycle
             s._next_caller_icache_req_valid = False
-            s._next_caller_icache_flush_valid = False
             s._next_caller_bac_resteer_req_valid = False
             s._next_caller_fetch_to_decode_valid = False
             s._next_caller_icache_req = None
-            s._next_caller_icache_flush = None
             s._next_caller_bac_resteer_req = None
             s._next_caller_fetch_to_decode_req = None
 
@@ -677,58 +615,6 @@ class FetchCL(Component):
                     s._cfg_pt_squash[tid](s._make_squash_req(ci.pc, tid))
                     s._fq_flush_all(tid)
                     s._next_thread_skip[tid] = True
-                    # Clear cached FTQ head so Fetch doesn't see stale
-                    # FTQ data after squash. FTQ will push an invalid head
-                    # in the same cycle via its own squash handling, but
-                    # clearing locally ensures the cache is clean even if
-                    # the FTQ push has a timing bubble.
-                    s._pending_clear_ftq_head[tid] = True
-
-                # ADR 0011: store-to-fetch coherence.  A committed store
-                # invalidates the per-thread fetch/merge buffers so the next
-                # fetch re-reads memory (self-modifying-code eventuality).
-                # fence.i flushes via its serialize-after squash (do_squash),
-                # not through this flag.  The per-thread flush runs before
-                # Step 4's tick in this same @update_once, so a re-fetch
-                # (icache_req) sees the freshly invalidated buffer.  The
-                # I-Cache flush req is buffered and dispatched in Step 7.
-                if ci.icacheFlush:
-                    s._cfg_pt_control[tid](
-                        s._make_ctrl_req("flush_fetch", True)
-                    )
-                    # ADR 0011: drop any in-flight I-Cache response for this
-                    # thread.  The response may be STALE (served before the
-                    # committed store) and, because the testbench always uses
-                    # txn_id=0, it would collide with the post-flush
-                    # re-allocation (same txn_id) and refill the fetch buffer
-                    # with the pre-store line (stale-icache-buf race).  The
-                    # re-request issued by Step 4 fetches the fresh line.
-                    # The consumed flag clears the committed state buffer in
-                    # @update_ff (R15: no direct state write in @update_once);
-                    # the Step 3b processing of a buffered stale response is
-                    # dropped because the flush squashed the I-Cache linked
-                    # buffer (find_by_txn_id returns 0).
-                    #
-                    # Plan-set 2026-08-28 (v3.1) translation fix: with
-                    # txn_id = idx (v3) and the Discarded-drain squash
-                    # (v3.1), a stale response routed to a Discarded entry is
-                    # consumed to FREE it (never delivers data).  DROPPING
-                    # the pending response here would ORPHAN the Discarded
-                    # entry (its response never arrives, free_head stays 0,
-                    # fetch livelocks).  The flush's squash already protects
-                    # against stale-data refill: the just-squashed entry is
-                    # Discarded, so its response frees it without touching
-                    # the fetch buffer.  Do NOT drop the pending response.
-                    s._pending_icache_resp_consumed[tid] = True
-                    if not s._next_caller_icache_flush_valid:
-                        s._next_caller_icache_flush = ICacheFlushReq(  # cl_check: allow=R32  ICacheFlushReq is an external @dataclass msg constructor (ICache_Block_Spec §3.8)
-                            flush_req_valid=True,
-                            flush_req_type=FLUSH_INVALIDATE_ALL,
-                            flush_req_tid=tid,
-                        )
-                        s._next_caller_icache_flush_valid = True
-
-
             # GAP-02: Decode squash (Priority 4)
             # Spec reference: Fetch Block Spec Section 2.11 Priority 4:
             #   "dec_squash_valid (if not already squashing)".
@@ -757,8 +643,6 @@ class FetchCL(Component):
                     )
                     s._fq_flush_all(tid)
                     s._next_thread_skip[tid] = True
-                    # Clear cached FTQ head (same rationale as commit squash)
-                    s._pending_clear_ftq_head[tid] = True
                 s._pending_decode_squash = None
                 s._pending_decode_squash_valid = False
 
@@ -813,11 +697,10 @@ class FetchCL(Component):
             # Step 5: Pipelined I-cache accesses (Fetch Block Spec Section 2.20 step 5)
             # Step 5 (REMOVED): Pipelined I-cache accesses
             # (Fetch Block Spec Section 2.20 step 5) — deleted by plan-set
-            # 2026-08-28 round 4: the I-cache request source is now the FTQ
-            # peek (the next-FT line), issued inside the per-thread tick via
-            # _issue_peek_icache_request.  One request source per cycle per
-            # thread (demand XOR peek) — the single-slot
-            # _next_caller_icache_req is no longer a two-writer race.
+            # ADR-0052 D9.2: the I-cache request source is the fetch-target
+            # requester inside the per-thread tick (`_request_next_ft`) — one
+            # source per thread per cycle, so the single-slot
+            # _next_caller_icache_req has no second writer.
 
             # Step 6: Drain fetch queues via _pt_drain
             # (Fetch Block Spec Section 2.7, 2.20 step 6)
@@ -845,18 +728,6 @@ class FetchCL(Component):
                     s._do_icache_req_send(s._next_caller_icache_req)
                     s._next_caller_icache_req_valid = False
 
-            # ADR 0011: dispatch the buffered I-Cache flush request
-            # (ICache_Block_Spec Section 3.8).  Guarded so an unwired
-            # flush port (e.g. the bare-metal testbench's direct-memory
-            # I-Cache responder) is a no-op.
-            if s._next_caller_icache_flush_valid:
-                if (
-                    s.icache_flush.rdy.method is not None
-                    and s.icache_flush.rdy()
-                ):
-                    s._do_icache_flush_send(s._next_caller_icache_flush)
-                    s._next_caller_icache_flush_valid = False
-
             if (
                 s._next_caller_bac_resteer_req_valid
                 and s.bac_resteer_to_bac.rdy()
@@ -873,18 +744,9 @@ class FetchCL(Component):
                 s._do_fetch_to_decode_send(s._next_caller_fetch_to_decode_req)
                 s._next_caller_fetch_to_decode_valid = False
 
-            # Dispatch FTQ clear_head_history requests (Fetch Block Spec Section 3.2)
-            # Spec change 3/8: clear_head_history before popHead on correctly predicted targets
-            for tid in range(s._cfg_max_threads):
-                if s._pending_ftq_clear_head_history[
-                    tid
-                ] and s.ftq_clear_head_history.rdy(tid):
-                    s._do_ftq_clear_head_history(tid)
-                    s._pending_ftq_clear_head_history[tid] = False
-
-            # Plan-set 2026-08-28 round 4: dispatch FTQ peek-advance requests.
-            # Routed to the SM (via FTQ), buffered before up_ftq_sm so the SM
-            # can perform the same-cycle 3-action (pop + peek-advance).
+            # ADR-0052 D9.2: dispatch the cursor advances.  Routed to the SM
+            # (via FTQ).  There is no longer a pop+advance 3-action: the pop
+            # does not consult the cursor, so the two move independently.
             for tid in range(s._cfg_max_threads):
                 if (
                     s._pending_ftq_peek_advance[tid]
@@ -894,13 +756,28 @@ class FetchCL(Component):
                     s._do_ftq_peek_advance(tid)
                     s._pending_ftq_peek_advance[tid] = False
 
+            # ADR-0052 D9 rule (i): re-arm the request cursor onto the head.  The
+            # per-thread requester asks for this after a path destroyed the prefetch
+            # buffer, and only once a head exists to seat on.
+            for tid in range(s._cfg_max_threads):
+                if (
+                    s._pending_ftq_peek_reset[tid]
+                    and s.ftq_peek_reset.rdy.method is not None
+                    and s.ftq_peek_reset.rdy()
+                ):
+                    s.ftq_peek_reset(tid)
+                    s._pending_ftq_peek_reset[tid] = False
+
             # Dispatch FTQ pop_head requests (Fetch Block Spec Section 3.2)
             # Pop FTQ head entry after consuming its fetch target range
             for tid in range(s._cfg_max_threads):
                 if s._pending_ftq_pop_req[tid] and s.ftq_pop_head.rdy():
-                    s._do_ftq_pop_head(s._make_pop_head_req(tid))
+                    s._do_ftq_pop_head(
+                        s._make_pop_head_req(
+                            tid, s._pending_ftq_pop_end_pc[tid]
+                        )
+                    )
                     s._pending_ftq_pop_req[tid] = False
-                    s._pending_clear_ftq_head[tid] = True
 
             # Step 8: Update global fetch status (Fetch Block Spec Section 5.3)
             update_fetch_status()
@@ -921,7 +798,7 @@ class FetchCL(Component):
             Spec reference: Fetch Block Spec Section 2.10 SMT Fetch Policy.
             RoundRobin policy:
               - Filter candidates to threads in eligible status
-                (Running, IcacheAccessComplete, Idle, Squashing, FtqWait)
+                (Running, IcacheAccessComplete, Idle, Squashing)
               - Rotate through priority_list
               - Return selected thread ID or InvalidThreadID
 
@@ -959,7 +836,6 @@ class FetchCL(Component):
                     FetchStatus.Running,
                     FetchStatus.IcacheAccessComplete,
                     FetchStatus.Idle,
-                    FetchStatus.FtqWait,
                     FetchStatus.Squashing,
                     FetchStatus.TrapPending,
                 ):
@@ -1037,7 +913,6 @@ class FetchCL(Component):
             pt = s._cfg_per_thread[tid]
             pt.clear_states()
             s._next_stalls_decode[tid] = False
-            s._state_ftq_head[tid] = None
             s._state_icache_resp_buf[tid] = None
             s._state_bac_resteer_ack_buf[tid] = None
             s._fq_flush_all(tid)
@@ -1059,7 +934,6 @@ class FetchCL(Component):
             for tid in range(cfg_max_threads):
                 s._cfg_per_thread[tid].reset_stage()
             s._next_stalls_decode = [False] * cfg_max_threads
-            s._state_ftq_head = [None] * cfg_max_threads
             s._state_icache_resp_buf = [None] * cfg_max_threads
             s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
             s._next_thread_skip = [False] * cfg_max_threads
@@ -1098,7 +972,6 @@ class FetchCL(Component):
                     FetchStatus.Running,
                     FetchStatus.Squashing,
                     FetchStatus.IcacheAccessComplete,
-                    FetchStatus.FtqWait,
                     FetchStatus.TrapPending,
                 ):
                     s._next_global_status = FetchGlobalStatus.Active
@@ -1170,13 +1043,17 @@ class FetchCL(Component):
             _ftq_peek_end_pc = (
                 _peek_entry.end_pc if _peek_entry is not None else 0
             )
-            _ftq_peek_read_stall = (
-                s.ftq_peek_read_stall(tid)
-                if (
-                    s.ftq_peek_read_stall.rdy.method is not None
-                    and s.ftq_peek_read_stall.rdy()
-                )
-                else False
+            # ADR-0052 D9: the whole stamp of the FT the request cursor names, so
+            # a prefetch-buffer entry can say which fetch target its bytes are FOR.
+            # Read from `_peek_entry`, the same object start_pc/end_pc already come
+            # from, so this costs no new FTQ port.  NOT a claim that the cursor is
+            # head+1 — it is a free-running prefetch position, and the stamp names
+            # the FT that was requested, which is all the entry needs to know.
+            _peek_bb = (
+                None
+                if _peek_entry is None
+                or getattr(_peek_entry, "ft_bb_idx", None) in (None, -1)
+                else _peek_entry.ft_bb_idx
             )
 
             return PerThreadFetchTickReq(
@@ -1185,69 +1062,33 @@ class FetchCL(Component):
                     ci.interruptPending if ci is not None else False
                 ),
                 pt_num_inst=s._next_num_inst,
-                pt_ftq_head_valid=(s._state_ftq_head[tid] is not None),
-                pt_ftq_start_pc=(
-                    s._state_ftq_head[tid].start_pc
-                    if s._state_ftq_head[tid] is not None
-                    else 0
-                ),
-                pt_ftq_end_pc=(
-                    s._state_ftq_head[tid].end_pc
-                    if s._state_ftq_head[tid] is not None
-                    else 0
-                ),
-                pt_ftq_predicted_taken=(
-                    s._state_ftq_head[tid].branch_taken
-                    if s._state_ftq_head[tid] is not None
-                    else False
-                ),
-                pt_ftq_is_branch=(
-                    s._state_ftq_head[tid].is_branch
-                    if s._state_ftq_head[tid] is not None
-                    else False
-                ),
-                # I6 (plan-set 2026-09-22, Fix 3): no FTQ head means NO
-                # known BB row — `None`, not `0`.  `0` is a legal allocated
-                # index, so `0` here would stamp every headless instruction
-                # with row 0's identity (the req-4 defect).  The FTQ's own
-                # sentinel is `-1` (ftq_cl.py:573) and it is discarded here;
-                # `_u8(-1) & 0xFF == 255` is ALSO a legal index, which is why
-                # the guard has to be out of band.
-                pt_ftq_bb_idx=(
-                    s._state_ftq_head[tid].ft_bb_idx
-                    if s._state_ftq_head[tid] is not None
-                    else None
-                ),
-                pt_ftq_pred_target=(
-                    s._state_ftq_head[tid].pred_target
-                    if s._state_ftq_head[tid] is not None
-                    else 0
-                ),
-                # v2 window facts (FTQ/Fetch/Decode delta spec 2.1): per-thread
-                # fetch derives `slot = (pc - window_base) >> 1` (ABSOLUTE
-                # window slot) and `is_member = (slots_valid >> slot) & 1` to
-                # attach the member identity.  Without these the fields default
-                # to 0 and `is_member` is structurally always false.
-                pt_ftq_window_base=(
-                    s._state_ftq_head[tid].window_base
-                    if s._state_ftq_head[tid] is not None
-                    else 0
-                ),
-                pt_ftq_slots_valid=(
-                    s._state_ftq_head[tid].slots_valid
-                    if s._state_ftq_head[tid] is not None
-                    else 0
-                ),
-                pt_ftq_slot_size=(
-                    s._state_ftq_head[tid].slot_size
-                    if s._state_ftq_head[tid] is not None
-                    else 0
-                ),
+                # ADR-0052 D13: the `pt_ftq_*` HEAD fields are gone.  The walk
+                # reads the stamp of the assemble stage it stands on, which was
+                # created when the target was requested, so the queue's head no
+                # longer has to travel to Fetch to be known.
+
                 # Plan-set 2026-08-28 round 4: the FTQ peek (next-FT entry).
                 pt_ftq_peek_valid=_ftq_peek_valid,
                 pt_ftq_peek_start_pc=_ftq_peek_start_pc,
                 pt_ftq_peek_end_pc=_ftq_peek_end_pc,
-                pt_ftq_peek_read_stall=_ftq_peek_read_stall,
+                pt_ftq_peek_bb_idx=_peek_bb,
+                pt_ftq_peek_pred_target=(
+                    _peek_entry.pred_target if _peek_entry is not None else 0
+                ),
+                pt_ftq_peek_is_branch=(
+                    _peek_entry.is_branch if _peek_entry is not None else False
+                ),
+                pt_ftq_peek_predicted_taken=(
+                    _peek_entry.branch_taken
+                    if _peek_entry is not None
+                    else False
+                ),
+                pt_ftq_peek_window_base=(
+                    _peek_entry.window_base if _peek_entry is not None else 0
+                ),
+                pt_ftq_peek_slots_valid=(
+                    _peek_entry.slots_valid if _peek_entry is not None else 0
+                ),
                 # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: misa.C for
                 # the per-thread fetch IALIGN check. Read the committed misa
                 # (0x301) from the CSRFile each cycle; default 1 (C set) when
@@ -1305,6 +1146,7 @@ class FetchCL(Component):
                     s._next_caller_icache_req = FetchToICacheReq(
                         icache_req_valid=True,
                         icache_req_vaddr=resp.pt_icache_req_vaddr,
+                        icache_req_size=s._cfg_ft_size,
                         icache_req_tid=tid,
                         icache_req_txn_id=resp.pt_icache_req_txn_id,
                         icache_req_cur_priv=_vctx.cur_priv,
@@ -1322,6 +1164,7 @@ class FetchCL(Component):
                     s._next_caller_icache_req = FetchToICacheReq(
                         icache_req_valid=True,
                         icache_req_vaddr=resp.pt_icache_req_vaddr,
+                        icache_req_size=s._cfg_ft_size,
                         icache_req_tid=tid,
                         icache_req_txn_id=resp.pt_icache_req_txn_id,
                     )
@@ -1338,19 +1181,19 @@ class FetchCL(Component):
                 )
                 s._next_caller_bac_resteer_req_valid = True
 
-            # Buffer FTQ clear_head_history signal (Spec change 3/8)
-            if resp.pt_ftq_clear_head_history:
-                s._pending_ftq_clear_head_history[tid] = True
-
             # Buffer FTQ pop_head signal (Spec Section 3.2)
             if resp.pt_ftq_pop_req:
                 s._pending_ftq_pop_req[tid] = True
+                s._pending_ftq_pop_end_pc[tid] = resp.pt_ftq_pop_end_pc
 
-            # Plan-set 2026-08-28 round 4: buffer the FTQ peek-advance.
-            # Set by _issue_peek_icache_request on issue and at every
-            # FTQ-pop site (so the SM can perform the same-cycle 3-action).
+            # ADR-0052 D9.2: buffer the cursor advance.  Set by the requester
+            # only when it grants a request for the target the cursor names (or
+            # seats the cursor by granting the head); no pop site sets it, since
+            # the pop no longer consults the cursor.
             if resp.pt_ftq_peek_advance:
                 s._pending_ftq_peek_advance[tid] = True
+            if resp.pt_ftq_peek_reset:
+                s._pending_ftq_peek_reset[tid] = True
 
             # Update global instruction count (Fetch Block Spec Section 2.6)
             s._next_num_inst += resp.pt_new_num_inst
@@ -1372,7 +1215,6 @@ class FetchCL(Component):
                     FetchStatus.Running,
                     FetchStatus.IcacheAccessComplete,
                     FetchStatus.Idle,
-                    FetchStatus.FtqWait,
                     FetchStatus.Squashing,
                     FetchStatus.TrapPending,
                 ):
@@ -1619,7 +1461,6 @@ class FetchCL(Component):
                     # @update_ff cannot call CL method ports)
                     s._cfg_per_thread[tid].reset_stage()
                 s._state_stalls = _make_default_stall_flags()
-                s._state_ftq_head = [None] * cfg_max_threads
                 s._state_bc_snapshot = [None] * cfg_max_threads
                 s._state_icache_resp_buf = [None] * cfg_max_threads
                 s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
@@ -1641,25 +1482,21 @@ class FetchCL(Component):
                 s._pending_bc = None
                 s._pending_decode_squash = None
                 s._pending_decode_squash_valid = False
-                s._pending_ftq_head_valid = [False] * cfg_max_threads
                 s._pending_icache_resp_valid = [False] * cfg_max_threads
                 s._pending_bac_resteer_ack_valid = [False] * cfg_max_threads
-                s._pending_ftq_head = [None] * cfg_max_threads
                 s._pending_icache_resp = [None] * cfg_max_threads
                 s._pending_bac_resteer_ack = [None] * cfg_max_threads
                 s._pending_icache_resp_consumed = [False] * cfg_max_threads
-                s._pending_ftq_clear_head_history = [False] * cfg_max_threads
                 s._pending_ftq_pop_req = [False] * cfg_max_threads
-                s._pending_clear_ftq_head = [False] * cfg_max_threads
+                s._pending_ftq_pop_end_pc = [0] * cfg_max_threads
                 s._pending_ftq_peek_advance = [False] * cfg_max_threads
+                s._pending_ftq_peek_reset = [False] * cfg_max_threads
 
                 # Reset CallerIfcCL buffers
                 s._next_caller_icache_req_valid = False
-                s._next_caller_icache_flush_valid = False
                 s._next_caller_bac_resteer_req_valid = False
                 s._next_caller_fetch_to_decode_valid = False
                 s._next_caller_icache_req = None
-                s._next_caller_icache_flush = None
                 s._next_caller_bac_resteer_req = None
                 s._next_caller_fetch_to_decode_req = None
 
@@ -1698,19 +1535,12 @@ class FetchCL(Component):
             else:
                 # --- Apply pending CalleeIfcCL buffers to state ---
 
-                # Squash-triggered FTQ head clear (applied first so that
-                # any concurrent FTQ push of a fresh head from BAC's new
-                # fetch targets overrides the cleared state).
-                for tid in range(s._cfg_max_threads):
-                    if s._pending_clear_ftq_head[tid]:
-                        s._state_ftq_head[tid] = None
-                        s._pending_clear_ftq_head[tid] = False
+                # ADR-0052 D13 deleted this block with the cache it
+                # maintained.  D11's law — a squash's clear must consume the
+                # head push in flight — was a rule about a COPY arriving
+                # after the original was destroyed; with no copy there is no
+                # such race, and nothing here has to win.
 
-                # FTQ head entries (Fetch Block Spec Section 3.2)
-                for tid in range(s._cfg_max_threads):
-                    if s._pending_ftq_head_valid[tid]:
-                        s._state_ftq_head[tid] = s._pending_ftq_head[tid]
-                        s._pending_ftq_head_valid[tid] = False
 
                 # I-Cache responses (Fetch Block Spec Section 3.3.17)
                 # IMPORTANT: Apply consumed flag BEFORE committing new pending
@@ -1896,3 +1726,60 @@ class FetchCL(Component):
             fq_cnt = s._state_fq_count[tid]
             parts.append(f"T{tid}:{status.name}:0x{pc:x}:fq={fq_cnt}")
         return f"Fetch:{s._state_global_status.name} [" + " ".join(parts) + "]"
+
+    def get_perf(s):
+        """Pair-pop census, summed over the threads (ADR-0052 D9.3).
+
+        Read-time aggregation, the same shape the BPU accessor uses: the counters live
+        where the pops happen. `pair_pop_mismatch` is the positional check — the entry
+        freed at a release must be the released target's — and a non-zero value is a
+        request-path defect, not back-pressure.
+        """
+        releases = 0
+        mismatch = 0
+        stale = 0
+        unstamped = 0
+        undelivered = 0
+        straddle_emitted = 0
+        straddle_waited = 0
+        allocs = 0
+        fills = 0
+        discarded = 0
+        consumes = 0
+        requests = 0
+        live = 0
+        pc_below = 0
+        for pt in s._cfg_per_thread:
+            releases += pt.get_pair_pop_releases()
+            mismatch += pt.get_pair_pop_mismatch()
+            stale += pt.get_pair_pop_stale()
+            unstamped += pt.get_stage_unstamped()
+            undelivered += pt.get_pair_pop_undelivered()
+            straddle_emitted += pt.get_straddle_emitted()
+            straddle_waited += pt.get_straddle_waited()
+            allocs += pt.get_pdb_allocs()
+            fills += pt.get_ab_fills()
+            discarded += pt.get_pdb_discarded()
+            consumes += pt.get_peek_consumes()
+            requests += pt.get_icache_requests()
+            live += pt.get_ledger_live()
+            pc_below += pt.get_pc_below_stage()
+        return {
+            "pair_pop_releases": releases,
+            "pair_pop_mismatch": mismatch,
+            "pair_pop_stale_release": stale,
+            "stage_unstamped": unstamped,
+            "pair_pop_undelivered": undelivered,
+            "straddle_emitted": straddle_emitted,
+            "straddle_waited": straddle_waited,
+            # ADR-0052 D15: the claim's accounting.  The residual is evaluated
+            # here, so the printed value and the required one are one expression.
+            "pdb_allocs": allocs,
+            "ab_fills": fills,
+            "pdb_discarded": discarded,
+            "peek_consumes": consumes,
+            "icache_requests": requests,
+            "pdb_live": live,
+            "pc_below_stage": pc_below,
+            "pdb_pairing_residual": allocs - fills - discarded - live,
+        }

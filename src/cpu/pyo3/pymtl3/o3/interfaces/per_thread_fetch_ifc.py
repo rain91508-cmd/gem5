@@ -29,20 +29,16 @@ class PerThreadFetchTickReq:
     """
 
     # External signal fields
+    # ADR-0052 D13: the `pt_ftq_*` HEAD fields are gone (`head_valid`, `start_pc`,
+    # `end_pc`, `predicted_taken`, `is_branch`, `bb_idx`, `pred_target`,
+    # `window_base`, `slots_valid`).  Fetch used to be handed a copy of the queue's
+    # head each cycle and assemble against it; the assemble stage now carries the
+    # stamp of the target it holds, created when that target was requested.  What
+    # still crosses this boundary is the REQUEST CURSOR -- the peek -- because the
+    # requester asks for the target behind the one being assembled.
     pt_stalls_decode: bool = False
     pt_interrupt_pending: bool = False
     pt_num_inst: int = 0
-    pt_ftq_head_valid: bool = False
-    pt_ftq_start_pc: int = 0
-    pt_ftq_end_pc: int = 0
-    pt_ftq_predicted_taken: bool = False
-    pt_ftq_is_branch: bool = False
-    # --- I6 (plan-set 2026-09-22, Fix 3): `None` = absent ------------------
-    # `0` is a LEGAL allocated row index (BasicBlockIdxWidth=8), so it cannot
-    # stand for "absent".  `None` is the out-of-band guard (same convention as
-    # `bc_commit_bb_idx` in bac_ctrl_ifc.py); it must survive to_dict/from_dict.
-    pt_ftq_bb_idx: Optional[int] = None
-    pt_ftq_pred_target: int = 0
     # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: misa.C (bit 2 of
     # misa 0x301), read from the CSRFile by FetchCL each cycle. 1 = RVC
     # enabled (IALIGN=16, 2-byte fetch legal at any even PC); 0 = IALIGN=32
@@ -56,46 +52,49 @@ class PerThreadFetchTickReq:
     # line (replacing the blind linear prefetch).
     pt_ftq_peek_valid: bool = False
     pt_ftq_peek_start_pc: int = 0
-    # ADR 0018 (FT true-end driven peek): the peek FT's end_pc.  The peek
-    # I-cache request is driven from the peek FT's END so the straddle-trail
-    # line (the line covering the last byte of the peek FT) is prefetched,
-    # which the start-line probe (addr 0017) skips as a same-line duplicate.
+    # The peeked FT's end_pc.  ADR-0018 asked for it to drive an END-covering
+    # line request; ADR-0052 voided that (an FT lies inside one window, so start
+    # and end select the same request).  It is carried for a different reason now:
+    # the request cursor's FT stamp (ADR-0052 D9) needs the range it requested.
     pt_ftq_peek_end_pc: int = 0
-    pt_ftq_peek_read_stall: bool = False
-    # --- v2 delta (FTQ_Fetch_Decode_CL_v2_Delta_Spec.md §1.1 / §2.1) ---
-    # The FTQ head entry's window facts, carried so Fetch can derive, per
-    # instruction: `slot = (pc - window_base) >> 1` (the ABSOLUTE window
-    # slot), `is_member = (slots_valid >> slot) & 1`, and mark ①.  Fetch
-    # needs no FT_SIZE because the base is carried.
-    pt_ftq_window_base: int = 0  # align_down(start_pc, FT_SIZE)
-    pt_ftq_slots_valid: int = 0  # 16-bit absolute member bitmap (== BPU
-    # ft_bitmap); bit i = a BTB-resident member starts at byte offset 2i
-    # from window_base
-    pt_ftq_slot_size: int = 0  # 2 bits x 16, field i = 0 (2B) / 1 (4B)
+    # --- ADR-0052 D9: the peeked FT's full stamp ------------------------------
+    # A prefetch-buffer entry carries the fetch target it was REQUESTED FOR, and
+    # the request is made for the FT the cursor names.  The cursor is a
+    # free-running prefetch position, NOT necessarily head+1, so this is the FT
+    # whose range was asked for and nothing more — which is exactly what the stamp
+    # has to be.  `None` is the out-of-band "absent" for `bb_idx`.
+    pt_ftq_peek_bb_idx: Optional[int] = None
+    pt_ftq_peek_pred_target: int = 0
+    pt_ftq_peek_is_branch: bool = False
+    pt_ftq_peek_predicted_taken: bool = False
+    pt_ftq_peek_window_base: int = 0
+    pt_ftq_peek_slots_valid: int = 0
+    # --- v2 delta §1.1 / §2.1: the window facts ride the STAMP now ---
+    # `slot = (key - window_base) >> 1` and `is_member = (slots_valid >> slot) & 1`
+    # come from the stamp of the stage being assembled (ADR-0052 D13), which carries
+    # the same two fields the head used to be handed over with.
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "pt_stalls_decode": bool(self.pt_stalls_decode),
             "pt_interrupt_pending": bool(self.pt_interrupt_pending),
             "pt_num_inst": _u8(self.pt_num_inst),
-            "pt_ftq_head_valid": bool(self.pt_ftq_head_valid),
-            "pt_ftq_start_pc": _u64(self.pt_ftq_start_pc),
-            "pt_ftq_end_pc": _u64(self.pt_ftq_end_pc),
-            "pt_ftq_predicted_taken": bool(self.pt_ftq_predicted_taken),
-            "pt_ftq_is_branch": bool(self.pt_ftq_is_branch),
-            # `_u8(None)` raises; guard before masking (types.py:35).
-            "pt_ftq_bb_idx": (
-                None if self.pt_ftq_bb_idx is None else _u8(self.pt_ftq_bb_idx)
-            ),
-            "pt_ftq_pred_target": _u64(self.pt_ftq_pred_target),
             "pt_misa_c": bool(self.pt_misa_c),
             "pt_ftq_peek_valid": bool(self.pt_ftq_peek_valid),
             "pt_ftq_peek_start_pc": _u64(self.pt_ftq_peek_start_pc),
             "pt_ftq_peek_end_pc": _u64(self.pt_ftq_peek_end_pc),
-            "pt_ftq_peek_read_stall": bool(self.pt_ftq_peek_read_stall),
-            "pt_ftq_window_base": _u64(self.pt_ftq_window_base),
-            "pt_ftq_slots_valid": self.pt_ftq_slots_valid & 0xFFFF,
-            "pt_ftq_slot_size": self.pt_ftq_slot_size & 0xFFFFFFFF,
+            "pt_ftq_peek_bb_idx": (
+                None
+                if self.pt_ftq_peek_bb_idx is None
+                else _u8(self.pt_ftq_peek_bb_idx)
+            ),
+            "pt_ftq_peek_pred_target": _u64(self.pt_ftq_peek_pred_target),
+            "pt_ftq_peek_is_branch": bool(self.pt_ftq_peek_is_branch),
+            "pt_ftq_peek_predicted_taken": bool(
+                self.pt_ftq_peek_predicted_taken
+            ),
+            "pt_ftq_peek_window_base": _u64(self.pt_ftq_peek_window_base),
+            "pt_ftq_peek_slots_valid": _u16(self.pt_ftq_peek_slots_valid),
         }
 
     @classmethod
@@ -104,22 +103,18 @@ class PerThreadFetchTickReq:
             pt_stalls_decode=d.get("pt_stalls_decode", False),
             pt_interrupt_pending=d.get("pt_interrupt_pending", False),
             pt_num_inst=d.get("pt_num_inst", 0),
-            pt_ftq_head_valid=d.get("pt_ftq_head_valid", False),
-            pt_ftq_start_pc=d.get("pt_ftq_start_pc", 0),
-            pt_ftq_end_pc=d.get("pt_ftq_end_pc", 0),
-            pt_ftq_predicted_taken=d.get("pt_ftq_predicted_taken", False),
-            pt_ftq_is_branch=d.get("pt_ftq_is_branch", False),
-            # I6: an absent index stays `None`; never silently 0.
-            pt_ftq_bb_idx=d.get("pt_ftq_bb_idx", None),
-            pt_ftq_pred_target=d.get("pt_ftq_pred_target", 0),
             pt_misa_c=d.get("pt_misa_c", 1),
             pt_ftq_peek_valid=d.get("pt_ftq_peek_valid", False),
             pt_ftq_peek_start_pc=d.get("pt_ftq_peek_start_pc", 0),
             pt_ftq_peek_end_pc=d.get("pt_ftq_peek_end_pc", 0),
-            pt_ftq_peek_read_stall=d.get("pt_ftq_peek_read_stall", False),
-            pt_ftq_window_base=d.get("pt_ftq_window_base", 0),
-            pt_ftq_slots_valid=d.get("pt_ftq_slots_valid", 0),
-            pt_ftq_slot_size=d.get("pt_ftq_slot_size", 0),
+            pt_ftq_peek_bb_idx=d.get("pt_ftq_peek_bb_idx", None),
+            pt_ftq_peek_pred_target=d.get("pt_ftq_peek_pred_target", 0),
+            pt_ftq_peek_is_branch=d.get("pt_ftq_peek_is_branch", False),
+            pt_ftq_peek_predicted_taken=d.get(
+                "pt_ftq_peek_predicted_taken", False
+            ),
+            pt_ftq_peek_window_base=d.get("pt_ftq_peek_window_base", 0),
+            pt_ftq_peek_slots_valid=d.get("pt_ftq_peek_slots_valid", 0),
         )
 
 
@@ -185,11 +180,17 @@ class PerThreadFetchTickResp:
     # instruction in hand can supply it (`fd_inst_bb_idx`).
     pt_bac_resteer_req_bb_idx: Optional[int] = None
     pt_ftq_pop_req: bool = False
-    pt_ftq_clear_head_history: bool = False
-    # Plan-set 2026-08-28 round 4: advance the FTQ peek this cycle (set by
-    # _issue_peek_icache_request on issue, and at every FTQ-pop site so the
-    # SM can perform the same-cycle 3-action pop+peek-advance).
+    # The target the pop was raised for. ASSERTION/DIAGNOSTIC ONLY -- the FTQ's
+    # pop is positional and never selects on this (ADR-0052 D13, D9.3).
+    pt_ftq_pop_end_pc: int = 0
+    # ADR-0052 D9.2: the request cursor moves when a request is GRANTED, and only
+    # then -- it is the ledger of what has been asked for, so an advance that is not
+    # a grant would skip a fetch target whose bytes nobody requested.
     pt_ftq_peek_advance: bool = False
+    # ADR-0052 D9 rule (i): re-seat the cursor on the current FTQ head.  Raised by
+    # the one path that destroys the prefetch buffer -- a squash (ADR-0052 D10) --
+    # and issued by the requester once a head exists to seat on.
+    pt_ftq_peek_reset: bool = False
     pt_dyninsts: List[DynInstFetchDecode] = field(default_factory=list)
     pt_status_change: bool = False
     pt_activity: bool = False
@@ -228,8 +229,9 @@ class PerThreadFetchTickResp:
                 else _u8(self.pt_bac_resteer_req_bb_idx)
             ),
             "pt_ftq_pop_req": bool(self.pt_ftq_pop_req),
-            "pt_ftq_clear_head_history": bool(self.pt_ftq_clear_head_history),
+            "pt_ftq_pop_end_pc": _u64(self.pt_ftq_pop_end_pc),
             "pt_ftq_peek_advance": bool(self.pt_ftq_peek_advance),
+            "pt_ftq_peek_reset": bool(self.pt_ftq_peek_reset),
             "pt_dyninsts": [inst.to_dict() for inst in self.pt_dyninsts],
             "pt_status_change": bool(self.pt_status_change),
             "pt_activity": bool(self.pt_activity),
@@ -265,10 +267,9 @@ class PerThreadFetchTickResp:
             pt_bac_resteer_req_pc=d.get("pt_bac_resteer_req_pc", 0),
             pt_bac_resteer_req_bb_idx=d.get("pt_bac_resteer_req_bb_idx", None),
             pt_ftq_pop_req=d.get("pt_ftq_pop_req", False),
-            pt_ftq_clear_head_history=d.get(
-                "pt_ftq_clear_head_history", False
-            ),
+            pt_ftq_pop_end_pc=d.get("pt_ftq_pop_end_pc", 0),
             pt_ftq_peek_advance=d.get("pt_ftq_peek_advance", False),
+            pt_ftq_peek_reset=d.get("pt_ftq_peek_reset", False),
             pt_dyninsts=[
                 DynInstFetchDecode.from_dict(inst)
                 for inst in d.get("pt_dyninsts", [])

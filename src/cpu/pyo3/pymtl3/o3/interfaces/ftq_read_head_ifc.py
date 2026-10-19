@@ -48,7 +48,6 @@ class FTQHeadEntry:
     pred_target: int = 0  # Predicted target PC, PCStateWidth=64 (valid when is_branch=1)
     is_branch: bool = False  # v2 delta §1.1: this FT ENDS THE BB
     branch_taken: bool = False  # Branch predicted taken
-    bpu_history_valid: bool = False  # BPU history anchor is valid
     # --- v2 delta (FTQ_Fetch_Decode_CL_v2_Delta_Spec.md §1.1) ---
     # Fetch reads `window_base` to compute `slot = (pc - window_base) >> 1`
     # (ABSOLUTE window slot) and `slots_valid` to test membership there
@@ -56,7 +55,6 @@ class FTQHeadEntry:
     window_base: int = 0  # align_down(start_pc, FT_SIZE), AddrWidth=64
     slots_valid: int = 0  # 16-bit absolute member bitmap == the BPU row's
     # `ft_bitmap`; bit i = a member starts at byte offset 2i from window_base
-    slot_size: int = 0  # 2 bits x 16: field i = 0 (2B) / 1 (4B)
 
     # Computed properties (Spec Section 2.1)
     def start_address(self) -> int:
@@ -101,10 +99,8 @@ class FTQHeadEntry:
             "pred_target": self.pred_target,
             "is_branch": bool(self.is_branch),
             "branch_taken": bool(self.branch_taken),
-            "bpu_history_valid": bool(self.bpu_history_valid),
             "window_base": self.window_base & 0xFFFFFFFFFFFFFFFF,
             "slots_valid": self.slots_valid & 0xFFFF,
-            "slot_size": self.slot_size & 0xFFFFFFFF,
         }
 
     @classmethod
@@ -116,10 +112,8 @@ class FTQHeadEntry:
             pred_target=d.get("pred_target", 0),
             is_branch=d.get("is_branch", False),
             branch_taken=d.get("branch_taken", False),
-            bpu_history_valid=d.get("bpu_history_valid", False),
             window_base=d.get("window_base", 0),
             slots_valid=d.get("slots_valid", 0),
-            slot_size=d.get("slot_size", 0),
         )
 
 

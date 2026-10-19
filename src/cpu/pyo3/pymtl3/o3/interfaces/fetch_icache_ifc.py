@@ -12,6 +12,7 @@ from ..params import O3Params as P
 from .types import (
     _u16,
     _u64,
+    _uLine,
 )
 
 
@@ -41,6 +42,12 @@ class FetchToICacheReq:
     icache_req_hgatp: int = 0
     icache_req_hade_m: bool = False
     icache_req_hade_h: bool = False
+    # ADR-0052 D2: the number of bytes the requester wants, taken at an
+    # `icache_req_vaddr` that is aligned to it. Default is the whole line, so
+    # every existing caller is unchanged; the front end moves to `FT_SIZE` when
+    # the assemble stages land. It is a *width*, not a fetch-target fact: the
+    # cache is never told about fetch targets, basic blocks or predictions.
+    icache_req_size: int = P.CacheBlkSize
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -59,6 +66,7 @@ class FetchToICacheReq:
             "icache_req_hgatp": _u64(self.icache_req_hgatp),
             "icache_req_hade_m": bool(self.icache_req_hade_m),
             "icache_req_hade_h": bool(self.icache_req_hade_h),
+            "icache_req_size": int(self.icache_req_size),
         }
 
     @classmethod
@@ -79,6 +87,7 @@ class FetchToICacheReq:
             icache_req_hgatp=d.get("icache_req_hgatp", 0),
             icache_req_hade_m=d.get("icache_req_hade_m", False),
             icache_req_hade_h=d.get("icache_req_hade_h", False),
+            icache_req_size=d.get("icache_req_size", P.CacheBlkSize),
         )
 
 
@@ -100,7 +109,7 @@ class ICacheToFetchResp:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "icache_resp_valid": bool(self.icache_resp_valid),
-            "icache_resp_data": _u64(self.icache_resp_data),
+            "icache_resp_data": _uLine(self.icache_resp_data),
             "icache_resp_txn_id": _u16(self.icache_resp_txn_id),
             "icache_resp_fault": _u16(self.icache_resp_fault),
             "icache_resp_fault_addr": _u64(self.icache_resp_fault_addr),

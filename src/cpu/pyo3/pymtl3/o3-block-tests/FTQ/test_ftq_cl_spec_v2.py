@@ -5,14 +5,15 @@ current FTQCL. Every test in this file is expected to FAIL against
 the current implementation at o3/ftq_cl.py.
 
 Spec reference: FTQ Block Spec v2 (LOCKED removal, lock/is_locked removal,
-popHead Case 2 removal, ft_seqnum_width removal, MaxThreads default change,
-control signal priority change, FSM encoding change).
+ft_seqnum_width removal, MaxThreads default change, control signal priority
+change, FSM encoding change).  v2's "popHead Case 2 removal" and the
+"clear_head_history trigger" change are moot since ADR-0052 D13 item 6 deleted
+the whole pop_head refusal protocol; see the note under Spec Change 4 below.
 """
 
 from .conftest import (
     make_ftq,
     make_ftq_insert_req,
-    make_pop_head_req,
     make_read_head_req,
     tick_commit,
 )
@@ -125,83 +126,15 @@ class TestIsLockedMethodRemoved:
 
 
 # =====================================================================
-# Spec Change 4: popHead Case 2 (LOCKED) removed
+# Spec Change 4 (popHead Case 2) and Spec Change 6 (clear_head_history
+# trigger) are SUPERSEDED by ADR-0052 D13 item 6: the whole pop_head refusal
+# protocol is deleted -- `bpu_history_valid`, `clear_head_history`, the refusal
+# path and `PopHeadResp` are gone, so there is no failure case left to count and
+# no clear whose trigger could be described.  The classes that pinned them are
+# deleted with the protocol; the surviving law (an unconditional pop that
+# answers None, and a caller-bug assert on a headless pop) is pinned in
+# `test_ftq_cl.py::TestPopHeadOperations`.
 # =====================================================================
-
-
-class TestPopHeadCase2Removed:
-    """Spec Change 4: popHead Case 2 (LOCKED) removed.
-
-    popHead should only have 1 failure case (bpu_history_valid==1),
-    not 2. fail_reason=1 (Case 2: LOCKED) should never be returned.
-    """
-
-    def test_pop_head_only_one_failure_case(self):
-        """popHead should only have 1 failure case, not 2.
-
-        Spec reference: Spec v2 — Case 2 (LOCKED) removed.
-        The only failure is bpu_history_valid=True -> fail_reason=0.
-        """
-        ftq = make_ftq()
-        # Insert an entry (bpu_history_valid is implicit True)
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        tick_commit(ftq)
-
-        # In the old impl, we could trigger Case 2 by locking then popping.
-        # In the new spec, lock() doesn't exist, so there's no way to get
-        # fail_reason=1. Verify that popHead only returns fail_reason=0
-        # on failure.
-        resp = ftq.pop_head(make_pop_head_req(tid=0))
-        assert resp.success is False
-        assert resp.fail_reason == 0, (
-            f"popHead fail_reason={resp.fail_reason}, expected 0 "
-            "(Case 2 removed, only bpu_history_valid failure exists)"
-        )
-
-    def test_pop_head_valid_and_bpu_history_valid_returns_fail_reason_0(self):
-        """When FTQ is VALID and head has bpu_history_valid=True, popHead
-        returns fail_reason=0 (not 1).
-
-        Spec reference: Spec v2 — only 1 failure case remains.
-        """
-        ftq = make_ftq()
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        tick_commit(ftq)
-
-        # FTQ is VALID, head has bpu_history_valid=True (implicit)
-        assert ftq._state_ftq_status[0] == FTQCL.VALID
-        resp = ftq.pop_head(make_pop_head_req(tid=0))
-        assert resp.valid is True
-        assert resp.success is False
-        assert resp.fail_reason == 0
-
-    def test_pop_head_never_returns_fail_reason_1(self):
-        """popHead should never return fail_reason=1 (Case 2 was removed).
-
-        Spec reference: Spec v2 — Case 2 (LOCKED) removed entirely.
-        fail_reason=1 should be impossible since LOCKED state doesn't exist.
-        """
-        ftq = make_ftq()
-        # In the current implementation, lock() exists and can cause
-        # fail_reason=1. In the new spec, this should be impossible.
-        # We test by attempting the old path and asserting it should not
-        # produce fail_reason=1.
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        tick_commit(ftq)
-
-        # If lock() doesn't exist (Spec Change 2), we can't trigger Case 2.
-        # But if lock() still exists in current impl, we can show it produces
-        # fail_reason=1 — which is the bug we're testing for.
-        if hasattr(ftq, "lock") and callable(ftq.lock):
-            ftq.lock(0)
-            tick_commit(ftq)
-            resp = ftq.pop_head(make_pop_head_req(tid=0))
-            # This WILL fail: current impl returns fail_reason=1
-            # New spec says this should never happen
-            assert resp.fail_reason != 1, (
-                "popHead returned fail_reason=1 (LOCKED Case 2), "
-                "but Case 2 is removed in spec v2"
-            )
 
 
 # =====================================================================
@@ -251,37 +184,6 @@ class TestFtSeqnumWidthRemoved:
         ftq = make_ftq()
         assert not hasattr(ftq, "_head_seqnum"), (
             "ftq._head_seqnum should not exist; seqnum removed from FTQ"
-        )
-
-
-# =====================================================================
-# Spec Change 6: clear_head_history trigger changed from BAC to Fetch
-# =====================================================================
-
-
-class TestClearHeadHistoryTriggerChange:
-    """Spec Change 6: clear_head_history trigger changed from BAC to Fetch.
-
-    The clear_head_history method should reference Fetch (not BAC) in its
-    description, since Fetch is now the caller.
-    """
-
-    def test_clear_head_history_mentions_fetch(self):
-        """clear_head_history docstring should mention 'Fetch' not 'BAC'.
-
-        Spec reference: Spec v2 — clear_head_history is triggered by Fetch.
-        This is a soft test checking the method exists and its docstring
-        references Fetch.
-        """
-        ftq = make_ftq()
-        assert hasattr(ftq, "clear_head_history"), (
-            "clear_head_history should exist as a CalleeIfcCL interface"
-        )
-
-        # Verify it's a CalleeIfcCL interface
-        from pymtl3.dsl.Connectable import CalleeIfcCL
-        assert isinstance(ftq.clear_head_history, CalleeIfcCL), (
-            "clear_head_history should be a CalleeIfcCL interface"
         )
 
 

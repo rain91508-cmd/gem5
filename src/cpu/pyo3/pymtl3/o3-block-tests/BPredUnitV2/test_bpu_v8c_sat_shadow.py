@@ -200,7 +200,13 @@ from test_bpu_v2_resolve_train import cidx, read, resolve_only, seed  # noqa: E4
 
 WBASE = 0x1000
 SLOT = 8
-PC = WBASE + 2 * SLOT
+#: BAC §0.2(1) (ADR-0051): the record's window slot IS its LAST-2-BYTE KEY's slot, so
+#: `wbase + 2*slot` is the key the batch read hashes — and the branch's START, which is
+#: what a resolve or corrective carries, sits one slot BELOW it for a 4-byte branch.
+#: Naming the slot address as `PC` (and then adding a size to get a key) seeds the cell
+#: of the slot above and leaves the resolve naming a slot the row never marked.
+KEY = WBASE + 2 * SLOT
+PC = KEY - 2
 
 
 @pytest.fixture(params=["gshare", "bimodal"])
@@ -233,10 +239,11 @@ class TestRowCarriesTheSnapshot:
         different branch's saturation.
 
         One member, at slot 8. If the mask were keyed by batch POSITION it would
-        land on bit 0 — and the resolve, which indexes by `(pc - ft_wbase) >> 1`,
-        would then filter on slot 0's bit forever: always false for this branch, so
-        the census would read 0 and look like a filter that never fires rather than
-        a key that never matches.
+        land on bit 0 — and the resolve, which indexes by
+        `(last2byte_key(pc, size) - ft_wbase) >> 1` (BAC §0.2(1)), would then filter
+        on slot 0's bit forever: always false for this branch, so the census would
+        read 0 and look like a filter that never fires rather than a key that never
+        matches.
         """
         saturate(bpu)
         resp = one_member_bb(bpu, WBASE, 0x9000, rec_offset=SLOT)
@@ -334,4 +341,7 @@ class TestRowCarriesTheSnapshot:
         resolve_only(bpu, resp.bb_idx, outside, 0x9000, taken=True)
         assert (
             bpu.get_perf()["cpred_train_filtered"] == before
-        ), "an out-of-window PC filtered on slot 0's bit — the clamping hazard "            "the residency test exists to close, now inside the filter"
+        ), (
+            "an out-of-window PC filtered on slot 0's bit — the clamping hazard "
+            "the residency test exists to close, now inside the filter"
+        )

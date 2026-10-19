@@ -189,9 +189,11 @@ class BTBv2CL(Component):
         #
         # WIRED, NEVER DRIVEN — in this model or in v1.  §1.6.1 names the port
         # and §3.6 says what it does ("clear all ways"), and no event in either
-        # configuration issues it: the self-modifying-code path that would want
-        # it (`fetch_cl.py`'s I-Cache invalidate on a committed store / fence.i)
-        # stops at the I-Cache, and a stale BTB target is caught by mispredict
+        # configuration issues it: the only event that would want it is
+        # `fence.i`, and fence.i reaches the front end as a squash (serialize
+        # after → squash-after), never as an invalidation — Fetch's old
+        # I-Cache-flush path was removed as over-specification (ADR-0052 D10,
+        # ruling 2026-10-14).  A stale BTB target is caught by mispredict
         # recovery, so the absence is an accuracy gap rather than a wrong
         # answer.  #54's option (c) — delete it as dead — was rejected because
         # that would rewrite four spec places to remove a port whose only
@@ -269,13 +271,17 @@ class BTBv2CL(Component):
             return s.banks[_bank_of(start_pc)].committed_window(start_pc)
 
         def _agrees_committed(inst):
-            """Does the COMMITTED cell at `inst.pc` already say exactly `inst`?
+            """Does the COMMITTED cell at `inst.key` already say exactly `inst`?
 
             The array's own update-if-disagreeing predicate, asked of settled
             state — routed to the bank that holds the record, so the invariant
             and the admission rule cannot drift apart.
             """
-            return s.banks[_bank_of(inst.pc)].agrees_committed(inst)
+            # The ROUTING and the ROW both come from the key, so the bank that is
+            # asked is the bank whose window holds the record (§0.2(1)).  Routing
+            # by a start while the bank derives its row from the key would put a
+            # straddling branch in one bank and look for it in another.
+            return s.banks[_bank_of(inst.key)].agrees_committed(inst)
 
         # ------------------------------------------------------------------
         # Census aggregation.  The per-bank port counters stay per-bank (a

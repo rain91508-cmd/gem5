@@ -118,6 +118,7 @@ CL state-update discipline:
 from pymtl3 import *
 
 
+
 # __VAND_FTQM_BEGIN__
 _VFTQ_MAP = {}
 # __VAND_FTQM_END__
@@ -305,24 +306,37 @@ class StorageManagerCL(Component):
         s._pending_prst_tid = [None] * cfg_max_resets_per_cycle
         s._pending_prst_count = 0
 
-        # --- Peek (2nd read) port state (optional, cfg_enable_peek_port) ---
-        # The peek port is a SECOND read of the head entry that advances at
-        # its OWN pace via peek_advance (plan-set 2026-08-28 round 4).  The
-        # 1st port (pop_front/peek_front) is coupled: a pop may not advance
-        # the head past the peek; when it would, an INTERNAL read-stall is
-        # asserted and the pop is dropped (the caller sees only the
-        # deasserted rdy).  The same-cycle 3-action (pop + peek-advance)
-        # advances both and deasserts the stall.
+        # --- Request-cursor (2nd read) port state (cfg_enable_peek_port) ---
+        # The cursor is a SECOND read position over the chain, and it advances at
+        # the pace of the fetch targets Fetch has asked bytes FOR (ADR-0052 D9.2).
+        # It has no authority over consumption: the 1st port's pop does not consult
+        # it, and a pop that takes the entry the cursor sits on moves the cursor to
+        # the new head (Step 5).  The coupling this replaces -- an internal
+        # read-stall that dropped the pop and deasserted rdy -- LOST the pop, which
+        # is the deadlock ADR-0052 D6a measured.
         s._state_peek_head = [s.INVALID] * cfg_num_threads
         s._next_peek_head = [s.INVALID] * cfg_num_threads
-        s._state_read_stall = [False] * cfg_num_threads
-        s._next_read_stall = [False] * cfg_num_threads
+        # --- ADR-0052 D13: the cursor's THIRD seat state ----------------------
+        # `seat == INVALID` has to mean two different things, and they are
+        # opposites:
+        #   NEVER-SEATED  cold start, or the whole-thread clear that `peek_reset`
+        #                 follows -- the cursor has named nothing yet, so naming
+        #                 the head is right (ruling 2).
+        #   PARKED        the cursor already named the tail and its advance found
+        #                 no younger entry -- naming the head again would RE-CLAIM
+        #                 the entry the ledger already backs, and under fill-pop a
+        #                 re-claim is a second pair pop for one queue entry.
+        # `parked` carries the difference; `INVALID && !parked` is NEVER-SEATED.
+        # A parked cursor names nothing and is re-seated by the next append that
+        # lands past it -- never by reading the head.
+        s._state_peek_parked = [False] * cfg_num_threads
+        s._next_peek_parked = [False] * cfg_num_threads
         # Pending peek-advance buffer (fixed-size arrays)
         s._pending_pp2_tid = [0] * cfg_max_peek_advances
         s._pending_pp2_count = 0
-        # Pending peek-reset buffer (per tid; sets peek = new head + clears
-        # read-stall in the same cycle, independent of the SM's clear/reset
-        # 1-cycle commit latency).
+        # Pending peek-reset buffer (per tid; seats the cursor on the current
+        # head in the same cycle, independent of the SM's clear/reset 1-cycle
+        # commit latency). Idempotent per thread -- see peek_reset_method.
         s._pending_ppr_tid = [0] * cfg_max_peek_advances
         s._pending_ppr_count = 0
 
@@ -493,6 +507,7 @@ class StorageManagerCL(Component):
             process write_entries -> execute squashes -> execute release_heads ->
             execute pop_fronts -> execute clears -> execute resets.
             """
+            # PEEKHS-ANALYZER PROBE (read-only, env-gated)
             # Initialize _next_* from current committed state
             for i in range(s._cfg_depth):
                 s._next_nxt_ptr[i] = s._state_nxt_ptr[i]
@@ -502,7 +517,7 @@ class StorageManagerCL(Component):
                 s._next_count[tid] = s._state_count[tid]
                 if s._cfg_enable_peek_port:
                     s._next_peek_head[tid] = s._state_peek_head[tid]
-                    s._next_read_stall[tid] = s._state_read_stall[tid]
+                    s._next_peek_parked[tid] = s._state_peek_parked[tid]
             s._next_free_head = s._state_free_head
             s._next_data_upd_count = 0
 
@@ -571,6 +586,11 @@ class StorageManagerCL(Component):
                     else:
                         s._next_head[tid] = idx
                     s._next_tail[tid] = idx
+                    # ADR-0052 D13: a parked cursor is re-seated by the node that
+                    # made parking unnecessary.
+                    if s._cfg_enable_peek_port and s._next_peek_parked[tid]:
+                        s._next_peek_head[tid] = idx
+                        s._next_peek_parked[tid] = False
 
                     # Update count (FTQ mode)
                     if not s._cfg_support_squash_at_idx:
@@ -613,10 +633,16 @@ class StorageManagerCL(Component):
                     else:
                         s._next_head[tid] = idx
                     s._next_tail[tid] = idx
+                    # ADR-0052 D13: a parked cursor is re-seated by the node that
+                    # made parking unnecessary.
+                    if s._cfg_enable_peek_port and s._next_peek_parked[tid]:
+                        s._next_peek_head[tid] = idx
+                        s._next_peek_parked[tid] = False
 
                     # Update count (FTQ mode)
                     if not s._cfg_support_squash_at_idx:
                         s._next_count[tid] += 1
+
 
             # Clear pending push_backs
             for i in range(s._cfg_max_allocs):
@@ -790,44 +816,22 @@ class StorageManagerCL(Component):
             s._pending_pr_count = 0
 
             # --- Step 5: Execute pending pop_fronts (_next_*) ---
-            # Peek-port coupling (plan-set 2026-08-28 round 4): the 1st
-            # port's pop may not advance the head PAST the peek head.  When
-            # the peek is positioned on the SAME entry as the head (head ==
-            # peek — the pop would PASS the peek) and no peek-advance is
-            # pending this cycle, the pop asserts the INTERNAL read-stall
-            # and is DROPPED (the caller sees only the deasserted rdy; the
-            # popped entry stays the port-1 head).  When the peek is AHEAD
-            # (head < peek in list order), the pop catches up to (not past)
-            # the peek and proceeds.  When a peek-advance IS pending, the
-            # same-cycle 3-action advances BOTH heads and deasserts the
-            # stall.
-            _pop_peek_adv = [False] * s._cfg_max_pops
+            # ADR-0052 D9.2: the pop is NOT coupled to the request cursor.  The
+            # old law refused a pop whose entry was the cursor's position AND THEN
+            # CLEARED THE BUFFERED POP ANYWAY (see the "Clear pending pop_fronts"
+            # below) — a refused pop is a LOST pop, and that loss is exactly what
+            # made the cursor's advance un-tightenable: D6a's measured deadlock.
+            # The cursor is a prefetch position, not an authority over consumption,
+            # so the pop fires and the cursor FOLLOWS it: sitting on the entry being
+            # popped, it moves to the new head.  That keeps the one property the
+            # cursor still needs — it never names a fetch target that has already
+            # been consumed, and so never asks for a dead node's successor.
+            _pop_reseat = [False] * s._cfg_num_threads
             for i in range(s._cfg_max_pops):
                 if i < s._pending_pp_count:
                     tid = s._pending_pp_tid[i]
                     if s._next_head[tid] == s.INVALID:
                         continue
-                    if s._cfg_enable_peek_port:
-                        peek_active = s._next_peek_head[tid] != s.INVALID
-                        peek_adv_pending = False
-                        for pi in range(s._cfg_max_peek_advances):
-                            if (
-                                pi < s._pending_pp2_count
-                                and s._pending_pp2_tid[pi] == tid
-                            ):
-                                peek_adv_pending = True
-                                break
-                        if peek_active and not peek_adv_pending:
-                            if s._next_head[tid] == s._next_peek_head[tid]:
-                                # Head would pass the peek → read-stall.
-                                # ADR0018: the peek is advanced by the I-cache
-                                # prefetch (not pop), so a persistent stall is
-                                # legal and resolves once a prefetch advance
-                                # fires — no assert.
-                                s._next_read_stall[tid] = True
-                                continue
-                        if peek_adv_pending:
-                            _pop_peek_adv[i] = True
                     idx = s._next_head[tid]
                     # Read result from committed _state_data (not modified this cycle)
                     entry = s._state_data[idx]
@@ -843,8 +847,14 @@ class StorageManagerCL(Component):
                     s._next_data_upd_count = upd + 1
                     if not s._cfg_support_squash_at_idx:
                         s._next_count[tid] -= 1
-                    if _pop_peek_adv[i]:
-                        s._next_read_stall[tid] = False
+                    if s._cfg_enable_peek_port:
+                        if s._next_peek_head[tid] == idx:
+                            # The popped node's `nxt` field now belongs to the free
+                            # list, so the cursor must be re-seated here, from the
+                            # live head, and Step 5b must not advance it again.
+                            s._next_peek_head[tid] = s._next_head[tid]
+                            s._next_peek_parked[tid] = False
+                            _pop_reseat[tid] = True
 
             # Clear pending pop_fronts
             for i in range(s._cfg_max_pops):
@@ -853,16 +863,22 @@ class StorageManagerCL(Component):
             s._pending_pp_count = 0
 
             # --- Step 5b: Execute pending peek-advances (_next_*) ---
-            # The peek port advances at its OWN pace.  A peek-advance moves
-            # the peek cursor one entry forward.  When the peek is INVALID
-            # (not yet positioned), the advance positions it one entry AHEAD
-            # of the head (next[head]) — the "next FT" the fetch wants to
-            # prefetch.  If the head is the only entry, the peek stays
-            # INVALID (nothing to look ahead at).
+            # The advance moves the cursor one entry forward: the fetch target it
+            # just asked bytes for is no longer the one to ask for.  When the cursor
+            # is not yet positioned, the advance seats it one entry AHEAD of the
+            # head.  A pop that already re-seated the cursor this cycle SUPPRESSES
+            # the advance — the cursor is where it needs to be and the popped node's
+            # successor field is gone.
             if s._cfg_enable_peek_port:
                 for i in range(s._cfg_max_peek_advances):
                     if i < s._pending_pp2_count:
                         tid = s._pending_pp2_tid[i]
+                        if _pop_reseat[tid]:
+                            continue
+                        if s._next_peek_parked[tid]:
+                            # Parked names nothing; advancing nothing must not
+                            # invent a seat -- the next append re-seats it.
+                            continue
                         if s._next_peek_head[tid] == s.INVALID:
                             h = s._next_head[tid]
                             if h != s.INVALID:
@@ -871,22 +887,25 @@ class StorageManagerCL(Component):
                             s._next_peek_head[tid] = s._next_nxt_ptr[
                                 s._next_peek_head[tid]
                             ]
-                        # ADR0018: a peek-advance (now sourced from the I-cache
-                        # prefetch, not pop) moves the peek off the head and
-                        # clears any read-stall.
-                        s._next_read_stall[tid] = False
+                        # Landing on INVALID means the cursor was on the TAIL.
+                        # Say so, or the seat reads as never-seated and names the
+                        # head -- which is the re-claim this state exists to stop.
+                        if s._next_peek_head[tid] == s.INVALID:
+                            s._next_peek_parked[tid] = True
                 s._pending_pp2_count = 0
 
             # --- Step 5c: Execute pending peek-resets (_next_*) ---
             # Called by the host (FTQ) in the same cycle as a squash/clear/
-            # reset so the peek re-tracks the new head IMMEDIATELY (0-cycle),
+            # reset, which are the only events that destroy the bytes the cursor
+            # has already walked past (ADR-0052 D10 deleted the store-to-fetch
+            # flush) — so the cursor re-tracks the head IMMEDIATELY (0-cycle),
             # independent of the SM clear/reset 1-cycle commit latency.
             if s._cfg_enable_peek_port:
                 for i in range(s._cfg_max_peek_advances):
                     if i < s._pending_ppr_count:
                         tid = s._pending_ppr_tid[i]
                         s._next_peek_head[tid] = s._next_head[tid]
-                        s._next_read_stall[tid] = False
+                        s._next_peek_parked[tid] = False
                 s._pending_ppr_count = 0
 
             # --- Step 6: Execute pending clears (_next_*) ---
@@ -910,11 +929,12 @@ class StorageManagerCL(Component):
                     s._next_tail[tid] = s.INVALID
                     if not s._cfg_support_squash_at_idx:
                         s._next_count[tid] = 0
-                    # Peek-port coupling: on clear, the peek re-tracks the
-                    # new head (INVALID here) and read-stall is cleared.
+                    # The cursor has no entry to name -- and that is NEVER-SEATED,
+                    # not PARKED: the queue was destroyed, so naming a future head
+                    # is the right thing for it to do (ruling 2).
                     if s._cfg_enable_peek_port:
                         s._next_peek_head[tid] = s.INVALID
-                        s._next_read_stall[tid] = False
+                        s._next_peek_parked[tid] = False
 
             # Clear pending clears
             s._pending_pc_count = 0
@@ -943,7 +963,7 @@ class StorageManagerCL(Component):
                                 s._next_count[t] = 0
                             if s._cfg_enable_peek_port:
                                 s._next_peek_head[t] = s.INVALID
-                                s._next_read_stall[t] = False
+                                s._next_peek_parked[t] = False
                     else:
                         curr = s._next_head[tid]
                         for _ in range(s._cfg_depth):
@@ -963,13 +983,14 @@ class StorageManagerCL(Component):
                             s._next_count[tid] = 0
                         if s._cfg_enable_peek_port:
                             s._next_peek_head[tid] = s.INVALID
-                            s._next_read_stall[tid] = False
+                            s._next_peek_parked[tid] = False
 
             # Clear pending resets
             for i in range(s._cfg_max_resets):
                 if i < s._pending_prst_count:
                     s._pending_prst_tid[i] = None
             s._pending_prst_count = 0
+
 
         s._compute_next = _compute_next
 
@@ -1444,17 +1465,10 @@ class StorageManagerCL(Component):
             # R20: _pending_pp_count is the write cursor into the fixed-size
             # _pending_pp_tid array. Checking count < len(array) guards both
             # pending vars from overflow.
-            if not s._cfg_enable_peek_port:
-                return s._pending_pp_count < len(s._pending_pp_tid)
-            # Peek-port coupling: when the read-stall is set (a previous pop
-            # was dropped because the head would pass the peek), the 1st port
-            # is NOT ready — the caller sees the deasserted rdy and must
-            # advance the peek (peek-advance) before retrying.  The rdy check
-            # is per-thread; the buffer-capacity check guards overflow.
-            # _pending_pp_tid holds the buffered (possibly dropped) pops.
-            for _t in range(s._cfg_num_threads):
-                if s._next_read_stall[_t]:
-                    return False
+            # ADR-0052 D9.2: the 1st port is ready whenever the pending-pop buffer
+            # has room.  It used to test the cursor's read-stall as well, which made
+            # a DROPPED pop look like back-pressure from the caller -- but the SM
+            # cleared the buffered pop anyway, so nothing was waiting on it.
             return s._pending_pp_count < len(s._pending_pp_tid)
 
         s.pop_front = CalleeIfcCL(method=pop_front_method, rdy=pop_front_rdy)
@@ -1470,10 +1484,11 @@ class StorageManagerCL(Component):
         s.peek_front = CalleeIfcCL(method=peek_front_method, rdy=lambda: True)
 
         # ------------------------------------------------------------------
-        # Peek (2nd read) port CalleeIfcCLs (cfg_enable_peek_port only)
-        # The peek port is a SECOND read of the head entry that advances at
-        # its OWN pace.  The 1st port (pop_front) is coupled via the internal
-        # read-stall: a pop may not advance past the peek.
+        # Request-cursor (2nd read) port CalleeIfcCLs (cfg_enable_peek_port)
+        # The cursor is a SECOND read position over the chain, and it is the
+        # fetch target Fetch has not asked bytes for yet.  The 1st port
+        # (pop_front) does not consult it: ADR-0052 D9.2 deleted the
+        # read-stall coupling, which used to refuse a pop and then drop it.
         # ------------------------------------------------------------------
 
         def peek_peek_method(tid):
@@ -1481,13 +1496,31 @@ class StorageManagerCL(Component):
 
             Reads _next_peek_head's entry via the same _find_in_next_data_upd
             -> _state_data path as peek_front (0-cycle from committed SM
-            state).  Returns None when the peek is not positioned.
+            state).
+
+            ADR-0052 D13 ruling 2: an UNSEATED cursor reports the HEAD.  The cursor
+            is a position INSIDE the queue, and the only thing that un-seats it is a
+            clear -- and a clear is whole-thread, because a squash never names an
+            entry.  So cold start, post-squash recovery and steady-state tracking are
+            one rule as seen from the consumer, which is what lets Fetch read the
+            queue through this single port and hold no head copy of its own.  The
+            paired law is already in _compute_next Step 5b: an advance from an
+            unseated cursor seats it ON the head.
+
+            Returns None only when the queue itself has no head.
             """
             if not s._cfg_enable_peek_port:
                 return None
-            if s._next_peek_head[tid] == s.INVALID:
+            if s._next_peek_parked[tid]:
+                # PARKED names nothing.  Reading the head here would hand back an
+                # entry the requester already claimed.
                 return None
             idx = s._next_peek_head[tid]
+            if idx == s.INVALID:
+                # NEVER-SEATED: the head (ruling 2).
+                idx = s._next_head[tid]
+                if idx == s.INVALID:
+                    return None
             data = s._find_in_next_data_upd(idx)
             return data if data is not None else s._state_data[idx]
 
@@ -1515,13 +1548,24 @@ class StorageManagerCL(Component):
         )
 
         def peek_reset_method(tid):
-            """Buffer a peek-reset request for thread tid.
+            """Buffer a request to re-seat the cursor on the head for thread tid.
 
-            Sets the peek to the current head and clears the read-stall in
-            the SAME cycle (processed in _compute_next Step 5c), independent
-            of the SM clear/reset 1-cycle commit latency.  Called by the FTQ
-            on squash/reset so the peek re-tracks the new head immediately.
+            Processed in _compute_next Step 5c, in the SAME cycle, independent of
+            the SM clear/reset 1-cycle commit latency.  Two callers want it: the FTQ
+            on squash/reset (the chain it tracked is gone) and, since ADR-0052 D9
+            rule (i), Fetch's requester after a path destroyed the prefetch buffer
+            while the chain survived.  The action is per thread and idempotent -- a
+            seat is a seat -- so a second request for a thread already buffered here
+            is DROPPED rather than growing the buffer: both ask for the same value of
+            `_next_peek_head[tid]`.  Without the collapse the 1-deep buffer asserted
+            on `rv64uc-p-rvc`, where a squash reset and a re-arm land together.
             """
+            for i in range(s._cfg_max_peek_advances):
+                if (
+                    i < s._pending_ppr_count
+                    and s._pending_ppr_tid[i] == tid
+                ):
+                    return
             assert s._pending_ppr_count < s._cfg_max_peek_advances, (
                 f"StorageManager: peek-reset buffer full "
                 f"(cfg_max_peek_advances={s._cfg_max_peek_advances})"
@@ -1534,17 +1578,6 @@ class StorageManagerCL(Component):
 
         s.peek_reset = CalleeIfcCL(
             method=peek_reset_method, rdy=peek_reset_rdy
-        )
-
-        def get_read_stall_method(tid):
-            """Return whether the 1st port is currently read-stalled for tid.
-
-            Reads _next_read_stall (live state from @update_once).
-            """
-            return s._next_read_stall[tid]
-
-        s.get_read_stall = CalleeIfcCL(
-            method=get_read_stall_method, rdy=lambda: True
         )
 
         def clear_method(tid):
@@ -1625,7 +1658,7 @@ class StorageManagerCL(Component):
                 s._state_nxt_ptr[cfg_depth - 1] = s.INVALID
                 if s._cfg_enable_peek_port:
                     s._state_peek_head = [s.INVALID] * cfg_num_threads
-                    s._state_read_stall = [False] * cfg_num_threads
+                    s._state_peek_parked = [False] * cfg_num_threads
 
                 # Next-state variables — MUST match _state_* values to prevent
                 # @update_ff from committing stale _next_* if @update_once
@@ -1643,7 +1676,10 @@ class StorageManagerCL(Component):
                 s._next_data_upd_count = 0
                 if s._cfg_enable_peek_port:
                     s._next_peek_head = [s.INVALID] * cfg_num_threads
-                    s._next_read_stall = [False] * cfg_num_threads
+                    # ADR-0052 D13 ruling 2's third seat state: a reset un-parks as
+                    # well as un-seats, so a park from before the reset cannot name
+                    # nothing on a freshly emptied chain.
+                    s._next_peek_parked = [False] * cfg_num_threads
                     # R17 fix: reset value must exactly match the construct
                     # initial value (`[0] * cfg_max_peek_advances`).
                     s._pending_pp2_tid = [0] * cfg_max_peek_advances
@@ -1705,7 +1741,7 @@ class StorageManagerCL(Component):
                     s._state_count[tid] = s._next_count[tid]
                     if s._cfg_enable_peek_port:
                         s._state_peek_head[tid] = s._next_peek_head[tid]
-                        s._state_read_stall[tid] = s._next_read_stall[tid]
+                        s._state_peek_parked[tid] = s._next_peek_parked[tid]
                 # Apply data updates recorded by _compute_next
                 for i in range(
                     s._cfg_depth * s._cfg_num_threads

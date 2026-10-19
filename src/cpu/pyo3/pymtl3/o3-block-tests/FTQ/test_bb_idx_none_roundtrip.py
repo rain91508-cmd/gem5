@@ -97,10 +97,29 @@ def test_rename_inst_round_trips_none_bb_idx():
 
 
 def test_per_thread_fetch_tick_req_round_trips_none_bb_idx():
-    """FTQ head -> Fetch: `pt_ftq_bb_idx` (fetch_cl.py:1221's source)."""
-    req = PerThreadFetchTickReq(pt_ftq_bb_idx=None)
+    """The request cursor's hop: `pt_ftq_peek_bb_idx` (the surviving FTQ -> Fetch
+    row field).
+
+    Restated 2026-10-19 for ADR-0052 D13 ruling 1: `pt_ftq_bb_idx` is deleted with
+    every other `pt_ftq_*` HEAD field (the whole head latch on the tick request —
+    `per_thread_fetch_ifc.py` now lists only `pt_ftq_peek_*`).  The law this file
+    pins is unchanged and the hazard is identical: the peek carries the row of the
+    fetch target the requester asked for, `None` is its out-of-band "absent", and
+    `to_dict()` must neither raise on it (that is the `_u8(None)` leg pinned above)
+    nor coerce it to the legal row 0.
+    """
+    req = PerThreadFetchTickReq(pt_ftq_peek_bb_idx=None)
     back = PerThreadFetchTickReq.from_dict(req.to_dict())
-    assert back.pt_ftq_bb_idx is None
+    assert back.pt_ftq_peek_bb_idx is None
+    # The whole point, unchanged from the head-field form: not silently 0.
+    assert back.pt_ftq_peek_bb_idx != 0
+    # A real row still round-trips on the same hop.
+    assert (
+        PerThreadFetchTickReq.from_dict(
+            PerThreadFetchTickReq(pt_ftq_peek_bb_idx=7).to_dict()
+        ).pt_ftq_peek_bb_idx
+        == 7
+    )
 
 
 def test_rob_head_inst_round_trips_none_bb_idx():

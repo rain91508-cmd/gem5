@@ -1479,7 +1479,7 @@ class BimodalV2CL(Component):
         """Bimodal index: the PC-derived key alone — no GHR feeding the hash.
 
         v1 `bimodal_cl.py` uses `(pc >> inst_shift) % num_entries` on the raw
-        pc; v2's key is already the caller-derived `_last2byte_key(pc, size)`,
+        pc; v2's key is already the caller-derived `last2byte_key(pc, size)`,
         so the shift is not re-applied.  The §1.6.2 slot fold (`key[1]`, S21)
         IS applied: bimodal has the same 4-byte-group alias this removes, and
         no history to distinguish the pair, so it needs the fold more than

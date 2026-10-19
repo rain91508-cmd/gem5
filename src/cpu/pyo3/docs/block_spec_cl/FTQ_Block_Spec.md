@@ -18,76 +18,91 @@ Carries finalized fetch target entries from BAC to FTQ for enqueue. One entry pe
 | `ftq_tid` | ThreadIdWidth | Thread ID |
 | `ftq_start_pc` | AddrWidth | Start PC of the fetch target |
 | `ftq_end_pc` | AddrWidth | End PC of the fetch target |
-| `ftq_pred_target` | AddrWidth | Predicted target PC. Always populated by BAC's `finalize()`. Consumed by Fetch only when `ftq_is_branch == 1` |
-| `ftq_is_branch` | 1 | Fetch target ends with a branch |
+| `ftq_pred_target` | AddrWidth | Predicted target PC. Always populated by BAC's `finalize()`. Fetch keys on the **A-3 sentinel** (`pred_target != 0` means "this FT has a terminal"), not on `is_branch`: an all-not-taken ending FT carries `is_branch=1` with `pred_target=0` and Fetch does not jump at its edge (delta §2.2) |
+| `ftq_is_branch` | 1 | Fetch target ends the BB (v2 delta §1.1 semantic flip: `is_branch=1` with `branch_taken=0` is legal and common) |
 | `ftq_branch_taken` | 1 | Exit branch predicted taken |
-| `ftq_bb_idx` | BasicBlockIdxWidth | Universal checkpoint index into StorageManager SRAM arrays |
+| `ftq_bb_idx` | BasicBlockIdxWidth | The BB row the BPU returned for this fetch target (`None` = no known row). **Not** a unique-row anchor and **not** a key for any lookup — every FT of a BB carries the same row (delta §1.2) |
+| `ftq_window_base` | AddrWidth | `align_down(start_pc, FT_SIZE)`, copied verbatim |
+| `ftq_slots_valid` | 16 | Member bitmap at 2B granularity, absolutely indexed; the BPU row's `ft_bitmap` verbatim |
 
 Notes:
-- `bpu_history_valid` is **not carried** on this interface — it is implicitly `1` at insertion.
 - `end_pc` is always valid at insertion (BAC finalizes before inserting); `nullptr` encoded as `MaxAddr`.
-- `bb_idx` semantics:
-  - For branch entries (`is_branch=1`): `bb_idx` = BPU-allocated checkpoint index
-  - For non-branch entries (`is_branch=0`): `bb_idx` = most recent branch entry's `bb_idx` (propagated forward), or -1 if no prior branch exists
-  - This ensures `get_oldest_bpu_anchor()` = head entry's `bb_idx` (O(1) lookup)
+- There is no `bpu_history_valid` on this interface and none in the entry. The field was deleted outright by
+  ADR-0052 D13 (ruling 5); nothing is "implicitly 1 at insertion" because there is nothing to be 1 (§4.5).
+- `bb_idx` semantics (v2 delta §1.2, replacing v1's inheritance): **every** FT carries the index the BPU
+  returned for it — `predict_ft` returns the open row's index for a branch-less FT too — so no propagation,
+  no "most recent branch entry's `bb_idx`", and no `-1` fallback. The consequence the v1 note drew ("this
+  ensures `get_oldest_bpu_anchor()` = head entry's `bb_idx`") was about a uniqueness that does not exist; see
+  §4.8.
+- The entry is **immutable after insert**: D13 (ruling 5) deleted `clear_head_history`, which was the only
+  post-insert mutation, so every field written at insertion is the value the entry dies with (delta §1.5).
 - All signals are registered (1-cycle pipeline latency between BAC and FTQ).
 
-### 1.2 FTQ → Fetch: `ftq_to_fetch` (Combinational)
+### 1.2 FTQ → Fetch: the peek port (Combinational)
+
+**There is no head delivery to Fetch.** ADR-0052 D13 (ruling 1, 2026-10-18) deleted the FTQ's head register, the
+`ftq_to_fetch` delivery, and Fetch's copy of the head, together with §1.4's pop response and delta §1.4's
+idempotent re-push. The reason is not tidiness: the copy named a fetch target the queue had already destroyed,
+and the request-side devices that hid that disagreement (an in-flight name ban with an age, a walk skip, a
+clear-that-consumes-a-push) were compensations for it. With no copy, a destroyed target cannot be named.
+
+Fetch's only view of the queue is the request cursor's position, read through the peek port:
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `ftq_head_entry` | FetchTarget struct | Head fetch target. Fields: `start_pc`, `end_pc`, `pred_target`, `is_branch`, `branch_taken`, `bb_idx`, `bpu_history_valid`. Only valid when `ftq_head_valid == 1` |
-| `ftq_head_valid` | 1 | Head entry is valid and ready for consumption this cycle |
-| `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread |
-| `ftq_empty[MaxThreads]` | MaxThreads | Per-thread FTQ is empty |
-| `ftq_head_ready[MaxThreads]` | MaxThreads | Per-thread head entry is ready for consumption. Primary gating signal for Fetch |
-| `ftq_peek_entry[MaxThreads]` | FetchTarget struct | **Peek read (ADR 0017):** the next-FT entry at the SM 2nd (peek) read port's position — 0-cycle from committed SM state, on the SM RAW head (NOT the registered `_head_reg`, which has 1-cycle SRAM bubbles). Valid when `ftq_peek_valid == 1` |
-| `ftq_peek_valid[MaxThreads]` | MaxThreads | The peek port is positioned on an entry |
-| `ftq_peek_read_stall[MaxThreads]` | MaxThreads | The SM 1st port is read-stalled (a pop may not advance past the peek) |
-| `ftq_peek_advance[MaxThreads]` | MaxThreads | Advance the peek cursor one entry (routed to the SM 2nd port). Paired with every FTQ-pop (same-cycle 3-action) |
-| `ftq_peek_reset[MaxThreads]` | MaxThreads | Reset the peek to the current head + clear read-stall (on squash/reset) |
+| `ftq_peek_entry[MaxThreads]` | FetchTarget struct | The fetch target at the cursor's position — 0-cycle from committed SM state. Valid when `ftq_peek_valid == 1` |
+| `ftq_peek_valid[MaxThreads]` | MaxThreads | The cursor is positioned on an entry. **One observable, three cursor seat states** (ADR-0052 D13 ruling 2, amended by its own measurement): NEVER-SEATED names the current head (cold start and post-clear recovery, one rule); SEATED names its node; PARKED — an advance that fell off the tail of a non-empty queue — names NOTHING, and is re-seated by the next append that lands past it. PARK is deliberately not folded into "empty": a cursor that re-names the head from the tail would claim a target the ledger already backs, and under fill-pop that is a second pop for one queue entry |
+| `ftq_peek_advance[MaxThreads]` | MaxThreads | Consume the presented entry and move the cursor. Under ADR-0052 D15 the advance is raised **only** in the same cycle as the allocation and the I-cache request for the target it names: a seated cursor is an unconsumed presentation, so the advance is the handshake's accept, never a step-over |
+| `ftq_peek_reset[MaxThreads]` | MaxThreads | Re-seat the cursor on the current head (squash / reset). Idempotent per thread |
+| ~~`ftq_peek_read_stall[MaxThreads]`~~ | — | **Deleted (ADR-0052 D9.2):** the pop no longer consults the request cursor, so there is no stall to report |
+
+BAC's own read of the head is a separate port (`read_head`, §4.2) and answers from the SM chain, not from a
+register: the queue has one head, and it is the chain's front.
 
 ### 1.3 Fetch → FTQ: Control Signals (Combinational)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `pop_head_req_valid` | 1 | Request to pop the head entry |
+| `pop_head_req_valid` | 1 | Request to pop the head entry. Raised by exactly one event — an assemble-stage **fill** (ADR-0052 D13 ruling 3, D14 rule 3) — and never by the walk's consumption, release or abandonment |
 | `pop_head_req_tid` | ThreadIdWidth | Thread ID of the FTQ partition to pop from |
+| `pop_head_req_end_pc` | AddrWidth | **Report only.** The keying boundary of the target the fill claims. The pop is positional; this field is compared with the queue head to count disagreements (`pop_name_mismatch`) and may not choose, refuse or retry anything — a fetch target's endpoints are not identities (a redirect moves `start_pc`; a re-form under a newer prediction moves `end_pc`), so ORDER is the invariant and the name only says whether it held |
 
-### 1.4 FTQ → Fetch: Pop Response (Combinational)
+### 1.4 FTQ → Fetch: Pop Response — DELETED (ADR-0052 D13 ruling 5)
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `pop_head_resp_valid` | 1 | Pop operation completed this cycle |
-| `pop_head_resp_success` | 1 | Pop succeeded (`1`) or failed (`0`) |
-| `pop_head_resp_fail_reason` | 1 | Failure reason: `0` = bpu_history_valid still set (Case 1) |
+The pop response (`pop_head_resp_valid/success/fail_reason`) no longer exists, because the pop has no failure
+case left to report. Its one refusal was "history not yet cleared for the head", and that condition was
+self-gating: `bpu_history_valid` was set by every insert, `clear_head_history` was *defined* as same-cycle with
+the pop, and the only reader of the refusal was the pop itself. A bit that only the event it gates can clear is
+not a protocol, so the bit, the clear and the response were deleted together and the pop became unconditional —
+which also retires ADR-0052 D6a's "a refused pop is a lost pop" hazard and the retriable-pop machinery that
+hinged on it.
 
 ### 1.5 BAC → FTQ: Control Signals (Combinational)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ftq_squash[MaxThreads]` | MaxThreads | Squash all entries for this thread. Clears all entries and restores `Valid` state |
-| `ftq_anchor_req[MaxThreads]` | MaxThreads | Request the oldest BPU anchor index |
+| `ftq_anchor_req[MaxThreads]` | MaxThreads | **Interface survives, consumer does not.** The queue's side of this is the `get_oldest_bpu_anchor(tid)` callee (§4.8). Nothing in the composed front end calls it: BAC's type-0 anchor law stopped reading the queue's oldest row (delta §1.2), and the port is unwired in `bac_v2_cl`. It is kept as a query with a documented walk, not as a protocol participant |
 
-### 1.5a Fetch → FTQ: Control Signals (Combinational)
+### 1.5a Fetch → FTQ: `clear_head_history` — DELETED (ADR-0052 D13 ruling 5)
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `ftq_clear_head_history[MaxThreads]` | MaxThreads | Clear `bb_idx` and `bpu_history_valid` on the head entry before `popHead()` |
+The signal, the entry bit it cleared and the pop branch that read it are gone. See §4.5 for what was removed,
+what replaced it and why the law it carried (never clear `bb_idx`) still stands as a prohibition.
 
 ### 1.5b BAC → FTQ: `reset_state` (CalleeIfcCL)
 
-`reset_state` is a CalleeIfcCL on FTQ, called by BAC's `ftq_reset_state` CallerIfcCL. Clears all entries for tid, sets VALID status, invalidates head. Processed in @update_ff via `_pending_reset_state[tid]`.
+`reset_state` is a CalleeIfcCL on FTQ, called by BAC's `ftq_reset_state` CallerIfcCL. Clears all entries for tid and sets VALID status. Processed in @update_ff via `_pending_reset_state[tid]`. (There is no longer a head register to invalidate alongside the entries — §3.3.)
 
 ### 1.6 FTQ → BAC: Status Signals (Combinational)
 
-Queue status feedback to BAC for flow control (full/ready) and BPU checkpoint queries (anchor index).
+Queue status feedback to BAC for flow control (full/ready). The BPU-checkpoint query in the v1 row below has
+no consumer (§4.8).
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ftq_full[MaxThreads]` | MaxThreads | Per-thread queue full (`count[tid] >= FTQSize`) |
 | `ftq_ready[MaxThreads]` | MaxThreads | Per-thread FTQ is ready (`ftqStatus != Invalid`) |
-| `ftq_anchor_idx` | BasicBlockIdxWidth | The `bb_idx` of the oldest entry with `bpu_history_valid == True`. `INVALID` if none exists |
+| `ftq_anchor_idx` | BasicBlockIdxWidth | **No consumer** (ADR-0052 delta §1.2). The value is the `bb_idx` of the OLDEST queued entry, obtained by walking the chain, returning `INVALID` (-1) if the queue holds no row. It is not the "oldest entry with `bpu_history_valid == True`" any more — that bit does not exist (§4.5) — and since v2 a BB's FTs share one row, so it never identified a unique FTQ target even when it was read |
 
 ---
 
@@ -95,7 +110,11 @@ Queue status feedback to BAC for flow control (full/ready) and BPU checkpoint qu
 
 ### 2.1 Normal Enqueue-Dequeue Flow
 
-The primary data path: BAC produces fetch targets → FTQ buffers them → Fetch consumes them.
+The primary data path: BAC produces fetch targets → the FTQ buffers them → Fetch requests their bytes and
+assembles them. **One fetch target corresponds to one prefetch-buffer entry, one I-cache request and one
+assemble-stage fill** (ADR-0052 D1, D8), and the queue's side of that correspondence is released by the fill
+(D13 ruling 3, D14 rule 3). The queue itself never delivers a head to anyone: Fetch reads it only through the
+request cursor's presentation (§1.2).
 
 ```
 BAC                    FTQ                         Fetch
@@ -103,51 +122,68 @@ BAC                    FTQ                         Fetch
  │  bac_to_ftq          │                            │
  │  (registered)        │                            │
  │─────────────────────▶│                            │
- │  ftq_entry_valid=1   │  ftq_to_fetch              │
- │  start_pc,end_pc,    │  (combinational)           │
- │  pred_target,        │───────────────────────────▶│
- │  is_branch,taken,    │  ftq_head_entry            │
- │  bb_idx              │  ftq_head_valid=1          │
+ │  ftq_entry_valid=1   │                            │
+ │  start_pc,end_pc,    │  ftq_peek_peek / _valid    │
+ │  pred_target,        │◀───────────────────────────│  (the cursor's presentation)
+ │  is_branch,taken,    │───────────────────────────▶│
+ │  bb_idx,window_base, │  the entry at the cursor   │
+ │  slots_valid         │                            │
+ │                      │                            │  allocate a prefetch entry,
+ │                      │                            │  stamp it with THIS target,
+ │                      │                            │  issue one I-cache request
+ │                      │  ftq_peek_advance          │◀── (raised in the same cycle)
+ │                      │◀───────────────────────────│
  │                      │                            │
- │                      │  ◀─────────────────────────│
- │                      │  pop_head_req_valid=1      │
+ │                      │                            │  bytes land in the entry
+ │                      │                            │  (the response marks only it)
  │                      │                            │
- │                      │  pop_head_resp_success=1   │
- │                      │───────────────────────────▶│
- │                      │                            │
- │                      │  [1-cycle SRAM read bubble] │
- │                      │  ftq_head_valid=1 (next)   │───────────────────▶│
+ │                      │  pop_head (positional)     │◀── THE FILL moves bytes+stamp
+ │                      │◀───────────────────────────│    into AB0 or AB1 and frees
+ │                      │  reports end_pc           │    the ledger's FIFO head
+ │                      │                            │    (the pair pop)
 ```
 
-**Cycle-by-cycle (normal case):**
+**What each participant does per cycle (no SRAM read bubble exists — ADR-0052 D13 ruling 1 deleted the head
+register whose job was to hide one):**
 
-| Cycle | BAC | FTQ | Fetch |
-|-------|-----|-----|-------|
-| N | Produce FT, write `bac_to_ftq` | — | — |
-| N+1 | — | Read `bac_to_ftq`, insert entry | Read `ftq_head_entry`, begin I-cache access |
-| N+2 | — | — | Consume instructions within FT range |
-| N+3 | — | Process `popHead()`, advance head | Request next FT (1-cycle bubble) |
-| N+4 | — | New head available in `ftq_head_reg` | Read next FT |
+| Step | BAC | FTQ | Fetch |
+|------|-----|-----|-------|
+| Produce | Drive `bac_to_ftq` with one finalized FT | — | — |
+| Enqueue | — | Insert the entry into the thread's SM chain (registered, §1.1) | — |
+| Ask | — | Present the entry at the request cursor (`ftq_peek_peek`) | Allocate the prefetch entry + stamp, raise the I-cache request, raise `ftq_peek_advance` — all in the same cycle, or none of them (ADR-0052 D15) |
+| Answer | — | — | The response marks the entry its `txn_id` names and nothing else (D9.1) |
+| Fill | — | Apply the positional `pop_head` the fill raised | `_service_stages` copies bytes **and** stamp from the ledger's FIFO head into a slot and frees that head — this is the queue's only pop (D13 ruling 3, D14 rule 3) |
+| Assemble | — | — | The walk reads `AB0 ∪ AB1`; consumption is slot motion only and raises no pop (D14 rule 3) |
 
-### 2.2 BPU History Lifecycle Flow
+There is no "pop, then wait one cycle for the next head" step: with no head register, the head is the chain's
+front, which every reader (`read_head`, the peek port, the pop) reads from the same place.
 
-The `bb_idx` checkpoint flows through the FTQ from creation to consumption or squash.
+### 2.2 BB-Row Lifecycle Flow
+
+The `bb_idx` checkpoint flows through the FTQ from creation to squash. It is a **label carried by the entry**,
+not a permit, not a key, and not a second identity.
 
 ```
-predict() → alloc() → bb_idx
+predict_ft() → the BPU's open row → bb_idx
     │
-    ├── FTQ.insert(): bb_idx stored in entry, bpu_history_valid = 1
+    ├── FTQ.insert(): bb_idx stored in the entry, verbatim, and never written again.
+    │     Every FT of the BB carries the SAME row (delta §1.2), so an FTQ lookup must
+    │     not be keyed on it — the `_entries_by_bb_idx` dict and `ftq_get_by_bb_idx`
+    │     are deleted (§4.8, delta §1.2).
     │
     ├── Normal consumption path:
-    │     BAC.updatePreDecode() → clear_head_history()
-    │       → bpu_history_valid = 0, bb_idx = 0
-    │       → popHead() succeeds → entry removed
+    │     the fetch target is released by its FILL (§2.1), and the row an assembled
+    │     instruction carries is the row of the generation that was REQUESTED — the
+    │     stage's stamp (ADR-0052 D13 ruling 4). There is no clear event on this path:
+    │     `clear_head_history` is deleted (§4.5), so nothing detaches a row from a
+    │     live entry and the entry itself dies at the fill.
     │
     └── Squash path:
-          squashBpuHistories() → get_oldest_bpu_anchor()
-            → returns bb_idx of oldest anchor
-            → squash_to(bb_idx) on all BPU structures (O(1))
-          ftq.squash() → all entries cleared, ftqStatus = Valid
+          BAC anchors the squash at ITS OWN causing instruction's row
+          (`bc_bb_idx` / `dec_bpu_bb_idx` / `bac_resteer_req_bb_idx`), validated by BAC
+          against the BPU (2026-09-25 anchor law, delta §1.2) — NOT at the FTQ's oldest
+          queued row, and never at `BPU.cur_bb_idx` (the arena's newest row frees
+          nothing). `ftq.squash(tid)` then discards EVERY FT of the thread.
 ```
 
 ### 2.3 Squash Recovery Flow
@@ -157,30 +193,32 @@ Two distinct recovery paths, all ending with BAC calling `ftq.squash()`.
 **Path 1: BAC-initiated squash** (Commit/Decode mispredict, Drain)
 
 ```
-Commit/Decode ──▶ BAC ──▶ squashBpuHistories(tid) ──▶ ftq.squash(tid)
-                              │                          │
-                              │ get_oldest_bpu_anchor()  │ count=0, status=Valid
-                              │ squash_to() on BPU       │
-                              │                          │
-                              ▼                          ▼
-                         BPU restored               FTQ empty, ready
-                         (O(1) common case)         BAC resumes next cycle
+Commit/Decode ──▶ BAC ──▶ BPU squash at the CAUSING ROW ──▶ ftq.squash(tid)
+                              │                                 │
+                              │ anchor = the row of the         │ count=0, status=Valid
+                              │ instruction that caused the     │
+                              │ squash (bc_bb_idx /             │
+                              │ dec_bpu_bb_idx /                │
+                              │ bac_resteer_req_bb_idx),        │
+                              │ validated by BAC (2026-09-25    │
+                              │ anchor law, delta §1.2)         │
+                              ▼                                 ▼
+                         BPU freed from its own          FTQ empty, ready
+                         flush point                     BAC resumes next cycle
 ```
 
-**Path 2: popHead failure recovery** (bpu_history_valid still set)
+A squash is **whole-thread**: the queue has no "squash to an entry" and carries no squash position, which is
+the fact that lets Fetch's request cursor be re-seated by a reset alone and lets Fetch hold no position of its
+own (ADR-0052 D13 ruling 2). The fetch-side consequences of the same event are the two slots forced to `E`
+(`do_squash` is the only thing that does that directly, D14 rule 2) and the ledger discarded with a cursor
+re-arm (Fetch §2.6).
 
-```
-Fetch ──▶ popHead() fails ──▶ ftqStatus = Invalid
-                                    │
-                                    ▼
-                               BAC (next cycle) ──▶ squashBpuHistories(tid)
-                                                       │
-                                                       ▼
-                                                  ftq.squash(tid)
-                                                       │
-                                                       ▼
-                                                  ftqStatus = Valid (empty)
-```
+**Path 2 — DELETED (ADR-0052 D13 ruling 5).** There used to be a second recovery path: a `popHead()` that failed
+because the head's BPU history had not been cleared drove `ftqStatus = Invalid`, and BAC recovered by squashing
+its histories and the queue on the next cycle. The refusal is gone with the bit that caused it, so the FTQ has
+one recovery path and one status meaning. What the path was actually protecting — a pop that could not proceed —
+now cannot occur, and the pairing it would have broken is a counted residual instead
+(`ftq_pairing_residual`, `fill_pop_residual`).
 
 ### 2.3 Back-Pressure Flow
 
@@ -194,13 +232,22 @@ ftq_full[tid] = 1 (combinational from counter)
 BAC reads ftq_full → enters FTQFull state → stops producing FTs
     │
     ▼
-Fetch continues consuming → count decreases
+Fetch FILLS a stage → the fill's pair pop frees the head → count decreases
     │
     ▼
 ftq_full[tid] = 0 → BAC exits FTQFull → resumes prediction
 ```
 
-Key: FTQ fullness does NOT directly stall Fetch. Fetch stalls only when FTQ is empty or Invalid.
+Key: FTQ fullness does NOT directly stall the walk. Two things are true at once under ADR-0052 D13/D14, and
+the second is the accepted cost of the ruling rather than a bug:
+
+- The walk is starved by an empty **stage**, not by an empty queue: a cycle whose `AB0` is `E` and does not
+  serve the PC ends without writing a status (Fetch §3.1, ADR-0052 D14 rule 1 — no `FtqWait` state exists).
+- A fetch target's queue entry is freed by its **fill**, so an entry whose bytes never land never frees
+  (ADR-0052 D9's accepted consequence, stated as law by D13 ruling 3 / D14 rule 3). Memory latency therefore
+  propagates into FTQ occupancy, and FTQ-full stalls BAC's finalize (delta §3.9). D14 rule 2 exists to stop
+  this becoming permanent: a target the walk cannot use is marked **used** (abandonment counts), so the slot
+  that held it can be replaced instead of obstructing the queue head forever.
 
 ---
 
@@ -211,14 +258,19 @@ Key: FTQ fullness does NOT directly stall Fetch. Fetch stalls only when FTQ is e
 | Field | HW Width | Description |
 |-------|----------|-------------|
 | `start_pc` | AddrWidth | Start address of the fetch target |
-| `end_pc` | AddrWidth | End address. `MaxAddr` encodes null/invalid (BAC always finalizes before inserting, so this never appears in normal operation) |
-| `pred_target` | AddrWidth | Predicted target. Always populated by BAC's `finalize()`. Consumed by Fetch only when `is_branch == 1` |
-| `is_branch` | 1 | Whether the exit instruction is a branch |
+| `end_pc` | AddrWidth | End address, **exclusive**. `MaxAddr` encodes null/invalid (BAC always finalizes before inserting, so this never appears in normal operation) |
+| `pred_target` | AddrWidth | Predicted target. Always populated by BAC's `finalize()`; the `!= 0` sentinel is what says "this FT has a terminal", not `is_branch` |
+| `is_branch` | 1 | v2: **this FT ends the BB** (delta §1.1). `is_branch=1` with `branch_taken=0` is legal and common |
 | `branch_taken` | 1 | Whether the exit branch is predicted taken |
-| `bb_idx` | BasicBlockIdxWidth | Universal checkpoint index. Indexes into all five StorageManager structures |
-| `bpu_history_valid` | 1 | Whether the `bb_idx` checkpoint is still attached. Implicitly `1` at insertion; cleared by `clear_head_history()` or `squashBpuHistories()` |
+| `bb_idx` | BasicBlockIdxWidth (`Optional`) | The BB row the BPU returned for this FT. `None` = no known row (a `-1` on the wire would collide with a legal index). Shared by every FT of a BB, so it is never a lookup key and never a pairing identity |
+| `window_base` | AddrWidth | `align_down(start_pc, FT_SIZE)` — the one window this FT lies inside (BAC §0.2(3)) |
+| `slots_valid` | 16 | Member bitmap at 2B granularity, absolutely indexed within the window |
+| ~~`bpu_history_valid`~~ | — | **DELETED (ADR-0052 D13 ruling 5).** The bit was set by every insert, its only reader was the pop's refusal branch, that refusal's response was read by nobody, and the only event that cleared it was `clear_head_history`, which was *defined* as same-cycle with the pop. A bit that only the event it gates can clear is not a protocol (§4.5) |
 
 Note: `tid` field is **omitted** in HW — thread identity is implicit from per-thread StorageManager head/tail pointers.
+
+**Every field is written once.** `clear_head_history` was the only post-insert mutation and it is deleted, so
+after insert the entry is immutable until it is freed (delta §1.5, ADR-0052 D13 ruling 5).
 
 **Computed properties** (combinational logic derived from entry fields, used by Fetch):
 
@@ -231,6 +283,11 @@ Note: `tid` field is **omitted** in HW — thread identity is implicit from per-
 | `isExitInst(addr)` | `addr == endAddress()` |
 | `isExitBranch(addr)` | `addr == endAddress() && is_branch` |
 | `hasExceeded(addr)` | `addr > endAddress()` (exclusive upper bound) |
+
+**OPEN (this sweep):** this v1 table's `inRange`/`hasExceeded` pair treats `end_pc` as reachable-but-inside and
+the range as inclusive, while the FTQ's own `bb_idx_covering_pc` and Fetch's stage test both use
+`start_pc <= pc < end_pc` (exclusive end, frozen 2026-09-10, restated by ADR-0052 D9.3c/D14). Should this table
+be re-cut to the exclusive form, and does anything outside these specs still read the inclusive one?
 
 ### 3.2 StorageManager (Shared with BPU Structures)
 
@@ -247,40 +304,57 @@ Per thread:
   count[tid] : log2(N)+1 bits — number of valid entries
 ```
 
-SRAM port requirements: 1 write port (BAC enqueue) + 1 read port (Fetch head read) + **1 peek read port (optional, ADR 0017)** — the peek port is a second read of the head entry (the next-FT entry at its cursor) with its own advance handshake, used by Fetch to issue the next-FT-line I-cache request. `get_oldest_bpu_anchor()` is O(1) — reads head entry's `bb_idx` which is already available in the head register (no extra SRAM port needed).
+SRAM port requirements: 1 write port (BAC enqueue) + 1 head read port + 1 **request-cursor read port**.
+
+- The **head read** answers every reader of "what is the queue's front" from the chain itself: `read_head`
+  (§4.2, BAC's port) and the pop's own positional apply both take it from the same place, so a head and a peek
+  can no longer name different entries (ADR-0052 D13 ruling 1 deleted the register that made the two
+  distinguishable).
+- The **request-cursor port** is not optional for this instance and is no longer "a second read of the next
+  line": since D13 ruling 2 it is the front end's *only* read of the queue by Fetch. It is a second read
+  position over the chain with three seat states (§3.3), advances only when the requester consumes a
+  presentation (ADR-0052 D15), and is re-seated by the next append that lands past a parked cursor.
+- The pop is a **positional free of the chain head** and consults neither the cursor nor a register
+  (ADR-0052 D9.2 deleted the read-stall coupling).
+- `get_oldest_bpu_anchor()` is **not** O(1): with no head register to hold a copy, it walks the chain (up to
+  `count[tid]` reads of the head read port) and returns the first non-`None` row. It also has **no consumer**
+  (§1.5/§4.8), so this walk is not on any critical path today.
 
 ### 3.3 Per-Thread State
 
 | State Variable | Type | Description |
 |----------------|------|-------------|
 | `ftqStatus[tid]` | 1-bit enum | FTQ status: `Invalid=0`, `Valid=1`. (`Full` and `Locked` states from gem5 are dead code — omitted; use counter comparison for full, squash for mismatch recovery) |
-| `ftq_head_reg[tid]` | FetchTarget struct | Registered copy of the head entry for combinational access by Fetch. Updated on: (a) `popHead()` advances head (1-cycle SRAM read bubble), (b) `insert()` into empty queue (data forwarded from `bac_to_ftq`), (c) `squash()` / `reset_state()` (cleared) |
-| `ftq_head_valid[tid]` | 1 bit | Whether `ftq_head_reg` contains valid data. Deasserted during 1-cycle SRAM read bubble after `popHead()`, and when FTQ is Invalid or empty |
+| `head[tid]`, `tail[tid]`, `count[tid]` | log2(N) / log2(N)+1 | The thread's StorageManager list state. **This is the head**: the queue holds no second copy of it, so `read_head`, the pop and the cursor all read the chain (ADR-0052 D13 ruling 1) |
+| ~~`ftq_head_reg[tid]`~~ | — | **DELETED (ADR-0052 D13 ruling 1).** A registered copy of the head entry, whose stated purpose was to present a head one cycle before the SM's commit made it peekable and to give Fetch a combinational read. What it actually was is in the glossary as **Head view**: a name the queue could no longer honour — the queue pushes earlier in the cycle than Fetch dispatches a squash, so the copy could name a target the queue had already destroyed (ADR-0052 D11 patched the copy, D12 could not fix it, D13 removed it). Nothing replaces the register; Fetch's assemble stage carries the stamp of the target it holds, and that is the only head view it has |
+| ~~`ftq_head_valid[tid]`~~ | — | **DELETED with `ftq_head_reg`.** Every condition it distinguished (pop availability, the "1-cycle SRAM read bubble", "empty vs. Invalid") is now answered by `count[tid] > 0` and `ftqStatus[tid]` against the chain, so the 1-cycle bubble the flag marked no longer exists |
 | `_pending_reset_state[tid]` | 1 bit | Pending reset_state request, processed in @update_ff |
-| `peek_head[tid]` | log2(N) bits | **Peek (2nd read) port cursor (ADR 0017):** the next-FT entry at the SM peek port's position. INVALID when not positioned. Re-tracks the head on insert-of-first-entry / clear / reset; advanced by `ftq_peek_advance` |
-| `read_stall[tid]` | 1 bit | **Internal read-stall (ADR 0017):** asserted when the 1st port's pop would advance the head PAST the peek and no peek-advance is pending this cycle; the 1st port's `rdy` deasserts. Cleared by the same-cycle 3-action (pop + peek-advance) or on squash/clear/reset |
+| `peek_head[tid]` | log2(N) bits | **Request-cursor position** (the SM 2nd read port): the node the presenter is seated on. INVALID means either NEVER-SEATED or PARKED, which are distinguished by the flag below and name different things |
+| `peek_parked[tid]` | 1 bit | **ADR-0052 D13 ruling 2, third seat state.** PARKED = the cursor advanced off the tail of a non-empty queue; it names NOTHING and is re-seated by the next append that lands past it. The state is not the same as "empty": reading the head from a parked position would re-name a target the ledger already backs, and because the fill is the only pop, that re-claim is a second pop for one queue entry (measured on `ziccid`: 32 pops against 29 inserts). NEVER-SEATED (INVALID and not parked) names the head — cold start and post-clear recovery in one rule |
+| ~~`read_stall[tid]`~~ | — | **Deleted (ADR-0052 D9.2).** It refused a pop whose entry was the cursor, and the SM then cleared the buffered pop anyway — a refused pop is a lost pop (ADR-0052 D6a's deadlock). Replaced by one directional rule: a pop that takes the cursor's entry moves the cursor to the new head, since the popped node's forward link becomes the free-list pointer |
 
 ### 3.4 FTQ Status State Machine (Summary)
 
 Full transition table and actions: see [Section 5](#5-control-fsm--states-transitions-and-actions).
 
 ```
-    ┌───────────┐                     ┌──────────────┐
-    │  Invalid  │◀── popHead fail ────│    Valid     │
-    │ (cannot   │                     │  (normal     │
-    │  consume) │                     │  operation)  │
-    └─────┬─────┘                     └──────────────┘
-          │
-          │ ftq_squash (BAC)
-          ▼
-    ┌──────────────┐
-    │    Valid     │
-    │  (empty)     │
-    └──────────────┘
+    ┌───────────┐                                    ┌──────────────┐
+    │  Invalid  │◀─── invalidate_ifc (no caller) ────│    Valid     │
+    │ (cannot   │                                    │  (normal     │
+    │  consume) │──── ftq_squash / reset_state ─────▶│  operation)  │
+    └───────────┘        (both → Valid)              └──────────────┘
 ```
 
 - `ftq_squash` / `reset_state` transitions from **any** state to `Valid` (empty).
 - No `Locked` state — mismatch recovery uses squash directly.
+- **The `Valid → Invalid` arrow no longer has a protocol reason.** In v1 a failed `popHead()` drove the queue
+  Invalid and BAC recovered by squashing (§2.3 Path 2, deleted). ADR-0052 D13 ruling 5 made the pop
+  unconditional, so the only writer of `Invalid` is the `invalidate_ifc` callee, which nothing in the composed
+  front end calls. `Invalid` is therefore reachable only through a test fixture today; the state, its queries
+  (`ftq_ready`) and its port are kept as the block's contract, not as a live condition.
+- **The head register has no row in this diagram.** Updates that used to be listed as
+  "ftq_head_valid / ftq_head_reg" are gone; the visible state after any event is `count[tid]` and the chain's
+  front (§3.3).
 
 ---
 
@@ -294,112 +368,125 @@ Full transition table and actions: see [Section 5](#5-control-fsm--states-transi
 
 **Pre-condition:** `count[tid] < FTQSize` (BAC gates prediction on `ftq_full`); `ftqStatus[tid] != Invalid` (BAC gates on `ftq_ready`).
 
-**Input data:** All fields from `bac_to_ftq` bundle. `bpu_history_valid` is hardcoded to `1`.
+**Input data:** All fields from `bac_to_ftq` bundle, copied verbatim (`window_base`, `slots_valid` included —
+delta §1.4). Nothing is derived here and no field is defaulted to a history flag: `bpu_history_valid` does not
+exist (§3.1, §4.5).
 
-**Output data:** Updated `ftq_full[tid]`, `ftq_head_valid[tid]`, `ftq_head_reg[tid]` (if queue was empty).
+**Output data:** Updated `ftq_full[tid]`, `ftq_ready[tid]`, the chain's `head/tail/count`, and — since
+ADR-0052 D9.2/D13 — the **request cursor's seat**: an insert that lands on a PARKED cursor re-seats the cursor
+on it, because a parked position names nothing and the requester must be able to see the new target.
 
 **Pseudo code:**
 ```
 insert(tid, fetchTarget):
     free_idx = priority_encoder(~valid)
     valid[free_idx] = 1
-    data[free_idx] = fetchTarget
-    data[free_idx].bpu_history_valid = 1      // implicit at insertion
+    data[free_idx] = fetchTarget            // immutable from here on (§3.1)
     if count[tid] > 0:
         next[tail[tid]] = free_idx
     else:
-        head[tid] = free_idx
+        head[tid] = free_idx                // the chain's front IS the head: no register to forward into
     next[free_idx] = INVALID
     tail[tid] = free_idx
     count[tid]++
-    if count[tid] == 1:                        // queue was empty
-        ftq_head_reg[tid] = fetchTarget        // forward from bac_to_ftq, no SRAM read
-        ftq_head_valid[tid] = 1
+    if peek_parked[tid]:                    // D13 ruling 2: the append past a parked cursor re-seats it
+        peek_head[tid] = free_idx
+        peek_parked[tid] = false
 ```
 
-**Timing:** 1 entry/cycle. Entry visible to Fetch on the same cycle it is inserted (data forwarding for empty-queue case) or after 1-cycle SRAM read bubble (non-empty queue case — new entry is at tail, not head).
+**Timing:** 1 entry/cycle. The entry is visible to a reader of the chain as soon as the StorageManager's commit
+makes it part of the list — there is no "insert forwards the head register, other cases wait one SRAM read
+cycle" split, because there is no register (§3.3).
 
 ### 4.2 ReadHead (Dequeue Read)
 
 **Description:** Return the head fetch target without removing it.
 
-**Trigger:** Fetch reads `ftq_head_entry` combinationally when `ftq_head_valid == 1`.
+**Trigger:** A `read_head(tid)` call on the FTQ's CalleeIfcCL.
 
-**Pre-condition:** `ftqStatus[tid] != Invalid && count[tid] > 0`.
+**Pre-condition:** `ftqStatus[tid] != Invalid`.
 
-**Input data:** `tid` (implicit from SMT thread selection).
+**Input data:** `tid`.
 
-**Output data:** `ftq_head_entry` struct (combinational from `ftq_head_reg`).
+**Output data:** `ReadHeadResp{head_valid, head_entry, head_ready, entry_count}`, where `head_entry` is an
+`FTQHeadEntry` built from the entry at the **chain's front** — the same `sm_peek_front` the pop reads and the
+same entry the cursor can be seated on, which is why a head and a peek can no longer disagree.
 
 **Pseudo code:**
 ```
 readHead(tid):
-    if ftqStatus[tid] == Invalid: return null
-    if count[tid] == 0:           return null
-    return ftq_head_reg[tid]
+    if ftqStatus[tid] == Invalid:        head_valid = false
+    entry = sm_peek_front(tid)           // the chain, not a register
+    head_valid = (entry != None) and ftqStatus[tid] != Invalid
+    head_ready = ftqStatus[tid] != Invalid and count[tid] > 0
+    return {head_valid, head_entry: toHeadEntry(entry), head_ready, entry_count: count[tid]}
 ```
 
-**Timing:** Combinational (0-cycle latency from `ftq_head_reg`). After `popHead()`, 1-cycle SRAM read bubble before new head is available.
+**Timing:** Combinational, 0-cycle from the StorageManager's committed state. **There is no read bubble**: the
+"1-cycle SRAM read before the new head is available" belonged to `ftq_head_reg`, which ADR-0052 D13 ruling 1
+deleted (the register existed to hide the SM's own 1-cycle allocation latency from Fetch's head **cache**, and
+with no cache there is nothing left to hide).
+
+**Who reads it (verified against the model):** BAC wires `ftq_read_head` to this port and **never calls it**,
+`FrontendCL.get_ftq_head` uses it for debug/performance reporting, and the FTQ block tests exercise it. Fetch
+does not have a read port — Fetch's only queue read is the cursor (§1.2). So the port survives as BAC-side
+infrastructure with no live consumer in the composed model.
 
 ### 4.3 PopHead (Dequeue Remove)
 
-**Description:** Remove the head fetch target after Fetch has consumed it. Can fail in two cases.
+**Description:** Free the queue's **head position**. The pop is **unconditional** and **positional**: it removes
+the entry at the front of the thread's chain, whoever asked.
 
-**Trigger:** `pop_head_req_valid == 1` from Fetch.
+**Trigger:** `pop_head_req_valid == 1`. That request has exactly **one** producer: an assemble-stage **fill**
+(ADR-0052 D13 ruling 3, D14 rule 3 — the fill is the only pop). The walk's consumption, a release, an
+abandonment, a stop-and-jump and a resteer all raise nothing; they are slot motion.
 
-**Pre-condition:** `count[tid] > 0` (Fetch must not request pop when FTQ is empty).
+**Pre-condition:** the thread has a head. This is now an **assertion, not a refusal**: the raise side sees the
+entry the fill took from the ledger's FIFO head, and D13 made the pop unconditional, so popping a target the
+queue does not hold is a caller bug (§1.4, §4.5).
 
-**Input data:** `pop_head_req_tid`.
+**Input data:** `pop_head_req_tid`, and `pop_head_req_end_pc` as a **report only** (§1.3).
 
-**Output data:** `pop_head_resp_valid`, `pop_head_resp_success`, `pop_head_resp_fail_reason`.
+**Output data:** none — there is no pop response (§1.4, DELETED).
 
 **Pseudo code:**
 ```
-popHead(tid) -> (success, fail_reason):
-    entry = data[head[tid]]
-
-    // FAILURE CASE 1: bpu_history_valid still set
-    if entry.bpu_history_valid:
-        ftqStatus[tid] = Invalid
-        return (false, 0)                      // entry NOT removed
-
-    // Remove entry
-    old = head[tid]
-    head[tid] = next[old]
+popHead(req):                    // request buffered, applied in the SM-op phase
+    assert peek_front(req.tid) != None      // no refusal path exists
+    head = chain head for req.tid
+    report_mismatch_if(head.end_pc != req.ft_end_pc)   // counts, never chooses
+    head[tid] = next[head[tid]]
     valid[old] = 0
     count[tid]--
-    if count[tid] == 0:
-        tail[tid] = INVALID
-
-    // Update head register
-    if count[tid] > 0:
-        // 1-cycle SRAM read bubble: ftq_head_valid deasserted this cycle
-        // New head data available next cycle
-    else:
-        ftq_head_valid[tid] = 0
-
-    return (true, 0)
+    if count[tid] == 0: tail[tid] = INVALID
+    if cursor was seated on the popped node: re-seat it on the new head
+                                             // the popped node's forward link becomes the
+                                             // free-list pointer (ADR-0052 D9.2)
 ```
 
-**Failure semantics:**
+**The only suppression left.** A pop whose thread has a squash or reset pending in the same cycle is
+**suppressed** (counted as `ftq_pops_suppressed`) rather than applied: the squash already cleared the queue, so
+the entry the fill named is already gone and applying the pop would drive `count` negative. ADR-0052 D15's
+pairing law notes this is the one legal difference from "one pop per fill", and it reads **0 on all six
+measured programs — unexercised, not disproved**. A pop that reaches the apply phase and finds no head is
+counted `ftq_pops_dropped`, and that must be 0 too.
 
-| Case | Cause | Entry Removed? | FTQ State | Fetch Action |
-|------|-------|:---:|-----------|-------------|
-| 1 | `bpu_history_valid == 1` | No | → Invalid | `bacResteer()` → BAC squash |
-
-**Timing:** Combinational response in same cycle as request. After successful pop, 1-cycle bubble where `ftq_head_valid` is deasserted while new head is read from SRAM.
+**Timing:** The request is buffered and applied in the queue's SM-operation phase; the entry is gone when the
+StorageManager's commit lands. Nothing waits on the pop, and no reader sees an intermediate "head invalid while
+the next entry is being fetched from SRAM" state, because that state was a property of the deleted register
+(§4.2).
 
 ### 4.4 Squash
 
-**Description:** Full invalidation of all fetch targets for a thread. Called by BAC after `squashBpuHistories()`.
+**Description:** Full invalidation of all fetch targets for a thread. Called by BAC as part of its squash, after BAC has issued its own BPU squash at the causing row (§2.2).
 
 **Trigger:** `ftq_squash[tid] == 1` from BAC.
 
-**Pre-condition:** `squashBpuHistories()` has already been called (all `bpu_history_valid` flags cleared).
+**Pre-condition:** None of the queue's own. A squash never names an entry, which is *why* the request cursor needs no squash position and Fetch carries none (ADR-0052 D13 ruling 2). BAC's ordering of its own BPU squash against this call is BAC's contract, not the queue's.
 
 **Input data:** `tid` (from signal index).
 
-**Output data:** `ftqStatus[tid] = Valid`, `ftq_head_valid[tid] = 0`.
+**Output data:** `ftqStatus[tid] = Valid`, `count[tid] = 0`, and the cursor re-seated on the (now absent) head.
 
 **Pseudo code:**
 ```
@@ -408,11 +495,14 @@ squash(tid):
     tail[tid] = INVALID
     count[tid] = 0
     ftqStatus[tid] = Valid
-    ftq_head_valid[tid] = 0
-    // Background FSM: walk from old head, clear valid[] bits
+    peek_reset(tid)      // re-seat the request cursor on the current head (0-cycle,
+                         // independent of the SM clear's commit latency)
+    // Background: clear valid[] bits of the destroyed entries
 ```
 
-**Timing:** 1 cycle (pointer reset). Background FSM frees entries over multiple cycles. Highest priority control signal.
+**Timing:** 1 cycle (pointer reset). Background clearing frees `valid[]` bits. Highest priority control signal —
+a pop buffered in the same cycle is **suppressed**, because this already destroyed the entry the fill named
+(§4.3, `ftq_pops_suppressed`).
 
 **Recovery latency (BAC-initiated squash):**
 
@@ -422,48 +512,73 @@ squash(tid):
 | N+1 | BAC transitions to Running | Valid (empty) |
 | N+2 | First new FTQ enqueued via `bac_to_ftq` | Valid (1 entry) |
 
-### 4.5 Clear Head History
+### 4.5 Clear Head History — DELETED (ADR-0052 D13 ruling 5)
 
-**Description:** Clear `bb_idx` and `bpu_history_valid` on the head entry. Called by Fetch before `popHead()` on a correctly-predicted fetch target.
+`clear_head_history`, the entry field `bpu_history_valid`, and the pop's "history not yet cleared" failure case
+are gone. The bit was set by every insert, the clear was defined as same-cycle with the pop that was the bit's
+only reader, and the refusal's response was read by nobody — so the refusal was unreachable by construction and
+the whole cycle was not a protocol (§1.4).
 
-**Trigger:** `ftq_clear_head_history[tid] == 1` from Fetch.
+**The law this section used to carry, kept as a warning rather than as code.** Delta §1.3 insisted that a clear
+may clear ONLY the history bit and NEVER `bb_idx`, because an earlier version zeroed the row and the entries
+then trained against BB row 0 silently — a wrong-attribution defect with no symptom. The field that bit protected
+no longer exists, so the constraint is moot; it is recorded here so that nobody reintroduces a per-entry permit
+while chasing a row-attribution bug. The row of an assembled instruction is the row of the fetch target that was
+*requested* (the stage's stamp), and no clear event is involved in it.
 
-**Pre-condition:** `count[tid] > 0`.
+### 4.8 Get Oldest BPU Anchor — MECHANISM KEPT, NO CONSUMER
 
-**Input data:** `tid` (from signal index).
+**Description:** Return the `bb_idx` of the **oldest queued entry** of a thread, or `INVALID` (-1) if the queue
+holds no row. The v1 purpose — "find the oldest entry with `bpu_history_valid == True`, so
+`squashBpuHistories()` can bulk-squash with one `squash_to()`" — is gone twice over: the bit does not exist
+(§4.5), and the anchor role was withdrawn by the 2026-09-25 anchor law.
 
-**Output data:** Head entry's `bpu_history_valid = 0`, `bb_idx = 0`.
+**What the model does today (verified):** `get_oldest_bpu_anchor(tid)` is still a CalleeIfcCL on the FTQ and
+still walks the chain from the StorageManager's committed head to the first entry with a non-`None` row. **No
+caller wires it.** BAC's type-0 anchor cascade reads the causing instruction's own row and, as a second rung,
+`bb_idx_covering_pc(tid, pc)` — the row of the queued entry whose range contains the resteer branch — and on
+absence it **fails** in `_anchor_or_fail` rather than falling back to the oldest queued row. The oldest-row
+fallback was removed because entries pop at fetch while history rows free at commit, so on a wrong-path burst
+that row is near the arena's **tail** and `hist_squash_to` (strictly younger than the anchor) frees nothing —
+the measured `rv64ua-p-lrsc` strand (delta §1.2 consequence 1).
 
-**Pseudo code:**
-```
-clear_head_history(tid):
-    data[head[tid]].bpu_history_valid = 0
-    data[head[tid]].bb_idx = 0
-```
+So: the interface survives, the walk survives, and there is no consumer. It is not part of any squash protocol
+and nothing in the front end may reintroduce it as one.
 
-**Timing:** Same cycle. After this, `popHead()` can succeed (Failure Case 1 no longer applies).
-
-### 4.8 Get Oldest BPU Anchor
-
-**Description:** Find the oldest entry with `bpu_history_valid == True`. Used by `squashBpuHistories()` for O(1) bulk squash via `squash_to()`.
-
-**Trigger:** `ftq_anchor_req[tid] == 1` from BAC.
+**Trigger:** `get_oldest_bpu_anchor(tid)` call (none in the composed model).
 
 **Pre-condition:** None.
 
-**Input data:** `tid` (from signal index).
+**Input data:** `tid`.
 
-**Output data:** `ftq_anchor_idx` (BasicBlockIdxWidth) — the `bb_idx` of the head entry (O(1) read). Non‑branch entries inherit the most recent branch entry's `bb_idx`, so head's `bb_idx` is always the oldest anchor. Returns `INVALID` if the FTQ is empty.
+**Output data:** the `bb_idx` of the head entry if it has one, else the first row found walking forward;
+`INVALID` (-1) if no queued entry carries a row. `-1` is not expressible across a wire (`_u8(-1) & 0xFF == 255`
+is a legal row), so a consumer that must distinguish "absent" uses the `None`-guard form of `bb_idx_covering_pc`
+instead.
 
 **Pseudo code:**
 ```
 get_oldest_bpu_anchor(tid) -> bb_idx:
-    if head[tid] == INVALID:
-        return INVALID
-    return data[head[tid]].bb_idx  // O(1) — bb_idx propagation ensures correctness
+    if count[tid] <= 0: return INVALID
+    idx = head[tid]
+    for up to count[tid] entries:              // a WALK, not an O(1) register read
+        if idx == INVALID: break
+        if data[idx].bb_idx is not None: return data[idx].bb_idx
+        idx = next[idx]
+    return INVALID
 ```
 
-**Timing:** O(1) common case (head entry typically has `bpu_history_valid == True`). O(count[tid]) worst case if head entries have been cleared by `clear_head_history()`.
+**Timing:** O(1) when the head entry carries a row (the normal case, since every FT does in v2);
+O(`count[tid]`) when it does not. There is no worst case caused by cleared history any more — nothing clears
+it (§4.5).
+
+### 4.8a `bb_idx_covering_pc` — the anchor read that IS wired
+
+`bb_idx_covering_pc(tid, pc)` returns the `bb_idx` of the queued entry whose range contains `pc`
+(`start_pc <= pc < end_pc`, `end_pc` **exclusive**), or `None` when no entry covers it, when the queue is empty,
+and when the covering entry's own row is `None`. BAC calls it as rung 2 of the type-0 DECODE anchor (delta
+§1.2, BAC §1.4). It walks the same chain from the same committed head as §4.8, so the covering row and the
+flush set cannot disagree, and it never coerces an absent value to `-1` or `0`.
 
 ### 4.9 Query Operations
 
@@ -472,15 +587,19 @@ get_oldest_bpu_anchor(tid) -> bb_idx:
 | `isFull(tid)` | `ftq_full[tid]` | `count[tid] >= FTQSize` |
 | `isEmpty(tid)` | `ftq_empty[tid]` | `count[tid] == 0` |
 | `isReady(tid)` | `ftq_ready[tid]` | `ftqStatus[tid] != Invalid` |
-| `isHeadReady(tid)` | `ftq_head_ready[tid]` | `ftqStatus[tid] != Invalid && count[tid] > 0` |
+| `isHeadReady(tid)` | `ftq_head_ready[tid]` | `ftqStatus[tid] != Invalid && count[tid] > 0` — the v1 "Fetch's primary gating signal". **It gates nothing any more:** Fetch holds no head, so a head-ready read would tell it about an entry it cannot see (§1.2). The query is kept as the block's contract; the front end's wait today is the assemble stage's, not the queue's |
 | `numFreeEntries(tid)` | — | `FTQSize - count[tid]` |
 | `size(tid)` | `ftq_entry_count` | `count[tid]` |
 
 All combinational (0-cycle latency).
 
+> **`get_by_bb_idx_ifc` raises on call.** The v1 by-row lookup is deleted (delta §1.2): a BB's FTs share one
+> `bb_idx`, so the dict collapsed them and no FTQ lookup may be keyed on a row. The callee exists only to make
+> a resurrected caller loud.
+
 ### 4.10 Reset State
 
-**Description:** Full reset of FTQ state for a thread. Called during initialization and thread removal. `reset_state` is a CalleeIfcCL on FTQ, called by BAC's `ftq_reset_state` CallerIfcCL. Clears all entries for tid, sets VALID status, invalidates head. Processed in @update_ff via `_pending_reset_state[tid]`.
+**Description:** Full reset of FTQ state for a thread. Called during initialization and thread removal. `reset_state` is a CalleeIfcCL on FTQ, called by BAC's `ftq_reset_state` CallerIfcCL. Clears all entries for tid and sets VALID status. Processed in @update_ff via `_pending_reset_state[tid]`.
 
 **Trigger:** BAC's `clearStates()` / `resetStage()`.
 
@@ -491,7 +610,8 @@ reset_state(tid):
     tail[tid] = INVALID
     count[tid] = 0
     ftqStatus[tid] = Valid
-    ftq_head_valid[tid] = 0
+    peek_reset(tid)     // the request cursor re-seats on the (absent) head, i.e. becomes
+                        // NEVER-SEATED, which names the head whenever one exists
 ```
 
 **Timing:** 1 cycle. After reset, FTQ is Valid and empty, ready to accept new entries.
@@ -504,23 +624,28 @@ The FTQ control FSM is per-thread (`ftqStatus[tid]`). It has 2 states with well-
 
 ### 5.1 State Definitions
 
-| State | Encoding | count | ftq_head_valid | ftq_ready | Description |
+| State | Encoding | count | ftq_ready | head visible to a reader | Description |
 |-------|:---:|:---:|:---:|:---:|-------------|
-| **Valid** | `1` | ≥ 0 | 1 (if count>0) | 1 | Normal operation. BAC can insert; Fetch can read/pop head |
-| **Invalid** | `0` | ≥ 0 | 0 | 0 | Frozen. No consumption allowed. Entries may still exist in SRAM (awaiting BAC squash) |
+| **Valid** | `1` | ≥ 0 | 1 | `count > 0` | Normal operation. BAC can insert; the pop, the cursor and `read_head` read the chain's front |
+| **Invalid** | `0` | ≥ 0 | 0 | no | Frozen. No insert accepted. **No live producer** (§3.4): entries may still exist in SRAM awaiting a squash |
+
+There is no `ftq_head_valid` column in this table any more, and no state in which the queue "has entries but no
+visible head for one cycle": that combination was a property of the deleted head register and its SRAM read
+bubble (ADR-0052 D13 ruling 1, §3.3, §4.2).
 
 ### 5.2 Complete Transition Table
 
 | # | Current State | Event / Condition | Next State | Actions | Source |
 |---|:---:|---|:---:|---|---|
-| T1 | Valid | `ftq_squash[tid]` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0; background FSM frees valid[] bits | BAC |
-| T2 | Invalid | `ftq_squash[tid]` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0; background FSM frees valid[] bits | BAC |
-| T3 | Valid | popHead() && bpu_history_valid==1 | Invalid | ftq_head_valid=0; entry NOT removed | Fetch |
-| T4 | Valid | popHead() && bpu_history_valid==0 | Valid | Remove head entry; if count>0: 1-cycle SRAM bubble; if count==0: ftq_head_valid=0 | Fetch |
-| T5 | Invalid | popHead() | Invalid | (blocked — ftq_head_valid already 0) | Fetch |
-| T6 | Valid | `reset_state()` | Valid | head=INVALID, tail=INVALID, count=0, ftq_head_valid=0 | BAC init |
-| T7 | Valid | insert() && count==0 | Valid | head=new_idx, ftq_head_reg=data (forwarded), ftq_head_valid=1 | BAC |
-| T8 | Valid | insert() && count>0 | Valid | tail link updated; ftq_head_reg unchanged | BAC |
+| T1 | Valid | `ftq_squash[tid]` | Valid | head=INVALID, tail=INVALID, count=0; background clears valid[] bits; request cursor re-seated | BAC |
+| T2 | Invalid | `ftq_squash[tid]` | Valid | as T1 | BAC |
+| T3 | Valid | `pop_head` from an assemble-stage **fill** | Valid | Free the chain's head position (§4.3). No failure case exists: the pop is unconditional (ADR-0052 D13 ruling 5) | Fetch |
+| T4 | Valid | `pop_head` **and** a same-cycle squash/reset for this tid | Valid | Pop **suppressed** (`ftq_pops_suppressed`) — T1 already destroyed the entry | Fetch + BAC |
+| T5 | Invalid | `pop_head` | Invalid | Apply phase finds no head; counted `ftq_pops_dropped`, which must be 0 (§4.3) | Fetch |
+| T6 | Valid | `reset_state()` | Valid | head=INVALID, tail=INVALID, count=0; cursor NEVER-SEATED | BAC init |
+| T7 | Valid | insert() && count==0 | Valid | head=tail=new_idx; if the cursor is PARKED it is re-seated on the new node | BAC |
+| T8 | Valid | insert() && count>0 | Valid | tail link updated; chain front unchanged | BAC |
+| T9 | Valid | `invalidate_ifc[tid]` | Invalid | status=INVALID only. **No caller in the composed model** (§3.4) | test fixture |
 
 ### 5.3 Transition Priority (Same-Cycle Arbitration)
 
@@ -532,37 +657,39 @@ Priority: reset_state > ftq_squash > popHead > insert
 
 | Concurrent Signals | Winner | Result |
 |---|---|---|
-| ftq_squash + popHead | ftq_squash | → Valid (empty), popHead ignored |
+| ftq_squash + popHead | ftq_squash | → Valid (empty); the pop is **counted as suppressed**, not silently dropped |
 | ftq_squash + insert | ftq_squash | → Valid (empty), insert ignored |
-| popHead + insert | Both | popHead removes head; insert adds at tail (independent) |
+| popHead + insert | Both | popHead frees the chain front; insert adds at tail (independent) |
 | reset_state + any | reset_state | → Valid (empty), all other signals ignored |
+| ftq_squash + peek_reset | peek_reset follows the squash | The cursor re-seats on the post-clear head; a squash issued on the spot loses a step-ordering race with the clear, which is why the re-seat is a **standing request** honoured when a head exists (ADR-0052 D9.2) |
 
 ### 5.4 State-Dependent Behavior Summary
 
 | Operation | Valid | Invalid |
 |-----------|:---:|:---:|
 | insert() | OK | Blocked (BAC gates on ftq_ready) |
-| readHead() | OK (if count>0) | Blocked (ftq_head_valid=0) |
-| popHead() | OK if bpu_history_valid==0; else → Invalid | Blocked |
-| clear_head_history() | OK | No-op (ftq_head_valid=0) |
-| get_oldest_bpu_anchor() | OK | OK (walks stale entries) |
+| readHead() | OK (returns the chain front, `None` if empty) | `head_valid = 0` |
+| popHead() | Always frees the chain front (unconditional, ADR-0052 D13 ruling 5); suppressed when a same-cycle squash already cleared the queue | Blocked |
+| ~~clear_head_history()~~ | — **deleted** (§4.5) | — |
+| get_oldest_bpu_anchor() | OK — walks the chain; **no consumer** (§4.8) | OK (walks stale entries) |
+| ftq_peek_peek() (cursor) | OK — NEVER-SEATED names the head, SEATED names its node, PARKED names nothing | n/a (Fetch holds no head view; the queue's own reads are unaffected) |
 | ftq_full output | count >= FTQSize | count >= FTQSize |
 | ftq_ready output | 1 | 0 |
 | ftq_head_ready output | count > 0 | 0 |
 
 ### 5.5 Recovery Sequences
 
-Each non-Valid state requires a specific sequence to return to normal operation:
+**Valid → (empty) → Valid** (the only recovery the live model uses):
+```
+Valid ──[BAC: BPU squash at its own causing row]──▶ Valid ──[BAC: ftq_squash]──▶ Valid (empty)
+```
+Squash and clear are 1 cycle each for the queue; BAC resumes prediction the cycle after its own squash lands
+(§4.4's recovery table). There is **no queue state to recover from**: ADR-0052 D13 ruling 5 deleted the pop
+refusal that used to drive `Invalid`, and with it §2.3 Path 2.
 
-**Invalid → Valid** (must go through BAC squash):
+**Invalid → Valid** (must go through BAC squash; unreachable in the composed model, §3.4):
 ```
-Invalid ──[BAC: squashBpuHistories()]──▶ Invalid ──[BAC: ftq_squash]──▶ Valid (empty)
-```
-Latency: 2 cycles (squashBpuHistories + squash). BAC resumes prediction on cycle N+2 after entering Invalid.
-
-**Any → Valid** (direct via squash or reset):
-```
-Any ──[BAC: ftq_squash]──▶ Valid (empty)
+Invalid ──[BAC: ftq_squash]──▶ Valid (empty)
 Any ──[reset_state()]──▶ Valid (empty)
 ```
 Latency: 1 cycle.
@@ -577,8 +704,8 @@ Latency: 1 cycle.
 | `MaxThreads` | 1 | Maximum hardware threads |
 | `PCStateWidth` | 64 | Fixed-width PC encoding (RV64) |
 | `BasicBlockIdxWidth` | 8 | Universal checkpoint index width (`log2(StorageManagerDepth+1)`) |
-| `fetchTargetWidth` | 32 | Maximum fetch target size in bytes |
-| `maxFTPerCycle` | 4 | Maximum fetch targets produced per cycle by BAC |
+| `fetchTargetWidth` (`FT_SIZE`) | `next_pow2(MaxWidth × 4)` = 32 at `MaxWidth = 8` | Bytes in one fetch window, hence the largest fetch target (ADR-0052 D7 — **derived from the dispatch width, not stated**; the cache line stops being a front-end concept and the bound is `FT_SIZE <= CacheBlkSize`, i.e. `MaxWidth <= 16`). The queue stores one such target per entry and never names the width itself |
+| `maxFTPerCycle` | 4 | Maximum fetch targets produced per cycle by BAC (the v2 BAC bound is 1 — see BAC v2 §0 and delta §1.5) |
 | `maxTakenPredPerCycle` | 1 | Maximum taken predictions per cycle |
 
 ---
@@ -586,57 +713,95 @@ Latency: 1 cycle.
 ## 7. FTQ Entry Lifecycle
 
 ```
-BAC creates FetchTarget(start_pc, bb_idx)
+BAC creates FetchTarget(start_pc, end_pc, bb_idx, window_base, slots_valid, …)
     │
-    │ BAC finalize() + insert()
+    │ BAC finalize() + insert()   (registered, §1.1)
     ▼
-┌─────────────────────────────────────────────┐
-│  Enqueued (in FTQ)                          │
-│  bpu_history_valid = 1                      │
-│                                             │
-│  ┌──────────────┐   ┌───────────────────┐   │
-│  │ clear_head_   │   │ popHead failure   │   │
-│  │ history()    │   │ (Case 1 or 2)     │   │
-│  │ (normal      │   │ → Invalid         │   │
-│  │  match)      │   │ → bacResteer()    │   │
-│  └──────┬───────┘   └─────────┬─────────┘   │
-│         │                     │             │
-│         ▼                     ▼             │
-│  bpu_history_valid = 0    FTQ → Invalid    │
-│  popHead() succeeds       BAC → squash()   │
-│         │                     │             │
-└─────────┼─────────────────────┼─────────────┘
-          ▼                     ▼
-     Entry removed         All entries cleared
-     (release_head)        (squash)
+┌─────────────────────────────────────────────────────┐
+│  Enqueued (in FTQ) — immutable from here (§3.1)     │
+│                                                     │
+│   the front end's requester sees it at the cursor   │
+│        │                                            │
+│        │ one I-cache request, one prefetch entry,   │
+│        │ one stamp (ADR-0052 D8, D9.1)              │
+│        ▼                                            │
+│   its bytes land in the entry the txn_id names      │
+│        │                                            │
+│        ▼                                            │
+│   THE FILL: bytes + stamp move into AB0 or AB1      │
+│     └─▶ THE PAIR POP: this entry is freed, and the  │
+│         ledger's FIFO head with it, in one act      │
+│         (D13 ruling 3, D14 rule 3)                  │
+│                                                     │
+│   ── or ──                                          │
+│                                                     │
+│   ftq_squash(tid): every entry of the thread is     │
+│   discarded at once (§4.4); nothing is released     │
+│   individually and no entry ever becomes "stale     │
+│   but kept" — the v1 branches (clear_head_history,  │
+│   popHead failure) are deleted (§1.4, §4.5)         │
+└─────────────────────────────────────────────────────┘
+        │                              │
+        ▼                              ▼
+   Entry removed at its fill      All entries cleared (squash)
 ```
+
+**The one release act.** An entry has exactly one removing event other than a squash: the fill of the stage
+that takes its bytes. Consumption, release, abandonment and stop-and-jump are all slot motion and free nothing
+(ADR-0052 D14 rule 3). The pairing is a counted number, not an inference:
+`fill_pop_residual = ab_fills − (ftq_pops + ftq_pops_suppressed + ftq_pops_dropped)` and the
+inserts/pops/cleared/live residual must both read 0 (ADR-0052 D15's pairing law).
 
 ---
 
-## 8. Head Register Update Truth Table
+## 8. Head Register Update Truth Table — DELETED (ADR-0052 D13 ruling 1)
 
-Priority: squash > popHead failure > popHead success > insert.
+The table below is retained in its old shape only to say what is gone; it has no subject.
 
-| squash | popHead success | popHead fail | insert | count_next | ftq_head_valid_next | ftq_head_reg_next |
+**What was removed:** `ftq_head_reg[tid]`, `ftq_head_valid[tid]`, `_sram_read_pending`, and the priority chain
+"squash > popHead failure > popHead success > insert" that wrote them — including the two forwarding rules that
+only make sense for a copy (insert-into-empty forwards `bac_to_ftq` data; a successful pop with entries
+remaining deasserts validity for one SRAM read cycle).
+
+**What replaced it:** nothing. The chain *is* the head, and `read_head`, the pop and the request cursor all read
+the same committed front (§3.2, §4.2). The "1-cycle SRAM read bubble" is not a state a reader can observe any
+more.
+
+**Why the register had to go rather than be repaired:** it was a **copy of a target the queue could destroy**.
+The FTQ's push ran earlier in the cycle than Fetch's squash dispatch, so in a squash cycle the delivered head was
+the one the squash destroyed; ADR-0052 D11 fixed that by making the clear consume the in-flight push, and
+D12's registered ledger then livelocked `median` on the same class from the other side. ADR-0052 D13's ruling
+states the law the other way round: "in my model there should be no cached FTQ head, only the AB (assembly
+buffer)". With no copy, a destroyed target cannot be named, and the in-flight name ban and the two-cycle age rule
+that existed to hide the disagreement are gone with it (Fetch §2.6).
+
+| ~~squash~~ | ~~popHead success~~ | ~~popHead fail~~ | ~~insert~~ | ~~count_next~~ | ~~ftq_head_valid_next~~ | ~~ftq_head_reg_next~~ |
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| 1 | X | X | X | 0 | 0 | don't-care |
-| 0 | 1 | 0 | 0 | count-1 | count>0 ? pending SRAM read : 0 | count>0 ? SRAM read pending : don't-care |
-| 0 | 1 | 0 | 1 | count | count>0 ? pending or forward : 0 | count>0 ? pending or forward : don't-care |
-| 0 | 0 | 1 | X | count | 0 | don't-care |
-| 0 | 0 | 0 | 1 | count+1 | count==1 ? 1 (forward) : ftq_head_valid | count==1 ? bac_to_ftq data : ftq_head_reg |
-| 0 | 0 | 0 | 0 | count | ftq_head_valid | ftq_head_reg |
+| — | — | — | — | `count` is the only head-adjacent state left | does not exist | does not exist |
 
-Key rules:
-- After successful `popHead()` with entries remaining: 1-cycle SRAM read bubble, then `ftq_head_valid` re-asserted.
-- After successful `popHead()` emptying the queue: `ftq_head_valid` stays deasserted until new insert.
-- Insert into empty queue: data forwarded from `bac_to_ftq`, no SRAM read needed.
+Key rules that survive, restated without a register:
+- A successful pop with entries remaining leaves the next entry **immediately** readable from the chain — there
+  is no bubble (ADR-0052 D13 ruling 1).
+- A successful pop that empties the queue leaves `count = 0`; a reader sees "no head", not "head register
+  invalid".
+- Insert into an empty queue just makes the new node the chain's front. There is nothing to forward data into.
+- ~~A `popHead()` failure deasserted `ftq_head_valid` and left the entry.~~ **No failure case exists** (§1.4,
+  §4.3): the pop is unconditional since ADR-0052 D13 ruling 5.
 
 ---
 
 ## 9. Critical Paths
 
-1. **FTQ head read → Fetch I-cache access** — `start_pc` from `ftq_head_reg` must be available early for I-cache lookup. The registered head buffer avoids SRAM read latency on the critical path.
-2. **ftq_full → BAC FTQFull transition** — Full signal must be available before BAC begins next prediction (combinational from counter).
+1. **Request cursor's presentation → the I-cache request.** The cursor's entry is read, stamped and turned into
+   an allocation plus a request in one cycle (ADR-0052 D15), so the path is the chain read → stamp build →
+   allocate → raise, not a head-register read. The v1 claim that "`start_pc` from `ftq_head_reg` must be
+   available early, and the registered head buffer avoids SRAM read latency" is void: the register is deleted
+   (§3.3, §8) and nothing consumes a head read on the fetch path.
+2. **The fill → the pair pop → `ftq_full`.** A release is raised at the fill and applied in the queue's SM-op
+   phase, so BAC sees the freed slot no later than the cycle after the fill; because the fill is the queue's only
+   pop, this is also the path by which memory latency reaches FTQ occupancy (§2.3).
+3. **ftq_full → BAC FTQFull transition** — Full signal must be available before BAC begins next prediction
+   (combinational from counter).
 
 ---
 
@@ -645,8 +810,13 @@ Key rules:
 | State | Clock Gate? | Rationale |
 |-------|:---:|-----------|
 | Valid + count == 0 | Yes | No active entries |
-| Valid + count > 0 | No | Fetch may read at any time |
-| Invalid + count > 0 | No | SRAM entries needed by `squashBpuHistories()` |
+| Valid + count > 0 | No | A reader (the cursor, `read_head`, the pop) may reach the chain at any time |
+| Invalid + count > 0 | No | Entries must remain readable until the squash frees them. **Unreachable in the composed model** — nothing drives `Invalid` (§3.4) — so this row is the contract, not a measured state |
 | Invalid + count == 0 | Yes | No active entries |
 
 Control: `gate_clock[tid] = (ftqStatus == Valid && count == 0) || (ftqStatus == Invalid && count == 0)`
+
+The v1 rationale for keeping the array alive in `Invalid + count > 0` — "SRAM entries needed by
+`squashBpuHistories()`", which read the oldest anchor through the queue — no longer holds: that read has no
+consumer (§4.8) and BAC anchors a squash at the causing instruction's own row. The row is kept because the state
+it describes is still the queue's contract, not because a BPU walk needs the bytes.

@@ -20,8 +20,13 @@
 > window slot, absolutely indexed** — `ftq_slots_valid` on the FTQ entry (this
 > spec §1.1), and `ft_bitmap` on the BPU's BB row (BPU v2 §2.1). These are the
 > **same integer**; no conversion, packing or re-indexing exists at any boundary.
-> Per-slot `inst_size` rides beside it as a separate 2-bit-per-slot field
-> (`ftq_slot_size`), because it cannot be implied by a presence bit.
+> **The slot a bit marks is the member's LAST-2-BYTE granule, not its start**
+> (BAC §0.2(1)), so the block that tests a bit and the block that set it agree on
+> one address — and an instruction may therefore be marked valid in a window that
+> fetched only its trailing half (§0.2(6)). That is why Fetch's attach index is
+> derived from the same key (§2.1) rather than from the instruction's start.
+> Per-slot `inst_size` rode beside it as a separate 2-bit-per-slot field
+> (`ftq_slot_size`) — DELETED by ADR-0051's OQ-2 ruling: nothing downstream read it.
 
 ## 0. What changes, and why (one-paragraph orientation)
 
@@ -34,7 +39,7 @@ facts still live at the FT level, but **interior members must be attachable and
 auditable per instruction**, and **every FT — including a branch-less one —
 carries its own BB row** (BAC §1.1), because the BPU returns the open row's index
 for every FT. Three fields and one semantic flip carry that:
-`window_base` + the `slots_valid`/`slot_size` pair on the FTQ entry, and
+`window_base` + the `slots_valid` field on the FTQ entry, and
 `is_branch` redefined as "this
 FT **ends the BB**" rather than "this FT contains/exits on a branch".
 
@@ -44,14 +49,14 @@ FT **ends the BB**" rather than "this FT contains/exits on a branch".
 
 ### 1.1 Entry fields (delta on FTQ §3.1)
 
-Three fields added (`window_base` + the `slots_valid`/`slot_size` pair); one
+Two fields added (`window_base` + `slots_valid`); one
 field's **meaning** changes.
 
 | Field | Width | New/changed | Description |
 |---|---|---|---|
 | `window_base` | AddrWidth | **NEW** | `align_down(start_pc, FT_SIZE)`. Carried so Fetch needs no `FT_SIZE` and Decode can compute slot indices. |
-| `slots_valid` | 16 bits | **NEW** | Member bitmap at 2B granularity of the window, indexed **absolutely**: bit *i* = a BTB-resident member's window slot is `2i` from `window_base`. Under BAC §0.2 that slot MUST become the member's **last-2-byte** slot (so the branch START is `2i − 2` for a 32-bit branch); the model still uses the branch start slot, and the §0.2 migration moves install, key and this slot atomically. **Bit-for-bit identical to the BPU row's `ft_bitmap` (BPU v2 §2.1)** — chosen deliberately so the whole v2 frontend has **one member-set representation and no conversion at any boundary**. Member `i` sets bit `records[i].offset`, which is **absolute**, not the FT-relative index `i`. |
-| `slot_size` | 32 bits (2 bits × 16) | **NEW** | Per-slot instruction size for the set bits: field *i* = `0` (2 bytes) or `1` (4 bytes), BPU v2 §1.2's one convention. An **array of per-slot fields**, so it is *not* a bitmap — this is the one place a per-slot value survives, because `inst_size` cannot be implied by the presence bit. |
+| `slots_valid` | 16 bits | **NEW** | Member bitmap at 2B granularity of the window, indexed **absolutely**: bit *i* = a BTB-resident member's **last-2-byte** granule is at offset `2i` from `window_base` (BAC §0.2(1)), so the member's START is `2i` for a 16-bit branch and `2i − 2` for a 32-bit one. A member can therefore be marked in a window that fetched only its trailing half — BAC §0.2(6) rules which FT owns such an instruction, and §2.1 states Fetch's side of it. **Bit-for-bit identical to the BPU row's `ft_bitmap` (BPU v2 §2.1)** — chosen deliberately so the whole v2 frontend has **one member-set representation and no conversion at any boundary**. Member `i` sets bit `records[i].offset`, which is **absolute**, not the FT-relative index `i`. |
+| ~~`slot_size`~~ | — | ~~NEW~~ **DELETED (ADR-0051 OQ-2).** **DELETED by ADR-0051's OQ-2 ruling (2026-10-09).** The field existed because `inst_size` cannot be implied by a presence bit, and it died for the reason §0.2 gives: after §0.2(2) no range endpoint reads a size, after §0.2(1) no key does, and Fetch's attach takes the length from its own pre-decode of the instruction (delta §2.1). The audit that settled it is blunt — the payload was carried by four files and read by none.
 | `is_branch` | 1 | **MEANING CHANGED** | v1: "the exit instruction is a branch". v2: **"this FT ends the BB"** (BAC §1.1 R1). `is_branch=1` with `branch_taken=0` is **legal and common** — an all-not-taken member set ends the BB at the window edge, with no taken branch at all. |
 
 Unchanged and still required: `start_pc`, `end_pc` (exclusive), `pred_target`
@@ -148,6 +153,15 @@ Fetch caches the entry, and its `ftq_from_method` already **discards**
 invalid-head pushes (`head_valid=False` or `head_entry=None`), so a repeat push
 of an unchanged head causes no state change on the consumer side.
 
+**Idempotence is also what lets the consumer drop a delivery it races (ADR 0052
+D11).** A push and a redirect can be armed in the same cycle — this block's
+push runs before Fetch dispatches the squash — and then the delivered head IS
+the head the redirect destroys. Fetch's clear of its cached head therefore
+consumes the in-flight delivery as well; nothing is lost, because the rule
+above re-delivers the surviving head on the next cycle. Applying the delivery
+after the clear instead leaves Fetch assembling, and releasing, a fetch target
+the queue no longer holds.
+
 **The `_next_ftq_count > 0` guard** keeps the push off a genuinely empty FTQ.
 **`_next_head_valid`** keeps it off a cleared cache — but note it is legitimately
 `False` for one cycle after a **pop**, while `_next_sram_read_pending` refills
@@ -160,7 +174,7 @@ c=7 → `Running` at c=8 → PC `0x1008 → 0x1014 → 0x101c`).
 ### 1.5 Insert-path additions
 
 - `bac_to_ftq` and the regular insert path copy `window_base`, `slots_valid`
-  and `slot_size`
+  (the `slot_size` field is gone — ADR-0051 OQ-2)
   verbatim from `FTQInsertReq`; no derivation, no filtering (BAC pre-filters
   sub-`start_pc` slots — BAC A-1).
 - The single pending insert slot (`_pending_bac_insert`) is unchanged: BAC v2
@@ -171,10 +185,15 @@ c=7 → `Running` at c=8 → PC `0x1008 → 0x1014 → 0x101c`).
 
 ### 1.5 What is NOT changed
 
-StorageManager list mechanics, peek port (ADR-0017) and its advance handshake,
-`read_stall`, pop/squash/reset flows, `get_oldest_bpu_anchor`'s *mechanism*
-(only its consumer changes), the FSM (2-state `Invalid`/`Valid`), and the
+StorageManager list mechanics, pop/squash/reset flows, `get_oldest_bpu_anchor`'s
+*mechanism* (only its consumer changes), the FSM (2-state `Invalid`/`Valid`), and the
 `end_pc`-exclusive convention.
+
+**One item in this list stopped being unchanged.** As first written this section also
+listed the peek port (ADR-0017) and its advance handshake, and `read_stall`. ADR-0052
+D9.2 deleted both: the request cursor is now advanced only by Fetch's requester, and the
+storage manager's pop no longer consults it, so there is no stall to report. See Fetch
+§3.10 and ADR-0052 D6a/D9.2.
 
 ---
 
@@ -185,10 +204,73 @@ StorageManager list mechanics, peek port (ADR-0017) and its advance handshake,
 Per instruction, two facts are derived and one mark is set:
 
 ```
-slot      = (pc - window_base) >> 1           # ABSOLUTE window slot, 0..15
-is_member = ftq_slots[slot].valid             # this inst starts a BTB-resident branch
+key       = pc + inst_size - 2                # the branch's LAST-2-BYTE address (§0.2)
+slot      = (key - window_base) >> 1          # ABSOLUTE window slot, 0..15
+is_member = ftq_slots[slot].valid             # this inst IS a BTB-resident branch
 is_exit   = (pc + inst_size >= ftq_end_pc)    # this is the FT's last instruction
+bb_idx    = the index of the FT that COMPLETED this instruction (§0.2(6))
 ```
+
+**`slot` is keyed on the same address as the bit it tests.** `ftq_slots[i]` marks the member
+whose last-2-byte granule is `2i` (BAC §0.2(1), §1.1), so Fetch must form `key` first; testing
+at `pc` reads a slot one position low for **every 32-bit member** and would report a resident
+branch as not-resident — the failure the BPU's own `ft_off` note calls out from the other side.
+
+**A member may be completed by the FT that did not fetch its head** — and now in the same cycle. When a
+32-bit branch starts in a window's last slot, the FT covering that slot fetched its two leading bytes and
+ends at the window edge; the instruction's key is the *next* FT's slot 0, so that FT is also the one whose
+window read holds the member's bit (§0.2(5)) and whose `bb_idx` and prediction the instruction carries. Under
+ADR-0052 D9.4/D14 the two halves are assembled together: the head is in `AB0`, the tail is in `AB1`, and the
+instruction is emitted **in the predecessor's cycle with the successor's facts**, because the key is what the
+BTB record, the row and the prediction are indexed by. Nothing is held across the boundary, so the earlier FT
+supplies **no ending instruction**: `is_exit` fires only where the instruction is completed. That is sound,
+not lucky: mark ① is `is_exit ∧ is_branch`, and the FT that ends a BB is by construction the FT holding its
+members (§0.2(8)).
+
+**The FT carry — DELETED (ADR-0052 D9.4, final at D14 rule 1).** The mechanism this section used to describe
+was a 2-byte register plus a latch/complete/drop cycle: the predecessor stopped before the instruction, kept
+its low halfword, and completed it once the successor became the queue head. It is gone, with
+`_hold_ft_carry`/`_complete_ft_carry`/`_carry_due`, and the user's ruling states the replacement as a
+constraint on the storage, not an optimization: **"there's no carry buffer, only AB0/AB1"**. A carried
+halfword was a third place bytes lived, and the two slots hold everything the walk reads.
+
+**The walk continues at the successor's second granule — and the successor's own terminal outranks it**
+(restated for ADR-0052 D14 rule 4, which supersedes the "two granules past `start_pc`" carry rule). The
+crossing instruction's key *is* `start_pc`, so its four bytes occupy the successor's first granule and a walk
+that resumed at `start_pc` would decode the tail half of an instruction it had already emitted — the shape
+that made `memcpy` die in the functional unit. What the assembly PC does next is not a special rule attached
+to the crossing instruction but the ordinary execution model applied to the target the instruction belongs to:
+when the emission **spends the successor's target** (`next_pc >= AB1.end_pc` — `memcpy`'s loop back-edge is
+exactly that, a 4-byte branch making the successor the single granule `[0x80002780,0x80002782)`), the
+successor's own terminal applies, taken → its `pred_target`, otherwise its `end_pc`; when it does not, the walk
+resumes at `next_pc`, which is the successor's second granule. The old "a carry that is DUE is either
+completed or stalls the walk; it is never skipped" survives as the look-ahead's refuse condition: if
+`AB1`'s stamp does not begin at the key, nothing is emitted and the walk stops — a WAIT, never a guess and
+never a mis-attribution.
+
+**The lifetime question has no subject, and the squash law replaced it.** A carry used to have a lifetime to
+reason about: it survived a store-to-fetch invalidation and was dropped by a squash (amended 2026-09 and again
+2026-10-14 when ADR-0052 D10 removed the store arm entirely, together with ADR 0011's per-committed-store
+flush). With no residue there is nothing to drop: the event that destroys fetch-side bytes is a squash, and it
+forces **both slots** `E` with their payload (`TestOnlySquashForcesEmpty`), which is a strictly larger
+invalidation than the carry's drop was. The three pins this section used to name
+(`test_a_squash_drops_the_carry_with_the_path_that_owed_it`,
+`test_a_carry_is_dropped_by_an_ft_that_does_not_owe_it`,
+`test_a_store_flush_leaves_the_carry_intact` — the last already deleted for having no subject) are replaced by
+`test_the_look_ahead_completes_the_crossing_instruction_with_its_own_row` and
+`test_an_instruction_overrunning_the_ft_end_waits_for_the_look_ahead`
+(`o3-block-tests/Fetch/test_fetch_v2_window.py`, `test_fetch_v2_d14_two_slot_fill.py`).
+
+**The freshness question this block left open closes with it.** Its worry was a store rewriting the two
+carried bytes while the carry lived. Without `fence.i` that is permitted (Ziccid promises eventual
+visibility, and a 4-byte branch at a 2-mod-4 address straddles two fetch units — the case Ziccid exists to
+describe). With `fence.i` it cannot happen, because `fence.i` *is* a squash, and a squash drops the carry
+along with the path; the successor is then a freshly formed FT over freshly fetched bytes. #55 (the BTB's
+flush port, which has no driver at all) stays open on its own merits.
+
+**Superseded ahead of D9.4.** The carry itself is deleted when the straddling branch assembles from the two
+stamped stages in the cycle it is reached (ADR-0052 D3/D4, plan step D9.4); this section then describes a
+mechanism that no longer exists.
 
 **`is_exit` is a `>=` test, not an equality** (§5.2). It means "this is the
 last instruction of this FT", so it is true for the instruction ending exactly on
@@ -196,13 +278,16 @@ last instruction of this FT", so it is true for the instruction ending exactly o
 instruction at all for a terminal-less FT (BAC ends those at the 32B-aligned
 window edge, which the instruction stream need not tile), leaving the BB row
 unreleased. `>=` and `==` select the same instruction whenever the FT has a
-terminal (`end_pc = terminal + inst_size`, contiguous instructions); they differ
-**only** for terminal-less FTs — the intended scope.
+terminal (whose `end_pc` is `key + 2`, BAC §0.2(2) — contiguous instructions); they differ
+**only** for terminal-less FTs — the intended scope. One shape is now expected to select
+nothing: a **member-free** FT whose last slot begins a 32-bit instruction has no instruction
+satisfying `>=` among the bytes it completed, because the crossing instruction belongs to the next
+FT. That is the correct reading of §0.2(5)/(6), not a hole — no BB ends there.
 
-- **`slot` is the absolute window index**, NOT the FT-relative position. Fetch
-  must use `(pc − window_base) >> 1`. This is the same absolute convention BAC
-  §1.1 and BPU §2.1 use for the row bitmap's prefix popcount; a transposed
-  (FT-relative) index silently mis-attributes members.
+- **`slot` is the absolute window index**, NOT the FT-relative position, and it is derived from
+  the **key**: `(pc + inst_size − 2 − window_base) >> 1`. This is the same absolute convention BAC
+  §1.1 and BPU §2.1 use for the row bitmap's prefix popcount; a transposed (FT-relative) index
+  silently mis-attributes members, and a start-derived one mis-attributes 32-bit members.
 - **Mark ① requires `ftq_is_branch`.** In v1 it was `is_exit` alone. The
   conjunction is what keeps a branch-less FT's last instruction from releasing
   the BB row while the BB is still live (`is_branch` means "ends the BB", so an
@@ -220,6 +305,56 @@ terminal (`end_pc = terminal + inst_size`, contiguous instructions); they differ
 **No `k_cnt` field is attached.** It is derived at the BPU from the retained row
 (BPU v2 §0, BAC §0) — there is no `fd_inst_k_cnt`, no `dr_inst_k_cnt`, no
 `ri_inst_k_cnt`, and no ROB field. Confirm by absence.
+
+### 2.1a The fetch claim, and the geometry that retired the line concept (restated 2026-10-19 for ADR-0052 D7/D9.4/D14)
+
+**An FT's declared byte range is Fetch's entire claim, and the unit of the claim is the window.**
+Fetch requests the `FT_SIZE`-aligned window its target starts in, one request per target, and may not
+request bytes on the theory that they will be needed later. This is a restriction, not an expansion.
+Before ADR-0051 an FT could reach past its window edge into the next line, so its range
+*under-described* what Fetch would decode and ADR-0018's peek compensated by covering the last byte the
+walk might reach. ADR-0051 made the reach impossible (an FT lies inside one window, BAC §0.2(3)) and
+ADR-0052 D1/D7 made the **window** the fetch unit, so the range describes the claim exactly and the
+request is uniform: the I-cache always sees a `FT_SIZE` window and stamps nothing, because the byte
+count that belongs to the target lives on the FT stamp, not on the response.
+
+**`cfg_cache_blk_size` is not a Fetch concept, and there is exactly one geometry raise.** The
+2026-10-10 version of this section argued that `cfg_cache_blk_size >= FT_SIZE` must hold *because* "a
+line end is also a window end", and used that coincidence to justify both the end-covering peek and a
+should-never-fire tail merge. **That whole argument is void.** A window end is a line end only while
+the window is no wider than a line and happens to be line-aligned; the model no longer asks anything of
+a line. What remains is one bound in the opposite direction — `FT_SIZE <= cfg_cache_blk_size`, because
+a cache will not hand over more than a line — raised at construction, binding at
+`MaxWidth <= 16` for a 64 B line, with `FT_SIZE = next_pow2(MaxWidth * 4)` derived from the dispatch
+width (ADR-0052 D7). Two stages readable at once give a span of `2 * FT_SIZE`, which the derivation
+already covers, so no second bound exists and the earlier `MaxWidth <= 15` figure double-counted the
+bytes a single delivery must supply.
+
+**Two consequences the old section drew, and where they actually stand.**
+
+1. *The two peek rules select the same line* — moot rather than true. The peek never selects a line:
+   the request names `window(peek_start_pc)`, the start form, and it is the **presentation** that
+   decides whether a request is raised at all (ADR-0052 D15). Selecting by the FT's last claimed byte
+   would be a second, address-derived coverage test, which is precisely the signature law D15 deleted
+   after measuring it wrong 3/3, 12/12 and 53/53 times.
+2. *No instruction an FT claims can cross a line, so the tail-merge arm is unreachable* — the arm is
+   **gone**, not unreachable. `_prepare_merge`, the merge register, the line rotation and the 2-byte FT
+   carry are all deleted (I4.1/I4/D14), and the crossing instruction is assembled in one cycle from
+   `AB0`'s head half and `AB1`'s tail half under the successor's stamp (§2.1). So the sentence "a
+   4-byte instruction crossing a line end crosses a window end, therefore it belongs to the successor"
+   is still the reason a line cannot split an instruction — but there is no longer any line-shaped code
+   path left to be dead about.
+
+**The fault-attribution reason the arm was kept alive is closed by ruling, not by re-homing.**
+This section used to defer the deletion because ADR-0018 attributed a fetch fault to the *line* an
+instruction straddled into, and the arm was the only place that attribution could be made. The user
+ruled it instead at the **window** (#87, 2026-10-12): a fault is a property of the faulted window the
+walk reaches, a faulted line yields two faulted windows, and the trap fires at the first one the walk
+reaches — which is why `mcause` 12 vs 2 no longer depends on a stitch. ADR-0018 carries the
+supersession. **What the ruling does not supply is evidence:** the named gate for the
+straddle-into-unmapped-region case, `rv64uc-v-rvc`, still fails pre-existing (#90, `exit=5` @30707) and
+`-v-` is not run locally, so #90 stays open on its own merits and this section states the law without
+claiming the gate read it.
 
 ### 2.2 Stop-and-jump (delta on Fetch §3.1)
 
@@ -347,7 +482,7 @@ see §5.4).
 |---|---|---|---|
 | N | BAC drives `bac_to_ftq` (≤1 FT) | — | — |
 | N+1 | entry inserted; head register updated | read head; begin I-cache | — |
-| N+2 | — | per inst: `slot=(pc−window_base)>>1`; attach `{bb_idx, is_member}`; mark ① on `is_exit ∧ is_branch`; stop-and-jump on `pred_target≠0` | receives insts next cycle |
+| N+2 | — | per inst: `slot=(pc+inst_size−2−window_base)>>1` (key slot, §2.1); attach `{bb_idx, is_member}`; mark ① on `is_exit ∧ is_branch`; stop-and-jump on `pred_target≠0` | receives insts next cycle |
 
 Unchanged from v1 §4 of each spec except the two new entry fields riding the
 existing path.
@@ -363,6 +498,25 @@ Each item: what was checked, against what, and the verdict.
 **Ruling (user):** *for a terminal-less FT, the ending instruction is
 the one that ends at the last byte of the FT's aligned address, **or crosses** the
 FT aligned end boundary.*
+
+**Attribution superseded 2026-10-09 by BAC §0.2(6); the `>=` form below stands.** The crossing
+instruction is still *identified* by this test, but where the crossing instruction is a branch its
+**owner** is the FT holding its last-2-byte granule — the next FT, which is the one whose window
+read contains the member's bit and whose prediction covers it. What this ruling decided (which
+instruction ends an FT, so the BB row is always released) is unchanged; what it also implied — that
+the crossing instruction *belongs to* the FT it crosses — is retired. The two readings were
+indistinguishable while records were placed by start, which is exactly why the conflict appeared
+only when the placement changed.
+
+**The row-release guarantee now rests on a different argument, and it is worth stating which.**
+Under §0.2(5) a branch that crosses is never emitted by the FT holding its head, so the crossing
+case no longer reaches this test at all: the FT that ends a BB always *completes* its own terminal
+member, and for that instruction `pc + inst_size == end_pc` because BAC forms the end as
+`key + 2` (§0.2(2)). So the `>=` stays — it is the same predicate, and it is still what a
+terminal-less FT with members satisfies — but its original justification ("the crossing
+instruction must count as this FT's last") is gone, and a **member-free** FT whose last slot
+begins a 32-bit instruction now legitimately selects **no** ending instruction (§2.1). A reader
+who keeps the old justification will look for a crossing instruction that no longer exists.
 
 **Normative form.** `is_exit` becomes a **`>=` test, not an equality**:
 

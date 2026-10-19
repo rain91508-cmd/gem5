@@ -67,7 +67,7 @@ class O3CoreCL(Component):
         cfg_ftq_entries=P.FTQEntries,
         cfg_fetch_queue_size=P.FetchQueueDepth,
         cfg_fetch_buffer_size=16,
-        cfg_cache_blk_size=64,
+        cfg_cache_blk_size=P.CacheBlkSize,
         cfg_preload_buf_size=16,
         cfg_decode_rename_buf_size=16,
         cfg_num_phys_regs_per_class=None,
@@ -221,10 +221,6 @@ class O3CoreCL(Component):
         # (CallerIfcCL/CalleeIfcCL respectively). Expose at top level.
         s.icache_req = s.frontend.icache_req
         s.icache_resp = s.frontend.icache_resp
-        # ADR 0011: I-Cache flush request (ICache_Block_Spec Section 3.8).
-        # Expose at top level; the real ICacheCL wires its flush_req here,
-        # the bare-metal testbench leaves it unwired (fetch guards the call).
-        s.icache_flush = s.frontend.icache_flush
 
         # ------------------------------------------------------------------
         # External interfaces — D-TLB (aliased from IEW.LSQ)

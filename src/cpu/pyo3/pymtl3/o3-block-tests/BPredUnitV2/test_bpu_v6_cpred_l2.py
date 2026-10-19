@@ -36,7 +36,10 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2  # noqa: E402
+from o3.interfaces.bpu_btb_ifc_v2 import (  # noqa: E402
+    BTBUpdateReqV2,
+    last2byte_key,
+)
 from o3.interfaces.bpu_cpred_ifc_v2 import (  # noqa: E402
     SLOT_FOLD_MASK,
     bank_field,
@@ -48,14 +51,22 @@ from test_bpred_unit_v2_cl import mk_rec, predict  # noqa: E402
 from test_bpu_v2_resolve_train import resolve_only  # noqa: E402
 
 WBASE = 0x1000
-#: The two members of the vetting window: absolute 2-byte slots of ONE window
-#: (§1.2: `pc = wbase + 2*offset`).  Slot 4 is the INTERIOR member and slot 6 the
-#: nominated terminal — the shape ADR-0049 §10/S15 says must be expressible,
-#: because only an interior member flipping to taken changes the terminal.
+#: The two members of the vetting window: absolute 2-byte slots of ONE window.
+#: Slot 4 is the INTERIOR member and slot 6 the nominated terminal — the shape
+#: ADR-0049 §10/S15 says must be expressible, because only an interior member
+#: flipping to taken changes the terminal.
 SLOT_INTERIOR = 4
 SLOT_TERMINAL = 6
-PC_INTERIOR = WBASE + 2 * SLOT_INTERIOR
-PC_TERMINAL = WBASE + 2 * SLOT_TERMINAL
+#: BAC §0.2(1) (ADR-0051): a record's window slot IS its LAST-2-BYTE KEY's slot, so
+#: `wbase + 2*slot` is the address the arrays index and the counters hash — and it is
+#: NOT the branch's start. `PC_*` is the start: one slot below the key for a 4-byte
+#: branch, which is what a resolve or corrective carries and what `last2byte_key`
+#: converts back. A fixture that arms `PC_*` as if it were the key puts every record
+#: one slot above the `mk_rec` payload beside it.
+KEY_INTERIOR = WBASE + 2 * SLOT_INTERIOR
+KEY_TERMINAL = WBASE + 2 * SLOT_TERMINAL
+PC_INTERIOR = KEY_INTERIOR - 2
+PC_TERMINAL = KEY_TERMINAL - 2
 TGT_INTERIOR = 0x9000
 TGT_TERMINAL = 0xB000
 
@@ -181,11 +192,17 @@ def seed_l2(dut, key, value, ghr=0):
     dut.cpred_l2._next_counters[i] = value
 
 
-def install(array, pc, target, inst_size=1, br_type=BranchType.DirectCond):
-    """Put ONE record into ONE array through that array's own install port."""
+def install(array, key, target, br_type=BranchType.DirectCond):
+    """Put ONE record into ONE array, addressed by its LAST-2-BYTE KEY.
+
+    The key is `key_at(wbase, slot)` = `wbase + 2*slot` — the record stores no
+    length (WP1b), so the slot address needs no conversion and there is no second
+    convention to keep in step. #52: the port belongs to the bank that owns the key's
+    window; at the default one bank that is the port this seed always used.
+    """
     req = BTBUpdateReqV2(
         valid=True,
-        pc=pc,
+        key=key,
         target=target,
         tid=0,
         br_type=int(br_type),
@@ -193,22 +210,19 @@ def install(array, pc, target, inst_size=1, br_type=BranchType.DirectCond):
         is_return=False,
         is_indirect=False,
         is_uncond=False,
-        inst_size=inst_size,
     )
-    # #52: the install port belongs to the bank that owns `pc`; at the default
-    # one bank that is the port this seed was always using.
-    bank = array.banks[array.bank_of(pc)]
+    bank = array.banks[array.bank_of(key)]
     assert bank.update_req.rdy(), "the install buffer of the seeded array"
     bank.update_req(req)
 
 
-def install_both(dut, pc, target, **over):
+def install_both(dut, key, target, **over):
     """The SAME record in L1 and L2 — the state a resolved, dual-installed
     branch is actually in (T5 point 3), and the only state in which a
     per-member DIRECTION disagreement is distinguishable from a BTB-shape
     difference."""
-    install(dut.btb, pc, target, **over)
-    install(dut.l2, pc, target, **over)
+    install(dut.btb, key, target, **over)
+    install(dut.l2, key, target, **over)
 
 
 def vet_read_spy(dut):
@@ -244,10 +258,10 @@ def arm_window(dut, interior_taken_l1=False, terminal_taken_l1=True):
 
     Returns the two keys.
     """
-    k_int = last2byte_key(PC_INTERIOR, 1)
-    k_term = last2byte_key(PC_TERMINAL, 1)
-    install_both(dut, PC_INTERIOR, TGT_INTERIOR)
-    install_both(dut, PC_TERMINAL, TGT_TERMINAL)
+    k_int = KEY_INTERIOR
+    k_term = KEY_TERMINAL
+    install_both(dut, KEY_INTERIOR, TGT_INTERIOR)
+    install_both(dut, KEY_TERMINAL, TGT_TERMINAL)
     settle(dut, extra=1)
     seed_l1(dut, k_int, STRONG_TAKEN if interior_taken_l1 else STRONG_NT)
     seed_l1(dut, k_term, STRONG_TAKEN if terminal_taken_l1 else STRONG_NT)
@@ -331,8 +345,8 @@ class TestCheckpointsAreShared:
         value the L1 table trained at (I1 / the H0-reader rule), by identity of
         the list rather than by a copy."""
         b = build()
-        install_both(b, PC_TERMINAL, TGT_TERMINAL)
-        predict(b, WBASE + 2 * SLOT_TERMINAL, [mk_rec(SLOT_TERMINAL)])
+        install_both(b, KEY_TERMINAL, TGT_TERMINAL)
+        predict(b, KEY_TERMINAL, [mk_rec(SLOT_TERMINAL)])
         settle(b)
         row_idx = b._state_cur_bb_idx[0]
         assert row_idx >= 0, "the window finalized and allocated a row"
@@ -348,8 +362,8 @@ class TestCheckpointsAreShared:
         as a second allocation per row."""
         b = build()
         before = b.cpred.checkpoint_count(0)
-        install_both(b, PC_TERMINAL, TGT_TERMINAL)
-        predict(b, WBASE + 2 * SLOT_TERMINAL, [mk_rec(SLOT_TERMINAL)])
+        install_both(b, KEY_TERMINAL, TGT_TERMINAL)
+        predict(b, KEY_TERMINAL, [mk_rec(SLOT_TERMINAL)])
         settle(b)
         after = b.cpred.checkpoint_count(0)
         assert after - before == 1, (
@@ -369,7 +383,7 @@ class TestReadIsAtFinalize:
         b = build()
         k_int, k_term = arm_window(b)
         seen = vet_read_spy(b)
-        predict(b, WBASE + 2 * SLOT_INTERIOR, [
+        predict(b, KEY_INTERIOR, [
             mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
@@ -384,7 +398,7 @@ class TestReadIsAtFinalize:
         b = build()
         arm_window(b)
         seen = vet_read_spy(b)
-        predict(b, WBASE + 2 * SLOT_INTERIOR, [
+        predict(b, KEY_INTERIOR, [
             mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
@@ -421,7 +435,7 @@ class TestReadIsAtFinalize:
         arm_window(b)
         seen = vet_read_spy(b)
         carried = b.cpred.curr_ghr(0)
-        predict(b, WBASE + 2 * SLOT_INTERIOR, [
+        predict(b, KEY_INTERIOR, [
             mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
@@ -456,7 +470,7 @@ class TestPerMemberVetting:
         b = build()
         arm_window(b)  # L1: interior NT, terminal taken -> L2 agrees
         seen = vet_read_spy(b)
-        predict(b, WBASE + 2 * SLOT_INTERIOR, [
+        predict(b, KEY_INTERIOR, [
             mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
@@ -466,8 +480,8 @@ class TestPerMemberVetting:
 
     def test_both_members_are_read_not_just_the_nominated_terminal(self):
         b, keys_read = self._vet_two_members()
-        k_int = last2byte_key(PC_INTERIOR, 1)
-        k_term = last2byte_key(PC_TERMINAL, 1)
+        k_int = KEY_INTERIOR
+        k_term = KEY_TERMINAL
         # S15's law survives R10 as a SUBSET claim, not an equality: the fetched set
         # is the whole window, so it must CONTAIN every BTB-resident member's slot —
         # and it cannot contain "only the terminal", because the stage no longer gets
@@ -498,7 +512,7 @@ class TestPerMemberVetting:
         seed_l2(b, k_int, STRONG_TAKEN)  # L2 alone says taken
         settle(b, extra=0)
         reads0, dis0 = census(b, "cpred_l2_reads", "member_disagreements")
-        predict(b, WBASE + 2 * SLOT_INTERIOR, [
+        predict(b, KEY_INTERIOR, [
             mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
@@ -519,7 +533,7 @@ class TestPerMemberVetting:
         seed_l2(b, k_int, STRONG_TAKEN)
         seed_l2(b, k_term, STRONG_TAKEN)
         settle(b, extra=0)
-        resp = predict(b, WBASE + 2 * SLOT_INTERIOR, [
+        resp = predict(b, KEY_INTERIOR, [
             mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
@@ -548,11 +562,11 @@ class TestPerMemberVetting:
         # and let its L2 counter say TAKEN.  If the vetting counted "L1 never
         # marked this slot" as a direction disagreement, this would raise
         # `member_disagreements` for a pure shape difference.
-        install(b.l2, PC_INTERIOR, TGT_INTERIOR)
+        install(b.l2, KEY_INTERIOR, TGT_INTERIOR)
         seed_l2(b, k_int, STRONG_TAKEN)
         settle(b, extra=1)
         before = census(b, "member_disagreements", "l2_new_members")
-        predict(b, WBASE + 2 * SLOT_INTERIOR, [
+        predict(b, KEY_INTERIOR, [
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
         settle(b, extra=1)
@@ -614,18 +628,17 @@ class TestFoldIsAboveTheBankBit:
     def test_four_byte_branches_do_not_pile_into_one_bank(self):
         """The other half of the same trade: a four-byte member must also spread.
 
-        A 4B branch's `_last2byte_key` is `(pc+3)&~1 ≡ 2 (mod 4)`, so its slot
-        index is always ODD and the slot field's bit 0 was set by instruction SIZE
-        rather than by position — `rv64ui-p-add` measured `bank_reads = [0, 25]` at
-        2 banks, half the ports permanently idle. XORing in the group bit is what
-        makes consecutive groups alternate again.
+        A 4-byte branch's KEY is `(pc+3)&~1 ≡ 2 (mod 4)`, so its key slot's bit 0 is
+        set by instruction SIZE rather than by position — `rv64ui-p-add` measured
+        `bank_reads = [0, 25]` at 2 banks, half the ports permanently idle. XORing the
+        group bit in is what makes consecutive groups alternate again.
         """
         b = build()
         groups = [0x1000 + 4 * i for i in range(8)]
         banks = [b.cpred_l2._counter_index(k, 0) & (L2_BANKS - 1) for k in groups]
-        # These keys are raw PCs (this file's convention), not `_last2byte_key`
-        # results, so the phase of the alternation is not the interesting part —
-        # that it alternates, and that both banks appear, is.
+        # These are key addresses stepping by 4 (one per group, the even slot of each),
+        # so the PHASE of the alternation is not the interesting part — that it
+        # alternates, and that both banks appear, is.
         assert all(banks[i] != banks[i + 1] for i in range(7)), banks
         assert set(banks) == set(range(L2_BANKS)), (
             "a bank is unreachable for four-byte code: " + str(banks)
@@ -716,12 +729,12 @@ class TestResolveTrainsBothTables:
         exercise an ELIGIBLE leg. Filtering this resolve instead would have the
         collision pins quietly measuring the filter.
         """
-        install_both(b, PC_TERMINAL, TGT_TERMINAL)
-        predict(b, WBASE + 2 * SLOT_TERMINAL, [mk_rec(SLOT_TERMINAL)])
+        install_both(b, KEY_TERMINAL, TGT_TERMINAL)
+        predict(b, KEY_TERMINAL, [mk_rec(SLOT_TERMINAL)])
         settle(b)
         row_idx = b._state_cur_bb_idx[0]
-        seed_l1(b, last2byte_key(PC_TERMINAL, 1), STRONG_NT)
-        seed_l2(b, last2byte_key(PC_TERMINAL, 1), STRONG_NT)
+        seed_l1(b, KEY_TERMINAL, STRONG_NT)
+        seed_l2(b, KEY_TERMINAL, STRONG_NT)
         settle(b, extra=0)
         resolve_only(
             b,
@@ -737,7 +750,7 @@ class TestResolveTrainsBothTables:
     def test_both_tables_move_on_one_resolve(self):
         b = build()
         self._one_resolve(b, taken=True)
-        key = last2byte_key(PC_TERMINAL, 1)
+        key = KEY_TERMINAL
         assert b.get_perf()["cpred_l1_train_writes"] == 1
         assert b.get_perf()["cpred_l2_train_writes"] == 1, (
             "RULING 2026-09-30: the resolve trains BOTH counter tables at every "
@@ -782,7 +795,7 @@ class TestResolveTrainsBothTables:
         assert perf["cpred_train_pair_skew"] == 1, (
             "a resolve that reached one table and not the other must be visible"
         )
-        key = last2byte_key(PC_TERMINAL, 1)
+        key = KEY_TERMINAL
         assert b.cpred_l2._state_counters[l2_index(key, 0)] == STRONG_NT, (
             "the dropped leg must not have written anyway"
         )
@@ -809,13 +822,13 @@ class TestResolveTrainsBothTables:
         `s.alloc_entry_pair`, `s.check_ib`) and reading the TABLES, not the
         census: the second write to each table must simply not be there."""
         b = build()
-        install_both(b, PC_TERMINAL, TGT_TERMINAL)
-        predict(b, WBASE + 2 * SLOT_TERMINAL, [mk_rec(SLOT_TERMINAL)])
+        install_both(b, KEY_TERMINAL, TGT_TERMINAL)
+        predict(b, KEY_TERMINAL, [mk_rec(SLOT_TERMINAL)])
         settle(b)
         row = b.hist_get_by_index(b._state_cur_bb_idx[0])
         ck = row["ckpt_idx"]
-        k1 = last2byte_key(PC_INTERIOR, 1)
-        k2 = last2byte_key(PC_TERMINAL, 1)
+        k1 = KEY_INTERIOR
+        k2 = KEY_TERMINAL
         # Two trains, two DIFFERENT keys, one pass: only the first may reach
         # each table's single write port.
         b.train_both_tables(k1, True, ck)
@@ -865,7 +878,7 @@ class TestResolveTrainsBothTables:
         row_idx = self._one_resolve(b, taken=True)
         row = b.hist_get_by_index(row_idx)
         image = b.cpred.chkpt_ghr_at(0, row["ckpt_idx"])
-        key = last2byte_key(PC_TERMINAL, 1)
+        key = KEY_TERMINAL
         before = b.cpred_l2._state_counters[l2_index(key, image)]
         assert before > STRONG_NT, (
             "the L2 counter moved at the LOCAL image; if the model trained at a "
@@ -888,7 +901,7 @@ class TestMemberDisagreementsHasTeeth:
         k_int, _k_term = arm_window(b)
         if flip_interior_in_l2:
             seed_l2(b, k_int, STRONG_TAKEN)
-        predict(b, WBASE + 2 * SLOT_INTERIOR, [
+        predict(b, KEY_INTERIOR, [
             mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
@@ -935,7 +948,7 @@ class TestMemberDisagreementsHasTeeth:
             return neutered
 
         b.l2_window_req_caller = [make_neutered(fn) for fn in real]
-        predict(b, WBASE + 2 * SLOT_INTERIOR, [
+        predict(b, KEY_INTERIOR, [
             mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
@@ -958,7 +971,7 @@ class TestMemberDisagreementsHasTeeth:
         k_int, _k_term = arm_window(b)
         seed_l2(b, k_int, STRONG_TAKEN)
         settle(b, extra=0)
-        predict(b, WBASE + 2 * SLOT_INTERIOR, [
+        predict(b, KEY_INTERIOR, [
             mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])

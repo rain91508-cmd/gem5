@@ -11,7 +11,10 @@ from o3.interfaces.per_thread_fetch_ifc import (
     PerThreadFetchTickResp,
 )
 from o3.per_thread_fetch_cl import (
+    _AB0,
+    _AB1,
     FetchStatus,
+    FetchTargetStamp,
     PerThreadFetchCL,
 )
 
@@ -20,6 +23,47 @@ from .conftest import (
     make_per_thread_fetch,
     make_per_thread_tick_req,
 )
+
+#: A 32-byte window of `addi x0,x0,x0` (0x00000013) — the fetch unit since
+#: ADR-0052 D1, so a fixture that wants "a stage with bytes in hand" fills one.
+_NOP_WINDOW = int("00000013" * 8, 16)
+
+
+def _park(
+    pt,
+    pc,
+    end_pc,
+    data=_NOP_WINDOW,
+    is_branch=False,
+    taken=False,
+    target=0,
+    row=1,
+):
+    """Stage the fetch target the walk assembles, the way a FILL would.
+
+    ADR-0052 D13 ruling 1 deleted the cached FTQ head and with it every
+    `pt_ftq_head_*`/`pt_ftq_start_pc`/`pt_ftq_end_pc` field on the tick request:
+    the fetch target a cycle assembles is the STAMP of `_AB0`, the fixed-role
+    slot holding the older bytes, created when that target was requested
+    (ADR-0052 D9.1).  A fixture that wants a walk with bytes in hand therefore
+    stamps `_AB0`; the tick request carries the cursor (the peek) only, and a
+    fixture that wants no request at all leaves the peek un-presented.
+    """
+    ft = FetchTargetStamp(
+        start_pc=pc,
+        end_pc=end_pc,
+        bb_idx=row,
+        window_base=pc & ~(pt._cfg_fetch_window - 1),
+        slots_valid=0,
+        pred_target=target,
+        is_branch=is_branch,
+        branch_taken=taken,
+    )
+    pt._pending_fetch_buf_valid[_AB0] = True
+    pt._pending_fetch_buf_pc[_AB0] = pc & ~(pt._cfg_fetch_window - 1)
+    pt._pending_fetch_buf[_AB0] = data
+    pt._pending_fetch_buf_ft[_AB0] = ft
+    return pt
 
 # ======================================================================
 # PT-1: Construction and initial state
@@ -76,10 +120,13 @@ class TestConstruction:
         pt = make_per_thread_fetch()
         assert pt.get_resteering() is False
 
-    def test_pt11_initial_no_cache_line(self):
-        """PT-11: Initial cacheLineValid is False (Section 2.2)."""
+    def test_pt11_initial_stages_are_empty(self):
+        """PT-11 (restated for ADR-0052 D14): the fetch buffer's "cacheLineValid"
+        getter was a stub returning a constant, so this pinned a fiction. Both
+        assemble stages start `E` -- an empty slot holds no valid information."""
         pt = make_per_thread_fetch()
-        assert pt.get_cache_line_valid() is False
+        assert pt.get_stage_valid(_AB0) is False
+        assert pt.get_stage_valid(_AB1) is False
 
     def test_pt12_initial_empty_fetch_queue(self):
         """PT-12: Initial fetchQueue is empty (Section 5.4)."""
@@ -136,27 +183,38 @@ class TestResetClearStates:
         assert pt.get_delayed_commit() is False
         assert pt.get_fault_pending_valid() is False
         assert pt.get_resteering() is False
-        assert pt.get_cache_line_valid() is False
+        assert pt.get_stage_valid(_AB0) is False
+        assert pt.get_stage_valid(_AB1) is False
         assert pt.get_fetch_queue_size() == 0
         assert pt.get_predicted_branch() is False
 
     def test_pt21_clear_states(self):
-        """PT-21: clear_states() resets per-thread state (Section 5.4)."""
+        """PT-21: clear_states() resets per-thread state (Section 5.4).
+
+        Restated for ADR-0052 D14 rule 1: there is no rotating "active" buffer
+        index any more — the two slots have FIXED roles, so the pin names `_AB0`
+        (the older bytes, the target being assembled).  The poke also moved from
+        `_state_*` to the `_pending_*` working copy the getters read, which is
+        what gives the assertion its teeth.
+        """
         pt = make_per_thread_fetch()
-        active = pt._state_fetch_buf_active
-        pt._state_fetch_buf_pc[active] = 0x1000
-        pt._state_fetch_buf_valid[active] = True
-        pt._state_fetch_offset = 8
-        pt._cache_line_valid = True
-        pt._cache_line_pc = 0x2000
+        pt._pending_fetch_buf_pc[_AB0] = 0x1000
+        pt._pending_fetch_buf_valid[_AB0] = True
+        pt._pending_fetch_offset = 8
+        pt._pending_fetch_buf_valid[_AB0] = True
+        pt._pending_fetch_buf_valid[_AB1] = True
+        pt._pending_fetch_buf_pc[_AB0] = 0x2000
+        pt._pending_fetch_buf_pc[_AB1] = 0x2020
 
         pt.clear_states()
 
         assert pt.get_fetch_buffer_pc() == 0
         assert pt.get_fetch_buffer_valid() is False
         assert pt.get_fetch_offset() == 0
-        assert pt.get_cache_line_valid() is False
-        assert pt.get_cache_line_pc() == 0
+        assert pt.get_stage_valid(_AB0) is False
+        assert pt.get_stage_valid(_AB1) is False
+        assert pt.get_stage_pc(_AB0) == 0
+        assert pt.get_stage_pc(_AB1) == 0
 
     def test_pt22_clear_states_preserves_status(self):
         """PT-22: clear_states() does NOT reset fetchStatus."""
@@ -226,9 +284,25 @@ class TestFetchStatus:
         """PT-39: IcacheAccessComplete has value 10 (Section 5.1)."""
         assert FetchStatus.IcacheAccessComplete == 10
 
-    def test_pt40_ftq_wait_value(self):
-        """PT-40: FtqWait has value 11 (Section 5.1)."""
-        assert FetchStatus.FtqWait == 11
+    def test_pt40_ftq_wait_is_deleted(self):
+        """PT-40: there is no `FtqWait` state (ADR-0052 D9.4 ruling (1), D13).
+
+        A release used to park the thread here so the request port could not
+        re-ask the target whose pair pop was still in flight.  D9.4 deleted the
+        parking and moved the refusal to the port; D13 deleted the refusal too,
+        because the pair is released AT the fill, so there is no window in which
+        Fetch names a target it has already freed.  What is left is the absence:
+        slot 11 is not in the enum, and a cycle that cannot assemble simply does
+        not assemble and writes no status.
+        """
+        assert not hasattr(FetchStatus, "FtqWait"), (
+            "a wait state that no release can enter is a dead FSM arm; D9.4/D13 "
+            "removed it and the refusal lives at the port"
+        )
+        assert 11 not in [v.value for v in set(FetchStatus)], (
+            "value 11 must stay retired, so a re-introduced state cannot silently "
+            "reuse the deleted encoding"
+        )
 
     def test_pt41_no_good_addr_value(self):
         """PT-41: NoGoodAddr has value 12 (Section 5.1)."""
@@ -303,12 +377,21 @@ class TestDoSquash:
         assert pt.get_resteering() is False
 
     def test_pt58_squash_invalidates_buffer(self):
-        """PT-58: do_squash() invalidates fetch buffer."""
+        """PT-58: do_squash() invalidates BOTH assembly slots.
+
+        ADR-0052 D14 rule 2: a squash is the only event outside the clock-edge
+        commit that forces a slot to `E` directly (a used slot empties through
+        `_service_stages`), and it forces both — `_AB1` holds the successor of a
+        target the squash just destroyed, so it is not a byte source for the
+        redirected path.
+        """
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.Running
-        pt._state_fetch_buf_valid[pt._state_fetch_buf_active] = True
+        _park(pt, 0x1000, 0x1020)
+        pt._pending_fetch_buf_valid[_AB1] = True
         pt.do_squash(0x2000)
         assert pt.get_fetch_buffer_valid() is False
+        assert pt._pending_fetch_buf_valid == [False, False]
 
 
 # ======================================================================
@@ -506,40 +589,36 @@ class TestTickBasic:
     # behavior; ITLB handling moved to I-cache
 
     def test_pt102_tick_running_with_valid_buffer(self):
-        """PT-102: tick() on Running with valid buffer extracts instructions."""
+        """PT-102: tick() on Running with a filled `_AB0` extracts instructions.
+
+        Restated for ADR-0052 D13 ruling 1: the covering fetch target is no
+        longer handed over on the tick request (those `pt_ftq_*` HEAD fields are
+        deleted); `_ensure_ab0` settles on `_AB0`'s own stamp, so the fixture
+        stages the target it wants assembled and sends a request carrying no
+        cursor — which also leaves the requester nothing to ask for.
+        """
         pt = make_per_thread_fetch()
         pt._pending_status = FetchStatus.Running
         pt._pending_pc = 0x1000
-        active = pt._pending_fetch_buf_active
-        pt._pending_fetch_buf_valid[active] = True
-        pt._pending_fetch_buf_pc[active] = 0x1000  # Aligned to cache block
-        # ADR-0023 item 8: fetch requires a valid FTQ head. Provide a head
-        # covering the fetch PC so the Running-with-valid-buffer flow extracts.
-        req = make_per_thread_tick_req(
-            pt_ftq_head_valid=True,
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x2000,
-        )
-        resp = pt.tick(req)
+        _park(pt, 0x1000, 0x1020)
+        resp = pt.tick(make_per_thread_tick_req())
         # Should extract instructions
         assert resp.pt_new_fetch_status == FetchStatus.Running
         assert resp.pt_new_num_inst > 0
         assert resp.pt_activity is True
 
     def test_pt103_tick_icache_access_complete(self):
-        """PT-103: IcacheAccessComplete transitions to Running (FETCH-N1)."""
+        """PT-103: IcacheAccessComplete transitions to Running (FETCH-N1).
+
+        The transition is written in `_fetch` before any stage is consulted, so
+        no target has to be staged for it: ADR-0052 D13/D14 removed the
+        head-valid gate that used to decide whether `_fetch` ran at all, and a
+        cycle that cannot assemble simply does not assemble.
+        """
         pt = make_per_thread_fetch()
         pt._pending_status = FetchStatus.IcacheAccessComplete
         pt._pending_pc = 0x1000
-        # ADR-0023 item 8: fetch requires a valid FTQ head. Provide a head
-        # covering the fetch PC so IcacheAccessComplete resolves to Running
-        # (FETCH-N1) inside _fetch rather than head-invalid-stalling to FtqWait.
-        req = make_per_thread_tick_req(
-            pt_ftq_head_valid=True,
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x2000,
-        )
-        resp = pt.tick(req)
+        resp = pt.tick(make_per_thread_tick_req())
         # FETCH-N1: IcacheAccessComplete resolves to Running at next cycle
         assert resp.pt_new_fetch_status == FetchStatus.Running
 
@@ -584,17 +663,19 @@ class TestCheckSignalsPriority:
     # (I-cache wait handling now external to Fetch)
 
     def test_pt112_squashing_to_running(self):
-        """PT-112: Squashing -> Running when no stall (P6)."""
+        """PT-112: Squashing -> Running when no stall (P6).
+
+        Restated for ADR-0052 D9.4: the pin used to allow `FtqWait` as the
+        target of the transition, because a second recovery arm (Priority 7)
+        parked a thread that had no head.  Both are deleted — P6 is the only
+        arm that resolves `Squashing`, so the assertion is now exact.
+        """
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.Squashing
         pt._state_pc = 0x1000
         req = make_per_thread_tick_req()
         resp = pt._tick_dispatch(req)
-        # Should transition to Running or FtqWait
-        assert resp.pt_new_fetch_status in (
-            FetchStatus.Running,
-            FetchStatus.FtqWait,
-        )
+        assert resp.pt_new_fetch_status == FetchStatus.Running
 
     # REMOVED: PT-113 blocked_to_running — FetchStatus.Blocked removed
     # (drain stall now transitions to Idle instead of Blocked)
@@ -633,12 +714,20 @@ class TestLatchState:
         assert pt.get_fetch_offset() == 8
 
     def test_pt123_latch_buffer_valid(self):
-        """PT-123: latch_state() latches _pending_fetch_buf_valid."""
+        """PT-123: the edge commits `_pending_fetch_buf_valid` into `_state_*`.
+
+        ADR-0052 D14 rule 1: the slots are the fixed-role pair `_AB0`/`_AB1`, so
+        the pin names `_AB0` instead of reading a rotating "active" index that no
+        longer exists, and it reads the REGISTERED copy — the getter answers from
+        the same-cycle working copy, which would make the pin vacuous.
+        """
         pt = make_per_thread_fetch()
-        active = pt._state_fetch_buf_active
-        pt._state_fetch_buf_valid[active] = False
-        pt._pending_fetch_buf_valid[active] = True
+        pt._state_fetch_buf_valid[_AB0] = False
+        pt._pending_fetch_buf_valid[_AB0] = True
         pt.sim_tick()
+        assert pt._state_fetch_buf_valid[_AB0] is True, (
+            "the edge did not commit the slot's valid bit"
+        )
         assert pt.get_fetch_buffer_valid() is True
 
     # REMOVED: PT-124 latch_cache_blocked — _pending_cache_blocked removed
@@ -663,36 +752,56 @@ class TestInternalHelpers:
     """PT-140 through PT-145: Internal helper method tests."""
 
     def test_pt140_align_to_buffer(self):
-        """PT-140: _align_to_buffer() aligns PC to cache block boundary."""
+        """PT-140: _align_to_buffer() aligns PC to the FETCH WINDOW.
+
+        ADR-0052 D1/D7: the buffer boundary is the window boundary, not the cache
+        line's. The line survives in this component only as the raise that a window
+        must fit inside one.
+        """
+        from o3.params import O3Params as P
+
+        w = P.FtSize
         pt = make_per_thread_fetch(cfg_cache_blk_size=64)
         assert pt._align_to_buffer(0x1000) == 0x1000
-        assert pt._align_to_buffer(0x1010) == 0x1000
-        assert pt._align_to_buffer(0x103F) == 0x1000
-        assert pt._align_to_buffer(0x1040) == 0x1040
+        assert pt._align_to_buffer(0x1000 + w - 1) == 0x1000
+        assert pt._align_to_buffer(0x1000 + w) == 0x1000 + w
+        assert pt._align_to_buffer(0x1000 + 2 * w) == 0x1000 + 2 * w
 
     def test_pt141_buffer_hit_valid(self):
-        """PT-141: _buffer_hit() returns True for valid buffer hit."""
+        """PT-141: `_buffer_hit()` answers from `_AB0`, the assembly's own slot.
+
+        ADR-0052 D14 rule 1: the rotating "active" index is gone — `_buffer_hit`
+        reads the fixed slot `_AB0` (the target being assembled) and the
+        `_pending_*` working copy, so the fixture pokes exactly those.
+        """
         pt = make_per_thread_fetch(cfg_cache_blk_size=64)
-        active = pt._pending_fetch_buf_active
-        pt._pending_fetch_buf_valid[active] = True
-        pt._pending_fetch_buf_pc[active] = 0x1000
+        pt._pending_fetch_buf_valid[_AB0] = True
+        from o3.params import O3Params as P
+
+        pt._pending_fetch_buf_pc[_AB0] = 0x1000
         assert pt._buffer_hit(0x1000) is True
         assert pt._buffer_hit(0x1010) is True
-        assert pt._buffer_hit(0x103F) is True
+        # The last byte of the window is in range; the first byte past it is the
+        # SUCCESSOR window's, and a window-sized buffer cannot answer for it.
+        assert pt._buffer_hit(0x1000 + P.FtSize - 1) is True
+        assert pt._buffer_hit(0x1000 + P.FtSize) is False
 
     def test_pt142_buffer_hit_invalid(self):
-        """PT-142: _buffer_hit() returns False for invalid buffer."""
+        """PT-142: `_buffer_hit()` is False when `_AB0` is `E` (no valid slot)."""
         pt = make_per_thread_fetch(cfg_cache_blk_size=64)
-        pt._state_fetch_buf_valid[pt._state_fetch_buf_active] = False
+        pt._pending_fetch_buf_valid[_AB0] = False
         assert pt._buffer_hit(0x1000) is False
 
     def test_pt143_buffer_hit_miss(self):
-        """PT-143: _buffer_hit() returns False for PC outside buffer."""
+        """PT-143: `_buffer_hit()` is False for a PC outside `_AB0`'s window."""
         pt = make_per_thread_fetch(cfg_cache_blk_size=64)
-        pt._state_fetch_buf_valid[pt._state_fetch_buf_active] = True
-        pt._state_fetch_buf_pc[pt._state_fetch_buf_active] = 0x1000
+        pt._pending_fetch_buf_valid[_AB0] = True
+        pt._pending_fetch_buf_pc[_AB0] = 0x1000
         assert pt._buffer_hit(0x0FC0) is False
         assert pt._buffer_hit(0x1040) is False
+        # The window itself does hit, so the two refusals above are the range
+        # and not an unset valid bit.
+        assert pt._buffer_hit(0x1000) is True
 
     def test_pt144_num_insts_derived(self):
         """PT-144: _num_insts is derived from fetch_buffer_size / inst_size."""
@@ -791,15 +900,10 @@ class TestSquashHandling:
         pt._pending_pc = 0x1000
         pt._state_interrupt_pending = True
         pt._pending_delayed_commit = False
-        # ADR-0023 item 8: fetch requires a valid FTQ head to reach _fetch
-        # (where the interrupt -> TrapPending check lives); without a head it
-        # head-invalid-stalls to FtqWait instead. Provide a covering head.
-        req = make_per_thread_tick_req(
-            pt_ftq_head_valid=True,
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x2000,
-        )
-        resp = pt.tick(req)
+        # The interrupt check lives in `_fetch`, ahead of `_ensure_ab0`, so no
+        # staged target is needed to reach it (ADR-0052 D13 deleted the head gate
+        # that used to decide whether `_fetch` ran at all).
+        resp = pt.tick(make_per_thread_tick_req())
         assert resp.pt_new_fetch_status == FetchStatus.TrapPending
 
     def test_pt207_interrupt_with_delayed_commit(self):
@@ -809,11 +913,8 @@ class TestSquashHandling:
         pt._pending_pc = 0x1000
         pt._state_interrupt_pending = True
         pt._pending_delayed_commit = True
-        active = pt._pending_fetch_buf_active
-        pt._pending_fetch_buf_valid[active] = True
-        pt._pending_fetch_buf_pc[active] = 0x1000
-        req = make_per_thread_tick_req()
-        resp = pt.tick(req)
+        _park(pt, 0x1000, 0x1020)
+        resp = pt.tick(make_per_thread_tick_req())
         # Should NOT transition to TrapPending
         assert resp.pt_new_fetch_status != FetchStatus.TrapPending
 
@@ -823,17 +924,9 @@ class TestSquashHandling:
     # REMOVED: PT-209 fault_without_delayed_commit — tested ITLB fault
     # immediate handling via _finish_translation(); ITLB handling moved to I-cache
 
-    def test_pt210_squashing_to_ftq_wait(self):
-        """PT-210: When Squashing -> FtqWait if fetch_queue is empty and no decode stall."""
-        pt = make_per_thread_fetch()
-        pt._state_status = FetchStatus.Squashing
-        pt._state_pc = 0x1000
-        # _pending_fetch_queue_count is 0 after reset
-        req = make_per_thread_tick_req(
-            pt_stalls_decode=False,
-        )
-        resp = pt._tick_dispatch(req)
-        assert resp.pt_new_fetch_status == FetchStatus.FtqWait
+    # REMOVED: PT-210 squashing_to_ftq_wait — ADR-0052 D9.4 deleted Priority 7,
+    # the Squashing -> FtqWait recovery arm, together with the state itself; the
+    # only arm that resolves Squashing is Priority 6 (pinned by PT-112 above).
 
     # REMOVED: PT-211 blocked_to_ftq_wait — FetchStatus.Blocked removed
     # (drain stall now transitions to Idle instead of Blocked)
@@ -938,23 +1031,21 @@ class TestPredictedBranch:
     """PT-290 through PT-295: predictedBranch tests (Section 2.4)."""
 
     def test_pt290_predicted_branch_stops_fetch(self):
-        """PT-290: When _predicted_branch is True, fetch loop stops after current instruction."""
+        """PT-290: When _predicted_branch is True, fetch loop stops after current instruction.
+
+        Restated for ADR-0052 D13 ruling 1: the walk needs the target it is
+        assembling to come from `_AB0`'s stamp, not from the tick request's head
+        fields, so the fixture fills the slot (`_park`) and sends a request with
+        no cursor.  The stop-and-jump is untouched: `pred_target` is 0 in the
+        stamp, so the single instruction here stops on `predictedBranch`, not on
+        the terminal.
+        """
         pt = make_per_thread_fetch(cfg_fetch_width=8)
         pt._pending_status = FetchStatus.Running
         pt._pending_pc = 0x1000
-        active = pt._pending_fetch_buf_active
-        pt._pending_fetch_buf_valid[active] = True
-        pt._pending_fetch_buf_pc[active] = 0x1000
+        _park(pt, 0x1000, 0x1020)
         pt._pending_predicted_branch = True
-        # ADR-0023 item 8: fetch requires a valid FTQ head (head-invalid
-        # stall -> FtqWait, no extraction). Provide a head covering the
-        # fetch PC so the predicted-branch stop is exercised.
-        req = make_per_thread_tick_req(
-            pt_ftq_head_valid=True,
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x2000,
-        )
-        resp = pt.tick(req)
+        resp = pt.tick(make_per_thread_tick_req())
         # Should fetch exactly 1 instruction then stop
         assert resp.pt_new_fetch_status == FetchStatus.Running
         assert resp.pt_new_num_inst == 1
@@ -964,109 +1055,47 @@ class TestPredictedBranch:
         pt = make_per_thread_fetch(cfg_fetch_width=8)
         pt._pending_status = FetchStatus.Running
         pt._pending_pc = 0x1000
-        active = pt._pending_fetch_buf_active
-        pt._pending_fetch_buf_valid[active] = True
-        pt._pending_fetch_buf_pc[active] = 0x1000
+        _park(pt, 0x1000, 0x1020)
         pt._pending_predicted_branch = True
-        # ADR-0023 item 8: fetch requires a valid FTQ head. Provide a head
-        # covering the fetch PC so the predicted-branch stop runs (and clears
-        # _pending_predicted_branch after emitting the single instruction).
-        req = make_per_thread_tick_req(
-            pt_ftq_head_valid=True,
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x2000,
-        )
-        pt.tick(req)
+        pt.tick(make_per_thread_tick_req())
         assert pt._pending_predicted_branch is False
 
 
 # ======================================================================
-# PT-300: Spec change 2 — fail_reason width 2→1
+# PT-300/PT-310: ADR-0052 D13 item 6 deleted the pop's failure vocabulary
 # ======================================================================
 
 
-class TestFailReason1Bit:
-    """PT-300 through PT-305: fail_reason is 1-bit (Change 2)."""
+class TestPopHasNoFailureVocabulary:
+    """The pop's refusal and the clear that armed it are both gone.
 
-    def test_pt300_pop_head_fail_reason_1bit(self):
-        """PT-300: PopHeadResp.fail_reason is 1-bit: only 0 is valid (Change 2).
+    PT-300/PT-301 pinned `PopHeadResp.fail_reason`'s width and PT-310..315
+    pinned the `pt_ftq_clear_head_history` signal that delta section 5.3 /
+    F-30 required to fire in the same cycle as a pop.  Both existed to serve
+    the one refusal a pop could make -- on the head's `bpu_history_valid`
+    bit -- and that refusal was unreachable: the bit was set by every insert
+    and only the paired clear could drop it.  ADR-0052 D13 deletes the bit,
+    the clear and the response type together, so what is left to pin is the
+    absence.
+    """
 
-        The "FTQ locked" fail reason (was reason 1) is removed.
-        fail_reason is now 1-bit (0=bpu_history_valid only).
-        to_dict() should mask with 0x1, not 0x3.
-        """
-        from o3.interfaces.ftq_pop_head_ifc import PopHeadResp
+    def test_pt300_pop_head_response_type_is_gone(self):
+        import o3.interfaces.ftq_pop_head_ifc as mod
 
-        # fail_reason=2 should be masked to 0 by 1-bit mask (0x1)
-        resp = PopHeadResp(valid=True, success=False, fail_reason=2)
-        d = resp.to_dict()
-        # With 1-bit mask (0x1), fail_reason=2 -> 0
-        assert (
-            d["fail_reason"] == 0
-        ), f"Expected 0 (1-bit mask), got {d['fail_reason']}"
-
-    def test_pt301_pop_head_no_locked_reason(self):
-        """PT-301: PopHeadResp no longer has "FTQ locked" fail reason.
-
-        Previously fail_reason=1 meant LOCKED. With 1-bit width,
-        fail_reason=1 is the only failure code (bpu_history_valid).
-        The LOCKED case is removed from the interface.
-        """
-        from o3.interfaces.ftq_pop_head_ifc import PopHeadResp
-
-        resp = PopHeadResp(valid=True, success=False, fail_reason=1)
-        d = resp.to_dict()
-        # 1-bit mask: fail_reason & 0x1
-        assert d["fail_reason"] <= 1
-
-
-# ======================================================================
-# PT-310: Spec change 3/8 — ftq_clear_head_history signal
-# ======================================================================
-
-
-class TestClearHeadHistory:
-    """PT-310 through PT-315: ftq_clear_head_history signal (Change 3/8)."""
-
-    def test_pt310_resp_has_clear_head_history(self):
-        """PT-310: PerThreadFetchTickResp has pt_ftq_clear_head_history field."""
-        from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
-
-        resp = PerThreadFetchTickResp()
-        assert hasattr(resp, "pt_ftq_clear_head_history")
-
-    def test_pt311_clear_head_history_default_false(self):
-        """PT-311: pt_ftq_clear_head_history defaults to False."""
-        from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
-
-        resp = PerThreadFetchTickResp()
-        assert resp.pt_ftq_clear_head_history is False
-
-    def test_pt312_clear_head_history_on_ftq_pop(self):
-        """PT-312: Fetch sets pt_ftq_clear_head_history=True when popping FTQ head on normal match.
-
-        When the PC reaches the FTQ entry's end_pc (normal consumption),
-        Fetch should signal clear_head_history before popHead.
-        """
-        pt = make_per_thread_fetch()
-        pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1000
-        active = pt._pending_fetch_buf_active
-        pt._pending_fetch_buf_valid[active] = True
-        pt._pending_fetch_buf_pc[active] = 0x1000
-        # Set up FTQ head with end_pc matching current fetch
-        req = make_per_thread_tick_req(
-            pt_ftq_head_valid=True,
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x1008,  # End PC for the FTQ entry
+        assert not hasattr(mod, "PopHeadResp"), (
+            "D13 made the pop unconditional, so a response type has nothing "
+            "left to report"
         )
-        resp = pt.tick(req)
-        # When PC reaches end_pc, pt_ftq_pop_req should be True
-        # and pt_ftq_clear_head_history should also be True
-        if resp.pt_ftq_pop_req:
-            assert (
-                resp.pt_ftq_clear_head_history is True
-            ), "pt_ftq_clear_head_history should be True when popping FTQ head"
+        assert hasattr(mod, "PopHeadReq")
+
+    def test_pt310_tick_resp_has_no_clear_head_history(self):
+        from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
+
+        resp = PerThreadFetchTickResp()
+        assert not hasattr(resp, "pt_ftq_clear_head_history"), (
+            "the clear was the pop's arming half; with the refusal deleted it "
+            "must not come back to chase a row-attribution bug"
+        )
 
 
 # ======================================================================
@@ -1077,32 +1106,51 @@ class TestClearHeadHistory:
 class TestIsBranchFromFetch:
     """PT-320 through PT-325: fd_inst_is_branch is set by Fetch (Change 5)."""
 
-    def test_pt320_is_branch_set_from_ftq_head(self):
-        """PT-320: build_inst() sets fd_inst_is_branch from FTQ head entry's is_branch.
+    def test_pt320_ft_level_branch_fact_rides_the_stage_stamp(self):
+        """PT-320: the FT-level facts on a DynInst come from the stage it assembled.
 
-        When the FTQ head entry has is_branch=True, the DynInst created
-        by build_inst() should have fd_inst_is_branch=True.
+        Restated for ADR-0052 D13 ruling 1 (the head copy, and the
+        `pt_ftq_head_valid`/`pt_ftq_predicted_taken` fields that fed it, are
+        deleted) onto D13 ruling 4, which is the law today: the row and the
+        FT-level prediction on an assembled instruction are the ones the target
+        was REQUESTED with, carried into `_AB0` together with its bytes by the
+        fill.  So the fixture stamps the slot and the pin names what actually
+        reaches the DynInst: `fd_inst_ftq_is_branch` (the FT's own branch-ness,
+        which survives mark ①'s deletion) and the exit-scoped prediction pair.
         """
-        pt = make_per_thread_fetch()
+        pt = make_per_thread_fetch(cfg_fetch_width=8)
         pt._pending_status = FetchStatus.Running
         pt._pending_pc = 0x1000
-        active = pt._pending_fetch_buf_active
-        pt._pending_fetch_buf_valid[active] = True
-        pt._pending_fetch_buf_pc[active] = 0x1000
-        # Set FTQ head as branch
-        req = make_per_thread_tick_req(
-            pt_ftq_head_valid=True,
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x1008,
-            pt_ftq_predicted_taken=True,  # branch is predicted taken
+        # 0x1000 is a BEQ so the FT-level prediction rides the instruction that
+        # IS its terminal (no control miss), and the FT is exactly that one
+        # granule: [0x1000, 0x1004).
+        _park(
+            pt,
+            0x1000,
+            0x1004,
+            data=(_NOP_WINDOW & ~0xFFFFFFFF) | 0x00000463,
+            is_branch=True,
+            taken=True,
+            target=0x2000,
         )
-        resp = pt.tick(req)
-        # Check that any DynInst created has is_branch set from FTQ
-        # When FTQ head is_branch is True, build_inst should propagate it
-        # We verify the mechanism: build_inst uses tick_req.pt_ftq_predicted_taken
-        # to set is_branch when FTQ head has is_branch=True
-        # For now, verify the response has activity (instructions were fetched)
-        assert resp.pt_new_num_inst > 0 or resp.pt_activity
+        pt.tick(make_per_thread_tick_req())
+        insts = pt.drain_fetch_queue(16)
+        assert [i.fd_inst_pc for i in insts] == [0x1000], (
+            f"the terminal was not the single instruction emitted: {[hex(i.fd_inst_pc) for i in insts]}"
+        )
+        inst = insts[0]
+        assert inst.fd_inst_ftq_is_branch is True, (
+            "the FT's branch-ness did not travel with the stage's stamp"
+        )
+        assert inst.fd_inst_pred_taken is True
+        assert inst.fd_inst_pred_pc == 0x2000, (
+            "the prediction PAIR that steered fetch is the stamp's, not a "
+            "fall-through invented downstream"
+        )
+        assert inst.fd_inst_bb_idx == 1, (
+            "D13 ruling 4: the row is the request-time row of the target that "
+            "was asked for"
+        )
 
     def test_pt321_is_branch_default_false_without_ftq(self):
         """PT-321: Without FTQ head, fd_inst_is_branch defaults to False in build_inst."""

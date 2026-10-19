@@ -71,6 +71,7 @@ from test_bpu_v2_resolve_train import (  # noqa: E402
     seed,
 )
 from test_bpu_v6_cpred_l2 import (  # noqa: E402
+    KEY_TERMINAL,
     PC_TERMINAL,
     SLOT_TERMINAL,
     STRONG_NT,
@@ -315,7 +316,12 @@ def _warm_row(b, l1_value=None, l2_value=None):
     # cold-array result that is indistinguishable, in the merged bit, from an
     # unwarmed cell.  `extra=1` is `settle`'s idiom for this (the v6 warm fixture
     # uses the same depth).
-    install_both(b, PC_TERMINAL, TGT_TERMINAL)
+    # ADR-0051: the array is keyed by the record's slot address, so arming THIS
+    # window's member takes `KEY_TERMINAL`; `PC_TERMINAL` is the branch's START and is
+    # what the resolve below names. Passing the start to `install_both` would park the
+    # record one slot below the `mk_rec(SLOT_TERMINAL)` payload and the §3.9 compare
+    # would veto the row this fixture exists to build.
+    install_both(b, KEY_TERMINAL, TGT_TERMINAL)
     settle(b, extra=1)
     key = last2byte_key(PC_TERMINAL, 1)
     g0 = ghr_of(b)

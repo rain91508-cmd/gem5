@@ -30,7 +30,11 @@ import pytest
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import btb_bank  # noqa: E402
-from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2, BTBWindowReq  # noqa: E402
+from o3.interfaces.bpu_btb_ifc_v2 import (  # noqa: E402
+    BTBUpdateReqV2,
+    BTBWindowReq,
+    last2byte_key,
+)
 from o3.interfaces.types import BranchType  # noqa: E402
 from pymtl3 import DefaultPassGroup  # noqa: E402
 from test_bpred_unit_v2_cl import ft_req, mk_rec, predict  # noqa: E402
@@ -91,7 +95,8 @@ def seed(array, pc, target, **over):
     """
     req = BTBUpdateReqV2(
         valid=True,
-        pc=pc,
+        # ADR-0051: install by the branch's LAST-2-BYTE key.
+        key=last2byte_key(pc, over.get("inst_size", 1)),
         target=target,
         tid=0,
         br_type=int(over.get("br_type", BranchType.DirectCond)),
@@ -99,7 +104,6 @@ def seed(array, pc, target, **over):
         is_return=over.get("is_return", False),
         is_indirect=over.get("is_indirect", False),
         is_uncond=over.get("is_uncond", False),
-        inst_size=over.get("inst_size", 1),
     )
     # ADR-0050 D1 / #52: the install port belongs to the bank that owns `pc`,
     # so a seed that reaches the ARRAY would be calling a port the array does not

@@ -61,8 +61,12 @@ from .interfaces.ftq_ctrl_ifc import (
 from .params import O3Params as P
 
 #: BAC v2 §9: one aligned FT window in bytes (single source of truth, shared
-#: with BPU_v2; v1's `fetchTargetWidth` was the same 32).
-FT_SIZE = 32
+#: with BPU_v2; v1's `fetchTargetWidth` was the same 32). ADR-0052: the value is
+#: derived from the dispatch width (`O3Params.FtSize = next_pow2(MaxWidth*4)`)
+#: instead of stated here. At MaxWidth=8 the derivation gives 32, so this is a
+#: naming change, not a re-geometry -- and the two places that used to agree by
+#: convention now agree because they read one number.
+FT_SIZE = P.FtSize
 
 #: BAC v2 §9: RVC granularity — slot count = FT_SIZE / minInstSize = 16.
 MIN_INST_SIZE = 2
@@ -71,7 +75,7 @@ MIN_INST_SIZE = 2
 #: `len(recs) <= cap` is an invariant, so §7 A-2's over-cap split is
 #: unreachable and is deliberately NOT implemented ("do not implement or test
 #: the truncation path unless the cap is lowered").
-CFG_FT_MAX_BRANCHES = 16
+CFG_FT_MAX_BRANCHES = P.FtSizeSlots
 
 #: BAC v2 §7 A-3: `pred_target = 0` sentinel for a terminal-less FT.
 NO_PRED_TARGET = 0
@@ -95,16 +99,10 @@ class BACStatusV2(IntEnum):
     FTQFull = 3
 
 
-def _size_bytes(inst_size):
-    """BTB `inst_size` → bytes (BPU v2 §1.2, normative): 0 = 2B, 1 = 4B."""
-    return 4 if inst_size else 2
-
-
 def _size_bytes_to_enum(nbytes):
     """RAW byte count → the 0/1 `inst_size` enum (BPU v2 §1.2).
 
-    The inverse of `_size_bytes`, and the ONLY place a byte count is converted
-    into the enum.  Exists because Commit's `bc_misp_inst_size` is a byte count
+    The ONLY place a byte count is converted into the enum.  Exists because Commit's `bc_misp_inst_size` is a byte count
     (the ROB keeps `inst_size` in bytes for its `pc + size` arithmetic) while
     every `bpu_squash_*` / BTB field is the enum.  A 4-byte branch is 1; anything
     else (2) is 0 — RISC-V has no other instruction width.
@@ -113,8 +111,13 @@ def _size_bytes_to_enum(nbytes):
 
 
 def _slots_bitmap(recs, n, min_inst_size):
-    """§1.1 `slots_valid`: bit *i* = a member starts at byte offset
-    `2i` from `window_base`.
+    """§1.1 `slots_valid`: bit *i* = a member's LAST 2 BYTES are at byte offset
+    `2i` from `window_base` (BAC §0.2(1), ADR-0051).
+
+    So the bit marks the window that READS the member, which for a 32-bit branch
+    starting in the last slot is the window holding its tail — not the one that
+    fetched its head (§0.2(6)).  Nothing here can compute a start: the mask is
+    written from `rec.offset`, and an offset is a key slot.
 
     Member `j` of the request sets bit `recs[j].offset`, which is the
     **ABSOLUTE** window slot — NOT the FT-relative index `j`.  This is
@@ -129,19 +132,6 @@ def _slots_bitmap(recs, n, min_inst_size):
     return mask
 
 
-def _slot_sizes(recs, n):
-    """§1.1 `slot_size`: 32 bits = 2 bits x 16, field *i* = 0 (2 bytes) or
-    1 (4 bytes) for the set bits of `slots_valid`.
-
-    An array of per-slot fields, so it is NOT the flat 16-bit mask — it is
-    the one place a per-slot field survives, because `inst_size` cannot be
-    implied by the presence bit.  Indexed absolutely, like `slots_valid`.
-    """
-    out = 0
-    for j in range(n):
-        if recs[j].inst_size:
-            out = out | (1 << (2 * recs[j].offset))
-    return out
 
 
 class BACV2(Component):
@@ -795,7 +785,6 @@ class BACV2(Component):
                     ftq_bb_idx=rec.bb_idx,
                     ftq_window_base=rec.window_base,
                     ftq_slots_valid=rec.slots_valid,
-                    ftq_slot_size=rec.slot_size,
                 )
             )
             s._next_bacPC[tid] = next_pc
@@ -1212,6 +1201,11 @@ class BACV2(Component):
                     if (
                         r is not None
                         and r.valid
+                        # §0.2(5): the filter compares the KEY, which after
+                        # §0.2(1) is just the slot address.  Equality is a real
+                        # member — the 32-bit branch whose head the previous FT
+                        # fetched — not the false member this comparison was
+                        # written to exclude when records sat on their start.
                         and (wbase + MIN_INST_SIZE * r.offset >= start_pc)
                     ):
                         recs[n] = r
@@ -1269,11 +1263,11 @@ class BACV2(Component):
             if term >= 0:
                 # Terminal (any type, predicted taken): exclusive end at the
                 # terminal's own end; `bacPC` jumps to the predicted target.
-                end_pc = (
-                    wbase
-                    + MIN_INST_SIZE * recs[term].offset
-                    + _size_bytes(recs[term].inst_size)
-                )
+                # BAC §0.2(2): the end is `key + 2` for BOTH sizes, so BAC forms an
+                # FT boundary with no instruction-length term at all — the property
+                # that makes the last-2-byte convention worth having, and the reason
+                # a 16-bit `c.j` and a 32-bit `j` cannot disagree at an end site.
+                end_pc = wbase + MIN_INST_SIZE * (recs[term].offset + 1)
                 next_pc = presp.pred_target
                 is_branch = True
                 branch_taken = True
@@ -1308,7 +1302,6 @@ class BACV2(Component):
                     ftq_bb_idx=presp.bb_idx,
                     ftq_window_base=wbase,
                     ftq_slots_valid=_slots_bitmap(recs, n, MIN_INST_SIZE),
-                    ftq_slot_size=_slot_sizes(recs, n),
                 )
             )
             s._next_bacPC[tid] = next_pc

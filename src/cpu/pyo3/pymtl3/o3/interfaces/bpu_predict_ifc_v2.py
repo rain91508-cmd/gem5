@@ -227,7 +227,6 @@ class BPUFinalizedRecord:
     branch_taken: bool = False  # and its terminal is predicted taken
     window_base: int = 0
     slots_valid: int = 0  # 16-bit member bitmap, ABSOLUTE 2B slots
-    slot_size: int = 0  # 32 bits = 2 bits x 16, field i = 0(2B)/1(4B)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -248,7 +247,6 @@ class BPUFinalizedRecord:
             "branch_taken": bool(self.branch_taken),
             "window_base": _u64(self.window_base),
             "slots_valid": self.slots_valid & 0xFFFF,
-            "slot_size": self.slot_size & 0xFFFFFFFF,
         }
 
     @classmethod
@@ -266,7 +264,6 @@ class BPUFinalizedRecord:
             branch_taken=d.get("branch_taken", False),
             window_base=d.get("window_base", 0),
             slots_valid=d.get("slots_valid", 0),
-            slot_size=d.get("slot_size", 0),
         )
 
 

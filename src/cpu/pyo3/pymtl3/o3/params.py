@@ -4,6 +4,29 @@ class O3Params:
     MaxWidth = 8
     RenameWidth = 8
     InsertWidth = min(MaxWidth, RenameWidth)
+    # ADR-0052: the cache line is a fixed property of the memory system, not a
+    # knob the fetch geometry is tuned against. Fetch no longer reasons in lines
+    # at all -- its unit is the fetch target (BAC §0.2(3)) -- so this stays 64 and
+    # the only thing it constrains is FtSize below.
+    CacheBlkSize = 64
+    # ADR-0052 / BAC §0.2(1),(3): one fetch window is the widest last-2-byte slot
+    # run a single dispatch group can consume, so it is DERIVED from MaxWidth
+    # rather than stated. next_pow2(MaxWidth*4) == 32 at MaxWidth=8, which is the
+    # value bac_v2_cl.FT_SIZE and per_thread_fetch_cl.FT_SIZE_BYTES both hardcoded
+    # until here -- that equality is what makes this a derivation and not a
+    # re-geometry, and the construction check in PerThreadFetchCL is where a width
+    # that breaks it (FtSize > CacheBlkSize, i.e. MaxWidth > 16) fails loudly.
+    FtSize = 1 << (MaxWidth * 4 - 1).bit_length()
+    # Slot count the window's bitmap, BTB offsets and counter window reads index.
+    FtSizeSlots = FtSize // 2  # MIN_INST_SIZE = 2
+    # ADR-0052 I3: the prefetch data buffer is sized in BYTES of lookahead, not
+    # in entries, because ADR-0052 D8 makes an entry one fetch target and a
+    # fetch target is FT_SIZE wide -- so counting entries would silently halve
+    # the covered address range when the request width moves from a line to a
+    # window. 4 lines = 256 B, which is what the pre-ADR-0052 model of four
+    # 64-byte entries actually covered.
+    FetchLookaheadBytes = 4 * CacheBlkSize
+    FetchPdbEntries = FetchLookaheadBytes // FtSize
     MaxThreads = 1
     ROBSize = 192
     IQSize = 64

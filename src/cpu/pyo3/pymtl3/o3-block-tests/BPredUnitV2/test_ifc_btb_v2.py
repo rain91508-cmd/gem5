@@ -42,14 +42,17 @@ WINDOW_RECORD_FIELDS = {
     "is_return",
     "is_indirect",
     "is_uncond",
-    "inst_size",
 }
 
 # Spec §1.6.1 btb_update_req: {pc, target, tid, br_type, is_call, is_return,
 #                               is_indirect, is_uncond, inst_size} (+valid)
 BTB_UPDATE_V2_FIELDS = {
     "valid",
-    "pc",
+    # ADR-0051 / BAC §0.2(1): the install request is addressed by the branch's
+    # LAST-2-BYTE key.  The field was `pc`, which named the superseded start-slot
+    # placement; a fixture that fed a start here would now install a record one
+    # slot away from the branch it means to describe.
+    "key",
     "target",
     "tid",
     "br_type",
@@ -57,7 +60,6 @@ BTB_UPDATE_V2_FIELDS = {
     "is_return",
     "is_indirect",
     "is_uncond",
-    "inst_size",
 }
 
 
@@ -93,7 +95,6 @@ def test_window_record_round_trips_through_to_from_dict():
         is_return=False,
         is_indirect=False,
         is_uncond=True,
-        inst_size=1,  # 0 = 2B, 1 = 4B (spec §1.2)
     )
     back = BTBWindowRecord.from_dict(r.to_dict())
     assert back == r
@@ -121,7 +122,9 @@ def test_window_req_round_trips():
 def test_btb_update_v2_round_trips():
     req = BTBUpdateReqV2(
         valid=True,
-        pc=0x1000,
+        # ADR-0051: `key`, not `pc` — the request carries no size either (WP1b), so
+        # a producer that skipped its conversion has nowhere to put the start.
+        key=0x1000,
         target=0x2000,
         tid=0,
         br_type=1,
@@ -129,7 +132,6 @@ def test_btb_update_v2_round_trips():
         is_return=False,
         is_indirect=False,
         is_uncond=False,
-        inst_size=0,  # 0 = 2B, 1 = 4B (spec §1.2)
     )
     assert BTBUpdateReqV2.from_dict(req.to_dict()) == req
 
@@ -148,6 +150,7 @@ def test_inst_size_encoding_boundary():
     """
     assert _u1(1) == 1
     assert _u1(0) == 0
-    # a 32-bit branch round-trips as 1, and is not truncated to 0
-    r = BTBWindowRecord(valid=True, offset=0, target=0x2000, inst_size=1)
-    assert BTBWindowRecord.from_dict(r.to_dict()).inst_size == 1
+    # ADR-0051 WP1b: neither bundle carries a length any more, so the round-trip
+    # that used to prove the 1-bit encoding now proves its ABSENCE.
+    r = BTBWindowRecord(valid=True, offset=0, target=0x2000)
+    assert not hasattr(BTBWindowRecord.from_dict(r.to_dict()), "inst_size")

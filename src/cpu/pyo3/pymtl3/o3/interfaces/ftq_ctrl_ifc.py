@@ -31,7 +31,6 @@ class FTQInsertReq:
     Spec reference: Section 3.1 bac_to_ftq signals, Section 3.5 ftq_insert_valid.
     Note: ftq_entry_valid is a separate valid signal, not part of the request data.
     Note: actually_taken is stored in BPU metadata, not in FTQ entry (Section 7.1).
-    Note: bpu_history_valid is implicit at insertion (always True per spec Section 2.1).
     Note: branch_type is omitted per spec Section 9.3 (not in spec's FTQ entry structure).
     Note: ft_seqnum removed per spec — not stored in FTQ entry (bypass path eliminated).
     """
@@ -62,9 +61,6 @@ class FTQInsertReq:
         0  # 16-bit member bitmap, ABSOLUTE 2B-slot indexing; the BPU row's
         # `ft_bitmap` verbatim (one member-set representation, no conversion)
     )
-    ftq_slot_size: int = (
-        0  # 32 bits = 2 bits x 16 slots: field i = 0 (2B) / 1 (4B)
-    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -80,7 +76,6 @@ class FTQInsertReq:
             ),
             "ftq_window_base": _u64(self.ftq_window_base),
             "ftq_slots_valid": self.ftq_slots_valid & 0xFFFF,
-            "ftq_slot_size": self.ftq_slot_size & 0xFFFFFFFF,
         }
 
     @classmethod
@@ -96,7 +91,6 @@ class FTQInsertReq:
             ftq_bb_idx=d.get("ftq_bb_idx", None),
             ftq_window_base=d.get("ftq_window_base", 0),
             ftq_slots_valid=d.get("ftq_slots_valid", 0),
-            ftq_slot_size=d.get("ftq_slot_size", 0),
         )
 
 

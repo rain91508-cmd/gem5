@@ -24,7 +24,7 @@ What changed from v1 (`gshare_cl.py`, unmodified, read as reference)
    and the `update_hist` drain.
 3. **`train_req` carries no `pc`/`uncond`/`bb_idx`/`restore_ghr`/`update_ghr`/
    `no_lookup` payload** (§1.6.2).  The key is derived by the caller
-   (`_last2byte_key(pc, inst_size)`), the image is named by `ckpt_idx` (the
+   (`last2byte_key(pc, inst_size)`), the image is named by `ckpt_idx` (the
    H0 reader rule: a retained row's image is read from the row, never from the
    live register), and the counter write is routed by **mode**, not by a
    payload flag.
@@ -63,6 +63,9 @@ from .interfaces.bpu_cpred_ifc_v2 import (
     counter_step,
     sat_in_dir,
     slot_fold_for,
+)
+from .interfaces.bpu_btb_ifc_v2 import (
+    last2byte_key as contract_last2byte_key,
 )
 from .storage_manager_cl import StorageManager
 
@@ -1366,15 +1369,14 @@ class GshareV2CL(Component):
 
     @staticmethod
     def last2byte_key(pc, inst_size):
-        """ADR-0018 last-2-byte training key: I = (pc + inst_size - 1) & ~1.
+        """ADR-0018 / BAC §0.2(1) / ADR-0051: the contract's ONE rule, by another name.
 
-        `inst_size` is the 0/1 enum ONLY: 0 = 2 bytes (RVC), 1 = 4 bytes
-        (§1.2).  There is no raw-byte-size alternative — every producer in the
-        v2 model carries the enum, so accepting a second convention here would
-        invite exactly the kind of silent mix-up the enum exists to prevent.
+        The arithmetic lives in `interfaces/bpu_btb_ifc_v2.last2byte_key`, shared by
+        the BTB, the BPU and both cPred engines.  This wrapper stays only because
+        callers and pins already reach it by name; a second COPY of the formula — in
+        either direction — is the condition ADR-0051 exists to end.
         """
-        sz = 4 if inst_size else 2
-        return (pc + sz - 1) & ~1
+        return contract_last2byte_key(pc, inst_size)
 
     def _counter_index(s, key, ghr):
         """`index = ((group ^ slot_fold) ^ ghr) % cfg_num_counters` (§1.6.2),

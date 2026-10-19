@@ -9,7 +9,8 @@ Storage model (spec §3.6)::
     ways/set/index: entries[S_n] x cfg_ways; entry = {valid, tag, records[16]}
     record (per 2B slot i): {valid, target_slot(4b), br_type(3b),
                              is_call, is_return, is_indirect, is_uncond,
-                             inst_size(1b)}          # pc = wbase + 2i (derived)
+                              # key = wbase + 2i (BAC §0.2(1)); WP1b deleted
+                             # inst_size — a record stores no length, so it cannot disagree with one
     per SET shared slot pool: targets[16] (addresses); record.target_slot -> pool
 
 Indexing (spec §3.6)::
@@ -28,8 +29,13 @@ direct unconds, including direct calls); **returns and indirects ride record
 metadata only** and consume no slot — their targets come from the RAS / iPred
 at predict time.
 
-`inst_size` is 1 bit with the single house convention: 0 = 2 bytes (RVC),
-1 = 4 bytes.  `pc` is DERIVED (`wbase + 2*offset`) and is not a record field.
+ADR-0051's WP1b ruling removed `inst_size` from the record: after BAC §0.2(2) no
+range endpoint, key or index reads an instruction length, so the field had no
+consumer left.  A length still travels on the messages that name an instruction by
+its START (`BranchResolve`, the corrective), where `last2byte_key` converts once.
+The record's slot IS the branch's LAST-2-BYTE key
+    (`key = wbase + 2*offset`, BAC §0.2(1)/ADR-0051); the branch START is
+    `key - (sz - 2)` and is not a field, not stored, and not used by BAC at all.
 
 CL layering (pymtl3-modeling skill, 5-layer pattern):
   * Layer 1 (CalleeIfcCL: `window_req`, `update_req`, `flush_req`) writes only
@@ -92,7 +98,8 @@ BTB_V2_TYPE_RETURN = BranchType.Return
 class BTBWindowRecord:
     """One 2B-slot record of a BTB window (spec §3.6 record / §1.2 resp).
 
-    `pc = window_base + 2*offset` is DERIVED, never stored.
+    The record's key is `window_base + 2*offset` (BAC §0.2(1)); neither the key
+    nor the start is stored — the slot is the address.
 
     `target` is the RESOLVED address: the record stores a reference into the
     per-set shared slot pool and the address itself lives in the pool (§3.6).
@@ -110,7 +117,6 @@ class BTBWindowRecord:
     is_return: bool = False
     is_indirect: bool = False
     is_uncond: bool = False
-    inst_size: int = 0  # 1 bit: 0 = 2 bytes (RVC), 1 = 4 bytes
 
 
 @dataclass
@@ -126,7 +132,7 @@ class BTBInstallV2:
     """One buffered per-branch install (`btb_update_req`, spec §1.6.1)."""
 
     valid: bool = False
-    pc: int = 0
+    key: int = 0  # the record's LAST-2-BYTE address (BAC §0.2(1), ADR-0051)
     target: int = 0
     tid: int = 0
     br_type: int = 0
@@ -134,7 +140,6 @@ class BTBInstallV2:
     is_return: bool = False
     is_indirect: bool = False
     is_uncond: bool = False
-    inst_size: int = 1
 
 
 class BTBBankV2CL(Component):
@@ -302,9 +307,11 @@ class BTBBankV2CL(Component):
             is_return,
             is_indirect,
             is_uncond,
-            inst_size,
         ):
-            """A live record (external call confined to a const factory)."""
+            """A live record (external call confined to a const factory).
+
+            Nine fields, not ten: WP1b deleted the record's `inst_size`.
+            """
             return BTBWindowRecord(
                 valid=True,
                 offset=offset,
@@ -316,7 +323,6 @@ class BTBBankV2CL(Component):
                 is_return=is_return,
                 is_indirect=is_indirect,
                 is_uncond=is_uncond,
-                inst_size=inst_size,
             )
 
         # cl_check: const_func
@@ -485,7 +491,7 @@ class BTBBankV2CL(Component):
             for i in range(s._cfg_update_pending):
                 if not s._pending_installs[i].valid:
                     s._pending_installs[i].valid = True
-                    s._pending_installs[i].pc = req.pc
+                    s._pending_installs[i].key = req.key
                     s._pending_installs[i].target = req.target
                     s._pending_installs[i].tid = req.tid
                     s._pending_installs[i].br_type = req.br_type
@@ -493,7 +499,6 @@ class BTBBankV2CL(Component):
                     s._pending_installs[i].is_return = req.is_return
                     s._pending_installs[i].is_indirect = req.is_indirect
                     s._pending_installs[i].is_uncond = req.is_uncond
-                    s._pending_installs[i].inst_size = req.inst_size
                     break
 
         def _buffer_fill(resp):
@@ -521,7 +526,12 @@ class BTBBankV2CL(Component):
                 if not s._pending_fills[i].valid:
                     rec = resp.records[placed]
                     s._pending_fills[i].valid = True
-                    s._pending_fills[i].pc = (
+                    # ADR-0051: a window record's slot address IS its key, so the
+                    # fill converts nothing.  The install converts once at the edge;
+                    # a second `last2byte_key` here would double-round for every
+                    # 32-bit branch, which is the one way these two producers could
+                    # put the same branch in two different cells.
+                    s._pending_fills[i].key = (
                         wbase + BTB_V2_MIN_INST_SIZE * rec.offset
                     )
                     s._pending_fills[i].target = rec.target
@@ -530,7 +540,6 @@ class BTBBankV2CL(Component):
                     s._pending_fills[i].is_return = rec.is_return
                     s._pending_fills[i].is_indirect = rec.is_indirect
                     s._pending_fills[i].is_uncond = rec.is_uncond
-                    s._pending_fills[i].inst_size = rec.inst_size
                     placed = placed + 1
             assert placed == resp.count, (
                 "BTBBankV2CL §3.9/D1: a fill placed only "
@@ -730,11 +739,12 @@ class BTBBankV2CL(Component):
             `resp.records` carries the slot reference rather than the address
             (the two views are equivalent — `_read_target_at` resolves a record
             one at a time, which is the per-record pool read an RTL translation
-            needs).  `pc = window_base + 2*offset` is DERIVED (spec §3.6).
+            needs).  The cell's key is `window_base + 2*offset` (spec §3.6, BAC
+            §0.2(1)).
             """
             base = (set_idx * s._cfg_ways + way) * s._cfg_slots
             out = [
-                _make_record(0, 0, False, 0, 0, False, False, False, False, 0)
+                _make_record(0, 0, False, 0, 0, False, False, False, False)
             ] * s._cfg_slots
             for k in range(s._cfg_slots):
                 if k >= count:
@@ -751,7 +761,6 @@ class BTBBankV2CL(Component):
                     rec.is_return,
                     rec.is_indirect,
                     rec.is_uncond,
-                    rec.inst_size,
                 )
             return out
 
@@ -931,7 +940,7 @@ class BTBBankV2CL(Component):
             inst = s._pending_installs[i]
             if not inst.valid:
                 return False
-            wb = _align_down(inst.pc)
+            wb = _align_down(inst.key)
             if s._win_index(wb) != set_idx or s._win_tag(wb) != tag:
                 return False
             for j in range(s._cfg_update_pending):
@@ -949,20 +958,40 @@ class BTBBankV2CL(Component):
             inst = s._pending_installs[i]
             if not inst.valid:
                 return False
-            wb = _align_down(inst.pc)
+            wb = _align_down(inst.key)
             return s._win_index(wb) == set_idx and s._win_tag(wb) == tag
 
         # cl_check: const_func
-        def _cell_off(pc):
-            """Window slot (0 .. cfg_slots-1) of a record at absolute `pc`.
+        def _slot_of_key(key):
+            """The window slot (0 .. cfg_slots-1) holding a record keyed at `key`.
 
-            Value-level, because BOTH write classes need it and neither should
-            reach into the other's pending array to get it.
+            One definition, shared by BOTH write classes and by the agreement test,
+            so no consumer reaches into the other's pending array — and, after
+            ADR-0051, so the ROW and the SLOT cannot be derived from different
+            addresses.  That pair is the whole placement law: `key` is the
+            last-2-byte address (BAC §0.2(1)), the row is `align_down(key)`, the slot
+            is this function, both from the same value.
+
+            Out of range is not a legal record, it is a caller that fed a START
+            instead of a key or double-rounded an already-keyed address — the two
+            ways to move a 32-bit branch out of its own window.  It used to be
+            `return 0` ("costs nothing"), which dropped such an install silently;
+            ADR-0051 makes that a failure instead of a lost record.
             """
-            wb = _align_down(pc)
-            if wb == pc:
+            wb = _align_down(key)
+            if wb == key:
                 return 0
-            return (pc - wb) // BTB_V2_MIN_INST_SIZE
+            off = (key - wb) // BTB_V2_MIN_INST_SIZE
+            assert off < s._cfg_slots, (
+                "BTBBankV2CL §0.2(1)/ADR-0051: an address keyed outside its own "
+                f"window (0x{key:x} -> slot {off} of a {s._cfg_slots}-slot window). "
+                "A key is always inside the window it indexes, so this is a caller "
+                "feeding a branch START (or re-keying an address that is already a "
+                "key) rather than converting once at the domain edge.  Before "
+                "ADR-0051 the value fell through a `return 0` and the install was "
+                "simply lost."
+            )
+            return off
 
         # cl_check: const_func
         def _holds_slot(set_idx, way, off):
@@ -988,12 +1017,10 @@ class BTBBankV2CL(Component):
 
             The per-record half of `needed`, shared by the install group walk and
             the fill walk so the two classes cannot disagree about what a record
-            costs.  A record outside the window (offset >= cfg_slots) costs nothing
-            because it is never written at all.
+            costs.  A key outside its own window is an assertion in `_slot_of_key`,
+            never a zero-cost record.
             """
-            off = _cell_off(inst.pc)
-            if off >= s._cfg_slots:
-                return 0
+            off = _slot_of_key(inst.key)
             if not _wants_slot(inst):
                 return 0
             if _holds_slot(set_idx, way, off):
@@ -1049,8 +1076,15 @@ class BTBBankV2CL(Component):
                 or old.is_return != inst.is_return
                 or old.is_indirect != inst.is_indirect
                 or old.is_uncond != inst.is_uncond
-                or old.inst_size != inst.inst_size
             ):
+                # No `inst_size` term: ADR-0051's unification (ruled 2026-10-09)
+                # removed size from the comparison because it removed size from the
+                # record. It used to be compared because it was LOAD-BEARING — the
+                # FT end and the return address were `pc + size`, so a record that
+                # agreed on class and target but disagreed on size handed BAC a wrong
+                # `end_pc`. Neither is true now: the end is `key + 2` for both sizes
+                # (§0.2(2)) and the key is the slot (§0.2(1)), so the payload that
+                # remains comparable is exactly class + target.
                 return False
             if _wants_slot(inst):
                 # Slot consumers keep the address in the per-set pool.
@@ -1094,7 +1128,7 @@ class BTBBankV2CL(Component):
             return _make_window_resp(wbase, s._read_trim(recs, count), count)
 
         def _agrees_committed(inst):
-            """Does the COMMITTED cell at `inst.pc` already say exactly `inst`?
+            """Does the COMMITTED cell at `inst.key` already say exactly `inst`?
 
             2A.4' T5 point 3: this is the update-if-disagreeing admission rule the
             array applies to every install, asked of settled state instead of the
@@ -1103,18 +1137,15 @@ class BTBBankV2CL(Component):
             drift apart — they are the same predicate (`_record_agrees`) with the
             same target view (`_state_targets`).
             """
-            wbase = _align_down(inst.pc)
+            wbase = _align_down(inst.key)
             set_idx = s._win_index(wbase)
             tag = s._win_tag(wbase)
             way = s._find_way_state(s._state_ways, set_idx, tag)
             if way < 0:
                 return False
-            if wbase == inst.pc:
-                off = 0
-            else:
-                off = (inst.pc - wbase) // BTB_V2_MIN_INST_SIZE
-            if off >= s._cfg_slots:
-                return False
+            # The same helper the write path uses: the invariant check and the
+            # admission rule must not own two derivations of one cell.
+            off = _slot_of_key(inst.key)
             old = s._state_records[
                 (set_idx * s._cfg_ways + way) * s._cfg_slots + off
             ]
@@ -1156,7 +1187,6 @@ class BTBBankV2CL(Component):
                 inst.is_return,
                 inst.is_indirect,
                 inst.is_uncond,
-                inst.inst_size,
             )
             if _wants_slot(newrec):
                 reuse = False
@@ -1365,12 +1395,11 @@ class BTBBankV2CL(Component):
         def _cell_agrees(set_idx, way, inst):
             """Does the target way's cell for this record ALREADY say it?
 
-            The per-record half of the S6 pre-admission no-op.  A record outside
-            the window agrees trivially, because it is never written.
+            The per-record half of the S6 pre-admission no-op.  Every record has a
+            cell — a key is inside the window it indexes by construction — so there
+            is no trivially-agreeing out-of-window case.
             """
-            off = _cell_off(inst.pc)
-            if off >= s._cfg_slots:
-                return True
+            off = _slot_of_key(inst.key)
             old = s._next_records[
                 (set_idx * s._cfg_ways + way) * s._cfg_slots + off
             ]
@@ -1427,7 +1456,7 @@ class BTBBankV2CL(Component):
             """
             if not _fills_pending():
                 return False
-            wbase = _align_down(s._pending_fills[0].pc)
+            wbase = _align_down(s._pending_fills[0].key)
             set_idx = s._win_index(wbase)
             tag = s._win_tag(wbase)
             way = s._find_way_next(set_idx, tag)
@@ -1471,7 +1500,7 @@ class BTBBankV2CL(Component):
             for j in range(s._cfg_fill_pending):
                 if not s._pending_fills[j].valid:
                     continue
-                off = _cell_off(s._pending_fills[j].pc)
+                off = _slot_of_key(s._pending_fills[j].key)
                 if off < s._cfg_slots:
                     _write_cell(s._pending_fills[j], set_idx, way, off)
             _clear_fills()
@@ -1490,7 +1519,7 @@ class BTBBankV2CL(Component):
             for i in range(s._cfg_update_pending):
                 if not s._pending_installs[i].valid:
                     continue
-                wbase = _align_down(s._pending_installs[i].pc)
+                wbase = _align_down(s._pending_installs[i].key)
                 set_idx = s._win_index(wbase)
                 tag = s._win_tag(wbase)
 
@@ -1547,7 +1576,7 @@ class BTBBankV2CL(Component):
                 for j in range(s._cfg_update_pending):
                     if not _same_window(j, set_idx, tag):
                         continue
-                    off = _cell_off(s._pending_installs[j].pc)
+                    off = _slot_of_key(s._pending_installs[j].key)
                     if off < s._cfg_slots:
                         _write_cell(s._pending_installs[j], set_idx, way, off)
                     s._pending_installs[j].valid = False

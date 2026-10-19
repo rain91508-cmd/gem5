@@ -1,6 +1,24 @@
 # ADR 0011: Store-to-fetch coherence for self-modifying code (SMC)
 
-**Status: Accepted (2026-08-13)**
+**Status: Accepted (2026-08-13)** — **superseded in part by ADR-0052 D10 (2026-10-14).**
+
+Items **1** (invalidate the fetch buffers on any committed store) and **3** (wire the I-Cache flush
+interface from commit to fetch) are **WITHDRAWN** — ruled over-specification and, for item 3, never live: in
+the configuration that runs the suite the bare-metal testbench answers `icache_req` from live memory and
+leaves the flush port unwired, so the only effect of a retired store was to destroy the prefetch buffer's
+entries along with their fetch-target identities, which is what breaks the PDB↔FTQ 1:1 model.
+
+Item **2** stands and is what the model implements: `fence.i` is the coherence event. It reaches the front
+end as serialize-after → `SquashAfterPending` → a commit squash, and that squash clears the assemble stages,
+empties the prefetch chain (outstanding entries become `Discarded`: their responses free them and deliver
+nothing) and re-arms the request cursor, while BAC's `_squash` drops every fetch target of the thread. The
+Ziccid *eventuality* — a store visible to fetch with no `fence.i` — is satisfied by ADR-0052 D8: every fetch
+target re-requests its bytes against live memory, so a spin that re-executes a modified address reads it
+fresh. Evidence for both: `rv64uziccid-p-ziccid` and `rv64ui-p-fence_i` PASS with the per-store flush
+entirely removed, and `fence_i`'s commit trace retires the modified instructions with the values only fresh
+bytes produce (`a3=444`, then `a3=777`).
+
+The original text is preserved below.
 
 **Context:** `rv64uziccid-p-ziccid` (a self-modifying-code eventuality test, not a
 CSR read) stores a new instruction into its own code and spins waiting for fetch

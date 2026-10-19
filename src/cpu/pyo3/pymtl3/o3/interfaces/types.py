@@ -19,6 +19,18 @@ def _u64(val: int) -> int:
     return int(val) & ((1 << 64) - 1)
 
 
+def _uLine(val: int) -> int:
+    """One full cache line of data.
+
+    `icache_resp_data` is NOT a 64-bit field: it is `CacheBlkSize` bytes of line
+    (512 bits at 64 B), which the fetch unit reads instructions out of by byte
+    offset. Masking it with `_u64` truncated every response to its first 8 bytes
+    on the to_dict/from_dict path -- invisible to the model, because functional
+    readers use the attribute, and fatal to any artifact that round-trips it.
+    """
+    return int(val) & ((1 << (P.CacheBlkSize * 8)) - 1)
+
+
 def _u48(val: int) -> int:
     return int(val) & ((1 << 48) - 1)
 

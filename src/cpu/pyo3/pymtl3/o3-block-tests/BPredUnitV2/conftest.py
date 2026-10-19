@@ -180,7 +180,11 @@ def install_window(btb, wbase, records):
         bank.update_req(
             BTBUpdateReqV2(
                 valid=True,
-                pc=wbase + 2 * off,
+                # ADR-0051: `wbase + 2*off` IS the key — the fixture places the
+                # record at its slot, and a slot address is the last-2-byte address.
+                # No `last2byte_key` here: that would double-round (the one mistake
+                # the contract's docstring names).
+                key=wbase + 2 * off,
                 target=r.get("target", 0),
                 tid=0,
                 br_type=r.get("br_type", 0),
@@ -188,7 +192,6 @@ def install_window(btb, wbase, records):
                 is_return=r.get("is_return", False),
                 is_indirect=r.get("is_indirect", False),
                 is_uncond=r.get("is_uncond", False),
-                inst_size=r.get("inst_size", 1),
             )
         )
     tick(btb, 2)  # install visibility is 1 cycle after accept (spec §3.6)

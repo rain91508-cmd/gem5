@@ -58,10 +58,22 @@ class _MSHREntry:
     paddr: int = 0
     perm: int = 0
     vaddr: int = 0
+    # ADR-0052 D2: the width the waiters of this outstanding miss asked for. The
+    # fill is always a whole line, so this is not about memory traffic -- it is
+    # about what the response payload carries. 0 means "not yet assigned".
+    # Two requests for one line with DIFFERENT widths must not coalesce, or the
+    # second waiter is answered with a payload it did not ask for.
+    size: int = 0
     index: int = 0
     vtag: int = 0
     tid: int = 0
     waiters: List[int] = None
+    # ADR-0052 D2: which window each waiter asked for. One line holds
+    # `CacheBlkSize / FT_SIZE` windows, so waiters coalesced into one MSHR can
+    # want DIFFERENT windows of the same fill -- answering them all from
+    # `m.vaddr` hands the second window the first one's bytes. Consecutive fetch
+    # targets in one line hit this constantly, which is exactly the straddle case.
+    waiter_vaddrs: List[int] = None
     num_waiters: int = 0
     issued: bool = False
     itlb_hit: bool = False
@@ -89,7 +101,7 @@ class ICacheCL(Component):
         cfg_addr_width=P.AddrWidth,
         cfg_cache_size=256,
         cfg_assoc=2,
-        cfg_cache_line_width=64,
+        cfg_cache_line_width=P.CacheBlkSize,
         cfg_itlb_size=16,
         cfg_num_mshrs=4,
         cfg_max_waiters=8,
@@ -179,7 +191,10 @@ class ICacheCL(Component):
 
         # cl_check: const_func
         def _make_default_mshr_entry():
-            return _MSHREntry(waiters=[0] * cfg_max_waiters)
+            return _MSHREntry(
+                waiters=[0] * cfg_max_waiters,
+                waiter_vaddrs=[0] * cfg_max_waiters,
+            )
 
         # cl_check: const_func
         def _make_mshr_entries():
@@ -368,6 +383,41 @@ class ICacheCL(Component):
         def _line_base_paddr(paddr: int) -> int:
             return paddr & ~((1 << s._cfg_block_offset_width) - 1)
 
+        def _extract_window(line_data: int, vaddr: int, size: int) -> int:
+            """The `size` bytes of a full-line payload that `vaddr` names.
+
+            ADR-0052 D2: the cache fills and stores whole lines; the response is
+            the requested window of one. `size` must divide the line and the
+            request must be `size`-aligned, which is why this is a shift and a
+            mask rather than a byte-level gather -- and why the front end can ask
+            for a window without having to describe it as a range.
+            """
+            if size == s._cfg_cache_line_width:
+                # A full-line request has no window to be aligned to, and the
+                # pre-existing semantics are "the stored line, whatever byte of
+                # it the caller named" (I-27 coalesces a waiter at base+4). The
+                # alignment law below belongs to NARROWER requests only, so
+                # applying it here would retroactively break that case.
+                return line_data
+            if size <= 0 or size > s._cfg_cache_line_width:
+                raise ValueError(
+                    f"ICacheCL: request size {size} outside (0, "
+                    f"{s._cfg_cache_line_width}] -- a read cannot be wider than "
+                    "the line the cache stores"
+                )
+            if size & (size - 1):
+                raise ValueError(
+                    f"ICacheCL: request size {size} is not a power of two, so it "
+                    "is not a line-aligned window of the line"
+                )
+            offset = vaddr & (s._cfg_cache_line_width - 1)
+            if offset % size:
+                raise ValueError(
+                    f"ICacheCL: vaddr {hex(vaddr)} is not {size}-aligned inside "
+                    f"the line (offset {offset})"
+                )
+            return (line_data >> (offset * 8)) & ((1 << (size * 8)) - 1)
+
         def _plru_replace(index: int) -> int:
             """Tree-based pseudo-LRU replacement (Spec Section 3.7).
 
@@ -433,6 +483,7 @@ class ICacheCL(Component):
         s._extract_vtag = _extract_vtag
         s._line_base_vaddr = _line_base_vaddr
         s._line_base_paddr = _line_base_paddr
+        s._extract_window = _extract_window
         s._plru_replace = _plru_replace
         s._plru_update = _plru_update
         s._enqueue_response = _enqueue_response
@@ -503,7 +554,13 @@ class ICacheCL(Component):
                                         s._enqueue_response(
                                             s._make_response(
                                                 m.waiters[w],
-                                                resp.mem_resp_data,
+                                                s._extract_window(
+                                                    resp.mem_resp_data,
+                                                    m.waiter_vaddrs[w]
+                                                    or m.vaddr,
+                                                    m.size
+                                                    or s._cfg_cache_line_width,
+                                                ),
                                                 s._cfg_FAULT_NONE,
                                             )
                                         )
@@ -605,7 +662,11 @@ class ICacheCL(Component):
                             s._make_response(txn_id, 0, s._cfg_FAULT_PERM_DENIED)
                         )
                     else:
-                        data = s._state_data[index][hit_way]
+                        data = s._extract_window(
+                            s._state_data[index][hit_way],
+                            vaddr,
+                            req.icache_req_size,
+                        )
                         s._enqueue_response(
                             s._make_response(txn_id, data, s._cfg_FAULT_NONE)
                         )
@@ -620,6 +681,11 @@ class ICacheCL(Component):
                             m.valid
                             and m.index == index
                             and s._extract_vtag(m.vaddr) == vtag
+                            # ADR-0052 D2: same line, different width is not the
+                            # same request -- the fill is one line but the
+                            # response is one window, so a mismatched waiter
+                            # would be handed bytes it never asked for.
+                            and m.size == req.icache_req_size
                         ):
                             if m.num_waiters < s._cfg_max_waiters:
                                 coalesce_mshr_id = i
@@ -629,7 +695,7 @@ class ICacheCL(Component):
                         # Coalesce: add the new waiter to the existing MSHR.
                         # State mutation is deferred to @update_ff.
                         s._next_fetch_consumed = True
-                        s._next_mshr_coalesce = (coalesce_mshr_id, txn_id)
+                        s._next_mshr_coalesce = (coalesce_mshr_id, txn_id, vaddr)
                     elif (
                         s._state_mshr_free_count > 0
                         and s.itlb_req.rdy()
@@ -853,10 +919,13 @@ class ICacheCL(Component):
 
                 # Coalesce a new waiter into an existing MSHR (Spec Section 3.4)
                 if s._next_mshr_coalesce is not None:
-                    mshr_id, waiter_txn_id = s._next_mshr_coalesce
+                    mshr_id, waiter_txn_id, waiter_vaddr = (
+                        s._next_mshr_coalesce
+                    )
                     m = s._state_mshr[mshr_id]
                     if m.num_waiters < s._cfg_max_waiters:
                         m.waiters[m.num_waiters] = waiter_txn_id
+                        m.waiter_vaddrs[m.num_waiters] = waiter_vaddr
                         m.num_waiters += 1
 
                 # Allocate MSHR for pending miss (Spec Section 3.4)
@@ -886,11 +955,13 @@ class ICacheCL(Component):
                     m = s._state_mshr[mshr_id]
                     m.valid = True
                     m.vaddr = vaddr
+                    m.size = req.icache_req_size
                     m.index = index
                     m.vtag = vtag
                     m.tid = tid
                     m.num_waiters = 1
                     m.waiters[0] = txn_id
+                    m.waiter_vaddrs[0] = vaddr
                     m.issued = False
                     m.itlb_hit = itlb_hit
                     m.fault = s._cfg_FAULT_NONE

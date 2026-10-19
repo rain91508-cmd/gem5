@@ -1,6 +1,32 @@
 # ADR 0018: FT True-End-Driven Peek Covers the Line Straddle (supersedes reactive R5/R6)
 
-**Status: Proposed (grill — pending the verification gates in §Gates).**
+**Status: SUPERSEDED by ADR-0052 (ruled 2026-10-12, final at D13/D14/D15 on 2026-10-19).** Its *subject*
+survives — the front end prefetches one fetch target ahead of the one it is assembling, through a second
+position the storage manager owns, advanced only on a granted request (D15) — and the ADR's whole reason
+for existing does not: the line straddle it was designed to cover is deleted (I4), the end-covering
+geometry it argued for is void (claim 1 below), and its fault granularity was restated at the window by
+ruling (claim 2). It is NOT edited into agreement: the body below is the 2026-09 reasoning, kept because
+the supersession notice and ADR-0052's history both cite it, and the gate it named (`rv64uc-v-rvc`) is
+still open as #90. Status was "Proposed (pending the verification gates in §Gates)"; those gates were
+overtaken by the rulings above rather than passed.
+
+**SUPERSESSION NOTICE (2026-10-12) — two of this ADR's three claims no longer hold, and neither is
+silently rewritten.**
+
+1. **The end-covering peek is void.** It exists because an FT could reach past its window into the next
+   line, so the trailing bytes needed a second line. ADR-0051 made that reach impossible (an FT lies
+   inside one window) and ADR-0052 D1 made the window the fetch unit, so the peek now requests
+   `window(peek_start_pc)` — the START, not `end_pc − 1`. The line-straddle machinery this ADR built
+   (the merge register, the reactive R5/R6 arms) is deleted by ADR-0052 I4 rather than proved
+   unreachable; see ADR-0052 C1.
+2. **The fault granularity is restated at the window, by the user's ruling of 2026-10-12.** This ADR
+   attributed a fetch fault to *the line* an instruction straddles into, with `mcause` 12 rather than 2
+   for that case. Since ADR-0052 I4.1 the fetch buffer IS a window, so a fault is now reported once per
+   **faulted-window encounter**: a faulted line yields two faulted windows, and the trap fires at the
+   first of them the walk reaches. No line concept survives inside Fetch (D7). **What this does not
+   settle:** the named gate for the straddle-into-unmapped-region case, `rv64uc-v-rvc`, fails
+   pre-existing (#90, `exit=5` @30707) and `-v-` is not run locally, so the ruling closes #87 by
+   argument — granularity follows the buffer — and leaves #90 as the missing evidence.
 
 ## Context
 

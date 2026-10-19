@@ -45,8 +45,9 @@ redirects Fetch to 0x1008 while leaving the FTQ's head at the *stale*
 because the FTQ's own squash already resets it — but a decode squash issues
 no FTQ squash).  Fetch holds the stale head, `_fetch` sees
 `pc (0x1008) >= end_pc (0x1004)`, and issues the stale-head pop +
-`clear_head_history` pair.  The FTQ requires that pairing (delta §5.3 / F-30)
-and pops the head.  The resteer that follows re-anchors on the *next* head,
+`clear_head_history` pair, which ADR-0052 D13 has since deleted; the pop is
+unconditional and takes the head.  The resteer that follows re-anchors on
+the *next* head,
 the count drains, and the frontend parks with a head Fetch has already
 dropped.  (This is the exact trace the previous attempt recorded.)
 
@@ -57,15 +58,21 @@ no decode squash, and it walks FT after FT
 `TestComposedPathTrace`.
 
 Consequence for the Layer 9a mandate: the composed wiring is CORRECT.  What
-the stall *did* expose is a genuine **v1-inherited frontend gap, out of scope
-here**: a decode-squash redirect does not repoint Fetch's cached FTQ head, so
-after any decode squash Fetch holds a stale head until the next push.  That is
-`per_thread_fetch_cl.py` / `ftq_cl.py` v1 behaviour (the FTQ only assigns a
-new head from a push) — REPORTED, not fixed, because L8/L9a own the wiring and
-the FTQ/D Fetch delta does not specify a head-repoint path.  It is not
-observable in the co-simulated whole (Rename/ROB/Commit provide the corrective
-feedback that makes the decode-squash redirect resolve), and it is not
-reachable from a correctly-built BTB.
+the stall *did* expose was a **v1-inherited frontend gap**: a decode-squash
+redirect did not repoint Fetch's cached FTQ head, so after any decode squash
+Fetch held a stale head until the next push.  ADR-0052 D13 ruling 1 deleted both
+sides of that defect — the cache is gone, so a destroyed target cannot be named —
+and D13/D14 also deleted Fetch's rescue (the lower-bound arm that popped the head
+and resteered BAC to `_pending_pc`, `per_thread_fetch_cl.py:1412-1420`).  The
+recovery now has ONE route: Decode's Case-2 correction must reach BAC through the
+parent's `backward_ctrl` merge point, whose `_squash` issues `ftq_squash` + the
+PC re-anchor together, after which the re-armed cursor names the new head and the
+fill restages (D14 rule 3, D15's peek handshake).  A fixture that never drives
+the parent's backward bus therefore parks for real, in D14's act-less row (both
+stages `V`-and-unused with the PC below both starts, counted by
+`pc_below_stage`) — see `TestComposedPathStall`'s fixture note.  It is not
+reachable from a correctly-built BTB, and not reachable at ELF level: Rename/ROB/
+Commit drive that bus every cycle.
 
 Hierarchy note
 --------------
@@ -189,6 +196,20 @@ class FrontendV2Driver:
     The I-cache responder serves one 4-instruction beat per accepted line
     request, so a straight-line stream keeps Fetch fed without the test having
     to know the exact request cycle.
+
+    `drive_backward_bus` (2026-10-19, ADR-0052 D13/D14) is the composed model's
+    OTHER stimulus leg and the mispredict fixtures must open it: Decode's BPU
+    correction is sunk into `FrontendV2.decode_bpu_correction_sink`, and the ONLY
+    consumer that merges it into the bus BAC reads is the parent's
+    `backward_ctrl` callee (`_forward_bac_bc_from_backward_bus`).  Driving
+    `bac.tick_req_ifc` directly — which is what this driver always did — hands BAC
+    an all-default bus and drops the correction, so BAC never resteers and never
+    issues its `ftq_squash`.  Under the deleted mechanism that was survivable
+    because Fetch's lower-bound arm popped the head and resteered BAC itself; D13
+    ruling 1/D14 rule 2 deleted that arm, so a fixture that does not drive the
+    backward bus now legitimately parks in D14's act-less row (PC below both
+    stages).  The flag is per-fixture, not global, so the straight-line pins that
+    never mispredict keep their exact stimulus.
     """
 
     def __init__(self, dut, words=None, base_pc=0x1000, **kwargs):
@@ -196,13 +217,17 @@ class FrontendV2Driver:
         self.words = list(words) if words is not None else []
         self.default_word = kwargs.get("default_word", NOP)
         self.base_pc = base_pc
+        self.drive_backward_bus = kwargs.get("drive_backward_bus", False)
         self._served = []
         self.dr_insts = []
         self.icache_reqs = []
         self.ftq_heads = []
-        # The BPU's live BB-row anchor sampled at the same tick as each head,
-        # so a test can assert the FTQ head's `ft_bb_idx` really came from the
-        # BPU's row space rather than being a constant.
+        # The BPU's anchor sampled at the same tick as each head, so a test can
+        # assert the FTQ head's `ft_bb_idx` really came from the BPU's row space
+        # rather than being a constant.  Since ADR-0052 D13 the head view is the
+        # SM chain read 0-cycle, so the anchor is read from the same live view the
+        # model publishes (`bpu.cur_bb_idx_value()`), not from `_state_cur_bb_idx`
+        # one cycle behind it.
         self.bpu_anchors = []
         self.bac_resteers = []
         # Every instruction Fetch built, in build order (from Fetch's own
@@ -244,7 +269,7 @@ class FrontendV2Driver:
         self.dut.fetch.bac_resteer_to_bac.method.method = _spy
 
     # -- BTB installation (drives the composed BPU's BTB) ------------------
-    def install_member(self, pc, target, br_type=5, inst_size=1):
+    def install_member(self, pc, target, br_type=5):
         """Install ONE BTB record at absolute `pc`.
 
         Uses the real `BTBUpdateReqV2` interface on the composed BPU's BTB, so
@@ -262,17 +287,21 @@ class FrontendV2Driver:
         """
         from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2
 
-        # #52: the install port lives on the bank that owns `pc`'s set; the
+        # #52: the install port lives on the bank that owns the key's set; the
         # container deliberately exposes no array-wide write port any more.
+        #
+        # ADR-0051 / BAC §0.2(1): the record is addressed by the branch's LAST-2-BYTE
+        # key. This fixture serves a 32-bit-only stream (`_word_at` indexes the served
+        # words by 4), so the key is exactly `pc + 2` — the one conversion an inbound
+        # start address makes — and the record marks the slot ONE ABOVE the start's.
         btb = self.dut.bac.bpu.btb
         btb.banks[btb.bank_of(pc)].update_req(
             BTBUpdateReqV2(
                 valid=True,
-                pc=pc,
+                key=pc + 2,
                 target=target,
                 tid=0,
                 br_type=br_type,
-                inst_size=inst_size,
             )
         )
 
@@ -286,11 +315,18 @@ class FrontendV2Driver:
 
     def tick(self, tick_req=True, drain_sel=True):
         from o3.interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
+        from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
         from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
 
         dut = self.dut
-        if tick_req and dut.bac.tick_req_ifc.rdy():
+        if self.drive_backward_bus:
+            # The parent's merge point: forwards to Fetch and Decode and builds
+            # BAC's bus from it plus the pending Decode BPU correction.  It calls
+            # `bac.tick_req_ifc` itself, so the direct drive below is skipped.
+            if dut.backward_ctrl.rdy():
+                dut.backward_ctrl(BackwardCtrlBus())
+        elif tick_req and dut.bac.tick_req_ifc.rdy():
             dut.bac.tick_req_ifc(BACBackwardCtrlBus())
         if drain_sel and dut.fetch.decode_drain_sel.rdy():
             dut.fetch.decode_drain_sel(
@@ -308,7 +344,7 @@ class FrontendV2Driver:
             )
         dut.sim_tick()
         self.ftq_heads.append(dut.get_ftq_head(0))
-        self.bpu_anchors.append(dut.bac.bpu._state_cur_bb_idx[0])
+        self.bpu_anchors.append(dut.bac.bpu.cur_bb_idx_value())
         self.fd_insts.extend(self.fetch_pool(0))
 
     def fetch_pool(self, tid=0):
@@ -397,22 +433,43 @@ class TestComposition:
         assert isinstance(dut.decode, DecodeCL)
 
     def test_frontend_v2_children_are_wired(self):
-        """The BAC->BPU / BAC->FTQ / FTQ->Fetch attachments are bound after
-        `apply()` — an unwired CallerIfcCL has `method.method is None`."""
+        """The BAC->BPU / BAC->FTQ / Fetch->FTQ attachments are bound after
+        `apply()` — an unwired CallerIfcCL has `method.method is None`.
+
+        Restated 2026-10-19 for ADR-0052 D13 ruling 1.  This test used to assert the
+        FTQ->Fetch HEAD push bound (`bac.ftq.ftq_to_fetch`) and Fetch's receiving
+        `ftq_from`; both are deleted, together with `FetchCL._state_ftq_head` — the
+        queue no longer hands Fetch a copy of its head, Fetch's assemble stage
+        carries the stamp of the target it holds and its requester reads the queue
+        only through the peek cursor.  What the composition owes now is the
+        REQUEST/HANDSET path, plus the absence of the deleted surfaces so a second
+        head view cannot be re-introduced through the wiring.
+        """
         dut = make_frontend_v2()
         assert dut.bac.btb_window_req.method.method is not None
         assert dut.bac.predict_ft.method.method is not None
         assert dut.bac.ftq_insert.method.method is not None
+        # BAC's own read port survives: `FTQHeadEntry` is what the queue's read
+        # head returns off the SM chain (D13 kept the type, deleted the push).
         assert dut.bac.ftq.read_head.method is not None
-        assert dut.bac.ftq.ftq_to_fetch.method.method is not None
-        assert dut.fetch.ftq_from.method is not None
         # The Fetch <-> FTQ pop/peek handshake is the path the L9a stall trace
         # runs through; assert every leg is bound.
-        assert dut.fetch.ftq_pop_head.method is not None
-        assert dut.fetch.ftq_clear_head_history.method is not None
-        assert dut.fetch.ftq_peek_peek.method is not None
-        assert dut.fetch.ftq_peek_valid.method is not None
+        assert dut.fetch.ftq_pop_head.method.method is not None
+        assert dut.fetch.ftq_peek_peek.method.method is not None
+        assert dut.fetch.ftq_peek_valid.method.method is not None
+        assert dut.fetch.ftq_peek_advance.method.method is not None
+        assert dut.fetch.ftq_peek_reset.method.method is not None
         assert dut.fetch.bac_resteer_to_bac.method is not None
+        # The deleted head path must be gone on BOTH sides of the boundary.
+        for host, name, surface in (
+            (dut.bac.ftq, "ftq_to_fetch", "the FTQ's head push"),
+            (dut.fetch, "ftq_from", "Fetch's head receive"),
+            (dut.fetch, "_state_ftq_head", "Fetch's head cache"),
+        ):
+            assert not hasattr(host, name), (
+                f"{surface} was deleted by ADR-0052 D13 ruling 1 and must not be "
+                f"attached (or exist) on {type(host).__name__}"
+            )
 
     def test_ft_flows_bac_ftq_fetch_decode(self):
         dut, drv = run_one_ft()
@@ -441,9 +498,10 @@ class TestComposition:
             f"{first.end_pc:#x} — the composed BPU did not terminate the FT "
             f"at its BTB member"
         )
-        assert first.slots_valid == 1, (
-            f"FTQ head slots_valid: expected bit 0 set, got "
-            f"{first.slots_valid:#x}"
+        assert first.slots_valid == 0b10, (
+            f"FTQ head slots_valid: a 4-byte member at 0x1000 keys at 0x1002, "
+            f"so BIT 1 of the window's key-slot bitmap (BAC §0.2(1), ADR-0051), "
+            f"got {first.slots_valid:#x}"
         )
         assert first.window_base == 0x1000, (
             f"FTQ head window_base: expected 0x1000, got "
@@ -495,16 +553,29 @@ class TestComposition:
     def test_ftq_head_bb_idx_comes_from_the_bpu_row_allocator(self):
         """Every FTQ head's `ft_bb_idx` comes from the BPU's row space.
 
-        The head index is tracked against the BPU's *live* anchor sampled at
-        the same tick: a head must never run ahead of the anchor (the anchor is
-        the BPU's newest row, so the last-inserted FT's row is at or below it),
-        and across the run the head index must actually MOVE — a composition
-        that hard-coded `bb_idx` (e.g. always 0) would look static while the
-        BPU allocated rows.
+        The head index is tracked against the BPU's anchor sampled at the SAME
+        instant as the head: a head must never run ahead of the anchor (the anchor
+        is the BPU's newest row, so the last-inserted FT's row is at or below it),
+        and across the run the head index must actually MOVE — a composition that
+        hard-coded `bb_idx` (e.g. always 0) would look static while the BPU
+        allocated rows.
 
-        `_state_cur_bb_idx` is deliberately NOT compared for equality with a
-        past head: it is the live anchor and advances past every FT (delta
-        §1.2 — a branch-less FT opens the next row)."""
+        Restated 2026-10-19 for ADR-0052 D13 ruling 1, which is a SAMPLING change,
+        not a bound widening.  The old comparison was against
+        `bpu._state_cur_bb_idx`, a committed register one cycle behind the
+        allocation, and it held because the head it was paired with was the FTQ's
+        committed HEAD REGISTER — also one cycle behind.  D13 deleted the register
+        and made `get_ftq_head` read the SM chain (0-cycle), so the pair now mixes
+        a live head with a stale anchor and the first head of a run reads row 0
+        against anchor -1.  Both sides are therefore read from the live view the
+        model publishes: `bpu.cur_bb_idx_value()` ("the newest allocated row",
+        BPU v2 §2.3), which is what BAC itself reads.  Nothing about the row's
+        RANGE is relaxed: it must still be an issued row, at or below the newest
+        one, and still move with the allocator.
+
+        The anchor is still deliberately NOT compared for EQUALITY with a past
+        head: it advances past every FT (delta §1.2 — a branch-less FT opens the
+        next row)."""
         dut, drv = run_one_ft()
 
         first = drv.heads_for(0x1000, 0x1004)[0]
@@ -517,8 +588,8 @@ class TestComposition:
                 continue
             assert head.ft_bb_idx <= anchor, (
                 f"FTQ head ft_bb_idx={head.ft_bb_idx} runs AHEAD of the BPU's "
-                f"live anchor {anchor} — the head index did not come from the "
-                f"BPU's row allocator"
+                f"newest published row {anchor} — the head index did not come "
+                f"from the BPU's row allocator"
             )
         rows = {h.ft_bb_idx for h in drv.ftq_heads if h is not None}
         assert len(rows) > 1, (
@@ -590,27 +661,68 @@ class TestComposition:
 
         Compared against the L9a stall trace, where Fetch was parked in
         `FtqWait` from cycle 6 onward with a stale head and the FTQ count
-        growing to the entry cap."""
-        dut, drv = run_one_ft()
-        f = dut.fetch
-        ftq = dut.bac.ftq
-        pt = f._cfg_per_thread[0]
+        growing to the entry cap.
 
-        assert pt.get_status().name == "Running", (
-            f"Fetch ended the run in {pt.get_status().name}, not Running — "
-            f"it parked"
+        Restated 2026-10-11 (ADR-0052 I4's swap-and-continue) to compare PROGRESS
+        across the second half of the run rather than the ending STATUS, which was
+        never the law.
+
+        Restated again 2026-10-12 (ADR-0052 D9.2), for the head-cache clause: it
+        asserted that Fetch's cached FTQ head is non-empty whenever the FTQ still
+        holds entries, and D9.2 exposed that as a sampling artifact of TWO
+        registered copies.
+
+        Restated a third time 2026-10-19 for ADR-0052 D13 ruling 1, which deletes
+        the artifact's cause: there is only ONE head view, the storage manager's
+        chain.  `FetchCL._state_ftq_head` and `FTQCL._state_head_reg` are gone, so
+        the two clauses become (a) the parent's head read and the chain's head are
+        the same entry — they cannot disagree, and (b) the view is 0-cycle: while
+        the chain holds entries it names a head, so the "empty for at most one
+        cycle in a row" streak the D9.2 restatement had to allow is no longer a
+        thing that can happen.  Both are stronger than what they replace, and the
+        parked state this pin exists to catch — a head that is absent WHILE THE PC
+        FREEZES — is still what fails them.
+        """
+        dut = make_frontend_v2(cfg_initial_pc=0x1000)
+        drv = FrontendV2Driver(dut, words=[JAL_X0_8, NOP, NOP, NOP])
+        drv.install_member(0x1000, 0x1008, br_type=5)
+        # BTB install visibility is 1 cycle after accept (BTB v2 spec §3.6).
+        dut.sim_tick()
+        drv.run(6)
+        pc_at_6 = dut.fetch._cfg_per_thread[0].get_pc()
+
+        ftq = dut.bac.ftq
+        pt = dut.fetch._cfg_per_thread[0]
+        headless_cycles = 0
+        for _ in range(6):
+            drv.run(1)
+            head = dut.get_ftq_head(0)
+            entry = ftq.sm.peek_front(0)
+            assert (head is None) == (entry is None), (
+                "the queue has one head view: the parent's read and the chain "
+                "disagree on whether a head exists"
+            )
+            if head is not None and entry is not None:
+                assert head.start_pc == entry.start_pc, (
+                    f"head view {head.start_pc:#x} != chain head "
+                    f"{entry.start_pc:#x}"
+                )
+            if ftq.size(0) > 0 and head is None:
+                # The committed count is the STRICTER side here: the chain can
+                # present a head a cycle before `_state_ftq_count` commits it, so
+                # "count > 0 and no head" cannot be excused as a sampling skew in
+                # the other direction.
+                headless_cycles += 1
+
+        assert pt.get_pc() > pc_at_6, (
+            f"Fetch's PC froze at {pc_at_6:#x} over the last six cycles -- the "
+            f"L9a park (ending status {pt.get_status().name})"
         )
-        # Fetch's cached FTQ head agrees with the FTQ's own head (a parked
-        # Fetch is one whose cache is empty while the FTQ still holds entries).
-        ftq_head = ftq._state_head_reg[0]
-        assert ftq_head is not None, "the FTQ ran out of entries"
-        assert f._state_ftq_head[0] is not None, (
-            "Fetch's cached FTQ head is empty while the FTQ still holds "
-            f"{ftq._state_ftq_count[0]} entries — the L9a parked state"
-        )
-        assert f._state_ftq_head[0].start_pc == ftq_head.start_pc, (
-            f"Fetch's cached head {f._state_ftq_head[0].start_pc:#x} does not "
-            f"match the FTQ's head {ftq_head.start_pc:#x}"
+        assert headless_cycles == 0, (
+            f"the queue held entries but presented no head in "
+            f"{headless_cycles} of 6 cycles -- the head view is the chain, so a "
+            f"0-cycle view with entries present means a second head copy crept "
+            f"back in (ADR-0052 D13 ruling 1)"
         )
         assert pt.get_pc() > 0x1020, (
             f"Fetch's PC only reached {pt.get_pc():#x} in 12 cycles; the "
@@ -664,9 +776,10 @@ class TestWindowAttach:
         assert head.window_base == 0x1000, (
             f"expected window base 0x1000, got {head.window_base:#x}"
         )
-        assert head.slots_valid & 1, (
-            f"the FTQ head's member bitmap {head.slots_valid:#x} does not have "
-            f"bit 0 set for the member at the window base"
+        assert head.slots_valid == 0b10, (
+            f"the FTQ head's member bitmap {head.slots_valid:#x} is not the "
+            f"member's KEY slot: a 4-byte branch at the window base keys at "
+            "0x1002 = slot 1 (BAC §0.2(1))"
         )
 
         member = [i for i in drv.fd_insts if i.fd_inst_pc == 0x1000]
@@ -674,8 +787,9 @@ class TestWindowAttach:
         assert member[0].fd_inst_is_member, (
             "the member instruction was not stamped fd_inst_is_member"
         )
-        assert member[0].fd_inst_slot == 0, (
-            f"member 0x1000 in window 0x1000 must be slot 0, got "
+        assert member[0].fd_inst_slot == 1, (
+            "the attach index is the member's KEY slot: a 4-byte branch at "
+            f"0x1000 keys at 0x1002 = slot 1 of window 0x1000 (BAC §0.2(1)), got "
             f"{member[0].fd_inst_slot}"
         )
 
@@ -695,9 +809,10 @@ class TestWindowAttach:
         transposed (FT-relative) index: the member's absolute slot differs
         from its position in the FT's instruction stream.
 
-        Fetch starts at 0x1008 (absolute slot 4 of window 0x1000) and the
-        member is at 0x1008 — its FT-relative position is 0, so a transposed
-        index would stamp slot 0 and test bit 0 instead of bit 4."""
+        Fetch starts at 0x1008 and the member is at 0x1008, whose LAST-2-BYTE key
+        0x100A is absolute KEY slot 5 of window 0x1000 (BAC §0.2(1)). Its
+        FT-relative position is 0, so a transposed index would stamp slot 0 and test
+        bit 0 instead of bit 5."""
         dut = make_frontend_v2(cfg_initial_pc=0x1008)
         drv = FrontendV2Driver(dut, words=[NOP, NOP, NOP, NOP], base_pc=0x1000)
         drv.install_member(0x1008, 0x1008, br_type=5)
@@ -718,21 +833,23 @@ class TestWindowAttach:
             f"expected window base 0x1000 for pc 0x1008, got "
             f"{head.window_base:#x}"
         )
-        assert head.slots_valid == 0x10, (
-            f"the member at 0x1008 must set bit 4 of the window bitmap, got "
-            f"{head.slots_valid:#x}"
+        assert head.slots_valid == 0x20, (
+            f"the member at 0x1008 keys at 0x100A = absolute KEY slot 5 of window "
+            f"0x1000 (BAC §0.2(1)), so bit 5 must be set; got {head.slots_valid:#x}"
         )
 
         insts = [i for i in drv.fd_insts if i.fd_inst_pc == 0x1008]
         assert insts, "pc 0x1008 never reached Fetch"
         inst = insts[0]
-        assert inst.fd_inst_slot == 4, (
-            f"pc 0x1008 in window 0x1000 must be slot 4, got "
-            f"{inst.fd_inst_slot} (FT-relative/transposed index?)"
+        assert inst.fd_inst_slot == 5, (
+            "pc 0x1008 keys at 0x100A = absolute KEY slot 5 of window 0x1000; "
+            f"got {inst.fd_inst_slot} (FT-relative/transposed index, or a "
+            "start-slot attach?)"
         )
         assert inst.fd_inst_is_member, (
-            "the member at absolute slot 4 was not stamped fd_inst_is_member — "
-            "the member bit was read at the wrong (FT-relative) slot"
+            "the member at absolute KEY slot 5 was not stamped fd_inst_is_member "
+            "— the member bit was read at the wrong (FT-relative or start-slot) "
+            "position"
         )
 
 
@@ -748,6 +865,20 @@ class TestComposedPathStall:
     member whose injected `target` does not match the target the instruction
     actually computes.  These tests encode that condition explicitly so the
     diagnosis is reproducible rather than asserted.  See the module docstring.
+
+    FIXTURE NOTE (2026-10-19, ADR-0052 D13/D14).  This fixture drives the parent's
+    backward bus, which the straight-line fixtures above do not need.  Decode's
+    Case-2 correction is sunk into `FrontendV2.decode_bpu_correction_sink` and the
+    ONLY consumer that merges it into the bus BAC reads is `FrontendV2.backward_ctrl`
+    (`_forward_bac_bc_from_backward_bus`); without it BAC is never told about the
+    mispredict, never issues its `ftq_squash`, and keeps forming targets AHEAD of
+    the redirected PC.  Fetch used to rescue itself from exactly that state by
+    popping the head and resteering BAC to `_pending_pc` when the PC sat BELOW its
+    staged target; D13 ruling 1 / D14 rule 2 deleted that arm, so a fixture that
+    omits the backward bus legitimately parks in D14's act-less row (`AB0`/`AB1`
+    both `V`-and-unused with the PC below both starts, counted by
+    `pc_below_stage`).  Delivering the correction is the current protocol, not a
+    weakened assertion.
     """
 
     #: target field that does NOT match what `jal x0, +8` computes (0x1008).
@@ -756,7 +887,11 @@ class TestComposedPathStall:
     @staticmethod
     def _dut_and_driver():
         dut = make_frontend_v2()
-        drv = FrontendV2Driver(dut, words=[JAL_X0_8, NOP, NOP, NOP])
+        drv = FrontendV2Driver(
+            dut,
+            words=[JAL_X0_8, NOP, NOP, NOP],
+            drive_backward_bus=True,
+        )
         drv.install_member(
             0x1000, TestComposedPathStall.MISMATCHED_TARGET, br_type=5
         )
@@ -782,64 +917,127 @@ class TestComposedPathStall:
             "fixture drift: the planted instruction is no longer a JAL"
         )
 
-    def test_case2_fires_and_leaves_fetch_on_a_stale_head(self):
-        """Decode's Case 2 redirects Fetch while Fetch still caches the
-        mispredicted FTQ head — the stale-head precondition of the stall."""
+    def test_case2_fires_and_leaves_fetch_past_its_staged_target(self):
+        """Decode's Case 2 redirects Fetch past the end of the fetch target it was
+        assembling -- the precondition of the stall.
+
+        Renamed 2026-10-19 from `..._on_a_stale_head`: ADR-0052 D13 ruling 1 deleted
+        the cached head it was "stale" against.  The precondition is unchanged and
+        still about the PC, not a copy: the redirect puts `_pending_pc` outside the
+        range of the target the assembly holds, which is the state D14 rule 2 calls
+        a pass-over and D13's fill-pop makes irreversible without BAC re-forming.
+        """
         dut, drv = self._dut_and_driver()
         drv.run(8)
 
         f = dut.fetch
-        # Fetch's PC has been redirected past the FTQ head's end, which is
-        # what makes `_fetch` treat the cached head as stale.
+        # Fetch's PC has been redirected past the end of the target it was
+        # assembling, which is what makes the stage stop serving the walk.
         pt = f._cfg_per_thread[0]
         assert pt.get_pc() > 0x1004, (
-            f"Fetch was not redirected past the stale head; pc={pt.get_pc():#x}"
+            f"Fetch was not redirected past its staged target; "
+            f"pc={pt.get_pc():#x}"
         )
         # The one instruction Decode accepted is the mispredicted member.
         assert [i.dr_inst_pc for i in drv.dr_insts][:1] == [0x1000], (
             f"Decode accepted {[hex(i.dr_inst_pc) for i in drv.dr_insts][:4]}"
         )
 
-    def test_frontend_recovers_from_a_dropped_head(self):
-        """The FIXED behaviour: after the decode-squash redirect drops Fetch's
-        cached head, the FTQ re-supplies it and Fetch resumes.
+    def test_frontend_recovers_from_a_flushed_stream(self):
+        """The recovery the deleted idempotent head re-push used to be the only way
+        to get: after the decode-squash redirect, BAC's own squash clears the stale
+        stream and re-anchors it on the redirect PC, so the queue re-presents a head
+        COVERING Fetch's PC and the fill restages.
 
-        The original defect (now fixed): `_pending_push_to_fetch` was armed only
-        by HEAD-CHANGE events (squash / reset / clear_head_history / pop /
-        insert-into-empty).  A consumer that dropped its cached copy *after* that
-        one push was left with an empty cache while the FTQ held a perfectly good
-        head, and nothing ever re-supplied it -- Fetch parked in `FtqWait`
-        permanently.  The FTQ now ALSO pushes whenever a valid head is available
-        (idempotent re-push), so the cache refills on the next cycle.
+        Restated 2026-10-19 for ADR-0052 D13 rulings 1-3.  What this test pinned was
+        "`FetchCL._state_ftq_head` is non-empty again, because the FTQ re-pushes its
+        head every cycle a valid head exists" (delta §1.4's idempotent re-push, the
+        fix to the pre-Fetch-cache park).  The cache, the re-push and the push port
+        are all deleted, so there is nothing to refill: the queue's head view is the
+        SM chain, read 0-cycle by the requester's cursor.  The forward-progress the
+        re-push existed to deliver is now delivered by a different act, and THAT is
+        what is asserted here -- BAC's `_squash` pair (`ftq_squash` + bacPC <-
+        `dec_bpu_next_pc`), the re-armed cursor naming the new head (ruling 2: no
+        head, no prefetch becomes "no entry to pop, no fill"), and the fill taking it
+        (ruling 3 / D14 rule 3).  Also asserted: the deleted surface stays deleted.
         """
         dut, drv = self._dut_and_driver()
         f = dut.fetch
         ftq = dut.bac.ftq
         pt = f._cfg_per_thread[0]
 
-        # Step past the pre-fix park point: the redirect at ~c=6-7 empties
-        # Fetch's cache, and BEFORE the fix it stayed empty forever.
-        drv.run(9)
-        assert ftq._state_ftq_count[0] > 0, "the FTQ must still hold entries"
+        # There is no head cache left to drop, and no push to refill it with.
+        assert not hasattr(f, "_state_ftq_head"), (
+            "Fetch's cached FTQ head was deleted by ADR-0052 D13 ruling 1"
+        )
+        assert not hasattr(ftq, "ftq_to_fetch"), (
+            "the FTQ's head push was deleted by ADR-0052 D13 ruling 1"
+        )
 
-        # The re-push must have refilled the cache and released the wait.
-        # (Asserted on a settled cycle: a POP legitimately clears
-        # `_next_head_valid` for one cycle — `_next_sram_read_pending` — so a
-        # sample taken exactly on a pop bubble would read None spuriously.)
-        assert f._state_ftq_head[0] is not None, (
-            "Fetch's cached head was not re-supplied by the FTQ: the idempotent "
-            "re-push is not firing (this is the pre-fix park)"
+        # Find the redirect (the PC stepping BACKWARD: the walk had run past
+        # 0x1004 while the true target is 0x1008), then scan the cycles after it
+        # for the queue re-presenting a head the walk can actually assemble --
+        # one whose range covers Fetch's PC.
+        prev_pc = None
+        redirect_pc = None
+        covered = None
+        chain_count_at_cover = None
+        for _ in range(16):
+            drv.run(1)
+            head = dut.get_ftq_head(0)
+            pc = pt.get_pc()
+            if redirect_pc is None:
+                if prev_pc is not None and pc < prev_pc:
+                    redirect_pc = pc
+            else:
+                if head is not None and head.start_pc <= pc < head.end_pc:
+                    covered = (head.start_pc, head.end_pc, pc)
+                    # The chain's OWN count, not `ftq.size()`: D13 deleted the head
+                    # register that used to hide the SM's 1-cycle commit latency, so
+                    # the live chain is one cycle ahead of `_state_ftq_count`.  The
+                    # pairing this clause asserts is head-view-vs-storage, and both
+                    # sides must be read from the storage manager for it to mean
+                    # "the queue holds the entry the view names".
+                    chain_count_at_cover = ftq.sm.count(0)
+                    break
+            prev_pc = pc
+        assert redirect_pc is not None, (
+            "the fixture never produced the redirect it exists to test"
+        )
+        assert covered is not None, (
+            f"after the redirect (pc={redirect_pc:#x}) the queue never presented a "
+            f"head covering Fetch's pc (final head={dut.get_ftq_head(0)}, "
+            f"ftq size={ftq.size(0)}, pc={pt.get_pc():#x}): BAC did not re-anchor "
+            f"the stream on the redirect target, so the fill has nothing to stage"
+        )
+        assert chain_count_at_cover > 0, (
+            f"the covering head appeared while the chain counted "
+            f"{chain_count_at_cover} entries: the head view names something the "
+            f"storage manager does not hold"
         )
         assert pt.get_status().name != "FtqWait", (
-            f"Fetch is still parked in FtqWait ({pt.get_status().name}); the "
-            f"re-push refilled the cache but did not release the wait"
+            f"Fetch is still parked in {pt.get_status().name} after the redirect; "
+            f"the re-anchored head did not release the wait"
         )
 
     def test_the_frontend_keeps_making_progress_after_the_redirect(self):
-        """...and it does not merely un-park: PCs advance past the redirect.
+        """...and the recovery is not a one-cycle event: the PC walks on past the
+        redirect and Decode keeps receiving instructions.
 
-        A re-push that refilled the cache but left Fetch spinning on a stale FT
-        would pass the previous test and still be broken.
+        A re-anchored stream that only let the fill fire once, leaving Fetch
+        spinning on a target it cannot assemble, would pass the previous test and
+        still be broken.
+
+        Restated 2026-10-19: the first sentence used to read "A re-push that refilled
+        the cache but left Fetch spinning on a stale FT", and ADR-0052 D13 ruling 1
+        deleted the cache, the push and the stale-head release site with it.  Under
+        D14/D15 the forward progress this pin exists to protect comes from
+        `do_squash` -> BAC's `ftq_squash` + re-anchor -> re-armed (unseated) cursor
+        naming the queue head -> requester grant -> fill restage, so that is the
+        sequence the assertion below is the end-to-end form of.  The fixture drives
+        the parent backward bus (see the class docstring): without Decode's
+        correction reaching BAC the frontend parks in D14's act-less row for real,
+        and that park is a missing STIMULUS here, not a weakened expectation.
         """
         dut, drv = self._dut_and_driver()
         f = dut.fetch
@@ -847,6 +1045,7 @@ class TestComposedPathStall:
 
         drv.run(8)
         pc_a = pt.get_pc()
+        dr_a = len(drv.dr_insts)
         drv.run(8)
         pc_b = pt.get_pc()
         assert pc_b > pc_a, (
@@ -855,6 +1054,11 @@ class TestComposedPathStall:
         )
         assert pc_b > 0x1004, (
             f"Fetch never advanced past the mispredicted FT (pc={pc_b:#x})"
+        )
+        assert len(drv.dr_insts) > dr_a, (
+            f"the PC moved but Decode received nothing more "
+            f"({dr_a} -> {len(drv.dr_insts)} instructions): the restage did not "
+            f"produce instructions, so the recovery is not a working stream"
         )
 
 

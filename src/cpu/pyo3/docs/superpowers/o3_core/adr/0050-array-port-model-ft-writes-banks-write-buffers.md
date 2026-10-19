@@ -1203,6 +1203,12 @@ budget is sized for that instead of for `k`. R8's "wait for D3 before choosing a
 something the access pattern had already decided: at 1 bank, a window-wide read asks 16 cells of one
 port, which is not a thing any SRAM does.
 
+**Cross-reference (2026-10-09, ADR-0051):** what a slot *means* moved after this ruling — the BTB
+record's slot is the branch's **last-2-byte** granule, not its start — so "16 slots per predicted FT"
+is 16 **key** granules, and that is precisely why the window read is complete for an FT's member set
+rather than approximately complete. Nothing in this ruling's arithmetic moves: the bank field, its
+injectivity proof and every number in the table below were always functions of the key.
+
 **Field.** A window-wide read needs a field injective over 16 CONSECUTIVE slots. Measured over all 4096
 window alignments (max slots landing in one bank = the reads that bank's port must serve;
 `reachability` = banks seen by 4-byte-aligned traffic, which is all a counter table ever stores):

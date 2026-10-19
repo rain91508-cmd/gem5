@@ -20,7 +20,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 #: BPU v2 §1.1/A-3 `pred_target = 0` sentinel for a terminal-less FT.
 from o3.bpred_unit_v2_cl import NO_PRED_TARGET  # noqa: E402
-from o3.interfaces.bpu_btb_ifc_v2 import BTBWindowRecord  # noqa: E402
+from o3.interfaces.bpu_btb_ifc_v2 import (  # noqa: E402
+    BTBWindowRecord,
+    last2byte_key,
+    start_from_key,
+)
 from o3.interfaces.bpu_cpred_ifc_v2 import SLOT_FOLD_MASK  # noqa: E402
 from o3.interfaces.bpu_predict_ifc_v2 import (  # noqa: E402
     BPUPredictFTReq,
@@ -100,7 +104,6 @@ def mk_rec(
         is_return=is_return,
         is_indirect=is_indirect,
         is_uncond=is_uncond,
-        inst_size=inst_size,
     )
 
 
@@ -122,18 +125,38 @@ def predict(dut, start_pc, records, tid=0):
     return dut.predict_ft(ft_req(start_pc, records, tid))
 
 
-def install(array, pc, target, inst_size=1, br_type=BranchType.DirectCond):
-    """One record into ONE array, through that array's own install port.
+def install(array, pc, target, br_type=BranchType.DirectCond, inst_size=1):
+    """One record into ONE array, addressed by the branch's START.
 
     #52: the install port belongs to the bank that owns `pc`; at the block-test
     geometry that is one bank, so this is the port every seeded array answered on
     before banks existed.
+
+    This is the form a test uses when it names an instruction the way the pipeline
+    does — pc and size — and it is exactly one conversion away from the array's own
+    law. A test that already holds a window SLOT uses `install_at_key` instead, so
+    it never has to state a size it does not have.
+    """
+    from o3.interfaces.bpu_btb_ifc_v2 import last2byte_key
+
+    install_at_key(array, last2byte_key(pc, inst_size), target, br_type)
+
+
+def install_at_key(array, key, target, br_type=BranchType.DirectCond):
+    """One record into ONE array, addressed by its LAST-2-BYTE KEY.
+
+    ADR-0051 / BAC §0.2(1): the record's window slot IS the key's slot, so a caller
+    that knows the slot supplies `key_at(wbase, slot)` and no `inst_size` enters.
+    This is the shape `arm_records` needs — a `BTBWindowRecord` list carries slots
+    and no length, and re-deriving a length to install it would put every record one
+    slot above where the request payload says it lives (which is how a §3.9 shape
+    compare starts disagreeing with an array the same fixture filled).
     """
     from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2
 
     req = BTBUpdateReqV2(
         valid=True,
-        pc=pc,
+        key=key,
         target=target,
         tid=0,
         br_type=int(br_type),
@@ -143,9 +166,8 @@ def install(array, pc, target, inst_size=1, br_type=BranchType.DirectCond):
         in (BranchType.IndirectCond, BranchType.IndirectUncond),
         is_uncond=br_type
         not in (BranchType.DirectCond, BranchType.IndirectCond),
-        inst_size=inst_size,
     )
-    bank = array.banks[array.bank_of(pc)]
+    bank = array.banks[array.bank_of(key)]
     assert bank.update_req.rdy(), "the install buffer of the seeded array"
     bank.update_req(req)
 
@@ -163,25 +185,30 @@ def arm_records(dut, records, wbase, tid=0):
     exactly the one §3.9 says allocate-always-in-L2 makes unreachable. Arming
     both arrays is not decoration: it is the invariant, asserted by construction
     at the only place a standalone test can assert it.
+
+    ADDRESSING (ADR-0051). A `BTBWindowRecord` names an ABSOLUTE window slot, and
+    under §0.2(1) that slot IS the last-2-byte key's slot, so the record is installed
+    at `key_at(wbase, rec.offset)` — no size enters. Converting the slot to a start pc
+    and re-deriving a key from it would install every record one slot above the slot
+    the request payload claims, and the §3.9 compare would then veto a window the
+    fixture itself made unreachable-looking.
     """
     for rec in records:
-        pc = wbase + MIN_INST_SIZE * int(rec.offset)
-        install(
+        key = key_at(wbase, int(rec.offset))
+        install_at_key(
             dut.btb,
-            pc,
+            key,
             int(rec.target),
-            inst_size=int(rec.inst_size),
             br_type=BranchType(int(rec.br_type)),
         )
         # With the transport dark there is no second array to keep in step (§7.1's
         # `L2Enable=false` leaves the one-cycle specification unchanged), so L2 is
         # armed only when the configuration built one.
         if getattr(dut, "l2", None) is not None:
-            install(
+            install_at_key(
                 dut.l2,
-                pc,
+                key,
                 int(rec.target),
-                inst_size=int(rec.inst_size),
                 br_type=BranchType(int(rec.br_type)),
             )
     return records
@@ -258,10 +285,16 @@ def last2byte_key(pc, inst_size):
     return (pc + sz - 1) & ~1
 
 
-def key_at(wbase, offset, inst_size=1):
-    """The ADR-0018 key of the record at ABSOLUTE slot `offset` (§1.2: the
-    branch pc is DERIVED as `window_base + 2*offset`)."""
-    return last2byte_key(wbase + MIN_INST_SIZE * offset, inst_size)
+def key_at(wbase, offset):
+    """The key of the record at ABSOLUTE slot `offset`.
+
+    ADR-0051 / BAC §0.2(1): the slot address IS the key — `wbase + 2*offset` is the
+    low address of the record's last 2 bytes — so there is no second conversion and
+    `inst_size` no longer participates.  Running `last2byte_key` over this value
+    moves every 32-bit member one slot up, which is the mistake that produced #81
+    while the two conventions coexisted.
+    """
+    return wbase + MIN_INST_SIZE * offset
 
 
 def set_counter(dut, key, ghr, value):
@@ -437,7 +470,7 @@ class TestL3TakenMaskAndTerminal:
         b = make_bpu_v2(num_counters=256)
         recs = [mk_rec(0), mk_rec(4)]
         keys = [
-            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+            key_at(0x1000, r.offset) for r in recs
         ]
         set_counter(b, keys[1], 0, 3)  # second member: taken
         set_counter(b, keys[0], 0, 0)  # first member: not taken
@@ -473,7 +506,7 @@ class TestL3TakenMaskAndTerminal:
         # test_targetless_taken_terminal_is_demoted_at_the_producer.
         recs = [mk_rec(0), mk_rec(4, target=0xABCD0), mk_rec(8)]
         keys = [
-            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+            key_at(0x1000, r.offset) for r in recs
         ]
         set_counter(b, keys[0], 0, 0)
         set_counter(b, keys[1], 0, 3)  # lowest taken
@@ -495,7 +528,7 @@ class TestL3TakenMaskAndTerminal:
         b = make_bpu_v2(num_counters=256)
         recs = [mk_rec(0), mk_rec(4, target=0xABCD0)]
         keys = [
-            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+            key_at(0x1000, r.offset) for r in recs
         ]
         set_counter(b, keys[1], 0, 3)
         resp = predict(b, 0x1000, recs)
@@ -523,7 +556,7 @@ class TestL3TakenMaskAndTerminal:
         b = make_bpu_v2(num_counters=256)
         recs = [mk_rec(0), mk_rec(4)]  # index 1 taken by its counter, target 0
         keys = [
-            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+            key_at(0x1000, r.offset) for r in recs
         ]
         set_counter(b, keys[1], 0, 3)
         resp = predict(b, 0x1000, recs)
@@ -566,7 +599,7 @@ class TestL3TakenMaskAndTerminal:
         # this test is about the PUSH RANGE, not the target.
         recs = [mk_rec(0), mk_rec(4, target=0xABCD0), mk_rec(8)]
         keys = [
-            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+            key_at(0x1000, r.offset) for r in recs
         ]
         set_counter(b, keys[1], 0, 3)  # terminal at index 1
         set_counter(b, keys[2], 0, 3)  # after the terminal: must NOT push
@@ -750,7 +783,7 @@ def dut_ckpt_ghr(dut, ckpt_idx):
 # ---------------------------------------------------------------------------
 
 
-def commit(dut, bb_idx, tid=0, pc=0, inst_size=1, train_taken=False):
+def commit(dut, bb_idx, tid=0, pc=0, train_taken=False):
     """One `update_req` exactly as BAC v2 issues it (§1.3).
 
     Fix 6 (2026-09-22): the request carries `{valid, tid, bb_idx}` ONLY.  The
@@ -1768,7 +1801,7 @@ class TestL5Kcnt:
         for bmap, ft_off, expect in cases:
             row = {"ft_wbase": 0x1000, "ft_bitmap": bmap}
             assert (
-                b.kcnt_of(row, 0x1000 + 2 * ft_off) == expect
+                b.kcnt_of(row, start_from_key(0x1000 + 2 * ft_off, 1), 1) == expect
             ), f"bitmap={bmap:#06b} ft_off={ft_off}: want k_cnt={expect}"
 
     def test_g_prime_is_h0_shifted_by_k_plus_one_or_the_taken_bit(self):
@@ -1795,10 +1828,10 @@ class TestL5Kcnt:
         b = make_bpu_v2()
         row = {"ft_wbase": 0x1000, "ft_bitmap": 0xFFFF}
         # Same window: the popcount applies.
-        assert b.kcnt_of(row, 0x1000 + 2 * 3) == 3
+        assert b.kcnt_of(row, start_from_key(0x1000 + 2 * 3, 1), 1) == 3
         # A DIFFERENT window: the guard forces 0, not 0xFFFF's popcount.
         assert (
-            b.kcnt_of(row, 0x1020 + 2 * 3) == 0
+            b.kcnt_of(row, start_from_key(0x1020 + 2 * 3, 1), 1) == 0
         ), "the window guard did not fire (k_cnt = a foreign row's popcount)"
 
     def test_a_corrective_uses_the_derived_k_cnt_for_g_prime(self):
@@ -1821,11 +1854,13 @@ class TestL5Kcnt:
         # Z = the member at slot 2.  ONE member (slot 0) is below it, so
         # k_cnt = 1 and the spec formula gives g' = (H0 << 2) | taken.
         assert (
-            b.kcnt_of(row, 0x1004) == 1
+            b.kcnt_of(row, start_from_key(0x1000 + 2 * 2, 1), 1) == 1
         ), "the row bitmap did not give k_cnt = 1 for the slot-2 branch"
         # `h0` is 0b101 = 5, so a k_cnt=1 shift with taken=1 is 5<<2|1 = 21.
         want = ((h0 << 2) | 1) & 0xFF
-        squash(b, r_n.bb_idx, 0x1004, 0x9000, True)
+        # The same slot-2 record, named the way a corrective really names it:
+        # a START, with the size whose key lands at slot 2.
+        squash(b, r_n.bb_idx, start_from_key(0x1000 + 2 * 2, 1), 0x9000, True)
         b.sim_tick()  # up_process: set_ghr -> _next_ghr; squash_to truncates
         b.sim_tick()  # up_gshare commits _next_ghr -> _state_ghr
         b.sim_tick()
@@ -1859,7 +1894,9 @@ class TestL5TruncationAndAnb:
         ), "the anchor's stored image is h0, so a restore would give h0"
 
         # Z = the terminal at slot 2 (k_cnt = 1, taken=0).
-        squash(b, r_n.bb_idx, 0x1004, 0x0, False)
+        # Z is the slot-2 record. ADR-0051: a corrective names a START, so a
+        # 2-byte branch at 0x1004 keys at 0x1004 = slot 2, the bit the row marks.
+        squash(b, r_n.bb_idx, 0x1004, 0x0, False, inst_size=0)
         b.sim_tick()
         b.sim_tick()
         want = (h0 << 2) | 0
@@ -1940,7 +1977,7 @@ class TestL5TruncationAndAnb:
         wbase_before = wbase_of(b, r_n.bb_idx)
         ghr_before = ckpt_ghr_of(b, r_n.bb_idx)
 
-        squash(b, r_n.bb_idx, 0x1004, 0x0, True)
+        squash(b, r_n.bb_idx, 0x1004, 0x0, True, inst_size=0)
         for _ in range(4):
             b.sim_tick()
         assert rows(b) == 1, "the corrective released the anchor row"
@@ -2284,7 +2321,8 @@ class TestL5Backpressure:
         b.sim_tick()
 
         # The first (older) corrective: Z at slot 0, k=0, taken -> g' = h0<<1|1
-        squash(b, r_n.bb_idx, 0x1000, 0x9000, True)
+        # Z is the slot-0 record: 2-byte, so its key IS its start (ADR-0051).
+        squash(b, r_n.bb_idx, 0x1000, 0x9000, True, inst_size=0)
         # A younger bulk squash for the same tid, same cycle: it must MERGE.
         b.squash_req(
             __import__(
@@ -2534,7 +2572,6 @@ class TestI4ReleaseAccountingAssert:
             0x9000,
             True,
             br_type=BranchType.DirectCond,
-            inst_size=1,
         )
         quiesce(b)
         perf = b.get_perf()
@@ -2628,7 +2665,6 @@ class TestI4ReleaseAccountingAssert:
             0x9000,
             True,
             br_type=BranchType.DirectCond,
-            inst_size=1,
         )
         b.sim_tick()
         b.sim_tick()
@@ -3147,7 +3183,6 @@ class TestSec15MispredSquashPulse:
             0x9000,
             True,
             br_type=BranchType.DirectCond,
-            inst_size=1,
         )
         assert not b.squash_req.rdy(), (
             "premise: §1.4 one-outstanding — the squash is buffered, so a "

@@ -76,6 +76,7 @@ from .indirect_pred_cl import SimpleIndirectPredictorCL
 from .interfaces.bpu_btb_ifc_v2 import (
     BTBUpdateReqV2,
     BTBWindowReq,
+    last2byte_key,
 )
 from .interfaces.bpu_cpred_ifc_v2 import (
     CPredBatchLookupReq,
@@ -114,15 +115,18 @@ from .interfaces.bpu_squash_ifc import (
 )
 from .interfaces.bpu_update_ifc import BPUUpdateReq
 from .interfaces.types import BranchType
+from .params import O3Params as P
 from .ras_cl import RASCL
 from .storage_manager_cl import StorageManager
 
-#: §7: one aligned FT window, asserted equal to BAC/BTB (single source).
-FT_SIZE = 32
+#: §7: one aligned FT window, asserted equal to BAC/BTB (single source). ADR-0052:
+#: derived from the dispatch width via `O3Params.FtSize`, so BAC, the BTB and the
+#: counter tables cannot disagree about it.
+FT_SIZE = P.FtSize
 #: §7: RVC granularity -> 16 slots per window.
 MIN_INST_SIZE = 2
 #: §7: the slice cap; at this default over-cap splitting is unreachable.
-FT_MAX_BRANCHES = 16
+FT_MAX_BRANCHES = P.FtSizeSlots
 #: §7: the derived `k_cnt` local is `ceil(log2(cap+1))` = 5 bits.
 K_CNT_WIDTH = 5
 #: §1.1/A-3: `pred_target = 0` sentinel for a terminal-less FT.
@@ -270,6 +274,20 @@ class BPredUnitV2CL(Component):
         s._cfg_ipred_enabled = cfg_ipred_enabled
         s._cfg_ft_size = cfg_ft_size
         s._cfg_slot_count = cfg_ft_size // MIN_INST_SIZE
+        # ADR-0052 bridge. `FT_SIZE` is now derived from the dispatch width, but
+        # the slot count is still baked into storage on the predictor side: the
+        # 4-bit BTB `offset` mask (`interfaces/bpu_btb_ifc_v2.py`), the 16-bit
+        # `taken_mask`/`sat_mask`/`slots_valid` masks (`bpu_cpred_ifc_v2.py`,
+        # `ftq_*_ifc.py`, `per_thread_fetch_ifc.py`, `ftq_cl.py`), and the
+        # engines' own `cfg_ft_max_branches`. Deriving those is a separate
+        # package; WITHOUT this check a wider MaxWidth would elaborate into
+        # silently truncated bitmaps instead of failing here.
+        assert s._cfg_slot_count == 16, (
+            f"BPredUnitV2CL: derived FT_SIZE={cfg_ft_size} gives "
+            f"{s._cfg_slot_count} slots, but the predictor's bitmap widths are "
+            "still hardcoded for 16. Derive the masks listed above before "
+            "running at this width (ADR-0052 R5)."
+        )
         s._cfg_ft_max_branches = FT_MAX_BRANCHES
         # The histogram's bucket count, as a constant a `range()` may use: R_FV02
         # will not accept `len(arr)` as a bound, and a shadow array whose length and
@@ -353,28 +371,13 @@ class BPredUnitV2CL(Component):
                     t = t // 2
             return z
 
-        # cl_check: const_func
-        def _last2byte_key(pc, inst_size):
-            """ADR-0018 last-2-byte key: `(pc + sz - 1) & ~1` (§1.6.2, F-23).
-
-            `inst_size` is the 0/1 enum ONLY: 0 = 2 bytes, 1 = 4 bytes (§1.2).
-            There is no raw-byte-size alternative — `_size_bytes` is the one
-            place bytes are produced, and only for address arithmetic.
-            """
-            sz = 4 if inst_size else 2
-            return (pc + sz - 1) & ~1
-
-        # cl_check: const_func
-        def _size_bytes(inst_size):
-            """BTB `inst_size` -> bytes (§1.2, normative): 0 = 2B, 1 = 4B.
-
-            The ONLY place `inst_size` becomes bytes.  It exists for the two
-            address-arithmetic uses that genuinely need a byte count
-            (`pc + size`); every KEY/hash/index path uses the 0/1 enum
-            directly.
-            """
-            return 4 if inst_size else 2
-
+        # ADR-0051 removes both local address helpers from this block.  The key rule
+        # lives in `interfaces/bpu_btb_ifc_v2.last2byte_key` — one definition the BTB,
+        # the BPU and both cPred engines share, which is what makes "two conventions
+        # with one name" impossible rather than discouraged.  The size-to-bytes helper
+        # goes with it: no range endpoint is computed from a byte count any more,
+        # because every FT end, the not-taken successor and both RAS pushes are
+        # `key + 2` for either size (BAC §0.2(2)).
         # cl_check: const_func
         def _is_indirect_class(bt):
             """The three indirect classes (§1.6.2) — the set whose targets ride
@@ -449,7 +452,12 @@ class BPredUnitV2CL(Component):
             bt = int(br_type)
             return BTBUpdateReqV2(
                 valid=True,
-                pc=pc,
+                # BAC §0.2(1) / ADR-0051: the array is addressed by the branch's
+                # LAST-2-BYTE key.  Commit and decode name an instruction by its
+                # start, so this is the edge where that name becomes the array's
+                # name — the one conversion, and the reason no consumer inside the
+                # BTB can double-round.
+                key=last2byte_key(pc, inst_size),
                 target=target,
                 tid=tid,
                 br_type=bt,
@@ -457,7 +465,6 @@ class BPredUnitV2CL(Component):
                 is_return=bt == int(BranchType.Return),
                 is_indirect=_is_indirect_class(bt),
                 is_uncond=bool(is_uncond),
-                inst_size=inst_size,  # already the 0/1 enum (§1.2)
             )
 
         def _do_btb_install(
@@ -1705,16 +1712,27 @@ class BPredUnitV2CL(Component):
             same-cycle-pending data through the SM's own visibility rule."""
             return s.hist_get_by_index(idx)
 
-        def _member_ft_off(row, pc):
-            """§3.4-2 / I-D: `ft_off = (pc - row.ft_wbase) >> 1`, guarded to 0
-            when `align_down(pc, FT_SIZE) != row.ft_wbase`.
+        def _member_ft_off(row, pc, inst_size):
+            """§3.4-2 / I-D: `ft_off = (key - row.ft_wbase) >> 1`, guarded to 0 when
+            `align_down(key, FT_SIZE) != row.ft_wbase`, `key` being §0.2(1)'s address.
 
-            The guard is the I-D invariant: the branch's BB has no members in
-            its window, so its bits live in another row (k_cnt = 0).
+            ADR-0051 moves this from `pc` to the KEY, and the reason is not tidiness:
+            `ft_bitmap`'s bit position IS the key slot, so a start-derived `ft_off`
+            reads the bit of the slot BELOW every 32-bit member — which makes
+            membership (the commit-train mode and D6's `sat_bitmap` sample) answer for
+            the wrong branch, silently.
+
+            The guard is the I-D invariant: a branch whose BB has no members in its
+            window keeps its bits in another row (k_cnt = 0).  For the member that
+            straddles into this window the START's window differs from the row's, so
+            the old form returned 0 and was right only because such a branch is its
+            BB's only member (§0.2(8)) — agreement by discarding the index, not by
+            computing it.  Keying the guard makes the agreement structural.
             """
-            if (pc - (pc % s._cfg_ft_size)) != row["ft_wbase"]:
+            key = last2byte_key(pc, inst_size)
+            if (key - (key % s._cfg_ft_size)) != row["ft_wbase"]:
                 return 0
-            return (pc - row["ft_wbase"]) >> 1
+            return (key - row["ft_wbase"]) >> 1
 
         def _is_member(row, ft_off):
             """`row.ft_bitmap[ft_off]` — membership DERIVED, never signalled
@@ -1723,33 +1741,45 @@ class BPredUnitV2CL(Component):
                 return False
             return ((row["ft_bitmap"] >> ft_off) & 1) == 1
 
-        def _btb_resident(row, pc):
+        def _btb_resident(row, pc, inst_size):
             """§3.5 condition 5b: was `pc`'s branch a BTB-RESIDENT member of the
             ending FT described by `row`?
 
-            The window test comes FIRST and is not optional: `_member_ft_off`
-            clamps an out-of-window PC to offset 0, which would read a DIFFERENT
-            branch's bit 0 as a false "resident".  Derived, never signalled
-            (§1.3 F-3).
+            **Keyed, like the bitmap it reads** (ADR-0051, found by the
+            2026-10-09 inbound-conversion audit). `ft_bitmap`'s bit position is the
+            KEY slot (§0.2(1)), so testing a START address reads the bit of the slot
+            BELOW every 32-bit branch — which answers 5b for a different branch than
+            the resolve is asking about. The two directions are not equally bad: a
+            false "resident" suppresses an install that was needed, and a suppressed
+            install is a missing BTB entry that no later agreement test can restore.
+
+            The window test comes FIRST and is not optional: `_member_ft_off` clamps
+            an out-of-window address to offset 0, which would read a DIFFERENT
+            branch's bit 0 as a false "resident" — and after the keying that clamp
+            must be applied to the KEY, because a branch that straddles into this
+            window is resident here while its start is in the previous window.
+            Derived, never signalled (§1.3 F-3).
             """
-            if (pc - (pc % s._cfg_ft_size)) != row["ft_wbase"]:
+            key = last2byte_key(pc, inst_size)
+            if (key - (key % s._cfg_ft_size)) != row["ft_wbase"]:
                 return False
-            return _is_member(row, (pc - row["ft_wbase"]) >> 1)
+            return _is_member(row, (key - row["ft_wbase"]) >> 1)
 
         # cl_check: const_func
         def _make_train_req(key, taken, ckpt_idx):
             return CPredTrainReqV2(key=key, taken=taken, ckpt_idx=ckpt_idx)
 
         # cl_check: const_func
-        def _kcnt_of(row, pc):
+        def _kcnt_of(row, pc, inst_size):
             """§0/§3.4-2: `k_cnt`, DERIVED — no `k_cnt` field exists anywhere.
 
             ```
-            ft_off = (pc - row.ft_wbase) >> 1      # I-D guard: 0 when the
+            key    = last2byte_key(pc, inst_size)  # BAC §0.2(1), ADR-0051
+            ft_off = (key - row.ft_wbase) >> 1     # I-D guard: 0 when the
             k_cnt  = popcount(row.ft_bitmap[0:ft_off])   windows differ
             ```
             """
-            ft_off = _member_ft_off(row, pc)
+            ft_off = _member_ft_off(row, pc, inst_size)
             k = 0
             for i in range(s._cfg_ft_max_branches):
                 if i < ft_off and ((row["ft_bitmap"] >> i) & 1):
@@ -1882,7 +1912,7 @@ class BPredUnitV2CL(Component):
             return bool(getattr(ev, "bpu_update_train_taken", False))
 
         def _row_target_of(rec, wbase):
-            """The record's own BTB target (pc = wbase + 2*offset, derived)."""
+            """The record's own BTB target (stored; the slot is §0.2(1)'s key)."""
             return int(rec.target)
 
         # ==================================================================
@@ -2081,14 +2111,15 @@ class BPredUnitV2CL(Component):
             formed at stage 1 and finalize may not re-derive it: a taken
             terminal ends the FT at its OWN end, any other FT ends at the
             window edge.
+
+            BAC §0.2(2) makes the terminal end `key + 2` — ONE expression for a
+            16-bit and a 32-bit branch, because the slot names the branch's LAST
+            2 bytes.  So no byte count is formed here and the end cannot disagree
+            with the key that indexes the counter and the record.
             """
             if terminal_idx >= 0:
                 rec = req.records[terminal_idx]
-                return (
-                    req.window_base
-                    + MIN_INST_SIZE * rec.offset
-                    + _size_bytes(rec.inst_size)
-                )
+                return req.window_base + MIN_INST_SIZE * (rec.offset + 1)
             return req.window_base + FT_SIZE
 
         # cl_check: const_func
@@ -2102,7 +2133,7 @@ class BPredUnitV2CL(Component):
             the same branch.  A disagreement census that compared list indices
             would be comparing whichever record happened to be k-th in each
             array, so the vector is re-keyed onto `rec.offset` — the one
-            identifier two arrays agree on (§1.2: "pc = wbase + 2*offset", the
+            identifier two arrays agree on (§1.2/BAC §0.2(1): "key = wbase + 2*offset", the
             same key the BTB's own records are stored under, and the same slot
             field `bmap` uses).
 
@@ -2157,19 +2188,6 @@ class BPredUnitV2CL(Component):
             return int(req.records[terminal_idx].offset)
 
         # cl_check: const_func
-        def _slot_sizes_of(req, count):
-            """§1.1 `slot_size`: 2 bits x 16, field i = 0 (2B) / 1 (4B).
-
-            The BPU's own copy of BAC's `_slot_sizes` (BAC v2 A-1: copied
-            verbatim, no derivation, absolute slot indexing) — needed because
-            the finalized record is `FTQInsertReq`-shaped and BAC inserts it
-            unchanged.
-            """
-            out = 0
-            for j in range(s._cfg_ft_max_branches):
-                if j < count and req.records[j].inst_size:
-                    out = out | (1 << (2 * req.records[j].offset))
-            return out
 
         def _make_provisional_resp(
             req, valid, accepted, terminal_idx, end_pc, pred_target
@@ -2499,7 +2517,6 @@ class BPredUnitV2CL(Component):
                             "ras_ck": NO_CKPT,
                             "ind_ck": NO_CKPT,
                             "start_pc": req.start_pc,
-                            "slot_size": 0,
                             "is_branch": False,
                             "branch_taken": False,
                             # 2A.4' T6: a branch-less window has no provisional
@@ -2537,17 +2554,14 @@ class BPredUnitV2CL(Component):
                     True, False, row_idx, 0, -1, NO_PRED_TARGET
                 )
 
-            # --- step 1: derived keys (ADR-0018) -------------------------
-            # `pc` is DERIVED, not a record field (§1.2/§3.6).
+            # --- step 1: the keys are the slot addresses (BAC §0.2(1)) ------
+            # Neither the pc nor the key is a record field: the slot IS the key.
             keys = [0] * s._cfg_ft_max_branches
             classes = [0] * s._cfg_ft_max_branches
             for i in range(s._cfg_ft_max_branches):
                 if i < count:
                     rec = req.records[i]
-                    keys[i] = _last2byte_key(
-                        req.window_base + MIN_INST_SIZE * rec.offset,
-                        rec.inst_size,
-                    )
+                    keys[i] = req.window_base + MIN_INST_SIZE * rec.offset
                     classes[i] = _slot_type(rec)
 
             # --- step 2: ONE batch lookup at H0 (I1) ---------------------
@@ -2555,11 +2569,13 @@ class BPredUnitV2CL(Component):
             # The BTB and cPred are read in parallel, so which slots hold branches
             # is not known when the read is issued; the hardware reads every
             # 2-byte slot in the range and selects afterwards. `wkeys` carries that
-            # occupancy. The keys are the slot addresses themselves: a slot address
-            # is already 2-byte aligned, so `_last2byte_key` at 2-byte size is the
-            # identity, and a member's own key (its instruction's LAST 2 bytes) is
-            # always one of these slots — which is why the array charges the window
-            # and does not also charge the members.
+            # occupancy.  ADR-0051 is what makes this complete rather than nearly:
+            # a member's key IS its slot address, so every member of the FT is one
+            # of the 16 granules the window read fetches — there is no 17th cell,
+            # no exception and no per-member access to charge.  (Before the ruling
+            # this comment claimed the same thing while records were placed by
+            # START, and the claim was false for a 32-bit branch in slot 15: that
+            # is #81.)
             taken_mask = 0
             sat_mask = 0
             wkeys = [0] * s._cfg_ft_max_branches
@@ -2599,12 +2615,15 @@ class BPredUnitV2CL(Component):
             if terminal_idx >= 0:
                 rec = req.records[terminal_idx]
                 bt = classes[terminal_idx]
-                tpc = req.window_base + MIN_INST_SIZE * rec.offset
+                tkey = req.window_base + MIN_INST_SIZE * rec.offset
                 if _is_call_class(bt):
                     # A call terminal PUSHES its return address and takes the
                     # BTB target (the call's own slot-resolved target).
                     push = s.ras_push_req(
-                        _make_push_req(tid, tpc + _size_bytes(rec.inst_size))
+                        # §0.2(2): the return address is `key + 2` for BOTH sizes,
+                        # so no byte count is formed and the RAS cannot be handed an
+                        # address derived by a second rule.
+                        _make_push_req(tid, tkey + MIN_INST_SIZE)
                     )
                     if push is not None:
                         ras_ck = int(push.ras_push_bb_idx)
@@ -2622,7 +2641,14 @@ class BPredUnitV2CL(Component):
                         pred_target = _row_target_of(rec, req.window_base)
                 elif rec.is_indirect and not rec.is_return:
                     if s._cfg_ipred_enabled:
-                        lk2 = s.ipred_lookup_req(_make_ipred_req(tpc, tid))
+                        # ADR-0051's unification, ruled 2026-10-09: the iPred is indexed by
+                        # the SAME key as the BTB and the counters. Its index is
+                        # `((addr >> inst_shift) ^ ghr ^ path_hist)`, so the address it is
+                        # handed is the only place the two conventions could differ — and
+                        # they may not, because `correct_req` in §3.4 writes the tags this
+                        # lookup reads. A split would cost no correctness, only indirect
+                        # hits, which is why it is asserted here rather than measured.
+                        lk2 = s.ipred_lookup_req(_make_ipred_req(tkey, tid))
                         if lk2 is not None and lk2.iPred_lookup_hit:
                             ind_ck = int(lk2.iPred_lookup_bb_idx)
                             pred_target = int(lk2.iPred_lookup_target)
@@ -2739,7 +2765,6 @@ class BPredUnitV2CL(Component):
                         "ind_ck": ind_ck,
                         # ---- the FTQInsertReq-shaped emit payload ----
                         "start_pc": req.start_pc,
-                        "slot_size": _slot_sizes_of(req, count),
                         "is_branch": True,
                         "branch_taken": terminal_idx >= 0,
                         # 2A.4' T6: the provisional per-member direction vector
@@ -2864,7 +2889,10 @@ class BPredUnitV2CL(Component):
             bt = int(rec.br_type)
             return BTBUpdateReqV2(
                 valid=True,
-                pc=wbase + MIN_INST_SIZE * rec.offset,
+                # ADR-0051: a window record's slot address IS its key, so the fill
+                # converts nothing — running `last2byte_key` over this value would
+                # move every 32-bit record one slot out of the window it came from.
+                key=wbase + MIN_INST_SIZE * rec.offset,
                 target=rec.target,
                 tid=tid,
                 br_type=bt,
@@ -2872,7 +2900,6 @@ class BPredUnitV2CL(Component):
                 is_return=bool(rec.is_return),
                 is_indirect=bool(rec.is_indirect),
                 is_uncond=bool(rec.is_uncond),
-                inst_size=rec.inst_size,
             )
 
         def _fill_l1_from_l2(w):
@@ -2990,7 +3017,7 @@ class BPredUnitV2CL(Component):
                                 f"ret={int(rec.is_return)} "
                                 f"ind={int(rec.is_indirect)} "
                                 f"unc={int(rec.is_uncond)} "
-                                f"sz={rec.inst_size} || L2 win_count={l2w.count} "
+                                f"|| L2 win_count={l2w.count} "
                                 + (
                                     "no_way_at_L2_or_slot_absent"
                                     if peer is None
@@ -3031,10 +3058,9 @@ class BPredUnitV2CL(Component):
             configuration-independent.
 
             Key: §1.6.2's rule, computed here from the record's own slot
-            (`pc = wbase + 2*offset`, then `_last2byte_key`) — the identical
-            expression the accept leg used for its keys, so a member's key is the
-            same value in both tables and the bank/slot partition of §10/S21b
-            stays structural.
+            (`key = wbase + 2*offset`, BAC §0.2(1)) — the identical expression the
+            accept leg used for its keys, so a member's key is the same value in both
+            tables and the bank/slot partition of §10/S21b stays structural.
 
             2A.6 T7a: this ONE pass also FORMS the L2 triple, because the
             direction it reads per member is exactly what §3.9's compare consumes
@@ -3105,7 +3131,8 @@ class BPredUnitV2CL(Component):
             # means no provisional direction, and D6's rule under doubt is to write.
             # --- 2A.6 T7b B2b: the FILL LIST, built by the read that already happens.
             # One `(key, value)` pair per counter-owned member of THIS FT's range:
-            # `key` is the same `_last2byte_key` the accept leg indexes with and `value`
+            # `key` is the slot address — the same key the accept leg indexes with —
+            # and `value`
             # is cPred-L2's cell, so the BPU's retry installs L2's answer into exactly
             # the cell the re-issued predict will read. A forced-taken class contributes
             # no pair — it is not a counter question (§2.4, the same law that retired
@@ -3113,12 +3140,12 @@ class BPredUnitV2CL(Component):
             sat_dir = 0
             term_slot = -1
             term_rec = None
-            # ADR-0050 R10: the L2 stage's access is the WINDOW, issued once here.
-            # The slots are the window's own 2-byte addresses; a member's cell is
-            # selected below by slot position `(key - wbase) >> 1`, which lands on
-            # slot off for a 2-byte branch and off+1 for a 4-byte one — exactly the
-            # two slots `_last2byte_key` distinguishes, so no member can select a
-            # cell this read did not fetch.
+            # ADR-0050 R10 + ADR-0051: the L2 stage's access is the WINDOW, issued
+            # once here, and a member's cell is selected by the member's OWN slot.
+            # Because the slot IS the key (BAC §0.2(1)), the 16 granules this read
+            # fetches are exactly the 16 addresses the FT's members can name — the
+            # completeness R10 asserted could not hold while records sat on their
+            # start and keys did not.
             wkeys = [0] * s._cfg_ft_max_branches
             for i in range(s._cfg_ft_max_branches):
                 wkeys[i] = wbase + MIN_INST_SIZE * i
@@ -3153,16 +3180,26 @@ class BPredUnitV2CL(Component):
                     # stage actually issues.
                     l2_taken = 1
                 else:
-                    key = _last2byte_key(
-                        wbase + MIN_INST_SIZE * off, int(rec.inst_size)
-                    )
+                    key = wbase + MIN_INST_SIZE * off
                     # R10: a SELECTION from the window read above, not an access —
                     # the port was charged once for the whole window. `cpred_l2_reads`
                     # keeps its meaning as the directions this stage consumes, so the
                     # read-port truth lives in the array's own census (bank_reads),
                     # which is where §7.1 says it belongs.
-                    slot_pos = (key - wbase) >> 1
-                    counter = int(l2vals[slot_pos])
+                    #
+                    # ADR-0051 makes the selection index the record's OWN slot: the key
+                    # IS the slot address, so `(key - wbase) >> 1 == off` is an identity
+                    # and not an arithmetic step that can leave the window.  Asserted,
+                    # not assumed: before the ruling this expression reached 16 for a
+                    # 32-bit branch in slot 15, and that IndexError was #81.
+                    assert (key - wbase) >> 1 == off, (
+                        f"BPredUnitV2CL §0.2(1)/ADR-0051: the member at window slot "
+                        f"{off} keyed at 0x{key:x} selected slot {(key - wbase) >> 1} "
+                        "of a window — a record's key and its slot have diverged, "
+                        "which is the two-conventions-with-one-name failure ADR-0051 "
+                        "exists to forbid."
+                    )
+                    counter = int(l2vals[off])
                     s._next_cpred_l2_reads = s._next_cpred_l2_reads + 1
                     l2_taken = 1 if counter >= 2 else 0
                     # 2A.6 T7b B2b: the pair that a retry installs. Collected
@@ -3208,11 +3245,10 @@ class BPredUnitV2CL(Component):
                     inst_vals,
                     inst_n,
                 )
-            end_pc = (
-                wbase
-                + MIN_INST_SIZE * term_slot
-                + _size_bytes(term_rec.inst_size)
-            )
+            # §0.2(2): the terminal's exclusive end is `key + 2` for both sizes, and
+            # it is the SAME expression `_end_pc_of` forms at accept — which is what
+            # lets §3.9 compare the two triples without a second rule.
+            end_pc = wbase + MIN_INST_SIZE * (term_slot + 1)
             bt = _slot_type(term_rec)
             if _is_call_class(bt):
                 # step 4's first arm: a call terminal takes the BTB target (its
@@ -3652,7 +3688,6 @@ class BPredUnitV2CL(Component):
                 branch_taken=w["branch_taken"],
                 window_base=w["window_base"],
                 slots_valid=w["bmap"],
-                slot_size=w["slot_size"],
             )
             # The row effects go back to `up_process` as this call's RETURN
             # value, which the same pass hands to `_apply_predict_effects`
@@ -4247,7 +4282,7 @@ class BPredUnitV2CL(Component):
             size = int(ev.bc_resolve_inst_size)
             taken = bool(ev.bc_resolve_taken)
             bt = int(ev.bc_resolve_branch_type)
-            resident = _btb_resident(row, pc)
+            resident = _btb_resident(row, pc, size)
             # ADR-0049 §9 / ruling S6 as implemented: condition 5b's agreement test
             # is evaluated by `BTBv2CL._write_cell`, which is the only holder of the
             # record, so every taken resolve EMITS an install and the array keeps or
@@ -4277,14 +4312,14 @@ class BPredUnitV2CL(Component):
                 # ruling, why the row's single bit is sampled against that same
                 # provisional direction in BOTH provider tables rather than against
                 # each table's own.
-                ft_off = _member_ft_off(row, pc)
+                ft_off = _member_ft_off(row, pc, size)
                 skip = (
                     resident
                     and (not bool(ev.bc_resolve_mispredict))
                     and ((int(row.get("sat_bitmap", 0)) >> ft_off) & 1) == 1
                 )
                 _train_both_tables(
-                    _last2byte_key(pc, size),
+                    last2byte_key(pc, size),
                     taken,
                     row["ckpt_idx"],
                     skip,
@@ -4571,7 +4606,7 @@ class BPredUnitV2CL(Component):
                 # is history repair, not training.
 
                 # --- step 2: derive k_cnt and g' -------------------------
-                k_cnt = _kcnt_of(row, z_pc)
+                k_cnt = _kcnt_of(row, z_pc, z_size)
                 if k_cnt > 0:
                     s._next_k_cnt_nonzero = s._next_k_cnt_nonzero + 1
                 g_new = _gprime_of(row, int(h0), k_cnt, z_taken)
@@ -4648,7 +4683,11 @@ class BPredUnitV2CL(Component):
                     BranchType.CallIndirect
                 ):
                     push = s.ras_push_req(
-                        _make_push_req(tid, z_pc + _size_bytes(z_size))
+                        # §0.2(2) again: `key + 2`, one expression with the
+                        # predict leg's push instead of a second formula for it.
+                        _make_push_req(
+                            tid, last2byte_key(z_pc, z_size) + MIN_INST_SIZE
+                        )
                     )
                     if push is not None:
                         # The fresh checkpoint's index lands immediately after

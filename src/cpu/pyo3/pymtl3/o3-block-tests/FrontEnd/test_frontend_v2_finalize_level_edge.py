@@ -123,7 +123,6 @@ def accept_window(dut, window_base):
         offset=0,
         target=0x9000,
         br_type=int(BranchType.DirectCond),
-        inst_size=1,
     )
     return dut.bpu.predict_ft(
         BPUPredictFTReq(

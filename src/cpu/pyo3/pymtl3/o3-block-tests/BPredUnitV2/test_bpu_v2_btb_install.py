@@ -92,6 +92,20 @@ SQUASH_TYPE_CORRECTIVE = 1
 WBASE = 0x1000
 
 
+def key_slot(pc, inst_size=1, wbase=None):
+    """The window slot a branch at `pc` occupies: ADR-0051's placement, computed.
+
+    BAC §0.2(1): the record's slot is its LAST-2-BYTE key, so a 4-byte branch at
+    `pc` sits one slot above a 2-byte branch at the same `pc`, and a 4-byte branch
+    in the window's last slot sits in the NEXT window.  Fixtures here name branch
+    PCs (what a corrective really reports) and ask for the slot the law gives them,
+    rather than hard-coding a number that encodes the superseded placement.
+    """
+    if wbase is None:
+        wbase = pc - (pc % 32)
+    return (last2byte_key(pc, inst_size) - wbase) >> 1
+
+
 # ---------------------------------------------------------------------------
 # Helpers local to this file
 # ---------------------------------------------------------------------------
@@ -115,7 +129,7 @@ def install_req(
     `is_return` is derived from the class, `is_indirect` from the indirect
     classes, `is_uncond` from the class's own unconditional flag.
     """
-    from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2
+    from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2, last2byte_key
 
     indirect = is_indirect or int(br_type) in (
         int(BranchType.IndirectCond),
@@ -132,7 +146,6 @@ def install_req(
         is_return=is_return or int(br_type) == int(BranchType.Return),
         is_indirect=indirect,
         is_uncond=is_uncond or int(br_type) == int(BranchType.DirectUncond),
-        inst_size=inst_size,
     )
 
 
@@ -248,8 +261,11 @@ class TestL5BtbInstall:
             f"the corrective installed {len(recs)} BTB records, want exactly 1 "
             "(F-42: BPredUnitV2CL never calls btb_update_req)"
         )
-        assert recs[0].offset == 0, "the record must sit at the branch's slot"
-        assert slot_target_of(b, WBASE, 0) == 0x9000, (
+        assert recs[0].offset == key_slot(0x1000), (
+            "the record must sit at the branch's KEY slot (BAC §0.2(1)): a 4-byte "
+            "branch at 0x1000 keys at 0x1002, which is slot 1, not slot 0"
+        )
+        assert slot_target_of(b, WBASE, key_slot(0x1000)) == 0x9000, (
             "the installed record's resolved target is not the corrective's "
             "`bpu_squash_target`"
         )
@@ -269,20 +285,13 @@ class TestL5BtbInstall:
         assert (
             probe_btb_window(b, 0x1000) == []
         ), "the install landed in the wrong window (0x1000 instead of 0x1040)"
-        assert slot_target_of(b, 0x1040, 2) == 0xB000
+        assert slot_target_of(b, 0x1040, key_slot(0x1044, 1, 0x1040)) == 0xB000
 
-    def test_the_installed_inst_size_uses_the_one_bit_convention(self):
-        """§1.2: `inst_size` is 1 bit, 0 = 2B / 1 = 4B, ONE convention
-        everywhere.  A 4-byte branch installs with 1; a 2-byte with 0."""
-        b = make_bpu_v2()
-        r = one_member_bb(b, rec_offset=8)
-        correct(b, r.bb_idx, 0x1000, 0x9000, True, inst_size=1)
-        assert probe_btb_window(b, WBASE)[0].inst_size == 1
-
-        b2 = make_bpu_v2()
-        r2 = one_member_bb(b2, rec_offset=8)
-        correct(b2, r2.bb_idx, 0x1000, 0x9000, True, inst_size=0)
-        assert probe_btb_window(b2, WBASE)[0].inst_size == 0
+    # A test that lived here, `test_the_installed_inst_size_uses_the_one_bit_convention`,
+    # was DELETED by ADR-0051's WP1b ruling rather than rewritten: it pinned that the
+    # record's `inst_size` round-trips as 1 bit, and there is no record field to pin.
+    # The encoding itself is still normative (§1.2) and still round-trips — on the
+    # resolve and corrective messages, which are where a length now legitimately lives.
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +308,9 @@ class TestInstallIssuance:
     Two facts the old emission filter got wrong, both found by 2A.0:
 
       * `btb_resident()` is BITMAP residency — a property of the anchor row
+        (and after ADR-0051 it is asked with the branch's SIZE too: the bitmap's bit
+        position is the KEY slot, so a 2-byte branch at 0x1000 and a 4-byte one at
+        0x0FFE are the same record and nothing else distinguishes them)
         (`ft_wbase` + `ft_bitmap`), not of the array.  A row can call a branch
         resident while the array holds no such record (evicted, or never landed),
         and suppressing on that test lost the allocation outright: a branch the
@@ -311,7 +323,7 @@ class TestInstallIssuance:
     def test_a_resident_directcond_still_emits_an_install(self):
         b = make_bpu_v2()
         r = one_member_bb(b)  # the member IS pc 0x1000
-        assert b.btb_resident(row_of(b, r.bb_idx), 0x1000) is True
+        assert b.btb_resident(row_of(b, r.bb_idx), 0x1000, 0) is True
         assert probe_btb_window(b, WBASE) == [], (
             "precondition: the row calls the branch resident while the ARRAY "
             "holds nothing — the case the old filter could not distinguish"
@@ -329,7 +341,7 @@ class TestInstallIssuance:
     def test_a_nonresident_directcond_installs(self):
         b = make_bpu_v2()
         r = one_member_bb(b, rec_offset=8)  # member at 0x1010, not 0x1000
-        assert b.btb_resident(row_of(b, r.bb_idx), 0x1000) is False
+        assert b.btb_resident(row_of(b, r.bb_idx), 0x1000, 0) is False
         correct(b, r.bb_idx, 0x1000, 0x9000, True)
         assert len(probe_btb_window(b, WBASE)) == 1, (
             "a BTB-missed DirectCond must still install — that is the whole "
@@ -346,7 +358,7 @@ class TestInstallIssuance:
         r = one_member_bb(b)  # row's window is WBASE; bit 0 set
         other = WBASE + 0x20
         assert (
-            b.btb_resident(row_of(b, r.bb_idx), other) is False
+            b.btb_resident(row_of(b, r.bb_idx), other, 0) is False
         ), "a PC in another window is never resident in this row's ending FT"
         correct(b, r.bb_idx, other, 0xC000, True)
         assert (
@@ -360,7 +372,7 @@ class TestInstallIssuance:
         the only writer of the record's target."""
         b = make_bpu_v2()
         r = one_member_bb(b)
-        assert b.btb_resident(row_of(b, r.bb_idx), 0x1000) is True
+        assert b.btb_resident(row_of(b, r.bb_idx), 0x1000, 0) is True
         correct(
             b,
             r.bb_idx,
@@ -499,7 +511,7 @@ class TestInstallClassesAndSlots:
             recs[0].is_valid is True
         ), "a DirectUncond must claim a per-set target slot (A-4)"
         assert int(recs[0].slot) > 0, "pool index 0 is the reserved NULL slot"
-        assert slot_target_of(b, WBASE, 0) == 0x9000
+        assert slot_target_of(b, WBASE, key_slot(0x1000)) == 0x9000
 
     def test_a_return_consumes_no_target_slot(self):
         """A-4: `Return` rides record METADATA only (its target comes from the
@@ -518,7 +530,7 @@ class TestInstallClassesAndSlots:
         ), "a Return must NOT claim a per-set target slot (A-4)"
         assert int(recs[0].slot) == 0, "slot 0 is the reserved NULL slot"
         assert (
-            slot_target_of(b, WBASE, 0) == 0
+            slot_target_of(b, WBASE, key_slot(0x1000)) == 0
         ), "a Return's target is not stored in the pool"
 
     def test_an_indirect_consumes_no_target_slot(self):
@@ -557,7 +569,7 @@ class TestInstallClassesAndSlots:
         recs = probe_btb_window(b, WBASE)
         assert len(recs) == 1
         assert recs[0].is_valid is True
-        assert slot_target_of(b, WBASE, 0) == 0x9000
+        assert slot_target_of(b, WBASE, key_slot(0x1000)) == 0x9000
 
 
 # ---------------------------------------------------------------------------
@@ -600,7 +612,7 @@ class TestInstallPathGating:
             "(§3.5; double-training would also re-claim a pool slot every "
             "commit)"
         )
-        assert slot_target_of(b, WBASE, 0) == 0x9000, (
+        assert slot_target_of(b, WBASE, key_slot(0x1000)) == 0x9000, (
             "the corrective's target must survive the commit (nothing "
             "overwrote it)"
         )

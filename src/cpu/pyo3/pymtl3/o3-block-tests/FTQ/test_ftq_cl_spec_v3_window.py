@@ -1,7 +1,9 @@
 """FTQ v2 delta tests — combined-FT window fields (Layer 7).
 
 Spec: `docs/block_spec_cl/FTQ_Fetch_Decode_CL_v2_Delta_Spec.md` §1 (FTQ delta),
-§5.3 (F-30 clear/pop pairing), §5.5 (the TDD anchors this file implements).
+§5.5 (the TDD anchors this file implements).  Delta §5.3 (F-30, the
+`clear_head_history`/`pop_head` same-cycle pairing) is DELETED by ADR-0052 D13
+item 6 -- the pop is unconditional and needs no arming event.
 Plan: `docs/superpowers/plans/2026-09-20-plan-v2-tdd.md` §8 (L7).
 
 Every test here was watched fail (RED) for the expected reason before the
@@ -36,6 +38,7 @@ from o3.btb_v2_cl import (
     BTB_V2_TYPE_RETURN,
 )
 from o3.interfaces.bpu_btb_ifc_v2 import (
+    last2byte_key,
     BTBUpdateReqV2,
     BTBWindowReq,
 )
@@ -77,7 +80,8 @@ def install_type(
     dut.banks[dut.bank_of(pc)].update_req(
         BTBUpdateReqV2(
             valid=True,
-            pc=pc,
+            # ADR-0051: the array is addressed by the branch's LAST-2-BYTE key.
+            key=last2byte_key(pc, inst_size),
             target=target,
             tid=tid,
             br_type=int(br_type),
@@ -85,7 +89,6 @@ def install_type(
             is_return=is_return,
             is_indirect=is_indirect,
             is_uncond=is_uncond,
-            inst_size=inst_size,
         )
     )
 
@@ -157,7 +160,7 @@ class TestBrTypeEncodingIsTheLandedBranchType:
 
 
 # =====================================================================
-# 1 — window_base / slots_valid / slot_size round-trip into the head view
+# 1 — window_base / slots_valid round-trip into the head view
 # =====================================================================
 
 
@@ -165,19 +168,17 @@ class TestWindowFieldsRoundTrip:
     """Delta §1.1/§1.4: the three new entry fields ride the existing path.
 
     §1.4: "`bac_to_ftq` and the regular insert path copy `window_base`,
-    `slots_valid` and `slot_size` verbatim from `FTQInsertReq`; no derivation,
+    `slots_valid` verbatim from `FTQInsertReq`; no derivation,
     no filtering."
     """
 
-    def test_window_base_slots_valid_and_slot_size_round_trip(self):
+    def test_window_base_and_slots_valid_round_trip(self):
         """insert -> read_head preserves all three new fields verbatim."""
         ftq = make_ftq()
         start_pc = 0x1008
         wbase = align_down(start_pc)
         # member at window slot 2 (byte offset 4) and slot 5 (byte offset 10)
         slots_valid = (1 << 2) | (1 << 5)
-        # slot_size field i = 2 bits; mark slots 2 and 5 as 4-byte (1)
-        slot_size = (1 << (2 * 2)) | (1 << (2 * 5))
 
         ftq.insert(
             0,
@@ -187,7 +188,6 @@ class TestWindowFieldsRoundTrip:
                 ftq_end_pc=wbase + FT_SIZE,
                 ftq_window_base=wbase,
                 ftq_slots_valid=slots_valid,
-                ftq_slot_size=slot_size,
             ),
         )
         tick_commit(ftq)
@@ -197,7 +197,6 @@ class TestWindowFieldsRoundTrip:
         e = resp.head_entry
         assert e.window_base == wbase
         assert e.slots_valid == slots_valid
-        assert e.slot_size == slot_size
 
     def test_window_fields_default_to_zero_when_a_stale_caller_omits_them(self):
         """The three fields are plain entry fields, zeroed when not supplied.
@@ -211,7 +210,6 @@ class TestWindowFieldsRoundTrip:
         e = ftq.read_head(0).head_entry
         assert e.window_base == 0
         assert e.slots_valid == 0
-        assert e.slot_size == 0
         assert e.start_pc == 0x2000
 
 
@@ -244,7 +242,6 @@ class TestSlotsValidIsAbsolutelyIndexed:
                 ftq_end_pc=wbase + FT_SIZE,
                 ftq_window_base=wbase,
                 ftq_slots_valid=slots_valid,
-                ftq_slot_size=0x0,
             ),
         )
         tick_commit(ftq)
@@ -261,47 +258,12 @@ class TestSlotsValidIsAbsolutelyIndexed:
             assert (e.slots_valid >> slot) & 1 == 1, slot
         assert bin(e.slots_valid).count("1") == 3
 
-    def test_slot_size_is_indexed_by_the_same_absolute_slot(self):
-        """`slot_size` is an array of per-slot 2-bit fields (§1.1), absolute."""
-        ftq = make_ftq()
-        wbase = 0x5000
-        slots_valid = (1 << 9) | (1 << 11)
-        # slot 9 -> 2 bytes (0), slot 11 -> 4 bytes (1)
-        slot_size = 1 << (2 * 11)
-
-        ftq.insert(
-            0,
-            make_ftq_insert_req(
-                ftq_tid=0,
-                ftq_start_pc=wbase + 0x12,
-                ftq_end_pc=wbase + FT_SIZE,
-                ftq_window_base=wbase,
-                ftq_slots_valid=slots_valid,
-                ftq_slot_size=slot_size,
-            ),
-        )
-        tick_commit(ftq)
-
-        e = ftq.read_head(0).head_entry
-        assert (e.slot_size >> (2 * 9)) & 0b11 == 0
-        assert (e.slot_size >> (2 * 11)) & 0b11 == 1
-
-
-# =====================================================================
-# 3 — max density: all 16 slots valid
-# =====================================================================
-
-
-class TestMaxDensityWindow:
-    """Delta §5.5-1: the max-density case (all 16 slots valid)."""
-
     def test_all_sixteen_slots_valid_round_trips(self):
         """mask 0xFFFF survives insert -> head read, with a full size array."""
         ftq = make_ftq()
         wbase = 0x6000
         slots_valid = 0xFFFF
         # every field = 1 -> 4-byte instructions, 2 bits x 16 = 32 bits
-        slot_size = 0x55555555
 
         ftq.insert(
             0,
@@ -311,14 +273,12 @@ class TestMaxDensityWindow:
                 ftq_end_pc=wbase + FT_SIZE,
                 ftq_window_base=wbase,
                 ftq_slots_valid=slots_valid,
-                ftq_slot_size=slot_size,
             ),
         )
         tick_commit(ftq)
 
         e = ftq.read_head(0).head_entry
         assert e.slots_valid == 0xFFFF
-        assert e.slot_size == 0x55555555
         # 16 members at 2B granularity exactly tile the window.
         assert bin(e.slots_valid).count("1") == SLOTS
 
@@ -334,13 +294,11 @@ class TestMaxDensityWindow:
                 ftq_end_pc=wbase + FT_SIZE,
                 ftq_window_base=wbase,
                 ftq_slots_valid=0xFFFF,
-                ftq_slot_size=0x0,
             ),
         )
         tick_commit(ftq)
         e = ftq.read_head(0).head_entry
         assert e.slots_valid == 0xFFFF
-        assert e.slot_size == 0
 
 
 # =====================================================================
@@ -387,9 +345,8 @@ class TestNoBbIdxInheritance:
         tick_commit(ftq)
         assert ftq.read_head(0).head_entry.ft_bb_idx == 11
 
-        # Pop FT1 with the same-cycle clear (delta §5.3 pairing).
-        ftq.clear_head_history(0)
-        assert ftq.pop_head(make_pop_head_req(tid=0)).success is True
+        # Pop FT1 -- unconditional since ADR-0052 D13, no arming event needed.
+        ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)
 
         ftq.insert(
@@ -422,7 +379,6 @@ class TestNoBbIdxInheritance:
             ),
         )
         tick_commit(ftq)
-        ftq.clear_head_history(0)
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)
 
@@ -444,7 +400,6 @@ class TestNoBbIdxInheritance:
             )
         )
         tick_commit(ftq)
-        ftq.clear_head_history(0)
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)
 
@@ -509,8 +464,7 @@ class TestDuplicateBbIdxIsLegal:
         # The landed 1-cycle SRAM read bubble sits between the pop and the new
         # head register value (FTQ §2.3.1) -- unchanged v1 behaviour, so the
         # read waits for it rather than assuming a head on the pop cycle.
-        ftq.clear_head_history(0)
-        assert ftq.pop_head(make_pop_head_req(tid=0)).success is True
+        ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq, 2)
 
         assert ftq.size(0) == 1
@@ -562,7 +516,6 @@ class TestDuplicateBbIdxIsLegal:
                 ftq_end_pc=wbase + 16,
                 ftq_window_base=wbase,
                 ftq_slots_valid=0x8421,
-                ftq_slot_size=0x555,
             ),
         )
         tick_commit(ftq)
@@ -575,13 +528,11 @@ class TestDuplicateBbIdxIsLegal:
                 ftq_is_branch=True,
                 ftq_window_base=wbase,
                 ftq_slots_valid=0xFFFF,
-                ftq_slot_size=0x0,
             ),
         )
         tick_commit(ftq)
 
-        ftq.clear_head_history(0)
-        assert ftq.pop_head(make_pop_head_req(tid=0)).success is True
+        ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq, 2)
 
         e = ftq.read_head(0).head_entry
@@ -589,24 +540,25 @@ class TestDuplicateBbIdxIsLegal:
         assert e.start_pc == wbase + 16
         assert e.window_base == wbase
         assert e.slots_valid == 0xFFFF
-        assert e.slot_size == 0x0
 
 
 # =====================================================================
-# 6 — F-30: the clear/pop pairing is a protocol obligation
+# 6 — the pop is unconditional and leaves no readable head
+#     (was: F-30 clear/pop pairing, deleted by ADR-0052 D13 item 6)
 # =====================================================================
 
 
-class TestClearHeadHistoryPopPairing:
-    """Delta §5.3 (F-30): a `clear_head_history` pending without a same-cycle
-    `pop_head` pending is a **protocol violation**, not a no-op.
+class TestPopRemovesTheHead:
+    """ADR-0052 D13 item 6: the `clear_head_history`/`bpu_history_valid` protocol
+    is deleted, so a `pop_head` needs no same-cycle arming event at all.
 
-    Consumer-side guarantee: a cleared-and-popped FT never yields a
-    `head_valid ∧ bb_idx == 0` read.
+    What survives of the old §5.3 (F-30) class is the consumer-side guarantee,
+    now derived from a plain unconditional pop: a popped FT never stays
+    readable, and no head read ever yields `head_valid ∧ bb_idx == 0`.
     """
 
-    def test_a_cleared_and_popped_ft_is_not_readable(self):
-        """After the same-cycle clear+pop pair the head is gone, not `bb_idx=0`."""
+    def test_a_popped_ft_is_not_readable(self):
+        """After an unconditional pop the head is gone, not `bb_idx=0`."""
         ftq = make_ftq()
         ftq.insert(
             0,
@@ -620,43 +572,23 @@ class TestClearHeadHistoryPopPairing:
         tick_commit(ftq)
         assert ftq.read_head(0).head_entry.ft_bb_idx == 55
 
-        # The pairing Fetch uses on every correctly-predicted pop (§5.3):
-        ftq.clear_head_history(0)
-        resp = ftq.pop_head(make_pop_head_req(tid=0))
-        assert resp.success is True
+        # The pop Fetch issues on every correctly-predicted target: nothing to
+        # arm it with (D13), and no response to read.
+        assert ftq.pop_head(make_pop_head_req(tid=0)) is None
         tick_commit(ftq)
 
         head = ftq.read_head(0)
         assert head.head_valid is False, (
-            "a cleared-and-popped FT must not remain readable"
+            "a popped FT must not remain readable"
         )
         assert not (head.head_valid and head.head_entry.ft_bb_idx == 0), (
-            "F-30: the consumer must never see head_valid with bb_idx == 0"
+            "the consumer must never see head_valid with bb_idx == 0"
         )
         assert ftq.size(0) == 0
 
-    def test_a_clear_without_a_same_cycle_pop_is_a_protocol_violation(self):
-        """The R15 assert-no-fallback posture: the unpaired clear must fail.
-
-        Silently applying it would leave an entry readable with `bb_idx = 0`
-        (§5.3), which Fetch would stamp onto every instruction of that FT and
-        commit-walk training would then target row 0.
-        """
-        ftq = make_ftq()
-        ftq.insert(
-            0,
-            make_ftq_insert_req(
-                ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=55
-            ),
-        )
-        tick_commit(ftq)
-
-        ftq.clear_head_history(0)  # NO pop_head in this cycle
-        with pytest.raises(AssertionError):
-            tick_commit(ftq)
-
-    def test_clear_and_pop_may_pair_with_an_insert_in_the_same_cycle(self):
-        """The pairing is on the two pending flags, not on a quiet cycle."""
+    def test_a_pop_may_pair_with_an_insert_in_the_same_cycle(self):
+        """A pop and an insert in the same cycle are both legal, on the two
+        pending flags, not on a quiet cycle."""
         ftq = make_ftq()
         ftq.insert(
             0,
@@ -666,8 +598,7 @@ class TestClearHeadHistoryPopPairing:
         )
         tick_commit(ftq)
 
-        ftq.clear_head_history(0)
-        assert ftq.pop_head(make_pop_head_req(tid=0)).success is True
+        ftq.pop_head(make_pop_head_req(tid=0))
         ftq.insert(
             0,
             make_ftq_insert_req(
@@ -711,7 +642,6 @@ class TestAllNotTakenEdgeFt:
                 ftq_branch_taken=False,
                 ftq_window_base=wbase,
                 ftq_slots_valid=0x0005,
-                ftq_slot_size=0x0,
                 ftq_bb_idx=77,
             ),
         )
@@ -800,7 +730,6 @@ class TestGetOldestBpuAnchorMechanism:
         tick_commit(ftq)
         first = ftq.get_oldest_bpu_anchor(0)
 
-        ftq.clear_head_history(0)
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)
         ftq.insert(

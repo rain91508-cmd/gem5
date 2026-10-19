@@ -83,7 +83,6 @@ def _insert_fields(req):
         req.ftq_bb_idx,
         req.ftq_window_base,
         req.ftq_slots_valid,
-        req.ftq_slot_size,
     )
 
 
@@ -100,17 +99,15 @@ def _record_fields(rec):
         rec.bb_idx,
         rec.window_base,
         rec.slots_valid,
-        rec.slot_size,
     )
 
 
-def cond_at(offset, target=0x9000, inst_size=1):
+def cond_at(offset, target=0x9000):
     """One DirectCond member at an ABSOLUTE window slot."""
     return mk_rec(
         offset,
         target=target,
         br_type=int(BranchType.DirectCond),
-        inst_size=inst_size,
     )
 
 
@@ -121,7 +118,6 @@ def uncond_at(offset, target):
         offset,
         target=target,
         br_type=int(BranchType.DirectUncond),
-        inst_size=1,
     )
 
 
@@ -275,7 +271,7 @@ class TestBACV2FinalizeConsume:
         assert first.ftq_is_branch is False
         assert first.ftq_branch_taken is False
         assert first.ftq_pred_target == 0  # §7 A-3 sentinel
-        assert first.ftq_slots_valid == 0 and first.ftq_slot_size == 0
+        assert first.ftq_slots_valid == 0
         assert first.ftq_end_pc == first.ftq_window_base + 32
         assert first.ftq_bb_idx >= 0, "the first FT of a BB allocates its row"
         # The next window of the SAME BB reuses that row (§3.9's allocate line).

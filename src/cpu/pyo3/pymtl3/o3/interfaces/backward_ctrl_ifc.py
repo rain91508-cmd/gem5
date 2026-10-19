@@ -32,13 +32,6 @@ class CommitInfo:
     interruptPending: bool = False
     clearInterrupt: bool = False
     trapPending: bool = False
-    # ADR 0011: store-to-fetch coherence.  Set by Commit when the retiring
-    # instruction was a store; Fetch invalidates its per-thread fetch/merge
-    # buffers and issues an I-Cache flush so the next fetch re-reads memory
-    # (self-modifying-code eventuality).  fence.i is not gated here — its
-    # serialize-after already triggers a squash-after that invalidates the
-    # fetch buffers via do_squash().
-    icacheFlush: bool = False
     # ADR-0048 §1.7: the branch RESOLVE event — one per resolved branch, correct
     # included, and the ONLY predictor-training trigger in v2.  Born in Commit
     # (which joins the ROB by direct rob_idx index), consumed by BAC's resolve
@@ -61,7 +54,6 @@ class CommitInfo:
             "interruptPending": bool(self.interruptPending),
             "clearInterrupt": bool(self.clearInterrupt),
             "trapPending": bool(self.trapPending),
-            "icacheFlush": bool(self.icacheFlush),
             "resolve": (
                 self.resolve.to_dict() if self.resolve is not None else None
             ),
@@ -82,7 +74,6 @@ class CommitInfo:
             interruptPending=d.get("interruptPending", False),
             clearInterrupt=d.get("clearInterrupt", False),
             trapPending=d.get("trapPending", False),
-            icacheFlush=d.get("icacheFlush", False),
             resolve=(
                 BranchResolve.from_dict(rv) if rv is not None else None
             ),

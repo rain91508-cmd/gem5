@@ -172,6 +172,130 @@ REGISTRY = {
         "owner": "fetch_cl",
         "desc": "total fetch resteer requests sent to BAC",
     },
+    "pair_pop_releases": {
+        "label": "FTQ/buffer pair pops",
+        "owner": "fetch_cl",
+        "desc": "fetch targets released together with their prefetch-buffer entry (ADR-0052 D9.3)",
+    },
+    "pair_pop_stale_release": {
+        "label": "releases with no entry to pair (want 0)",
+        "owner": "fetch_cl",
+        "desc": "the walk released an FTQ head that no prefetch entry named, so the pair pop freed nothing; a broken FTQ<->PDB 1:1 (ADR-0052 D9.3/D11). Closed by D11: it was a release taken against a cached head the same cycle's squash had already destroyed",
+    },
+    "stage_unstamped": {
+        "label": "valid stages with no FT stamp",
+        "owner": "fetch_cl",
+        "desc": "must be 0: a stage is usable by the identity of the target its bytes were fetched for (ADR-0052 D9.3c), and an unstamped valid stage would bypass that gate",
+    },
+    "pair_pop_undelivered": {
+        "label": "releases against an entry with no response (want 0)",
+        "owner": "fetch_cl",
+        "desc": "the pair pop found the chain head still Allocated (or Discarded, which is a chain defect) and took nothing: the release is owed and retried. A non-zero count is legal only at a site that ran past a target it never assembled; every site that emitted bytes from the head asserts instead (ADR-0052 D9.4)",
+    },
+    "straddle_emitted": {
+        "label": "straddles completed in the predecessor's cycle",
+        "owner": "fetch_cl",
+        "desc": "instructions whose last-2-byte key is the successor's slot 0, assembled from AB1 while AB0's target was still the queue head (ADR-0052 D9.4); 0 on a program means the straddle path is untested there",
+    },
+    "straddle_waited": {
+        "label": "straddles that waited on the successor's bytes",
+        "owner": "fetch_cl",
+        "desc": "the successor's first granule was not in AB1, so the walk stopped the target instead of guessing an attribution (ADR-0052 D9.4); the design's honest cost, expected to be rare",
+    },
+    "pair_pop_mismatch": {
+        "label": "pair-pop name mismatches",
+        "owner": "fetch_cl",
+        "desc": "releases whose FIFO head entry was not the released target — the positional pairing broken; required to be 0 in both configurations",
+    },
+    # --- ADR-0052 D15: the 1:1 FTQ <-> prefetch buffer <-> assemble stage law ---
+    # Three residuals, each evaluated by the block that owns both of its terms, so
+    # the pairing is a number a gate can require to be 0 instead of a stream
+    # comparison read backwards from a hang.
+    "ftq_inserts": {
+        "label": "fetch targets the queue accepted",
+        "owner": "ftq_cl",
+        "desc": "every insert that reached the SM's push_back, both the BAC-facing and the bac_to_ftq site (ADR-0052 D15)",
+    },
+    "ftq_pops": {
+        "label": "queue pops applied",
+        "owner": "ftq_cl",
+        "desc": "positional pops that found a head and freed it — the only one being an assemble stage's fill (ADR-0052 D13 ruling 3, D14 rule 3)",
+    },
+    "ftq_pops_suppressed": {
+        "label": "pops skipped by a same-cycle squash",
+        "owner": "ftq_cl",
+        "desc": "a fill raised the pop and this cycle's clear already destroyed the entry, so the pop had nothing to pop: the law's one legal difference from one-pop-per-fill (ADR-0052 D15)",
+    },
+    "ftq_pops_dropped": {
+        "label": "pops applied to a headless queue (want 0)",
+        "owner": "ftq_cl",
+        "desc": "a pop that passed the squash gate and still found no SM head: the queue lost an entry between the raise's assert and the apply, so a fill's claim freed nothing (ADR-0052 D15)",
+    },
+    "ftq_cleared": {
+        "label": "entries destroyed while still queued",
+        "owner": "ftq_cl",
+        "desc": "what each squash/reset clear destroyed, counted from the queue length it zeroes, so the residual stays 0 across a squash instead of going negative (ADR-0052 D15)",
+    },
+    "ftq_live": {
+        "label": "entries still queued",
+        "owner": "ftq_cl",
+        "desc": "the registered queue length summed over threads — the residual's fourth term, committed in the same update as the counters",
+    },
+    "ftq_pairing_residual": {
+        "label": "inserts - pops - cleared - live (want 0)",
+        "owner": "ftq_cl",
+        "desc": "an entry that vanished without being popped or cleared moves it up; a pop past empty moves it down. The per-cycle form of 'every fetch target the queue accepted leaves the queue exactly once' (ADR-0052 D15)",
+    },
+    "pdb_allocs": {
+        "label": "prefetch-buffer claims opened",
+        "owner": "fetch_cl",
+        "desc": "_icache_buf_allocate grants, the only place a fetch target's claim begins (ADR-0052 D15)",
+    },
+    "ab_fills": {
+        "label": "assemble-stage fills",
+        "owner": "fetch_cl",
+        "desc": "fills that took the FIFO head, freed it and raised its pop — one per fetch target and the queue's only pop source (ADR-0052 D13 ruling 3, D14 rule 3, D15)",
+    },
+    "pdb_discarded": {
+        "label": "claims destroyed before any fill",
+        "owner": "fetch_cl",
+        "desc": "entries a ledger clear removed while still claimed; they never become stages, so the residual needs them as its own term (ADR-0052 D15)",
+    },
+    "pdb_live": {
+        "label": "claims neither staged nor destroyed",
+        "owner": "fetch_cl",
+        "desc": "the registered chain length: in-flight transactions and delivered-but-unstaged targets, both of which are live claims",
+    },
+    "peek_consumes": {
+        "label": "FTQ cursor consumptions",
+        "owner": "fetch_cl",
+        "desc": "pt_ftq_peek_advance raises, which D15's handshake law permits only together with an allocation — so this equaling pdb_allocs is 'no queue entry passed over, none asked for twice'",
+    },
+    "icache_requests": {
+        "label": "I-cache window requests raised",
+        "owner": "fetch_cl",
+        "desc": "the foundation law stated on the port side: one request per fetch target the queue presented (ADR-0052 D15; the user's 'prefetch keeps icache request 1:1 to the FTQ entries')",
+    },
+    "pdb_pairing_residual": {
+        "label": "allocs - fills - discarded - live (want 0)",
+        "owner": "fetch_cl",
+        "desc": "every claim ends as a fill or as a discard; anything else is a leak or a double stage (ADR-0052 D15)",
+    },
+    "pc_below_stage": {
+        "label": "cycles the PC sat below AB0's target (want 0)",
+        "owner": "fetch_cl",
+        "desc": "ADR-0052 D14's act-less row: `AB0` valid and unused, the assembly PC below its `start_pc`. The case table gives it no act, so the cycle stalls; a nonzero count is a stall that some later fill rescued, a persisting one is the deadlock `median` showed. Required to be 0 for the two-slot protocol to have no unreachable state."
+    },
+    "fill_pop_residual": {
+        "label": "fills - pops - suppressed - dropped (want 0)",
+        "owner": "frontend_cl",
+        "desc": "the fill is the only pop, so the fetch side's fills and the queue side's pops are one act seen from two children; only their parent can compare them (ADR-0052 D15)",
+    },
+    "pop_name_mismatch": {
+        "label": "fill name vs queue head disagreements",
+        "owner": "ftq_cl",
+        "desc": "reported, never gated: a fetch target's two endpoints are not identities, so a re-formed target legitimately names a different end_pc while the ORDER still holds (ADR-0052 D13)",
+    },
     "load_committed": {
         "label": "loads executed",
         "owner": "commit_cl",

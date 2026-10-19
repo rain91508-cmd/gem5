@@ -53,10 +53,16 @@ table is part of this spec by inclusion.
   the corrected branch's own lookup image.
 - **k_cnt (derived, not carried)** — a corrective's advance input is computed
   at use from the BB row's bitmap (§2.1):
-  `ft_off = (pc − row.ft_wbase) >> 1`, guarded to 0 when
-  `align_down(pc, FT_SIZE) ≠ row.ft_wbase`; then
+  `key = _last2byte_key(pc, inst_size)` then `ft_off = (key − row.ft_wbase) >> 1`,
+  guarded to 0 when `align_down(key, FT_SIZE) ≠ row.ft_wbase`; then
   `k_cnt = popcount(row.ft_bitmap[0 : ft_off])`, 5 bits at the default cap of
-  16. No `k_cnt` field exists on any port.
+  16. No `k_cnt` field exists on any port. **The derivation is on the key because
+  that is the bitmap's bit position (BAC §0.2(1))**; a start-derived `ft_off` is
+  one slot low for every 32-bit member, and for the member that straddles into
+  this window the start's guard fires and returns 0 — the correct value, reached by
+  discarding the index rather than by computing it, and correct only because such a
+  branch is its BB's only member (§0.2(8)). Deriving from the key makes the
+  agreement structural instead of lucky.
 - **I2 (rate)** ≤1 allocation (row+ckpt) per cycle.
 - **I3 (advance)** `_ghr` advances exactly once per resolved conditional in
   program order: ending FT issues k ordered 1-bit pushes at N, **committed at
@@ -97,7 +103,7 @@ Widths: `AddrWidth`, `ThreadIdWidth`, `BBRowIdxWidth = log2(BBRowDepth)`,
 | `start_pc` | AddrWidth | FT start (may be unaligned) |
 | `window_base` | AddrWidth | `align_down(start_pc, FT_SIZE)` |
 | `count` | 5 | Members 0..cap; `records` beyond `count` ignored. `count=0` = branch-less FT (still allocates/returns the BB row). `cap = cfg_ft_max_branches = 16`, so `count ≤ 16` always |
-| `records[16]` | `BTBWindowRecord` (§1.6.1) | BAC-filtered (≥ `start_pc`), capped slice. **FT-relative order 0..count−1**; each record's `offset` is the **absolute** window slot (BAC §1.1) and is what the row bitmap keys on |
+| `records[16]` | `BTBWindowRecord` (§1.6.1) | BAC-filtered (`l2b` ≥ `start_pc`, BAC §0.2(5)), capped slice. **FT-relative order 0..count−1**; each record's `offset` is the **absolute** last-2-byte window slot (BAC §0.2(1)) and is what the row bitmap keys on |
 
 **Response `BPUPredictFTResp`:**
 
@@ -118,10 +124,10 @@ FT per cycle; call-order with `btb_window_req` (§1.2) is fixed by BAC §3.3
 
 | Signal | Width | Direction | Description |
 |---|---|---|---|
-| `req.start_pc`, `req.tid` | AddrWidth, ThreadId | → | Aligned window of `start_pc` is read |
+| `req.start_pc`, `req.tid` | AddrWidth, ThreadId | → | Aligned window of `start_pc` is read — **the window is a key range**: the 16 last-2-byte granules at `[window_base, window_base + FT_SIZE)`, which is exactly the member set of the FT that starts here (BAC §0.2(5)) |
 | `resp.window_base` | AddrWidth | ← | `align_down(start_pc, FT_SIZE)` |
-| `resp.records[16]` | `BTBWindowRecord` | ← | `{valid, offset(4b), target(AddrWidth, slot-resolved), br_type(3b), is_call, is_return, is_indirect, is_uncond, inst_size(1b)}` — **`offset` is the branch's window slot. BAC §0.2 rules it MUST become the LAST-2-BYTE slot (`l2b = window_base + 2*offset`, branch start = `l2b - (sz - 2)`); ; the install address, this key and Fetch's slot must move to the last-2-byte
-  convention **together** (§0.2's atomic migration)**; raw, unfiltered. **`inst_size` encoding (normative, one convention everywhere):** **1 bit — `0` = 2 bytes (16-bit/RVC), `1` = 4 bytes (32-bit)**. **This is the ONLY convention in the v2 model** — `_last2byte_key` and every key/hash/index path consume the enum directly, and the raw-byte-size alternative is **removed**, so a size can no longer be silently reinterpreted at a boundary. Convert to bytes only for address arithmetic (`pc + size`), through one helper. Encoding matches the field the BTB stores; the earlier `2b: bytes` declaration was unimplementable — 4 does not fit in 2 bits. |
+| `resp.records[16]` | `BTBWindowRecord` | ← | `{valid, offset(4b), target(AddrWidth, slot-resolved), br_type(3b), is_call, is_return, is_indirect, is_uncond, inst_size(1b)}` — **`offset` is the branch's LAST-2-BYTE window slot** (BAC §0.2(1)): `l2b = window_base + 2*offset`, and the branch's start is `l2b − (sz − 2)` — a value BAC never uses and the BPU derives only to name an instruction to Fetch/Decode. The install address, this slot and Fetch's attach index are the same convention: **one slot space, no pair of addresses to keep in step.** A record whose `l2b` is the first granule of this window is a branch whose *start* was fetched by the previous FT (§0.2(6))
+  — raw, unfiltered. **`inst_size` encoding (normative, one convention everywhere):** **1 bit — `0` = 2 bytes (16-bit/RVC), `1` = 4 bytes (32-bit)**. **This is the ONLY convention in the v2 model** — every key/hash/index path consumes the enum directly, and the raw-byte-size alternative is **removed**, so a size can no longer be silently reinterpreted at a boundary. Convert to bytes only where an address needs a length, through one helper. **Under BAC §0.2(2) the FT end is `l2b + 2` for both sizes, so `inst_size` has no consumer in range arithmetic**; what still reads it is the resolve leg, which arrives with a start address and needs the key. Encoding matches the field the BTB stores; the earlier `2b: bytes` declaration was unimplementable — 4 does not fit in 2 bits. |
 | `resp.count` | 5 | ← | Valid records |
 
 One MRU update per call; `rdy()` = MRU pending free (structurally always,
@@ -134,16 +140,17 @@ One MRU update per call; `rdy()` = MRU pending free (structurally always,
 | `valid`, `tid` | 1, Tw | Event |
 | `bb_idx` | BBRowIdxWidth | Retiring inst's BB row |
 | `train_member` | 1 | **commit train-mode only**: this retiring inst is a cpred member of its BB row. Absent ⇒ squash mode |
-| `pc, inst_size` | AddrWidth, 1b | Member identification: the BPU derives `ft_off` from `pc`
-and the row's `ft_wbase`, and the counter key from `_last2byte_key(pc, inst_size)` |
+| `pc, inst_size` | AddrWidth, 1b | Member identification. **This is the domain edge**: commit names an instruction by its start, and the BPU's one job here is to convert it — `key = _last2byte_key(pc, inst_size)` (BAC §0.2). `ft_off` is then derived from **that key** and the row's `ft_wbase`, never from `pc`: a start-derived `ft_off` is one slot low for every 32-bit branch and silently wrong for a branch that straddles its window (§0.2(6)), where the row's base and the start's window differ by exactly one |
 | `train_taken` | 1 | The member's **ACTUAL** resolved direction (NOT the predicted one) — this is the counter's training target, matching what the resolver observed |
 
 **Member event sourcing.** BAC fires `update_req` once per retiring
 instruction (commit retires 1/cycle in the CL model, `rob_retire_count = 1`),
 carrying that instruction's `bb_idx` and `pc`/`inst_size`/`pred`. The BPU
 decides "is this a member" from the row itself —
-`row.ft_bitmap[(ev.pc − row.ft_wbase) >> 1]` — so **no per-instruction member
-flag exists and no Commit-side change is needed** to identify members.
+`row.ft_bitmap[(l2b(ev.pc, ev.inst_size) − row.ft_wbase) >> 1]` — so **no per-instruction member
+flag exists and no Commit-side change is needed** to identify members. The test is on the key
+because that is the bitmap's bit position; the same event's `pc` is kept for naming the
+instruction outward.
 
 **Exactly one counter update per occurrence is enforced by EVENT DISJOINTNESS,
 not by a flag and not by a mode** (ADR-0048 R2). `resolve_req` (§1.7/§3.8) is
@@ -213,8 +220,17 @@ existence-only checks are explicitly NOT an implementation of it (§0's
 
 #### 1.6.1 BTB_v2 — §3.6 owns storage; ports:
 `window_req/resp` (§1.2); `btb_update_req` per-branch install
-`{pc, target, tid, br_type, is_call, is_return, is_indirect, is_uncond,
+`{key, target, tid, br_type, is_call, is_return, is_indirect, is_uncond,
 inst_size}` — ≤8/cycle pending, coalesced per window; `btb_flush`
+**The first field is `key`, and ADR-0051 is why it is not `pc`**: the array is
+addressed by the branch's last-2-byte granule (BAC §0.2(1)), so the row is
+`align_down(key)` and the slot is `(key − align_down(key)) >> 1`, both from the one
+value the request carries.  A producer holding a START converts once at the edge —
+the resolve leg through `last2byte_key(pc, inst_size)`, the L2 fill not at all, since
+its record's slot address already IS the key.  Renaming rather than re-documenting is
+deliberate: a field called `pc` holding a key is how two conventions survive under one
+name, and the array's out-of-slot case used to `return 0` (a silently lost record)
+where it is now an assertion.
 (invalidate-all; called from reset/SMC path as v1).
 
 **Every one of these ports belongs to a BANK, not to the array** (ADR-0050 D1, §7.1's
@@ -234,9 +250,9 @@ reason: the buffer is the bank's.
 
 | Port | Signature | Semantics |
 |---|---|---|
-| `batch_lookup_req` | `{keys[16], count} → {taken_mask[16], sat_mask[16]}` | **Pure read** of counters at `(index(key_i, _ghr))`; zero SM touches; no `_next_*` writes (occupancy-unchanged is a §6 test). `sat_mask` bit i = "member i's counter is STRICTLY saturated in the direction `taken_mask` bit i predicts" — `3` for taken, `0` for not-taken, and deliberately NOT `2`/`1` (ADR-0050 D4/R4: the 2→3 step is what buys the hysteresis bit its whole function, so counting it as saturated would collapse the filter into train-on-mispredict-only). It is a wider decode of the word the direction test already reads, which is the reason it costs no access. Replaces v1 fused `lookup_req` (alloc removed). `index()` is normative — see the index rule below | **ADR-0050 R10: the read is the WINDOW, not the member list.** `batch_lookup_req` carries `window_keys[16] / window_count` alongside `keys / count`: the BTB and cPred are read in parallel, so which slots hold branches is not known when the counter read is issued — the hardware reads every 2-byte slot in the window range and the consumer selects afterwards. `window_count = 0` means the member-counted access (what §1.6.2 described before R10 and what every pre-R10 measurement used). The window fields change **no answer**: `taken_mask` / `sat_mask` are keyed by batch position over `keys` exactly as before, so a slot the BTB did not name cannot influence a prediction. The keys are supplied by the requester because the last-2-byte rule is this section's, not the array's. **ADR-0050 D3/R1 adds a second, different qualification: what a read READS is no longer just the array.** Every counter read in this table — `batch_lookup_req`, `counter_at` and `window_at` alike — is an array read WITH A BUFFER MERGE: the bank's train buffer is consulted on the exact `(bank, index)` of the cell and, if it holds an occurrence for that cell, its composed value is what the read returns. So the claim above is about *which cells a window names*, not about *what value each cell has*: since D3 a prediction can legitimately depend on a training write that has not reached the table. A reader who took "pure read of counters" as "read of committed state" would find an answer that is not reproducible from the array alone — which is precisely why this sentence is normative and not a comment in the implementation.
+| `batch_lookup_req` | `{keys[16], count} → {taken_mask[16], sat_mask[16]}` | **Pure read** of counters at `(index(key_i, _ghr))`; zero SM touches; no `_next_*` writes (occupancy-unchanged is a §6 test). `sat_mask` bit i = "member i's counter is STRICTLY saturated in the direction `taken_mask` bit i predicts" — `3` for taken, `0` for not-taken, and deliberately NOT `2`/`1` (ADR-0050 D4/R4: the 2→3 step is what buys the hysteresis bit its whole function, so counting it as saturated would collapse the filter into train-on-mispredict-only). It is a wider decode of the word the direction test already reads, which is the reason it costs no access. Replaces v1 fused `lookup_req` (alloc removed). `index()` is normative — see the index rule below | **ADR-0050 R10: the read is the WINDOW, not the member list.** `batch_lookup_req` carries `window_keys[16] / window_count` alongside `keys / count`: the BTB and cPred are read in parallel, so which slots hold branches is not known when the counter read is issued — the hardware reads every 2-byte granule in the window's **key range** and the consumer selects afterwards. **The key range and the row's 16 slots are the same 16 granules** (BAC §0.2(1)/(5)) — which is what makes one read complete for every member of the FT, including a 32-bit branch whose first two bytes were fetched by the previous FT (§0.2(6)): there is no wider read and no per-member exception. `window_count = 0` means the member-counted access (what §1.6.2 described before R10 and what every pre-R10 measurement used). The window fields change **no answer**: `taken_mask` / `sat_mask` are keyed by batch position over `keys` exactly as before, so a slot the BTB did not name cannot influence a prediction. The keys are supplied by the requester because the last-2-byte rule is this section's, not the array's. **ADR-0050 D3/R1 adds a second, different qualification: what a read READS is no longer just the array.** Every counter read in this table — `batch_lookup_req`, `counter_at` and `window_at` alike — is an array read WITH A BUFFER MERGE: the bank's train buffer is consulted on the exact `(bank, index)` of the cell and, if it holds an occurrence for that cell, its composed value is what the read returns. So the claim above is about *which cells a window names*, not about *what value each cell has*: since D3 a prediction can legitimately depend on a training write that has not reached the table. A reader who took "pure read of counters" as "read of committed state" would find an answer that is not reproducible from the array alone — which is precisely why this sentence is normative and not a comment in the implementation.
 | `update_hist_req` | `{taken_bit}` ×k ordered | Buffered into the existing pending array; applied in issue order by `up_process` (1 bit each, program order = records order) |
-| `train_req` | `{key, taken, ckpt_idx}` | Per-event counter training; image = ckpt at `ckpt_idx` (I1). A train is a counter write and nothing else (§3.8, ADR-0048): no mode routing, no squash flag, no corrective arm. **ADR-0050 D3: a write is not a landing.** On a shared-port bank the request occupies two port-cycles — a read of the cell it updates (R9) and then the write — and read-first gives both to the prediction whenever the bank is predicting, so the occurrence is retained in that bank's buffer until it can be served. Nothing about the request changes: what changes is that satisfying it may take up to `cpred_train_buf_depth` cycles, and until then the value a reader sees is the merged one, not the array's. **What it may yield to is named, not inferred (2A.6 T7d):** on a `1RW` bank the request yields to a prediction *and* to a §3.9 fill, and on a `2R1W` bank it yields **only to a fill** — the class has two read ports, so a prediction can never starve it, but it has one write port and the repair owns that. A train that yields to a fill on the same cell does not yield at all: the two compose into the fill's single write (§7.1's counter-fill row, ADR-0050 D3.5). **The write may be withheld before the request is issued** — ADR-0050 D6 decides at the resolve from the row's `sat_bitmap`, so a table is never addressed for an event whose cells are all already saturated in the direction the resolve agrees with; the request therefore carries no filter field, because a field the table had to see would mean the table had already been read. **The key is `_last2byte_key(pc, inst_size)` with `pc = row.ft_wbase + 2*ft_off`** — derived by the caller (§3.3/§3.4), never carried. Where a slot is already last-2-byte addressed (BAC §0.2), the key is that slot directly; applying `_last2byte_key` to an already-l2b address double-rounds and is wrong for every 32-bit branch. Replaces v1's payload (`pc/uncond/bb_idx/restore_ghr/update_ghr/no_lookup/...` deleted — mode routing per §3.3) |
+| `train_req` | `{key, taken, ckpt_idx}` | Per-event counter training; image = ckpt at `ckpt_idx` (I1). A train is a counter write and nothing else (§3.8, ADR-0048): no mode routing, no squash flag, no corrective arm. **ADR-0050 D3: a write is not a landing.** On a shared-port bank the request occupies two port-cycles — a read of the cell it updates (R9) and then the write — and read-first gives both to the prediction whenever the bank is predicting, so the occurrence is retained in that bank's buffer until it can be served. Nothing about the request changes: what changes is that satisfying it may take up to `cpred_train_buf_depth` cycles, and until then the value a reader sees is the merged one, not the array's. **What it may yield to is named, not inferred (2A.6 T7d):** on a `1RW` bank the request yields to a prediction *and* to a §3.9 fill, and on a `2R1W` bank it yields **only to a fill** — the class has two read ports, so a prediction can never starve it, but it has one write port and the repair owns that. A train that yields to a fill on the same cell does not yield at all: the two compose into the fill's single write (§7.1's counter-fill row, ADR-0050 D3.5). **The write may be withheld before the request is issued** — ADR-0050 D6 decides at the resolve from the row's `sat_bitmap`, so a table is never addressed for an event whose cells are all already saturated in the direction the resolve agrees with; the request therefore carries no filter field, because a field the table had to see would mean the table had already been read. **The key is `row.ft_wbase + 2*ft_off`** — the slot **is** the key (BAC §0.2(1)), derived by the caller (§3.3/§3.4), never carried. Where an event arrives naming an instruction by its **start** instead — the resolve and commit legs — the key is formed once there by `_last2byte_key(pc, inst_size)` and everything downstream indexes on that value. **Applying `_last2byte_key` to an address that is already a key double-rounds and is wrong for every 32-bit branch**, which is why the conversion belongs at the domain edge and nowhere else. Replaces v1's payload (`pc/uncond/bb_idx/restore_ghr/update_ghr/no_lookup/...` deleted — mode routing per §3.3) |
 | `set_ghr_req` | `{g}` | **v2 new**: overwrite `_next_ghr ← g` (corrective §3.4-3; single writer besides the `update_hist` drain). **Intra-`up_process` order is normative: `update_hist` → `set_ghr` → `squash_to` → `train`** — truncation is last and touches no register state |
 | `squash_to_req` | `{ckpt_idx}` | **Truncate ckpt list strictly younger ONLY — no GHR write**. The register is written solely by `set_ghr_req` (§3.4-3) and by the `update_hist` drain, so §3.4's `g'` cannot be clobbered by a same-pass truncation |
 | `chkpt_alloc` | `{ghr} → idx` | ANB entry-alloc path only (§3.1 entry) |
@@ -245,13 +261,21 @@ reason: the buffer is the bank's.
 **Counter-index rule (normative — one rule for every cPred implementation).**
 
 ```
-key_i   = _last2byte_key(pc_i, inst_size_i) = (pc_i + sz_i - 1) & ~1   # ADR-0018
+key_i   = window_base + 2*offset_i                                   # BAC §0.2(1): the slot IS the key
+key_i   = _last2byte_key(pc_i, inst_size_i) = (pc_i + sz_i - 1) & ~1 # only at a start-addressed edge   # ADR-0018
 group_i = key_i >> cfg_inst_shift                    # 4-byte group at the default
 slot_i  = (key_i >> 1) & 1                           # 2-byte slot inside that group
 fold_i  = SLOT_FOLD_MASK % N  if slot_i else 0       # the slot fold; N = table size
 index_i = (group_i ^ fold_i ^ ghr) % N              # gshare
 index_i = (group_i ^ fold_i)       % N              # bimodal
 ```
+
+**`key_i` has exactly two producers and they are not chained.** Inside a predict, every key
+is the slot address — the first line. The second line runs only where an event arrives naming
+an instruction by its **start** (the resolve, commit and corrective legs, BAC §0.2), and feeding
+its output back through itself double-rounds and is wrong for every 32-bit branch. Everything
+below `key_i` is indifferent to which producer supplied it, which is the property that makes the
+index rule one rule rather than two.
 
 The index is computed by each cPred's `_counter_index` and the key by
 `last2byte_key` — **one rule for both**.  `SLOT_FOLD_MASK` and its reduction
@@ -444,7 +468,7 @@ Message shapes:
 |---|---|---|---|
 | `predict_req` | BAC → BPU | `{window_base, tid}` (= §1.1's request payload) | **Accepted, not answered.** Valid only while `ready` is asserted |
 | **provisional response** | BPU → BAC | `{in_flight_id, window_base, terminal_idx, end_pc, pred_target}` | Advances the lookahead FT PC **only**. Carries **no `bb_idx`, no slot fields** — those require allocation |
-| **finalized record** | BPU → BAC | the `FTQInsertReq` shape: `{bb_idx, start_pc, end_pc, pred_target, is_branch, branch_taken, window_base, slots_valid, slot_size}` | The **only** message that touches `bacPC`, `bacStatus`, the FTQ or committed history |
+| **finalized record** | BPU → BAC | the `FTQInsertReq` shape: `{bb_idx, start_pc, end_pc, pred_target, is_branch, branch_taken, window_base, slots_valid}` | The **only** message that touches `bacPC`, `bacStatus`, the FTQ or committed history |
 | **retry** | BPU → BAC | `{in_flight_id, window_base}` | BAC restores its lookahead FT PC and discards younger in-flight window records. **Crosses a connected port pair** — BAC's `bpu_retry_pending` caller rung wired to this block's `retry_pending` callee. **PULLED, not pushed**: the composition edge `U(bac.up_tick) < U(bpu.up_process)` (BAC's single `add_constraints`) fixes the order, so a level the BPU raises during its own pass is readable by BAC *ahead of generation* in the next cycle — exactly where §3.9's rewind belongs. A push would instead land after BAC's tick and could not rewind the front before that cycle's window was issued; it would also be the pair's one caller-on-the-child direction. `finalized_record` is read for the same phase-order reason but stays a plain method under the paragraph above, because its payload is data the consumer already accounts for; this row's payload and one-cycle lifecycle are its own, which is what makes it a message with a port rather than an accessor. **A committed-PC reset in the same tick supersedes it** — the squash's own restore reaches strictly further (it moves the committed front too) — and the two together are the census law `retry_total == retry_consumed + retry_superseded`, which is what makes a pulse that reached nobody a number rather than a silent gap |
 | `ready` | BPU → BAC | 1 | **`predict_ft`'s guard** — there is no separate signal. Deasserted at the in-flight bound, and transitively when finalize stalls (§3.9); while it is low BAC issues neither the window read nor the predict (a held cycle that still reads the BTB has already taken its MRU promotion) |
 | `btb_window_req` (L1) / L2 probe | BPU internal | same window key, **same cycle** | An L1 hit does **not** cancel the L2 probe: discarding the L2 response would break `L1 ⊆ L2` |
@@ -481,7 +505,7 @@ TAGE `gindex` (ADR-0049 §10/§11).
 | `indCkIdx` | CkIdxWidth | same, iPred | same, iPred |
 | `seqnum` | SeqnumWidth | alloc (0) / fill-at-fill | debug only, no logic |
 | `ft_wbase` | AddrWidth | §3.1 step 6, by the **ending FT** | §3.3 commit-mode train; §3.4-1/2 derivation |
-| `ft_bitmap` | 16 bits | §3.1 step 6, by the **ending FT** (`bit_i = 1` iff some record has `offset == i`) | §3.4-2 `k_cnt`; commit-mode member identification. **This is the canonical member-set representation for the whole v2 frontend** — the FTQ's `slots_valid` (BAC §1.1 / delta §1.1) uses the identical bit-per-slot encoding, so the two agree bit-for-bit and no conversion exists at any boundary |
+| `ft_bitmap` | 16 bits | §3.1 step 6, by the **ending FT** (`bit_i = 1` iff some record has `offset == i`, where `offset` is the **last-2-byte** slot — BAC §0.2(1)) | §3.4-2 `k_cnt`; commit-mode member identification. **This is the canonical member-set representation for the whole v2 frontend** — the FTQ's `slots_valid` (BAC §1.1 / delta §1.1) uses the identical bit-per-slot encoding, so the two agree bit-for-bit and no conversion exists at any boundary. **One FT per row, by construction:** §0.2(8) — an FT holding any member ends its BB, so the ending FT is the only member-bearing FT of that BB and the overwrite below needs no merge |
 | `sat_bitmap` | 16 bits | §3.9 finalize, as the conjunction of the ending FT's own predict-time batch read and the L2 vetting read the same stage already performs per BTB-resident member | ADR-0050 D4's training filter at §3.8: `bit_i = 1` iff **every** counter table that this member's training event will write is already saturated in the direction the row takes. Same slot key as `ft_bitmap`, same writer, same lifetime — which is what invariant I-A ("one member-bearing FT per BB") pays for: the member set is one bitmap deep, so a per-member snapshot rides it field for field and needs no structure of its own. ONE bit for the provider pair because the consumer withholds both tables' writes or neither, and ONE direction for both terms because the resolve's direction is the row's, not each table's — see ADR-0050 R5 for the case a per-table direction would latch |
 
 **`{ft_wbase, ft_bitmap}` — the BB member bitmap (R7/R11).** Built on the BB's
@@ -590,23 +614,22 @@ entry (ANB):
     cur_bb_idx[tid] = idx; ANB[tid] = 0
 if count == 0:
     return {valid=1, bb_idx=cur_bb_idx, terminal_idx=-1, pred_target=0}
-1  # `pc` is DERIVED, not a record field (§1.2/§3.6).
-   keys[i] = _last2byte_key(window_base + 2*records[i].offset,
-                            records[i].inst_size)                 # ADR-0018
-   # MIGRATION (BAC §0.2): this form is correct iff `offset` is the branch
-   # START slot -- §0.2's migration is atomic: the install address, this key
-   # and Fetch's slot must move to the last-2-byte convention TOGETHER, and the
-   # form then collapses to the key directly:
-   #     keys[i] = window_base + 2*records[i].offset
-   # with no `inst_size`.  **Do NOT make that substitution while `offset` is
-   # still the start slot** -- applying `_last2byte_key` to an already-l2b
-   # address double-rounds and yields key+2 for every 32-bit branch.
+1  # The KEY is DERIVED from the slot, not a record field (BAC §0.2(1), §1.2/§3.6):
+   keys[i] = window_base + 2*records[i].offset
+   #    The record's `offset` IS the last-2-byte slot, so the slot address is the
+   #    counter key and the BTB index -- one value, no second convention to keep in
+   #    step. `inst_size` is not consulted here, and the branch's start address is
+   #    not formed in this block at all: §0.2(2) makes every range endpoint
+   #    `key + 2`, and the only place a start reappears is Decode, which derives it
+   #    from the instruction bytes. The one substitution that must never be made is
+   #    applying `_last2byte_key` to a value that is already a key: it double-rounds
+   #    and yields key+2 for every 32-bit branch.
 2  taken_mask = cPred.batch_lookup_req(keys, count)   # pure reads at H₀ (I1)
    #    index_i = index(keys[i], H₀)  -- §1.6.2's normative rule
    force taken_mask[i]=1 for always-taken classes (§2.4)
 3  terminal_idx = lowest i with taken_mask[i]
 4  # terminal target mux (terminal only; providers as v1 §3.1 Phase 2):
-     call → ras.push(pc+inst_size) → row.rasCkIdx write
+     call → ras.push(keys[i] + 2) → row.rasCkIdx write   # return addr = key+2 (§0.2(2))
      return → ras.pop → target if !empty
      indirect&!return → ipred.lookup → target if hit
      else BTB record target;  fallthrough impossible for a taken terminal
@@ -805,7 +828,12 @@ taken→NT), anchor row R = Z's stamped row:
    # cPred.chkpt.squash_to truncates ONLY (no GHR write — §1.6.2): g' survives.
 6  RAS correction after the restore (NORMATIVE — the rule stated in full):
      only when Z actually resolved TAKEN.  Re-apply Z's OWN event:
-       Z is a call (CallDirect / CallIndirect)  -> ras_push(pc + inst_size)
+       Z is a call (CallDirect / CallIndirect)  -> ras_push(key(Z) + 2)
+       #    key(Z) = _last2byte_key(Z.pc, Z.inst_size): the corrective names Z by
+       #    its start, so the conversion happens once here at the domain edge and
+       #    the return address is then the SAME expression the predict leg uses
+       #    (BAC §0.2(2)) — not `pc + inst_size`, which is a second formula for one
+       #    address and the place a 16-bit/32-bit disagreement would hide.
        Z is a Return                            -> ras_pop()
        otherwise                                -> nothing
      A NOT-taken Z needs no correction: step 5's bulk squash_to already
@@ -977,9 +1005,12 @@ the same window record.
 **Target-slot consumption per §3.6/A-4.**
 
 **`inst_size` is the 0/1 enum everywhere** (§1.2): `0` = 2 bytes, `1` = 4
-bytes. Convert to bytes **only** for address arithmetic (`pc + size`), through
-one helper; every key / hash / index path consumes the enum directly. There is
-no raw-byte-size alternative anywhere in the v2 model.
+bytes. After BAC §0.2(2) its **only** remaining job in this block is the
+start↔key conversion at a domain edge (`key = pc + sz − 2`, `pc = key − (sz − 2)`);
+no range endpoint needs a byte count any more, because every FT end is `key + 2`
+for both sizes. Where bytes are wanted at all, they come from one helper and every
+key / hash / index path consumes the enum directly. There is no raw-byte-size
+alternative anywhere in the v2 model.
 
 ### 3.6 BTB_v2 — window-organized storage (self-contained, ADR-0047 §1)
 
@@ -989,7 +1020,10 @@ ways/set/index: entries[S_n] × ways W; entry = {valid, tag, records[cfg_slots]}
   # cfg_slots = FT_SIZE / minInstSize = 16
 record (per 2B slot i): {valid, slot(4b), br_type(3b),
                          is_call, is_return, is_indirect, is_uncond,
-                         inst_size(1b)}            # pc = base + 2i (derived)
+                         inst_size(1b)}   # slot i IS the key: key = base + 2i, and
+  # the branch's start is `key − (sz − 2)` (BAC §0.2(1)). Nothing is stored that names
+  # a position twice: `pc` was never a field, and after §0.2 neither `pc` nor `key` is
+  # one — the slot is the key and the key is the address every table uses.
   # inst_size: 0 = 2B, 1 = 4B (one convention everywhere — see §1.2)
 per SET shared slot pool: targets[cfg_slots + 1] (addresses); record.slot → pool
   # DECLARED cfg_slots + 1 = 17, of which 16 are USABLE: pool index 0 is a
@@ -1234,11 +1268,16 @@ finalize(w):                       # w = oldest in-flight window
   difference is a target for the same terminal.
 - **The L2 triple is formed over the FT's own range.** The probe is window-granular
   (§1.8's "same window key, same cycle") while `w` is an FT, and §3.3 filters the window
-  read by the FT's start PC. So the records that may enter either triple are those **at
-  and after** that PC: a branch behind it is not a member of this FT on either stage.
-  Counting one is a disagreement the model introduced, and it is not hypothetical — a
-  compare that omits the filter reports a difference on every mid-window FT entry while
-  both arrays hold identical records.
+  read by the FT's start PC — **on the key**, because after BAC §0.2(1) the key is what a
+  slot addresses. So the records that may enter either triple are those whose key is **at
+  and after** that PC: a branch keyed behind it is not a member of this FT on either
+  stage. Counting one is a disagreement the model introduced, and it is not hypothetical —
+  a compare that omits the filter reports a difference on every mid-window FT entry while
+  both arrays hold identical records. **The equality case is a member, not an artifact**
+  (§0.2(5)/(6)): a key exactly at `start_pc` is the first granule of this window, which is
+  a 32-bit branch whose two leading bytes were fetched by the previous FT. Excluding it
+  would drop a real member of this FT, and this is the one place where the same arithmetic
+  comparison changed meaning when the placement changed.
 - **`hist_full` is not a reject here.** Pools-short stalls **finalize** and
   transitively deasserts `ready`; §3.1 step 0's side-effect-free reject is a
   one-cycle mechanism and does not apply, because a window that cannot finalize

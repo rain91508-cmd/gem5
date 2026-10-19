@@ -399,8 +399,6 @@ class O3ControlCL(Component):
                 ci.clearInterrupt = s.commit._next_bc_clear_interrupt[tid]
                 ci.trapPending = s.commit._next_bc_trap_pending[tid]
                 ci.mispredictInst = s.commit._next_bc_mispredict_inst[tid]
-                # ADR 0011: store-to-fetch coherence flush request.
-                ci.icacheFlush = s.commit._next_bc_icache_flush[tid]
                 # ADR-0048 P2.4: Commit assembled the resolve (outcome half
                 # from IEW, static half from its ROB peek); BAC validates its
                 # anchor and feeds the BPU.  None = nothing to publish.

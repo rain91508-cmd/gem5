@@ -30,7 +30,10 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2  # noqa: E402
+from o3.interfaces.bpu_btb_ifc_v2 import (  # noqa: E402
+    BTBUpdateReqV2,
+    last2byte_key,
+)
 from o3.interfaces.types import BranchType  # noqa: E402
 from pymtl3 import DefaultPassGroup  # noqa: E402
 from test_bpred_unit_v2_cl import (  # noqa: E402
@@ -103,7 +106,8 @@ def seed_l1(dut, key, value):
 def install(array, pc, target, br_type=BranchType.DirectCond):
     req = BTBUpdateReqV2(
         valid=True,
-        pc=pc,
+        # ADR-0051: install by the branch's LAST-2-BYTE key (inst_size=1 below).
+        key=last2byte_key(pc, 1),
         target=target,
         tid=0,
         br_type=int(br_type),
@@ -113,7 +117,6 @@ def install(array, pc, target, br_type=BranchType.DirectCond):
         in (BranchType.IndirectCond, BranchType.IndirectUncond),
         is_uncond=br_type
         not in (BranchType.DirectCond, BranchType.IndirectCond),
-        inst_size=1,
     )
     # #52: the install port belongs to the bank that owns `pc`.
     bank = array.banks[array.bank_of(pc)]

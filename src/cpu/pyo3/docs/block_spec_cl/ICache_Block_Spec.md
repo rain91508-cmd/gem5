@@ -34,7 +34,7 @@ Responses may arrive out-of-order relative to requests. Matched by `txn_id`. Inc
 
 ### 1.3 I-Cache → Memory: Request Port
 
-Outstanding memory fetch requests on cache miss. Uses coalescing MSHRs — multiple misses to the same cache line are merged.
+Outstanding memory fetch requests on cache miss. Uses coalescing MSHRs — multiple misses to the same cache line **at the same requested width** are merged (ADR-0052 D2: the request carries a width, and a coalesced entry answers each waiter with *its own* window of the line).
 
 | Signal | Width | Description |
 |--------|-------|-------------|
@@ -139,7 +139,7 @@ match = entries[i] where entries[i].vpage == vpage && entries[i].asid == asid[ti
 
 ### 2.3 Coalescing MSHRs
 
-Track outstanding cache misses. Multiple requests to the same cache line are coalesced into one MSHR entry.
+Track outstanding cache misses. Multiple requests to the same cache line are coalesced into one MSHR entry, provided they ask for the same width; a narrower request never joins a wider one.
 
 | Component | Description |
 |-----------|-------------|
@@ -277,7 +277,7 @@ itlbMissWalk(mshr_id, vaddr, tid):
 
 ### 3.4 MSHR Allocation, Coalescing, and ITLB Request
 
-**Description:** On cache miss, allocate an MSHR entry. If an MSHR already exists for the same cache line, coalesce (add txn_id to waiter list).  A newly allocated MSHR initially waits for the ITLB translation; once the translation returns, the memory fetch is issued.
+**Description:** On cache miss, allocate an MSHR entry. If an MSHR already exists for the same cache line **and the same requested width**, coalesce (add txn_id and the waiter's own address to the waiter list; the fill then answers each waiter with the window it asked for).  A newly allocated MSHR initially waits for the ITLB translation; once the translation returns, the memory fetch is issued.
 
 **Trigger:** Cache miss in `processRequest()`.
 
@@ -393,6 +393,13 @@ updatePLRU(index, accessed_way):
 ### 3.8 Flush/Invalidate
 
 **Description:** Software-initiated cache maintenance. Invalidates cache lines without writing back (I-cache is never dirty).
+
+**Who drives it (2026-10-14).** In this model, nothing outside the block. Fetch used to issue
+`FLUSH_INVALIDATE_ALL` on **every retired store** (ADR 0011 item 3) and that driver is deleted as
+over-specification (ADR-0052 D10); the event that would legitimately want it is `fence.i`, which reaches the
+front end only as a squash. The port keeps its contract and its block tests because a wired instruction-side
+cache would need it — the configuration that runs the riscv-tests does not have one: the bare-metal testbench
+answers `icache_req` by reading live memory, so no stored line can go stale there.
 
 **Trigger:** `flush_req_valid`.
 

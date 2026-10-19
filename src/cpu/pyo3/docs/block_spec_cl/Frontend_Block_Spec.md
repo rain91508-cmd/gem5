@@ -312,25 +312,27 @@ Full reset of all entries for a thread.
 
 #### 2.2.2a Optional 2nd (Peek) Read Port + Internal Read-Stall (ADR 0017)
 
-An optional `cfg_enable_peek_port` adds a **second read of the head entry**
-that advances at its OWN pace via `peek_advance`:
+An optional `cfg_enable_peek_port` adds a **second read position** over the
+chain — the *request cursor* — which is the fetch target Fetch has not asked
+bytes for yet (ADR-0052 D9.2):
 
-- Per-thread `peek_head[tid]` cursor (INVALID when not positioned) +
-  `read_stall[tid]`.
-- `peek_peek(tid)` reads the peek cursor's entry (same `data[peek_head]`
-  SRAM read path as `peek_front`); `peek_advance(tid)` moves the cursor one
-  entry forward; `get_read_stall(tid)` returns the stall flag; `peek_reset(tid)`
-  re-tracks the peek to the head and clears the stall (0-cycle, independent of
+- Per-thread `peek_head[tid]` cursor (INVALID when not positioned).
+- `peek_peek(tid)` reads the cursor's entry (same `data[peek_head]` SRAM read
+  path as `peek_front`); `peek_advance(tid)` moves the cursor one entry forward;
+  `peek_reset(tid)` re-tracks the cursor to the head (0-cycle, independent of
   the SM clear/reset 1-cycle commit latency).
 
-**Read-stall coupling (1st port vs peek):** the 1st port's `pop_front` may not
-advance the head PAST the peek. When the peek is positioned on the SAME entry
-as the head and no peek-advance is pending this cycle, the pop asserts the
-INTERNAL read-stall and is DROPPED (the caller sees only the deasserted `rdy`;
-the popped entry stays the 1st-port head). When a peek-advance IS pending the
-same cycle, the **same-cycle 3-action** advances BOTH heads and deasserts the
-stall. On squash/clear/reset the peek re-tracks the new head and the stall is
-cleared. The read-stall is internal to the SM — callers see only `rdy`.
+**No coupling to the 1st port.** `pop_front` does not consult the cursor: a pop
+is a consumption, and the cursor is a prefetch position, so the two advance
+independently and `pop_front.rdy()` is only a pending-buffer capacity test. The
+coupling this replaces asserted an internal `read_stall`, DROPPED the pop, and
+cleared the buffered pop anyway — a refused pop is a **lost** pop, and that loss
+is the deadlock ADR-0052 D6a measured on `rv64uziccid-p-ziccid`. Deleting the
+coupling is what lets the cursor move only on a granted request. One directional
+rule survives: **a pop that takes the entry the cursor sits on moves the cursor
+to the new head**, because the popped node's forward link becomes the free-list
+pointer the same cycle, so a cursor left on it would advance into the free list.
+On squash/clear/reset the cursor re-tracks the head.
 
 Used by the FTQ (via `cfg_enable_peek_port=True`) to expose the next-FT entry
 to Fetch's I-cache request path (ADR 0017). BPU-mode SMs leave the port
@@ -398,9 +400,10 @@ predict() → alloc() → bb_idx
     │       │
     │       └── Fetch reads FTQ entry predictions
     │               │
-    │               ├── Case 1 (normal match): Fetch calls clear_head_history()
-    │               │       to clear bb_idx and bpu_history_valid, then popHead()
-    │               │       succeeds
+    │               ├── Case 1 (normal match): the row the instruction carries is
+    │               │       the row recorded when its fetch target was REQUESTED
+    │               │       (ADR-0052 D13 ruling 4); the stage's fill is the pop
+    │               │       (§FTQ 1.3). No clear, no refusal, no response
     │               │
     │               ├── Cases 2/3 (mismatch): bacResteer() → BAC internally
     │               │       calls squashBpuHistories() + predict()
@@ -410,7 +413,8 @@ predict() → alloc() → bb_idx
     │                       issues bpu_squash_req(type=2, anchor_bb_idx=ft_entry.bb_idx, ...)
     │                       → BPU allocates placeholder via insert_after()
     │                       → returns squash_resp(bb_idx=new_bb_idx)
-    │                       → Fetch calls clear_head_history() then popHead() succeeds
+    │                       → the corrected target's row rides its own stamp, and
+    │                          that target's stage fill is its pop
     │                       → Commit time: bc_commit_squash[tid] with bc_bb_idx[tid]=new_bb_idx
     │                         triggers actual corrective squash (type=1)
     │
@@ -447,7 +451,7 @@ BAC.generateFetchTargets():
 Fetch reads predictions from FTQ entry → if pre-decode disagrees: bacResteer():
 
   Case 1 — Normal match (exit branch, type matches):
-    Fetch calls clear_head_history() to clear bb_idx and bpu_history_valid on FTQ head entry,
+    The instruction's row is the row its fetch target carried when it was requested (ADR-0052 D13 ruling 4); the assemble stage's fill is the queue's only pop (§FTQ 1.3/1.4).
     then popHead() succeeds. No action needed on hist_buf.
     // hist_buf entry already exists (allocated during predict())
 
@@ -466,7 +470,7 @@ Fetch reads predictions from FTQ entry → if pre-decode disagrees: bacResteer()
         → BPU allocates placeholder via insert_after() in hist_buf
         → BPU returns squash_resp(bb_idx=new_bb_idx) — the allocated placeholder index
       NO pipeline redirect, NO ftq squash
-      Fetch calls clear_head_history() to clear bb_idx and bpu_history_valid on FTQ head entry,
+      The instruction's row is the row its fetch target carried when it was requested (ADR-0052 D13 ruling 4); the assemble stage's fill is the queue's only pop (§FTQ 1.3/1.4).
       then popHead() succeeds
     Commit time:
       bc_commit_squash[tid] with bc_bb_idx[tid]=new_bb_idx triggers actual corrective squash (type=1)
@@ -718,7 +722,7 @@ commit time.
 |-------|--------|
 | N | Fetch: pre-decode detects BTB-miss branch → `bacResteer(pc, tid)` |
 | N | BAC: `bpu.squash_req(type=2, anchor_bb_idx=ft_entry.bb_idx, pc, tid)` → BPU allocates placeholder via `insert_after()` in hist_buf, returns `squash_resp(bb_idx=new_bb_idx)` |
-| N | Fetch: `clear_head_history()` → `popHead()` succeeds (no pipeline redirect) |
+| N | Fetch: the stage's fill pops the head positionally; no clear, no refusal (ADR-0052 D13 ruling 6) |
 | N+1 | BAC resumes `generateFetchTargets()` from next FTQ entry |
 | ... | ... |
 | N+K | Commit: placeholder `bb_idx` reaches commit → `bc_commit_squash[tid]` with `bc_bb_idx[tid]=new_bb_idx` |

@@ -7,7 +7,7 @@ BACCL already contains FTQCL and BPredUnitCL as sub-components
 (s.bac.ftq, s.bac.bpu).
 
 Wiring follows the O3CoreCL pattern:
-  - BAC.ftq -> Fetch: s.bac.ftq.ftq_to_fetch //= s.fetch.ftq_from
+  - Fetch -> FTQ: pop and peek only (ADR-0052 D13 deleted the head push)
   - Fetch -> Decode: s.fetch.fetch_to_decode //= s.decode.fetch_from
   - Fetch <-> BAC resteer (bidirectional)
   - Decode -> Fetch squash (internal Frontend)
@@ -53,9 +53,6 @@ from .interfaces.fetch_icache_ifc import (
     FetchToICacheReq,
     ICacheToFetchResp,
 )
-from .interfaces.ftq_read_head_ifc import (
-    FTQHeadEntry,
-)
 from .params import O3Params as P
 from .storage_manager_cl import StorageManagerCL
 
@@ -85,7 +82,7 @@ class FrontendV2(Component):
         cfg_ftq_entries=P.FTQEntries,
         cfg_fetch_queue_size=P.FetchQueueDepth,
         cfg_fetch_buffer_size=16,
-        cfg_cache_blk_size=64,
+        cfg_cache_blk_size=P.CacheBlkSize,
         cfg_preload_buf_size=16,
         cfg_decode_rename_buf_size=16,
         cfg_initial_pc=0,
@@ -189,12 +186,9 @@ class FrontendV2(Component):
         # ------------------------------------------------------------------
         # Wiring: FTQ -> Fetch (head pushes) and Fetch -> FTQ (pop/peek)
         # ------------------------------------------------------------------
-        s.bac.ftq.ftq_to_fetch //= s.fetch.ftq_from
         s.fetch.ftq_pop_head //= s.bac.ftq.pop_head
-        s.fetch.ftq_clear_head_history //= s.bac.ftq.clear_head_history
         s.fetch.ftq_peek_peek //= s.bac.ftq.ftq_peek_peek
         s.fetch.ftq_peek_advance //= s.bac.ftq.ftq_peek_advance
-        s.fetch.ftq_peek_read_stall //= s.bac.ftq.ftq_peek_read_stall
         s.fetch.ftq_peek_valid //= s.bac.ftq.ftq_peek_valid
         s.fetch.ftq_peek_reset //= s.bac.ftq.ftq_peek_reset
         s.decode.decode_squash_to_fetch //= s.fetch.decode_squash_to_fetch
@@ -349,7 +343,6 @@ class FrontendV2(Component):
         # External outgoing interfaces — ADR 0002 alias pattern
         # ------------------------------------------------------------------
         s.icache_req = s.fetch.icache_req
-        s.icache_flush = s.fetch.icache_flush
         s.decode_to_rename = s.decode.decode_to_rename
 
         # ------------------------------------------------------------------
@@ -428,23 +421,36 @@ class FrontendV2(Component):
         """Number of instructions Fetch currently holds for `tid`."""
         return s.fetch._state_fq_count[tid]
 
-    def get_ftq_head(s, tid):
-        """The FTQ's head-register view for `tid` (None when empty)."""
-        entry = s.bac.ftq._state_head_reg[tid]
-        if entry is None:
-            return None
-        return FTQHeadEntry(
-            ft_bb_idx=entry.ft_bb_idx,
-            start_pc=entry.start_pc,
-            end_pc=entry.end_pc,
-            pred_target=entry.pred_target,
-            is_branch=entry.is_branch,
-            branch_taken=entry.branch_taken,
-            bpu_history_valid=entry.bpu_history_valid,
-            window_base=entry.window_base,
-            slots_valid=entry.slots_valid,
-            slot_size=entry.slot_size,
+    def get_perf(s):
+        """The FTQ<->buffer pairing: the one place both children are visible.
+
+        ADR-0052 D13/D14 make the FILL the only pop, so the fetch side's fill
+        count and the queue side's pop count are the same act seen from two
+        children, and only their parent can compare them.  That is why this
+        accessor exists instead of a counter inside either block.
+        `ftq_pops_suppressed` is the law's one legal difference: a fill's pop for
+        a target its own cycle's squash had already destroyed.  The fill's
+        residual and the queue's are copied through so one read gives all three.
+        """
+        fetch = s.fetch.get_perf()
+        ftq = s.bac.ftq.get_perf()
+        merged = dict(ftq)
+        merged.update(fetch)
+        merged["fill_pop_residual"] = fetch["ab_fills"] - (
+            ftq["ftq_pops"]
+            + ftq["ftq_pops_suppressed"]
+            + ftq["ftq_pops_dropped"]
         )
+        return merged
+
+    def get_ftq_head(s, tid):
+        """The queue head for `tid` (None when empty).
+
+        ADR-0052 D13: this used to read the FTQ's head REGISTER.  The register is
+        gone and `read_head` answers off the storage manager's peek port, which is
+        the same head the pop and the request cursor see.
+        """
+        return s.bac.ftq.read_head(tid).head_entry
 
     def line_trace(s):
         return ""

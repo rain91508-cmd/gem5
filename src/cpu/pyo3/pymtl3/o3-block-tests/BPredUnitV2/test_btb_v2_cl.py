@@ -43,6 +43,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 from conftest import tick
 from o3.btb_bank_v2_cl import BTBBankV2CL
 from o3.interfaces.bpu_btb_ifc_v2 import (
+    last2byte_key,
+    start_from_key,
     BTBFlushReq,
     BTBUpdateReqV2,
     BTBWindowRecord,
@@ -111,7 +113,8 @@ def install(
     dut.update_req(
         BTBUpdateReqV2(
             valid=True,
-            pc=pc,
+            # ADR-0051: install by the branch's LAST-2-BYTE key.
+            key=last2byte_key(pc, inst_size),
             target=target,
             tid=tid,
             br_type=br_type,
@@ -119,8 +122,23 @@ def install(
             is_return=is_return,
             is_indirect=is_indirect,
             is_uncond=is_uncond,
-            inst_size=inst_size,
         )
+    )
+
+
+def install_at_slot(dut, base, off, **kwargs):
+    """Place a record at window slot `off` of the window based at `base`.
+
+    ADR-0051: the BTB is addressed by the branch's LAST-2-BYTE key, so a record at
+    slot `off` has key `base + 2*off` and start `key - (sz - 2)`.  Tests in this file
+    that assert on storage — which slot a record occupies, which pool slot it holds,
+    which sibling survives — speak in slots, because slots are what they check; this
+    helper is the one place that turns a slot into the address the DUT expects.
+    """
+    install(
+        dut,
+        start_from_key(base + 2 * off, kwargs.get("inst_size", 1)),
+        **kwargs,
     )
 
 
@@ -134,13 +152,22 @@ def install_many(dut, base, members):
 
     Spec §1.6.1: `btb_update_req` is `<=8/cycle pending`; `update_req.rdy()`
     reports the free pending slots, so a caller must not exceed it.
+
+    **`members` is slot-denominated, and ADR-0051 says what a slot is.** Each
+    entry places a record at window slot `off`, which after BAC §0.2(1) means the
+    request's KEY is `base + 2*off`.  The helper therefore installs the branch whose
+    START is `key - (sz - 2)` — the fixture keeps speaking in slots (which is what
+    these tests assert on) while the DUT sees the key law.  Slot 15 with a 4-byte
+    branch is a start two bytes below the window edge and stays in this window; the
+    reverse mistake — feeding the slot address as a START — would move every
+    32-bit member up one slot and quietly leave slot 15 empty.
     """
     n = 0
     for off, kwargs in members:
         assert (
             dut.update_req.rdy()
         ), "install port not ready (<=8/cycle, §1.6.1)"
-        install(dut, base + 2 * off, **kwargs)
+        install(dut, start_from_key(base + 2 * off, kwargs.get("inst_size", 1)), **kwargs)
         n = n + 1
         if n % 8 == 0:
             settle(dut)
@@ -165,7 +192,6 @@ def fill_window(dut, wbase, offsets, target0=0x9000):
             offset=off,
             target=target0 + 0x10 * off,
             br_type=int(BranchType.DirectUncond),
-            inst_size=1,
         )
         for off in offsets
     ]
@@ -187,7 +213,7 @@ def test_window_read_returns_records_of_the_aligned_window():
     btb = make_btb()
     base = 0x1000
     for off in (0, 3, 7):
-        install(btb, base + 2 * off)
+        install_at_slot(btb, base, off)
         settle(btb)
 
     # start_pc in the MIDDLE of the window still reads the whole window.
@@ -276,12 +302,18 @@ def test_tag_is_masked_to_cfg_tag_bits():
 
 
 def test_record_fields_round_trip_through_an_install():
-    """§3.6 record: every field survives install -> read; `pc` is derived."""
+    """§3.6 record: every field survives install -> read; the SLOT is the key.
+
+    ADR-0051 retitles this test's last clause: nothing stores or derives a `pc`,
+    because `base + 2*offset` is the record's last-2-byte key and the branch's start
+    is `key - (sz - 2)` — a value no BAC or BTB consumer forms.
+    """
     btb = make_btb()
     base = 0x2000
-    install(
+    install_at_slot(
         btb,
-        base + 2 * 9,
+        base,
+        9,
         target=0xDEADBEEF,
         tid=0,
         br_type=int(BranchType.CallDirect),
@@ -289,7 +321,6 @@ def test_record_fields_round_trip_through_an_install():
         is_return=False,
         is_indirect=False,
         is_uncond=True,
-        inst_size=1,
     )
     settle(btb)
 
@@ -304,17 +335,59 @@ def test_record_fields_round_trip_through_an_install():
     assert rec.is_return is False
     assert rec.is_indirect is False
     assert rec.is_uncond is True
-    assert rec.inst_size == 1
-    # `pc` is DERIVED, never a record field (spec §1.2) — the resp has no `pc`.
+    # ADR-0051 WP1b: the record stores NO instruction length, and no `pc` — the
+    # slot is the key and nothing else names an address. Both absences are pinned
+    # here because each was once a field, and a resurrected one would be silent.
     assert not hasattr(rec, "pc")
+    assert not hasattr(rec, "inst_size")
 
 
-def test_record_pc_is_the_window_base_plus_twice_the_offset():
-    """§3.6: the branch pc of a record is `window_base + 2*offset`."""
+def test_a_record_slot_names_the_branch_end_not_its_start():
+    """ADR-0051 S2, both sizes, at the group boundary (plan §5 pin 1).
+
+    BAC §0.2(1): a record's slot is its LAST-2-BYTE key's slot, so a 2-byte and a
+    4-byte branch with the SAME start occupy DIFFERENT slots — the two granules of one
+    4-byte group — and neither can shadow the other.  That is also the whole alias
+    argument: `pc + 2` for a 32-bit branch lies *inside* that branch, so it can never
+    be another instruction's start, and a scheme that keys by the end needs no
+    collision handling because there is nothing to collide with.
+
+    RED on the start-keyed code: both installs named the lower granule, the second
+    overwrote the first, and the window read ONE record for two real branches.
+    """
+    btb = make_btb()
+    base = 0x2800
+    group = base + 8  # one 4-byte group: granules (base+8)>>1 = 4 and 5
+    install(btb, group, target=0xAA, inst_size=0)  # 2B: key == start
+    settle(btb)
+    install(btb, group, target=0xBB, inst_size=1)  # 4B: key == start + 2
+    settle(btb)
+
+    resp = read(btb, group)
+    assert resp.count == 2, (
+        f"the two sizes at one start collapsed into {resp.count} record(s) — a slot "
+        "derived from the START aliases them"
+    )
+    by_target = {int(r.target): int(r.offset) for r in resp.records}
+    assert by_target == {0xAA: 4, 0xBB: 5}, (
+        "the compressed record sits at its own granule and the 4-byte one exactly one "
+        f"slot above it; got { {hex(k): v for k, v in by_target.items()} }"
+    )
+
+
+def test_record_key_is_the_window_base_plus_twice_the_offset():
+    """§0.2(1) / §3.6: the record's KEY is `window_base + 2*offset`.
+
+    Retitled from "...the branch pc", which is the superseded reading of the same
+    arithmetic: `base + 2*offset` is the low address of the branch's last 2 bytes, and
+    the branch's START is `key - (sz - 2)` — a value no BTB or BAC consumer forms.
+    The numbers do not change, and that is exactly the hazard: the same expression
+    meant two different addresses depending on which convention the reader held.
+    """
     btb = make_btb()
     base = 0x3000
-    install(btb, base + 2 * 4, target=0x11)
-    install(btb, base + 2 * 11, target=0x22)
+    install_at_slot(btb, base, 4, target=0x11)
+    install_at_slot(btb, base, 11, target=0x22)
     settle(btb)
 
     resp = read(btb, base + 30)  # an unaligned probe pc still reads the window
@@ -333,7 +406,7 @@ def test_all_sixteen_slots_of_a_window_may_hold_members():
     btb = make_btb()
     base = 0x4000
     for off in range(SLOTS):
-        install(btb, base + 2 * off, target=0x1000 + 4 * off)
+        install_at_slot(btb, base, off, target=0x1000 + 4 * off)
         settle(btb)
 
     resp = read(btb, base)
@@ -355,7 +428,7 @@ def test_records_of_one_set_read_their_targets_from_the_shared_pool():
     btb = make_btb(cfg_num_sets=1, cfg_ways=2)
     base = 0x5000
     for idx in range(4):
-        install(btb, base + 2 * (2 * idx), target=0xA000 + idx)
+        install_at_slot(btb, base, 2 * idx, target=0xA000 + idx)
         settle(btb)
 
     resp = read(btb, base)
@@ -377,12 +450,12 @@ def test_a_later_install_overwrites_the_pool_slot_it_reuses():
     """§3.6: an overwrite that reuses a slot must make the pool read the NEW target."""
     btb = make_btb(cfg_num_sets=1)
     base = 0x6000
-    install(btb, base + 2 * 3, target=0xAAAA)
+    install_at_slot(btb, base, 3, target=0xAAAA)
     settle(btb)
     assert read(btb, base).records[0].target == 0xAAAA
 
     # Same window, same slot: the record is overwritten and the pool re-written.
-    install(btb, base + 2 * 3, target=0xBBBB)
+    install_at_slot(btb, base, 3, target=0xBBBB)
     settle(btb)
     resp = read(btb, base)
     assert resp.count == 1
@@ -420,7 +493,7 @@ def test_same_address_slot_consuming_reinstall_reuses_its_slot():
     assert btb._free_slot_count(0) == 0
 
     # Same-address, slot-consuming re-install at a FULL pool: must land.
-    install(btb, base + 2 * 5, target=0x9999)
+    install_at_slot(btb, base, 5, target=0x9999)
     settle(btb)
     after = read(btb, base)
     assert after.count == SLOTS
@@ -536,9 +609,9 @@ def test_same_window_trainings_in_one_pass_coalesce_into_one_write():
     """
     btb = make_btb()
     base = 0x7000
-    install(btb, base + 2 * 1, target=0x01)
-    install(btb, base + 2 * 5, target=0x05)
-    install(btb, base + 2 * 9, target=0x09)
+    install_at_slot(btb, base, 1, target=0x01)
+    install_at_slot(btb, base, 5, target=0x05)
+    install_at_slot(btb, base, 9, target=0x09)
     assert btb.update_req.rdy()  # all three were accepted
     settle(btb)
 
@@ -552,9 +625,9 @@ def test_a_later_install_leaves_the_windows_sibling_records_untouched():
     """§3.6 admission 2: a way hit overwrites one record; siblings survive."""
     btb = make_btb()
     base = 0x8000
-    install(btb, base + 2 * 2, target=0x02)
+    install_at_slot(btb, base, 2, target=0x02)
     settle(btb)
-    install(btb, base + 2 * 12, target=0x12)
+    install_at_slot(btb, base, 12, target=0x12)
     settle(btb)
 
     resp = read(btb, base)
@@ -648,7 +721,7 @@ def test_install_is_visible_exactly_one_cycle_after_acceptance():
     """§3.6/§3.5: `pending -> next -> state`; visibility is 1 cycle after accept."""
     btb = make_btb()
     base = 0xA000
-    install(btb, base + 2 * 6, target=0xABCD)
+    install_at_slot(btb, base, 6, target=0xABCD)
 
     # Same cycle as the call: the install has not even been applied yet.
     assert read(btb, base).count == 0
@@ -664,7 +737,7 @@ def test_install_is_visible_exactly_one_cycle_after_acceptance():
 
     # The window read is a PURE READ of committed state: it must not see an
     # install that has only reached the `_next_` shadow (spec §1.2, §4.1).
-    install(btb, base + 2 * 1, target=0x1234)
+    install_at_slot(btb, base, 1, target=0x1234)
     tick(btb)  # applied to _next_*, not yet committed
     mid = read(btb, base)
     assert mid.count == 1
@@ -740,16 +813,18 @@ def test_direct_call_records_consume_a_slot_and_return_call_records_do_not():
     """
     btb = make_btb(cfg_num_sets=1, cfg_ways=1)
     base = 0xC000
-    install(
+    install_at_slot(
         btb,
         base,
+        0,
         target=0xD000,
         br_type=int(BranchType.CallDirect),
         is_call=True,
     )
-    install(
+    install_at_slot(
         btb,
-        base + 2,
+        base,
+        1,
         target=0xE000,
         br_type=int(BranchType.CallIndirect),
         is_call=True,
@@ -945,7 +1020,7 @@ def test_retagging_a_way_without_slot_pressure_hides_the_previous_tenant():
 
     b = 0x080
     way_a = _way_of(btb, a)
-    install(btb, b, target=0xC000)
+    install_at_slot(btb, b, 0, target=0xC000)
     settle(btb)
     assert (
         _way_of(btb, b) == way_a
@@ -1120,8 +1195,8 @@ def test_an_identical_reinstall_leaves_the_record_undisturbed():
     """
     btb = make_btb(cfg_num_sets=1)
     base = 0x6200
-    install(
-        btb, base + 2 * 5, target=0xCCCC, br_type=int(BranchType.DirectCond)
+    install_at_slot(
+        btb, base, 5, target=0xCCCC, br_type=int(BranchType.DirectCond)
     )
     settle(btb)
     before = _cell_of(read(btb, base), 5)
@@ -1129,13 +1204,12 @@ def test_an_identical_reinstall_leaves_the_record_undisturbed():
         before.offset,
         before.target,
         before.br_type,
-        before.inst_size,
         before.slot,
         before.is_valid,
     )
 
-    install(
-        btb, base + 2 * 5, target=0xCCCC, br_type=int(BranchType.DirectCond)
+    install_at_slot(
+        btb, base, 5, target=0xCCCC, br_type=int(BranchType.DirectCond)
     )
     settle(btb)
     after = _cell_of(read(btb, base), 5)
@@ -1143,7 +1217,6 @@ def test_an_identical_reinstall_leaves_the_record_undisturbed():
         after.offset,
         after.target,
         after.br_type,
-        after.inst_size,
         after.slot,
         after.is_valid,
     ) == snapshot, "an agreeing re-install must not disturb the record"
@@ -1158,7 +1231,6 @@ def test_an_identical_reinstall_leaves_the_record_undisturbed():
         ("is_return", True),
         ("is_indirect", True),
         ("is_uncond", True),
-        ("inst_size", 0),
     ],
     ids=[
         "target",
@@ -1167,7 +1239,6 @@ def test_an_identical_reinstall_leaves_the_record_undisturbed():
         "is_return",
         "is_indirect",
         "is_uncond",
-        "inst_size",
     ],
 )
 def test_a_difference_in_any_compared_field_always_writes(field, value):
@@ -1178,17 +1249,17 @@ def test_a_difference_in_any_compared_field_always_writes(field, value):
     moved, whose class changed, or whose size (and therefore slot alignment)
     changed must all reach the cell.  A false agreement is silent -- the record
     keeps mispredicting and no correctness suite sees it -- which is why this is
-    seven pins rather than one.
+    six pins rather than one (the seventh, `inst_size`, was dropped by ADR-0051's 2026-10-09 ruling: size no longer takes part in the comparison, because both the FT end and the return address are `key + 2` for either size).
     """
     btb = make_btb(cfg_num_sets=1)
     base = 0x6400
     off = 3
-    install(
+    install_at_slot(
         btb,
-        base + 2 * off,
+        base,
+        off,
         target=0x1111,
         br_type=int(BranchType.DirectCond),
-        inst_size=1,
     )
     settle(btb)
     kwargs = {
@@ -1201,7 +1272,7 @@ def test_a_difference_in_any_compared_field_always_writes(field, value):
         "inst_size": 1,
     }
     kwargs[field] = value
-    install(btb, base + 2 * off, **kwargs)
+    install_at_slot(btb, base, off, **kwargs)
     settle(btb)
     rec = _cell_of(read(btb, base), off)
     assert getattr(rec, field) == value, (
@@ -1219,15 +1290,18 @@ def test_a_target_repair_keeps_the_slot_it_already_held():
     """
     btb = make_btb(cfg_num_sets=1)
     base = 0x6600
-    install(
-        btb, base + 2 * 7, target=0x1111, br_type=int(BranchType.DirectCond)
+    install_at_slot(
+        btb, base, 7, target=0x1111, br_type=int(BranchType.DirectCond)
     )
     settle(btb)
     old_slot = _cell_of(read(btb, base), 7).slot
     assert old_slot > 0, "precondition: the record holds a pool slot"
 
-    install(
-        btb, base + 2 * 7, target=0x2222, br_type=int(BranchType.DirectCond)
+    # The repair addresses the SAME record, which after ADR-0051 means the same
+    # KEY: an install written as a start pc would land one slot later and repair a
+    # cell that was never stale.
+    install_at_slot(
+        btb, base, 7, target=0x2222, br_type=int(BranchType.DirectCond)
     )
     settle(btb)
     rec = _cell_of(read(btb, base), 7)

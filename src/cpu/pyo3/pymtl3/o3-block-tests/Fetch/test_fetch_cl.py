@@ -17,7 +17,7 @@ from o3.interfaces.backward_ctrl_ifc import (
 )
 from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
-from o3.per_thread_fetch_cl import FetchStatus
+from o3.per_thread_fetch_cl import FetchStatus, _AB0
 
 from .conftest import (
     make_backward_ctrl_bus,
@@ -183,7 +183,15 @@ class TestGetFetchingThread:
         assert tid1 != tid2
 
     def test_f34_eligible_states(self):
-        """F-34: Running, IcacheAccessComplete, Idle, FtqWait are eligible."""
+        """F-34: Running, IcacheAccessComplete, Idle, Squashing are eligible.
+
+        Restated for ADR-0052 D9.4: `FtqWait` is deleted as a state (a
+        thread-wide veto was closing the request port on the one cycle the
+        prefetch had), so the fourth arm of this pin is now `Squashing`, which
+        the RoundRobin selector must tick so Priority 6 can resolve the
+        transient — the eligibility list the model documents is Running,
+        IcacheAccessComplete, Idle, Squashing, TrapPending.
+        """
         fetch = make_fetch(cfg_max_threads=1)
         # Running
         fetch._cfg_per_thread[0]._pending_status = FetchStatus.Running
@@ -203,8 +211,9 @@ class TestGetFetchingThread:
         assert fetch.get_fetching_thread() == 0
         # Reset skip flag for next test
         fetch._next_thread_skip[0] = False
-        # FtqWait (added: FTQ-dependent fetch wait is an eligible/active state)
-        fetch._cfg_per_thread[0]._pending_status = FetchStatus.FtqWait
+        # Squashing (was FtqWait): a thread in the squash transient must be
+        # ticked or it never leaves it.
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Squashing
         assert fetch.get_fetching_thread() == 0
 
     def test_f35_ineligible_states(self):
@@ -216,13 +225,14 @@ class TestGetFetchingThread:
             # REMOVED: FetchStatus.Blocked — drain stall now goes to Idle
             # REMOVED: FetchStatus.TrapPending — now eligible (10aeb168: a
             #   TrapPending thread must be ticked so it can take the
-            #   Priority-3a TrapPending->Running/FtqWait transition when the
-            #   trap clears; otherwise rv64ui-p-sd deadlocks)
+            #   Priority-3a TrapPending->Running transition when the trap
+            #   clears; otherwise rv64ui-p-sd deadlocks)
             FetchStatus.QuiescePending,
             # REMOVED: FetchStatus.ItlbWait — ITLB handling moved to I-cache
             # REMOVED: FetchStatus.IcacheWaitResponse — I-cache wait now external
             # REMOVED: FetchStatus.IcacheWaitRetry — I-cache retry now external
-            # FtqWait was removed from here — it is now an eligible/active state
+            # FtqWait removed from the enum outright (ADR-0052 D9.4 ruling (1)):
+            #   there is no parked state to be eligible or ineligible for
             FetchStatus.NoGoodAddr,
         ]:
             fetch._cfg_per_thread[0]._pending_status = status
@@ -261,12 +271,19 @@ class TestUpdateFetchStatus:
         fetch.update_fetch_status()
         assert fetch._next_global_status == FetchGlobalStatus.Inactive
 
-    def test_f43_inactive_when_all_ftq_wait(self):
-        """F-43: Global status is Active when all threads are FtqWait
-        (FtqWait is an eligible/active state — FTQ-dependent fetch wait
-        counts as fetching to prevent stalls)."""
+    def test_f43_active_when_all_squashing(self):
+        """F-43: Global status is Active when all threads are in the squash transient.
+
+        Restated for ADR-0052 D9.4, which deleted `FtqWait`: this pin used to
+        record that an FTQ-dependent fetch wait still counts as fetching, so a
+        thread parked there could not make the stage read Inactive and stall the
+        pipeline.  There is no parked state any more — a cycle that cannot
+        assemble writes no status and the thread simply stays where it is — and
+        the state that must keep the stage Active is `Squashing`, which Priority
+        6 can only resolve if the thread keeps being ticked.
+        """
         fetch = make_fetch()
-        fetch._cfg_per_thread[0]._pending_status = FetchStatus.FtqWait
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Squashing
         fetch.update_fetch_status()
         assert fetch._next_global_status == FetchGlobalStatus.Active
 
@@ -300,11 +317,15 @@ class TestResetClear:
         assert fetch._cfg_per_thread[0].get_pc() == 0
 
     def test_f52_clear_states(self):
-        """F-52: clear_states() resets per-thread state."""
+        """F-52: clear_states() resets per-thread state.
+
+        Restated for ADR-0052 D14 rule 1: the rotating "active" buffer index is
+        deleted — `_AB0` is the slot holding the target being assembled, by
+        fixed role, and `get_fetch_buffer_*()` answers from it.
+        """
         fetch = make_fetch()
-        active = fetch._cfg_per_thread[0]._pending_fetch_buf_active
-        fetch._cfg_per_thread[0]._pending_fetch_buf_pc[active] = 0x1000
-        fetch._cfg_per_thread[0]._pending_fetch_buf_valid[active] = True
+        fetch._cfg_per_thread[0]._pending_fetch_buf_pc[_AB0] = 0x1000
+        fetch._cfg_per_thread[0]._pending_fetch_buf_valid[_AB0] = True
         fetch._state_stalls[0].decode = True
         fetch.clear_states(0)
         assert fetch._cfg_per_thread[0].get_fetch_buffer_pc() == 0
@@ -314,9 +335,8 @@ class TestResetClear:
     def test_f53_clear_states_preserves_other_threads(self):
         """F-53: clear_states(tid) only affects specified thread."""
         fetch = make_fetch(cfg_max_threads=2)
-        active1 = fetch._cfg_per_thread[1]._pending_fetch_buf_active
-        fetch._cfg_per_thread[1]._pending_fetch_buf_pc[active1] = 0x2000
-        fetch._cfg_per_thread[1]._pending_fetch_buf_valid[active1] = True
+        fetch._cfg_per_thread[1]._pending_fetch_buf_pc[_AB0] = 0x2000
+        fetch._cfg_per_thread[1]._pending_fetch_buf_valid[_AB0] = True
         fetch.clear_states(0)
         assert fetch._cfg_per_thread[1].get_fetch_buffer_pc() == 0x2000
         assert fetch._cfg_per_thread[1].get_fetch_buffer_valid() is True
@@ -376,7 +396,7 @@ class TestCountFetchingThreads:
 
     def test_f80_zero_when_all_waiting(self):
         """F-80: Returns 0 when all threads in truly inactive wait states
-        (FtqWait and Squashing count as fetching)."""
+        (Squashing counts as fetching; FtqWait is deleted, ADR-0052 D9.4)."""
         fetch = make_fetch()
         # Squashing is now an eligible/fetching state (must be ticked).
         # Use NoGoodAddr for a truly inactive state.
@@ -390,14 +410,19 @@ class TestCountFetchingThreads:
         assert fetch._count_fetching_threads() == 1
 
     def test_f82_counts_eligible_states(self):
-        """F-82: Counts Running, IcacheAccessComplete, Idle, FtqWait threads."""
+        """F-82: Counts Running, IcacheAccessComplete, Idle, Squashing threads.
+
+        Restated for ADR-0052 D9.4: the fourth arm was `FtqWait`, a state the
+        enum no longer has; `Squashing` is the eligible wait state today (it has
+        to be ticked for Priority 6 to resolve it), so the count is unchanged.
+        """
         fetch = make_fetch(cfg_max_threads=4)
         fetch._cfg_per_thread[0]._pending_status = FetchStatus.Running
         fetch._cfg_per_thread[1]._pending_status = (
             FetchStatus.IcacheAccessComplete
         )
         fetch._cfg_per_thread[2]._pending_status = FetchStatus.Idle
-        fetch._cfg_per_thread[3]._pending_status = FetchStatus.FtqWait
+        fetch._cfg_per_thread[3]._pending_status = FetchStatus.Squashing
         assert fetch._count_fetching_threads() == 4
 
 
@@ -458,21 +483,24 @@ class TestSquashAtFetchCL:
         assert pt.get_pc() == 0x2000
         # do_squash() sets _next_status=Squashing immediately (combinational).
         assert pt.get_status() == FetchStatus.Squashing
-        # Squashing -> FtqWait transition requires _tick_dispatch.
+        # Squashing -> Running (Priority 6) requires _tick_dispatch.
         # FetchCL only ticks eligible threads (Running, IcacheAccessComplete,
-        # Idle), so we trigger the transition directly on the per-thread
-        # component.
+        # Idle, Squashing, TrapPending), so we trigger the transition directly
+        # on the per-thread component.
         # After sim_tick(), @update_ff committed the pre-squash _next_status
         # (Idle) to _status, while do_squash set _next_status=Squashing.
         # _check_signals_and_update Priority 6 gates on _status (committed),
         # so we must manually commit Squashing to _status to simulate the
         # next @update_ff cycle.
+        # ADR-0052 D9.4 deleted Priority 7 and with it the `FtqWait` this leg
+        # used to land in: the squash transient resolves straight to Running,
+        # and a cycle with nothing staged simply assembles nothing (D14 rule 1).
         pt._state_status = FetchStatus.Squashing
         fetch._pending_bc = None
         fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
-        assert pt.get_status() == FetchStatus.FtqWait
+        assert pt.get_status() == FetchStatus.Running
 
     def test_f101_decode_squash_calls_do_squash(self):
         """F-101: DecodeSquashToFetchReq via decode_squash_to_fetch calls pt.do_squash() with dec_squash_next_pc."""
@@ -489,14 +517,15 @@ class TestSquashAtFetchCL:
         fetch.sim_tick()
         assert pt.get_pc() == 0x3000
         assert pt.get_status() == FetchStatus.Squashing
-        # Squashing -> FtqWait transition via _tick_dispatch (see f100).
-        # Must manually commit Squashing to _status to simulate @update_ff.
+        # Squashing -> Running (Priority 6) via _tick_dispatch (see f100:
+        # ADR-0052 D9.4 deleted the `FtqWait` recovery arm this leg used to land
+        # in).  Must manually commit Squashing to _status to simulate @update_ff.
         pt._state_status = FetchStatus.Squashing
         fetch._pending_bc = None
         fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
-        assert pt.get_status() == FetchStatus.FtqWait
+        assert pt.get_status() == FetchStatus.Running
 
     def test_f102_trap_pending_sets_flag(self):
         """F-102: When commit_info[tid].trapPending is True, FetchCL.tick() calls pt.set_trap_pending(True)."""
@@ -552,14 +581,15 @@ class TestSquashAtFetchCL:
         # skipped because the thread is already squashing from commit.
         assert pt.get_pc() == 0x2000
         assert pt.get_status() == FetchStatus.Squashing
-        # Squashing -> FtqWait transition via _tick_dispatch (see f100).
-        # Must manually commit Squashing to _status to simulate @update_ff.
+        # Squashing -> Running (Priority 6) via _tick_dispatch (see f100:
+        # ADR-0052 D9.4 deleted the `FtqWait` recovery arm this leg used to land
+        # in).  Must manually commit Squashing to _status to simulate @update_ff.
         pt._state_status = FetchStatus.Squashing
         fetch._pending_bc = None
         fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
-        assert pt.get_status() == FetchStatus.FtqWait
+        assert pt.get_status() == FetchStatus.Running
 
     def test_f106_squash_redirects_pc(self):
         """F-106: After commit squash, per-thread PC is updated to commit_info[tid].pc."""
@@ -593,7 +623,7 @@ class TestSquashAtFetchCL:
         assert pt.get_fetch_queue_size() == 0
 
     def test_f108_squash_sets_delayed_commit(self):
-        """F-108: After commit squash, per-thread delayed_commit is set then cleared on Squashing→FtqWait transition."""
+        """F-108: After commit squash, per-thread delayed_commit is set then cleared when Priority 6 resolves the Squashing transient (ADR-0052 D9.4 deleted the Squashing→FtqWait arm; it now goes straight to Running)."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
@@ -606,7 +636,7 @@ class TestSquashAtFetchCL:
         fetch.sim_tick()
         # do_squash() sets delayed_commit=True
         assert pt.get_delayed_commit() is True
-        # Squashing -> FtqWait transition clears delayed_commit.
+        # Squashing -> Running (Priority 6) clears delayed_commit.
         # FetchCL only ticks eligible threads, so we trigger the
         # transition directly via _tick_dispatch.
         # Must manually commit Squashing to _status to simulate @update_ff
@@ -1157,7 +1187,7 @@ class TestFTExitPreDecodeFacts:
     def _inst_at_ft_exit(self, pt, insn, **kw):
         """Build the FT's EXIT instruction from real encoding bytes."""
         return pt.build_inst(
-            pc=0x1000, next_pc=0x1002, machInst=insn, inst_size=2,
+            pc=0x1000, next_pc=0x1002, machInst=insn,
             ftq_end_pc=0x1002, **kw
         )
 
@@ -1184,7 +1214,7 @@ class TestFTExitPreDecodeFacts:
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         inst = pt.build_inst(
-            pc=0x1000, next_pc=0x1002, machInst=self.C_J, inst_size=2,
+            pc=0x1000, next_pc=0x1002, machInst=self.C_J,
             ftq_end_pc=0x1008, ftq_is_branch=False,
             ftq_predicted_taken=True,
         )

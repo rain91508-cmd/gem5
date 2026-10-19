@@ -2,9 +2,10 @@
 
 Spec reference: Fetch Block Spec Sections 5-9.
 
-Per-thread fetch state machine: tracks fetch PC, fetch queue (linked list of
-in-flight cache lines), decode queue (pre-decode buffer), and the
-instruction buffer (output to Decode).
+Per-thread fetch state machine: tracks the assembly PC, the two assemble stages
+`AB0`/`AB1` (each one fetch target's bytes plus its FT stamp), the prefetch data
+buffer (the outstanding claims), the fetch queue, and the instruction buffer
+(output to Decode).
 
 Interface Contract:
   - tick_req     : CalleeIfcCL — per-cycle tick (advance one cycle)
@@ -38,9 +39,12 @@ State Invariants:
 
 import os
 import sys
+from dataclasses import dataclass
 from enum import IntEnum
+from typing import Optional
 
 from pymtl3 import *
+
 
 # ---------------------------------------------------------------------------
 # Path setup: pyisa
@@ -59,6 +63,7 @@ from riscv.decoder import (
     decode_opClass,
 )
 
+from .interfaces.bpu_btb_ifc_v2 import key_from_bytes
 from .interfaces.fetch_decode_ifc import (
     DynInstFetchDecode,
 )
@@ -166,6 +171,15 @@ _OPCLASS_MAP = {
 # ---------------------------------------------------------------------------
 
 
+#: Bytes in ONE fetch window: `FtSizeSlots` slots of 2 bytes (BAC §0.2(1)).
+#:
+#: Fetch keeps its own name for it rather than importing a sibling component, but
+#: the VALUE now comes from `O3Params.FtSize` (ADR-0052), so the two can no longer
+#: drift apart by convention. This file is still the only place the number is an
+#: ASSERTION rather than a fact of the request: ADR-0052 makes the window the
+#: fetch unit, so the check below bounds the width the front end may be built at.
+FT_SIZE_BYTES = P.FtSize
+
 class FetchStatus(IntEnum):
     """Per-thread fetch FSM states.
 
@@ -183,7 +197,14 @@ class FetchStatus(IntEnum):
     # 7-9 removed: ItlbWait, IcacheWaitResponse, IcacheWaitRetry
     # (ITLB and I-cache miss handling are external to Fetch)
     IcacheAccessComplete = 10
-    FtqWait = 11
+    # 11 removed (ADR-0052 D9.4, then D13): FtqWait.  A release used to park the
+    # thread here so the request port could not re-ask the target whose pair pop
+    # was still in flight.  ADR-0052 D9.4 deleted the parking and moved the refusal
+    # to the port by NAME; ADR-0052 D13 deleted the refusal too, because the pair is
+    # now released AT the fill, so there is no window in which Fetch names a target
+    # it has already freed.  What is left is that no state was ever needed: a cycle
+    # that cannot assemble simply does not assemble.
+
     NoGoodAddr = 12
 
 
@@ -202,6 +223,66 @@ class _ICacheBufState(IntEnum):
 
 
 # ---------------------------------------------------------------------------
+# Assemble stages (ADR-0052 D9.4)
+# ---------------------------------------------------------------------------
+
+#: The stage holding the fetch target the QUEUE is on — the older of the two, and
+#: the only source of an instruction's head. Fixed index: the roles are the stages,
+#: so there is no "which one is active" cursor to keep in step with anything.
+_AB0 = 0
+#: The stage holding the target AFTER `_AB0` in the prefetch buffer's order, filled
+#: just in time so that the instruction whose KEY is `_AB0`'s exclusive end can be
+#: completed inside `_AB0`'s cycle (the straddle, BAC v2 §0.2(7)).
+_AB1 = 1
+
+#: ANALYZER causality probe (env-gated, throwaway): 0 = the built order
+#: (requester then `_service_stages`), 1 = `_service_stages` then the requester.
+
+
+# ---------------------------------------------------------------------------
+# FT stamp (ADR-0052 D9)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FetchTargetStamp:
+    """THE fetch target a prefetch was made FOR — identity, prediction, geometry.
+
+    ADR-0052 D9: the stamp is created when the request is issued, copied from the
+    FTQ entry the request cursor names, and travels FTQ entry -> prefetch-buffer
+    entry -> assemble stage.  It is an FT's *identity*, not a pointer to an FTQ
+    entry: the entry it was copied from may be popped, squashed or overwritten
+    while these bytes are still in flight, and the bytes must still be able to say
+    what they are for.
+
+    Within it, the fields play two different parts.  `end_pc` is the target's NAME
+    — what the ledger's coverage test, the release's assertion and the stage gate
+    compare (ADR-0052 D9.3c).  `bb_idx` is not part of that name: BAC re-forms a loop
+    body under a fresh row over the same range every generation, the bytes do not
+    change when the row does, and keying any of those three on the pair deadlocks the
+    front end.  It rides along because the successor's row has to arrive with its
+    bytes for the straddle, and because attribution records the generation.
+
+    Frozen and allocated once per request, so a buffered copy can never be
+    re-pointed at a different fetch target.
+    """
+
+    start_pc: int = 0
+    end_pc: int = 0
+    bb_idx: Optional[int] = None
+    window_base: int = 0
+    slots_valid: int = 0
+    pred_target: int = 0
+    is_branch: bool = False
+    branch_taken: bool = False
+
+    @property
+    def ft_len(self) -> int:
+        """Bytes the FT claims (BAC end-of-FT laws make this 2..FT_SIZE)."""
+        return self.end_pc - self.start_pc
+
+
+# ---------------------------------------------------------------------------
 # PerThreadFetchCL --- Section 2.8
 # ---------------------------------------------------------------------------
 
@@ -211,7 +292,9 @@ class PerThreadFetchCL(Component):
 
     Spec reference: Section 2.8 Per-Thread Fetch, Section 5.4 State.
     Decoupled front-end mode only.  RISC-V fixed-width instructions.
-    Double-buffered fetchBuf with merge register for line boundary spanning.
+    Two fixed-role assemble stages, `AB0` (the fetch target being assembled) and `AB1` (its
+    successor), each holding one target's bytes AND its FT stamp (ADR-0052 D14). A fill is the only
+    pop; there is no merge register, no carried halfword and no line-rotation state.
     I-cache linked buffer for tracking outstanding I-cache requests.
 
     State update discipline (CL modeling guidelines):
@@ -239,15 +322,38 @@ class PerThreadFetchCL(Component):
         cfg_fetch_width=P.MaxWidth,
         cfg_fetch_queue_size=P.FetchQueueDepth,
         cfg_fetch_buffer_size=16,
-        cfg_cache_blk_size=64,
+        cfg_cache_blk_size=P.CacheBlkSize,
         cfg_inst_size=P.InstSizeBytes,
-        cfg_max_outstanding=4,
+        cfg_max_outstanding=P.FetchPdbEntries,
         cfg_initial_pc=0,
     ):
         s._cfg_tid = cfg_tid
         s._cfg_fetch_width = cfg_fetch_width
         s._cfg_fetch_queue_size = cfg_fetch_queue_size
         s._cfg_cache_blk_size = cfg_cache_blk_size
+        # ADR-0052 D1/D7: the unit Fetch fetches, buffers and indexes by is the
+        # FETCH WINDOW, not the cache line. `cfg_cache_blk_size` survives only as the
+        # raise below (a window must fit in a line, because the cache will not hand
+        # over more); every byte-offset computation from here on uses the window.
+        s._cfg_fetch_window = FT_SIZE_BYTES
+        # ADR-0051 (ruled 2026-10-10, option 2): a fetch line must be at least one
+        # window. The consequence is not cosmetic — with `blk >= FT_SIZE` every
+        # 32B-aligned window lies wholly inside one line, so (i) the FTQ peek's
+        # line is `line(start_pc)` whatever byte of the FT you ask about, and (ii)
+        # no instruction an FT CLAIMS can cross a line, because a line end is also a
+        # window end and an instruction crossing a window end is the SUCCESSOR's
+        # (BAC §0.2(1)/(3)) — the successor STAGE (`_AB1` of ADR-0052 D9.4), not a
+        # line-straddle merge, is what spans that boundary now. Below one window the
+        # equivalence fails and a fetch target could claim bytes across two lines,
+        # which is why this is a raise and not a comment.
+        if cfg_cache_blk_size < FT_SIZE_BYTES:
+            raise ValueError(
+                f"PerThreadFetchCL: cfg_cache_blk_size={cfg_cache_blk_size} < one "
+                f"fetch window ({FT_SIZE_BYTES}B). At that line size a 32-bit "
+                "instruction can cross a line inside a single FT, so the fetch "
+                "merge path is required and the FTQ peek must go back to "
+                "covering the FT's last claimed byte (ADR-0051, ADR-0018 §2)."
+            )
         s._cfg_inst_size = cfg_inst_size
         s._cfg_num_insts = cfg_fetch_buffer_size // cfg_inst_size
         s._cfg_max_outstanding = cfg_max_outstanding
@@ -285,6 +391,10 @@ class PerThreadFetchCL(Component):
         s._pending_next_icache_buf_txn_id = [
             0
         ] * s._cfg_num_icache_buf_slots  # txn_id stored at each entry
+        # ADR-0052 D9: the fetch target this entry was REQUESTED FOR, stamped at
+        # allocation.  Immutable objects, never mutated in place; the array holds
+        # references and is shallow-copied at commit.
+        s._pending_next_icache_buf_ft = [None] * s._cfg_num_icache_buf_slots
         s._pending_next_icache_buf_head = 0  # head index (0 = empty)
         s._pending_next_icache_buf_tail = 0  # tail index (0 = empty)
         s._pending_next_icache_buf_count = 0  # number of entries
@@ -315,6 +425,7 @@ class PerThreadFetchCL(Component):
         s._state_icache_buf_txn_id = [
             0
         ] * s._cfg_num_icache_buf_slots  # txn_id stored at each entry
+        s._state_icache_buf_ft = [None] * s._cfg_num_icache_buf_slots
         s._state_icache_buf_head = 0  # head index (0 = empty)
         s._state_icache_buf_tail = 0  # tail index (0 = empty)
         s._state_icache_buf_count = 0  # number of entries
@@ -327,31 +438,40 @@ class PerThreadFetchCL(Component):
 
         # ----------------------------------------------------------------
         # Internal state --- Section 5.4
-        # Double-buffered fetchBuf with merge register (B1)
+        # The two assemble stages: `AB0`/`AB1` (ADR-0052 D14) -- bytes, window, fault, stamp
         # ----------------------------------------------------------------
         # R_FV12: FetchStatus.Idle is a module-level IntEnum constant —
         # treated as a valid const initializer.
         s._state_status = FetchStatus.Idle
         s._state_pc = s._cfg_initial_pc
-        # Single-owner FT pop (frozen scheme, 2026-10-09): the end_pc of the FT
-        # whose pop was OWNED by the exit-redirect path.  While it matches the
-        # current head's end_pc, the exhausted-range pop must NOT fire — one FT
-        # is released EXACTLY once.  Set by the redirect, expires after one
-        # cycle (cleared at the top of _fetch), so a dropped pop retries.
-        s._state_pop_owner_ft = -1
-        s._pending_next_pop_owner_ft = -1
+        # ADR-0052 D9.2 rule (i), held as a STANDING request: the request cursor must
+        # be re-seated on the fetch target the walk is standing on.  It is raised by
+        # whichever path destroys the prefetch buffer (`do_squash`) and cleared
+        # when the requester sees it honoured.  It
+        # must STAND across cycles rather than be issued on the spot: the squash's FTQ
+        # clear is applied at the SAME clock edge, so seating in that cycle puts the
+        # cursor on a chain about to be emptied, and the entries appended after it are
+        # then never asked for.  Measured on `rv64uc-p-rvc`: committing stopped at
+        # 0x8000019c with the cursor naming nothing, the prefetch buffer empty and the
+        # FTQ head valid.
+        s._state_peek_rearm = False
+        s._pending_peek_rearm_raise = False
+        s._pending_peek_rearm_clear = False
         s._state_fetch_offset = 0
-        s._state_fetch_buf = [0, 0]  # Double-buffered cache line data
-        s._state_fetch_buf_pc = [0, 0]  # Aligned PC of each buffer
-        s._state_fetch_buf_valid = [False, False]  # Per-buffer valid flags
-        s._state_fetch_buf_active = 0  # Which buffer is active (0 or 1)
-        s._state_fetch_buf_merge = (
-            0  # Merge register for line boundary spanning
-        )
-        s._state_fetch_buf_merge_valid = False  # Merge register has valid data
-        s._state_fetch_buf_merge_len = (
-            0  # Number of valid bytes in merge register
-        )
+        # ADR-0052 D9.4: TWO ASSEMBLE STAGES WITH FIXED ROLES. `_AB0` holds the fetch
+        # target the queue is on and is the only source of an instruction's HEAD;
+        # `_AB1` holds the target after it and is the source of the straddling
+        # instruction's TAIL. The roles are the indices, so there is no active cursor
+        # to keep in step with the queue and no alternation: a consumed `_AB0` is
+        # replaced by shifting `_AB1` into it.
+        # ADR-0052 D9/D9.3: the stamp of the fetch target the bytes in this stage
+        # were requested FOR, written by the stage's only writer when the
+        # prefetch-buffer entry is taken into it. It travels with the bytes, so a
+        # stage can say which target it holds without consulting any cursor.
+        s._state_fetch_buf = [0, 0]
+        s._state_fetch_buf_pc = [0, 0]
+        s._state_fetch_buf_valid = [False, False]
+        s._state_fetch_buf_ft = [None, None]
         s._state_delayed_commit = False
         s._state_interrupt_pending = False
         s._state_trap_pending = False
@@ -379,12 +499,70 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf = [0, 0]
         s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_ft = [None, None]
+        # ADR-0052 D14 rule 1: A SLOT'S STORED STATE IS ONLY E OR V, and `V` is
+        # `_pending_fetch_buf_valid`.  `C` is NOT a third state: it is this flag,
+        # the combinational fact "the assembly finished with this valid slot's
+        # target in THIS cycle", raised by `_fetch`/`_complete_straddle`, read by
+        # `_service_stages` at the end of the same cycle and cleared at the start
+        # of every tick.  The clock edge then turns `V and C` with no fill landing
+        # into `E`; a `V and C` slot that a fill or a shift lands in stays `V`.
+        # It is never registered, so there is no `_state_ab_used` and no stored
+        # "consumed" state to keep in step with the assembly.
+        s._pending_ab_used = [False, False]
+        # ADR-0052 D9.3: the pair pop is positional, so a stage filled from the
+        # FIFO head must be the successor's. `_releases` counts the pops taken and
+        # `_mismatch` counts those that named something else -- a request-path defect
+        # in the same class as `release_accounting_mismatch`, required to be 0.
+        # --- ADR-0052 D15 pairing counters ------------------------------
+        # The claim's life, counted at each act that can begin or end it:
+        # `_icache_buf_allocate` is the only place a claim begins, and
+        # `_load_stage_at` (THE FILL, and the only pop) and `_icache_buf_squash`
+        # the only places it ends.  get_perf() evaluates
+        # allocs - fills - discarded - live, which must be 0.  `peek_consumes`
+        # (the cursor advance, raised only on a grant) and `icache_requests` must
+        # each equal `allocs`: the foundation law, one I-cache request per fetch
+        # target the queue presented, none passed over and none asked for twice.
+        s._pending_perf_pdb_allocs = 0
+        s._pending_perf_ab_fills = 0
+        s._pending_perf_pdb_discarded = 0
+        s._pending_perf_peek_consumes = 0
+        s._pending_perf_icache_requests = 0
+        # D14's act-less row, counted: a cycle whose assembly PC is BELOW the
+        # target staged in `_AB0`.  The case table gives that state no act, so it
+        # stalls, and a stall with no filling act behind it is a permanent park --
+        # which is what `median` and `memcpy` did under D13.  Counting it turns
+        # "unreachable by construction" into a number a gate can require to be 0.
+        s._pending_perf_pc_below_stage = 0
+        s._state_perf_pdb_allocs = 0
+        s._state_perf_ab_fills = 0
+        s._state_perf_pdb_discarded = 0
+        s._state_perf_peek_consumes = 0
+        s._state_perf_icache_requests = 0
+        s._state_perf_pc_below_stage = 0
+        s._pending_perf_pair_pop_releases = 0
+        s._pending_perf_pair_pop_mismatch = 0
+        s._pending_perf_pair_pop_stale = 0
+        s._state_perf_pair_pop_releases = 0
+        s._state_perf_pair_pop_mismatch = 0
+        s._state_perf_pair_pop_stale = 0
+        # ADR-0052 D9.3c: valid stages seen with NO FT stamp. The machine cannot produce
+        # one, so this must read 0 on every program; nonzero means the identity gate is
+        # being bypassed by an unstamped stage.
+        s._pending_perf_stage_unstamped = 0
+        s._state_perf_stage_unstamped = 0
+        # ADR-0052 D9.4: how many times the walk reached a straddling instruction and
+        # completed it from `_AB1` in the predecessor's cycle, and how many times the
+        # tail was NOT in hand so the walk waited. `emitted` must be nonzero on
+        # compressed code or the increment is untested; `waited` is its honest cost.
+        s._pending_perf_pair_pop_undelivered = 0
+        s._state_perf_pair_pop_undelivered = 0
+        s._pending_perf_straddle_emitted = 0
+        s._pending_perf_straddle_waited = 0
+        s._state_perf_straddle_emitted = 0
+        s._state_perf_straddle_waited = 0
         s._pending_fetch_buf_fault = [0, 0]
         s._pending_fetch_buf_fault_addr = [0, 0]
-        s._pending_fetch_buf_active = 0
-        s._pending_fetch_buf_merge = 0
-        s._pending_fetch_buf_merge_valid = False
-        s._pending_fetch_buf_merge_len = 0
         s._pending_delayed_commit = False
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
@@ -425,6 +603,7 @@ class PerThreadFetchCL(Component):
         # `slot = (pc - window_base) >> 1` and `is_member`.
         s._pending_ftq_window_base = 0
         s._pending_ftq_slots_valid = 0
+        s._pending_ftq_start_pc = 0
 
         # ===================================================================
         # @update_ff --- Next-state commit (replaces latch_state)
@@ -437,16 +616,33 @@ class PerThreadFetchCL(Component):
                 # initial value declared in construct.
                 s._state_status = FetchStatus.Idle  # matches construct
                 s._state_pc = s._cfg_initial_pc
-                s._state_pop_owner_ft = -1
-                s._pending_next_pop_owner_ft = -1
+                s._state_peek_rearm = False
+                s._pending_peek_rearm_raise = False
+                s._pending_peek_rearm_clear = False
                 s._state_fetch_offset = 0
                 s._state_fetch_buf = [0, 0]
                 s._state_fetch_buf_pc = [0, 0]
                 s._state_fetch_buf_valid = [False, False]
-                s._state_fetch_buf_active = 0
-                s._state_fetch_buf_merge = 0
-                s._state_fetch_buf_merge_valid = False
-                s._state_fetch_buf_merge_len = 0
+                s._state_fetch_buf_ft = [None, None]
+                s._state_perf_pair_pop_releases = 0
+                s._pending_perf_pdb_allocs = 0
+                s._pending_perf_ab_fills = 0
+                s._pending_perf_pdb_discarded = 0
+                s._pending_perf_peek_consumes = 0
+                s._pending_perf_icache_requests = 0
+                s._state_perf_pdb_allocs = 0
+                s._state_perf_ab_fills = 0
+                s._state_perf_pdb_discarded = 0
+                s._state_perf_peek_consumes = 0
+                s._state_perf_icache_requests = 0
+                s._pending_perf_pc_below_stage = 0
+                s._state_perf_pc_below_stage = 0
+                s._state_perf_pair_pop_mismatch = 0
+                s._state_perf_pair_pop_stale = 0
+                s._state_perf_pair_pop_undelivered = 0
+                s._state_perf_stage_unstamped = 0
+                s._state_perf_straddle_emitted = 0
+                s._state_perf_straddle_waited = 0
                 s._state_delayed_commit = False
                 s._state_interrupt_pending = False
                 s._state_trap_pending = False
@@ -472,12 +668,22 @@ class PerThreadFetchCL(Component):
                 s._pending_fetch_buf = [0, 0]
                 s._pending_fetch_buf_pc = [0, 0]
                 s._pending_fetch_buf_valid = [False, False]
+                s._pending_fetch_buf_ft = [None, None]
+                # ADR-0052 D14 rule 1: `C` is per-cycle, not stored; the reset (and
+                # the clear at the top of every tick) is the only thing that can put
+                # it low, and no slot has a stored "consumed" state to reset.
+                s._pending_ab_used = [False, False]
+                s._pending_perf_pair_pop_releases = 0
+                s._pending_perf_pair_pop_mismatch = 0
+                s._pending_perf_pair_pop_stale = 0
+                s._pending_perf_stage_unstamped = 0
+                s._state_perf_stage_unstamped = 0
                 s._pending_fetch_buf_fault = [0, 0]
                 s._pending_fetch_buf_fault_addr = [0, 0]
-                s._pending_fetch_buf_active = 0
-                s._pending_fetch_buf_merge = 0
-                s._pending_fetch_buf_merge_valid = False
-                s._pending_fetch_buf_merge_len = 0
+                s._pending_perf_straddle_emitted = 0
+                s._pending_perf_straddle_waited = 0
+                s._pending_perf_pair_pop_undelivered = 0
+                s._state_perf_pair_pop_undelivered = 0
                 s._pending_delayed_commit = False
                 s._pending_fault_pending_valid = False
                 s._pending_fault_pending_data = 0
@@ -520,6 +726,9 @@ class PerThreadFetchCL(Component):
                 s._pending_next_icache_buf_txn_id = [
                     0
                 ] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_ft = [
+                    None
+                ] * s._cfg_num_icache_buf_slots
                 s._pending_next_icache_buf_head = 0
                 s._pending_next_icache_buf_tail = 0
                 s._pending_next_icache_buf_count = 0
@@ -547,6 +756,7 @@ class PerThreadFetchCL(Component):
                 s._state_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
                 s._state_icache_buf_next = [0] * s._cfg_num_icache_buf_slots
                 s._state_icache_buf_txn_id = [0] * s._cfg_num_icache_buf_slots
+                s._state_icache_buf_ft = [None] * s._cfg_num_icache_buf_slots
                 s._state_icache_buf_head = 0
                 s._state_icache_buf_tail = 0
                 s._state_icache_buf_count = 0
@@ -565,29 +775,72 @@ class PerThreadFetchCL(Component):
                 s._pending_ftq_pred_target = 0
                 s._pending_ftq_bb_idx = None
                 s._pending_ftq_end_pc = 0
+                # R17: the latch is refreshed from `_AB0`'s stamp by
+                # `_latch_stage_stamp` in every cycle the walk runs, so a reset has to
+                # clear it too -- otherwise a previous life's FT start survives into a
+                # cycle where no live stage produced it.
+                s._pending_ftq_start_pc = 0
                 s._pending_ftq_window_base = 0
                 s._pending_ftq_slots_valid = 0
             else:
                 # Commit: copy _next_* to _*
                 s._state_status = s._pending_status
                 s._state_pc = s._pending_pc
-                s._state_pop_owner_ft = s._pending_next_pop_owner_ft
-                # Single-owner FT pop: the ownership window is exactly ONE
-                # committed cycle regardless of whether _fetch runs (the
-                # redirect parks the thread in FtqWait, where _fetch is not
-                # called — an expiry placed in _fetch would never fire and the
-                # stale-head pop would be suppressed forever -> livelock).
-                s._pending_next_pop_owner_ft = -1
+                if s._pending_peek_rearm_raise:
+                    s._state_peek_rearm = True
+                    s._pending_peek_rearm_raise = False
+                elif s._pending_peek_rearm_clear:
+                    s._state_peek_rearm = False
+                    s._pending_peek_rearm_clear = False
                 s._state_fetch_offset = s._pending_fetch_offset
                 s._state_fetch_buf = list(s._pending_fetch_buf)
                 s._state_fetch_buf_pc = list(s._pending_fetch_buf_pc)
                 s._state_fetch_buf_valid = list(s._pending_fetch_buf_valid)
-                s._state_fetch_buf_active = s._pending_fetch_buf_active
-                s._state_fetch_buf_merge = s._pending_fetch_buf_merge
-                s._state_fetch_buf_merge_valid = (
-                    s._pending_fetch_buf_merge_valid
+                s._state_fetch_buf_ft = list(s._pending_fetch_buf_ft)
+                s._state_perf_pdb_allocs += s._pending_perf_pdb_allocs
+                s._state_perf_ab_fills += s._pending_perf_ab_fills
+                s._state_perf_pdb_discarded += (
+                    s._pending_perf_pdb_discarded
                 )
-                s._state_fetch_buf_merge_len = s._pending_fetch_buf_merge_len
+                s._state_perf_peek_consumes += (
+                    s._pending_perf_peek_consumes
+                )
+                s._state_perf_icache_requests += (
+                    s._pending_perf_icache_requests
+                )
+                s._pending_perf_pdb_allocs = 0
+                s._pending_perf_ab_fills = 0
+                s._pending_perf_pdb_discarded = 0
+                s._pending_perf_peek_consumes = 0
+                s._pending_perf_icache_requests = 0
+                s._state_perf_pc_below_stage += (
+                    s._pending_perf_pc_below_stage
+                )
+                s._pending_perf_pc_below_stage = 0
+                s._state_perf_pair_pop_releases += (
+                    s._pending_perf_pair_pop_releases
+                )
+                s._state_perf_pair_pop_mismatch += (
+                    s._pending_perf_pair_pop_mismatch
+                )
+                s._state_perf_pair_pop_stale += (
+                    s._pending_perf_pair_pop_stale
+                )
+                s._state_perf_stage_unstamped += s._pending_perf_stage_unstamped
+                s._pending_perf_stage_unstamped = 0
+                s._pending_perf_pair_pop_releases = 0
+                s._pending_perf_pair_pop_mismatch = 0
+                s._pending_perf_pair_pop_stale = 0
+                s._state_perf_pair_pop_undelivered += (
+                    s._pending_perf_pair_pop_undelivered
+                )
+                s._pending_perf_pair_pop_undelivered = 0
+                s._state_perf_straddle_emitted += (
+                    s._pending_perf_straddle_emitted
+                )
+                s._state_perf_straddle_waited += s._pending_perf_straddle_waited
+                s._pending_perf_straddle_emitted = 0
+                s._pending_perf_straddle_waited = 0
                 s._state_delayed_commit = s._pending_delayed_commit
                 s._state_fault_pending_valid = s._pending_fault_pending_valid
                 s._state_fault_pending_data = s._pending_fault_pending_data
@@ -634,6 +887,7 @@ class PerThreadFetchCL(Component):
                 s._state_icache_buf_txn_id = list(
                     s._pending_next_icache_buf_txn_id
                 )
+                s._state_icache_buf_ft = list(s._pending_next_icache_buf_ft)
                 s._state_icache_buf_head = s._pending_next_icache_buf_head
                 s._state_icache_buf_tail = s._pending_next_icache_buf_tail
                 s._state_icache_buf_count = s._pending_next_icache_buf_count
@@ -713,11 +967,6 @@ class PerThreadFetchCL(Component):
             s.clear_states()
         elif ctrl_req.cmd == "reset_stage":
             s.reset_stage()
-        elif ctrl_req.cmd == "flush_fetch":
-            # ADR 0011: store-to-fetch coherence — invalidate fetch/merge
-            # buffers without redirecting PC, so the next fetch re-reads
-            # memory (self-modifying-code eventuality).
-            s.flush_fetch_buffers()
 
     def _drain_dispatch(s, n):
         """CalleeIfcCL dispatch for drain_fetch_queue()."""
@@ -748,15 +997,20 @@ class PerThreadFetchCL(Component):
         Returns:
             PerThreadFetchTickResp with all state changes.
         """
+        # ADR-0052 D14 rule 1: `C` is a COMBINATIONAL fact about THIS cycle, so it
+        # is cleared at the top of every tick and raised again only by the assembly
+        # that runs below.  It is never registered and never carries across an edge:
+        # the edge's transition (`V and C` and nothing lands -> `E`) is applied by
+        # `_service_stages` writing the pending slot state at the END of this cycle.
+        s._pending_ab_used = [False, False]
         # Initialise response accumulator (reads from _next_* for
         # same-cycle visibility after do_squash)
-        active = s._pending_fetch_buf_active
         s._pending_resp = PerThreadFetchTickResp(
             pt_new_fetch_status=s._pending_status.value,
             pt_new_pc=s._pending_pc,
             pt_new_fetch_offset=s._pending_fetch_offset,
-            pt_new_fetch_buffer_valid=s._pending_fetch_buf_valid[active],
-            pt_new_fetch_buffer_pc=s._pending_fetch_buf_pc[active],
+            pt_new_fetch_buffer_valid=s._pending_fetch_buf_valid[_AB0],
+            pt_new_fetch_buffer_pc=s._pending_fetch_buf_pc[_AB0],
             pt_new_delayed_commit=s._pending_delayed_commit,
             pt_new_interrupt_pending=s._state_interrupt_pending
             or s._pending_interrupt_pending,
@@ -776,7 +1030,6 @@ class PerThreadFetchCL(Component):
             pt_bac_resteer_req_pc=0,
             pt_bac_resteer_req_bb_idx=None,
             pt_ftq_pop_req=False,
-            pt_ftq_clear_head_history=False,
             pt_ftq_peek_advance=False,
             pt_dyninsts=[],
             pt_status_change=False,
@@ -795,21 +1048,13 @@ class PerThreadFetchCL(Component):
             FetchStatus.Running,
             FetchStatus.IcacheAccessComplete,
         ):
-            # Logically-correct stall (user directive, 2026-09-10): fetch must
-            # NEVER extract or emit downstream without a valid FTQ head that
-            # defines the FT boundary.  With no head, every FT-boundary/exit
-            # test inside _fetch is `if pt_ftq_head_valid:`-gated, so the
-            # extraction loop would have NO boundary at all and would emit
-            # instructions with is_exit=0/ptgt=0 — i.e. fabricate a
-            # fall-through that the pipeline later has to squash.  Stall
-            # instead: emit NO instruction downstream and wait for the head.
-            # Recovery is the existing FtqWait->Running transition
-            # (checkSignalsAndUpdate Priority 7), which fires as soon as a
-            # valid head is available.
-            if not tick_req.pt_ftq_head_valid:
-                s._pending_status = FetchStatus.FtqWait
-            else:
-                s._fetch(tick_req)
+            # ADR-0052 D13: there is no FTQ head to gate on, because Fetch holds
+            # no copy of the queue.  The equivalent stall is inside `_fetch`: no
+            # settled stage means no FT boundary, and a walk without a boundary
+            # would emit instructions with `is_exit=0`/`ptgt=0` -- a fabricated
+            # fall-through the pipeline later has to squash.  `_ensure_ab0` is that
+            # test now, and it is the same law with one fewer state.
+            s._fetch(tick_req)
 
         # Phase 3: Build final response
         resp = s._pending_resp
@@ -817,10 +1062,10 @@ class PerThreadFetchCL(Component):
         resp.pt_new_pc = s._pending_pc
         resp.pt_new_fetch_offset = s._pending_fetch_offset
         resp.pt_new_fetch_buffer_valid = s._pending_fetch_buf_valid[
-            s._pending_fetch_buf_active
+            _AB0
         ]
         resp.pt_new_fetch_buffer_pc = s._pending_fetch_buf_pc[
-            s._pending_fetch_buf_active
+            _AB0
         ]
         resp.pt_new_delayed_commit = s._pending_delayed_commit
         resp.pt_new_interrupt_pending = (
@@ -837,13 +1082,24 @@ class PerThreadFetchCL(Component):
         if s._state_status != s._pending_status:
             resp.pt_status_change = True
 
-        # Plan-set 2026-08-28 round 4 (FTQ-peek-driven I-cache request):
-        # the ONLY second I-cache request source is the FTQ peek (the next
-        # FT's line), replacing the blind linear prefetch.  One request
-        # source per cycle per thread (demand XOR peek) — the single-slot
-        # _next_caller_icache_req is no longer a two-writer race.
-        # Must run before s._pending_resp is cleared below.
-        s._issue_peek_icache_request(tick_req)
+        # ADR-0052 D9.2: one requester for the whole front end, driven by the
+        # fetch-target cursor.  It runs after the walk so the walk's own state
+        # (status, resteer) is settled, and it is the only writer of the single
+        # request slot.  Must run before s._pending_resp is cleared below.
+        # ADR-0052 D14 rule 3: THE TWO-SLOT ASSEMBLY PROTOCOL RUNS ONCE PER CYCLE,
+        # HERE, unconditionally -- after the walk and after the requester -- because
+        # a cycle in which the walk stalled must still fill.  It is the only place a
+        # slot changes state and the only place the pair is popped, so a target that
+        # the queue has cannot also be a target the assembly still holds.
+        # Must run before `s._pending_resp` is cleared below: a fill raises the pop
+        # on this cycle's response.
+        #
+        # Order between the two is not a law (ADR-0052 D15): coverage is the cursor's
+        # handshake, not a ledger lookup, so a fill freeing an entry cannot make the
+        # requester re-ask a target it just consumed.  An earlier probe toggled this
+        # order to test the name-keyed law and is deleted with that law.
+        s._request_next_ft(tick_req)
+        s._service_stages()
 
         # Clear per-cycle temporaries
         s._pending_resp = None
@@ -866,8 +1122,8 @@ class PerThreadFetchCL(Component):
           Priority 3: trap pending -> set TrapPending, return
           Priority 4: decode squash -> do_squash(), return
           Priority 5: drain stall check -> Idle (if not in wait states)
-          Priority 6: Squashing -> Running (or FtqWait if FTQ empty)
-          Priority 7: FtqWait -> Running (if FTQ non-empty)
+          Priority 6: Squashing -> Running
+          Priority 7 removed (ADR-0052 D9.4): there is no FtqWait to recover from.
 
         Reads from _next_* for same-cycle visibility (e.g. after
         do_squash).  The Squashing -> Running transition (Priority 6)
@@ -936,7 +1192,7 @@ class PerThreadFetchCL(Component):
             # transient resolves via P6 next cycle; trap_pending remains
             # asserted (level-held by Commit) so P3 re-fires after it.
 
-        # Priority 3a: TrapPending -> Running/FtqWait (when trap_pending cleared)
+        # Priority 3a: TrapPending -> Running (when trap_pending cleared)
         # Spec gap fix (Problem 7a, 2026-08-07): Fetch Block Spec Section 3.8
         # did not define TrapPending as a source state for -> Running.
         # Without this, Fetch stays in TrapPending forever when commit's
@@ -954,16 +1210,13 @@ class PerThreadFetchCL(Component):
             if s._pending_status != FetchStatus.Squashing:
                 # (pt_stalls_drain gate removed 2026-10-01 — flag was
                 # always False; see LSQ_Block_Spec.md §1.3 removal note.)
-                if tick_req.pt_ftq_head_valid:
-                    s._pending_status = FetchStatus.Running
-                else:
-                    s._pending_status = FetchStatus.FtqWait
+                s._pending_status = FetchStatus.Running
                 return True
 
         # Priority 4: decode squash -> do_squash(), return
         # Decode squash is also handled at the FetchCL level.
 
-        # Priority 6: Squashing -> Running (or FtqWait if FTQ empty)
+        # Priority 6: Squashing -> Running
         # Spec reference: Section 2.11 Priority 6
         # Must gate on _* (committed state) to guarantee the Squashing
         # transient persists through at least one @update_ff commit.
@@ -972,41 +1225,18 @@ class PerThreadFetchCL(Component):
         if s._state_status == FetchStatus.Squashing:
             # (pt_stalls_drain gate removed 2026-10-01 — flag was always
             # False; see LSQ_Block_Spec.md §1.3 removal note.)
-            if (
-                s._pending_fetch_queue_count == 0
-                and not tick_req.pt_stalls_decode
-            ):
-                s._pending_status = FetchStatus.FtqWait
-            else:
-                s._pending_status = FetchStatus.Running
+            s._pending_status = FetchStatus.Running
             # Clear delayedCommit when leaving Squashing (Section 2.11)
             if s._state_status == FetchStatus.Squashing:
                 s._pending_delayed_commit = False
             return True
 
-        # Priority 7: FtqWait -> Running (if FTQ head covers current PC)
-        # Spec reference: Section 2.11 Priority 7
-        # Only transition when a valid FTQ head entry is available AND the
-        # current PC falls within the FTQ range.  This prevents a premature
-        # BAC resteer when the FTQ pop from the previous extraction hasn't
-        # been committed yet (1-cycle latency through @update_ff).
-        if s._pending_status == FetchStatus.FtqWait:
-            if tick_req.pt_ftq_head_valid:
-                # If the current PC has exceeded the FTQ head's end_pc
-                # (e.g., after a decode squash that redirected to a new PC
-                # without popping the stale FTQ head), transition to Running
-                # so that _fetch() will detect pc >= ftq_end_pc, pop the
-                # stale FTQ head, and request a BAC resteer to fetch a new
-                # target covering the redirected PC. Without this, FtqWait
-                # would deadlock waiting for an FTQ head that never matches.
-                # The pc < ftq_end_pc case is the normal transition.
-                s._pending_status = FetchStatus.Running
-                return True
-
-        # Priority 8: Idle -> Running (if FTQ head valid)
-        # Spec reference: Section 2.11 — FTQ head availability starts fetch
+        # Priority 8: Idle -> Running (if the queue has an entry to work on)
+        # Spec reference: Section 2.11 — target availability starts fetch.  ADR-0052
+        # D13: the availability signal Fetch can see is the cursor, which is the only
+        # queue read it has left.
         if s._pending_status == FetchStatus.Idle:
-            if tick_req.pt_ftq_head_valid:
+            if tick_req.pt_ftq_peek_valid:
                 s._pending_status = FetchStatus.Running
                 return True
 
@@ -1022,7 +1252,8 @@ class PerThreadFetchCL(Component):
 
         Spec reference: Section 2.11 Squash Handling.
         Called by FetchCL when a commit or decode squash is signalled.
-        Invalidates both fetch buffers and merge register.
+        Forces BOTH assemble stages empty with their whole payload (D14 rule 1: only `do_squash`
+        does this directly).
         Writes to _pending_* variables (_pending_pc, _pending_fetch_offset,
         _pending_status, _pending_delayed_commit, _pending_resteering,
         _pending_fetch_buf_*, _pending_fault_pending_*) plus
@@ -1037,46 +1268,30 @@ class PerThreadFetchCL(Component):
         _fq_next_clear(s)
         s._pending_delayed_commit = True
         s._pending_resteering = False
+        # ADR-0052 D14 rule 1/2: `do_squash` is the ONLY site outside the clock-edge
+        # commit and `_service_stages` that forces a slot to `E`, and it forces BOTH.
+        # An `E` slot holds no valid information, so the whole view goes -- bytes and
+        # window included, not just the stamp and the valid bit.  The `C` flags are
+        # per-cycle and are cleared at the top of the next tick, and a squash that
+        # also cleared them would be indistinguishable from this one.
         s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_ft = [None, None]
+        s._pending_fetch_buf = [0, 0]
+        s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_fault = [0, 0]
         s._pending_fetch_buf_fault_addr = [0, 0]
-        s._pending_fetch_buf_merge_valid = False
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
         s._pending_fault_pending_data_addr = 0
+        # ADR-0052 D9.4: both stages go, `_AB1` with them. Its bytes belong to the
+        # successor of a target that no longer exists, and the redirected path's next
+        # fetch target is not that one — a stage that survives a squash is a byte
+        # source for a path the squash just abandoned.
         # Squash I-cache linked buffer entries
         s._icache_buf_squash()
-
-    # ==================================================================
-    # flush_fetch_buffers() --- ADR 0011 store-to-fetch coherence
-    # ==================================================================
-
-    def flush_fetch_buffers(s):
-        """Invalidate the fetch/merge buffers without redirecting PC.
-
-        ADR 0011 (store-to-fetch coherence): any committed store invalidates
-        the per-thread fetch and merge buffers so the next fetch re-reads
-        memory instead of serving a stale cached line.  Self-modifying code
-        must be observed eventuality (rv64uziccid-p-ziccid).  fence.i reaches
-        the same end via its serialize-after squash (do_squash) — this method
-        is not called for fence.i directly.
-
-        Unlike do_squash(), this does NOT change _pending_pc, fetch status, or
-        the fetch queue — fetch simply re-fetches the current PC from memory.
-        Also squashes the I-Cache linked buffer so an in-flight stale response
-        cannot re-fill the shadow buffer after the flush.
-
-        Writes to _pending_* variables (_pending_fetch_buf_valid,
-        _pending_fetch_buf_merge_valid) plus _icache_buf_squash();
-        @update_ff commits to _* at cycle end.
-        """
-        s._pending_fetch_buf_valid = [False, False]
-        s._pending_fetch_buf_fault = [0, 0]
-        s._pending_fetch_buf_fault_addr = [0, 0]
-        s._pending_fetch_buf_merge_valid = False
-        # Cancel in-flight I-Cache linked-buffer entries (same rationale as
-        # do_squash: a stale response must not repopulate the buffers).
-        s._icache_buf_squash()
+        # ADR-0052 D9.2 rule (i): the ledger is destroyed, so the cursor that walks it
+        # goes back to the target the walk stands on.
+        s._pending_peek_rearm_raise = True
 
     # ==================================================================
     # _fetch() --- Section 2.4, 2.8
@@ -1089,8 +1304,8 @@ class PerThreadFetchCL(Component):
         Spec reference: Section 2.4 Fetch Loop, Section 2.8 Per-Thread Fetch.
         Simplified for RISC-V: fixed 4-byte instructions, no macro-ops,
         no micro-op ROM, no variable-width.
-        Uses double-buffered fetchBuf with merge register for line
-        boundary spanning.
+        Walks `AB0` then `AB1`, guided by the per-thread assembly PC (D14 rule 4), and completes a
+        boundary-crossing instruction from both stages in one cycle -- no merge, no carry.
 
         Reads from _next_* for same-cycle visibility.
 
@@ -1106,17 +1321,6 @@ class PerThreadFetchCL(Component):
         # the start of each fetch; set by the uniform stop-and-jump at the FT
         # end.  Guards the post-loop commit from clobbering _pending_pc.
         s._pending_redirected = False
-
-        # Spec change 5: Set is_branch from FTQ head entry for build_inst()
-        s._pending_ftq_is_branch = tick_req.pt_ftq_is_branch
-        s._pending_ftq_predicted_taken = tick_req.pt_ftq_predicted_taken
-        s._pending_ftq_pred_target = tick_req.pt_ftq_pred_target
-        s._pending_ftq_bb_idx = tick_req.pt_ftq_bb_idx
-        s._pending_ftq_end_pc = tick_req.pt_ftq_end_pc
-        # v2 delta §1.1: the window facts ride the head; latch them here so
-        # every build_inst site in this cycle sees the same base/bitmap.
-        s._pending_ftq_window_base = getattr(tick_req, "pt_ftq_window_base", 0)
-        s._pending_ftq_slots_valid = getattr(tick_req, "pt_ftq_slots_valid", 0)
         if s._pending_status == FetchStatus.IcacheAccessComplete:
             s._pending_status = FetchStatus.Running
             # Fall through to instruction extraction
@@ -1133,19 +1337,23 @@ class PerThreadFetchCL(Component):
             and not s._pending_delayed_commit
             and s._pending_fetch_queue_count < s._cfg_fetch_queue_size
         ):
+            # ADR-0052 D13: the deferred fault belongs to the stage that surfaced
+            # it, so its fetch-target facts come off that stage's own stamp --
+            # there is no head latch to read, and this site runs before the walk
+            # has settled one.
+            # ADR-0052 D14 rule 2: a fault DynInst retired from a slot finishes
+            # with that slot's target just as an emitted instruction does, so the
+            # slot is USED, not forced empty.  Freeing it is `_service_stages`'s
+            # business at the end of the cycle.
             fault_inst = s.build_inst(
                 pc=s._pending_pc,
                 next_pc=s._pending_pc + s._cfg_inst_size,
                 fault=s._pending_fault_pending_data,
                 fault_addr=s._pending_fault_pending_data_addr,
-                ftq_is_branch=s._pending_ftq_is_branch,
-                ftq_predicted_taken=s._pending_ftq_predicted_taken,
-                ftq_pred_target=s._pending_ftq_pred_target,
-                ftq_bb_idx=s._pending_ftq_bb_idx,
-                ftq_end_pc=s._pending_ftq_end_pc,
-                ftq_window_base=s._pending_ftq_window_base,
-                ftq_slots_valid=s._pending_ftq_slots_valid,
+                **s._stage_ftq_kwargs(_AB0),
             )
+            if s._pending_fetch_buf_valid[_AB0]:
+                s._mark_stage_used(_AB0)
             s._pending_fault_pending_valid = False
             s._pending_resp.pt_activity = True
             return
@@ -1158,56 +1366,35 @@ class PerThreadFetchCL(Component):
             s._pending_status = FetchStatus.TrapPending
             return
 
-        # Check FTQ range (decoupled mode, Section 2.1/2.9)
-        # Spec reference: Section 2.9 BAC Resteer Protocol
-        if tick_req.pt_ftq_head_valid:
-            # Lower-bound check: PC must be within FTQ entry range
-            if s._pending_pc < tick_req.pt_ftq_start_pc:
-                # The PC was redirected BACKWARDS into a region whose FT has
-                # already been popped, and the squash that did it is still
-                # in flight: BAC is Squashing, so no replacement FT exists
-                # yet.  Wait one cycle for the flush + regeneration to become
-                # visible.
-                #
-                # This arm used to pop the head AND ask BAC for a resteer to
-                # `_pending_pc`.  The resteer was a DUPLICATE — the same
-                # corrective that moved fetch's PC had already reached BAC
-                # (measured on rv64ui-p-add: BPU squash at cycle 2346 with
-                # anchor=2/pc=0x80000034/tgt=0x80000038, this arm firing at
-                # 2347) — and it had no causing instruction to name, which
-                # the absolute anchor law (BAC v2 §1.4) forbids.  The pop was
-                # wrong too: it discarded the younger FT that BAC is about to
-                # build on.
-                s._pending_status = FetchStatus.FtqWait
-                return
-            # Upper-bound check: PC has exceeded FTQ entry
-            # Just pop the exhausted head and continue to the next entry.
-            # Do NOT request a BAC resteer here - the resteer would squash
-            # ALL FTQ entries (including valid ones for subsequent PCs),
-            # causing an infinite squash-refill loop. The next FTQ entry
-            # should cover the current PC (BAC generates contiguous entries).
-            # Frozen scheme (2026-09-10): end_pc is now EXCLUSIVE, so the
-            # consumed-range test is `>=`.  The exit branch itself sits at
-            # end_pc - inst_size (< end_pc) and is therefore still fetched
-            # (and reaches Decode for BTB-miss handling); the redirect/pop
-            # happens inside the loop via the exit test, or here once pc has
-            # advanced past end_pc.
-            if (
-                s._pending_pc >= tick_req.pt_ftq_end_pc
-                and tick_req.pt_ftq_end_pc != s._state_pop_owner_ft
-            ):
-                s._pending_resp.pt_ftq_pop_req = True
-                s._pending_resp.pt_ftq_clear_head_history = True
-                s._pending_status = FetchStatus.FtqWait
-                return
-
-        # Check fetch buffer: if miss, initiate cache line fetch
-        # Spec reference: Section 2.2 Cache Line Fetch
-        if not s._pending_fetch_buf_valid[
-            s._pending_fetch_buf_active
-        ] or not s._buffer_hit(s._pending_pc):
-            s._fetch_cache_line(tick_req)
+        # ADR-0052 D13: THE STAGE IS THE ONLY HEAD VIEW FETCH HAS.  There is no
+        # cached FTQ head in Fetch and no head field on the tick request: the stamp
+        # that filled `_AB0` names the fetch target the walk assembles, because it
+        # was created when that target was REQUESTED and travelled into the stage
+        # with the entry's bytes.  So the stage settles FIRST and every FT boundary,
+        # exit test and attribution below reads the stamp it settled on.
+        #
+        # ADR-0052 D14 rule 3: THE WALK NO LONGER FILLS ANYTHING.  `_ensure_ab0` is a
+        # pure predicate -- "does the staged slot serve this PC?" -- and the walk
+        # assembles whatever is staged.  A slot that is empty is a STALL: the cycle
+        # ends with no status written, and the fill that would have ended the stall
+        # happens at the end of this same cycle in `_service_stages`, which runs
+        # whether or not the walk did.  Filling the stage IS the pair pop: taking the
+        # ledger's FIFO head frees its entry and asks the FTQ to free the queue entry
+        # that names the same target, in the same cycle, and the assembly that
+        # follows consumes a stage and touches the queue never again.
+        #
+        # Both bound checks that used to sit here -- a PC redirected BACKWARDS in
+        # front of the staged target, and a PC that has run past its end -- are the
+        # same fact seen from the stage: the staged target does not serve this PC.
+        # D14 rule 2 makes that an ABANDONMENT, and `_ensure_ab0` raises it there so
+        # the pass-over marks the slot used and the cycle's fill can replace it.  The
+        # lower-bound arm used also to pop the head and ask BAC for a resteer to
+        # `_pending_pc`; the resteer duplicated a corrective that had already moved
+        # the PC and had no causing instruction to name (absolute anchor law, BAC v2
+        # §1.4), and the pop discarded the younger target BAC was about to build on.
+        if not s._ensure_ab0():
             return
+
 
         # Inner loop: extract up to fetch_width instructions
         # Spec reference: Section 2.4 Fetch Loop
@@ -1238,22 +1425,15 @@ class PerThreadFetchCL(Component):
             # the next FTQ entry without popping the current one first,
             # causing UB-RESTEER and stale head desync.
             # Frozen scheme (2026-09-10): end_pc exclusive -> `>=`.
-            if (
-                tick_req.pt_ftq_head_valid
-                and current_pc >= tick_req.pt_ftq_end_pc
-                and tick_req.pt_ftq_end_pc != s._state_pop_owner_ft
-            ):
+            if current_pc >= s._pending_ftq_end_pc:
                 break
 
-            # Check if we have enough data in the active buffer
             # RVC per-instruction size (Fetch Block Spec §2.5): a 32-bit
             # (base) instruction has bits[1:0] == 0b11; a 16-bit compressed
             # (RVC) instruction has bits[1:0] != 0b11.  Fetch uses the size
-            # to advance PC and to detect line-boundary spanning.
-            active = s._pending_fetch_buf_active
+            # to advance PC and to detect the fetch target's straddle.
+            active = _AB0
             byte_off = current_pc - s._pending_fetch_buf_pc[active]
-            # Keep the state offset in sync so _prepare_merge() (which reads
-            # s._pending_fetch_offset) sees the current byte position.
             s._pending_fetch_offset = byte_off
 
             # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: IALIGN=32
@@ -1307,113 +1487,61 @@ class PerThreadFetchCL(Component):
                     s._pending_status = FetchStatus.TrapPending
                 break
 
-            remaining = s._cfg_cache_blk_size - byte_off
+            # ADR-0052 D9.4 — THE STRADDLE, COMPLETED IN THIS CYCLE.
+            #
+            # `end_pc` is exclusive and an FT's endpoints are 2-byte granules, so the
+            # only way an instruction overruns its fetch target is a 32-bit instruction
+            # at `end_pc - 2`: its LAST 2 bytes — its key, and so its BTB record, its BB
+            # row and its prediction — are the SUCCESSOR's slot 0 (BAC v2 §0.2(7)). It is
+            # therefore the successor's instruction, and it is assembled HERE, from
+            # `_AB1`, in the predecessor's cycle: the tail is a byte, not a path, and the
+            # stage that holds it was named for its target at request time (ADR-0052 D9).
+            # This is what the FT carry existed to defer by one cycle.
+            #
+            # Attribution comes from `_AB1`'s stamp, and this is the one place a stage's
+            # own row is authoritative: a queued target cannot be re-formed before its
+            # predecessor is released, so `_AB1`'s generation IS the successor the queue
+            # is about to become.
+            if inst_size == 4 and current_pc + 2 == s._pending_ftq_end_pc:
+                if not (
+                    insts_fetched < remaining_budget
+                    and s._pending_fetch_queue_count
+                    < s._cfg_fetch_queue_size
+                ):
+                    # No room for the completed instruction. Do NOT emit half of it
+                    # and do NOT release the target: the boundary is re-reached next
+                    # cycle with the predecessor still in place.
+                    break
+                if not s._complete_straddle(current_pc, hw):
+                    # The successor's first granule is not in hand: a WAIT, never a
+                    # guess and never a mis-attribution.
+                    break
+                insts_fetched += 1
+                s._pending_resp.pt_activity = True
+                # `_complete_straddle` finished with the predecessor's target and
+                # owns `_pending_pc`: the look-ahead's own terminal when the emission
+                # spent its target, otherwise its second granule (its first is the
+                # instruction just emitted).  It does NOT shift `_AB1` into `_AB0` --
+                # that is the end-of-cycle protocol's decision (D14 rule 3), and the
+                # PC it just chose is the arbiter of which slot is useful next cycle.
+                # `current_pc` stays behind the boundary on purpose: the post-loop
+                # retire test must not fire a second time for this target.
+                byte_off = 2
+                break
 
-            # Line boundary handling: prepare merge if near end of line
-            if remaining == 0:
-                # Exact line boundary: _prepare_merge() swaps to the shadow
-                # buffer (the prefetched next line).
-                if not s._prepare_merge():
-                    # Shadow buffer not ready: stall (data_stall)
-                    break
-                # Recompute size from the new active buffer.
-                active = s._pending_fetch_buf_active
-                byte_off = current_pc - s._pending_fetch_buf_pc[active]
-                hw = (s._pending_fetch_buf[active] >> (byte_off * 8)) & 0xFFFF
-                inst_size = 2 if (hw & 0x3) != 0x3 else 4
-                # P2: _prepare_merge() may have swapped us INTO a faulted next
-                # line (the mapped line's last instruction ended exactly at
-                # the boundary — no straddle).  Surface that line's fault on
-                # its first instruction, like the within-line site above.
-                _f = s._surface_faulted_line(current_pc, inst_size, active)
-                if _f:
-                    if _f == "surfaced":
-                        insts_fetched += 1
-                        s._pending_resp.pt_activity = True
-                        s._pending_status = FetchStatus.TrapPending
-                    break
-            elif inst_size == 4 and remaining < 4:
-                # A 32-bit instruction can span a 64-byte cache line (e.g.
-                # when a 16-bit RVC instruction leaves it at byte offset 62).
-                # 16-bit instructions are 2-byte aligned and never straddle
-                # a line, so the merge path is only entered for 32-bit ones.
-                if not s._prepare_merge():
-                    # Shadow buffer not ready: stall (data_stall)
-                    break
-                if s._pending_fetch_buf_merge_valid:
-                    # Use merge register data as machInst
-                    next_pc = current_pc + inst_size
-                    merge_machInst = s._pending_fetch_buf_merge & 0xFFFFFFFF
-                    # ADR0018 (line-attributed fetch fault): this instruction
-                    # is the one that straddles from the current line into the
-                    # NEXT (shadow) line.  If that next line carries a fetch
-                    # fault, the fault belongs to THIS instruction only (the
-                    # "last instruction at the end of the line that crosses
-                    # into the faulted line") — not to every instruction in
-                    # the current line.
-                    _merge_shadow = 1 - s._pending_fetch_buf_active
-                    _merge_fault = s._pending_fetch_buf_fault[_merge_shadow]
-                    _merge_fault_addr = s._pending_fetch_buf_fault_addr[
-                        _merge_shadow
-                    ]
-                    inst = s.build_inst(
-                        pc=current_pc,
-                        next_pc=next_pc,
-                        fault=_merge_fault,
-                        fault_addr=_merge_fault_addr if _merge_fault else 0,
-                        ftq_is_branch=s._pending_ftq_is_branch,
-                        ftq_predicted_taken=s._pending_ftq_predicted_taken,
-                        ftq_pred_target=s._pending_ftq_pred_target,
-                        ftq_bb_idx=s._pending_ftq_bb_idx,
-                        ftq_end_pc=s._pending_ftq_end_pc,
-                        ftq_window_base=s._pending_ftq_window_base,
-                        ftq_slots_valid=s._pending_ftq_slots_valid,
-                        machInst=merge_machInst,
-                        inst_size=inst_size,
-                    )
-                    insts_fetched += 1
-                    s._pending_resp.pt_activity = True
-                    s._pending_fetch_buf_merge_valid = False
-                    # Plan-set 2026-08-27 (Grill decision FINAL — Bug A):
-                    # uniform stop-and-jump at the FT end (merge-path site).
-                    # When the fetched instruction IS the exit branch
-                    # (current_pc == ftq_end_pc) and the FT ends at a branch
-                    # (pred_target != 0), redirect the next-cycle PC to the
-                    # predicted target (the next FT's start), pop the consumed
-                    # FT head, and wait.  Applies to BOTH taken and not-taken
-                    # exits (the not-taken case's pred_target = end_pc +
-                    # inst_size; the taken case's pred_target is the branch
-                    # target — especially BACKWARD targets BEFORE end_pc, which
-                    # the linear continuation would skip).
-                    if (
-                        tick_req.pt_ftq_head_valid
-                        and current_pc + inst_size == s._pending_ftq_end_pc
-                        and s._pending_ftq_pred_target != 0
-                    ):
-                        s._pending_pc = s._pending_ftq_pred_target
-                        s._pending_redirected = True
-                        # Single-owner FT pop (merge-path site).
-                        s._pending_next_pop_owner_ft = s._pending_ftq_end_pc
-                        s._pending_resp.pt_ftq_pop_req = True
-                        s._pending_resp.pt_ftq_clear_head_history = True
-                        s._pending_status = FetchStatus.FtqWait
-                        break
-                    current_pc = next_pc
-                    if s._pending_predicted_branch:
-                        s._pending_predicted_branch = False
-                        break
-                    continue
-
-            # For RISC-V: 2-byte (compressed) or 4-byte (base) instructions
-            # Spec reference: Section 9.1 RISC-V only (RVC 2/4-byte support)
             next_pc = current_pc + inst_size
 
-            # Check if we've exhausted the current fetch buffer
-            if byte_off >= s._cfg_cache_blk_size or byte_off < 0:
+            # Check if we've exhausted the current fetch buffer.
+            # ADR-0052 D14 rule 1/2: this is a pass-over of a range the PC has left,
+            # so the slot is USED -- the walk never forces a slot to `E`, and it
+            # never asks the queue for anything either.  Freeing the slot and popping
+            # its pair is `_service_stages`'s act at the end of this cycle.
+            if byte_off >= s._cfg_fetch_window or byte_off < 0:
                 s._pending_pc = current_pc
                 s._pending_fetch_offset = 0
-                s._pending_fetch_buf_valid[active] = False
-                s._fetch_cache_line(tick_req)
+                s._mark_stage_used(active)
+                # ADR-0052 D9.2: no request here any more. The next window is
+                # `_request_next_ft`'s to ask for, in fetch-target order.
                 return
 
             # Create DynInst via build_inst()
@@ -1459,9 +1587,29 @@ class PerThreadFetchCL(Component):
                 # prediction exit-scoped and §1.2 stamps every FT with the
                 # index the BPU returned).
                 s._pending_resp.pt_bac_resteer_req_bb_idx = inst.fd_inst_bb_idx
-                s._pending_resp.pt_ftq_pop_req = True
-                s._pending_resp.pt_ftq_clear_head_history = True
-                s._pending_status = FetchStatus.FtqWait
+                # ADR-0052 D13: nothing to pop -- the pair went when this stage was
+                # filled.  Consumption is stage motion only.
+                s._retire_stage()
+                # ADR-0052 D13 restated this site.  It used to stale every entry
+                # BEHIND the FIFO head and leave the head alone, because releasing the
+                # head was the pair pop's job and this path ran right after a release.
+                # Under fill-pop the head is no longer the abandoned target -- it is
+                # the NEXT one, and the abandoned target left the ledger when the stage
+                # was filled.  Discarding "after the head" therefore destroyed the
+                # successors and kept the stale entry, which can never be filled (the
+                # PC has passed its range) and so, under fill-pop, can never be freed:
+                # `memcpy` froze at pc=0x80002782 on exactly that head.
+                #
+                # The whole ledger is stale after a resteer: every entry in it names a
+                # target along the path just abandoned.  So this is the same act
+                # `do_squash` performs -- discard the ledger and re-arm the cursor by
+                # name (D9.2 rule (i)) -- and it is NOT a pop: the FTQ side of those
+                # targets dies with the resteer's own `ftq_squash`, and an outstanding
+                # transaction cannot be cancelled, so its entry drains on its response.
+                s._icache_buf_squash()
+                s._pending_peek_rearm_raise = True
+                # The resteer raised above becomes a squash, which is where the thread
+                # goes next; it needs no waiting state on the way there (D9.4).
                 break
 
             # Plan-set 2026-08-27 (Grill decision FINAL — Bug A): uniform
@@ -1475,17 +1623,12 @@ class PerThreadFetchCL(Component):
             # correction path; this only fixes the correctly-predicted
             # redirect (fetch follows the FTQ).
             if (
-                tick_req.pt_ftq_head_valid
-                and current_pc + inst_size == s._pending_ftq_end_pc
+                current_pc + inst_size == s._pending_ftq_end_pc
                 and s._pending_ftq_pred_target != 0
             ):
                 s._pending_pc = s._pending_ftq_pred_target
                 s._pending_redirected = True
-                # Single-owner FT pop: this redirect owns the pop for this FT.
-                s._pending_next_pop_owner_ft = s._pending_ftq_end_pc
-                s._pending_resp.pt_ftq_pop_req = True
-                s._pending_resp.pt_ftq_clear_head_history = True
-                s._pending_status = FetchStatus.FtqWait
+                s._retire_stage()
                 break
 
             # Check predicted branch --- stop fetching after predicted taken
@@ -1510,21 +1653,13 @@ class PerThreadFetchCL(Component):
             s._pending_fetch_offset = byte_off
 
             # Pop FTQ entry if we've consumed it (Section 2.1)
-            # Spec change 3/8: clear_head_history before popHead on normal match
             # Frozen scheme (2026-09-10): end_pc exclusive -> `>=`.
-            if (
-                tick_req.pt_ftq_head_valid
-                and current_pc >= tick_req.pt_ftq_end_pc
-                and tick_req.pt_ftq_end_pc != s._state_pop_owner_ft
-            ):
-                s._pending_resp.pt_ftq_pop_req = True
-                s._pending_resp.pt_ftq_clear_head_history = True
-                # ADR0018: the peek is advanced by the I-cache prefetch, not pop.
-                # Go to FtqWait — the FTQ entry was consumed and pop was
-                # requested.  Stay FtqWait until a new FTQ head with a
-                # range covering the current PC is available, preventing
-                # a premature BAC resteer on the next fetch cycle.
-                s._pending_status = FetchStatus.FtqWait
+            # Consumed the whole target: retire the stage.  Its pair left the queue
+            # and the buffer when the stage was FILLED (D13), so there is no pop
+            # here and no wait state to enter; next cycle's `_ensure_ab0` takes the
+            # ledger head, which `_AB1` has been viewing all along.
+            if current_pc >= s._pending_ftq_end_pc:
+                s._retire_stage()
 
         s._pending_resp.pt_new_num_inst = insts_fetched
 
@@ -1534,23 +1669,69 @@ class PerThreadFetchCL(Component):
         s._pending_ftq_pred_target = 0
         s._pending_ftq_window_base = 0
         s._pending_ftq_slots_valid = 0
+        s._pending_ftq_start_pc = 0
 
     # ==================================================================
-    # _fetch_cache_line() --- Section 2.2
+    # FT stamps (ADR-0052 D9) --- the FT a prefetch is made FOR
     # ==================================================================
 
-    def _fetch_cache_line(s, tick_req):
-        """Initiate a cache line fetch.
+    def _peek_ft_stamp(s, tick_req):
+        """The request cursor's FT as a stamp, or None if it names nothing.
 
-        Spec reference: Section 2.2 Cache Line Fetch.
-        Double-buffered: writes I-cache response to shadow buffer.
-        Uses I-cache linked buffer for tracking outstanding requests.
+        NOT the successor FT: the cursor is a free-running prefetch position and
+        may be further ahead (that drift is why ADR-0052 D9 replaced the plan's
+        "stamp the straddle from the peek" step).  What it always IS, is the FT
+        whose range this cycle's peek request asks for — which is exactly the
+        entry being allocated.
+        """
+        if not tick_req.pt_ftq_peek_valid:
+            return None
+        return FetchTargetStamp(
+            start_pc=tick_req.pt_ftq_peek_start_pc,
+            end_pc=tick_req.pt_ftq_peek_end_pc,
+            bb_idx=tick_req.pt_ftq_peek_bb_idx,
+            window_base=tick_req.pt_ftq_peek_window_base,
+            slots_valid=tick_req.pt_ftq_peek_slots_valid,
+            pred_target=tick_req.pt_ftq_peek_pred_target,
+            is_branch=tick_req.pt_ftq_peek_is_branch,
+            branch_taken=tick_req.pt_ftq_peek_predicted_taken,
+        )
 
-        Reads from _next_* for same-cycle visibility.
-        Writes only to _next_*; @update_ff commits to _*.
+    # ==================================================================
+    # _ensure_ab0() / _service_stages() --- Section 2.2 (the stage laws)
+    # ==================================================================
 
-        Args:
-            tick_req: PerThreadFetchTickReq with current per-thread state.
+    def _ensure_ab0(s):
+        """Does the staged `_AB0` serve `_pending_pc`?  Pure predicate: no fill.
+
+        Spec reference: Section 2.2 (the fetch unit is the fetch target's window since
+        ADR-0052 D1).
+
+        ADR-0052 D13 removed the gate that used to sit here: `_stage_names_head`, which
+        refused to consume a stage whose stamp did not equal Fetch's copy of the queue's
+        head.  There is no copy, so there is nothing to disagree with -- the stage that
+        holds the walk's window IS the head view, and the queue was released the moment
+        it was filled.
+
+        ADR-0052 D14 rule 3 took the rest: the settle/fill role is gone, because the
+        walk no longer fills anything and the fill is the only pop.  `_service_stages`
+        owns every slot transition, and this function only reads what is staged.  It
+        still owns the ONE piece of the old law that the assembly must decide for
+        itself: when the staged target is not the target the PC is in, that target is
+        ABANDONED (D14 rule 2, "the pass-over of a range the PC has left"), so the
+        flag is raised here and the cycle's fill is allowed to replace the slot.
+
+        The target is accepted by its RANGE covering the PC (`start <= pc < end`),
+        not by the window matching `align(pc)`: a fetch target's `start_pc` need only
+        be window-aligned by accident (a taken exit lands wherever it lands), and
+        after a straddle the walk's PC is a successor's second granule, which can sit
+        in the next window while naming this target.
+
+        Returns:
+            True if `_AB0` is valid and names a target covering `_pending_pc`, in
+            which case the walk assembles it this cycle; False otherwise -- an empty
+            slot is a STALL (D14 rule 1: no bypass, no third state), and the caller
+            ends the cycle without writing a status.
         """
         # Guard: pending interrupt (unless delayed_commit)
         # Spec reference: Section 2.11 Priority 3
@@ -1558,62 +1739,246 @@ class PerThreadFetchCL(Component):
             s._state_interrupt_pending or s._pending_interrupt_pending
         ) and not s._pending_delayed_commit:
             s._pending_status = FetchStatus.TrapPending
-            return
+            return False
 
-        # Align PC to fetch buffer boundary
-        aligned_pc = s._align_to_buffer(s._pending_pc)
+        if not s._pending_fetch_buf_valid[_AB0]:
+            # `E`: the slot holds no valid information, so there is nothing to
+            # abandon and nothing to assemble.  The fill that ends the stall is the
+            # end of THIS cycle's `_service_stages`, not a walk-side bypass.
+            return False
+        ft = s._pending_fetch_buf_ft[_AB0]
+        if ft is None:
+            # A valid stage with no stamp cannot be produced by the machine (every
+            # entry is allocated with one, ADR-0052 D9.1); treat it as no view.
+            return False
+        if ft.start_pc <= s._pending_pc < ft.end_pc:
+            s._latch_stage_stamp()
+            s._pending_fetch_offset = (
+                s._pending_pc - s._pending_fetch_buf_pc[_AB0]
+            )
+            return True
 
-        # Check shadow buffer: if valid and same PC, swap to it
-        shadow = 1 - s._pending_fetch_buf_active
-        if (
-            s._pending_fetch_buf_valid[shadow]
-            and s._pending_fetch_buf_pc[shadow] == aligned_pc
-        ):
-            s._pending_fetch_buf_active = shadow
-            s._pending_fetch_offset = s._pending_pc - aligned_pc
-            s._pending_status = FetchStatus.Running
-            return
+        # A pass-over FORWARD out of the range is D14 rule 2's abandonment: the PC has
+        # left this target behind it, so no byte of it will ever be assembled and --
+        # since the claim left the queue at the fill -- only a fill can move it on.
+        # A PC BELOW `start_pc` has not left the range, it has not reached it: the
+        # cycle simply stalls (rule 1: "end the cycle, write no status"), the slot
+        # keeps its target and pops nothing, exactly as D13's lower-bound arm did.
+        if s._pending_pc >= ft.end_pc:
+            s._mark_stage_used(_AB0)
+        else:
+            s._pending_perf_pc_below_stage += 1
+            # D14 rule 2's other half: the PC has NOT reached this target.  The slot
+            # keeps `V` and no fill can fire while both slots are `V`-and-unused, so
+            # this arm is where a permanent starvation is created.  Printed, not
+            # inferred (ANALYZER probe).
+            _b1 = s._pending_fetch_buf_ft[_AB1]
+        return False
 
-        # Check if request already pending for this vaddr
-        if s._icache_buf_has_pending(aligned_pc):
-            # Already waiting for this line --- stay in Running,
-            # I-cache linked buffer tracks the outstanding request
-            return
+    def _mark_stage_used(s, stage):
+        """D14 rule 1/2: THIS cycle's assembly finished with `stage`'s target.
 
-        # Allocate I-cache linked buffer entry
-        txn_id = s._icache_buf_allocate(aligned_pc)
-        if txn_id == 0:
-            # No free entry (all slots Discarded draining, or prefetches
-            # filled the buffer).  Do NOT issue a txn_id=0 request — the TB
-            # echoes 0 back, find_by_txn_id(0) returns 0, the response is
-            # silently dropped, and the entry never frees, leaking the slot
-            # forever.  Stay in Running and retry when a slot frees.
-            return
+        The only legal ways that happen are the normal end of a target (`pc >=
+        end_pc`), the stop-and-jump at a taken exit, the control-miss resteer, a
+        pass-over of a range the PC has left, a fault DynInst retired from the slot,
+        and the straddle completing a look-ahead's target.  `C` is combinational --
+        it is raised here, read by `_service_stages` in the same cycle and cleared at
+        the top of every tick -- so a slot abandoned without it would stay `V`, the
+        fill conditions would then refuse a fresh `_AB0`, and the target's claim
+        (already popped at its fill) could never be re-formed: recovery would depend
+        on a squash arriving.
+        """
+        s._pending_ab_used[stage] = True
 
-        # Stay in Running; I-cache linked buffer tracks the outstanding
-        # request.  When the response arrives, _process_cache_completion()
-        # transitions to IcacheAccessComplete.
-        s._pending_pc = s._pending_pc
-        s._pending_fetch_buf_valid[shadow] = False
+    def _retire_stage(s):
+        """The consumed target is DONE with: mark `_AB0` used.  There is no pop.
 
-        # Signal I-cache request in response
-        # Plan-set 2026-08-28 (v3): carry the allocated txn_id (the entry
-        # index) so the response matches the exact entry.
-        s._pending_resp.pt_icache_req_valid = True
-        s._pending_resp.pt_icache_req_vaddr = aligned_pc
-        s._pending_resp.pt_icache_req_txn_id = txn_id
+        ADR-0052 D13 (ruling 3) put the pop -- the prefetch entry and the FTQ entry
+        that names the same target going together -- at the FILL, so consumption was
+        already stage motion.  ADR-0052 D14 rule 1 says what that motion is: NOT an
+        invalidation.  The slot's stored state stays `V` for the whole of this cycle,
+        and the clock edge turns `V and C` into `E` only if no fill or shift lands in
+        it, which is what lets one cycle both retire a target and stage its
+        successor.  Only `do_squash` forces a slot to `E` directly.
 
-    # ==================================================================
-    # _process_cache_completion() --- Section 2.2
-    # ==================================================================
+        `_AB1` is a slot like any other: it holds the successor, whose pair already
+        went at ITS fill, and whether it moves to `_AB0`, is replaced or is freed is
+        the case table's decision in `_service_stages`, not this function's.
+        """
+        s._mark_stage_used(_AB0)
+
+
+    def _latch_stage_stamp(s):
+        """Latch `_AB0`'s stamp into the `_pending_ftq_*` view the walk reads.
+
+        ADR-0052 D13: this is Fetch's ONLY head view.  The fields keep their
+        historical names because every FT-boundary, exit and attribution site in
+        `_fetch` already reads them; what changed is the source -- the stamp that
+        filled the stage, created when the target was requested (ADR-0052 D9.1),
+        instead of a copy of the FTQ's head register pushed to Fetch one cycle
+        after the fact.
+        """
+        ft = s._pending_fetch_buf_ft[_AB0]
+        s._pending_ftq_start_pc = ft.start_pc
+        s._pending_ftq_end_pc = ft.end_pc
+        s._pending_ftq_bb_idx = ft.bb_idx
+        s._pending_ftq_window_base = ft.window_base
+        s._pending_ftq_slots_valid = ft.slots_valid
+        s._pending_ftq_pred_target = ft.pred_target
+        s._pending_ftq_is_branch = ft.is_branch
+        s._pending_ftq_predicted_taken = ft.branch_taken
+
+
+    def _stage_ftq_kwargs(s, stage):
+        """A stage's stamp as `build_inst`'s fetch-target arguments.
+
+        Used by the sites that must attribute an instruction to a stage WITHOUT
+        settling the walk first -- the deferred-fault path, which runs before
+        `_ensure_ab0` because a synchronous fault outranks an asynchronous
+        interrupt and the order is older than this comment.
+        """
+        ft = s._pending_fetch_buf_ft[stage]
+        if ft is None:
+            return {
+                "ftq_is_branch": False,
+                "ftq_predicted_taken": False,
+                "ftq_pred_target": 0,
+                "ftq_bb_idx": None,
+                "ftq_end_pc": 0,
+                "ftq_window_base": 0,
+                "ftq_slots_valid": 0,
+            }
+        return {
+            "ftq_is_branch": ft.is_branch,
+            "ftq_predicted_taken": ft.branch_taken,
+            "ftq_pred_target": ft.pred_target,
+            "ftq_bb_idx": ft.bb_idx,
+            "ftq_window_base": ft.window_base,
+            "ftq_slots_valid": ft.slots_valid,
+        }
+
+
+    def _service_stages(s):
+        """ADR-0052 D14 rule 3: the two-slot assembly protocol, ONCE per cycle.
+
+        This is the only place a slot changes state and the only place the pair is
+        popped.  It runs at the END of `tick()`, unconditionally -- after the walk and
+        after `_request_next_ft` -- because a cycle in which the walk stalled (no
+        bytes, decode stalled, no queue room) must still fill.  Its inputs are the
+        CYCLE-ENTRY slot states, which is what `_pending_fetch_buf_valid` still holds
+        here because the walk writes it no longer (D14 rule 1: only a fill, a shift,
+        `do_squash`, the reset and the control-path clears touch it), and this cycle's
+        combinational `C` flags.
+
+        The three conditions, and the case table they satisfy:
+
+        | AB0        | AB1        | fill AB0 | fill AB1 | shift | pops |
+        |------------|------------|----------|----------|-------|------|
+        | V, unused  | V          | no       | no       | no    | 0    |
+        | V, unused  | E          | no       | yes      | no    | 1    |
+        | C          | V, unused  | no       | yes      | yes   | 1    |
+        | C          | E          | yes      | no       | no    | 1    |
+        | C          | C          | yes      | no       | no    | 1    |
+        | E          | V          | yes      | no       | no    | 1    |
+        | E          | E          | yes      | no       | no    | 1    |
+
+        At most one FILL fires per cycle and the fills are mutually exclusive, so one
+        pop per cycle is a consequence of the conditions, not a budget added on top
+        (a shift moves a target that already paid its pop at its own fill).
+        """
+        v0 = s._pending_fetch_buf_valid[_AB0]
+        v1 = s._pending_fetch_buf_valid[_AB1]
+        # ANALYZER probe: the CYCLE-ENTRY stamps, captured before any act below.
+        # `C` is only meaningful on a valid slot; an `E` slot has no target to be used.
+        c0 = v0 and s._pending_ab_used[_AB0]
+        c1 = v1 and s._pending_ab_used[_AB1]
+
+        shift = (not v0 or c0) and (v1 and not c1)
+        fill_ab0 = (not v0) or (c0 and (not v1 or c1))
+        fill_ab1 = v0 and ((c0 and v1 and not c1) or ((not c0) and (not v1)))
+
+        # The `E | V` row prescribes `fill AB0` and NO shift.  The two conditions
+        # overlap only there, and the ruling declares that ENTRY state unreachable
+        # ("`AB0=E, AB1=V` is reachable only from `AB0=C, AB1=V`, where the shift
+        # fires in the same cycle"), so the row is a precedence between two readings
+        # of an unreachable case, not a behaviour of the machine: the fill takes the
+        # slot rather than one cycle writing it twice.
+        if fill_ab0:
+            shift = False
+        # D14 rule 3's exclusivity, asserted rather than commented.
+        assert not (fill_ab0 and fill_ab1), (
+            "D14: two fills in one cycle -- the case table's conditions are not "
+            f"exclusive (ab0 valid={v0} used={c0}, ab1 valid={v1} used={c1})"
+        )
+
+        landed0 = False
+        landed1 = False
+        if shift:
+            # The look-ahead's pair went when it was filled into `_AB1`, so moving it
+            # into `_AB0` pops nothing.
+            s._copy_stage(_AB1, _AB0)
+            landed0 = True
+        if fill_ab0:
+            landed0 = s._load_stage_at(_AB0)
+        if fill_ab1:
+            landed1 = s._load_stage_at(_AB1)
+
+        # `V -> E` when the slot was used this cycle and nothing landed in it.  A
+        # used slot whose fill found no bytes yet still goes empty: its target is
+        # finished with, and the claim left the queue at its fill.
+        if c0 and not landed0:
+            s._invalidate_stage(_AB0)
+        if c1 and not landed1:
+            s._invalidate_stage(_AB1)
+
+
+    def _copy_stage(s, src, dst):
+        """Move a slot's whole view from `src` to `dst`: a register copy, no pop.
+
+        The bytes, the window they were fetched for, the fault they carry and the
+        stamp that names the target all travel together, because a slot is a fetch
+        target and not a window of bytes: the stamp is the only thing that later says
+        which target these bytes are (ADR-0052 D9).
+
+        It is a MOVE, so the source is emptied (ADR-0052 D14 rule 1). Leaving it valid
+        put one fetch target in two slots -- measured 7 times on `median` as
+        `shift=1, f1=0`, where the refill after the shift found nothing to land on --
+        and the next overwrite of that slot would then discard a live claim while its
+        pop had already been paid.
+        """
+        s._pending_fetch_buf[dst] = s._pending_fetch_buf[src]
+        s._pending_fetch_buf_pc[dst] = s._pending_fetch_buf_pc[src]
+        s._pending_fetch_buf_ft[dst] = s._pending_fetch_buf_ft[src]
+        s._pending_fetch_buf_fault[dst] = s._pending_fetch_buf_fault[src]
+        s._pending_fetch_buf_fault_addr[dst] = s._pending_fetch_buf_fault_addr[
+            src
+        ]
+        s._pending_fetch_buf_valid[dst] = True
+        s._invalidate_stage(src)
+
+    def _invalidate_stage(s, stage):
+        """Make a slot `E`: an empty slot holds no valid information (D14 rule 1).
+
+        Every field goes, bytes and window included, so nothing downstream can read a
+        target out of a slot the protocol has emptied.  Only `_service_stages`,
+        `do_squash`, the reset and the control-path clears reach this.
+        """
+        s._pending_fetch_buf_valid[stage] = False
+        s._pending_fetch_buf_ft[stage] = None
+        s._pending_fetch_buf[stage] = 0
+        s._pending_fetch_buf_pc[stage] = 0
+        s._pending_fetch_buf_fault[stage] = 0
+        s._pending_fetch_buf_fault_addr[stage] = 0
 
     def _process_cache_completion(s, icache_resp):
         """Process I-cache response.
 
         Spec reference: Section 2.2 Cache Line Fetch.
-        Writes I-cache response data to shadow buffer.
-        Uses I-cache linked buffer for tracking outstanding requests.
-        Faults now come from icache_resp_fault (ITLB handled by I-cache).
+        ADR-0052 D9: the response marks the prefetch-buffer entry its txn_id
+        names, and ONLY that entry.  It reaches a fetch stage when the entry is
+        at the head of the FIFO, which is what `delivered` below reports; data
+        and faults therefore travel the same path.
+        Faults come from icache_resp_fault (ITLB handled by I-cache).
 
         Reads from _next_* for same-cycle visibility.
         Writes only to _next_*; @update_ff commits to _*.
@@ -1686,125 +2051,139 @@ class PerThreadFetchCL(Component):
             resp_data = icache_resp.icache_resp_data
 
         # Write response to linked buffer
-        s._icache_buf_write_response(idx, resp_data, resp_fault)
+        recorded = s._icache_buf_write_response(idx, resp_data, resp_fault)
+        if not recorded:
+            return
 
-        # Also write directly to shadow fetch buffer for immediate use
-        shadow = 1 - s._pending_fetch_buf_active
-        if resp_data is not None:
-            s._pending_fetch_buf[shadow] = resp_data
-            # Use the REQUESTED line address (from the linked-buffer entry),
-            # NOT align(_pending_pc): the response may be for a pipelined
-            # prefetch of the NEXT line while _pending_pc still points into
-            # the active line (RVC merge case).  align(_pending_pc) would
-            # mislabel a prefetched next line as the current line, making
-            # _prepare_merge() unable to find the spanning line.
-            s._pending_fetch_buf_pc[shadow] = s._cache_line_alignPC(
-                s._pending_next_icache_buf_vaddr[idx]
-            )
-            s._pending_fetch_buf_valid[shadow] = True
+        # ADR-0052 D9/D9.3: the response marks ONLY the entry it names, and no stage
+        # is touched here.  The direct shadow-buffer write this replaces was
+        # order-blind — a response for a later fetch target could clobber the shadow
+        # while an earlier one was still outstanding — and the delivery-driven pop it
+        # became next made the entry die at arrival, so a target whose bytes were later
+        # overwritten in the stage slots was no longer in the ledger at all.
+        # `_load_stage_at` is a stage's only writer, and the walk calls it
+        # when no stage serves its PC.
+        #
+        # The status still reports an arrival, because that is what wakes a waiting
+        # walk: it is the HEAD's arrival that makes a pop possible, and only then is
+        # fetch able to proceed.
+        if s._pending_next_icache_buf_head == idx:
+            s._pending_status = FetchStatus.IcacheAccessComplete
 
-        s._pending_fetch_offset = (
-            s._pending_pc - s._pending_fetch_buf_pc[shadow]
-        )
+    def _request_next_ft(s, tick_req):
+        """THE fetch-target requester: one target, one entry, one request.
 
-        # Transition to IcacheAccessComplete (FETCH-N1)
-        # Spec reference: Section 5.1 Single-Phase FSM Update
-        s._pending_status = FetchStatus.IcacheAccessComplete
+        ADR-0052 D6 made this the only requester, and D9.2 made the cursor advance only
+        on a GRANTED allocation.  ADR-0052 D13 (ruling 2) then deleted the other half of
+        what it used to read: the requester no longer looks at the FTQ head at all, only
+        at the cursor the storage manager owns.
 
-    def _issue_peek_icache_request(s, tick_req):
-        """Issue the I-cache request for the NEXT FT's line from the FTQ peek.
+        The head branch had existed for one case -- a target the walk is standing on that
+        nothing has asked for -- and the cursor covers it by construction: a squash is
+        whole-thread (there is no "squash to an entry"), so the cursor is re-seated by
+        `peek_reset` and an unseated cursor IS the head.  Cold start and post-squash
+        recovery are therefore the same rule as steady-state prefetch, which is what lets
+        Fetch carry no squash position and no head copy.
 
-        Plan-set 2026-08-28 round 4 (FTQ-peek-driven I-cache request):
-        the ONLY second I-cache request source.  The peek (the next-FT
-        entry at the SM peek cursor's position) provides the actual next
-        fetch-target line — INCLUDING non-sequential targets (branch
-        targets), which the deleted linear prefetch (_pipeline_icache_accesses
-        §3.10) got wrong.  One request source per cycle per thread (demand
-        XOR peek).
+        THE CURSOR IS NOT THE LEDGER.  It is the POSITION asking proceeds from, and it
+        moves forward on a grant or by passing over a target the ledger already covers.
+        The ledger is the entry set and NOTHING ELSE (ADR-0052 D10): coverage is a test by
+        NAME, never by bytes and never by a stage holding a window.  That still holds with
+        the pop moved to the fill, because the cursor is always AHEAD of the fill: it
+        names the youngest target asked for, and the stages take targets off the head, so
+        a target that has been filled has been passed over cycles ago and is never named
+        again.  The in-flight release refusal of ADR-0052 D9.4 -- a name plus a two-cycle
+        age -- existed to cover a consumer reading a COPY of what a release had destroyed;
+        with no copy there is nothing to refuse, and it is gone.
 
-        Gating: peek valid AND NOT peek read-stall AND peek line != current
-        fetch line (skip duplicate) AND no pending request for the peek line
-        AND the peek line is not behind the current fetch position.
-
-        On issue: allocate the peek line, set the request.  The peek is
-        advanced by the SAME-CYCLE 3-action at the FTQ-pop sites (each pop
-        site sets pt_ftq_peek_advance), NOT here — keeping the peek at most
-        ONE FT ahead and bounding outstanding ahead-prefetches.
-
-        Reads from _next_* for same-cycle visibility.
+        The vetoes below stop the REQUEST and leave the cursor where it is, which is the
+        whole point: a vetoed target is asked for next cycle, not skipped.
         """
-        # ADR0018 decoupled: the peek advance is driven by the I-cache prefetch, NOT
-        # by pop, and is NOT gated by wait states.  The prefetch keeps the peek
-        # running ahead of the head, so a pop never read-stalls and the SM
-        # read-stall self-frees.  Only the line REQUEST needs a fetch position,
-        # so it is wait-state/remainder-gated below; the ADVANCE always fires.
-        # (The SM read-stall is the intended "pop may not pass the peek"
-        #  back-pressure; it is not a bug — the always-advance keeps it clear.)
-
-        # 1. Seed the peek when it is not yet positioned but a head FT exists.
+        # ADR-0052 D9.4: THE SQUASH OUTRANKS THE SAME-CYCLE REQUEST.  `do_squash` clears
+        # the ledger AND raises the re-arm flag in this cycle, but the flag only becomes
+        # `_state_peek_rearm` at the clock edge, so without this term the requester would
+        # run once against a `tick_req` whose peek fields belong to a queue that is
+        # already destroyed and append an entry AFTER the clearing -- an orphan ahead of
+        # the real successor.
+        if s._pending_peek_rearm_raise:
+            return
+        if s._state_peek_rearm:
+            # Back to the head: an unseated cursor peeks the head, so this single rule is
+            # both the post-squash re-arm and the cold start.  Nothing may be asked for
+            # until the reset has been applied, or the request would be ordered against a
+            # chain that is about to be discarded.
+            s._pending_resp.pt_ftq_peek_reset = True
+            s._pending_peek_rearm_clear = True
+            return
         if not tick_req.pt_ftq_peek_valid:
-            if tick_req.pt_ftq_head_valid:
-                s._pending_resp.pt_ftq_peek_advance = True
+            # NO ENTRY TO POP, NO FILL (ruling 2's form of "no head, no prefetch").  The
+            # queue is empty, so there is nothing to ask for and nothing to bound a
+            # cursor against.
+            # D13-ANALYZER: this label is AMBIGUOUS on its own -- `sm_peek_peek` also
+            # returns None when the cursor is PARKED on a NON-empty queue.  The
+            # D13PEEK line from ftq_cl prints the queue count and the seat.
             return
 
-        # 2. Read-stall: the pop is holding on the peek head.  Move the peek
-        #    off the head to free the stall (decoupled — the prefetch resolves
-        #    it, not the pop).
-        if tick_req.pt_ftq_peek_read_stall:
-            s._pending_resp.pt_ftq_peek_advance = True
+        stamp = s._peek_ft_stamp(tick_req)
+        if stamp is None:
             return
 
-        # 3. Peek valid and not stalled: ALWAYS advance to keep the peek ahead.
-        s._pending_resp.pt_ftq_peek_advance = True
+        # ADR-0052 D15 (user): THE PEEK PORT IS THE HANDSHAKE, AND THE HANDSHAKE IS THE
+        # COVERAGE TEST.  A seated cursor IS an unconsumed presentation -- the seat only
+        # leaves a node when an advance consumes it -- so nothing here has to ask the
+        # ledger whether THIS target was already requested: consumption happens exactly
+        # once, atomically with the allocation below.  The by-name test that used to sit
+        # here is deleted rather than widened.  Keyed on `end_pc` it matched a DIFFERENT
+        # live target that shares that boundary and stepped the cursor past a queue entry
+        # that had never been requested -- the `median` stall -- and measured against the
+        # probe it was wrong every time it fired: 3/3 step-overs on `add`, 12/12 on
+        # `memcpy`, 53/53 on `median`.
+        #
+        # That atomicity is the whole safety of dropping the test: allocate, request and
+        # consume together, or none of them.  A cycle that cannot grant (a veto, or no
+        # free ledger slot) leaves the cursor on the node, so the SAME presentation is
+        # asked for next cycle -- and it cannot be asked for twice, because asking is what
+        # moves the cursor.
 
-        # --- Line REQUEST (gated: no fetch position in wait states) ---
+        # --- vetoes: stop the REQUEST and leave the cursor where it is. ---
+        # A request is never blocked by an outstanding or completed transaction (ADR-0052
+        # D9.4): only a thread that cannot USE a new target may not ask for one.
         if s._pending_status in (
-            FetchStatus.IcacheAccessComplete,
-            FetchStatus.FtqWait,
             FetchStatus.QuiescePending,
             FetchStatus.TrapPending,
         ):
             return
         if s._pending_resteering:
             return
-        # ONE request source per cycle per thread: demand XOR peek.  If the
-        # demand path used the single request slot, skip the peek's request.
         if s._pending_resp.pt_icache_req_valid:
             return
 
-        # Prefetch line = the line covering the LAST BYTE of the peeked FT.
-        # end_pc is EXCLUSIVE (frozen scheme, 2026-09-10), so the last covered
-        # byte is end_pc - 1; aligning `end_pc - 1` (not `end_pc`, which
-        # over-fetches one line when end_pc is line-aligned) yields the single
-        # line that covers the FT's trailing bytes.
-        _peek_end = tick_req.pt_ftq_peek_end_pc
-        peek_ref = (
-            (_peek_end - 1) if _peek_end else tick_req.pt_ftq_peek_start_pc
-        )
-        peek_line = s._align_to_buffer(peek_ref)
+        # ADR-0052 D1/D8: the request is the aligned WINDOW the target starts in -- the
+        # target's range is Fetch's entire claim -- and two targets naming one window
+        # still get two requests and two entries.
+        window = s._align_to_buffer(stamp.start_pc)
 
-        # Dedup ONLY by prefetch state (fully decoupled from the decode line):
-        # skip if the line is already in-flight or already present in a fetch
-        # buffer.  The decode line is NOT special here — if its data is not yet
-        # present, the fetch must be able to request it through this path too
-        # (the demand may not have claimed it).  This is what unblocks the
-        # line-boundary case where the decode line == the peeked line but its
-        # data is absent.
-        if s._icache_buf_has_pending(peek_line):
+        # ADR-0052 D9.4: the bound is a FREE SLOT, never a count of what is in flight.
+        if s._pending_next_icache_free_list_head == 0:
             return
-        for _bi in (0, 1):
-            if (
-                s._pending_fetch_buf_valid[_bi]
-                and s._pending_fetch_buf_pc[_bi] == peek_line
-            ):
-                return
-        if s._pending_next_icache_buf_count >= s._cfg_num_icache_entries - 1:
+        txn_id = s._icache_buf_allocate(window, stamp)
+        if txn_id == 0:
             return
-        txn_id = s._icache_buf_allocate(peek_line)
-        if txn_id != 0:
-            s._pending_resp.pt_icache_req_valid = True
-            s._pending_resp.pt_icache_req_vaddr = peek_line
-            s._pending_resp.pt_icache_req_txn_id = txn_id
+
+        # THE PORT.  The allocated entry's index IS the txn_id, and the response
+        # echoes it, so the delivery can only ever mark the entry this request
+        # created (ADR-0052 D9.1).
+        s._pending_resp.pt_icache_req_valid = True
+        s._pending_perf_icache_requests += 1
+        s._pending_resp.pt_icache_req_vaddr = window
+        s._pending_resp.pt_icache_req_txn_id = txn_id
+
+        # THE CURSOR MOVES ON: it named the target just asked for, and an advance
+        # from an unseated cursor seats it on the head's successor -- which is how
+        # a cursor that reads the head while unseated (D13 ruling 2) starts walking
+        # ahead of the assembly instead of re-asking the head forever.
+        s._pending_resp.pt_ftq_peek_advance = True
+        s._pending_perf_peek_consumes += 1
 
     # ==================================================================
     # build_inst() --- Section 2.5
@@ -1851,9 +2230,10 @@ class PerThreadFetchCL(Component):
                 deliberately share one bb_idx. Carried as fd_inst_bb_idx.
             ftq_window_base: FTQ head entry's window_base. With
                 ftq_slots_valid it yields the per-instruction v2 facts
-                (delta §2.1): `slot = (pc - window_base) >> 1` (ABSOLUTE
-                window slot) and `is_member`. None = take the per-cycle
-                latched value (_pending_ftq_window_base).
+                (delta §2.1): `slot = (key - window_base) >> 1`, the ABSOLUTE
+                window slot of the instruction's LAST-2-BYTE KEY, and
+                `is_member`. None = take the per-cycle latched value
+                (_pending_ftq_window_base).
             ftq_slots_valid: FTQ head entry's 16-bit absolute member
                 bitmap, bit-for-bit the BPU row's ft_bitmap. None = take
                 the per-cycle latched value.
@@ -1870,6 +2250,8 @@ class PerThreadFetchCL(Component):
         Returns:
             The created DynInstFetchDecode.
         """
+        if pc in (0x80001040, 0x80001050, 0x80001054, 0x80001058):
+            _f0 = s._pending_fetch_buf_ft[_AB0]
         # Pre-decode with pyisa when machInst is available
         is_branch = False
         is_call = False
@@ -1932,17 +2314,22 @@ class PerThreadFetchCL(Component):
                 pass  # pyisa decode failed; leave fields at defaults
 
         # --- v2 delta §2.1: per-instruction attach facts ------------------
-        # `slot` is the ABSOLUTE window slot (pc - window_base) >> 1 — NOT
-        # the FT-relative index.  Fetch needs no FT_SIZE because the FTQ
-        # entry carries window_base.  A transposed (FT-relative) index
-        # silently mis-attributes members (delta §2.1).
+        # `slot` is the ABSOLUTE window slot of the branch's LAST-2-BYTE KEY,
+        # `(key - window_base) >> 1` with `key = pc + inst_size - 2` (BAC §0.2(1),
+        # ADR-0051) — NOT the FT-relative index and NOT the start's slot.  The
+        # FTQ's `slots_valid` bit position IS that key slot, because the BTB
+        # record's offset is it, so an attach computed from the start reads the
+        # slot BELOW every 32-bit member and stamps a non-member as the member.
+        # Fetch needs no FT_SIZE because the FTQ entry carries window_base.  A
+        # transposed (FT-relative) index silently mis-attributes members (delta
+        # §2.1).
         # `is_member` is the slots_valid bit at that slot: this instruction
         # starts a BTB-resident member of the combined FT.
         if ftq_window_base is None:
             ftq_window_base = s._pending_ftq_window_base
         if ftq_slots_valid is None:
             ftq_slots_valid = s._pending_ftq_slots_valid
-        slot = (pc - ftq_window_base) >> 1
+        slot = (key_from_bytes(pc, inst_size) - ftq_window_base) >> 1
         is_member = bool((ftq_slots_valid >> slot) & 1) if slot >= 0 else False
 
         # The FT's prediction applies ONLY to the exit instruction — the
@@ -2092,10 +2479,12 @@ class PerThreadFetchCL(Component):
             s._pending_fault_pending_data_addr = (
                 s._pending_fetch_buf_fault_addr[active]
             )
-            s._pending_fetch_buf_valid = [False, False]
-            s._pending_fetch_buf_fault = [0, 0]
-            s._pending_fetch_buf_fault_addr = [0, 0]
-            s._pending_fetch_buf_merge_valid = False
+            # ADR-0052 D14 rule 2: a fault DynInst retired from this slot finishes
+            # with its target whether the fault is emitted now or parked, so the
+            # slot is USED.  It is not forced empty here: that is the clock edge's
+            # transition, and `_service_stages` at the end of this cycle is what
+            # frees it (or replaces it, if a fill can land).
+            s._mark_stage_used(active)
             return "deferred"
         s.build_inst(
             pc=current_pc,
@@ -2114,105 +2503,16 @@ class PerThreadFetchCL(Component):
         # next fetch RE-REQUESTS it (getting a fresh MMU result).  Keeping the
         # faulted line would let fetch re-consume it after the trap handler
         # maps the page and srets, re-surfacing the stale fault forever.
-        s._pending_fetch_buf_valid = [False, False]
-        s._pending_fetch_buf_fault = [0, 0]
-        s._pending_fetch_buf_fault_addr = [0, 0]
-        s._pending_fetch_buf_merge_valid = False
+        # ADR-0052 D14 rule 1/2: "dropped" is `C`, not a forced `E` — the walk
+        # may not destroy a slot's stored state, and the other slot keeps its
+        # own target because the fault belongs to this one's line alone.  The
+        # re-request happens because the target's claim left the queue at its
+        # fill and the trap's squash re-arms the cursor.
+        s._mark_stage_used(active)
         return "surfaced"
 
     # ==================================================================
-    # _prepare_merge() --- Line boundary handling
-    # ==================================================================
-
-    def _prepare_merge(s):
-        """Prepare merge register for line boundary spanning.
-
-        When remaining bytes in active buffer are less than maxInstSize,
-        attempt to merge with shadow buffer data.  If the shadow buffer
-        is not ready, return False to indicate a data stall.
-
-        Reads from _next_* for same-cycle visibility.
-        Writes only to _next_*; @update_ff commits to _*.
-
-        Returns:
-            True if merge is ready or not needed, False if stalled.
-        """
-        active = s._pending_fetch_buf_active
-        remaining = s._cfg_cache_blk_size - s._pending_fetch_offset
-        if remaining == 0:
-            # Exactly at line boundary: swap buffers
-            new_active = 1 - active
-            s._pending_fetch_buf_active = new_active
-            s._pending_fetch_offset = 0
-            # Prefetch next line
-            next_line_pc = (
-                s._pending_fetch_buf_pc[active] + s._cfg_cache_blk_size
-            )
-            shadow = 1 - new_active
-            if (
-                not s._pending_fetch_buf_valid[shadow]
-                or s._pending_fetch_buf_pc[shadow] != next_line_pc
-            ):
-                s._fetch_cache_line(None)
-            return True
-        if remaining > 0 and remaining < 4:  # maxInstSize
-            shadow = 1 - active
-            if (
-                s._pending_fetch_buf_valid[shadow]
-                and s._pending_fetch_buf_pc[shadow]
-                == s._pending_fetch_buf_pc[active] + s._cfg_cache_blk_size
-            ):
-                # Merge tail of active + head of shadow
-                # For RISC-V (RVC), a 32-bit instruction can span the line
-                # boundary (e.g. after a 16-bit instruction leaves it at
-                # byte offset 62).  Assemble the merged bytes packed from
-                # bit 0: [active tail | shadow head].
-                tail = (
-                    s._pending_fetch_buf[active]
-                    >> (s._pending_fetch_offset * 8)
-                ) & ((1 << (remaining * 8)) - 1)
-                head_len = min(s._cfg_cache_blk_size, 4 - remaining)
-                head = s._pending_fetch_buf[shadow] & (
-                    (1 << (head_len * 8)) - 1
-                )
-                s._pending_fetch_buf_merge = tail | (head << (remaining * 8))
-                merge_len = remaining + head_len
-                s._pending_fetch_buf_merge_valid = True
-                s._pending_fetch_buf_merge_len = merge_len
-                return True
-            else:
-                # Shadow not ready: stall
-                return False
-        return True  # No merge needed
-
-    # ==================================================================
-    # _has_enough_data() --- Check if enough data for instruction fetch
-    # ==================================================================
-
-    def _has_enough_data(s):
-        """Check if there is enough data in the fetch buffer for an
-        instruction fetch.
-
-        Reads from _next_* for same-cycle visibility.
-
-        Returns:
-            True if enough data is available.
-        """
-        active = s._pending_fetch_buf_active
-        if not s._pending_fetch_buf_valid[active]:
-            return False
-        remaining = s._cfg_cache_blk_size - s._pending_fetch_offset
-        if remaining >= 2:  # minInstSize for RVC
-            return True
-        if s._pending_fetch_buf_merge_valid:
-            return True
-        shadow = 1 - active
-        if remaining > 0 and s._pending_fetch_buf_valid[shadow]:
-            return True
-        return False
-
-    # ==================================================================
-    # I-cache linked buffer methods (B3) --- fixed-size array version
+    # _surface_faulted_line() --- within-window fault surfacing (Sec. 3.9)
     # ==================================================================
 
     def _icache_buf_find_by_txn_id(s, txn_id):
@@ -2237,13 +2537,15 @@ class PerThreadFetchCL(Component):
                 return idx
         return 0
 
-    def _icache_buf_allocate(s, vaddr):
+    def _icache_buf_allocate(s, vaddr, ft=None):
         """Allocate a new entry in the I-cache linked buffer.
 
         Uses free list for O(1) allocation.
 
         Args:
-            vaddr: Virtual address of the cache line request.
+            vaddr: Virtual address of the fetch window requested.
+            ft: FetchTargetStamp for the fetch target this request is made for
+                (ADR-0052 D9).  Recorded at issue, before the bytes exist.
 
         Returns:
             txn_id: Transaction ID for the allocated entry.
@@ -2262,6 +2564,7 @@ class PerThreadFetchCL(Component):
         s._pending_next_icache_buf_data[idx] = 0
         s._pending_next_icache_buf_fault[idx] = 0
         s._pending_next_icache_buf_fault_addr[idx] = 0
+        s._pending_next_icache_buf_ft[idx] = ft
         # Plan-set 2026-08-28 (v3, kept): the allocated transaction-buffer
         # index IS the txn_id (user-directed index-as-txn_id).  Unique by
         # construction (the index is the entry); no monotonic counter, no
@@ -2282,14 +2585,22 @@ class PerThreadFetchCL(Component):
             ] = idx
             s._pending_next_icache_buf_tail = idx
         s._pending_next_icache_buf_count += 1
+        s._pending_perf_pdb_allocs += 1
 
         return txn_id
 
     def _icache_buf_write_response(s, idx, data, fault):
-        """Write I-cache response data to linked buffer entry.
+        """Record an I-cache response in the entry its txn_id names — and NOTHING else.
 
-        If the entry is at the head of the queue, bypass data directly
-        to the shadow fetch buffer.
+        ADR-0052 D9.3: a response no longer moves bytes into a stage. The stage is
+        filled by `_load_stage_at`, which the walk calls when no stage serves
+        its PC. Freeing an
+        entry at delivery is what made the prefetch buffer forget a target whose bytes
+        had then been overwritten in the two stage slots by a younger delivery, and
+        that forgetting is why the request path could only recover such a target once
+        it BECAME the FTQ head — a recovery that gating the release would remove.
+
+        Returns True when the response was recorded in a live entry.
 
         Args:
             idx: Array index of the entry.
@@ -2297,63 +2608,221 @@ class PerThreadFetchCL(Component):
             fault: Fault code from I-cache response.
         """
         if idx == 0 or idx > s._cfg_num_icache_entries:
-            return
+            return False
         if s._pending_next_icache_buf_state[idx] == _ICacheBufState.Discarded:
             # Entry was squashed; free it
             s._icache_free_entry(idx)
-            return
+            return False
         s._pending_next_icache_buf_data[idx] = data if data is not None else 0
         s._pending_next_icache_buf_fault[idx] = fault
         s._pending_next_icache_buf_state[idx] = _ICacheBufState.DataValid
+        return True
 
-        # If this is the head entry, bypass to shadow fetchBuf
-        if s._pending_next_icache_buf_head == idx:
-            s._icache_buf_pop_head()
+    def _load_stage_at(s, stage):
+        """THE FILL: take the ledger FIFO head's bytes AND stamp into `stage`, and
+        pop its pair.  `_service_stages` is the only caller.
 
-    def _icache_buf_pop_head(s):
-        """Pop the head entry if it has DataValid state.
+        ADR-0052 D14 rule 3: BOTH fills pop.  ADR-0052 D13 ruling (3) read "loading
+        `AB0` (and the look-ahead `AB1`) is the event that removes the entry from the
+        PDB *and* the FTQ together" as an `_AB0`-only act and made `_AB1` a view, and
+        that is the sentence `memcpy` falsified: a look-ahead that frees nothing owns
+        a claim with no removing act, so a one-granule target the straddle spent
+        obstructed the FIFO head forever.  Now the target whose bytes are staged has
+        left both the ledger and the queue in the same cycle it was staged, whichever
+        slot it went into, and "at most one fill per cycle" is what keeps that to one
+        pop.
 
-        Writes data to shadow fetch buffer (via _next_* only).
+        There is deliberately NO precondition on the target here: not the PC's range
+        and not a stage-adjacency test (`start_pc == _AB0.end_pc`).  D14 rule 4 makes
+        the per-thread assembly PC the arbiter and the case table the only gate --
+        `want_pc` and `order_after` are gone with it.  A head whose bytes have not
+        landed is still refused, because a fill needs bytes, and data content is the
+        entry's state, never a gate on identity.
+
+        Args:
+            stage: `_AB0` or `_AB1`; both are fills and both pop.
+
+        Returns:
+            True if the stage was filled.
         """
-        if s._pending_next_icache_buf_count == 0:
-            return
         head_idx = s._pending_next_icache_buf_head
         if head_idx == 0:
-            return
+            return False
         if (
             s._pending_next_icache_buf_state[head_idx]
             != _ICacheBufState.DataValid
         ):
-            return
-
-        # Write to shadow fetch buffer (next-state only).  The DataValid
-        # state above is the handshake gate for this pop — data content is
-        # NEVER a gate.  A legitimately all-zero cache line must still be
-        # delivered (e.g. a zero-filled page), otherwise the fetch would
-        # never fill the shadow and would re-request forever.
-        shadow = 1 - s._pending_fetch_buf_active
-        data = s._pending_next_icache_buf_data[head_idx]
-        s._pending_fetch_buf[shadow] = data
-        s._pending_fetch_buf_pc[shadow] = s._cache_line_alignPC(
+            # An `Allocated` head has a transaction outstanding and a `Discarded` head is
+            # outside the chain; neither has bytes.  A `Discarded` head reaching this point
+            # at all is a chain defect -- `_icache_buf_squash` starts a FRESH chain, so a
+            # discarded entry is never its head.
+            return False
+        entry_pc = s._align_to_buffer(
             s._pending_next_icache_buf_vaddr[head_idx]
         )
-        s._pending_fetch_buf_fault[shadow] = s._pending_next_icache_buf_fault[
+        ft = s._pending_next_icache_buf_ft[head_idx]
+        if ft is None:
+            # Every entry is allocated with a stamp (ADR-0052 D9.1, pinned by
+            # `test_no_entry_is_allocated_without_a_fetch_target`), so an unstamped
+            # entry is a fixture artefact, never the machine's.
+            s._pending_perf_stage_unstamped += 1
+            return False
+
+        s._pending_fetch_buf[stage] = s._pending_next_icache_buf_data[head_idx]
+        s._pending_fetch_buf_pc[stage] = entry_pc
+        s._pending_fetch_buf_fault[stage] = s._pending_next_icache_buf_fault[
             head_idx
         ]
-        s._pending_fetch_buf_fault_addr[shadow] = (
+        s._pending_fetch_buf_fault_addr[stage] = (
             s._pending_next_icache_buf_fault_addr[head_idx]
         )
-        s._pending_fetch_buf_valid[shadow] = True
+        # The stamp travels with the bytes (ADR-0052 D9): the entry names the fetch
+        # target its request was made FOR, so a filled stage can say which target it
+        # holds -- and after this cycle it is the ONLY thing that can, because the
+        # entry is about to be freed.
+        s._pending_fetch_buf_ft[stage] = ft
+        s._pending_fetch_buf_valid[stage] = True
 
-        # Advance head
-        next_idx = s._pending_next_icache_buf_next[head_idx]
-        s._pending_next_icache_buf_head = next_idx if next_idx != 0 else 0
-        if next_idx == 0:
+        # THE PAIR POP, for either stage.  Copy first, free second: `_release_head`
+        # returns the entry to the free list, which clears its stamp and its bytes.
+        s._release_head()
+        s._pending_resp.pt_ftq_pop_req = True
+        s._pending_perf_ab_fills += 1
+        # Carried for the FTQ to CHECK, never to choose with.
+        s._pending_resp.pt_ftq_pop_end_pc = ft.end_pc
+        return True
+
+
+
+    def _complete_straddle(s, current_pc, low_half):
+        """Assemble the instruction whose KEY is the successor's slot 0, this cycle.
+
+        ADR-0052 D9.4, replacing the FT carry of ADR-0051 §0.2(6). The instruction starts
+        at `current_pc` (inside the target being assembled), is 4 bytes wide, and its LAST
+        2 bytes are exactly the predecessor's exclusive `end_pc` — which is the successor's
+        first granule. Its head is in `_AB0` and its tail is in `_AB1`, so it needs no
+        carried halfword and no wait for the successor to become the queue head: it is
+        emitted in the predecessor's cycle, with the SUCCESSOR's facts, because the key is
+        what the BTB record, the BB row and the prediction are indexed by.
+
+        `_AB1`'s stamp is the authority here and the one place a stage's own row is
+        trustworthy: a queued target cannot be re-formed before its predecessor is
+        released, so the successor's generation is stable for the whole of this cycle.
+
+        Refusing is a WAIT, never a guess: if the successor's first granule is not in
+        `_AB1`, nothing is emitted, nothing is released, and the caller stops the walk.
+
+        Returns:
+            True when the instruction was emitted and the predecessor released.
+        """
+        key = current_pc + 2
+        ab1 = s._pending_fetch_buf_ft[_AB1]
+        _a0 = s._pending_fetch_buf_ft[_AB0]
+        ab0fmt = "None" if _a0 is None else f"{_a0.start_pc:#x}->{_a0.end_pc:#x}"
+        _h = s._pending_next_icache_buf_head
+        if (
+            not s._pending_fetch_buf_valid[_AB1]
+            or ab1 is None
+            or ab1.start_pc != key
+            or s._pending_fetch_buf_pc[_AB1] != key
+        ):
+            s._pending_perf_straddle_waited += 1
+            return False
+        # D13-ANALYZER DIAGNOSTIC (env-gated, read-only): the successor's target
+        # is spent by THIS emission when its whole range is the one granule the
+        # straddle consumed, i.e. `next_pc == ab1.end_pc`.  Then the walk's PC
+        # lands on the successor's exclusive end and the successor's ledger claim
+        # can never be `_AB0`-filled (the fill test is `start <= pc < end`), and
+        # under fill-pop only an `_AB0` fill frees.  Also say whether the
+        # successor's own terminal prediction (pred_target) would have steered.
+        s._pending_perf_straddle_emitted += 1
+        mach_inst = (low_half & 0xFFFF) | (
+            (s._pending_fetch_buf[_AB1] & 0xFFFF) << 16
+        )
+        next_pc = current_pc + 4
+        # Window-keyed faults (#87, ADR-0018 restated): the instruction crosses INTO the
+        # successor's window, so a translation fault on that window is THIS instruction's
+        # fault — the same rule the deleted line-straddle merge carried.
+        _fault = s._pending_fetch_buf_fault[_AB1]
+        s.build_inst(
+            pc=current_pc,
+            next_pc=next_pc,
+            fault=_fault,
+            fault_addr=(
+                s._pending_fetch_buf_fault_addr[_AB1] if _fault else 0
+            ),
+            ftq_is_branch=ab1.is_branch,
+            ftq_predicted_taken=ab1.branch_taken,
+            ftq_pred_target=ab1.pred_target,
+            ftq_bb_idx=ab1.bb_idx,
+            ftq_end_pc=ab1.end_pc,
+            ftq_window_base=ab1.window_base,
+            ftq_slots_valid=ab1.slots_valid,
+            machInst=mach_inst,
+            inst_size=4,
+        )
+        # ADR-0052 D14 rule 4: THE PER-THREAD ASSEMBLY PC IS THE ARBITER.  The
+        # instruction just emitted may have spent the whole of the look-ahead's
+        # target -- `memcpy`'s loop back-edge is exactly that, a 4-byte branch at
+        # 0x8000277e whose last-2-byte key 0x80002780 makes the successor the ONE
+        # granule [0x80002780, 0x80002782), which the straddle consumes as a tail.
+        # When it does, the straddle takes that target's OWN terminal: a taken exit
+        # jumps to its predicted target, otherwise the PC goes to its `end_pc`.  That
+        # is the stop-and-jump the ordinary walk has at its own FT end and which the
+        # straddle used to bypass by owning the PC as `start + 2 == succ.end_pc` --
+        # after which no PC could ever fall inside that range again, the claim taken
+        # at the look-ahead's fill became immortal, and the queue filled with re-forms
+        # until BAC stalled.
+        completed_lookahead = next_pc >= ab1.end_pc
+        if completed_lookahead:
+            if ab1.branch_taken and ab1.pred_target != 0:
+                s._pending_pc = ab1.pred_target
+            else:
+                s._pending_pc = ab1.end_pc
+        else:
+            # The look-ahead has granules left; the walk resumes at its second (the
+            # first was this instruction's tail) and the slot keeps its target.
+            s._pending_pc = next_pc
+        s._pending_redirected = True
+        # ADR-0052 D13/D14: the predecessor's pair went when `_AB0` was FILLED, so
+        # emitting the straddle finishes with that slot and nothing else.  When the
+        # emission spent the look-ahead's target too, `_AB1` is finished with in this
+        # same cycle (D14 rule 2, the abandonment half of `C`); when it did not, the
+        # look-ahead stays valid and the cycle's shift moves it into `_AB0`.
+        s._retire_stage()
+        if completed_lookahead:
+            s._mark_stage_used(_AB1)
+        # No fill here.  `_service_stages` runs at the end of this cycle whether or
+        # not the walk got this far, and at most one fill fires per cycle.
+        return True
+
+
+    def _release_head(s):
+        """THE pair pop: the released fetch target leaves the queue AND the buffer.
+
+        ADR-0052 D9 made the FTQ head and the prefetch-buffer head one pair; ADR-0052
+        D13 moved the act from CONSUMPTION to FILL, and this is its only call site
+        (`_load_stage_at`).  Positional by construction — the entry freed is the FIFO
+        head, because the requester asks in fetch-target order and the stages take it
+        in order — and the caller no longer compares the name against anything: the
+        stage it just filled IS the record of the target that was freed.
+
+        Returns True when an entry was freed. Nothing waits on it: the target's bytes
+        have been in a stage since it began executing, and the successor's arrival is
+        the WALK's wait, exactly as before this step.
+        """
+        head_idx = s._pending_next_icache_buf_head
+        if head_idx == 0:
+            return False
+        s._pending_perf_pair_pop_releases += 1
+        _ft0 = s._pending_next_icache_buf_ft[head_idx]
+        nxt = s._pending_next_icache_buf_next[head_idx]
+        s._pending_next_icache_buf_head = nxt if nxt != 0 else 0
+        if nxt == 0:
             s._pending_next_icache_buf_tail = 0
         s._pending_next_icache_buf_count -= 1
-
-        # Free the entry
         s._icache_free_entry(head_idx)
+        return True
 
     def _icache_free_entry(s, idx):
         """Return an entry to the free list.
@@ -2363,6 +2832,7 @@ class PerThreadFetchCL(Component):
         """
         s._pending_next_icache_buf_state[idx] = _ICacheBufState.Free
         s._pending_next_icache_buf_next[idx] = 0
+        s._pending_next_icache_buf_ft[idx] = None
         s._pending_next_icache_free_list_next[idx] = (
             s._pending_next_icache_free_list_head
         )
@@ -2388,6 +2858,9 @@ class PerThreadFetchCL(Component):
         with the fetch-buffer invalidation; the new fetch re-requests the
         line.
         """
+        # Every entry on the chain this squash destroys is a claim that will
+        # never become a fill; count them while the chain is still measured.
+        s._pending_perf_pdb_discarded += s._pending_next_icache_buf_count
         # Walk the current chain.  Bounded by num_icache_entries
         # (compile-time constant) for RTL convertibility.
         idx = s._pending_next_icache_buf_head
@@ -2395,6 +2868,7 @@ class PerThreadFetchCL(Component):
             if idx == 0:
                 break
             next_idx = s._pending_next_icache_buf_next[idx]
+            _sft = s._pending_next_icache_buf_ft[idx]
             if (
                 s._pending_next_icache_buf_state[idx]
                 == _ICacheBufState.DataValid
@@ -2415,27 +2889,6 @@ class PerThreadFetchCL(Component):
         s._pending_next_icache_buf_count = 0
         # Do NOT reset _pending_next_next_txn_id (unused; txn_id = idx now).
 
-    def _icache_buf_has_pending(s, vaddr):
-        """Check if a request is already pending for this virtual address.
-
-        Linear scan of fixed-size array.  O(max_outstanding) but bounded
-        by small constant.
-
-        Args:
-            vaddr: Virtual address to check.
-
-        Returns:
-            True if a pending request exists for this vaddr.
-        """
-        for idx in range(1, s._cfg_num_icache_entries + 1):
-            if (
-                s._pending_next_icache_buf_state[idx]
-                == _ICacheBufState.Allocated
-                and s._pending_next_icache_buf_vaddr[idx] == vaddr
-            ):
-                return True
-        return False
-
     # ==================================================================
     # Getter methods --- called by FetchCL._build_per_thread_tick_req
     # Read from _next_* for same-cycle visibility (CL modeling guidelines)
@@ -2451,28 +2904,77 @@ class PerThreadFetchCL(Component):
         return s._pending_fetch_offset
 
     def get_fetch_buffer_valid(s):
-        return s._pending_fetch_buf_valid[s._pending_fetch_buf_active]
+        return s._pending_fetch_buf_valid[_AB0]
 
     def get_fetch_buffer_pc(s):
-        return s._pending_fetch_buf_pc[s._pending_fetch_buf_active]
+        return s._pending_fetch_buf_pc[_AB0]
 
-    def get_fetch_buf_active(s):
-        return s._pending_fetch_buf_active
+    def get_stage_unstamped(s):
+        """Valid stages seen with no FT stamp (ADR-0052 D9.3c). Must be 0."""
+        return s._state_perf_stage_unstamped
 
-    def get_fetch_buf_valid(s, idx):
+    def get_pdb_allocs(s):
+        """Claims opened since reset (ADR-0052 D15)."""
+        return s._state_perf_pdb_allocs
+
+    def get_ab_fills(s):
+        """Fills that took the FIFO head and raised its pop (D14/D15)."""
+        return s._state_perf_ab_fills
+
+    def get_pdb_discarded(s):
+        """Claims a squash destroyed before any stage took them."""
+        return s._state_perf_pdb_discarded
+
+    def get_peek_consumes(s):
+        """Cursor advances raised: one per fetch target presented to the port."""
+        return s._state_perf_peek_consumes
+
+    def get_icache_requests(s):
+        """I-cache requests raised -- the foundation law's other side."""
+        return s._state_perf_icache_requests
+
+    def get_pc_below_stage(s):
+        """Cycles the assembly PC sat below `_AB0`'s target: D14's act-less row."""
+        return s._state_perf_pc_below_stage
+
+    def get_ledger_live(s):
+        """Entries claimed and neither staged nor destroyed: the chain length."""
+        return s._state_icache_buf_count
+
+    def get_pair_pop_releases(s):
+        """Pair pops taken since reset (ADR-0052 D9.3)."""
+        return s._state_perf_pair_pop_releases
+
+    def get_pair_pop_mismatch(s):
+        """Pair pops whose entry was not the released target — a request-path defect."""
+        return s._state_perf_pair_pop_mismatch
+
+    def get_pair_pop_stale(s):
+        """Releases of a head the walk never executed: no entry exists to pair."""
+        return s._state_perf_pair_pop_stale
+
+    def get_stage_valid(s, idx):
+        """ADR-0052 D9.4: `idx` is a STAGE, not a rotation phase — `_AB0` is always
+        the fetch target the queue is on, `_AB1` always the one after it."""
         return s._pending_fetch_buf_valid[idx]
 
-    def get_fetch_buf_pc(s, idx):
+    def get_stage_pc(s, idx):
         return s._pending_fetch_buf_pc[idx]
 
-    def get_fetch_buf_merge_valid(s):
-        return s._pending_fetch_buf_merge_valid
+    def get_stage_ft(s, idx):
+        return s._pending_fetch_buf_ft[idx]
 
-    def get_fetch_buf_merge(s):
-        return s._pending_fetch_buf_merge
+    def get_pair_pop_undelivered(s):
+        """Releases raised against an entry with no response yet. Required to be 0."""
+        return s._state_perf_pair_pop_undelivered
 
-    def get_fetch_buf_merge_len(s):
-        return s._pending_fetch_buf_merge_len
+    def get_straddle_emitted(s):
+        """Straddling instructions completed from `_AB1` in the predecessor's cycle."""
+        return s._state_perf_straddle_emitted
+
+    def get_straddle_waited(s):
+        """Times the straddle's tail was not in `_AB1`, so the walk waited."""
+        return s._state_perf_straddle_waited
 
     def get_delayed_commit(s):
         return s._pending_delayed_commit
@@ -2590,7 +3092,7 @@ class PerThreadFetchCL(Component):
         """Reset all state to initial values.
 
         Spec reference: Section 5.4 State Reset.
-        Resets both fetch buffers and merge register.
+        Resets both assemble stages.
         Writes to _next_*; @update_ff commits to _*.
         """
         s._pending_status = FetchStatus.Idle
@@ -2599,12 +3101,9 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf = [0, 0]
         s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_ft = [None, None]
         s._pending_fetch_buf_fault = [0, 0]
         s._pending_fetch_buf_fault_addr = [0, 0]
-        s._pending_fetch_buf_active = 0
-        s._pending_fetch_buf_merge = 0
-        s._pending_fetch_buf_merge_valid = False
-        s._pending_fetch_buf_merge_len = 0
         s._pending_delayed_commit = False
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
@@ -2625,6 +3124,7 @@ class PerThreadFetchCL(Component):
             s._pending_next_icache_buf_state[i] = _ICacheBufState.Free
             s._pending_next_icache_buf_next[i] = 0
             s._pending_next_icache_buf_txn_id[i] = 0
+            s._pending_next_icache_buf_ft[i] = None
         s._pending_next_icache_buf_head = 0
         s._pending_next_icache_buf_tail = 0
         s._pending_next_icache_buf_count = 0
@@ -2647,19 +3147,16 @@ class PerThreadFetchCL(Component):
         """Reset per-thread state (partial reset).
 
         Spec reference: Section 5.4 Per-Thread State Reset.
-        Resets both fetch buffers, merge register, and I-cache linked buf.
+        Resets both assemble stages and the I-cache linked buffer.
         Writes to _next_*; @update_ff commits to _*.
         """
         s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_ft = [None, None]
         s._pending_fetch_buf_fault = [0, 0]
         s._pending_fetch_buf_fault_addr = [0, 0]
-        s._pending_fetch_buf_active = 0
         s._pending_fetch_offset = 0
         s._pending_fetch_buf = [0, 0]
-        s._pending_fetch_buf_merge = 0
-        s._pending_fetch_buf_merge_valid = False
-        s._pending_fetch_buf_merge_len = 0
 
         # Reset I-cache linked buffer
         s._icache_buf_squash()
@@ -2687,20 +3184,16 @@ class PerThreadFetchCL(Component):
     # ==================================================================
 
     def _align_to_buffer(s, pc):
-        """Align PC to fetch buffer boundary.
+        """Align PC to the fetch window.
 
-        Spec reference: Section 2.2 Cache Line Fetch.
-        Aligns PC down to the cache block size boundary.
+        Spec reference: Section 2.2 / ADR-0052 D1. The buffer boundary IS the window
+        boundary now: an FT lies inside one window (BAC v2 §0.2(1)), so a
+        window-aligned request covers everything the FT claims, and the request
+        address and the buffer's tagged PC are the same aligned value.
         """
-        mask = s._cfg_cache_blk_size - 1
+        mask = s._cfg_fetch_window - 1
         return pc & ~mask
 
-    def _cache_line_alignPC(s, pc):
-        """Align PC to cache line boundary (alias for _align_to_buffer).
-
-        Spec reference: Section 2.2 Cache Line Fetch.
-        """
-        return s._align_to_buffer(pc)
 
     def _buffer_hit(s, pc):
         """Check if the PC hits in the active fetch buffer.
@@ -2709,7 +3202,7 @@ class PerThreadFetchCL(Component):
         Returns True if the PC falls within the valid active fetch buffer.
         Reads from _next_* for same-cycle visibility.
         """
-        active = s._pending_fetch_buf_active
+        active = _AB0
         return s._pending_fetch_buf_valid[active] and s._pending_fetch_buf_pc[
             active
         ] == s._align_to_buffer(pc)
@@ -2726,12 +3219,12 @@ class PerThreadFetchCL(Component):
         Returns:
             32-bit instruction encoding, or 0 if buffer not valid or PC out of range.
         """
-        active = s._pending_fetch_buf_active
+        active = _AB0
         if not s._pending_fetch_buf_valid[active]:
             return 0
         buffer_pc = s._pending_fetch_buf_pc[active]
         buffer_offset = pc - buffer_pc
-        if buffer_offset < 0 or buffer_offset >= s._cfg_cache_blk_size:
+        if buffer_offset < 0 or buffer_offset >= s._cfg_fetch_window:
             return 0
         return (
             s._pending_fetch_buf[active] >> (buffer_offset * 8)
@@ -2747,17 +3240,10 @@ class PerThreadFetchCL(Component):
         """
         return True
 
-    # Placeholder getters for cache line state (used by FetchCL)
-    def get_cache_line_valid(s):
-        return False
-
-    def get_cache_line_pc(s):
-        return 0
 
 
-# ---------------------------------------------------------------------------
-# Fetch queue ring buffer helpers (module-level for reuse across methods)
-# ---------------------------------------------------------------------------
+
+
 
 
 def _fq_clear(s):

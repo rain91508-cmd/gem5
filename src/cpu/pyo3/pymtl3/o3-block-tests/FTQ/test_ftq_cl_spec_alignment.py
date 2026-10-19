@@ -10,7 +10,6 @@ Spec reference: FTQ Block Spec Sections 2-3, 9.
 from .conftest import (
     make_ftq,
     make_ftq_insert_req,
-    make_pop_head_req,
     make_read_head_req,
     tick_commit,
 )
@@ -112,15 +111,17 @@ class TestBbIdxRename:
         )
 
     def test_insert_bb_idx_forwarded_to_head(self):
-        """After inserting with ftq_bb_idx=42, head entry's ft_bb_idx should be 42.
+        """After inserting with ftq_bb_idx=42, the head view's ft_bb_idx is 42.
 
         Currently bpred_hist is never wired to ft_bb_idx, so ft_bb_idx is
         always 0. Additionally, _entry_to_head_entry passes bpred_hist to
         FTQHeadEntry which doesn't have that field (it has ft_bb_idx),
         causing a TypeError.
 
-        Spec reference: Section 9.2 - bb_idx forwarded from bac_to_ftq
-        to ftq_to_fetch.
+        Spec reference: Section 9.2 - bb_idx is forwarded with the entry that
+        `read_head` converts.  (The rest of that sentence used to read "to the
+        ftq_to_fetch output"; ADR-0052 D13 deleted the FTQ -> Fetch push, and the
+        row now travels to Fetch only on the peek cursor / the fill's stamp.)
         """
         ftq = make_ftq()
         req = make_ftq_insert_req(
@@ -215,21 +216,34 @@ class TestPerThreadStorageManager:
         )
 
     def test_sm_head_valid_after_insert(self):
-        """After insert, _state_head_valid[0] should be True (FTQ's head register
-        is updated immediately by up_ftq_sm, before SM commits the alloc).
+        """After insert, the head view and the chain name the SAME entry.
 
-        Note: sm.head(tid) is stale by 1 cycle because SM push_back is
-        buffered and committed in the next cycle's @update_ff. Use FTQ's
-        own _state_head_valid[tid] which is set by up_ftq_sm on insert.
+        Restated 2026-10-19 for ADR-0052 D13 ruling 1.  This test's whole point was
+        a sampling asymmetry: "sm.head(tid) is stale by 1 cycle because SM
+        push_back is buffered, so use FTQ's own _state_head_valid[tid]".  The head
+        register is deleted, and `read_head` is now served by the very port the
+        peek and the pop use (`ftq_cl.read_head_method` returns
+        `sm_peek_front(tid)`), so the two views cannot be stale against each other
+        -- they are one read.  What is asserted now is that identity, which is the
+        law D13 replaced the asymmetry with.
 
         Spec reference: Section 9.6 - head points to first entry after insert.
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_commit(ftq)
-        assert ftq._state_head_valid[0], (
-            "_state_head_valid[0] should be True after insert (head register "
-            "updated immediately by up_ftq_sm)"
+        entry = ftq.sm.peek_front(0)
+        resp = ftq.read_head(0)
+        assert entry is not None, (
+            "the chain names the head after its commit (Section 9.6)"
+        )
+        assert resp.head_valid is True
+        assert (resp.head_entry.start_pc, resp.head_entry.end_pc) == (
+            entry.start_pc,
+            entry.end_pc,
+        ), (
+            "read_head is a conversion of sm_peek_front, not a second copy "
+            "(ADR-0052 D13 ruling 1: the queue's only head view is the chain)"
         )
 
     def test_sm_count_after_one_insert(self):
@@ -246,98 +260,12 @@ class TestPerThreadStorageManager:
 
 
 # =====================================================================
-# Difference 3: clear_head_history() method
+# Difference 3 (clear_head_history) was DELETED by ADR-0052 D13 item 6: the
+# `bpu_history_valid` bit, the `clear_head_history` callee and the pop_head
+# refusal are gone, so the pop is unconditional and has no state to clear.
+# The class that pinned that protocol is deleted with it; the surviving pop
+# law is pinned in `test_ftq_cl.py::TestPopHeadOperations`.
 # =====================================================================
-
-
-class TestClearHeadHistory:
-    """Difference 3: clear_head_history() method.
-
-    The spec requires a clear_head_history(tid) method that clears bb_idx
-    and bpu_history_valid on the head entry.
-
-    Spec reference: Section 2.11 - clear_head_history clears bb_idx
-    and bpu_history_valid on the head entry.
-    """
-
-    def test_clear_head_history_is_callable(self):
-        """FTQCL should have clear_head_history as a callable method.
-
-        Spec reference: Section 2.11 - clear_head_history(tid) method.
-        """
-        ftq = make_ftq()
-        assert callable(getattr(ftq, "clear_head_history", None)), (
-            "FTQCL should have callable clear_head_history method"
-        )
-
-    def test_clear_head_history_clears_bpu_history_valid(self):
-        """After inserting (bpu_history_valid=True by default), calling
-        clear_head_history(0) paired with the same-cycle pop_head should set
-        the head entry's bpu_history_valid to False.
-
-        Spec reference: Section 2.11 - clear_head_history clears
-        bpu_history_valid on the head entry.
-        v2 delta §5.3 (F-30): the clear is only legal together with a
-        same-cycle pop_head, which is what Fetch always issues.  The cleared
-        entry is therefore observed while still readable *within* the cycle,
-        before the pop removes it.
-        """
-        ftq = make_ftq()
-        # bpu_history_valid is implicit True at insertion (Section 2.1)
-        ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        tick_commit(ftq)
-
-        # Verify bpu_history_valid is True before clearing
-        resp = ftq.read_head(0)
-        assert resp.head_entry.bpu_history_valid is True
-
-        # Same-cycle pair (delta §5.3): the clear is applied by up_ftq_sm
-        # Phase 3, the pop by Phase 4, so the pop succeeds and the entry goes.
-        ftq.clear_head_history(0)
-        assert ftq.pop_head(make_pop_head_req(tid=0)).success is True
-        tick_commit(ftq)
-
-        assert ftq.size(0) == 0, (
-            "the paired clear+pop must remove the entry"
-        )
-        resp = ftq.read_head(0)
-        assert resp.head_valid is False
-        assert not (
-            resp.head_valid
-            and resp.head_entry is not None
-            and resp.head_entry.bpu_history_valid
-        )
-
-    def test_clear_head_history_preserves_bb_idx(self):
-        """v2 delta §1.3: clear_head_history MUST NOT clear `bb_idx`.
-
-        In v1 the clear zeroed `bb_idx` too; in v2 Fetch reads
-        `head.ft_bb_idx` on every FT to stamp every instruction (§2.1), so
-        zeroing it would stamp bb_idx=0 and make commit-walk training target
-        row 0.  Applied with the same-cycle pop (§5.3), the entry leaves the
-        queue with its `bb_idx` intact -- which is what the SM entry holds.
-        """
-        ftq = make_ftq()
-        ftq.insert(
-            0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=42)
-        )
-        tick_commit(ftq)
-
-        ftq.clear_head_history(0)
-        assert ftq.pop_head(make_pop_head_req(tid=0)).success is True
-
-        # Sampled one tick after the pair: the SRAM entry still carries
-        # bb_idx=42, only bpu_history_valid is cleared.  (One more tick and
-        # the pop's SM commit frees the slot, so sample here.)
-        ftq.sim_tick()
-        e = ftq.sm._state_data[0]
-        assert e.bb_idx == 42, (
-            "bb_idx must NOT be cleared by clear_head_history (delta §1.3)"
-        )
-        assert e.bpu_history_valid is False
-
-        tick_commit(ftq)
-        assert ftq.size(0) == 0
 
 
 # =====================================================================
@@ -349,10 +277,10 @@ class TestGetOldestBpuAnchor:
     """Difference 4: get_oldest_bpu_anchor() method.
 
     The spec requires a get_oldest_bpu_anchor(tid) method that returns
-    the bb_idx of the oldest entry with bpu_history_valid=True.
+    the bb_idx of the oldest queued entry.
 
-    Spec reference: Section 2.11 - get_oldest_bpu_anchor returns bb_idx
-    of oldest entry with bpu_history_valid=True.
+    Spec reference: Section 2.11 - get_oldest_bpu_anchor returns the bb_idx
+    of the oldest anchor.
     """
 
     def test_get_oldest_bpu_anchor_is_callable(self):
@@ -366,13 +294,12 @@ class TestGetOldestBpuAnchor:
         )
 
     def test_get_oldest_bpu_anchor_returns_head_bb_idx(self):
-        """After inserting entries with bpu_history_valid=True,
-        get_oldest_bpu_anchor(0) should return the head entry's bb_idx.
+        """After inserting an entry, get_oldest_bpu_anchor(0) should return the
+        head entry's bb_idx.
 
         Spec reference: Section 2.11 - returns bb_idx of oldest valid anchor.
         """
         ftq = make_ftq()
-        # bpu_history_valid is implicit True at insertion
         ftq.insert(
             0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=10)
         )
@@ -384,8 +311,8 @@ class TestGetOldestBpuAnchor:
         )
 
     def test_get_oldest_bpu_anchor_returns_invalid_when_none(self):
-        """get_oldest_bpu_anchor(0) should return -1 (INVALID) when no
-        entries have bpu_history_valid=True.
+        """get_oldest_bpu_anchor(0) should return -1 (INVALID) when the queue
+        holds no row.
 
         Spec reference: Section 2.11 - returns INVALID (-1) when no
         anchor found.  I6 (plan-set 2026-09-22, Fix 3) leaves this getter
@@ -393,11 +320,11 @@ class TestGetOldestBpuAnchor:
         not expressible (`_u8(-1) & 0xFF == 255` is a legal index).
         """
         ftq = make_ftq()
-        # No entries inserted, so no bpu_history_valid=True
+        # No entries inserted, so there is no anchor row to name.
         result = ftq.get_oldest_bpu_anchor(0)
         assert result == -1, (
             "get_oldest_bpu_anchor(0) should return -1 (INVALID) "
-            "when no entries have bpu_history_valid=True"
+            "when the queue holds no row"
         )
 
 
@@ -593,62 +520,72 @@ class TestRemovedMethods:
 
 
 class TestResetStateNoReReadHead:
-    """reset_state should not re-read head after clearing.
+    """reset_state must leave the thread with no head, unconditionally.
 
-    After reset_state, _head_valid[tid] should be False unconditionally.
-    Currently the CL attempts to re-read head after reset, which could
-    set _head_valid to True if entries remain for other threads.
+    Restated 2026-10-19 for ADR-0052 D13 ruling 1: the v1/v2 defect this class was
+    written against was the CL re-reading a head after the reset and possibly
+    populating `_head_reg`/`_head_valid` from another thread's entry.  The register
+    is deleted, so the unconditional absence is now a property of the chain: a
+    per-thread clear frees that thread's chain and `read_head` -- which is
+    `sm_peek_front` -- has nothing left to re-read.
 
-    Spec reference: Section 2.9 - reset_state clears all state for the
-    thread, including head_valid (no re-read).
+    Spec reference: Section 2.9 - reset_state clears all state for the thread,
+    including the head view (no re-read).
     """
 
     def test_reset_state_head_valid_unconditionally_false(self):
-        """After reset_state, _state_head_valid[0] should be False unconditionally.
+        """After reset_state the reset thread presents no head view at all, while
+        another thread's chain is untouched (the case the old re-read could leak).
 
-        Spec reference: Section 2.9 - reset_state clears head_valid
-        without re-reading head.
-
-        Currently the implementation re-reads head after reset:
-            head_entry = _find_head_for_tid(tid)
-            if head_entry is not None:
-                s._head_reg[tid] = _entry_to_head_entry(head_entry)
-                s._head_valid[tid] = True
-
-        This is incorrect: after reset_state, head_valid should be False
-        unconditionally, with no attempt to re-populate the head register.
+        Spec reference: Section 2.9 - reset_state clears the head without
+        re-reading it.
         """
-        ftq = make_ftq()
+        ftq = make_ftq(cfg_max_threads=2)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_commit(ftq)
-        assert ftq._state_head_valid[0] is True
+        ftq.insert(1, make_ftq_insert_req(ftq_tid=1, ftq_start_pc=0x2000))
+        tick_commit(ftq)
+        assert ftq.read_head(0).head_valid is True
+        assert ftq.read_head(1).head_valid is True
 
         ftq.reset_state(0)
         tick_commit(ftq)
 
-        # _state_head_valid should be False unconditionally (no re-read)
-        assert ftq._state_head_valid[0] is False, (
-            "_state_head_valid[0] should be False after reset_state, "
-            "unconditionally. Currently the implementation re-reads "
-            "head after reset, which may set _state_head_valid to True."
+        resp = ftq.read_head(0)
+        assert resp.head_valid is False, (
+            "the reset thread has no head view: the chain it was read from is "
+            "cleared, and there is no register to re-populate from another "
+            "thread's entries"
         )
+        assert resp.head_entry is None
+        assert ftq.sm.peek_front(0) is None
+        # The other thread's head is NOT what a re-read would have found.
+        assert ftq.read_head(1).head_entry.start_pc == 0x2000
 
-    def test_reset_state_no_head_reg_after_reset(self):
-        """After reset_state, _state_head_reg[0] should be None (no re-read).
+    def test_reset_state_no_head_register_surface_exists(self):
+        """There is no head register left to re-read into after reset_state.
 
-        Spec reference: Section 2.9 - reset_state clears head_reg
-        without re-populating.
+        Restated from `test_reset_state_no_head_reg_after_reset`, which read
+        `_state_head_reg[0]`.  D13 ruling 1 deleted that surface, so the pin is
+        its absence -- a reintroduced register would silently restore the
+        second-head-view defect this class exists to prevent.
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_commit(ftq)
-        assert ftq._state_head_reg[0] is not None
-
         ftq.reset_state(0)
         tick_commit(ftq)
 
-        assert ftq._state_head_reg[0] is None, (
-            "_state_head_reg[0] should be None after reset_state, "
-            "unconditionally. Currently the implementation may "
-            "re-populate head_reg after reset."
-        )
+        for deleted in (
+            "_state_head_reg",
+            "_state_head_valid",
+            "_next_head_reg",
+            "_next_head_valid",
+            "_state_sram_read_pending",
+        ):
+            assert not hasattr(ftq, deleted), (
+                f"{deleted} was deleted by ADR-0052 D13 ruling 1; a head view "
+                f"that outlives the chain it is read from is the defect class "
+                f"this class pins"
+            )
+        assert ftq.read_head(0).head_entry is None

@@ -91,7 +91,6 @@ def make_ftq(**kwargs):
 def make_ftq_insert_req(**kwargs):
     """Create a FTQInsertReq with default values.
 
-    Note: bpu_history_valid is implicit True at insertion (Section 2.1).
     Note: branch_type is omitted per spec Section 9.3.
     """
     return FTQInsertReq(**kwargs)

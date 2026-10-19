@@ -412,10 +412,13 @@ def _arm_scripted_window(dut):
         return
     wbase = getattr(dut, "_cfg_initial_pc", 0) & ~0x1F
     for rec in recs:
-        pc = wbase + 2 * int(rec.offset)
         req = BTBUpdateReqV2(
             valid=True,
-            pc=pc,
+            # ADR-0051 / BAC §0.2(1): the record's window slot IS its last-2-byte
+            # key's slot, so `wbase + 2*slot` is the key and no size enters — the
+            # record stores none. Re-deriving one would arm the slot BELOW the
+            # payload the same fixture scripts.
+            key=wbase + 2 * int(rec.offset),
             target=int(rec.target),
             tid=0,
             br_type=int(rec.br_type),
@@ -423,12 +426,11 @@ def _arm_scripted_window(dut):
             is_return=bool(rec.is_return),
             is_indirect=bool(rec.is_indirect),
             is_uncond=bool(rec.is_uncond),
-            inst_size=rec.inst_size,
         )
         for array in (dut.bpu.btb, getattr(dut.bpu, "l2", None)):
             if array is None:
                 continue
-            bank = array.banks[array.bank_of(pc)]
+            bank = array.banks[array.bank_of(int(req.key))]
             if bank.update_req.rdy():
                 bank.update_req(req)
     for _ in range(_WINDOW_ARM_TICKS):
@@ -757,7 +759,7 @@ class TestBACV2GenerationEntryTest:
 # ---------------------------------------------------------------------------
 
 
-def mk_rec(offset, target=0, inst_size=1, br_type=4, is_uncond=False):
+def mk_rec(offset, target=0, br_type=4, is_uncond=False):
     """A `BTBWindowRecord` at an ABSOLUTE window slot (BAC v2 §1.1)."""
     return BTBWindowRecord(
         valid=True,
@@ -765,7 +767,6 @@ def mk_rec(offset, target=0, inst_size=1, br_type=4, is_uncond=False):
         target=target,
         br_type=br_type,
         is_uncond=is_uncond,
-        inst_size=inst_size,
     )
 
 
@@ -896,36 +897,93 @@ class TestBACV2FTFormation:
     """§3.3 formation cases + §1.1 payload (plan §7 tests 6.4/6.5)."""
 
     def test_terminal_ft_ends_exclusive_at_the_terminal(self):
-        """Terminal: `end_pc = terminal_pc + inst_size` (exclusive), and
-        `bacPC` jumps to the predicted target."""
+        """Terminal: `end_pc = key + 2 = wbase + 2*(slot+1)`, exclusive (BAC §0.2(2)),
+        and `bacPC` jumps to the predicted target.
+
+        ADR-0051 removed the size from this law: the FT ends one granule past the
+        terminal's LAST-2-BYTE key, and the key is the record's slot address, so BAC
+        forms the end without knowing — or needing — the instruction's length.
+        """
         bpu, ftq = make_stubs()
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
-        # window_base 0x1000; member at byte offset 12 => slot 6, 4B wide
+        # window_base 0x1000; member at KEY slot 6 => key 0x100C => end 0x100E
         bpu.script(
-            window_records=[mk_rec(6, target=0x9000, inst_size=1)],
+            window_records=[mk_rec(6, target=0x9000)],
             predict_hook=term_at(0, 0x9000),
         )
         cycle(dut, make_tick_req())
         ins = ftq.inserts[0]
         assert ins.ftq_start_pc == 0x1000
-        assert ins.ftq_end_pc == 0x1000 + 12 + 4
+        assert ins.ftq_end_pc == 0x1000 + 2 * 6 + 2
         assert ins.ftq_pred_target == 0x9000
         assert ins.ftq_is_branch is True
         assert ins.ftq_branch_taken is True
         assert dut.get_pc(0) == 0x9000
 
-    def test_terminal_ft_end_uses_the_compressed_size(self):
-        """`inst_size = 0` means 2 bytes (BPU v2 §1.2's one convention)."""
+    def test_the_last_slot_of_a_window_and_the_first_of_the_next(self):
+        """ADR-0051 S3/S4 as pure address arithmetic (plan §5 pin 2).
+
+        A 32-bit branch whose HEAD is a window's last granule has its KEY — and so its
+        record — in the NEXT window at slot 0, because §0.2(1) keys by the last 2 bytes
+        and §0.2(2) ends the FT at `key + 2`.  BAC cannot see the crossing and does not
+        need to: it is handed a record at slot 0 of a window and forms the same
+        expression it forms for every other slot.  These are the two halves of one
+        branch, and the pin is that neither half needs a size.
+
+        (1) A terminal in slot 15 of window 0x1000 ends the FT at 0x1020 — exactly the
+        window edge, which is why the read is 16 granules and never 17.
+        (2) A terminal in slot 0 of the successor window 0x1020 ends the FT at 0x1022:
+        one byte-pair into a window whose other slots this branch never touched.  The
+        FT is therefore short, and that is the cost the ruling bought — it is NOT a
+        bug to be fixed by extending the range, which is the rejected alternative (a)
+        in ADR-0051.
+        """
         bpu, ftq = make_stubs()
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
         bpu.script(
-            window_records=[mk_rec(4, target=0x8000, inst_size=0)],
+            window_records=[mk_rec(15, target=0x9000)],
+            predict_hook=term_at(0, 0x9000),
+        )
+        cycle(dut, make_tick_req())
+        assert ftq.inserts[-1].ftq_end_pc == 0x1000 + 2 * 16, (
+            "a terminal in the last slot must end the FT at the window edge; a "
+            "17-granule read would mean the head-placement convention is back"
+        )
+
+        bpu, ftq = make_stubs()
+        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1020)
+        dut.set_status(0, FTP_RUNNING)
+        bpu.script(
+            window_records=[mk_rec(0, target=0x9000)],
+            predict_hook=term_at(0, 0x9000),
+        )
+        cycle(dut, make_tick_req())
+        ins = ftq.inserts[-1]
+        assert ins.ftq_start_pc == 0x1020 and ins.ftq_end_pc == 0x1022, (
+            f"the tail FT of a straddling branch is [0x1020, 0x1022): got "
+            f"[{ins.ftq_start_pc:#x}, {ins.ftq_end_pc:#x})"
+        )
+
+    def test_the_terminal_slot_alone_fixes_the_ft_end(self):
+        """RESTATED by ADR-0051: there is no compressed arm in the end law.
+
+        This pin used to be the size half of a pair — a 2-byte terminal ending at
+        `key + 2` and a 4-byte one at `key + 4`. §0.2(2) makes the first form the ONLY
+        form, so what is pinned here is that the record's slot alone fixes the FT end:
+        slot 4 ends at 0x100A whether the branch is compressed or not, and a fixture
+        that wanted the other end would have to move the slot.
+        """
+        bpu, ftq = make_stubs()
+        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
+        dut.set_status(0, FTP_RUNNING)
+        bpu.script(
+            window_records=[mk_rec(4, target=0x8000)],
             predict_hook=term_at(0, 0x8000),
         )
         cycle(dut, make_tick_req())
-        assert ftq.inserts[0].ftq_end_pc == 0x1000 + 8 + 2
+        assert ftq.inserts[0].ftq_end_pc == 0x1000 + 2 * 4 + 2
 
     def test_window_edge_ft_for_an_all_not_taken_member_set(self):
         """§7 A-6/R1: an all-NT member set IS its BB's ending FT, ending at
@@ -966,7 +1024,7 @@ class TestBACV2FTFormation:
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
         bpu.script(
-            window_records=[mk_rec(1, target=0x3000, inst_size=0)],
+            window_records=[mk_rec(1, target=0x3000)],
             predict_hook=term_at(0, 0x3000),
         )
         cycle(dut, make_tick_req())
@@ -1065,7 +1123,7 @@ class TestBACV2SlotsAbsoluteIndexing:
         # start_pc = 0x1008, window_base = 0x1000:
         #   byte 0x1008 -> slot 4 ; byte 0x1014 -> slot 10
         bpu.script(
-            window_records=[mk_rec(4, inst_size=0), mk_rec(10)],
+            window_records=[mk_rec(4), mk_rec(10)],
             predict_hook=not_taken(),
         )
         cycle(dut, make_tick_req())
@@ -1073,26 +1131,6 @@ class TestBACV2SlotsAbsoluteIndexing:
         assert ftq.inserts[0].ftq_slots_valid == (1 << 4) | (1 << 10)
         # the transposed fill would have produced 0b11
         assert ftq.inserts[0].ftq_slots_valid != 0b11
-
-    def test_slot_size_fields_are_indexed_absolutely_too(self):
-        """§1.1 `slot_size`: field i of the SAME absolute index; 0 = 2 bytes,
-        1 = 4 bytes."""
-        bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1008)
-        dut.set_status(0, FTP_RUNNING)
-        bpu.script(
-            window_records=[mk_rec(5, inst_size=0), mk_rec(12, inst_size=1)],
-            predict_hook=not_taken(),
-        )
-        cycle(dut, make_tick_req())
-        sz = ftq.inserts[0].ftq_slot_size
-        # 2-bit fields: slot i lives at bits [2i, 2i+1].
-        assert (sz >> (2 * 5)) & 0x3 == 0, "slot 5 is a 2-byte member"
-        assert (sz >> (2 * 12)) & 0x3 == 1, "slot 12 is a 4-byte member"
-        assert ftq.inserts[0].ftq_slots_valid == (1 << 5) | (1 << 12)
-        # a transposed (FT-relative, un-packed) fill would put slot 12's
-        # field at bit 12 instead of bit 24
-        assert (sz >> 12) & 0x3 != 1
 
     def test_members_below_start_pc_are_pre_filtered_out(self):
         """§7 A-1: BAC pre-filters slots below `start_pc`; attach is a pure

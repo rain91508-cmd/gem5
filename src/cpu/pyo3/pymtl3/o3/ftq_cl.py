@@ -7,12 +7,15 @@ Spec reference: FTQ Block Spec Sections 2-3, 9.
 v2 delta: docs/block_spec_cl/FTQ_Fetch_Decode_CL_v2_Delta_Spec.md §1 — the FTQ
 is edited in place (not rebuilt), so the v1 spec above remains authoritative for
 everything the delta does not list.  The delta changes:
-  §1.1 three new entry fields (`window_base`, `slots_valid`, `slot_size`) and
+  §1.1 two new entry fields (`window_base`, `slots_valid`; `slot_size` was added
+       and then deleted by ADR-0051's OQ-2 ruling — carried by four files, read by none) and
        `is_branch` redefined as "this FT ENDS THE BB";
   §1.2 the bb_idx inheritance machinery and both propagation branches DELETED
        (every FT carries the index the BPU returned for it), so `bb_idx` is
        shared across a BB's FTs and is NOT a unique-row anchor;
-  §1.3 `clear_head_history` clears ONLY `bpu_history_valid` — never `bb_idx`;
+  §1.3 DELETED by ADR-0052 D13: `clear_head_history` and `bpu_history_valid`.
+      Surviving law: an entry's `bb_idx` is NEVER cleared while it lives -- an
+      earlier form of that clear zeroed it and silently trained row 0.
   §1.4 both insert paths copy the three fields verbatim.
 Design decisions: Grilling session (see ADR).
 
@@ -20,8 +23,10 @@ State Invariants:
   - _sm manages per-thread linked lists in a shared SRAM
   - _sm.valid[idx] == True  <=>  entry is allocated to some thread
   - _ftq_status[tid] in {INVALID, VALID}
-  - _head_valid[tid] == True   <=>  _head_reg[tid] holds valid data
-  - _sram_read_pending[tid]    <=>  1-cycle bubble after popHead
+  - the queue's head IS what `sm_peek_front(tid)` returns.  ADR-0052 D13 deleted
+    `_head_reg` / `_head_valid` / `_sram_read_pending`: the register existed to
+    hide the SM's 1-cycle alloc latency from Fetch's head CACHE, and with no copy
+    in Fetch there is nothing left to hide and nothing left to bubble.
   - All state mutations occur only in @update_ff (via pending buffers)
 
 Interface Contract:
@@ -30,7 +35,6 @@ Interface Contract:
     get_oldest_bpu_anchor (mechanism kept, squash-anchor role retired — §1.2),
     get_by_bb_idx_ifc (v1-dead; raises — §1.2)
   - CalleeIfcCL (write): insert, pop_head, squash, reset_state,
-    clear_head_history (must be paired with a same-cycle pop_head — §5.3),
     invalidate_ifc
 """
 
@@ -45,15 +49,12 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
+
 from .interfaces.ftq_ctrl_ifc import (
     FTQInsertReq,
 )
-from .interfaces.ftq_fetch_ifc import (
-    FtqToFetchReq,
-)
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
-    PopHeadResp,
 )
 from .interfaces.ftq_read_head_ifc import (
     FTQHeadEntry,
@@ -80,11 +81,9 @@ class FTQEntry:
       is_branch:        1 bit
       branch_taken:     1 bit
       bb_idx:           log2(ftq_entries) bits
-      bpu_history_valid: 1 bit
       valid:            1 bit
       window_base:      AddrWidth
       slots_valid:      16 bits (2B slot granularity, absolutely indexed)
-      slot_size:        32 bits (2 bits x 16 slots)
     """
 
     tid: int = 0
@@ -97,19 +96,14 @@ class FTQEntry:
     # own `-1` sentinel collides with a legal index once masked
     # (`_u8(-1) & 0xFF == 255`), so validity rides out of band.
     bb_idx: Optional[int] = None
-    bpu_history_valid: bool = False
     valid: bool = False
     # --- v2 delta (FTQ_Fetch_Decode_CL_v2_Delta_Spec.md §1.1) ---
-    # `slots[]` is immutable after insert (§1.4): no field of the entry is
-    # mutated post-insert except the `clear_head_history` targets.
+    # `slots[]` is immutable after insert (§1.4), and after D13 so is every
+    # other field: `clear_head_history` was the only post-insert mutation.
     window_base: int = 0  # align_down(start_pc, FT_SIZE)
     slots_valid: int = 0  # 16-bit ABSOLUTE member bitmap (== BPU ft_bitmap)
-    slot_size: int = 0  # 2 bits x 16 slot instruction sizes
 
 
-# ---------------------------------------------------------------------------
-# FTQCL — Fetch Target Queue Component
-# ---------------------------------------------------------------------------
 
 
 class FTQCL(Component):
@@ -170,7 +164,6 @@ class FTQCL(Component):
         s.sm_is_full = CallerIfcCL()
         s.sm_peek_peek = CallerIfcCL()
         s.sm_peek_advance = CallerIfcCL()
-        s.sm_get_read_stall = CallerIfcCL()
         s.sm_peek_reset = CallerIfcCL()
         # Walk accessors for the squash-flush record (Phase 2 below):
         # distinct bb_idx of the entries this flush discards.
@@ -187,7 +180,6 @@ class FTQCL(Component):
         s.sm_is_full //= s.sm.is_full
         s.sm_peek_peek //= s.sm.peek_peek
         s.sm_peek_advance //= s.sm.peek_advance
-        s.sm_get_read_stall //= s.sm.get_read_stall
         s.sm_peek_reset //= s.sm.peek_reset
         s.sm_get_by_index //= s.sm.get_by_index
         s.sm_next_ptr //= s.sm.next_ptr
@@ -197,13 +189,6 @@ class FTQCL(Component):
         # FTQ's own per-thread count (updated immediately by up_ftq_sm,
         # not subject to SM's 1-cycle alloc/commit delay)
         s._state_ftq_count = [0] * cfg_max_threads
-
-        # --- Per-thread registered head buffer (Section 2.3.1) ---
-        s._state_head_reg = [None] * cfg_max_threads  # FTQHeadEntry or None
-        s._state_head_valid = [False] * cfg_max_threads  # Head valid flag
-        s._state_sram_read_pending = [
-            False
-        ] * cfg_max_threads  # SRAM read bubble after popHead
 
         # --- Squash-flush record (F-72.1 detector, half 1) -----------------
         # At the site that actually DISCARDS entries for a flush (Phase 2 of
@@ -230,10 +215,6 @@ class FTQCL(Component):
         # This ensures state updates follow proper CL modeling rules (R15)
         s._next_ftq_status = [1] * cfg_max_threads
         s._next_ftq_count = [0] * cfg_max_threads
-        s._next_head_reg = [None] * cfg_max_threads
-        s._next_head_valid = [False] * cfg_max_threads
-        s._next_sram_read_pending = [False] * cfg_max_threads
-
         # --- Pending state-update signals (processed in @update_ff) ---
         # All state mutations go through these pending variables,
         # then processed in _process_update_ff(). This ensures no state
@@ -241,9 +222,38 @@ class FTQCL(Component):
         s._pending_bac_insert = None  # FTQInsertReq or None (from BAC)
         s._pending_insert = None  # FTQInsertReq or None
         s._pending_pop_tid = None  # int or None: tid of pending pop request
+        # REPORTER ONLY (ADR-0052 D13): the target the pop was raised for.  The
+        # pop itself is positional -- order is the invariant, the name only says
+        # whether it held.
+        s._pending_pop_end_pc = 0
+        # Cycles on which the name the fill claimed disagreed with the queue head.
+        # Expected to be nonzero: a re-formed target carries a newer prediction, so
+        # `end_pc` legitimately differs.  It is counted, never gated.
+        s._pending_perf_pop_name_mismatch = 0
+        s._state_perf_pop_name_mismatch = 0
+        # --- ADR-0052 D15 pairing counters ------------------------------
+        # The queue's own accounting of its entries' lives, so that a leak, a
+        # double pop, or a clear that destroys something the accounting does not
+        # know about is a NUMBER and not a trace reading.  `inserts` counts every
+        # entry accepted, `pops` every pop applied, `pops_suppressed` every pop
+        # raised by a fill whose thread was squashed in the same cycle (that
+        # cycle's clear freed the entry, so the pop has nothing to pop and that is
+        # the legal outcome), `pops_dropped` every pop that reached the apply phase
+        # with no head -- required to be 0 -- and `cleared` every entry a squash or
+        # reset destroyed while still queued.  get_perf() evaluates
+        # inserts - pops - cleared - live, which must be 0.
+        s._pending_perf_ftq_inserts = 0
+        s._pending_perf_ftq_pops = 0
+        s._pending_perf_ftq_pops_suppressed = 0
+        s._pending_perf_ftq_pops_dropped = 0
+        s._pending_perf_ftq_cleared = 0
+        s._state_perf_ftq_inserts = 0
+        s._state_perf_ftq_pops = 0
+        s._state_perf_ftq_pops_suppressed = 0
+        s._state_perf_ftq_pops_dropped = 0
+        s._state_perf_ftq_cleared = 0
         s._pending_squash = [False] * cfg_max_threads
         s._pending_reset_state = [False] * cfg_max_threads
-        s._pending_clear_head_history = [False] * cfg_max_threads  # tid buffer
         s._pending_invalidate = [False] * cfg_max_threads
 
         # --- bb_idx-keyed entry lookup: DELETED (v2 delta §1.2) ---
@@ -269,16 +279,14 @@ class FTQCL(Component):
                 pred_target=entry.pred_target,
                 is_branch=entry.is_branch,
                 branch_taken=entry.branch_taken,
-                bpu_history_valid=entry.bpu_history_valid,
                 # v2 delta §1.1: carried to Fetch for slot computation.
                 window_base=entry.window_base,
                 slots_valid=entry.slots_valid,
-                slot_size=entry.slot_size,
             )
 
         s._entry_to_head_entry = _entry_to_head_entry
 
-        def _make_ftq_entry(req, bpu_history_valid=True, valid=True):
+        def _make_ftq_entry(req, valid=True):
             """Create an FTQEntry from an FTQInsertReq request."""
             return FTQEntry(
                 tid=req.ftq_tid,
@@ -288,14 +296,12 @@ class FTQCL(Component):
                 is_branch=req.ftq_is_branch,
                 branch_taken=req.ftq_branch_taken,
                 bb_idx=req.ftq_bb_idx,
-                bpu_history_valid=bpu_history_valid,
                 valid=valid,
                 # v2 delta §1.4: copied VERBATIM from the request — no
                 # derivation, no filtering (BAC pre-filters sub-`start_pc`
                 # slots, BAC A-1).
                 window_base=req.ftq_window_base,
                 slots_valid=req.ftq_slots_valid,
-                slot_size=req.ftq_slot_size,
             )
 
         s._make_ftq_entry = _make_ftq_entry
@@ -307,6 +313,7 @@ class FTQCL(Component):
         def bac_to_ftq_method(req):
             """Handle BAC insert request — buffers for @update_once processing."""
             s._pending_bac_insert = req
+            # D13-ANALYZER DIAGNOSTIC (env-gated, read-only): the push side.
             return True
 
         def bac_to_ftq_rdy():
@@ -321,67 +328,48 @@ class FTQCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # FTQ -> Fetch interface (CallerIfcCL — pushes head to Fetch)
+        # ------------------------------------------------------------------
+        # FTQ -> Fetch: DELETED by ADR-0052 D13 (`ftq_to_fetch`,
+        # `_pending_push_to_fetch`, `_push_ftq_to_fetch`).  The queue used to
+        # hand Fetch a COPY of its head, and Fetch assembled against that copy.
+        # The copy was the defect class: the FTQ pushes earlier in the
+        # cycle than Fetch dispatches a squash, so a cache could name a target
+        # the queue had already destroyed -- D11 was written to patch that and
+        # the in-flight release refusal to hide it.  Fetch's assemble stage now
+        # carries the stamp of the target it holds, and its requester reads the
+        # queue only through the peek cursor, so no head view travels anywhere.
         # ------------------------------------------------------------------
 
-        s.ftq_to_fetch = CallerIfcCL(Type=FtqToFetchReq)
-
-        s._pending_push_to_fetch = [False] * cfg_max_threads
-
-        def _push_ftq_to_fetch(tid):
-            """Push current head entry to Fetch via ftq_to_fetch CallerIfcCL.
-
-            Must be called from @update_once (not @update_ff) since it
-            uses CallerIfcCL, which dispatches to the callee's pending
-            buffer. The callee's @update_ff then commits the buffer.
-
-            Uses _next_* shadow registers because this push is triggered
-            by head changes made in the same up_ftq_sm cycle; _state_*
-            would still hold the stale head from the previous cycle.
-            """
-            head_ready = (
-                s._next_ftq_status[tid] != FTQCL.INVALID
-                and s._next_ftq_count[tid] > 0
-            )
-            req = FtqToFetchReq(
-                ftq_head_valid=s._next_head_valid[tid],
-                ftq_head_entry=s._next_head_reg[tid],
-                ftq_head_ready=head_ready,
-                ftq_entry_count=s._next_ftq_count[tid],
-                ftq_tid=tid,
-            )
-            # Only push if ftq_to_fetch CallerIfcCL is wired (standalone
-            # tests may not wire it).  Check the resolved method net via
-            # the CallerPort's method reference rather than .rdy.method.
-            if s.ftq_to_fetch.method.method is not None:
-                rdy = s.ftq_to_fetch.rdy()
-                if rdy:
-                    s.ftq_to_fetch(req)
-
-        s._push_ftq_to_fetch = _push_ftq_to_fetch
-
-        # ------------------------------------------------------------------
         # Combinational read interfaces (CalleeIfcCL, always ready)
         # ------------------------------------------------------------------
 
         def read_head_method(tid):
-            """Read head entry from _head_reg[tid].
+            """Read the queue head straight off the storage manager.
 
             Spec reference: Section 2.3.1, Section 3.2.
             Returns ReadHeadResp.
+
+            ADR-0052 D13: this used to read `_head_reg[tid]`, a register whose job
+            was to present a head one cycle before the SM's commit made it peekable.
+            Its only real consumer was Fetch's head cache; what is left (BAC's read
+            port, which is wired and never called, and the block tests) wants the
+            queue's ACTUAL head, which is the same `sm_peek_front` the peek port and
+            the pop read -- so head and peek can no longer disagree.
             """
-            head_valid = (
-                s._state_head_valid[tid]
-                and s._state_ftq_status[tid] != FTQCL.INVALID
-            )
             head_ready = (
                 s._state_ftq_status[tid] != FTQCL.INVALID
                 and s._state_ftq_count[tid] > 0
             )
             entry_count = s._state_ftq_count[tid]
+            entry = s.sm_peek_front(tid)
+            head_valid = entry is not None and (
+                s._state_ftq_status[tid] != FTQCL.INVALID
+            )
             return ReadHeadResp(  # cl_check: allow=R32
                 head_valid=head_valid,
-                head_entry=s._state_head_reg[tid],
+                head_entry=(
+                    None if entry is None else _entry_to_head_entry(entry)
+                ),
                 head_ready=head_ready,
                 entry_count=entry_count,
             )
@@ -479,34 +467,47 @@ class FTQCL(Component):
             """Buffer a pop_head request for @update_ff processing.
 
             Spec reference: Section 2.3.2.
-            Returns PopHeadResp indicating success/failure.
-            fail_reason is 1-bit: 0=bpu_history_valid (only failure case).
-            Uses FTQ's _head_valid/_head_reg instead of SM peek_front/count,
-            because SM allocs from up_ftq_sm (@update_once) are committed
-            by up_storage_manager (@update_ff) one cycle later. CalleeIfcCL
-            methods run before @update blocks, so SM state may be stale.
+            The pop is UNCONDITIONAL (D13).  Its only failure case was
+            `bpu_history_valid`, and the only event that cleared that bit was
+            `clear_head_history`, which delta §5.3 / F-30 required to fire in the
+            same cycle as this pop -- so a refusal was unreachable by
+            construction, and it is deleted with the bit it read.
+            Reads the SM's peek port for the diagnostic and the assert only.
+            ADR-0052 D13 deleted `_head_reg`/`_head_valid`: the queue has one head
+            view, and it is the one every other reader uses.
             """
             tid = req.tid
             s._pending_pop_tid = tid
-            # Use FTQ's own head registers (updated immediately by up_ftq_sm)
-            if not s._state_head_valid[tid] or s._state_head_reg[tid] is None:
-                # cl_check: allow=R32 -- message-dataclass constructor
-                return PopHeadResp(valid=True, success=False, fail_reason=0)
-            # Failure Case 1: bpu_history_valid=1 -> set INVALID, entry NOT removed
-            # Check _pending_clear_head_history: if clear_head_history was called
-            # before pop_head in the same cycle, treat bpu_history_valid as cleared.
-            # Scheduling constraint: M(s.clear_head_history) < M(s.pop_head).
-            hv = s._state_head_reg[tid].bpu_history_valid
-            ch = s._pending_clear_head_history[tid]
-            if hv and not ch:
-                # cl_check: allow=R32 -- message-dataclass constructor
-                return PopHeadResp(valid=True, success=False, fail_reason=0)
-            # Success
-            # cl_check: allow=R32 -- message-dataclass constructor
-            return PopHeadResp(valid=True, success=True, fail_reason=0)
+            s._pending_pop_end_pc = req.ft_end_pc
+            _h = s.sm_peek_front(tid)
+            # D13-ANALYZER DIAGNOSTIC (env-gated, read-only): name the pop against
+            # the queue count, the SM head index and the request cursor's seat.
+            try:
+                _hi = s.sm._next_head[tid]
+                _pi = s.sm._next_peek_head[tid]
+                _pe = s.sm._state_data[_pi] if (
+                    _pi != s.sm.INVALID and s.sm._state_data[_pi] is not None
+                ) else None
+                _ce = s.sm._state_data[_hi] if (
+                    _hi != s.sm.INVALID and s.sm._state_data[_hi] is not None
+                ) else None
+            except Exception:
+                pass
+            # D13: no refusal path exists, so a pop against a thread with no head
+            # is a caller bug rather than a condition to absorb.
+            assert _h is not None, (
+                "FTQCL.pop_head: thread %d has no head; D13 made the pop "
+                "unconditional, so the caller popped a target it never filled"
+                % tid
+            )
+            return None
 
         def pop_head_rdy():
-            return s._pending_pop_tid is None
+            # R20: the pop is a ONE-SLOT pending buffer and the slot is BOTH
+            # fields the method writes -- the tid and the reported `end_pc`. A
+            # guard that reads only one of them permits a silent overwrite of the
+            # other, so the guard names the slot as a whole.
+            return s._pending_pop_tid is None and s._pending_pop_end_pc == 0
 
         s.pop_head = CalleeIfcCL(method=pop_head_method, rdy=pop_head_rdy)
 
@@ -541,33 +542,8 @@ class FTQCL(Component):
         # CalleeIfcCL interfaces (formerly direct methods)
         # ------------------------------------------------------------------
 
-        def clear_head_history_method(tid):
-            """Buffer a clear_head_history request for @update_ff processing.
+        # D13: `clear_head_history` is deleted with the bit it cleared.
 
-            Clears ONLY bpu_history_valid on the head entry for tid.
-
-            v2 delta §1.3 (behaviour change, load-bearing): `bb_idx` is NOT
-            cleared.  v1 cleared both; in v1 that was benign because a
-            non-branch FT re-derived its index by inheritance and nothing
-            downstream re-read the head's field.  In v2 Fetch reads
-            `head.ft_bb_idx` on EVERY FT to stamp every instruction (§2.1), so
-            clearing it would stamp `bb_idx = 0` and make commit-walk training
-            target row 0 -- a silent, systemic wrong-row train.
-
-            The caller MUST also issue `pop_head` for the same tid in the same
-            cycle (delta §5.3 / F-30); the FTQ asserts this rather than
-            silently leaving a readable entry behind.  Called by Fetch before
-            popHead() on a correctly-predicted fetch target.
-            Spec reference: Section 4.6 + delta §1.3/§5.3.
-            """
-            s._pending_clear_head_history[tid] = True
-
-        def clear_head_history_rdy(tid):
-            return not s._pending_clear_head_history[tid]
-
-        s.clear_head_history = CalleeIfcCL(
-            method=clear_head_history_method, rdy=clear_head_history_rdy
-        )
 
         def get_oldest_bpu_anchor_method(tid):
             """Return the OLDEST queued entry's `bb_idx` (oldest BB row).
@@ -702,28 +678,23 @@ class FTQCL(Component):
             method=ftq_peek_advance_method, rdy=lambda: True
         )
 
-        def ftq_peek_read_stall_method(tid):
-            """Return whether the 1st port is read-stalled for tid (routed)."""
-            return s.sm_get_read_stall(tid)
-
-        s.ftq_peek_read_stall = CalleeIfcCL(
-            method=ftq_peek_read_stall_method, rdy=lambda: True
-        )
-
         def ftq_peek_valid_method(tid):
             """Return whether the peek port is positioned on an entry."""
-            return s.sm_peek_peek(tid) is not None
+            _e = s.sm_peek_peek(tid)
+            return _e is not None
 
         s.ftq_peek_valid = CalleeIfcCL(
             method=ftq_peek_valid_method, rdy=lambda: True
         )
 
         def ftq_peek_reset_method(tid):
-            """Reset the peek to the current head + clear read-stall.
+            """Re-seat the request cursor on the current head.
 
-            Called by up_ftq_sm on squash/reset so the peek re-tracks the
-            new head immediately (0-cycle), independent of the SM's
-            clear/reset 1-cycle commit latency.
+            Called by up_ftq_sm on squash/reset so the cursor re-tracks the new
+            head immediately (0-cycle), independent of the SM's clear/reset
+            1-cycle commit latency, and -- since ADR-0052 D9 rule (i) -- by
+            Fetch after a squash destroyed bytes the cursor had already
+            walked past.
             """
             s.sm_peek_reset(tid)
 
@@ -787,42 +758,60 @@ class FTQCL(Component):
                 # Reset FTQ state — SM handles its own reset.
                 s._state_ftq_status = [1] * cfg_max_threads
                 s._state_ftq_count = [0] * cfg_max_threads
-                s._state_head_reg = [None] * cfg_max_threads
-                s._state_head_valid = [False] * cfg_max_threads
-                s._state_sram_read_pending = [False] * cfg_max_threads
                 s._state_sq_flush_bits = [0] * cfg_max_threads
                 s._state_sq_flush_seq = [0] * cfg_max_threads
                 # Reset shadow registers to match
                 s._next_ftq_status = [1] * cfg_max_threads
                 s._next_ftq_count = [0] * cfg_max_threads
-                s._next_head_reg = [None] * cfg_max_threads
-                s._next_head_valid = [False] * cfg_max_threads
-                s._next_sram_read_pending = [False] * cfg_max_threads
                 s._next_sq_flush_bits = [0] * cfg_max_threads
                 s._next_sq_flush_seq = [0] * cfg_max_threads
                 # Reset pending flags
                 s._pending_squash = [False] * cfg_max_threads
                 s._pending_reset_state = [False] * cfg_max_threads
-                s._pending_clear_head_history = [False] * cfg_max_threads
                 s._pending_invalidate = [False] * cfg_max_threads
-                s._pending_push_to_fetch = [False] * cfg_max_threads
                 # Reset entry lookup dict
                 s._pending_insert = None
                 s._pending_bac_insert = None
                 s._pending_pop_tid = None
+                s._pending_pop_end_pc = 0
+                s._state_perf_pop_name_mismatch = 0
+                s._pending_perf_pop_name_mismatch = 0
+                s._pending_perf_ftq_inserts = 0
+                s._pending_perf_ftq_pops = 0
+                s._pending_perf_ftq_pops_suppressed = 0
+                s._pending_perf_ftq_pops_dropped = 0
+                s._pending_perf_ftq_cleared = 0
+                s._state_perf_ftq_inserts = 0
+                s._state_perf_ftq_pops = 0
+                s._state_perf_ftq_pops_suppressed = 0
+                s._state_perf_ftq_pops_dropped = 0
+                s._state_perf_ftq_cleared = 0
             else:
                 # Commit shadow registers to state (CL discipline)
                 # _next_* was updated by up_ftq_sm (@update_once) in previous cycle
                 for tid in range(s._cfg_max_threads):
                     s._state_ftq_status[tid] = s._next_ftq_status[tid]
                     s._state_ftq_count[tid] = s._next_ftq_count[tid]
-                    s._state_head_reg[tid] = s._next_head_reg[tid]
-                    s._state_head_valid[tid] = s._next_head_valid[tid]
-                    s._state_sram_read_pending[tid] = (
-                        s._next_sram_read_pending[tid]
-                    )
                     s._state_sq_flush_bits[tid] = s._next_sq_flush_bits[tid]
                     s._state_sq_flush_seq[tid] = s._next_sq_flush_seq[tid]
+                s._state_perf_ftq_inserts += s._pending_perf_ftq_inserts
+                s._state_perf_ftq_pops += s._pending_perf_ftq_pops
+                s._state_perf_ftq_pops_suppressed += (
+                    s._pending_perf_ftq_pops_suppressed
+                )
+                s._state_perf_ftq_pops_dropped += (
+                    s._pending_perf_ftq_pops_dropped
+                )
+                s._state_perf_ftq_cleared += s._pending_perf_ftq_cleared
+                s._state_perf_pop_name_mismatch += (
+                    s._pending_perf_pop_name_mismatch
+                )
+                s._pending_perf_pop_name_mismatch = 0
+                s._pending_perf_ftq_inserts = 0
+                s._pending_perf_ftq_pops = 0
+                s._pending_perf_ftq_pops_suppressed = 0
+                s._pending_perf_ftq_pops_dropped = 0
+                s._pending_perf_ftq_cleared = 0
                 s._process_update_ff()
 
         # ------------------------------------------------------------------
@@ -844,7 +833,7 @@ class FTQCL(Component):
                  pop_front from the previous cycle, guaranteeing committed
                  SM state for peek_front)
               2. Apply control signals (squash, reset_state)
-              3. Process clear_head_history
+              3. Process pop_head
               4. Process pop_head
               5. Process insert
             """
@@ -854,31 +843,15 @@ class FTQCL(Component):
             for tid in range(s._cfg_max_threads):
                 s._next_ftq_status[tid] = s._state_ftq_status[tid]
                 s._next_ftq_count[tid] = s._state_ftq_count[tid]
-                s._next_head_reg[tid] = s._state_head_reg[tid]
-                s._next_head_valid[tid] = s._state_head_valid[tid]
-                s._next_sram_read_pending[tid] = s._state_sram_read_pending[
-                    tid
-                ]
                 s._next_sq_flush_bits[tid] = s._state_sq_flush_bits[tid]
                 s._next_sq_flush_seq[tid] = s._state_sq_flush_seq[tid]
 
-            # --- Phase 1: Resolve SRAM read bubble ---
-            # SM's @update_ff (up_storage_manager) has already run this
-            # cycle, so pending pop_front/clear from the previous cycle
-            # are committed.  peek_front() thus sees the correct head.
-            for tid in range(s._cfg_max_threads):
-                if s._state_sram_read_pending[tid]:
-                    s._next_sram_read_pending[tid] = False
-                    head_entry = s.sm_peek_front(tid)
-                    if head_entry is not None:
-                        s._next_head_reg[tid] = _entry_to_head_entry(
-                            head_entry
-                        )
-                        s._next_head_valid[tid] = True
-                    else:
-                        s._next_head_reg[tid] = None
-                        s._next_head_valid[tid] = False
-                    s._pending_push_to_fetch[tid] = True
+            # --- Phase 1: DELETED (ADR-0052 D13) ---
+            # This phase resolved the 1-cycle SRAM-read bubble that a pop left
+            # behind: re-read the SM head and re-publish it into `_head_reg` for
+            # Fetch's cache.  With the register and the cache gone, a pop needs
+            # no repair cycle -- `sm_peek_front` is the head, and the pop commits
+            # it the same way it commits every other SM operation.
 
             # --- Phase 2: Control signals (squash, reset_state) ---
             # HW-friendly membership tracking (CL_MODELING_CHECKLIST R24):
@@ -923,67 +896,24 @@ class FTQCL(Component):
                         s._next_sq_flush_seq[tid] = (
                             s._state_sq_flush_seq[tid] + 1
                         )
+                    # The clear destroys every still-queued entry, so the pairing
+                    # residual stays 0 across a squash instead of going negative.
+                    # Read _next: it is the count this branch zeroes next.
+                    s._pending_perf_ftq_cleared += s._next_ftq_count[tid]
                     s.sm_clear(tid)
-                    # Plan-set 2026-08-28 round 4: reset the FTQ peek so it
-                    # re-tracks the new head (empty) + clears the SM
-                    # read-stall immediately (0-cycle), independent of the
-                    # SM clear's 1-cycle commit latency.
+                    # The cursor has no entry to name once the chain is cleared,
+                    # so re-seat it here (0-cycle) rather than leaving it on a
+                    # freed node -- independent of the SM clear's 1-cycle
+                    # commit latency.
                     s.sm_peek_reset(tid)
                     s._next_ftq_count[tid] = 0
                     s._next_ftq_status[tid] = (
                         FTQCL.VALID
                     )  # Reset to VALID state
-                    # Clear head register
-                    s._next_head_valid[tid] = False
-                    s._next_sram_read_pending[tid] = False
-                    s._next_head_reg[tid] = None
-                    s._pending_push_to_fetch[tid] = True
                     if s._pending_reset_state[tid]:
                         s._pending_reset_state[tid] = False
                     if s._pending_squash[tid]:
                         s._pending_squash[tid] = False
-            # Process clear_head_history before pop_head
-            # Save which tids had clear_head_history (integer bitmask,
-            # same HW-friendly pattern as _squash_or_reset_bits).
-            _cleared_bits = 0
-            for tid in range(s._cfg_max_threads):
-                if s._pending_clear_head_history[tid]:
-                    # F-30 (delta §5.3): a `clear_head_history` without a
-                    # same-cycle `pop_head` leaves the head entry READABLE with
-                    # `bb_idx` present, and it would be popped later by a
-                    # different cycle.  The pairing is what makes the clear
-                    # safe, so an unpaired clear is a PROTOCOL VIOLATION
-                    # (R15's assert-no-fallback posture) -- never a silent
-                    # no-op.  All six landed Fetch clear sites set
-                    # `pt_ftq_pop_req` in the same response
-                    # (`per_thread_fetch_cl.py:1141/1162/1356/1406/1430/1464`).
-                    assert s._pending_pop_tid == tid, (
-                        "clear_head_history without a same-cycle pop_head is a "
-                        "protocol violation (delta §5.3 / F-30): the clear is "
-                        "only safe because the entry never survives to be read"
-                    )
-                    _cleared_bits |= 1 << tid
-                    if s.sm_count(tid) > 0:
-                        idx = s.sm_head(tid)
-                        # Read current entry, modify fields, write back via CalleeIfcCL
-                        entry = s.sm_peek_front(tid)
-                        if entry is not None:
-                            # v2 delta §1.3: clear ONLY `bpu_history_valid`.
-                            # `bb_idx` MUST NOT be cleared -- Fetch reads
-                            # `head.ft_bb_idx` on every FT to stamp every
-                            # instruction (delta §2.1), so zeroing it here
-                            # would stamp bb_idx=0 and silently train row 0.
-                            entry.bpu_history_valid = False
-                            s.sm_write_entry(idx, entry)
-                        if (
-                            s._state_head_valid[tid]
-                            and s._state_head_reg[tid] is not None
-                        ):
-                            s._next_head_reg[tid] = s._state_head_reg[
-                                tid
-                            ].__class__(**s._state_head_reg[tid].__dict__)
-                            s._next_head_reg[tid].bpu_history_valid = False
-                    s._pending_clear_head_history[tid] = False
             # Process pop_head: pop_front(tid) on success path
             # Skip pop when squash/reset is pending — the squash already
             # clears the FTQ (count=0), so popping would decrement count
@@ -991,29 +921,52 @@ class FTQCL(Component):
             # would still be returned by sm_peek_front().
             if s._pending_pop_tid is not None:
                 tid = s._pending_pop_tid
+                pop_name = s._pending_pop_end_pc
                 s._pending_pop_tid = None
+                s._pending_pop_end_pc = 0
+                if (_squash_or_reset_bits >> tid) & 1:
+                    # ADR-0052 D14: the fill raised exactly one pop per target, and
+                    # this thread's queue was cleared in the same cycle, so the
+                    # target's entry is already gone with it.  Counted, because the
+                    # fill<->pop equality is checked across blocks and this is its
+                    # one legal difference.
+                    s._pending_perf_ftq_pops_suppressed += 1
                 if not ((_squash_or_reset_bits >> tid) & 1):
                     head_entry = s.sm_peek_front(tid)
-                    bpu_valid = (
-                        head_entry.bpu_history_valid
-                        if head_entry is not None
-                        else False
-                    )
-                    if bpu_valid and ((_cleared_bits >> tid) & 1):
-                        bpu_valid = False
-                    if head_entry is not None and not bpu_valid:
+                    # ADR-0052 D13: the pop frees the QUEUE HEAD, because the fill
+                    # that raised it took the ledger's FIFO head and both advance in
+                    # fetch-target order.  The name is a REPORTER, never a selector
+                    # and never a gate: a fetch target's two endpoints are not stable
+                    # identities.  D9.3 recorded `start_pc` moving across a redirect
+                    # ("queue 0x800001a8->0x800001c0 against entry
+                    # 0x800001a0->0x800001c0"), and ruling 4 accepted the row being
+                    # the request-time generation; a re-form with a different
+                    # prediction moves `end_pc` the same way (measured on `median`:
+                    # entry 0x8000202a against queue head 0x80002040 -- the same
+                    # window, a newer prediction).  So the ORDER is the invariant and
+                    # the name can only say whether it held.
+                    if (
+                        head_entry is not None
+                        and pop_name != 0
+                        and head_entry.end_pc != pop_name
+                    ):
+                        s._pending_perf_pop_name_mismatch += 1
+                    # D13: unconditional.  The refusal branch that followed was
+                    # the one path where the queue could drop a target's pair
+                    # without freeing it ("REFUSED-POP-entry-stays"); it could
+                    # only be taken on a bit that only the same-cycle clear could
+                    # clear, so it is gone with the bit.
+                    if head_entry is None:
+                        # The raise-side assert saw a head, so the queue lost it
+                        # between the two without the squash gate accounting for
+                        # it: a fill's pop that freed nothing. Required to be 0.
+                        s._pending_perf_ftq_pops_dropped += 1
+                    if head_entry is not None:
                         s.sm_pop_front(tid)
                         # Cumulative count update: use _next (not _state)
                         # so pop+insert in the same cycle are both counted.
                         s._next_ftq_count[tid] = s._next_ftq_count[tid] - 1
-                        s._next_head_valid[tid] = False
-                        s._next_sram_read_pending[tid] = True
-                        s._pending_push_to_fetch[tid] = True
-                    elif head_entry is not None and bpu_valid:
-                        s._next_ftq_status[tid] = FTQCL.INVALID
-                        s._next_head_valid[tid] = False
-                        s._next_sram_read_pending[tid] = False
-                        s._pending_push_to_fetch[tid] = True
+                        s._pending_perf_ftq_pops += 1
             # Process insert: push_back(tid, req) — SM operation + data write.
             # Only insert if FTQ is VALID for this tid (not INVALID).
             # SM's push_back uses _pa_data[slot]=None, so _process_pending()
@@ -1034,21 +987,17 @@ class FTQCL(Component):
                     #     the correct head from sm_peek_front.
                     #   - Only when the SM is truly empty (count==0)
                     #     should the insert set the head.
-                    head_was_empty = s._next_ftq_count[tid] == 0
                     idx = s.sm_push_back(tid)
                     if idx != StorageManagerCL.INVALID:
                         # Cumulative count update: use _next (not _state)
                         # so pop+insert in the same cycle are both counted.
                         s._next_ftq_count[tid] = s._next_ftq_count[tid] + 1
+                        s._pending_perf_ftq_inserts += 1
                         # Use write_entry CalleeIfcCL instead of direct s.sm.data[idx]
                         entry = _make_ftq_entry(req)
                         # v2 delta §1.2: no inheritance — the entry carries
                         # exactly the bb_idx the BPU returned for this FT.
                         s.sm_write_entry(idx, entry)
-                        if head_was_empty:
-                            s._next_head_reg[tid] = _entry_to_head_entry(entry)
-                            s._next_head_valid[tid] = True
-                            s._pending_push_to_fetch[tid] = True
             # Process bac_to_ftq insert (after regular insert)
             # bac_to_ftq inserts are gated by the squash/reset bitmask to prevent
             # stale entries from being re-inserted after a squash.  When a
@@ -1069,17 +1018,13 @@ class FTQCL(Component):
                 ):
                     # See regular insert above for rationale on using
                     # _next_ftq_count instead of head_valid.
-                    head_was_empty = s._next_ftq_count[tid] == 0
                     idx = s.sm_push_back(tid)
                     if idx != StorageManagerCL.INVALID:
                         s._next_ftq_count[tid] = s._next_ftq_count[tid] + 1
+                        s._pending_perf_ftq_inserts += 1
                         entry = _make_ftq_entry(req)
                         # v2 delta §1.2: no propagation (see regular insert).
                         s.sm_write_entry(idx, entry)
-                        if head_was_empty:
-                            s._next_head_reg[tid] = _entry_to_head_entry(entry)
-                            s._next_head_valid[tid] = True
-                            s._pending_push_to_fetch[tid] = True
             # Process pending invalidate status changes
             for tid in range(s._cfg_max_threads):
                 if s._pending_invalidate[tid] and not (
@@ -1087,29 +1032,6 @@ class FTQCL(Component):
                 ):
                     s._pending_invalidate[tid] = False
                     s._next_ftq_status[tid] = FTQCL.INVALID
-            for tid in range(s._cfg_max_threads):
-                # Idempotent head re-push.  `_pending_push_to_fetch` is armed by
-                # the five HEAD-CHANGE events (squash, reset, clear_head_history,
-                # pop, insert-into-empty), but a consumer that drops its cached
-                # copy AFTER the one push would be left with an empty cache while
-                # the FTQ holds a perfectly good head -- and never re-supplied
-                # (measured: a decode-squash redirect leaves Fetch parked in
-                # `FtqWait` with `_next_head_reg` valid and the count climbing).
-                #
-                # So ALSO push whenever a valid head is available.  The push is
-                # idempotent: Fetch caches the entry, and its `ftq_from_method`
-                # already discards the invalid-head pushes (head_valid=False or
-                # head_entry=None), so this adds no spurious state change.
-                #
-                # The `_next_ftq_count > 0` guard keeps the push off a genuinely
-                # empty FTQ; `_next_head_valid` keeps it off a cleared cache.
-                if s._pending_push_to_fetch[tid] or (
-                    s._next_head_valid[tid]
-                    and s._next_ftq_count[tid] > 0
-                ):
-                    s._pending_push_to_fetch[tid] = False
-                    _push_ftq_to_fetch(tid)
-
         # Expose up_ftq_sm so parent components (e.g. BAC) can add
         # cross-component scheduling constraints.
         s.up_ftq_sm = up_ftq_sm
@@ -1185,8 +1107,6 @@ class FTQCL(Component):
             M(s.squash.rdy) < U(up_ftq_sm),
             M(s.reset_state) < U(up_ftq_sm),
             M(s.reset_state.rdy) < U(up_ftq_sm),
-            M(s.clear_head_history) < U(up_ftq_sm),
-            M(s.clear_head_history.rdy) < U(up_ftq_sm),
             M(s.bac_to_ftq) < U(up_ftq_sm),
             M(s.bac_to_ftq.rdy) < U(up_ftq_sm),
             M(s.invalidate_ifc) < U(up_ftq_sm),
@@ -1198,9 +1118,32 @@ class FTQCL(Component):
             M(s.ftq_peek_advance) < U(up_ftq_sm),
             M(s.ftq_peek_reset) < U(up_ftq_sm),
             # PendingVarCheckPass: missing constraint
-            # M<M: clear_head_history must run before pop_head so the
-            # bpu_history_valid flag is observed as cleared by pop_head
-            # in the same cycle (see pop_head_method comment line ~443).
-            M(s.clear_head_history) < M(s.pop_head),
-            M(s.clear_head_history.rdy) < M(s.pop_head),
         )
+
+    def get_perf(s):
+        """The D15 pairing counters, and the residual they must satisfy.
+
+        EVALUATED here rather than stored, so the printed value and the required
+        one are the same expression.  `live` is the registered queue count, which
+        commits in the same @update_ff that commits the counters, so the four
+        terms are one instant.
+        """
+        live = 0
+        for tid in range(s._cfg_max_threads):
+            live += s._state_ftq_count[tid]
+        return {
+            "ftq_inserts": s._state_perf_ftq_inserts,
+            "ftq_pops": s._state_perf_ftq_pops,
+            "ftq_pops_suppressed": s._state_perf_ftq_pops_suppressed,
+            "ftq_pops_dropped": s._state_perf_ftq_pops_dropped,
+            "ftq_cleared": s._state_perf_ftq_cleared,
+            "ftq_live": live,
+            "ftq_pairing_residual": (
+                s._state_perf_ftq_inserts
+                - s._state_perf_ftq_pops
+                - s._state_perf_ftq_cleared
+                - live
+            ),
+            # The fill's name against the queue head, reported not gated (D13).
+            "pop_name_mismatch": s._state_perf_pop_name_mismatch,
+        }

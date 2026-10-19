@@ -256,12 +256,15 @@ class O3CoreBareMetalTbCL(Component):
                 paddr, fi = s._sv39_walk_fetch(req)
                 if fi.fault_code == 0:
                     if s._is_addr_loaded(paddr):
-                        # Read a full cache line (64 bytes) so the fetch unit
-                        # can extract all 16 instructions from one response.
-                        # mem_read returns a little-endian Python int
-                        # (arbitrary precision), which _extract_inst
-                        # shifts/masks correctly.
-                        data = s.mem_read(paddr, size=64)
+                        # ADR-0052 D2: the responder honors the requested WIDTH.
+                        # It reads the bytes AT `paddr`, so a window-sized
+                        # request returns that window -- which matches
+                        # ICacheCL._extract_window, because both are driven by
+                        # the same aligned request address. The default is the
+                        # whole line, so every current caller is unaffected; the
+                        # front end asks for FT_SIZE once the assemble stages
+                        # exist to consume it.
+                        data = s.mem_read(paddr, size=req.icache_req_size)
                         fault = 0
                         fault_addr = 0
                     else:
@@ -1482,6 +1485,106 @@ class O3CoreBareMetalTbCL(Component):
         "predict_refused": (
             "core.frontend.bac.bpu",
             "get_perf[predict_refused]",
+        ),
+        "pair_pop_releases": (
+            "core.frontend.fetch",
+            "get_perf[pair_pop_releases]",
+        ),
+        "pair_pop_stale_release": (
+            "core.frontend.fetch",
+            "get_perf[pair_pop_stale_release]",
+        ),
+        "stage_unstamped": (
+            "core.frontend.fetch",
+            "get_perf[stage_unstamped]",
+        ),
+        "pair_pop_mismatch": (
+            "core.frontend.fetch",
+            "get_perf[pair_pop_mismatch]",
+        ),
+        "pair_pop_undelivered": (
+            "core.frontend.fetch",
+            "get_perf[pair_pop_undelivered]",
+        ),
+        "straddle_emitted": (
+            "core.frontend.fetch",
+            "get_perf[straddle_emitted]",
+        ),
+        "straddle_waited": (
+            "core.frontend.fetch",
+            "get_perf[straddle_waited]",
+        ),
+        # ADR-0052 D15: the FTQ <-> prefetch buffer <-> assemble stage pairing.
+        # The queue's own terms come from the FTQ, the claim's from Fetch, and the
+        # equality between the two is evaluated by their parent, which is the only
+        # component that can see both children.
+        "ftq_inserts": (
+            "core.frontend.bac.ftq",
+            "get_perf[ftq_inserts]",
+        ),
+        "ftq_pops": (
+            "core.frontend.bac.ftq",
+            "get_perf[ftq_pops]",
+        ),
+        "ftq_pops_suppressed": (
+            "core.frontend.bac.ftq",
+            "get_perf[ftq_pops_suppressed]",
+        ),
+        "ftq_pops_dropped": (
+            "core.frontend.bac.ftq",
+            "get_perf[ftq_pops_dropped]",
+        ),
+        "ftq_cleared": (
+            "core.frontend.bac.ftq",
+            "get_perf[ftq_cleared]",
+        ),
+        "ftq_live": (
+            "core.frontend.bac.ftq",
+            "get_perf[ftq_live]",
+        ),
+        "ftq_pairing_residual": (
+            "core.frontend.bac.ftq",
+            "get_perf[ftq_pairing_residual]",
+        ),
+        "pop_name_mismatch": (
+            "core.frontend.bac.ftq",
+            "get_perf[pop_name_mismatch]",
+        ),
+        "pdb_allocs": (
+            "core.frontend.fetch",
+            "get_perf[pdb_allocs]",
+        ),
+        "ab_fills": (
+            "core.frontend.fetch",
+            "get_perf[ab_fills]",
+        ),
+        "pdb_discarded": (
+            "core.frontend.fetch",
+            "get_perf[pdb_discarded]",
+        ),
+        "pdb_live": (
+            "core.frontend.fetch",
+            "get_perf[pdb_live]",
+        ),
+        "peek_consumes": (
+            "core.frontend.fetch",
+            "get_perf[peek_consumes]",
+        ),
+        "icache_requests": (
+            "core.frontend.fetch",
+            "get_perf[icache_requests]",
+        ),
+        "pdb_pairing_residual": (
+            "core.frontend.fetch",
+            "get_perf[pdb_pairing_residual]",
+        ),
+        "pc_below_stage": (
+            "core.frontend.fetch",
+            "get_perf[pc_below_stage]",
+        ),
+        "fill_pop_residual": (
+            "core.frontend",
+            "get_perf[fill_pop_residual]",
         ),
         "fetch_resteer_to_bac": (
             "core.frontend.fetch",

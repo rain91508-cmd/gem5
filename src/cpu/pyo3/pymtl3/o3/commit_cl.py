@@ -398,10 +398,6 @@ class CommitCL(Component):
         s._next_bc_strictly_ordered = [False] * s._cfg_max_threads
         s._next_bc_serialize_after_active = [False] * s._cfg_max_threads
         s._next_bc_decode_squash = [False] * s._cfg_max_threads
-        # ADR 0011: store-to-fetch coherence — set when the retiring
-        # instruction was a store; Fetch invalidates fetch/merge buffers
-        # and issues an I-Cache flush (self-modifying-code eventuality).
-        s._next_bc_icache_flush = [False] * s._cfg_max_threads
 
         # ------------------------------------------------------------------
         # Pending variables (s._pending_* — written by CalleeIfcCL,
@@ -783,7 +779,6 @@ class CommitCL(Component):
                 s._next_bc_strictly_ordered[tid] = False
                 s._next_bc_serialize_after_active[tid] = False
                 s._next_bc_decode_squash[tid] = False
-                s._next_bc_icache_flush[tid] = False
 
             # --------------------------------------------------------------
             # 2. Process pending inputs
@@ -2464,7 +2459,6 @@ class CommitCL(Component):
                                     flush=True,
                                 )
                             _batch_bb = None
-                            _batch_has_store = False
                             _batch_count = 0
                             # Last RETIRED entry (the loop reassigns `head`
                             # per candidate; on a stop-condition break `head`
@@ -2607,9 +2601,6 @@ class CommitCL(Component):
                                     or head.robhi_is_atomic
                                 ):
                                     s._next_perf_stores += 1
-
-                                if head.robhi_is_store:
-                                    _batch_has_store = True
 
                                 _batch_count += 1
                                 _batch_tail = head
@@ -2762,23 +2753,6 @@ class CommitCL(Component):
                                 )
                                 # Store flag
                                 commit_committed_stores_flag[selected_tid] = True
-
-                                # ADR 0011: store-to-fetch coherence — ANY
-                                # retired store in the batch invalidates the
-                                # per-thread fetch/merge buffers so the next
-                                # fetch re-reads memory (OR over the batch:
-                                # a later entry never un-invalidates).
-                                # fence.i is NOT gated here: its
-                                # serialize-after already triggers
-                                # SquashAfterPending → squash → do_squash,
-                                # which invalidates the fetch buffers.
-                                # Gating on serialize_after (which also
-                                # covers csrrw-family) caused a regression
-                                # (rv64ui-p-add) — the extra flush fired on
-                                # every CSR write and interfered with the
-                                # squash refetch timing.
-                                if _batch_has_store:
-                                    s._next_bc_icache_flush[selected_tid] = True
 
                                 # Interrupt gating
                                 s._next_can_handle_interrupts[selected_tid] = True
@@ -3617,7 +3591,6 @@ class CommitCL(Component):
                     False
                 ] * s._cfg_max_threads
                 s._next_bc_decode_squash = [False] * s._cfg_max_threads
-                s._next_bc_icache_flush = [False] * s._cfg_max_threads
             else:
                 for tid in range(s._cfg_max_threads):
                     s._state_commit_status[tid] = s._next_commit_status[tid]

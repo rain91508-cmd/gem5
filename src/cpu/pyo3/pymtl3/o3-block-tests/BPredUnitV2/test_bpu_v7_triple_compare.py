@@ -70,9 +70,15 @@ SLOT_TERMINAL = 6
 #: cannot be compared raw.  (Slot 2 would be behind the FT's start PC and is
 #: therefore not a member of this FT at all; that law is section 2.5's.)
 SLOT_EXTRA = 5
-PC_INTERIOR = WBASE + 2 * SLOT_INTERIOR
-PC_TERMINAL = WBASE + 2 * SLOT_TERMINAL
-PC_EXTRA = WBASE + 2 * SLOT_EXTRA
+#: ADR-0051 / BAC §0.2(1): the record's window slot IS its LAST-2-BYTE KEY's slot,
+#: so a fixture that names a slot already names the key — `wbase + 2*slot` is the low
+#: address of the record's last 2 bytes, and no instruction length participates.
+#: The old `PC_*` reading of these three values (a branch START, converted to a key by
+#: adding a size) put every armed record one slot above the `mk_rec` payload it was
+#: meant to match, which is a §3.9 disagreement the fixture invented.
+KEY_INTERIOR = WBASE + 2 * SLOT_INTERIOR
+KEY_TERMINAL = WBASE + 2 * SLOT_TERMINAL
+KEY_EXTRA = WBASE + 2 * SLOT_EXTRA
 TGT_INTERIOR = 0x9000
 TGT_TERMINAL = 0xB000
 TGT_TERMINAL_L2 = 0xC000
@@ -119,12 +125,6 @@ def settle(dut, extra=1):
         dut.sim_tick()
 
 
-def last2byte_key(pc, inst_size):
-    """§1.6.2 / ADR-0018: `(pc + sz - 1) & ~1`, `inst_size` the 0/1 enum."""
-    sz = 4 if inst_size else 2
-    return (pc + sz - 1) & ~1
-
-
 def l1_index(key, ghr, num_counters=L1_COUNTERS):
     """§1.6.2's UNBANKED rule, recomputed for the L1 table."""
     group = key >> INST_SHIFT
@@ -160,11 +160,19 @@ def seed_l2(dut, key, value):
     dut.cpred_l2._next_counters[i] = value
 
 
-def install(array, pc, target, inst_size=1, br_type=BranchType.DirectCond):
-    """One record into ONE array, through that array's own install port."""
+def install(array, key, target, br_type=BranchType.DirectCond):
+    """One record into ONE array, addressed by its LAST-2-BYTE KEY.
+
+    The array keys by the §0.2(1) address and stores no length, so the fixture's
+    `KEY_*` constants and its `mk_rec(SLOT_*)` payload are the same number; there is
+    no conversion left to get wrong.
+
+    #52: the install port belongs to the bank that owns the key's window; at the
+    default one bank that is the port this seed was always using.
+    """
     req = BTBUpdateReqV2(
         valid=True,
-        pc=pc,
+        key=key,
         target=target,
         tid=0,
         br_type=int(br_type),
@@ -174,20 +182,17 @@ def install(array, pc, target, inst_size=1, br_type=BranchType.DirectCond):
         in (BranchType.IndirectCond, BranchType.IndirectUncond),
         is_uncond=br_type
         not in (BranchType.DirectCond, BranchType.IndirectCond),
-        inst_size=inst_size,
     )
-    # #52: the install port belongs to the bank that owns `pc`; at the default
-    # one bank that is the port this seed was always using.
-    bank = array.banks[array.bank_of(pc)]
+    bank = array.banks[array.bank_of(key)]
     assert bank.update_req.rdy(), "the install buffer of the seeded array"
     bank.update_req(req)
 
 
-def arm_both(dut, pc, target, **over):
+def arm_both(dut, key, target, **over):
     """The same record in BOTH arrays — the state a resolved, dual-installed
     branch is actually in (T5 point 3)."""
-    install(dut.btb, pc, target, **over)
-    install(dut.l2, pc, target, **over)
+    install(dut.btb, key, target, **over)
+    install(dut.l2, key, target, **over)
 
 
 def arm_window(dut):
@@ -198,10 +203,10 @@ def arm_window(dut):
 
     Returns `(key_interior, key_terminal)`.
     """
-    k_int = last2byte_key(PC_INTERIOR, 1)
-    k_term = last2byte_key(PC_TERMINAL, 1)
-    arm_both(dut, PC_INTERIOR, TGT_INTERIOR)
-    arm_both(dut, PC_TERMINAL, TGT_TERMINAL)
+    k_int = KEY_INTERIOR
+    k_term = KEY_TERMINAL
+    arm_both(dut, KEY_INTERIOR, TGT_INTERIOR)
+    arm_both(dut, KEY_TERMINAL, TGT_TERMINAL)
     settle(dut, extra=1)
     seed_l1(dut, k_int, STRONG_NT)
     seed_l1(dut, k_term, STRONG_TAKEN)
@@ -226,7 +231,7 @@ def drive(dut, records=None, start_pc=None):
     )
     return predict(
         dut,
-        WBASE + 2 * SLOT_INTERIOR if start_pc is None else start_pc,
+        KEY_INTERIOR if start_pc is None else start_pc,
         recs,
     )
 
@@ -343,22 +348,36 @@ class TestShapeReason:
         )
         assert perf["retry_total"] == 1, perf
 
-    def test_the_shape_reason_names_end_pc_too(self):
-        """`end_pc` is the triple's second element precisely so a terminal whose
-        SIZE the two arrays disagree on is caught: same slot, same target, a
-        different window end.  Built by re-installing L2's terminal as a 2-byte
-        record while L1 keeps the 4-byte one."""
+    def test_end_pc_cannot_differ_where_the_terminal_slot_agrees(self):
+        """RESTATED by ADR-0051 — and the restatement is the finding, not a repair.
+
+        This pin used to build a `retry_shape` out of `end_pc` alone: L2's terminal
+        installed as a 2-byte record while L1 kept a 4-byte one, same slot, same
+        target, a different window end. That state no longer EXISTS. BAC §0.2(2) makes
+        the FT end `key + 2` for BOTH sizes and WP1b's ruling deleted the record's
+        length, so `end_pc` is a pure function of the terminal's slot (or of the window
+        edge when there is no terminal). Two arrays that name the same terminal slot
+        therefore cannot disagree about `end_pc`, and re-installing L2's terminal with
+        the same key and target must find nothing.
+
+        What this proves now is that the compare's `end_pc` term has no independent
+        producer: the triple keeps `end_pc` because Fetch needs the FT's end, not
+        because the §3.9 compare can ever learn anything from it that `terminal_idx`
+        does not already say. If a future package gives the two stages a way to end the
+        same FT differently, THIS is the pin that has to change — and with it the claim
+        that the triple subsumes every trigger.
+        """
         b = build()
         arm_window(b)
-        install(dut_l2(b), PC_TERMINAL, TGT_TERMINAL, inst_size=0)
+        install(dut_l2(b), KEY_TERMINAL, TGT_TERMINAL)
         settle(b, extra=1)
         drive(b)
         settle(b)
         perf = perf_of(b)
         assert perf["retry_target"] == 0, perf
-        assert perf["retry_shape"] == 1, (
-            "the two stages ended the FT at different PCs and `end_pc` did not "
-            "catch it — the compare is reading the terminal slot alone"
+        assert perf["retry_shape"] == 0, (
+            "the same terminal slot in both arrays produced a shape retry: `end_pc` "
+            f"is being read from something other than the slot; {perf}"
         )
 
     def test_an_l2_only_not_taken_member_between_is_not_a_retry(self):
@@ -370,8 +389,8 @@ class TestShapeReason:
         each array happened to return."""
         b = build()
         arm_window(b)
-        k_extra = last2byte_key(PC_EXTRA, 1)
-        install(dut_l2(b), PC_EXTRA, TGT_EXTRA)
+        k_extra = KEY_EXTRA
+        install(dut_l2(b), KEY_EXTRA, TGT_EXTRA)
         seed_l2(b, k_extra, STRONG_NT)
         settle(b, extra=1)
         drive(b)
@@ -390,8 +409,8 @@ class TestShapeReason:
         TERMINAL", which is the only distinction §3.9 cares about."""
         b = build()
         arm_window(b)
-        k_extra = last2byte_key(PC_EXTRA, 1)
-        install(dut_l2(b), PC_EXTRA, TGT_EXTRA)
+        k_extra = KEY_EXTRA
+        install(dut_l2(b), KEY_EXTRA, TGT_EXTRA)
         seed_l2(b, k_extra, STRONG_TAKEN)
         settle(b, extra=1)
         drive(b)
@@ -503,7 +522,7 @@ class TestTargetReason:
         different address."""
         b = build()
         arm_window(b)
-        install(dut_l2(b), PC_TERMINAL, TGT_TERMINAL_L2)
+        install(dut_l2(b), KEY_TERMINAL, TGT_TERMINAL_L2)
         settle(b, extra=1)
         drive(b)
         settle(b)
@@ -522,7 +541,7 @@ class TestTargetReason:
         arm_window(b)
         install(
             dut_l2(b),
-            PC_TERMINAL,
+            KEY_TERMINAL,
             TGT_TERMINAL_L2,
             br_type=BranchType.Return,
         )
@@ -641,11 +660,11 @@ class TestCompareConsumesNothing:
         b = build(cfg_l2_enable=False)
         # One array only: with the transport dark there IS no `s.l2`, which is
         # itself part of the claim (the whole finalize stage is absent).
-        install(b.btb, PC_INTERIOR, TGT_INTERIOR)
-        install(b.btb, PC_TERMINAL, TGT_TERMINAL)
+        install(b.btb, KEY_INTERIOR, TGT_INTERIOR)
+        install(b.btb, KEY_TERMINAL, TGT_TERMINAL)
         settle(b, extra=1)
-        seed_l1(b, last2byte_key(PC_INTERIOR, 1), STRONG_NT)
-        seed_l1(b, last2byte_key(PC_TERMINAL, 1), STRONG_TAKEN)
+        seed_l1(b, KEY_INTERIOR, STRONG_NT)
+        seed_l1(b, KEY_TERMINAL, STRONG_TAKEN)
         drive(b)
         settle(b)
         perf = perf_of(b)
@@ -761,8 +780,8 @@ class TestCompareHasTeeth:
         terminal-only stage) and not 4 (a class-blind stage)."""
         b = build()
         arm_window(b)
-        install(dut_l2(b), PC_EXTRA, TGT_EXTRA, br_type=BranchType.DirectCond)
-        seed_l2(b, last2byte_key(PC_EXTRA, 1), STRONG_NT)
+        install(dut_l2(b), KEY_EXTRA, TGT_EXTRA, br_type=BranchType.DirectCond)
+        seed_l2(b, KEY_EXTRA, STRONG_NT)
         settle(b, extra=1)
         drive(b)
         settle(b)

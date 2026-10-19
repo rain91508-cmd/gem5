@@ -30,7 +30,6 @@ class IterEntryResp:
     bb_idx: int = (
         0  # Basic block index (StorageManager index), BasicBlockIdxWidth=8
     )
-    bpu_history_valid: bool = False  # BPU history anchor is valid
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -40,7 +39,6 @@ class IterEntryResp:
             "is_branch": bool(self.is_branch),
             "branch_taken": bool(self.branch_taken),
             "bb_idx": self.bb_idx & 0xFF,
-            "bpu_history_valid": bool(self.bpu_history_valid),
         }
 
     @classmethod
@@ -52,5 +50,4 @@ class IterEntryResp:
             is_branch=d.get("is_branch", False),
             branch_taken=d.get("branch_taken", False),
             bb_idx=d.get("bb_idx", 0),
-            bpu_history_valid=d.get("bpu_history_valid", False),
         )

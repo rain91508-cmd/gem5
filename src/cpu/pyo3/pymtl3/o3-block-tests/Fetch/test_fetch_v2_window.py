@@ -2,9 +2,10 @@
 
 Spec reference:
   docs/block_spec_cl/FTQ_Fetch_Decode_CL_v2_Delta_Spec.md
-    §1.1  FTQ entry `window_base` / `slots_valid` / `slot_size` / is_branch
+    §1.1  FTQ entry `window_base` / `slots_valid` / is_branch
           meaning change
-    §2.1  attach: `slot = (pc - window_base) >> 1`, `is_member`,
+    §2.1  attach: `slot = (key - window_base) >> 1` with
+          `key = pc + inst_size - 2` (BAC §0.2(1)), `is_member`,
           `is_exit = (pc + inst_size >= ftq_end_pc)` (F-29), mark ①
     §2.2  stop-and-jump (unchanged predicate; the new legal state
           `is_branch=1 ∧ pred_target=0`)
@@ -24,7 +25,10 @@ import pytest
 
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickReq
 from o3.per_thread_fetch_cl import (
+    _AB0,
+    _AB1,
     FetchStatus,
+    FetchTargetStamp,
     PerThreadFetchCL,
 )
 
@@ -61,21 +65,52 @@ def window_words(*vals):
 
 
 def make_pt(pc, buf, cache_blk=64):
-    """PerThreadFetchCL parked in Running with `buf` live at `pc`."""
+    """PerThreadFetchCL parked in Running with `buf` live at `pc` in `_AB0`.
+
+    Restated for ADR-0052 D14 rule 1: the rotating "active" buffer index is deleted.
+    The slots have FIXED roles — `_AB0` holds the older bytes, the fetch target being
+    assembled, `_AB1` the look-ahead — so a fixture that wants "the walk has the
+    window in hand" stages `_AB0` and nothing else.
+    """
     pt = make_per_thread_fetch(cfg_cache_blk_size=cache_blk)
     pt._pending_status = FetchStatus.Running
     pt._pending_pc = pc
-    active = pt._pending_fetch_buf_active
-    pt._pending_fetch_buf_valid[active] = True
+    pt._pending_fetch_buf_valid[_AB0] = True
     # FetchCL/Fetch block tests align the line PC with _align_to_buffer.
-    pt._pending_fetch_buf_pc[active] = pc & ~(cache_blk - 1)
-    pt._pending_fetch_buf[active] = buf
+    pt._pending_fetch_buf_pc[_AB0] = pc & ~(cache_blk - 1)
+    pt._pending_fetch_buf[_AB0] = buf
     return pt
 
 
-def v2_req(**kwargs):
-    """A tick req carrying the delta's three new head fields."""
-    return PerThreadFetchTickReq(**kwargs)
+def v2_ft(pt, **kwargs):
+    """Tick `pt` against the delta's fetch-target facts, carried on `_AB0`'s STAMP.
+
+    Restated for ADR-0052 D13 ruling 1: `PerThreadFetchTickReq` no longer carries any
+    `pt_ftq_*` HEAD field — Fetch holds no copy of the queue's head, and the FT the
+    cycle assembles is the stamp that filled `_AB0` (created when that target was
+    REQUESTED, ADR-0052 D9.1; ruling 4 makes the row on the instructions the
+    request-time row).  So the delta's §2.1 facts — `start_pc`, `end_pc`, `is_branch`,
+    `predicted_taken`, `bb_idx`, `window_base`, `slots_valid` — are written into the
+    stage here, under the names the stamp uses, and the request itself carries only the
+    cursor, which these pins leave un-presented: no cursor, no request (D13 ruling 2,
+    "no entry to pop, no fill").
+
+    ADR-0052 D13-as-built 3 is the other half the pins below rely on: the stage settles
+    on the target's RANGE covering the PC (`start_pc <= pc < end_pc`), not on a window
+    match, because a fetch target's `start_pc` is window-aligned only by accident.
+    """
+    pt._pending_fetch_buf_ft[_AB0] = FetchTargetStamp(
+        start_pc=kwargs.pop("pt_ftq_start_pc", 0),
+        end_pc=kwargs.pop("pt_ftq_end_pc", 0),
+        bb_idx=kwargs.pop("pt_ftq_bb_idx", None),
+        window_base=kwargs.pop("pt_ftq_window_base", 0),
+        slots_valid=kwargs.pop("pt_ftq_slots_valid", 0),
+        pred_target=kwargs.pop("pt_ftq_pred_target", 0),
+        is_branch=kwargs.pop("pt_ftq_is_branch", False),
+        branch_taken=kwargs.pop("pt_ftq_predicted_taken", False),
+    )
+    assert not kwargs, f"unmapped tick-request fields: {sorted(kwargs)}"
+    return PerThreadFetchTickReq()
 
 
 def drain(pt):
@@ -88,21 +123,26 @@ def drain(pt):
 
 
 class TestAbsoluteSlotIndex:
-    """Delta §2.1: `slot = (pc - window_base) >> 1`, absolutely indexed.
+    """Delta §2.1: `slot = (key - window_base) >> 1`, absolutely indexed.
 
     A transposed (FT-relative) index would mis-attribute members: for an
-    FT starting mid-window, member 0 sits at window slot 4, not slot 0.
+    FT starting mid-window, member 0 sits at window slot 5, not slot 0.
+
+    ADR-0051 moves the numerator from the START to the LAST-2-BYTE KEY, and the
+    reason is not tidiness: `slots_valid`'s bit position IS the key slot, because
+    the BTB record's `offset` is it. An attach computed from the start reads the
+    slot BELOW every 32-bit member — a non-member stamped as one, and the member
+    stamped as nothing.
     """
 
-    def test_member_at_absolute_slot_4_of_the_window(self):
-        """FT start_pc 0x1008 in window 0x1000; the 4B member is at slot 4."""
+    def test_member_at_absolute_slot_5_of_the_window(self):
+        """FT start_pc 0x1008 in window 0x1000; the 4B member keys at slot 5."""
         # window 0x1000: 0x1000 addi, 0x1004 addi, 0x1008 beq (member),
         #                0x100c addi
         pt = make_pt(
             0x1008, window_words(ADDI, ADDI, BEQ, ADDI)
         )
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1008,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=True,
@@ -110,23 +150,22 @@ class TestAbsoluteSlotIndex:
             pt_ftq_pred_target=0x2000,
             pt_ftq_bb_idx=9,
             pt_ftq_window_base=0x1000,
-            pt_ftq_slots_valid=0b0000000000010000,  # bit 4 = byte offset 8
-            pt_ftq_slot_size=0b0000000000010000,  # slot 4 is 4B
+            # member beq@0x1008: key = 0x1008 + 4 - 2 = 0x100A = slot 5
+            pt_ftq_slots_valid=0b0000000000100000,
         )
         pt.tick(req)
         insts = drain(pt)
         assert len(insts) > 0, "no instruction was fetched"
         members = [i.fd_inst_pc for i in insts if i.fd_inst_is_member]
         assert members == [0x1008], (
-            "absolute slot 4 must select the member at 0x1008; got "
+            "the member's KEY slot must select the member at 0x1008; got "
             f"members at {[hex(p) for p in members]}"
         )
 
     def test_member_absent_from_slots_valid_is_not_a_member(self):
         """The instruction at the same PC is not a member when its bit is 0."""
         pt = make_pt(0x1008, window_words(ADDI, ADDI, BEQ, ADDI))
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1008,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=True,
@@ -134,7 +173,6 @@ class TestAbsoluteSlotIndex:
             pt_ftq_bb_idx=9,
             pt_ftq_window_base=0x1000,
             pt_ftq_slots_valid=0,  # no members in this window
-            pt_ftq_slot_size=0,
         )
         pt.tick(req)
         insts = drain(pt)
@@ -149,66 +187,199 @@ class TestAbsoluteSlotIndex:
 # ======================================================================
 
 
-class TestIsExitGeTest:
-    """Delta §5.2: `is_exit = pc + inst_size >= ftq_end_pc`.
+# ======================================================================
+# The crossing instruction: ADR-0052 D9.4 replaced the FT CARRY with the
+# same-cycle STRADDLE, so `TestFTCarryLifetime` is deleted.
+#
+#   REMOVED: test_an_ft_that_claims_the_instruction_supersedes_the_carry
+#   REMOVED: test_a_squash_drops_the_carry_with_the_path_that_owed_it
+#   Their subject is the latched halfword (`_pending_carry_valid/_pc/_half/
+#   `_pending_carry_next_ft`) and the two events that owned it — and that latch no
+#   longer exists.  ADR-0052 D9.4 (`_complete_straddle`, per_thread_fetch_cl.py)
+#   assembles the instruction whose KEY is the successor's slot 0 IN THE
+#   PREDECESSOR'S CYCLE, reading the tail out of `_AB1`, so there is no carried
+#   halfword to supersede and none to drop, and the SMC-vs-squash distinction the
+#   class guarded has no state to be wrong about.  What replaced it — the tail is a
+#   WAIT, never a guess, and the look-ahead's own stamp is the attribution — is
+#   pinned in `TestIsExitGeTest` below; that a squash forces BOTH slots empty is
+#   pinned by `TestOnlySquashForcesEmpty` in test_fetch_v2_d14_two_slot_fill.py.
+#   The measured history stays where it belongs, in the plan: dropping a carried
+#   tail on a store-to-fetch invalidation is what made `memcpy` emit
+#   `pc=0x80002780 mach=0x4501fed7` and decode it as a `vsetvl`.
+# ======================================================================
 
-    The `==` form selects NO instruction for a terminal-less FT whose
-    window edge is not tiled exactly by the instruction stream (a 2B RVC
-    at offset 6 of an 8-byte FT ends at 0x100e, crossing the 0x100c edge),
-    leaving the BB row unreleased.
+
+class TestIsExitGeTest:
+    """Delta §5.2's `>=` stands; ADR-0051 §0.2(6) moved the CROSSING case out.
+
+    The `>=` form exists because a terminal-less FT may end on an edge the
+    instruction stream does not tile exactly, and the FT still needs one exit to
+    carry its prediction. What it used to also select — the instruction that
+    OVERRUNS the edge — is no longer this FT's: a 32-bit instruction at `end_pc - 2`
+    has its LAST 2 bytes (its key, its record, its row) in the successor FT.
+
+    Restated for ADR-0052 D9.4: those bytes are not latched in a carry any more —
+    `_complete_straddle` assembles the instruction IN THE PREDECESSOR'S CYCLE out of
+    `_AB0`'s low halfword and `_AB1`'s high one, and attributes it with `_AB1`'s
+    stamp, because "a queued target cannot be re-formed before its predecessor is
+    released".  The tail being absent is a WAIT, never a guess and never a
+    mis-attribution, and the look-ahead slot is only usable when its own window
+    starts at the key — which is why the fixture below ends `_AB0` on the 32-byte
+    window edge (the terminal-less all-NT FT of delta §5.2, BAC's own law).
     """
 
-    def test_rvc_instruction_crossing_the_window_edge_is_the_exit(self):
-        # window 0x1000: addi@0, addi@4, c.addi@8 (2B, ends at 0x100a)...
-        # FT covers [0x1000, 0x100c): the 4B instruction at 0x1008 ends
-        # at 0x100c exactly.  Use the crossing shape instead: c.addi at
-        # offset 10 (0x100a) ends at 0x100c — exact.  To get a CROSSING
-        # instruction the FT must end mid-instruction, which only happens
-        # for a terminal-less FT at a window edge the stream does not tile:
-        # place the 4B instruction at 0x100a, so it ends at 0x100e > 0x100c.
-        buf = pack([(0, ADDI), (4, ADDI), (8, C_ADDI), (10, BEQ)])
-        pt = make_pt(0x1000, buf)
-        req = v2_req(
-            pt_ftq_head_valid=True,
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x100C,  # window edge NOT tiled exactly
-            pt_ftq_is_branch=True,  # terminal-less all-NT: is_branch=1
-            pt_ftq_predicted_taken=False,
-            pt_ftq_pred_target=0,  # §2.2: no jump at an all-NT edge
-            pt_ftq_bb_idx=3,
-            pt_ftq_window_base=0x1000,
-            pt_ftq_slots_valid=0,
-            pt_ftq_slot_size=0,
+    #: `addi`s tiling window 0x1000 up to 0x101C, then the 4-byte BEQ at 0x101E: its
+    #: low halfword is the window's last granule, its key 0x1020 is the successor's
+    #: first one, and its exclusive `end_pc` for the predecessor is 0x1020.
+    STRADDLE_BUF = (ADDI << (0 * 8)) | (ADDI << (4 * 8)) | (BEQ << (0x1E * 8))
+
+    def _at_the_edge(self):
+        """`_AB0` = the terminal-less all-NT FT [0x1000,0x1020), PC on the crossing."""
+        pt = make_pt(0x101E, self.STRADDLE_BUF)
+        pt._pending_fetch_buf_ft[_AB0] = FetchTargetStamp(
+            start_pc=0x1000,
+            end_pc=0x1020,
+            is_branch=True,  # terminal-less all-NT: is_branch=1
+            branch_taken=False,
+            pred_target=0,  # §2.2: no jump at an all-NT edge
+            bb_idx=3,
+            window_base=0x1000,
+            slots_valid=0,
         )
-        pt.tick(req)
+        return pt
+
+    def test_an_instruction_overrunning_the_ft_end_waits_for_the_look_ahead(self):
+        """The crossing instruction is not emitted, and the wait costs nothing.
+
+        Restated from `_is_carried_not_emitted`: the other half of the law used to be
+        "the low halfword is latched"; ADR-0052 D9.4 deleted the latch, so the half
+        that remains is that the predecessor must not guess.  `_AB1` holds nothing, so
+        `_complete_straddle` refuses, the walk stops, and — because a wait is not an
+        abandonment (D14 rule 2 lists what raises `C`, and this is not one of them) —
+        `_AB0` keeps its target for the next cycle.  Nothing pops either: the fill is
+        the only pop (D14 rule 3).
+        """
+        pt = self._at_the_edge()
+        resp = pt.tick(PerThreadFetchTickReq())
         insts = drain(pt)
-        assert [i.fd_inst_pc for i in insts] == [0x1000, 0x1004, 0x1008, 0x100A]
-        last = insts[-1]
-        assert last.fd_inst_size == 4
-        # The F-29 `>=` ruling, asserted on the fact that SURVIVES the
-        # removal of mark ① (Fix 6): the crossing instruction IS the FT's
-        # exit.  `==` would select NO instruction here (nothing tiles 0x100c
-        # exactly), so the FT would have no exit at all -- and the exit is
-        # what carries the exit-scoped FT prediction.
-        exits = [
-            i for i in insts if i.fd_inst_pc + i.fd_inst_size >= 0x100C
-        ]
-        assert exits == [last], (
-            "the instruction crossing end_pc (0x100a + 4 >= 0x100c) must be "
-            "the FT's EXIT (the F-29 `>=` ruling); under `==` no instruction "
-            "was selected as the exit at all"
+        assert insts == [], (
+            "the instruction that overruns end_pc was emitted from half its bytes: "
+            f"{[hex(i.fd_inst_pc) for i in insts]}"
         )
-        assert last.fd_inst_pred_taken is False
-        assert last.fd_inst_pred_pc == 0x100E, (
-            "a non-taken exit's predicted pc is its own fallthrough"
+        assert pt._pending_perf_straddle_waited == 1, (
+            "the refusal was not counted, so the ELF-level wait census is measuring "
+            "nothing"
+        )
+        assert pt.get_stage_valid(_AB0) is True, (
+            "a wait emptied the slot: the predecessor's target is gone and the "
+            "crossing instruction can never be assembled"
+        )
+        assert pt._pending_ab_used[_AB0] is False, (
+            "the walk treated a wait as an abandonment (D14 rule 2)"
+        )
+        assert pt._pending_pc == 0x101E
+        assert resp.pt_ftq_pop_req is False
+
+        # Forward progress: the look-ahead lands, and the SAME instruction appears.
+        pt._pending_fetch_buf_valid[_AB1] = True
+        pt._pending_fetch_buf_pc[_AB1] = 0x1020
+        pt._pending_fetch_buf[_AB1] = (BEQ >> 16) & 0xFFFF  # the tail halfword
+        pt._pending_fetch_buf_ft[_AB1] = FetchTargetStamp(
+            start_pc=0x1020,
+            end_pc=0x1022,
+            bb_idx=7,
+            window_base=0x1020,
+            slots_valid=0b1,  # key 0x1020 is slot 0 of window 0x1020
+            is_branch=True,
+            branch_taken=True,
+            pred_target=0x2000,
+        )
+        resp2 = pt.tick(PerThreadFetchTickReq())
+        assert [i.fd_inst_pc for i in drain(pt)] == [0x101E], (
+            "the tail arrived and the crossing instruction still was not assembled"
+        )
+        assert resp2.pt_ftq_pop_req is False, (
+            "D13 as-built 2: `_complete_straddle` retires the predecessor without a "
+            "same-cycle refill — two fills in one cycle would be two pops"
         )
 
+    def test_the_look_ahead_completes_the_crossing_instruction_with_its_own_row(self):
+        """ADR-0051 §0.2(6)/(7) — the ATTRIBUTION, plan §5 pin 5's fetch-level half.
+
+        The successor starts exactly at the crossing instruction's KEY, and the
+        completed instruction is emitted with the SUCCESSOR's `bb_idx`, member bit and
+        prediction — which is the whole reason the straddle reads `_AB1`'s stamp: the
+        resolve and the training both name the row that PREDICTED the branch, and a
+        DynInst carrying the fetching FT's row is what livelocked `memcpy` at its first
+        straddling branch (the plan's WP2 blocker).
+
+        Restated from `_completes_the_carry_with_its_own_row`: the mechanism is now one
+        cycle earlier (D9.4) and the two slots are fixed-role (D14 rule 1), so the
+        successor's facts are `_AB1`'s stamp, not a second tick's head.
+        """
+        pt = self._at_the_edge()
+        pt._pending_fetch_buf_valid[_AB1] = True
+        pt._pending_fetch_buf_pc[_AB1] = 0x1020
+        pt._pending_fetch_buf[_AB1] = (BEQ >> 16) & 0xFFFF
+        pt._pending_fetch_buf_ft[_AB1] = FetchTargetStamp(
+            start_pc=0x1020,
+            end_pc=0x1022,
+            bb_idx=7,
+            window_base=0x1020,
+            slots_valid=0b1,
+            is_branch=True,
+            branch_taken=True,
+            pred_target=0x2000,
+        )
+        pt.tick(PerThreadFetchTickReq())
+        insts = drain(pt)
+        carried = [i for i in insts if i.fd_inst_pc == 0x101E]
+        assert len(carried) == 1, (
+            f"the straddle emitted {[hex(i.fd_inst_pc) for i in insts]} — the "
+            "crossing instruction never appeared"
+        )
+        c = carried[0]
+        assert c.fd_inst_bb_idx == 7, (
+            "the crossing instruction was attributed to the FETCHING FT's row (3); "
+            "the resolve would then train a row that never predicted it"
+        )
+        assert c.fd_inst_size == 4 and c.fd_inst_is_branch is True, (
+            "the halves were not assembled into the real 4-byte branch"
+        )
+        assert c.fd_inst_is_member is True, (
+            "the look-ahead's member bit at the KEY slot was not read for the "
+            "instruction whose key opened it"
+        )
+        assert c.fd_inst_slot == 0, "(0x1020 - 0x1020) >> 1 = 0 of the successor window"
+        assert c.fd_inst_pred_taken is True, (
+            "the look-ahead's prediction must ride the instruction that IS its terminal"
+        )
+        assert c.fd_inst_pred_pc == 0x2000
+        # D14 rule 4: the emission spent the look-ahead's one-granule target, so the
+        # assembly PC takes THAT target's own terminal — the stop-and-jump whose
+        # absence froze `memcpy`.
+        assert pt._pending_pc == 0x2000
+        assert pt._pending_ab_used[_AB0] is True
+        assert pt._pending_ab_used[_AB1] is True, (
+            "the straddle completed the look-ahead's target too, so both slots are "
+            "finished with in this cycle (D14 rule 2)"
+        )
+        assert pt._pending_perf_straddle_emitted == 1
+
     def test_no_instruction_after_the_crossing_exit_is_fetched(self):
-        """The crossing exit terminates the FT — nothing past it is fetched."""
+        """The FT stops at its exclusive end and nothing past it is fetched.
+
+        Restated by ADR-0051: the reason nothing past `end_pc` is fetched is no longer
+        that the crossing instruction was the exit.  Restated again by ADR-0052 D13:
+        the walk's PC stops at the boundary of the target `_AB0` names and the crossing
+        granule belongs to the successor, so this FT's last emitted instruction ends
+        before the edge — and with no look-ahead staged the crossing instruction is
+        waited for, not guessed (see the pin above).
+        """
         buf = pack([(0, ADDI), (4, ADDI), (8, C_ADDI), (10, BEQ)])
         pt = make_pt(0x1000, buf)
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(
+            pt,
             pt_ftq_start_pc=0x1000,
             pt_ftq_end_pc=0x100C,
             pt_ftq_is_branch=True,
@@ -218,15 +389,20 @@ class TestIsExitGeTest:
         )
         pt.tick(req)
         insts = drain(pt)
-        assert max(i.fd_inst_pc for i in insts) == 0x100A
-        # Exactly one instruction is the FT's exit (delta §5.2's `>=`): it is
-        # the only one whose pc + size reaches end_pc.  Fix 6 removed the
-        # block-end MARK; the exit ITSELF is still a single instruction, and
-        # that is what the streaming bound rests on.
+        assert max(i.fd_inst_pc for i in insts) == 0x1008
+        # No instruction of this FT satisfies `pc + size >= end_pc`: the c.addi at
+        # 0x1008 ends at 0x100A and the only thing that reached the edge was the
+        # crossing beq. That is the shape §0.2(6) leaves behind — a FT whose last
+        # granule begins a 32-bit instruction has no exit instruction of its own, and
+        # that is correct, because no BB ends there (ADR-0051 C1).
         exits = [
             i for i in insts if i.fd_inst_pc + i.fd_inst_size >= 0x100C
         ]
-        assert len(exits) == 1, "exactly one instruction may be the FT exit"
+        assert exits == [], (
+            f"an exit was selected at {[hex(i.fd_inst_pc) for i in exits]} in a FT "
+            "whose tail granule belongs to the successor (member-free FT ⇒ no "
+            "BB ends here)"
+        )
 
 
 # ======================================================================
@@ -255,8 +431,7 @@ class TestFTExitFactsForBranchlessAndMemberFTs:
         """is_branch=0: the whole window is fetched; the exit is a plain
         instruction, so no FT-level direction applies."""
         pt = make_pt(0x1000, window_words(ADDI, ADDI, ADDI, ADDI))
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1000,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=False,  # branch-less FT: the BB continues
@@ -281,8 +456,7 @@ class TestFTExitFactsForBranchlessAndMemberFTs:
         """is_branch=1 ∧ pred_target=0 (all-NT edge FT): the window is
         streamed to the edge instruction with the prediction not taken."""
         pt = make_pt(0x1000, window_words(ADDI, ADDI, BEQ, ADDI))
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1000,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=True,
@@ -290,8 +464,8 @@ class TestFTExitFactsForBranchlessAndMemberFTs:
             pt_ftq_pred_target=0,
             pt_ftq_bb_idx=5,
             pt_ftq_window_base=0x1000,
-            pt_ftq_slots_valid=0b0100,  # member at slot 2 (0x1004)
-            pt_ftq_slot_size=0b0100,
+            # the FTQ's member is the 4B instruction at 0x1004: key 0x1006 = slot 3
+            pt_ftq_slots_valid=0b1000,
         )
         pt.tick(req)
         insts = drain(pt)
@@ -301,8 +475,9 @@ class TestFTExitFactsForBranchlessAndMemberFTs:
         # instruction the FTQ marks as a member is the one at 0x1004.
         by_pc = {i.fd_inst_pc: i for i in insts}
         assert by_pc[0x1004].fd_inst_is_member is True
-        assert by_pc[0x1004].fd_inst_slot == 2, (
-            "slot is the ABSOLUTE window slot (pc - window_base) >> 1"
+        assert by_pc[0x1004].fd_inst_slot == 3, (
+            "slot is the ABSOLUTE window slot of the KEY: "
+            "(0x1004 + 4 - 2 - 0x1000) >> 1 = 3"
         )
 
 
@@ -316,8 +491,7 @@ class TestPredictionStaysExitScoped:
 
     def test_interior_member_does_not_inherit_the_ft_prediction(self):
         pt = make_pt(0x1000, window_words(ADDI, BEQ, ADDI, BEQ))
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1000,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=True,
@@ -325,9 +499,9 @@ class TestPredictionStaysExitScoped:
             pt_ftq_pred_target=0x3000,
             pt_ftq_bb_idx=7,
             pt_ftq_window_base=0x1000,
-            pt_ftq_slots_valid=0b0101,  # members at slots 1 (0x1002)? no —
-            # slots are 2B: slot 2 = 0x1004 (beq), slot 6 = 0x100c (beq)
-            pt_ftq_slot_size=0,
+            # members beq@0x1004 (key 0x1006 = slot 3) and beq@0x100c
+            # (key 0x100E = slot 7)
+            pt_ftq_slots_valid=0b10001000,
         )
         pt.tick(req)
         insts = drain(pt)
@@ -361,16 +535,15 @@ class TestAttachedFactsAndKcntAbsence:
 
     def test_bb_idx_is_attached_to_every_instruction_including_members(self):
         pt = make_pt(0x1000, window_words(ADDI, BEQ, ADDI, BEQ))
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1000,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=True,
             pt_ftq_pred_target=0x1010,
             pt_ftq_bb_idx=42,
             pt_ftq_window_base=0x1000,
-            pt_ftq_slots_valid=0b01000100,
-            pt_ftq_slot_size=0,
+            # members beq@0x1004 (KEY slot 3) and beq@0x100C (KEY slot 7)
+            pt_ftq_slots_valid=0b10001000,
         )
         pt.tick(req)
         insts = drain(pt)
@@ -435,8 +608,7 @@ class TestControlMissReExpression:
 
     def test_predicted_taken_ft_with_non_control_exit_is_a_control_miss(self):
         pt = make_pt(0x1000, window_words(ADDI, ADDI, ADDI, ADDI))
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1000,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=True,
@@ -453,8 +625,20 @@ class TestControlMissReExpression:
         assert resp.pt_bac_resteer_req_pc == 0x1010, (
             "the resteer PC is the fallthrough past the mis-predicted exit"
         )
-        assert resp.pt_ftq_pop_req is True
-        assert resp.pt_ftq_clear_head_history is True
+        # ADR-0052 D13 ruling 3 / D14 rule 3: THE FILL IS THE ONLY POP.  A control
+        # miss retires the slot it was assembling (`_retire_stage` -> `C`) and
+        # discards the ledger, and asks the queue for NOTHING; the pop belongs to
+        # the cycle whose fill takes a claim.
+        assert pt._pending_ab_used[_AB0] is True
+        assert resp.pt_ftq_pop_req is False
+        assert pt._pending_peek_rearm_raise is True, (
+            "the resteer destroys the prefetch buffer and arms the cursor re-arm for "
+            "the edge (D13 as-built, the `memcpy` freeze fix); the raise is the veto "
+            "that holds the request port this cycle"
+        )
+        assert resp.pt_icache_req_valid is False, (
+            "a cycle whose ledger is being destroyed asks for nothing"
+        )
 
     def test_trigger_fires_without_the_ft_level_mark_one(self):
         """The re-expressed trigger is a fact about the EXIT instruction, so
@@ -469,8 +653,7 @@ class TestControlMissReExpression:
         instruction") fires.
         """
         pt = make_pt(0x1000, window_words(ADDI, ADDI, ADDI, ADDI))
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1000,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=False,  # no BB end -> mark ① is unavailable
@@ -488,8 +671,7 @@ class TestControlMissReExpression:
 
     def test_predicted_taken_ft_with_a_control_exit_is_not_a_control_miss(self):
         pt = make_pt(0x1000, window_words(ADDI, ADDI, ADDI, BEQ))
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1000,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=True,
@@ -515,8 +697,7 @@ class TestStopAndJumpV2:
 
     def test_all_nt_edge_ft_does_not_jump_and_pops(self):
         pt = make_pt(0x1000, window_words(ADDI, ADDI, BEQ, ADDI))
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1000,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=True,
@@ -531,27 +712,32 @@ class TestStopAndJumpV2:
         assert pt._pending_pc == 0x1010, (
             "an all-NT ending FT must continue to the next FT's start_pc"
         )
-        assert resp.pt_ftq_pop_req is True
+        # ADR-0052 D13 ruling 3 / D14 rule 3: consuming the target marks `_AB0`
+        # used and pops nothing; the queue is released at the NEXT cycle's fill.
+        assert pt._pending_ab_used[_AB0] is True
+        assert resp.pt_ftq_pop_req is False
 
     def test_taken_terminal_still_jumps_to_the_predicted_target(self):
         pt = make_pt(0x1000, window_words(ADDI, BEQ, ADDI, ADDI))
-        req = v2_req(
-            pt_ftq_head_valid=True,
+        req = v2_ft(pt, 
             pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x1008,  # terminal beq at 0x1004, 4B
+            pt_ftq_end_pc=0x1008,  # terminal beq at 0x1004, 4B: key+2 = 0x1008
             pt_ftq_is_branch=True,
             pt_ftq_predicted_taken=True,
             pt_ftq_pred_target=0x8000,
             pt_ftq_bb_idx=2,
             pt_ftq_window_base=0x1000,
-            pt_ftq_slots_valid=0b0010,
-            pt_ftq_slot_size=0,
+            pt_ftq_slots_valid=0b0100,  # terminal beq@0x1004 -> KEY slot 3
         )
         resp = pt.tick(req)
-        assert resp.pt_ftq_pop_req is True
         assert pt._pending_pc == 0x8000, (
             "a terminal with pred_target != 0 still stop-and-jumps"
         )
+        # ADR-0052 D13 ruling 3 / D14 rule 3: the stop-and-jump RETIRES the slot
+        # (marks it `C`) and raises no pop; the pair left the queue and the ledger
+        # together when this target was FILLED.
+        assert pt._pending_ab_used[_AB0] is True
+        assert resp.pt_ftq_pop_req is False
 
 
 # ======================================================================
