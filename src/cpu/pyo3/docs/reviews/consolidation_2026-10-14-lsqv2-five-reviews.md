@@ -6,6 +6,13 @@ verified per review below. Spec/ADR/gate/status sources are byte-identical betwe
 `004886cdf8` and HEAD `2102975a21` (intervening commits touch review docs only), so
 verification at HEAD equals verification at the claimed baseline.
 
+**Id-allocation note (2026-10-18):** this report is the definition home of the
+consolidation-grill G-family: its internal `G-1…G-11` rulings are now cited
+elsewhere as `CG-1…CG-11`. The ADR carries two other G-families with the same
+bare spelling — `§14 G-1…§14 G-13` (closure-review rulings) and
+`§20 G-1…§20 G-63` (grill rulings) — so every cite outside this report carries
+its family prefix. The internal numbering of this report is NOT renumbered.
+
 **The five reviews** (all under `src/cpu/pyo3/docs/reviews/`):
 
 | # | File | Lines | Self-reported verdict |

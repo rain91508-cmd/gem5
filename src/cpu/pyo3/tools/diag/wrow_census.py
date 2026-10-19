@@ -850,8 +850,16 @@ def main() -> int:
     # Block §3.1's Signature column, indexed by Port-column name and by
     # Signature head — the fallback home for W-rows whose callee has no
     # matching child Port/Payload row, and the home for [external] rows.
+    block_rows = block31_rows(read(BLOCK))
+    # Block §3.1's own Port-column names are CallerIfcCL/CalleeIfcCL port
+    # names too: a W-row payload (or a Block Signature cell) mentioning
+    # one is an edge cross-reference, not payload — the documented skip
+    # rule. Without this, W1g failed on the Block iq_dispatch_echo cell's
+    # prose mention of insert_load/insert_store (neither is a child-spec
+    # Port/Payload row, so neither was in all_port_names).
+    all_port_names |= {b["port"] for b in block_rows}
     block_index: dict[str, list[dict]] = {}
-    for brow in block31_rows(read(BLOCK)):
+    for brow in block_rows:
         for key in {brow["port"]} | set(brow["sig_heads"]):
             block_index.setdefault(key, []).append(brow)
 

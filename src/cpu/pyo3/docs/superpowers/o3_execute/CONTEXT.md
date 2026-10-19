@@ -648,7 +648,7 @@ _Avoid_: reviving a VLD-side NSQ or load-side ORB; stalling vector-load dispatch
 
 **AMO-DRAIN at scope AMO+LR+SC (under VSQ-id frontiers)** → Block §6.3; LoadUnit §3.9.
 
-**aq/rl retention package (G-5/G-6/C-12/C-11 ruled)** → VSQ §3.6; Block §6.5.
+**aq/rl retention package (§10 G-5/G-6/C-12/C-11 ruled)** → VSQ §3.6; Block §6.5.
 
 **TLBI under cflows: stale-on-entry + epoch (closes A-20, SG-1/2/3, HD-4/HD-5)** → Block §6.7; LRQ §3.6; PSQ §3.9.
 
@@ -708,25 +708,25 @@ _Avoid_: reviving a VLD-side NSQ or load-side ORB; stalling vector-load dispatch
 
 **ORB cflows cannot drain; promotion is the only path (liveness invariant, 2026-10-05)** → PSQ §3.5.
 
-**Closure-review rulings G-1…G-13 (2026-10-06, ADR 0043 §14 — the five closure reviews' architect queue).** *`G-n` ids are the §14 closure-review batch; the lower-case `g-n` ids are the `[g-*]` grill's and are the live ones (ADR §20's standing rule). `G-10` is superseded by §15 R1 + §20 M2; `G-13` by §15 R4.*
+**Closure-review rulings §14 G-1…§14 G-13 (2026-10-06, ADR 0043 §14 — the five closure reviews' architect queue).** *`G-n` ids are the §14 closure-review batch; the lower-case `g-n` ids are the `[g-*]` grill's and are the live ones (ADR §20's standing rule). `§20 G-10` is superseded by §15 R1 + §20 M2; `§14 G-13` by §15 R4.*
 
-**G-1 third RAW fire site** → PSQ §3.9.
-**G-2 g-5 5th frozen extension** → Block §3.1.
-**G-3 `retire_ready_frontier`** → Parent §3.4.
-**G-4 RAR owns its registration lifetime** → RAR §3.3.
+**§20 G-1 third RAW fire site** → PSQ §3.9.
+**§14 G-2 g-5 5th frozen extension** → Block §3.1.
+**§14 G-3 `retire_ready_frontier`** → Parent §3.4.
+**§14 G-4 RAR owns its registration lifetime** → RAR §3.3.
 ~~LRQ's `rar_reg` is a back-reference.~~
 **SUPERSEDED by ADR §17 `g-L13`:**
-**G-5 I16 sites = match-site-only** → PSQ §3.3; RAW §3.3.
-**G-6 nuke = squash + refetch** → Parent §3.2.
-**G-7 `tlb_walk_done` splits** → Parent §3.4.
-**G-8 `promoted()` folds into visibility** → LRQ §3.2.
-**G-9 ORB data-only entry: no new credit decrement** → PSQ §3.0.
-**G-10 cancel return** → PSQ §3.7.
+**§14 G-5 I16 sites = match-site-only** → PSQ §3.3; RAW §3.3.
+**§14 G-6 nuke = squash + refetch** → Parent §3.2.
+**§14 G-7 `tlb_walk_done` splits** → Parent §3.4.
+**§14 G-8 `promoted()` folds into visibility** → LRQ §3.2.
+**§14 G-9 ORB data-only entry: no new credit decrement** → PSQ §3.0.
+**§14 G-10 cancel return** → PSQ §3.7.
 ~~VSQ sums `nsLsElem` and carries it on `redirect_clean`~~
 **SUPERSEDED by ADR §15 R1:**
-**G-11 load uop-record frees at `execute_vec_load` accept.** → VectorLSQ §3.2.
-**G-12 vector ordering marks ride the Q-5′ dispatch-latched pending table** → Parent §3.7.
-**G-13 cross-line high side = a pipeline half** → StoreUnit §3.6.
+**§14 G-11 load uop-record frees at `execute_vec_load` accept.** → VectorLSQ §3.2.
+**§14 G-12 vector ordering marks ride the Q-5′ dispatch-latched pending table** → Parent §3.7.
+**§14 G-13 cross-line high side = a pipeline half** → StoreUnit §3.6.
 ~~(high-side Nack retries via `xhold` + the StoreUnit's own `translate_req`); the UnalignQueue holds only the post-success high-side PA.~~
 **SUPERSEDED by ADR §15 R4:**
 
@@ -759,7 +759,7 @@ _Avoid_: reviving a VLD-side NSQ or load-side ORB; stalling vector-load dispatch
 **`is_frag1` as the cross-line line index (ADR §20 M5)** → Block §2.1; StoreUnit §3.1.
 
 **`write_addr` is a per-cflow call (ADR §20 M6)** → PSQ §3.1.
-**Supersedes an inference, not just a bound:** `PSQ:122` claimed "G-2's ruling lists g-5a among the flags it closes, so chunking is out, the single wide call is the interface". ADR §14 G-2 rules only the **beat width** (`StoreToDCacheReq` gains the `VLENB` data field + bank map; "one cflow **beat** rides one call" = the *dcache* call) and says nothing about `write_addr`'s granularity. A flag-closure was read as a mechanism ruling.
+**Supersedes an inference, not just a bound:** `PSQ:122` claimed "§14 G-2's ruling lists g-5a among the flags it closes, so chunking is out, the single wide call is the interface". ADR §14 G-2 rules only the **beat width** (`StoreToDCacheReq` gains the `VLENB` data field + bank map; "one cflow **beat** rides one call" = the *dcache* call) and says nothing about `write_addr`'s granularity. A flag-closure was read as a mechanism ruling.
 _Avoid_: calling `write_addr` once per uop with the whole `slots` set; treating `storeAddrPorts` as a completion bound.
 
 **The `W4a`/`W4b` split (ADR §20, reconciled)** → Parent §1.2b.
@@ -829,7 +829,7 @@ _Avoid_: routing a fix by ruling name; enumerate the readers first and verify fr
 
 **Squash-on-TLBI is rejected: the trigger has no order position (ADR §11, recorded)**:
 `tlbi_inv` is **not** a CMO instruction — CMOs are `cbo.*` — but a **core-external** invalidation arriving as a snooped packet flagged `isTlbiExtSync()` (gem5 `LSQ::recvTimingSnoopReq`), carrying a transaction id. So "cancel everything **younger**" is undefined: the causing instruction is not in this core's ROB. And the mark is the **stronger** primitive — it reaches a store whose instruction has retired but which has not yet drained (`entry.valid() && entry.hasRequest()`), an entry a squash could not cancel and must not let write to a now-invalid PA. The fence-completion condition is already specified as `tlbi_sync_comp` (ADR 0021 C3.6 = gem5's `TLBI_EXT_SYNC_COMP` reply).
-_Avoid_: proposing squash as a fix for the stale path without an order position for the trigger — and note B9's defect is closed by `G-30`, not by this.
+_Avoid_: proposing squash as a fix for the stale path without an order position for the trigger — and note B9's defect is closed by `§20 G-30`, not by this.
 
 **A faulting vector store clips at the producer *and* at the retry (ADR §20 G-32)** → StoreUnit §3.1a; PSQ §3.9.
 
@@ -839,7 +839,7 @@ _Avoid_: proposing squash as a fix for the stale path without an order position 
 
 **Per-cflow partial writeback; the first arrival initialises the rest (ADR §20 G-35)** → MergeBuffer §3.1; VLQ §2.
 
-**REGISTERED OPEN — load beat attribution, NOT RULED (G-35's dependency):** a bank-conflict split makes two cflows of one uop share one line, hence the same `(idx, is_frag1)` D-Cache tag; `LoadDCacheResp` carries no bank key and no cflow id, and `MB:83`'s filter is per **uop**. A wrong beat can therefore be placed under correct element lanes **silently**. G-35's partial writeback does **not** close it — it relocates the ambiguity from the MB scatter to the VRF write port. Owner: architect. Blocking. Candidates: at most one outstanding request per `(uop, line)`; or the bank key echoed on the response (a frozen v1 port).
+**REGISTERED OPEN — load beat attribution, NOT RULED (§20 G-35's dependency):** a bank-conflict split makes two cflows of one uop share one line, hence the same `(idx, is_frag1)` D-Cache tag; `LoadDCacheResp` carries no bank key and no cflow id, and `MB:83`'s filter is per **uop**. A wrong beat can therefore be placed under correct element lanes **silently**. §20 G-35's partial writeback does **not** close it — it relocates the ambiguity from the MB scatter to the VRF write port. Owner: architect. Blocking. Candidates: at most one outstanding request per `(uop, line)`; or the bank key echoed on the response (a frozen v1 port).
 
 **RAW's store check bypasses the CAM's write latency (ADR §20 G-36)** → RAW §3.3.
 
@@ -847,9 +847,9 @@ _Avoid_: proposing squash as a fix for the stale path without an order position 
 
 **A squash boundary is a ROB slot; the ROB names the range (ADR §20 G-38)** → Block §6.6; Parent §3.2.
 
-**REGISTERED OPEN — eager cancel vs mark-and-drain (independent of G-38):** `cancel_after` and `redirect_clean` free eagerly, and the eager clear is what `G-3`/`G-16`/`G-18` were built to survive. The **ROB already does the alternative** — `Commit:59`'s `rob_retire_squashed_only` marks and bulk-drains over cycles — so mark-and-drain is the set's own house style, and it would likely *reduce* the live-reference pressure that has produced three review rounds of defects. It is **not ruled** because it costs: every one of the five VSQ-id frontiers needs a "skip squashed" term (an un-freed marked entry is still `allocated` and would hold them — the F1-A wedge class), and the PSQ needs a **free-without-drain** arm, since a squashed store cflow must be discarded and never issued a beat. Both shapes need G-38's boundary keys, so the mapping ruling stands either way.
+**REGISTERED OPEN — eager cancel vs mark-and-drain (independent of §20 G-38):** `cancel_after` and `redirect_clean` free eagerly, and the eager clear is what `§20 G-3`/`§20 G-16`/`§20 G-18` were built to survive. The **ROB already does the alternative** — `Commit:59`'s `rob_retire_squashed_only` marks and bulk-drains over cycles — so mark-and-drain is the set's own house style, and it would likely *reduce* the live-reference pressure that has produced three review rounds of defects. It is **not ruled** because it costs: every one of the five VSQ-id frontiers needs a "skip squashed" term (an un-freed marked entry is still `allocated` and would hold them — the F1-A wedge class), and the PSQ needs a **free-without-drain** arm, since a squashed store cflow must be discarded and never issued a beat. Both shapes need §20 G-38's boundary keys, so the mapping ruling stands either way.
 
-**G-5's dispatch echo gains its producer — ADR 0033 is integrated (ADR §20 G-39)** → Block §3.5; Parent §1.2b.
+**§20 G-5's dispatch echo gains its producer — ADR 0033 is integrated (ADR §20 G-39)** → Block §3.5; Parent §1.2b.
 
 **The redirect source is not an LSQ concern (ADR §20 G-40)** → Block §0.
 

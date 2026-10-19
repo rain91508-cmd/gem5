@@ -136,6 +136,17 @@ def parse_rulings(text: str) -> list[dict]:
 
 
 def listed_files(homes: str) -> set[str]:
+    # The Homes: clause ends where the checklist tail begins (NOT
+    # dependents / asserts) — mirror Gate 3's cut_checklist_tail. Counting
+    # a NOT-dependent mention as a listed file is the same defect Gate 3
+    # fixed: it pulled explicitly-not-implementer files (e.g. RAR, IQ_Block
+    # in §20 G-23's NOT clause) into Gate 4's scan scope.
+    cut = len(homes)
+    for mk in ("NOT dependents", "NOT a dependent", "asserts:"):
+        i = homes.find(mk)
+        if i != -1:
+            cut = min(cut, i)
+    homes = homes[:cut]
     hits: set[str] = set()
     for alias, stem in ALIASES:
         if re.search(rf"(?<![A-Za-z]){re.escape(alias)}(?![A-Za-z])", homes, re.IGNORECASE):

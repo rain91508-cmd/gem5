@@ -136,7 +136,7 @@ WriteBack (Phase C, canonical ordering per ADR 0001):
     4. ROB.update (wb_rob_update)                [off critical path]
 ```
 
-Wakeup→select is pipelined (`WAKE_LEAD = ISS_LAT + 1 = 3`, signal-fire → operand-read; ADR §20 G-58 (ISS_LAT merge) as amended by G-61) — there is no same-cycle wakeup-select mode. The Scoreboard's combinational `setReg` still provides the readiness-bypass — NOT PhysRegFile value-bypass (see [CONTEXT.md](../changes/o3_execute/CONTEXT.md)). FUPool completions route FUPool→WriteBack→IQ (single FUPool output port; WriteBack CAMs its in-flight table — ADR 0009).
+Wakeup→select is pipelined (`WAKE_LEAD = ISS_LAT + 1 = 3`, signal-fire → operand-read; ADR §20 G-58 (ISS_LAT merge) as amended by §20 G-61) — there is no same-cycle wakeup-select mode. The Scoreboard's combinational `setReg` still provides the readiness-bypass — NOT PhysRegFile value-bypass (see [CONTEXT.md](../changes/o3_execute/CONTEXT.md)). FUPool completions route FUPool→WriteBack→IQ (single FUPool output port; WriteBack CAMs its in-flight table — ADR 0009).
 
 **References:** [WriteBack_Block_Spec.md §3.1–3.2](WriteBack_Block_Spec.md) (completion consumption, canonical ordering), ADR 0001 (Phase C ordering), ADR 0009 (FUPool→WriteBack routing).
 
@@ -332,7 +332,7 @@ Cycle N (tick):
 
 ### 5.3 Wakeup-Select Critical Path
 
-Tightest path in the O3 pipeline. Wakeup→select→operand-read takes `WAKE_LEAD = ISS_LAT + 1 = 3` (signal-fire → operand-read; ADR §20 G-58 (ISS_LAT merge) as amended by G-61). There is no same-cycle wakeup-select mode — `IQ_WAKE_SELECT_CYCLES` is removed from this spec (block_spec_cl only; block_spec_gem5 retains it untouched).
+Tightest path in the O3 pipeline. Wakeup→select→operand-read takes `WAKE_LEAD = ISS_LAT + 1 = 3` (signal-fire → operand-read; ADR §20 G-58 (ISS_LAT merge) as amended by §20 G-61). There is no same-cycle wakeup-select mode — `IQ_WAKE_SELECT_CYCLES` is removed from this spec (block_spec_cl only; block_spec_gem5 retains it untouched).
 
 | Stage | Path | Latency |
 |-------|------|---------|
@@ -362,7 +362,7 @@ Only IEW-level (cross-block) parameters are listed here. Each child and sibling 
 | `wbWidth` | — | Max instructions written back per cycle (WriteBack) |
 | `numThreads` | 1 | Hardware threads (≤ `MaxThreads`) |
 | `MaxThreads` | compile-time | Max hardware thread count |
-| `ISS_LAT` | 2 | Wakeup-signal-fire → consumer-operand-read latency (merged; supersedes `IQ_WAKE_SELECT_CYCLES` — ADR §20 G-58 (ISS_LAT merge)). `WAKE_LEAD = ISS_LAT + 1 = 3` (the `+1` is the NACK-guard cycle — ADR §20 G-61, amending G-58). Scope: block_spec_cl only; block_spec_gem5 retains `IQ_WAKE_SELECT_CYCLES` untouched |
+| `ISS_LAT` | 2 | Wakeup-signal-fire → consumer-operand-read latency (merged; supersedes `IQ_WAKE_SELECT_CYCLES` — ADR §20 G-58 (ISS_LAT merge)). `WAKE_LEAD = ISS_LAT + 1 = 3` (the `+1` is the NACK-guard cycle — ADR §20 G-61, amending §20 G-58). Scope: block_spec_cl only; block_spec_gem5 retains `IQ_WAKE_SELECT_CYCLES` untouched |
 | `DCACHE_HIT_CYCLES` | — | D-cache load hit latency (LSQ) |
 | `RF_READ_LATENCY` | 0 | PhysRegFile read latency: 0 (combinational) or 1 (registered). When 1, `issueToExecuteDelay` should be ≥ 2 |
 | `issueToExecuteDelay` | 1 | Pipeline register delay Issue→Execute (`iq_to_exec`, ReadOperand) |

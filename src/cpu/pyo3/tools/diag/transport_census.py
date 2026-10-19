@@ -10,6 +10,13 @@ every suite. This prints the counters that distinguish the two.
 Usage:
   python3 tools/diag/transport_census.py rv64ui-p-add --l2 1
   python3 tools/diag/transport_census.py rv64ui-p-bge --l2 1 --max-cycles 20000
+
+When the PyMTL3 model tree cannot be imported (e.g. the `pymtl3` package
+is not installed in this environment), the census degrades gracefully: it
+prints a clean UNAVAILABLE message and exits 2 instead of dying on an
+import traceback. The census itself cannot run without the model — there
+is no partial result to report — so "graceful" means a diagnosable
+message, not a traceback and not a silent zero.
 """
 
 import argparse
@@ -28,11 +35,21 @@ RISCV_TESTS_DIR = os.path.abspath(
     os.path.join(_HERE, "..", "..", "riscv-tests", "isa")
 )
 
-from o3_testbench.o3_core_bare_metal_tb_cl import (  # noqa: E402
-    O3CoreBareMetalTbCL,
-    read_elf_entry,
-)
-from pymtl3 import DefaultPassGroup  # noqa: E402
+try:
+    from o3_testbench.o3_core_bare_metal_tb_cl import (  # noqa: E402
+        O3CoreBareMetalTbCL,
+        read_elf_entry,
+    )
+    from pymtl3 import DefaultPassGroup  # noqa: E402
+    _MODEL_IMPORT_ERROR: Exception | None = None
+except ImportError as exc:  # pragma: no cover - environment-dependent
+    # The model tree is optional for IMPORTING this instrument: a missing
+    # `pymtl3` (or a missing model module) must not turn the census into an
+    # import-time traceback. main() reports it cleanly and exits 2.
+    O3CoreBareMetalTbCL = None  # type: ignore[assignment]
+    read_elf_entry = None  # type: ignore[assignment]
+    DefaultPassGroup = None  # type: ignore[assignment]
+    _MODEL_IMPORT_ERROR = exc
 
 # The census fields, by owning block.  Names are `_state_*` because these are
 # the @update_ff-committed values: what a cycle actually did, not what a
@@ -226,7 +243,18 @@ def main():
     )
     args = ap.parse_args()
 
-    if args.seed:
+    if _MODEL_IMPORT_ERROR is not None:
+        # Graceful degradation: the census needs the PyMTL3 model tree, and
+        # this environment does not provide it. Report that plainly (with
+        # the import error for diagnosis) instead of a traceback, and do
+        # not claim any census numbers.
+        print(
+            "[census] UNAVAILABLE: cannot import the PyMTL3 model tree "
+            f"({_MODEL_IMPORT_ERROR}). The transport census requires the "
+            "model to run; no census numbers are reported.",
+            file=sys.stderr,
+        )
+        return 2
         os.environ["PYMTL3_SCHED_PERM_SEED"] = str(args.seed)
     # ADR-0050 #57: pymtl3's DEFAULT intra-cycle order is built from set/dict
     # iteration over block objects, so its iteration order varies across processes
@@ -793,4 +821,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
