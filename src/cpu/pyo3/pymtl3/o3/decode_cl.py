@@ -16,6 +16,10 @@ State Invariants:
   - Squashing is a one-cycle transient: set in cycle N, cleared in N+1
   - Preload buffer and decode-to-rename buffer use inline StorageManager
     linked-list pattern (same as FetchCL fetchQueue)
+  - ADR-0052 D16 step 2: the per-thread _state_reg_cont_* record names the
+    last instruction Decode sent on; every instruction Decode processes must
+    sit at its expected_next or the front resteers (want-0
+    decode_continuity_squashes). Any squash/redirect invalidates the record.
 """
 
 import os
@@ -597,6 +601,22 @@ class DecodeCL(Component):
         s._state_reg_tid_sel = 0
         s._state_reg_tid_sel_valid = False
 
+        # -----------------------------------------------------------------
+        # ADR-0052 D16 step 2 (#101): per-thread fetch-target stream-
+        # continuity record. `a` = the last instruction Decode actually
+        # sent on; the next instruction `b` must sit at
+        # expected_next(a) = a.pred_pc if a.pred_taken else a.pc + a.size.
+        # up_dispatch Phase 1 seeds _next_cont_* from _state_reg_cont_*,
+        # the batch walk mutates them, @update_ff commits them. Any
+        # squash/redirect this cycle invalidates the record so a stale `a`
+        # can never fire a second correction.
+        # -----------------------------------------------------------------
+        s._state_reg_cont_pc = [0] * s._cfg_max_threads
+        s._state_reg_cont_size = [0] * s._cfg_max_threads
+        s._state_reg_cont_pred_taken = [False] * s._cfg_max_threads
+        s._state_reg_cont_pred_pc = [0] * s._cfg_max_threads
+        s._state_reg_cont_valid = [False] * s._cfg_max_threads
+
         # Per-thread next-state wires (written by methods, committed by @update_ff)
         s._next_decode_status = [1] * s._cfg_max_threads
         s._next_stalls_rename = [False] * s._cfg_max_threads
@@ -605,6 +625,19 @@ class DecodeCL(Component):
         s._next_tid_sel = 0
         s._cfg_trace_enabled = False
         s._next_tid_sel_valid = False
+        s._next_cont_pc = [0] * s._cfg_max_threads
+        s._next_cont_size = [0] * s._cfg_max_threads
+        s._next_cont_pred_taken = [False] * s._cfg_max_threads
+        s._next_cont_pred_pc = [0] * s._cfg_max_threads
+        s._next_cont_valid = [False] * s._cfg_max_threads
+
+        # ADR-0052 D16 step 2: want-0 counter for stream-discontinuity
+        # squashes (owner: decode_cl). @update_once increments
+        # _pending_perf_continuity_squashes; @update_ff commits it with
+        # `state += pending; pending = 0` — the same shape fetch's
+        # `_pending_perf_resteer_to_bac` uses.
+        s._state_perf_continuity_squashes = 0
+        s._pending_perf_continuity_squashes = 0
 
         # Status name lookup — avoids PyMTL3 AST analysis error on .name
         # when status values are plain ints (IntEnum values).
@@ -1781,6 +1814,16 @@ class DecodeCL(Component):
             for tid in range(s._cfg_max_threads):
                 s._next_decode_status[tid] = s._state_reg_decode_status[tid]
                 s._next_stalls_rename[tid] = s._state_reg_stalls_rename[tid]
+                # D16 step 2: seed the continuity record's next-state view.
+                # The batch walk mutates these same _next_cont_* wires, so
+                # within-cycle pairs and the cross-cycle pair are one chain.
+                s._next_cont_pc[tid] = s._state_reg_cont_pc[tid]
+                s._next_cont_size[tid] = s._state_reg_cont_size[tid]
+                s._next_cont_pred_taken[tid] = (
+                    s._state_reg_cont_pred_taken[tid]
+                )
+                s._next_cont_pred_pc[tid] = s._state_reg_cont_pred_pc[tid]
+                s._next_cont_valid[tid] = s._state_reg_cont_valid[tid]
 
             # Reset CallerIfcCL buffers for this cycle
             s._next_caller_decode_to_rename_valid = False
@@ -2028,6 +2071,57 @@ class DecodeCL(Component):
                             # the first is detected)
                             break
 
+                    # ------------------------------------------------─────
+                    # ADR-0052 D16 step 2 (#101): fetch-target stream-
+                    # continuity check.  With assembly no longer computing
+                    # or judging program counters, Decode is the only place
+                    # a discontinuity in the fetch-target stream can be
+                    # seen: for consecutive instructions (a, b), b MUST sit
+                    # at expected_next(a) = a.pred_pc if a.pred_taken else
+                    # a.pc + a.size.  A violation is not a branch mispredict
+                    # — the event says "these bytes do not follow", so it is
+                    # the SAME pair of acts as Case 1: squash b and every-
+                    # thing younger, resteer the front to expected_next(a),
+                    # set dec_bpu_squash WITHOUT dec_bpu_branch_mispredict
+                    # (the BPU is not trained).  a commits normally: the
+                    # break is at b, so b is the first discarded instruction
+                    # and it is NOT pushed to dr (unlike the Case-1/2 break
+                    # above, where the offending branch itself still flows).
+                    # Skipped when the record is invalid (first instruction
+                    # of the run, or anything after a squash — rule 3) and
+                    # when a fault rides either side (rule 4: a faulting
+                    # instruction ends the stream; its successor is the trap
+                    # vector, not pc+size; a faulting instruction never
+                    # anchors the record below).  Reaching this point at all
+                    # means no Case-1/2 fired this cycle (those `break`), so
+                    # the one-correction-per-cycle law (rule 6) holds.
+                    # ------------------------------------------------─────
+                    if (
+                        s._next_cont_valid[selected_tid]
+                        and inst.fd_inst_fault == 0
+                    ):
+                        if s._next_cont_pred_taken[selected_tid]:
+                            _expected_next_pc = (
+                                s._next_cont_pred_pc[selected_tid]
+                                & ((1 << 64) - 1)
+                            )
+                        else:
+                            _expected_next_pc = (
+                                s._next_cont_pc[selected_tid]
+                                + s._next_cont_size[selected_tid]
+                            ) & ((1 << 64) - 1)
+                        if inst.fd_inst_pc != _expected_next_pc:
+                            _initiate_decode_squash(
+                                inst,
+                                selected_tid,
+                                _expected_next_pc,
+                                _squash_req,
+                                _bpu_req,
+                                is_branch_mispredict=False,
+                            )
+                            s._pending_perf_continuity_squashes += 1
+                            break
+
                     # True-NOP elimination (plan-set Part C, Option B — no
                     # ROB slot): an instruction that writes no arch reg (x0
                     # dest already dropped above), cannot fault, has no
@@ -2068,6 +2162,28 @@ class DecodeCL(Component):
                         decoded_valid[count] = not is_true_nop
                         count += 1
                         s._next_wrote_to_time_buffer = True
+                        # D16 step 2 rule 5: the continuity chain anchors on
+                        # the last instruction Decode actually SENT ON. A
+                        # true-NOP drop (dr_valid=False — never renamed,
+                        # never ROB-inserted) and a faulting instruction
+                        # (expected successor is the trap vector, not
+                        # pc+size) do not anchor it: the next instruction is
+                        # then an unchecked "first after", exactly like the
+                        # first instruction after a squash.
+                        if is_true_nop or inst.fd_inst_fault != 0:
+                            s._next_cont_valid[selected_tid] = False
+                        else:
+                            s._next_cont_pc[selected_tid] = inst.fd_inst_pc
+                            s._next_cont_size[selected_tid] = (
+                                inst.fd_inst_size
+                            )
+                            s._next_cont_pred_taken[selected_tid] = (
+                                inst.fd_inst_pred_taken
+                            )
+                            s._next_cont_pred_pc[selected_tid] = (
+                                inst.fd_inst_pred_pc
+                            )
+                            s._next_cont_valid[selected_tid] = True
                     else:
                         # decode-to-rename buffer full — stop decoding
                         # Push inst back to preload buffer head
@@ -2119,6 +2235,18 @@ class DecodeCL(Component):
                     _bpu_req.dec_bpu_branch_taken = False
                     _bpu_req.dec_bpu_bb_idx = 0
                     _bpu_req.dec_bpu_next_pc = 0
+
+            # D16 step 2 rule 2: any squash/redirect this cycle — a Case-1/2
+            # mispredict, the continuity raise, or a commit squash — marks
+            # the per-thread continuity record invalid, so a stale `a` can
+            # never fire a second correction on the re-steered stream.
+            if _squash_req.dec_squash_valid:
+                _cont_squash_tid = _squash_req.dec_squash_tid
+                if _cont_squash_tid < s._cfg_max_threads:
+                    s._next_cont_valid[_cont_squash_tid] = False
+            for tid in range(s._cfg_max_threads):
+                if _commit_squash_tid[tid]:
+                    s._next_cont_valid[tid] = False
 
             if _squash_req.dec_squash_valid:
                 s._next_caller_decode_squash_to_fetch_req = _squash_req
@@ -2249,6 +2377,12 @@ class DecodeCL(Component):
                 s._state_reg_wrote_to_time_buffer = False
                 s._state_reg_tid_sel = 0
                 s._state_reg_tid_sel_valid = False
+                # D16 step 2. R17: must exactly match the construct initial.
+                s._state_reg_cont_pc = [0] * s._cfg_max_threads
+                s._state_reg_cont_size = [0] * s._cfg_max_threads
+                s._state_reg_cont_pred_taken = [False] * s._cfg_max_threads
+                s._state_reg_cont_pred_pc = [0] * s._cfg_max_threads
+                s._state_reg_cont_valid = [False] * s._cfg_max_threads
 
                 # Reset next-state wires
                 s._next_decode_status = [1] * s._cfg_max_threads
@@ -2257,6 +2391,15 @@ class DecodeCL(Component):
                 s._next_wrote_to_time_buffer = False
                 s._next_tid_sel = 0
                 s._next_tid_sel_valid = False
+                s._next_cont_pc = [0] * s._cfg_max_threads
+                s._next_cont_size = [0] * s._cfg_max_threads
+                s._next_cont_pred_taken = [False] * s._cfg_max_threads
+                s._next_cont_pred_pc = [0] * s._cfg_max_threads
+                s._next_cont_valid = [False] * s._cfg_max_threads
+
+                # D16 step 2 want-0 counter (R17: matches construct init).
+                s._state_perf_continuity_squashes = 0
+                s._pending_perf_continuity_squashes = 0
 
                 # Reset preload buffer (Spec Section 2.1)
                 s._state_pb_data = [None] * s._cfg_total_preload_slots
@@ -2324,6 +2467,14 @@ class DecodeCL(Component):
                     s._state_reg_wrote_to_time_buffer = False
                     s._state_reg_tid_sel = 0
                     s._state_reg_tid_sel_valid = False
+                    # D16 step 2: a stage-wide reset ends the stream; the
+                    # continuity record restarts invalid (R17: matches
+                    # construct init).
+                    s._state_reg_cont_pc = [0] * s._cfg_max_threads
+                    s._state_reg_cont_size = [0] * s._cfg_max_threads
+                    s._state_reg_cont_pred_taken = [False] * s._cfg_max_threads
+                    s._state_reg_cont_pred_pc = [0] * s._cfg_max_threads
+                    s._state_reg_cont_valid = [False] * s._cfg_max_threads
 
                     # Reset preload buffer
                     s._state_pb_data = [None] * s._cfg_total_preload_slots
@@ -2390,6 +2541,17 @@ class DecodeCL(Component):
                     )
                     s._state_reg_tid_sel = s._next_tid_sel
                     s._state_reg_tid_sel_valid = s._next_tid_sel_valid
+                    # D16 step 2: commit the continuity record chain.
+                    for tid in range(s._cfg_max_threads):
+                        s._state_reg_cont_pc[tid] = s._next_cont_pc[tid]
+                        s._state_reg_cont_size[tid] = s._next_cont_size[tid]
+                        s._state_reg_cont_pred_taken[tid] = (
+                            s._next_cont_pred_taken[tid]
+                        )
+                        s._state_reg_cont_pred_pc[tid] = s._next_cont_pred_pc[
+                            tid
+                        ]
+                        s._state_reg_cont_valid[tid] = s._next_cont_valid[tid]
 
                 # --- Apply pending PB pushes ---
                 # R_FV08: removed BGE_DEBUG print() calls + the
@@ -2597,6 +2759,16 @@ class DecodeCL(Component):
                             if s._state_dr_count[tid] == 0:
                                 s._state_dr_tail[tid] = 0
 
+                # D16 step 2: commit the want-0 continuity counter. Outside
+                # the reset-stage arm so an increment raised in the same
+                # window as a stage reset is never lost.
+                # `_pending_perf_*` is written by up_dispatch; this is the
+                # only place `_state_perf_*` moves besides the reset arm.
+                s._state_perf_continuity_squashes += (
+                    s._pending_perf_continuity_squashes
+                )
+                s._pending_perf_continuity_squashes = 0
+
         # Expose update blocks
         s.up_dispatch = up_dispatch
         s.up_decode = up_decode
@@ -2604,6 +2776,25 @@ class DecodeCL(Component):
         # ===================================================================
         # Public accessors (for external wiring / testing)
         # ===================================================================
+
+        def get_perf():
+            """Decode perf counters as a name->value dict (same accessor
+            shape the BPU, Fetch and FTQ export; the TB reads it as
+            `get_perf[<key>]`).
+
+            `decode_continuity_squashes` (want 0): the number of times the
+            ADR-0052 D16 step-2 stream-continuity check resteered the front
+            at a pair (a, b) with b.pc != expected_next(a) — a class Fetch's
+            assembly used to catch only at its single control-miss site, and
+            is supposed to emit none of.
+            """
+            return {
+                "decode_continuity_squashes": (
+                    s._state_perf_continuity_squashes
+                ),
+            }
+
+        s.get_perf = get_perf
 
         def get_status(tid):
             """Get per-thread decode status (reads next-state for same-cycle

@@ -2518,7 +2518,6 @@ class BPredUnitV2CL(Component):
                             "ind_ck": NO_CKPT,
                             "start_pc": req.start_pc,
                             "is_branch": False,
-                            "branch_taken": False,
                             # 2A.4' T6: a branch-less window has no provisional
                             # direction for any slot — there is nothing to vet
                             # against, so an L2 member here is a NEW member
@@ -2766,7 +2765,6 @@ class BPredUnitV2CL(Component):
                         # ---- the FTQInsertReq-shaped emit payload ----
                         "start_pc": req.start_pc,
                         "is_branch": True,
-                        "branch_taken": terminal_idx >= 0,
                         # 2A.4' T6: the provisional per-member direction vector
                         # (absolute-slot keyed), carried verbatim so finalize can
                         # vet each member against cPred-L2 without a second read
@@ -3685,7 +3683,6 @@ class BPredUnitV2CL(Component):
                 pred_target=w["pred_target"],
                 terminal_idx=w["terminal_idx"],
                 is_branch=w["is_branch"],
-                branch_taken=w["branch_taken"],
                 window_base=w["window_base"],
                 slots_valid=w["bmap"],
             )

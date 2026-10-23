@@ -10,6 +10,7 @@ from o3.interfaces.per_thread_fetch_ifc import (
     PerThreadFetchTickReq,
     PerThreadFetchTickResp,
 )
+from o3.interfaces.types import TermKind
 from o3.per_thread_fetch_cl import (
     _AB0,
     _AB1,
@@ -27,6 +28,16 @@ from .conftest import (
 #: A 32-byte window of `addi x0,x0,x0` (0x00000013) — the fetch unit since
 #: ADR-0052 D1, so a fixture that wants "a stage with bytes in hand" fills one.
 _NOP_WINDOW = int("00000013" * 8, 16)
+
+
+def _term_slot(end_pc, window_base):
+    """The producer's own position expression (ADR-0052 D16).
+
+    A fixture that stages a fetch target is playing BAC's part, so it states the
+    terminal's slot the way BAC does -- `(end_pc - window_base)/2 - 1` -- rather
+    than inventing a position the producer would never derive.
+    """
+    return -1 if not end_pc else (end_pc - window_base) // 2 - 1
 
 
 def _park(
@@ -57,12 +68,21 @@ def _park(
         slots_valid=0,
         pred_target=target,
         is_branch=is_branch,
-        branch_taken=taken,
+        term_kind=(
+            int(TermKind.TAKEN) if taken else int(TermKind.NO_TERMINAL)
+        ),
+        term_slot=_term_slot(
+            end_pc, pc & ~(pt._cfg_fetch_window - 1)
+        ),
     )
     pt._pending_fetch_buf_valid[_AB0] = True
     pt._pending_fetch_buf_pc[_AB0] = pc & ~(pt._cfg_fetch_window - 1)
     pt._pending_fetch_buf[_AB0] = data
     pt._pending_fetch_buf_ft[_AB0] = ft
+    # ADR-0052 D16: staging a target the way a FILL does includes SEATING the pointer on
+    # the target's own first granule — the fill is what seats it, so a fixture that fills
+    # by hand must seat by hand too.  `pc` above the window base is the mid-window target.
+    pt._pending_ptr = (pc - ft.window_base) // 2
     return pt
 
 # ======================================================================
@@ -115,11 +135,6 @@ class TestConstruction:
         pt = make_per_thread_fetch()
         assert pt.get_fault_pending_valid() is False
 
-    def test_pt10_initial_not_resteering(self):
-        """PT-10: Initial resteering is False (Section 3.6)."""
-        pt = make_per_thread_fetch()
-        assert pt.get_resteering() is False
-
     def test_pt11_initial_stages_are_empty(self):
         """PT-11 (restated for ADR-0052 D14): the fetch buffer's "cacheLineValid"
         getter was a stub returning a constant, so this pinned a fiction. Both
@@ -167,11 +182,9 @@ class TestResetClearStates:
         pt = make_per_thread_fetch()
         # Modify state
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
-        pt._state_fetch_offset = 4
+        pt._pending_ptr = 8  # D16: a seated assembly position
         pt._state_delayed_commit = True
         pt._state_fault_pending_valid = True
-        pt._state_resteering = True
         pt.build_inst(pc=0x1000, next_pc=0x1004)
 
         pt.reset_stage()
@@ -182,7 +195,6 @@ class TestResetClearStates:
         assert pt.get_fetch_buffer_valid() is False
         assert pt.get_delayed_commit() is False
         assert pt.get_fault_pending_valid() is False
-        assert pt.get_resteering() is False
         assert pt.get_stage_valid(_AB0) is False
         assert pt.get_stage_valid(_AB1) is False
         assert pt.get_fetch_queue_size() == 0
@@ -200,7 +212,7 @@ class TestResetClearStates:
         pt = make_per_thread_fetch()
         pt._pending_fetch_buf_pc[_AB0] = 0x1000
         pt._pending_fetch_buf_valid[_AB0] = True
-        pt._pending_fetch_offset = 8
+        pt._pending_ptr = 4  # D16: the position clear_states does NOT own
         pt._pending_fetch_buf_valid[_AB0] = True
         pt._pending_fetch_buf_valid[_AB1] = True
         pt._pending_fetch_buf_pc[_AB0] = 0x2000
@@ -210,7 +222,10 @@ class TestResetClearStates:
 
         assert pt.get_fetch_buffer_pc() == 0
         assert pt.get_fetch_buffer_valid() is False
-        assert pt.get_fetch_offset() == 0
+        # ADR-0052 D16: `get_fetch_offset()` is a VIEW of the pointer, and `clear_states`
+        # owns the stages, not the pointer (`test_pt23` pins that), so there is no stored
+        # offset here to zero.  What the clear does own is the stage the view reads its
+        # base from, and that is the assertion above.
         assert pt.get_stage_valid(_AB0) is False
         assert pt.get_stage_valid(_AB1) is False
         assert pt.get_stage_pc(_AB0) == 0
@@ -223,12 +238,21 @@ class TestResetClearStates:
         pt.clear_states()
         assert pt.get_status() == FetchStatus.Running
 
-    def test_pt23_clear_states_preserves_pc(self):
-        """PT-23: clear_states() does NOT reset PC."""
+    def test_pt23_clear_states_preserves_position(self):
+        """PT-23: clear_states() does NOT reset the assembly position.
+
+        ADR-0052 D16: the position IS the pointer, and `clear_states` is a partial reset
+        of the stages and the ledger, not of the thread's place in them — only
+        `do_squash` and the reset un-seat it.  The pin therefore names the pointer: the
+        window whose base turned it into an address is gone with the clear, which is
+        precisely why the assembly carries a pointer and not an address.
+        """
         pt = make_per_thread_fetch()
-        pt._pending_pc = 0x1000
+        _park(pt, 0x1000, 0x1020)
+        pt._pending_ptr = 3
+        assert pt.get_pc() == 0x1006
         pt.clear_states()
-        assert pt.get_pc() == 0x1000
+        assert pt._pending_ptr == 3
 
     def test_pt24_clear_states_preserves_fetch_queue(self):
         """PT-24: clear_states() does NOT clear fetchQueue."""
@@ -322,18 +346,33 @@ class TestFetchStatus:
 class TestDoSquash:
     """PT-50 through PT-60: do_squash() tests (Section 2.11)."""
 
-    def test_pt50_squash_sets_pc(self):
-        """PT-50: do_squash() sets PC to new_pc (Section 2.11 step 1)."""
+    def test_pt50_squash_unseats_the_pointer(self):
+        """PT-50 restated for ADR-0052 D16: do_squash() DESTROYS the assembly position.
+
+        Fetch keeps no PC, so a squash has no address to set: it un-seats the pointer and
+        the redirected address arrives with the re-anchored target's own fill (the seating
+        law).  `test_no_assembly_position_survives_a_squash` pins the whole handover; this
+        is the state-level half.
+        """
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.Running
+        _park(pt, 0x1000, 0x1020)
         pt.do_squash(0x2000)
-        assert pt.get_pc() == 0x2000
+        assert pt._pending_ptr == -1
+        assert pt.get_pc() == 0
+        assert pt.get_fetch_offset() == 0
 
     def test_pt51_squash_resets_fetch_offset(self):
-        """PT-51: do_squash() resets fetchOffset to 0 (Section 2.11 step 2)."""
+        """PT-51: do_squash() leaves no byte offset (Section 2.11 step 2).
+
+        ADR-0052 D16: the offset is a VIEW of the pointer, so the squash produces it by
+        un-seating the pointer rather than by clearing a stored offset.
+        """
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.Running
-        pt._state_fetch_offset = 12
+        _park(pt, 0x1000, 0x1020)
+        pt._pending_ptr = 6
+        assert pt.get_fetch_offset() == 12
         pt.do_squash(0x2000)
         assert pt.get_fetch_offset() == 0
 
@@ -368,13 +407,64 @@ class TestDoSquash:
         pt.do_squash(0x2000)
         assert pt.get_delayed_commit() is True
 
-    def test_pt57_squash_clears_resteering(self):
-        """PT-57: do_squash() clears resteering flag."""
-        pt = make_per_thread_fetch()
-        pt._state_status = FetchStatus.Running
-        pt._state_resteering = True
+    def test_no_assembly_position_survives_a_squash(self):
+        """ADR-0052 D16: the whole handover the squash pins above point at.
+
+        A squash CARRIES a PC and Fetch keeps none, so what a squash does to the
+        assembly is destroy its position; the address the thread fetches next is not
+        taken from the squash at all — it arrives with the re-anchored target's own
+        FILL, and that fill seats the pointer on the target's first granule. The
+        asserted value is therefore a position derived from a STAGED TARGET, which is
+        the only form the deleted `get_pc() == new_pc` pins can take: the squash's
+        argument is not readable back out of Fetch, and the redirected path names the
+        position instead.
+        """
+        pt = make_per_thread_fetch(cfg_fetch_width=2)
+        pt._pending_status = FetchStatus.Running
+        _park(pt, 0x1000, 0x1020)
+        pt._pending_ptr = 6
+        assert pt.get_pc() == 0x100C  # a description of the staged window
         pt.do_squash(0x2000)
-        assert pt.get_resteering() is False
+        assert pt._pending_ptr == -1
+        assert pt.get_pc() == 0, "an un-seated pointer describes an address"
+        assert pt._pending_fetch_buf_pc == [0, 0]
+        assert pt._pending_fetch_buf_valid == [False, False]
+
+        # The redirect's path reaches Fetch the way every target does: a stamped,
+        # responded ledger entry — deliberately mid-window, so "first granule" and
+        # "window base" are different answers — taken by the cycle's fill.
+        ft = FetchTargetStamp(
+            start_pc=0x2008,
+            end_pc=0x2020,
+            bb_idx=11,
+            window_base=0x2000,
+            slots_valid=0,
+            term_slot=_term_slot(0x2020, 0x2000),
+        )
+        idx = pt._icache_buf_allocate(0x2000, ft)
+        assert idx != 0
+        assert pt._icache_buf_write_response(idx, _NOP_WINDOW, 0) is True
+        pt._pending_status = FetchStatus.Running
+        resp = pt.tick(make_per_thread_tick_req())
+        assert resp.pt_new_num_inst == 0, (
+            "the walk assembled the cycle that had nothing staged (D14 rule 1)"
+        )
+        assert resp.pt_ftq_pop_req is True, "the fill is the only pop"
+        assert pt._pending_fetch_buf_ft[_AB0] is ft
+        assert pt._pending_ptr == (0x2008 - 0x2000) // 2, (
+            f"the fill did not seat on the re-anchored target's first granule: "
+            f"ptr={pt._pending_ptr}"
+        )
+        pt.tick(make_per_thread_tick_req())
+        emitted = [int(i.fd_inst_pc) for i in pt.drain_fetch_queue(16)]
+        assert emitted[:1] == [0x2008], (
+            f"the assembly resumed somewhere other than the staged target: "
+            f"{[hex(p) for p in emitted]}"
+        )
+        assert 0x2000 not in emitted and 0x2004 not in emitted, (
+            f"granules before the target's first were assembled: "
+            f"{[hex(p) for p in emitted]}"
+        )
 
     def test_pt58_squash_invalidates_buffer(self):
         """PT-58: do_squash() invalidates BOTH assembly slots.
@@ -599,7 +689,8 @@ class TestTickBasic:
         """
         pt = make_per_thread_fetch()
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1000
+        # D16: the assembly stands on the staged window's first granule.
+        pt._pending_ptr = 0
         _park(pt, 0x1000, 0x1020)
         resp = pt.tick(make_per_thread_tick_req())
         # Should extract instructions
@@ -617,7 +708,8 @@ class TestTickBasic:
         """
         pt = make_per_thread_fetch()
         pt._pending_status = FetchStatus.IcacheAccessComplete
-        pt._pending_pc = 0x1000
+        # D16: the assembly stands on the staged window's first granule.
+        pt._pending_ptr = 0
         resp = pt.tick(make_per_thread_tick_req())
         # FETCH-N1: IcacheAccessComplete resolves to Running at next cycle
         assert resp.pt_new_fetch_status == FetchStatus.Running
@@ -627,7 +719,7 @@ class TestTickBasic:
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.Squashing
         pt._pending_status = FetchStatus.Squashing
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         req = make_per_thread_tick_req()
         resp = pt.tick(req)
         # No instructions fetched
@@ -652,7 +744,7 @@ class TestCheckSignalsPriority:
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.Running
         pt._pending_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         pt._state_trap_pending = True
         req = make_per_thread_tick_req()
         resp = pt._tick_dispatch(req)
@@ -672,7 +764,7 @@ class TestCheckSignalsPriority:
         """
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.Squashing
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         req = make_per_thread_tick_req()
         resp = pt._tick_dispatch(req)
         assert resp.pt_new_fetch_status == FetchStatus.Running
@@ -697,20 +789,33 @@ class TestLatchState:
         pt.sim_tick()
         assert pt.get_status() == FetchStatus.Running
 
-    def test_pt121_latch_pc(self):
-        """PT-121: latch_state() latches _pending_pc to _pc."""
-        pt = make_per_thread_fetch()
-        pt._state_pc = 0
-        pt._pending_pc = 0x2000
-        pt.sim_tick()
-        assert pt.get_pc() == 0x2000
+    def test_pt121_latch_pointer(self):
+        """PT-121 restated for ADR-0052 D16: the edge commits _pending_ptr to _state_ptr.
 
-    def test_pt122_latch_fetch_offset(self):
-        """PT-122: latch_state() latches _pending_fetch_offset."""
+        The assembly PC this pin used to latch is deleted; what the clock edge owns now is
+        the POINTER, and the address `get_pc()` answers with is a view of it against the
+        stage the pointer names.
+        """
         pt = make_per_thread_fetch()
-        pt._state_fetch_offset = 0
-        pt._pending_fetch_offset = 8
+        _park(pt, 0x1000, 0x1020)
+        pt._pending_ptr = 5
         pt.sim_tick()
+        assert pt._state_ptr == 5
+        assert pt.get_pc() == 0x100A
+
+    def test_pt122_fetch_offset_is_a_view(self):
+        """PT-122 restated for ADR-0052 D16: the offset is not latched state at all.
+
+        `_state_fetch_offset` is deleted (it was write-only); what a reader sees is
+        `2 * (pointer % granules)` of the stage the pointer names, so the edge latches
+        only the pointer and the offset follows it.
+        """
+        pt = make_per_thread_fetch()
+        _park(pt, 0x1000, 0x1020)
+        pt._pending_ptr = 4
+        assert pt.get_fetch_offset() == 8
+        pt.sim_tick()
+        assert pt._state_ptr == 4
         assert pt.get_fetch_offset() == 8
 
     def test_pt123_latch_buffer_valid(self):
@@ -871,7 +976,7 @@ class TestSquashHandling:
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.Running
         pt._pending_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         pt._state_trap_pending = True
         req = make_per_thread_tick_req()
         resp = pt._tick_dispatch(req)
@@ -887,7 +992,7 @@ class TestSquashHandling:
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.Running
         pt._pending_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         pt._state_trap_pending = True
         req = make_per_thread_tick_req()
         pt._tick_dispatch(req)
@@ -897,7 +1002,8 @@ class TestSquashHandling:
         """PT-206: When _interrupt_pending is True and not delayed_commit, fetch transitions to TrapPending."""
         pt = make_per_thread_fetch()
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1000
+        # D16: the assembly stands on the staged window's first granule.
+        pt._pending_ptr = 0
         pt._state_interrupt_pending = True
         pt._pending_delayed_commit = False
         # The interrupt check lives in `_fetch`, ahead of `_ensure_ab0`, so no
@@ -910,7 +1016,8 @@ class TestSquashHandling:
         """PT-207: When _interrupt_pending is True but delayed_commit is True, fetch continues."""
         pt = make_per_thread_fetch()
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1000
+        # D16: the assembly stands on the staged window's first granule.
+        pt._pending_ptr = 0
         pt._state_interrupt_pending = True
         pt._pending_delayed_commit = True
         _park(pt, 0x1000, 0x1020)
@@ -935,7 +1042,7 @@ class TestSquashHandling:
         """PT-212: When Squashing -> Running, delayed_commit is cleared."""
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.Squashing
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         pt._pending_delayed_commit = True
         # Add an instruction to make fetch_queue non-empty so it goes
         # to Running instead of FtqWait
@@ -998,7 +1105,7 @@ class TestNoGoodAddrAndQuiesce:
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.NoGoodAddr
         pt._pending_status = FetchStatus.NoGoodAddr
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         req = make_per_thread_tick_req()
         resp = pt.tick(req)
         assert resp.pt_new_num_inst == 0
@@ -1008,7 +1115,7 @@ class TestNoGoodAddrAndQuiesce:
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.QuiescePending
         pt._pending_status = FetchStatus.QuiescePending
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         req = make_per_thread_tick_req()
         resp = pt.tick(req)
         assert resp.pt_new_num_inst == 0
@@ -1017,7 +1124,7 @@ class TestNoGoodAddrAndQuiesce:
         """PT-282: NoGoodAddr can only exit via squash (do_squash transitions to Squashing)."""
         pt = make_per_thread_fetch()
         pt._state_status = FetchStatus.NoGoodAddr
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         pt.do_squash(0x2000)
         assert pt.get_status() == FetchStatus.Squashing
 
@@ -1042,7 +1149,8 @@ class TestPredictedBranch:
         """
         pt = make_per_thread_fetch(cfg_fetch_width=8)
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1000
+        # D16: the assembly stands on the staged window's first granule.
+        pt._pending_ptr = 0
         _park(pt, 0x1000, 0x1020)
         pt._pending_predicted_branch = True
         resp = pt.tick(make_per_thread_tick_req())
@@ -1054,7 +1162,8 @@ class TestPredictedBranch:
         """PT-291: After predicted branch stops fetch, _pending_predicted_branch is False."""
         pt = make_per_thread_fetch(cfg_fetch_width=8)
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1000
+        # D16: the assembly stands on the staged window's first granule.
+        pt._pending_ptr = 0
         _park(pt, 0x1000, 0x1020)
         pt._pending_predicted_branch = True
         pt.tick(make_per_thread_tick_req())
@@ -1120,7 +1229,8 @@ class TestIsBranchFromFetch:
         """
         pt = make_per_thread_fetch(cfg_fetch_width=8)
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1000
+        # D16: the assembly stands on the staged window's first granule.
+        pt._pending_ptr = 0
         # 0x1000 is a BEQ so the FT-level prediction rides the instruction that
         # IS its terminal (no control miss), and the FT is exactly that one
         # granule: [0x1000, 0x1004).

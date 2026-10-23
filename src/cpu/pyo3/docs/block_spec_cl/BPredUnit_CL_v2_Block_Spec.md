@@ -174,10 +174,10 @@ be constructed, which is why no test ever noticed.
 | Signal | Width | Description |
 |---|---|---|
 | `valid`, `tid` | 1, Tw | |
-| `type` | 1 | `0` = bulk (resteer/trap/drain), `1` = corrective. (v1 type=2 placeholder: **deleted**) |
+| `type` | 1 | `0` = bulk (Commit's trap/simple), `1` = corrective. (v1 type=2 placeholder: **deleted**; the bulk resteer and drain arms are deleted — BAC §1.4, §3.2 P5) |
 | `bb_idx` | BBRowIdxWidth | **The squash's FLUSH POINT — never the live in-flight row.** The law is a **naming** rule: the anchor is the row stamped by the **instruction that caused the squash**, supplied by that instruction's own producer and validated by BAC's `_anchor_or_fail` before the request reaches this port (BAC §1.3/§1.4). Absent (`None`), negative, or not `is_reachable` is a **hard error**; there is no fallback. |
 | | | - **type 1 (mispredict):** the mispredicting branch's own row, from `bc_commit_bb_idx` — the ROB head's row latched when the squash was set. |
-| | | - **type 0 (bulk: resteer / trap):** the row of the FT that **contains** the resteered branch or resume PC, from its producer (`dec_bpu_bb_idx` / `bac_resteer_req_bb_idx` / `bc_bb_idx`). Senders **can** and must supply a row of their own; the drain leg is deleted. |
+| | | - **type 0 (bulk: trap / front correction):** the row of the FT that **contains** the correcting branch or resume PC, from its producer (`bc_bb_idx` / `dec_bpu_bb_idx`). Senders **can** and must supply a row of their own; the drain leg is deleted (BAC §3.2 P5) and so is Fetch's third name in this list, `bac_resteer_req_bb_idx` (ADR-0052 D16 #116, BAC §1.4) — the law is unchanged with two sources. |
 | `pc, target, taken` | Addr, Addr, 1 | Corrective payload (type 1) / redirect pc (type 0 informational) |
 | `br_type, is_call, is_uncond, inst_size` | 3,1,1,1b | Corrected branch class (`inst_size` 0/1 per §1.2) |
 | ~~`k_cnt`~~ | — | **DELETED** — derived at use from the row bitmap (§0). No `k_cnt` field on this or any other port |
@@ -468,7 +468,7 @@ Message shapes:
 |---|---|---|---|
 | `predict_req` | BAC → BPU | `{window_base, tid}` (= §1.1's request payload) | **Accepted, not answered.** Valid only while `ready` is asserted |
 | **provisional response** | BPU → BAC | `{in_flight_id, window_base, terminal_idx, end_pc, pred_target}` | Advances the lookahead FT PC **only**. Carries **no `bb_idx`, no slot fields** — those require allocation |
-| **finalized record** | BPU → BAC | the `FTQInsertReq` shape: `{bb_idx, start_pc, end_pc, pred_target, is_branch, branch_taken, window_base, slots_valid}` | The **only** message that touches `bacPC`, `bacStatus`, the FTQ or committed history |
+| **finalized record** | BPU → BAC | the `FTQInsertReq` shape: `{bb_idx, start_pc, end_pc, pred_target, is_branch, window_base, slots_valid}` plus the provisional triple `{terminal_idx, end_pc, pred_target}` — and NOT `branch_taken` (ADR-0052 D16 deleted it: it was `terminal_idx >= 0` written twice, and terminal-ness is BAC's to state on the insert) | The **only** message that touches `bacPC`, `bacStatus`, the FTQ or committed history |
 | **retry** | BPU → BAC | `{in_flight_id, window_base}` | BAC restores its lookahead FT PC and discards younger in-flight window records. **Crosses a connected port pair** — BAC's `bpu_retry_pending` caller rung wired to this block's `retry_pending` callee. **PULLED, not pushed**: the composition edge `U(bac.up_tick) < U(bpu.up_process)` (BAC's single `add_constraints`) fixes the order, so a level the BPU raises during its own pass is readable by BAC *ahead of generation* in the next cycle — exactly where §3.9's rewind belongs. A push would instead land after BAC's tick and could not rewind the front before that cycle's window was issued; it would also be the pair's one caller-on-the-child direction. `finalized_record` is read for the same phase-order reason but stays a plain method under the paragraph above, because its payload is data the consumer already accounts for; this row's payload and one-cycle lifecycle are its own, which is what makes it a message with a port rather than an accessor. **A committed-PC reset in the same tick supersedes it** — the squash's own restore reaches strictly further (it moves the committed front too) — and the two together are the census law `retry_total == retry_consumed + retry_superseded`, which is what makes a pulse that reached nobody a number rather than a silent gap |
 | `ready` | BPU → BAC | 1 | **`predict_ft`'s guard** — there is no separate signal. Deasserted at the in-flight bound, and transitively when finalize stalls (§3.9); while it is low BAC issues neither the window read nor the predict (a held cycle that still reads the BTB has already taken its MRU promotion) |
 | `btb_window_req` (L1) / L2 probe | BPU internal | same window key, **same cycle** | An L1 hit does **not** cancel the L2 probe: discarding the L2 response would break `L1 ⊆ L2` |
@@ -1256,8 +1256,8 @@ finalize(w):                       # w = oldest in-flight window
   3,792 of 4,786 finalizes, because most windows miss BOTH arrays and their "match" was
   an agreement between two nothings. The denominator law is therefore
   `triple_compared + l2_abstain_fallback == finalize_count + retry_total`.
-- **The kill set is one law with two causes.** A squash or resteer voids the in-flight
-  set because the path died; a retry voids it because the shape was vetoed. Both pay
+- **The kill set is one law with two causes.** A squash or a front reset voids the
+  in-flight set because the path died; a retry voids it because the shape was vetoed. Both pay
   the transport's `voided` census, and only a squash also discards an already-emitted
   finalized record — a retry's elders are all on the committed path (§1.8, and BAC §4.6's
   "nothing younger than the retry point had finalized"), so the skid entry survives it.
@@ -1283,18 +1283,21 @@ finalize(w):                       # w = oldest in-flight window
   one-cycle mechanism and does not apply, because a window that cannot finalize
   never touches committed state — the anchor-chain hazard it was written to avoid
   cannot arise.
-- **Kill set:** a commit **squash** or a **resteer** voids all in-flight windows.
+- **Kill set:** a commit **squash** or a **front reset** voids all in-flight windows
+  (the second name here was Fetch's **resteer** until ADR-0052 D16 #116 deleted the leg —
+  BAC §1.4).
   A **resolve does not** — it trains a committed-path FT and disturbs nothing
   (§3.8 unchanged).
 - **No allocation rollback exists** (nothing to roll back), so **I2/I4's 1:1
   accounting keeps its strict form**: every allocation is on a committed path.
-- **Anchor law moves stage, not substance** (§1.4): the row a squash/resteer/
+- **Anchor law moves stage, not substance** (§1.4): the row a squash or
   resolve names is one **finalize** created; `_anchor_or_fail`'s rules — name it
   or fail the run, never derive it from the flush set — are unchanged.
-- **Write priority** on a shared port: older squash → younger resteer → **L1
-  refill → L1 update**. **The four names are not four contenders for one port
+- **Write priority** on a shared port: older squash → younger squash → **L1
+  refill → L1 update** (the middle name was the fetch resteer until #116 deleted it,
+  BAC §1.4). **The four names are not four contenders for one port
   (2A.6 T7d, 2026-10-08).** The first two are **history-StorageManager** writes — a
-  squash or resteer trains the path history and never addresses a BTB or counter
+  squash trains the path history and never addresses a BTB or counter
   cell, which is why they appear in no array's port census and why this file's
   `_anchor_or_fail` and §1.6.1's install path are the only writers L1's write port
   ever sees. Only the last two contend for an array port, and only they are
@@ -1384,8 +1387,8 @@ Cycle S+1:   first post-redirect FT may call predict_ft; ANB entry-alloc
              stores g' (i.e. the redirected BB's H₀) — §4.2 pattern
 ```
 BAC-visible redirect latencies unchanged from v1 §4.4: commit 2 cycles
-(N signal → N+1 squash+FTQ flush → N+2 Running), decode 1, fetch resteer 2
-(ack pulse rule, BAC v2 §1.4).
+(N signal → N+1 squash+FTQ flush → N+2 Running), decode 1; the fetch resteer's 2 and
+its ack-pulse rule went with the leg (ADR-0052 D16 #116, BAC v2 §1.4).
 
 ### 4.5 Checkpoint Restore Latency
 

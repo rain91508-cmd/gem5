@@ -16,6 +16,16 @@
 > [ADR-0049](../superpowers/o3_core/adr/0049-l1-l2-multicycle-bpu-design.md), with
 > its block-level deltas in BPU v2 §1.8/§3.9/§6.1/§7.1 and BAC v2 §4.6.
 >
+> **One flow in this document no longer exists at all.** Every reference below to
+> Fetch calling `bacResteer()` — §2's block-responsibility rows, §4's flow steps and
+> §5.3/§5.4's timelines — describes the Fetch → BAC resteer leg, which ADR-0052 D16
+> deleted at the request end (2026-10-21) and #116 deleted at the receiving end
+> (2026-10-22): predecode neither judges a prediction nor computes a PC, so it has
+> nothing to resteer on. A front-end correction originates in Decode (Case 1 control
+> miss, Case 2 target mismatch, the stream-continuity check) or in Commit. See Fetch
+> §1.7/§1.8/§3.4/§3.7 and BAC v2 §1.4; the `bacResteer()` prose below is left as the
+> v1-shaped flow it is rather than rewritten piecewise, and it is not the current law.
+>
 > **Update (ADR o3_core 0003, 2026-07-23):** `ICache_Block_Spec.md` removed from the child specs list above. ICacheCL is NOT instantiated in FrontendCL — Fetch's `icache_req`/`icache_resp` are aliased directly to O3CoreCL's external I-side interface, and ITLB translation is handled by the external memory system (pyo3_cpu_cl.py). The ICache spec remains valid as a standalone component spec; only the parent-child relationship is removed. See `../changes/o3_core/adr/0003-skip-icache.md`.
 > **gem5 reference:** `src/cpu/o3/bac.hh`, `src/cpu/o3/bac.cc`, `src/cpu/o3/ftq.hh`, `src/cpu/o3/ftq.cc`, `src/cpu/o3/fetch.hh`, `src/cpu/o3/fetch.cc`, `src/cpu/o3/decode.hh`, `src/cpu/o3/decode.cc`, `src/cpu/pred/bpred_unit.hh`, `src/cpu/pred/bpred_unit.cc`
 
@@ -167,7 +177,7 @@ containers.
 
 | # | Structure | Payload | gem5 Equivalent | Purpose |
 |---|-----------|---------|-----------------|---------|
-| 1 | **FTQ** | start_pc, end_pc, pred_target, is_branch, branch_taken, bb_idx, bpu_history_valid | `std::list<FetchTargetPtr>` per thread | Fetch target queue between BAC and Fetch. Non‑branch entries inherit the most recent branch entry's `bb_idx` (propagation), enabling O(1) `get_oldest_bpu_anchor()`. |
+| 1 | **FTQ** | start_pc, end_pc, pred_target, is_branch, term_kind, term_slot, bb_idx | `std::list<FetchTargetPtr>` per thread | Fetch target queue between BAC and Fetch. Non‑branch entries inherit the most recent branch entry's `bb_idx` (propagation), enabling O(1) `get_oldest_bpu_anchor()`. |
 | 2 | **hist_buf** | type, call, uncond, mispredict, condHistIdx, rasHistIdx, indHistIdx | `std::deque<PredictorHistory*>` (`predHist`) | Branch prediction metadata for commit training and squash |
 | 3 | **cPred Checkpoint** | ghr snapshot | `void* bpHistory` (heap object) | Conditional predictor GHR checkpoint |
 | 4 | **RAS Checkpoint** | tos, used, pushed, poped, saved_tos_addr | `void* rasHistory` (heap object) | RAS stack pointer checkpoint |

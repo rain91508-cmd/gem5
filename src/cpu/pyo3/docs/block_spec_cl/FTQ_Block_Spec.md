@@ -19,8 +19,9 @@ Carries finalized fetch target entries from BAC to FTQ for enqueue. One entry pe
 | `ftq_start_pc` | AddrWidth | Start PC of the fetch target |
 | `ftq_end_pc` | AddrWidth | End PC of the fetch target |
 | `ftq_pred_target` | AddrWidth | Predicted target PC. Always populated by BAC's `finalize()`. Fetch keys on the **A-3 sentinel** (`pred_target != 0` means "this FT has a terminal"), not on `is_branch`: an all-not-taken ending FT carries `is_branch=1` with `pred_target=0` and Fetch does not jump at its edge (delta §2.2) |
-| `ftq_is_branch` | 1 | Fetch target ends the BB (v2 delta §1.1 semantic flip: `is_branch=1` with `branch_taken=0` is legal and common) |
-| `ftq_branch_taken` | 1 | Exit branch predicted taken |
+| `ftq_is_branch` | 1 | Fetch target ends the BB (v2 delta §1.1 semantic flip: `is_branch=1` with `term_kind=NO_TERMINAL` is legal and common). NOT terminal-ness |
+| `ftq_term_kind` | 2 | ADR-0052 D16: how the FT ends — `NO_TERMINAL` (nothing predicted taken, the target runs out at its last granule) or `TAKEN` (the granule at `ftq_term_slot` jumps to `ftq_pred_target`). Replaces `ftq_branch_taken`. `TAKEN` with `ftq_pred_target == 0` is illegal at the producer (BPU v2 §1.8 step 4b) and counted here if it ever arrives |
+| `ftq_term_slot` | 4 | ADR-0052 D16: the FT's last granule in absolute window slots, `(end_pc - window_base)/2 - 1`; `-1` = no boundary |
 | `ftq_bb_idx` | BasicBlockIdxWidth | The BB row the BPU returned for this fetch target (`None` = no known row). **Not** a unique-row anchor and **not** a key for any lookup — every FT of a BB carries the same row (delta §1.2) |
 | `ftq_window_base` | AddrWidth | `align_down(start_pc, FT_SIZE)`, copied verbatim |
 | `ftq_slots_valid` | 16 | Member bitmap at 2B granularity, absolutely indexed; the BPU row's `ft_bitmap` verbatim |
@@ -180,7 +181,7 @@ predict_ft() → the BPU's open row → bb_idx
     │
     └── Squash path:
           BAC anchors the squash at ITS OWN causing instruction's row
-          (`bc_bb_idx` / `dec_bpu_bb_idx` / `bac_resteer_req_bb_idx`), validated by BAC
+          (`bc_bb_idx` / `dec_bpu_bb_idx`; Fetch's resteer anchor was deleted with its leg — BAC §1.4), validated by BAC
           against the BPU (2026-09-25 anchor law, delta §1.2) — NOT at the FTQ's oldest
           queued row, and never at `BPU.cur_bb_idx` (the arena's newest row frees
           nothing). `ftq.squash(tid)` then discards EVERY FT of the thread.
@@ -198,8 +199,7 @@ Commit/Decode ──▶ BAC ──▶ BPU squash at the CAUSING ROW ──▶ ft
                               │ anchor = the row of the         │ count=0, status=Valid
                               │ instruction that caused the     │
                               │ squash (bc_bb_idx /             │
-                              │ dec_bpu_bb_idx /                │
-                              │ bac_resteer_req_bb_idx),        │
+                              │ dec_bpu_bb_idx),                │
                               │ validated by BAC (2026-09-25    │
                               │ anchor law, delta §1.2)         │
                               ▼                                 ▼
@@ -260,8 +260,9 @@ the second is the accepted cost of the ruling rather than a bug:
 | `start_pc` | AddrWidth | Start address of the fetch target |
 | `end_pc` | AddrWidth | End address, **exclusive**. `MaxAddr` encodes null/invalid (BAC always finalizes before inserting, so this never appears in normal operation) |
 | `pred_target` | AddrWidth | Predicted target. Always populated by BAC's `finalize()`; the `!= 0` sentinel is what says "this FT has a terminal", not `is_branch` |
-| `is_branch` | 1 | v2: **this FT ends the BB** (delta §1.1). `is_branch=1` with `branch_taken=0` is legal and common |
-| `branch_taken` | 1 | Whether the exit branch is predicted taken |
+| `is_branch` | 1 | v2: **this FT ends the BB** (delta §1.1). `is_branch=1` with `term_kind=NO_TERMINAL` is legal and common |
+| `term_kind` | 2 | ADR-0052 D16: `NO_TERMINAL` / `TAKEN` — the FT's terminal as BAC stated it, in place of `branch_taken` |
+| `term_slot` | 4 | ADR-0052 D16: absolute window slot of the FT's last granule |
 | `bb_idx` | BasicBlockIdxWidth (`Optional`) | The BB row the BPU returned for this FT. `None` = no known row (a `-1` on the wire would collide with a legal index). Shared by every FT of a BB, so it is never a lookup key and never a pairing identity |
 | `window_base` | AddrWidth | `align_down(start_pc, FT_SIZE)` — the one window this FT lies inside (BAC §0.2(3)) |
 | `slots_valid` | 16 | Member bitmap at 2B granularity, absolutely indexed within the window |
@@ -439,7 +440,7 @@ the entry at the front of the thread's chain, whoever asked.
 
 **Trigger:** `pop_head_req_valid == 1`. That request has exactly **one** producer: an assemble-stage **fill**
 (ADR-0052 D13 ruling 3, D14 rule 3 — the fill is the only pop). The walk's consumption, a release, an
-abandonment, a stop-and-jump and a resteer all raise nothing; they are slot motion.
+abandonment and a stop-and-jump all raise nothing; they are slot motion.
 
 **Pre-condition:** the thread has a head. This is now an **assertion, not a refusal**: the raise side sees the
 entry the fill took from the ledger's FIFO head, and D13 made the pop unconditional, so popping a target the
@@ -536,7 +537,7 @@ holds no row. The v1 purpose — "find the oldest entry with `bpu_history_valid 
 **What the model does today (verified):** `get_oldest_bpu_anchor(tid)` is still a CalleeIfcCL on the FTQ and
 still walks the chain from the StorageManager's committed head to the first entry with a non-`None` row. **No
 caller wires it.** BAC's type-0 anchor cascade reads the causing instruction's own row and, as a second rung,
-`bb_idx_covering_pc(tid, pc)` — the row of the queued entry whose range contains the resteer branch — and on
+`bb_idx_covering_pc(tid, pc)` — the row of the queued entry whose range contains the correcting branch — and on
 absence it **fails** in `_anchor_or_fail` rather than falling back to the oldest queued row. The oldest-row
 fallback was removed because entries pop at fetch while history rows free at commit, so on a wrong-path burst
 that row is near the arena's **tail** and `hist_squash_to` (strictly younger than the anchor) frees nothing —

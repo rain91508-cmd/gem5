@@ -1999,9 +1999,13 @@ class TestDRBufferInterface:
         """dr_tid_not_full is accessible externally."""
         dut = make_decode(decode_rename_buf_size=2)
         assert dut.get_dr_tid_not_full(0) is True
-        # Fill buffer
+        # Fill buffer. D16 step 2: feed a LEGAL continuous stream — the
+        # old fixture reused pc=0x1000 for every instruction, which is now
+        # a stream discontinuity Decode squashes at the second inst. The
+        # assertion (DR capacity) is about the buffer, not about the
+        # legality of the stream.
         for i in range(2):
-            inst = make_addi_inst(seqnum=i + 1)
+            inst = make_addi_inst(seqnum=i + 1, pc=0x1000 + i * 4)
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()
@@ -2012,9 +2016,11 @@ class TestDRBufferInterface:
     def test_rename_width_limits_pop(self):
         """rename_width limits how many instructions Rename can pop per cycle."""
         dut = make_decode(decode_width=8, rename_width=2)
-        # Push 4 instructions to DR buffer
+        # Push 4 instructions to DR buffer (sequential PCs — see
+        # test_dr_tid_not_full_exposed: a duplicated PC is a stream
+        # discontinuity since ADR-0052 D16 step 2 and would be squashed).
         for i in range(4):
-            inst = make_addi_inst(seqnum=i+1)
+            inst = make_addi_inst(seqnum=i+1, pc=0x1000 + i * 4)
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()

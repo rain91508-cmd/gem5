@@ -72,7 +72,6 @@ def _running_at(pt, pc, line, ft_end, peek_start=None, peek_end=None):
     would name nothing.
     """
     pt._pending_status = FetchStatus.Running
-    pt._pending_pc = pc
     pt._pending_fetch_buf_valid[_AB0] = True
     pt._pending_fetch_buf_pc[_AB0] = line
     pt._pending_fetch_buf[_AB0] = _NOP_LINE
@@ -82,6 +81,11 @@ def _running_at(pt, pc, line, ft_end, peek_start=None, peek_end=None):
         bb_idx=3,
         window_base=line,
     )
+    # ADR-0052 D16: `_pending_pc` is deleted; "parked on this target" is the POINTER at
+    # the granule the target begins on, which is exactly what the fill that staged it
+    # would have seated.  The stamp states no terminal, so the walk reaches the bound
+    # and stops -- this file pins the REQUEST port, not the assembly.
+    pt._pending_ptr = (pc - line) // pt._cfg_granule_bytes
     return make_per_thread_tick_req(
         pt_ftq_peek_valid=True,
         pt_ftq_peek_start_pc=0x2000 if peek_start is None else peek_start,
@@ -175,7 +179,8 @@ class TestOneRequester:
         """
         pt = make_per_thread_fetch()
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1000
+        # ADR-0052 D16: no staged stage, no position (the deleted `_pending_pc`).
+        assert pt._pending_ptr == -1
         req = make_per_thread_tick_req(pt_ftq_peek_valid=False)
         resp = pt.tick(req)
         assert resp.pt_icache_req_valid is False
@@ -193,7 +198,8 @@ class TestOneRequester:
         """
         pt = make_per_thread_fetch()
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1000
+        # ADR-0052 D16: no staged stage, no position (the deleted `_pending_pc`).
+        assert pt._pending_ptr == -1
         req = make_per_thread_tick_req(
             pt_ftq_peek_valid=True,
             pt_ftq_peek_start_pc=0x1000,
@@ -223,7 +229,8 @@ class TestOneRequester:
         """
         pt = make_per_thread_fetch()
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x2000
+        # ADR-0052 D16: no staged stage, no position (the deleted `_pending_pc`).
+        assert pt._pending_ptr == -1
         req = make_per_thread_tick_req(
             pt_ftq_peek_valid=False,
         )
@@ -240,8 +247,8 @@ class TestOneRequester:
         Restated from D10's "the ledger is the ONLY coverage test".  D15 deleted the
         requester's coverage test at all — the presented cursor is what it asks for —
         so what this pin keeps is the half that still bites: a stage holding a
-        window's bytes never answers "was this target asked for", because a resteer
-        or a re-formed target can put the walk back on bytes with no live claim, and
+        window's bytes never answers "was this target asked for", because a squash or
+        a re-formed target can put the walk back on bytes with no live claim, and
         the new queued target still needs its OWN entry.  That is what keeps the
         buffer 1:1 with the queue (`pdb_pairing_residual`, D15).
         """

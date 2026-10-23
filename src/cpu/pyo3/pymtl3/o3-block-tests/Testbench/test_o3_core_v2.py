@@ -348,21 +348,36 @@ class TestFetchTargetPairingLaw:
         )
 
     def test_d14s_act_less_row_is_never_reached(self):
-        """`AB0` valid and unused with the assembly PC below its `start_pc` is the
-        one row of D14's case table with no act, so the cycle stalls and only
-        another event (a squash, which forces the slots empty) can rescue it.
+        """`AB0` valid and unused with the assembly standing on NOTHING it may
+        assemble is the one row of D14's case table with no act, so the cycle stalls
+        and only another event (a squash, which forces the slots empty) can rescue it.
 
         Under D13 that state was the deadlock on `median` and `memcpy`; D15's
-        handshake law removes the skip that created it. Requiring 0 here is the
-        claim that the two-slot protocol now has no unreachable-in-practice state —
-        not a hope, but a counted one.
+        handshake law removes the skip that created it, and the old instrument was the
+        `pc_below_stage` count — cycles whose PC sat BELOW the staged target's
+        `start_pc`.
+
+        Restated for ADR-0052 D16 step 2 / D17: that range judgement is deleted with
+        the assembly PC, so the counter is gone too. The act-less row has one owner
+        now, and it is a LAW rather than an accident: a thread whose synchronous fetch
+        fault has sealed its assembly (`fetch_fault_seal_cycles`) has a valid, stamped
+        `_AB0` and assembles nothing until the trap's squash arrives. On this program
+        there is no fetch fault at all, so the same require-0 the old pin carried is
+        exactly what this one requires — and it is the number that distinguishes a
+        fault consequence from a park: measured, it reads 983 on `rv64ud-p-move` and
+        886 on `rv64ui-p-ma_data`, which is precisely the count the deleted address arm
+        produced on those programs, and 0 on every fault-free run.
         """
         perf = _pairing_perf()
-        assert perf["pc_below_stage"] == 0, (
-            "the walk spent cycles with its PC below the staged target: D14's "
+        assert "fetch_fault_seal_cycles" in perf, (
+            "the seal instrument is not exported, so this pin cannot tell a clean "
+            f"stream from a park: {sorted(perf)}"
+        )
+        assert perf["fetch_fault_seal_cycles"] == 0, (
+            "the walk spent cycles with a staged target it refused to assemble: D14's "
             "case table gives that state no act, so every one of those cycles was "
             "rescued by something outside the protocol. "
-            f"{perf['pc_below_stage']}"
+            f"{perf['fetch_fault_seal_cycles']}"
         )
 
 

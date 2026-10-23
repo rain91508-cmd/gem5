@@ -52,6 +52,20 @@ _OTHER_WINDOW = int("00000093" * 16, 16)
 _FREE = 0  # _ICacheBufState.Free
 _DATA_VALID = 2  # _ICacheBufState.DataValid
 
+W = 32  # the fetch window (P.FtSize at MaxWidth 8): the frame a stamp numbers in
+
+
+def _term_slot(end_pc, window_base):
+    """The producer's own position expression (ADR-0052 D16).
+
+    A fixture that stages a fetch target plays BAC's part, so it states the terminal's
+    slot the way BAC does -- `(end_pc - window_base)/2 - 1` -- rather than inventing a
+    target with no stated end, which is a state the machine cannot produce: BAC derives
+    the slot for every FT it pushes (`bac_v2_cl` terminal formation), and the walk's
+    bound reads that slot.
+    """
+    return -1 if not end_pc else (end_pc - window_base) // 2 - 1
+
 
 def _pt():
     """A thread narrow enough that one cycle cannot finish a window of instructions.
@@ -73,19 +87,27 @@ def _peek_req(pt, pc=0x1000, ft_end=0x1020, bb_idx=3):
     when that target was requested, ADR-0052 D9.1).  What still rides the request is
     the CURSOR (the peek): here it names a DIFFERENT fetch target, 0x2000.., whose
     stamp the allocated entry must carry.
+
+    Restated for ADR-0052 D16: "parked on a window it holds" is a POSITION, not an
+    address, so the helper seats the pointer the way the fill that staged this window
+    would (on the target's own first granule) and states the target's terminal the way
+    its producer does.  Tests that want a different position or terminal overwrite the
+    stamp, as they already do.
     """
     pt._pending_status = FetchStatus.Running
-    pt._pending_pc = pc
     pt._pending_fetch_buf_valid[_AB0] = True
     pt._pending_fetch_buf_pc[_AB0] = pc
     pt._pending_fetch_buf[_AB0] = _NOP_WINDOW
-    # `_ensure_ab0` settles on the target's RANGE covering the PC (ADR-0052
-    # D13-as-built 3), so a helper presenting "a thread parked on a window it
-    # holds" stamps that window with the target's own range.  Tests that want the
-    # refusal set a different stamp.
+    # ADR-0052 D16: the stage IS the head view, and the assembly stands on it at the
+    # granule the target begins on.
     pt._pending_fetch_buf_ft[_AB0] = FetchTargetStamp(
-        start_pc=pc, end_pc=ft_end, bb_idx=bb_idx, window_base=pc
+        start_pc=pc,
+        end_pc=ft_end,
+        bb_idx=bb_idx,
+        window_base=pc,
+        term_slot=_term_slot(ft_end, pc),
     )
+    pt._pending_ptr = 0  # _start_slot: this target begins on its window's granule 0
     return make_per_thread_tick_req(
         pt_ftq_peek_valid=True,
         pt_ftq_peek_start_pc=0x2000,
@@ -274,9 +296,11 @@ class TestEntryNamesItsFetchTarget:
         """
         pt = _pt()
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x2000
         for buf in (_AB0, _AB1):
             pt._pending_fetch_buf_valid[buf] = False
+        # ADR-0052 D16: with nothing staged the assembly seats on nothing; there is no
+        # stored address the fixture could park at 0x2000 (and none needed).
+        assert pt._pending_ptr == -1
         assert pt._pending_next_icache_buf_count == 0, (
             "the fixture starts with an empty ledger"
         )
@@ -299,23 +323,24 @@ class TestEntryNamesItsFetchTarget:
 
 
 class TestStageIdentity:
-    """ADR-0052 D13/D14: a stage serves the PC only inside its target's RANGE."""
+    """ADR-0052 D13/D14/D16: a stage is the head view, and the assembly's place in it
+    is a POSITION."""
 
-    def test_a_stage_whose_range_the_pc_has_left_is_abandoned_not_assembled(self):
-        """The address is not the identity; the staged target's RANGE is the gate.
+    def test_a_stage_the_assembly_has_walked_off_is_abandoned_not_assembled(self):
+        """The bytes are not the identity; the pointer's stage is.
 
         Restated for ADR-0052 D13 ruling 1, which deleted the gate this pin used to
         assert (`_stage_names_head`: "refuse a stage whose stamp does not equal
-        Fetch's copy of the queue's head" — there is no copy to disagree with), and
-        for the law that replaced it (plan D13-as-built 3): the settle tests the
-        target's RANGE covering the PC, `start_pc <= pc < end_pc`, not a window match.
-
-        A PC that has run PAST `end_pc` is D14 rule 2's abandonment — the forward
-        pass-over of a range the assembly has left — so the slot is marked used and
-        this cycle's fill may replace it; nothing is assembled out of it.  The
-        request port is unaffected either way (D9.4 ruling (1): a thread that cannot
-        proceed does not close the port): the requester asks for what the CURSOR
-        names, because D13 ruling 2 deleted its head branch too.
+        Fetch's copy of the queue's head" — there is no copy to disagree with), for the
+        law that replaced it (plan D13-as-built 3, the settle on the target's RANGE) and
+        for ADR-0052 D16 step 2, which deleted THAT: there is no address left to compare
+        against a range. The pass-over is positional — the pointer names the OTHER
+        assemble stage, so the assembly has walked off what `_AB0` holds — and it is
+        D14 rule 2's abandonment: the slot is marked used so this cycle's fill may
+        replace it, and nothing is assembled out of it.  The request port is unaffected
+        either way (D9.4 ruling (1): a thread that cannot proceed does not close the
+        port): the requester asks for what the CURSOR names, because D13 ruling 2
+        deleted its head branch too.
         """
         pt = _pt()
         req = _peek_req(pt)
@@ -323,13 +348,19 @@ class TestStageIdentity:
         pt._pending_fetch_buf_pc[_AB0] = 0x1000
         pt._pending_fetch_buf[_AB0] = _NOP_WINDOW
         pt._pending_fetch_buf_ft[_AB0] = FetchTargetStamp(
-            start_pc=0x1000, end_pc=0x1020, bb_idx=3, window_base=0x1000
+            start_pc=0x1000,
+            end_pc=0x1020,
+            bb_idx=3,
+            window_base=0x1000,
+            term_slot=_term_slot(0x1020, 0x1000),
         )
-        pt._pending_pc = 0x1020  # exclusive end: the PC has LEFT the range
+        # D16: the position that replaced "the PC is at the exclusive end" — one whole
+        # stage beyond the window `_AB0` holds, i.e. the pointer naming `_AB1`.
+        pt._pending_ptr = pt._cfg_window_granules
         resp = pt.tick(req)
         emitted = pt.drain_fetch_queue(16)
         assert emitted == [], (
-            "a stage the PC has passed was still assembled: "
+            "a stage the assembly has walked off was still assembled: "
             f"{[hex(i.fd_inst_pc) for i in emitted]}"
         )
         assert pt._pending_ab_used[_AB0] is True, (
@@ -354,11 +385,12 @@ class TestStageIdentity:
         then wait on each other: measured, `memcpy` froze from cycle 1012 with the FIFO
         head holding row 1 against a queue head on row 0, ledger count=8, free=0.
 
-        So the stage serves on the range alone (ADR-0052 D13-as-built 3), and the pairing
-        is kept honest not by refusing the bytes but by every presented target getting its
-        own entry — which ADR-0052 D15 guarantees by the handshake rather than by the
-        by-name coverage test this file used to cite (D10): allocate, request and consume
-        the cursor in ONE cycle, so a presentation is claimed exactly once.
+        So the stage serves on its own stamp alone (ADR-0052 D13-as-built 3, restated by
+        D16 step 2: the stamp is the view and the pointer is the place in it), and the
+        pairing is kept honest not by refusing the bytes but by every presented target
+        getting its own entry — which ADR-0052 D15 guarantees by the handshake rather
+        than by the by-name coverage test this file used to cite (D10): allocate, request
+        and consume the cursor in ONE cycle, so a presentation is claimed exactly once.
         """
         pt = _pt()
         req = _peek_req(pt)
@@ -366,7 +398,11 @@ class TestStageIdentity:
         pt._pending_fetch_buf_pc[_AB0] = 0x1000
         pt._pending_fetch_buf[_AB0] = _NOP_WINDOW
         pt._pending_fetch_buf_ft[_AB0] = FetchTargetStamp(
-            start_pc=0x1000, end_pc=0x1020, bb_idx=99, window_base=0x1000
+            start_pc=0x1000,
+            end_pc=0x1020,
+            bb_idx=99,
+            window_base=0x1000,
+            term_slot=_term_slot(0x1020, 0x1000),
         )
         resp = pt.tick(req)
         emitted = pt.drain_fetch_queue(16)

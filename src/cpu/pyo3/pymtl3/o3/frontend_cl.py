@@ -9,7 +9,6 @@ BACCL already contains FTQCL and BPredUnitCL as sub-components
 Wiring follows the O3CoreCL pattern:
   - Fetch -> FTQ: pop and peek only (ADR-0052 D13 deleted the head push)
   - Fetch -> Decode: s.fetch.fetch_to_decode //= s.decode.fetch_from
-  - Fetch <-> BAC resteer (bidirectional)
   - Decode -> Fetch squash (internal Frontend)
   - Decode -> BAC correction (internal Frontend)
 
@@ -173,7 +172,7 @@ class FrontendV2(Component):
             )
 
         # ------------------------------------------------------------------
-        # Wiring: Fetch -> Decode, and Fetch <-> BAC resteer
+        # Wiring: Fetch -> Decode
         # ------------------------------------------------------------------
         s.fetch.fetch_to_decode //= s.decode.fetch_from
         s.decode.decode_drain_sel //= s.fetch.decode_drain_sel
@@ -181,10 +180,16 @@ class FrontendV2(Component):
         # Delta §1.2 / BAC v2 §1.5: NO `_cfg_bac_get_last_valid_bb_idx` hook.
         # BAC v2 exposes no such accessor; Decode's helper already returns
         # None when unwired, which is the v2 Case-4-retired behaviour.
-        s.fetch.bac_resteer_to_bac //= s.bac.bac_resteer_from_fetch
+        # ADR-0052 D16 (ownership transfer): the Fetch -> BAC resteer leg is
+        # DELETED end to end.  A control miss has one owner — Decode's Case 1, whose
+        # squash is the same comparison with a causing instruction to anchor it on.
+        # BAC's `bac_resteer_from_fetch` input, its `_pending_bac_resteer` buffer and
+        # the P0 consume leg that read it are gone with the caller (#116), so no
+        # undriven input is left in the composed machine.
 
         # ------------------------------------------------------------------
-        # Wiring: FTQ -> Fetch (head pushes) and Fetch -> FTQ (pop/peek)
+        # Wiring: Fetch -> FTQ (pop and peek only — ADR-0052 D13 deleted the head
+        # push, so Fetch no longer receives or caches a queue head)
         # ------------------------------------------------------------------
         s.fetch.ftq_pop_head //= s.bac.ftq.pop_head
         s.fetch.ftq_peek_peek //= s.bac.ftq.ftq_peek_peek
@@ -367,7 +372,15 @@ class FrontendV2(Component):
         s.add_constraints(
             # Decode's drain selection feeds Fetch in the same cycle.
             U(s.decode.up_dispatch) < U(s.fetch.up_dispatch),
-            # Fetch's resteer feed must be visible to the BAC tick.
+            # Fetch's dispatch feeds the BAC tick.  Its ORIGINAL reason — carrying
+            # Fetch's resteer request into the tick that consumed it — is deleted with
+            # the leg (#116), and NO SURVIVING DEPENDENCY IS KNOWN: `pop_head`,
+            # `peek_advance` and `peek_reset` only buffer into the FTQ/SM pending slots,
+            # which their own `@update_ff` applies, and BAC's tick reads committed state
+            # (`ftq_is_full`, the peek port).  So this edge may now be droppable.  It is
+            # retained because deleting a scheduling constraint is a
+            # schedule-determinism question, not a cleanup — the same standing question
+            # as the L9 edge below (Trap #13), and answered by neither.
             U(s.fetch.up_dispatch) < U(s.bac.up_tick),
             # L9 F-1 (the parent constraint edge): added because BAC's tick read
             # `BPU.cur_bb_idx`.  As of 2026-09-25 BAC no longer reads it (the

@@ -546,7 +546,8 @@ class TestPerMemberVetting:
         if rec is not None and getattr(rec, "valid", False):
             assert rec.terminal_idx == 1
             assert rec.pred_target == TGT_TERMINAL
-            assert rec.branch_taken is True
+            # D16: `terminal_idx >= 0` is the record's only statement of taken-ness.
+            assert rec.terminal_idx >= 0
         assert b.get_perf()["member_disagreements"] >= 1, (
             "the disagreement must still be COUNTED while nothing consumes it"
         )

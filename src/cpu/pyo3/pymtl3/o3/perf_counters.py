@@ -167,11 +167,6 @@ REGISTRY = {
         "owner": "bpred_unit_v2_cl",
         "desc": "§1.8 ready: the bound is reached, so stage 1 holds; distinct from finalize_stalled by which stage is waiting",
     },
-    "fetch_resteer_to_bac": {
-        "label": "fetch resteers to BAC",
-        "owner": "fetch_cl",
-        "desc": "total fetch resteer requests sent to BAC",
-    },
     "pair_pop_releases": {
         "label": "FTQ/buffer pair pops",
         "owner": "fetch_cl",
@@ -246,6 +241,11 @@ REGISTRY = {
         "owner": "ftq_cl",
         "desc": "an entry that vanished without being popped or cleared moves it up; a pop past empty moves it down. The per-cycle form of 'every fetch target the queue accepted leaves the queue exactly once' (ADR-0052 D15)",
     },
+    "ftq_term_taken_no_target": {
+        "label": "FTs taken-terminal with no target (want 0)",
+        "owner": "ftq_cl",
+        "desc": "an FTQ entry whose TermKind is TAKEN while pred_target is 0. Want 0 because the producer demotes such a terminal before publishing the triple (BPU v2 §1.8 step 4b), which is the licence ADR-0052 D16 used to delete the assembly-side re-check: a non-zero value says the guard was a safeguard, not a duplicate, and `build_inst` must take it back.",
+    },
     "pdb_allocs": {
         "label": "prefetch-buffer claims opened",
         "owner": "fetch_cl",
@@ -281,10 +281,10 @@ REGISTRY = {
         "owner": "fetch_cl",
         "desc": "every claim ends as a fill or as a discard; anything else is a leak or a double stage (ADR-0052 D15)",
     },
-    "pc_below_stage": {
-        "label": "cycles the PC sat below AB0's target (want 0)",
+    "fetch_fault_seal_cycles": {
+        "label": "cycles a valid AB0 went unassembled: fetch fault sealed (not want 0)",
         "owner": "fetch_cl",
-        "desc": "ADR-0052 D14's act-less row: `AB0` valid and unused, the assembly PC below its `start_pc`. The case table gives it no act, so the cycle stalls; a nonzero count is a stall that some later fill rescued, a persisting one is the deadlock `median` showed. Required to be 0 for the two-slot protocol to have no unreachable state."
+        "desc": "ADR-0052 D17: a synchronous fetch fault DynInst is an exit, and the cycle that surfaces or delivers one seals the assembly until the trap's squash un-seats it. This is the seal replacing D14's address arm (`pc_below_stage`, deleted with it): the count should read about what that one did, and it is a fault consequence, never a range accident.",
     },
     "fill_pop_residual": {
         "label": "fills - pops - suppressed - dropped (want 0)",
@@ -320,6 +320,11 @@ REGISTRY = {
         "label": "store-violation-check squashes",
         "owner": "lq_core_cl",
         "desc": "LQ_VIOL-class store-violation squashes",
+    },
+    "decode_continuity_squashes": {
+        "label": "Decode stream-discontinuity squashes (want 0)",
+        "owner": "decode_cl",
+        "desc": "ADR-0052 D16 #101, the ownership transfer: Fetch used to catch a control miss itself (its one PC-judging assembly site); with assembly no longer computing or judging program counters, Decode checks every consecutive fetch-target pair (a, b) for b.pc == expected_next(a) (pred_pc if a.pred_taken else a.pc+a.size) and resteers at the break without training the BPU. Any non-zero value says Fetch assembled a target that does not follow the prediction the front is carrying",
     },
     "all_squashes": {
         "label": "ALL squashes",

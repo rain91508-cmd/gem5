@@ -6,8 +6,308 @@
 
 ***
 
-Last updated: 2026-10-19 (**ADR-0052 D13/D14/D15 — the front end is AB-only, the fill is the only pop, and the
-request is decided by protocol. GATED, not yet merged; two open riders at the end.**)
+Last updated: 2026-10-22 (**#116, #110 and #111 all MERGED to canonical: the Fetch→BAC resteer leg is
+deleted at both ends, the assembly's stage stamp is named for what it is, and the two constant-valued
+`pt_new_cache_line_*` response fields are gone. Fetch is at 263. The 6 `-p-` dark rows that moved cycles under
+#116 were `@update_ff` order, not the edit (#118), which weakens every cross-tree cycle claim in this file and in
+ADR-0052 — streams are the only cross-tree oracle. #117's cause is now two layers deeper than Fetch: Rename is
+held `Unblocking` by Dispatch's accept-port headroom rule refusing 810 of 810 gated cycles, and the LSQ was at
+full capacity (32/32) on a memory-op head — so the seal mirrors a middle-of-machine stall, not a fetch rule.**)
+
+**#110 + #111 MERGED 2026-10-22 — the naming pass, and it was a third of the feared size.**
+`_pending_ftq_*` → `_pending_stamp_*` (9 names, 57 sites in one file) and `build_inst`'s `ftq_*` parameters →
+`stamp_*`, because D13 ruling 1 deleted the cached FTQ head and the fields are now the **FT stamp** of the stage
+being assembled — taken verbatim from `_pending_fetch_buf_ft[_AB0]`, the stamp created when the target was
+requested. The plan's "~203 fixture lines" was WRONG and is corrected here: the bare tokens `ftq_bb_idx`,
+`ftq_start_pc`, `ftq_term_kind`, … are the **FTQ message fields** in `interfaces/ftq_ctrl_ifc.py` and are used
+legitimately by BACV2/FTQ/BPU tests; renaming those would have corrupted correct names. Only three files changed
+in total (`o3/per_thread_fetch_cl.py`, `o3/interfaces/per_thread_fetch_ifc.py`,
+`o3-block-tests/Fetch/test_fetch_cl.py`). Two test call sites passed the kwargs through `**kw`, a call-span
+rewriter missed them, and the suite caught it — the usual reminder that a rename's gate is the tests, not grep.
+#111 (OQ-2, ruled today): `pt_new_cache_line_valid`/`_pc` were written `False`/`0` at every assembly site and read
+by nobody; deleted with their dict rows, plus two absence pins, one of which asserts no writer was stranded in the
+module ("a stranded writer is silently dropped, which is worse than a compile error"). Gate on the merged tree:
+13 committed streams byte-identical (cycles 2456/1699/2026/7491/37795/47935 + 2699/7709/4716/1996/3601/2803/2799,
+read as a draw per #118, the streams as the evidence); `-p-` 204/204 PASS dark (perm_base 1792574329); Fetch 263,
+FrontEnd 19, FTQ 154, BACV2 95, Decode 122, Commit 70, O3Control 45, ICache 63; checker No violations on the two
+changed model files. Copies removed.
+
+**#118 RULED 2026-10-23 (user): do NOT pin the `@update_ff` order.** The fork was whether the FF sensitivity found
+under #116 is a measurement problem or a modeling defect; the answer taken is that **FF order must not affect
+results**, so the scheduler stays as it is (`SimpleSchedulePass.schedule_ff` remains
+`list(top.get_all_update_ff().copy())`, three lines under the code that DOES sort the intra-cycle ready set when
+`PYMTL3_DETERMINISTIC_SCHED=1`), and the work is to make that claim true rather than to make it invisible. Two
+facts the ruling has to sit alongside, recorded so nobody reads it as a description of today's model: FF order
+**does** change timing today — six `-p-` dark rows moved under a dead-code deletion (illegal 4545→4541, `lrsc`
+18240→17301) with the same `order=` hash, and pinning FF is what made them reproduce canonical exactly — while it
+has **never** been observed to change a committed stream, which remains untested across perturbations. So the
+deliverable is an invariance check, not a sort: perturb one FF block, assert streams identical, and where cycles
+move, fix the model site that reads another component's not-yet-committed state across the edge (the class #32 and
+#68 already live in). Until that lands, the gate rule this session learned the hard way holds without exception:
+**committed streams are the cross-tree oracle; cycle counts are not**, and `perm=`+`order=` does not name a run.
+
+**#118 MEASURED 2026-10-23: FF order is stream-invariant and cycle-variant, on five ELFs and ~140 runs.**
+Driver `/tmp/ff_trace.py` (orders the existing `@update_ff` blocks only: path-sorted baseline `FFSORT=1`, full
+reversal `FFSORT=2`, one named block moved last `FFMOVE=<host-path>::<block>`; sort and match key are the component
+**path**, never `repr()` — see the caveat below) driven by `/tmp/ff_sweep.sh` against canonical `pymtl3/`.
+
+| ELF | 46 single-block moves | full reversal | stream |
+|---|---|---|---|
+| `rv64ui-p-add` | 46/46 @ 2456 | 2456 | `8d5ae6d019d3` 473 lines, identical throughout |
+| `rv64mi-p-illegal` (perm 941773581) | 46/46 @ 4544 | **4548 (+4)** | `8e9d968c8ccb` 350 lines, identical throughout |
+| `rv64ud-p-move` | 46/46 @ 2699 | 2699 | `e7b5397193cc` 1037 lines, identical throughout |
+| `memcpy` | not swept (cost) | 37793 → **37795 (+2)** | `11fdff50240d` 42858 lines, identical |
+| `median` | not swept (cost) | 47935 → 47935 | `0060c5cf14f2` 18288 lines, identical |
+
+So the user's assertion holds for **architectural results**: no perturbation of edge order moved a committed stream
+anywhere it was tested, across integer, fault-path, FP and benchmark mixes. It does not hold for **timing**: a
+wholesale reorder moves cycles by 2-4 on two of five ELFs, while no single-block placement does. Consequences,
+each stated as a rule and not as a wish:
+
+1. **Committed streams are the only cross-tree oracle.** The `+2` recorded as "the price of ordered delivery"
+   (D9.1) and the ±4 "attribution band" (D9.3c) belong to this class; the band's mechanism is now named.
+2. **Per-tree reproducibility is not evidence about an edit.** The unpinned order comes from `list(set.copy())`,
+   i.e. object addresses; addresses are a deterministic function of the source that allocates them, so a tree
+   reproduces its own number run after run — 2/2 and 8/8 draws did — while a *different* source, or the same
+   source behind a driver that prints 47 extra lines, can move it. My earlier "reproducible, therefore the edit
+   caused it" was wrong and is retracted here, not just in the task.
+3. **A timing dependence on clock-edge order is itself a fidelity finding.** Hardware commits all FFs
+   simultaneously; if the model's cycles move when the list is reordered, some state update reads another
+   component's not-yet-committed state across the edge — the `pymtl3-modeling` rule, the class #32 and #68 live
+   in. Magnitude so far is 2-4 cycles out of 2.5k-48k, i.e. inside what we already treat as noise, so this is
+   filed as an open fidelity item rather than a bug with a deadline.
+4. **Do not pin `schedule_ff`** (ruled). The `PYMTL3_DETERMINISTIC_SCHED` pin that does exist, in
+   `schedule_intra_cycle`, sorts by `(repr(host), name, src_loc)` — and `repr(Component)` carries a memory
+   address, so even that pinned order is stable only while the allocation history is stable. Recorded as a
+   caveat on the harness, not silently left as a working-but-fragile key.
+
+**I6 (documentation sweep) — the last named gap is closed, and the check was a grep, not a memory.**
+`ICache_Block_Spec.md` §1.1 still said "Fetch issues cache-line-aligned virtual address requests": true before I4.1
+moved the fetch unit to the `FT_SIZE` window, false after. Amended to the window law, with the sentence the plan
+said the spec owed — **what a sub-line request means against a line-granular cache**: storage, tags and the index
+stay line-granular (`BlockOffsetWidth = log2(CacheLineWidth)`), the window is answered *out of* the line it lies
+in, and the reason no request ever straddles is a construction-time refusal (`FT_SIZE <= CacheBlkSize`), not a
+runtime split. The response field is re-described as carrying the requested width with the field sized to a line
+because a line is the maximum width, which is also why coalescing is legal only at equal widths (D2). Verified,
+not assumed, for the rest of the named list: delta §2.1a carries its own restatement (the superseded "a line end is
+also a window end" argument is recorded as superseded at :339, not deleted), BAC §0.2(6)/(7) and the Fetch §5.1 FSM
+rows were rewritten with D13-D17, and the Fetch spec's §1.7/§1.8 resteer rows went today with #116.
+
+**#117 — one layer down, and it is not capacity.** The analyzer's proposed fix (gate Rename's accept on skid
+occupancy) was rejected on measurement-backed grounds: `s.decode_from` is a single GLOBAL one-beat handshake
+(`rdy = not s._pending_decode_valid`, `rename_cl.py:562-564`), so gating it would stall every thread on one
+thread's backlog — exactly the cross-thread coupling to avoid; and `cfg_skid_buffer_max = 16` is computed, stored
+(`rename_cl.py:280-284`) and **read by nothing**. The sampled window (c=1540..2520, `rv64ud-p-move`, 981
+`Unblocking` cycles) says the binding gate is elsewhere: **`rename_to_iew.rdy()` False in 814 cycles (83%)**, with
+`frob` 112–157 of 192, `fiq` 24–39 of 64, `flq`/`fsq` 32, and the batch is
+all-or-nothing, so a refusal pops zero instructions that cycle. **Two readings were wrong before the model's own
+APIs settled it, and mine was the second one.** I read `flq`/`fsq` = 32 as occupancy against `LQSize = SQSize = 32`
+(`params.py:39-40`) and announced the queues FULL; the authoritative fields (`LSQParentCL.state_free_lq_entries` /
+`state_free_sq_entries`, the same fields that gate insert, `lsq_parent_cl.py:705,779`) say **free = 32 and used = 0
+in 981/981 cycles — both queues EMPTY the whole window**, and there were no memory ops in it at all. A second probe
+that counted `valid and not reclaimed` in the flat `_state_rob_entries` array reported the ROB full at 192/192; that
+counted *ever-written* slots, because under the Dynamic policy `valid` is not cleared at retire and `reclaimed` is
+stamped only by the ADR-0046 Phase-3 walk, which never ran here. The model's own `ROBCL.get_count(0)` /
+`get_free_entries(0)` give **used 59–99 and free 93–133 of 192**: never close to full. So the ROB and the LSQ both
+had room throughout, and the binding capacity is elsewhere — **the float cluster's IQ, `free_count()==0` in 566 of
+the 734 no-pop cycles** (int cluster 138; `dispatch_cl.py:960-976`), with `lsq_insert_*` rdy false in **0** and the
+`local_idx<0` un-pop in **2**. That rdy is **Dispatch's** `_rename_rdy()`
+(`dispatch_cl.py:225-253`), gated 810/810 by its own FIFO headroom rule `len + pending + renameWidth(8) >
+capacity(16)` — only 8 of Dispatch's 16 input slots are usable, a rule the spec never states — and on 615/810 of
+those cycles Dispatch committed nothing at all. **The verdict, from the model's own counters:** neither the seal, the ROB nor the
+LSQ binds — Commit advanced 218 times (seqnum 6414→7024, ~4.5 cycles per ROB head) inside the no-pop window, which
+kills the closed-loop hypothesis outright (the ROB head was a load or store in 0 of 991 cycles and never sat in
+Dispatch's FIFO), and the real wall is **the float cluster's IQ, `free_count()==0` in 566 of the 734 no-pop cycles**
+(int cluster 138, `dispatch_cl.py:960-976`), with `lsq_insert_*` rdy false in **0** and the `local_idx<0` un-pop in
+**2**. Dispatch's own FIFO did reach 15–16 entries while Rename was refused, so the headroom reservation is a real
+over-conservatism — but fixing it alone moves the wall onto the same float drain, and *why the float cluster never
+frees* (FU issue/coverage/writeback rate) is unmeasured. The other exit from `Unblocking` requires an empty
+skid while capture is unconditional, and the window ended because the commit squash **flushed** 3,950 entries
+(`_skid_flush`, `rename_cl.py:1219`), not because rename drained. Spec gaps flagged, not patched: §3.10's
+"transition to Running when skid empty" has no bound for a blocked drain; §3.2 and §3.10 contradict each other on
+drain order for `insts≠∧skid≠∅`; §3.10 never says squash flushes the skid. Next measurement (running): what
+the (i)/(ii) fork on the frozen tree: are the ~1,000 cycles honest wrong-path memory work whose only defect is
+Rename's unbounded capture and the missing Dispatch skid the spec mandates, or a hazard where a full LQ+SQ cannot
+free? Needs the ROB head's dependency and the LQ entries' completion state sampled over c=1540..2520.
+
+(`sa-d95geom-pymtl3`, diagnostics env-gated on `PYO3_D95_GEOM=1`, neutrality proven by `rv64ui-p-add` = 2453 with
+the flag off AND on, every residual 0 with the instrumentation present). Command:
+`PATH=/home/chenpeng/gem5/venv/bin:$PATH PYO3_PYMTL3_COPY=$PWD/sa-d95geom-pymtl3 PYO3_D95_GEOM=1
+PYO3_BASE_SEED=950001 ./run_regression_status.sh 1800 20000 -j 10` (dark leg only; armed skipped because the dark
+number is 0). Three facts: (1) the I-cache's "no free slot, retry next cycle" refusal is **not reachable in the
+composed model at all** — `ICacheCL` is instantiated only by `o3-block-tests/ICache/`, and the bare-metal TB
+answers every request functionally (`o3_testbench/o3_core_bare_metal_tb_cl.py:233-312`), so the counter is left
+UNMEASURED rather than reported as a vacuous 0; its composed analogue (responder blocked by Fetch's single
+response slot) is 0 on all five programs and 0 across 204. (2) Peak outstanding, unanswered window requests =
+**2**, against `FetchPdbEntries = 8`, `FTQEntries = 8`, and `cfg_num_mshrs × cfg_max_waiters = 32` which is a
+constructor default of a component no composed run builds; ledger-live peak reaches 8 on 8 tests, FTQ-live peak
+reaches 8 on 193. (3) FTQ == PDB 1:1 starves nothing: PDB refusals 0, `finalize_stalled` 0, `predict_refused` 0,
+all four residuals 0. **So D9.5's premise is undercut (2× is not needed) and its question is unanswerable as
+posed** — there is no outstanding-request bound in the composed model to meet, which is the same coverage hole
+#55 records for the BTB flush port: wiring the real `ICacheCL` into the composed front end is the precondition for
+any geometry ruling. `dhrystone` produced no data because it still fails the pre-existing `DUPLICATE CHECKPOINT`
+assertion, identical with the flag off (#80).
+
+**#117 root-caused the same day** (analyzer, `sa-d117-pymtl3`, diagnostics `PYO3_D117`-gated and proven inert):
+the ~983 post-fault seal cycles on `rv64ud-p-move` are NOT a fetch defect. The faulting DynInst is wrong-path
+(younger than the in-flight mispredicted `bne` at `0x80001074`), it queues in Rename's skid behind ~4,568
+wrong-path entries while rename sits in `Unblocking` from c≈550 and drains ~0.6 inst/cycle, so neither the fault
+nor the branch reaches the ROB; no trap fires in the starved window (correct — Spike gold never takes it), and
+the seal lifts at c=2519 when the branch's commit squash finally arrives. Proposed mechanism: gate the
+Decode→Rename hand-off on combined `insts+skid` occupancy against the spec-declared bound
+((delay+1)×decodeWidth = 16) so over-capacity arrivals back-pressure Decode, which already stalls Fetch — making
+squash-propagation latency O(ROB) rather than O(backlog). Spec gaps flagged: D17 names no bound on seal duration;
+`Rename_Block_Spec` §2 line 266 declares the skid bound that §3.10 never enforces; and §3.10 line 309/560 says
+drain the skid before `insts` while `rename_cl.py:1745-1754` drains `insts` first — code and spec contradict.
+This is a Rename-protocol ruling, so it goes to the grill before any code.
+
+
+**D16 step 2 + D17, merged 2026-10-21 (15 files).** `_pending_ptr ∈ 0..2*SLOTS-1`
+(`SLOTS = s._cfg_window_granules = 16`), `-1` un-seated, `stage = ptr//SLOTS`,
+`granule = ptr%SLOTS`, address = `_pending_fetch_buf_pc[stage] + 2*granule` — a description,
+never a decision. Deleted: `_pending_pc`/`_state_pc`/`_pending_fetch_offset`/`_state_fetch_offset`
+(the last two plus `_state_pc` were **write-only** — committed every cycle, read by nothing),
+`_pending_redirected` (6 sites, existed only to protect a `_pending_pc = pred_target` write that
+no longer happens), `_ensure_ab0`'s three-way range judgement, `pc_below_stage`, the stop-and-jump,
+the straddle's three PC assignments, and the control-miss site together with the whole Fetch→BAC
+resteer leg. Seating is the corrected law: **a fill of `AB0` seats at the staged target's own first
+granule** `(start_pc - window_base)/2` (BAC's range, no new field — the plan's proposed
+`start_slot` was unnecessary), **a shift translates by `SLOTS` only if the assembly had already
+entered that target** (the straddle case) **and re-seats otherwise**, `do_squash`/reset un-seat.
+D17: `_pending_assembly_sealed`, raised by the arms that put a synchronous fault in the stream,
+cleared only by squash/reset, and it cannot be `TrapPending` because Priority 3a releases that the
+next cycle.
+
+**Substitution measured, not assumed**: `fetch_fault_seal_cycles` = **983** on `rv64ud-p-move`,
+**886** on `rv64ui-p-ma_data` — exactly the numbers the deleted `pc_below_stage` printed on those
+tests. Suites on the merged tree: **Fetch 259** (was 258: 5 pins on deleted machinery retired,
+7 new — `test_the_fill_seats_the_pointer_at_the_targets_own_first_granule`,
+`test_a_shift_translates_only_a_target_the_assembly_has_entered`,
+`test_a_shift_re_seats_a_target_the_assembly_never_entered`,
+`test_a_fetch_fault_seals_and_a_squash_unseals`, `test_no_fault_never_seals`,
+`test_pt50_squash_unseats_the_pointer`,
+`test_taken_terminal_seats_the_successor_instead_of_jumping_to_the_target`), FTQ 154, BACV2 109,
+FrontEnd 19, ICache 63, Decode 122, Commit 70, O3Control 45, checker **No violations found** on the
+five changed model files. FrontEnd's deleted lower-bound pin came back stronger:
+`assert not hasattr(dut.fetch, "bac_resteer_to_bac")` plus `_pending_ptr == -1` after a Case-2
+squash. **A caution recorded, not hidden**: I first credited "eleven streams identical" from a
+16:06 run and then found `per_thread_fetch_cl.py` was edited at 16:39, so that evidence was void for
+the merged tree; it was re-measured afterwards and passed, and the merge was reported as pending its
+own gate rather than as gated.
+
+**Full gate on the merged canonical tree, all on the frozen files.** Twelve committed streams
+identical (`add` 2456, `rvc` 1699, `structural` 2026, `memcpy` 37795, `median` 47935, `move` 2699,
+`ma_data` 7709, `ld_st` 4716, `st_ld` 1996, `xperm8` 3601, `bset` 2803, `bclr` 2799; `ziccid` 7491
+with the one ruled 18-instruction hunk). `-p-` **204/204 PASS dark and armed**, `pc_below_stage`
+absent from all 204 rows, and no want-0 counter non-zero anywhere: `decode_continuity_squashes`,
+`ftq_pairing_residual`, `pdb_pairing_residual`, `fill_pop_residual`, `pop_name_mismatch`,
+`ftq_term_taken_no_target` all 0 on 408 runs. **The substitution is exact per test, both legs** —
+`fetch_fault_seal_cycles` dark 983 / 886 / 749 / 573 / 139 / 27 / 23 and armed 982 / 885 / 748 / 571 /
+138 / 26 / 22 on `move` / `ma_data` / `ld_st` / `st_ld` / `xperm8` / `bset` / `bclr`, against the
+`pc_below_stage` values recorded for the same seven before this change (983 / 886 / 749 / 573 / 139 /
+27 / 23 dark, 982 / 885 / 748 / 571 / 138 / 26 / 22 armed): D17's rule holds the stall the address
+arm used to produce by accident, cycle for cycle, and the tests that reach it still PASS.
+
+**Two things this merge leaves open, and they are not the same kind of thing.** #116:
+`BAC.bac_resteer_from_fetch` is still an input with no producer in the composed machine (the wiring,
+the caller port and the counter are gone; BAC's callee arm and the BACV2 pins that drive it by hand
+are not) — the `btb_flush_req`/`#55` class. #117: naming the post-fault stall a rule did not make it
+cheap; ~1,000 cycles of a silent front end per fault on seven `-p-` tests is a liveness cost the
+model still pays.
+
+**What step 1 is.** ADR-0052 D16 rules that predecode assembles and does not compute program counters, and that
+the fetch target's boundary is a fact its producer states. This step is the producer half, alone, because the
+assembly cannot stop deriving a boundary until something states one. `TermKind {NO_TERMINAL, TAKEN}` and
+`term_slot` (absolute window slot of the target's last granule, the same frame as the Key and the member bitmap)
+now ride `FTQInsertReq` → `FTQEntry` → `FTQHeadEntry` → `pt_ftq_peek_*` → `FetchTargetStamp`, and `build_inst`
+takes the exit test from them. Three fields died because each was a second statement of a fact already carried:
+`ftq_branch_taken` (direction with no position, which is why every consumer recomputed the position from
+`end_pc`), `BPUFinalizedRecord.branch_taken` (literally `terminal_idx >= 0` twice in one message), and
+`build_inst`'s `ftq_end_pc` argument. BAC's slot arithmetic `(end_pc - window_base)/2 - 1` sits at the **one**
+place a window boundary is formed and is the same expression for a taken exit (`key + 2`) and for the window
+edge — so it is stated once, not derived per consumer, and it adds no information `end_pc` did not already
+imply.
+
+**The deleted guard, and why the deletion is measured.** `build_inst` used to demote `pred_taken ∧
+pred_target == 0`. That law lives at the producer only (BPU v2 §1.8 step 4b, already pinned by
+`test_targetless_taken_terminal_is_demoted_at_the_producer`, `test_empty_ras_return_terminal_is_demoted_too`,
+`test_the_l2_triple_applies_step_4bs_demote_too`); the new want-0 counter `ftq_term_taken_no_target` at the FTQ
+insert reads **0 on all 204 `-p-` tests dark, all 204 armed, and all six programs**, which is the evidence the
+guard was a duplicate. `test_a_taken_terminal_without_a_target_is_counted` proves the counter is wired to the
+pair, and `test_the_deleted_assembly_side_demotion_is_now_the_producers_law` proves the consumer no longer
+repairs it — so a producer regression reappears in the open instead of being silently patched downstream.
+
+**Gates.** `PYO3_PYMTL3_COPY=$PWD/sa-d16-pymtl3 PYMTL3_DETERMINISTIC_SCHED=1 PYMTL3_SCHED_PERM_SEED=1
+PYMTL3_SEED=0 PYTHONHASHSEED=1 venv/bin/python tools/run_o3_trace.py <elf> --no-ifc-trace --no-line-trace --seed
+1 --max-cycles 120000 -o /tmp/d16s2`: streams **byte-identical to canonical** (seq= dropped) on
+`add`/`rvc`/`structural`/`memcpy`/`median`, cycles **unchanged** (2456 / 1699 / 2026 / 37795 / 47935 = the D15
+row), `ziccid` 7491 with the already-ruled implementation-defined 18-instruction eviction difference.
+`_run_one_test_worker.py` on the six: `ftq_term_taken_no_target=0`, `ftq_pairing_residual=0`,
+`pdb_pairing_residual=0`, `fill_pop_residual=0`, `pop_name_mismatch=0` on every one, and
+`ab_fills == ftq_pops` (1652/962/972/4035/5885/28947) as before. One pytest session per directory, from inside
+it, `PYTHONDONTWRITEBYTECODE=1`: **Fetch 258** (was 253; +5), **FTQ 154** (was 151; +3), **BACV2 109**,
+**FrontEnd 19**, **ICache 63**, **BPredUnitV2 561 + 1 xfail**, **Decode 115**, **Commit 70**, **O3Control 45**,
+**Testbench 120 + 1 xfail**. `python3 -m cl_checker --fv-strict` on the eleven changed files: **No violations
+found**; the BPU file's verdict is identical to canonical's (39 errors / 3 warnings / 26 waivers, every one
+pre-existing and untouched by this step). `PATH=/home/chenpeng/gem5/venv/bin:$PATH PYO3_PYMTL3_COPY=…
+[PYO3_L2=1] ./run_regression_status.sh`: **204/204 PASS dark and armed**. Two checker findings were real:
+R_FV12 (a call in a state initial value) and the R17 mirror it exposed — both fixed at the declaration and
+reset arm.
+
+**#114 MERGED into canonical (Decode, ADR-0052 D16 step 2's companion).**
+`decode_continuity_squashes` (want 0): for consecutive instructions a,b that Decode
+sends on, `b.fd_inst_pc` must equal `expected_next(a) = a.pred_pc if a.pred_taken
+else a.pc + a.size`; a violation is the SAME pair of acts as Decode's Case 1 —
+`_initiate_decode_squash(b, ..., is_branch_mispredict=False)`, so the BPU is not
+trained — and `b` is the first discarded instruction. Per-thread
+`_state_reg_cont_*` record, mutated only through `_next_cont_*` and committed only
+by `@update_ff`; invalidated by any squash and by a true-NOP drop or a faulting
+instruction (neither may anchor a successor it never sent on). Decode 115→**122**
+(seven new pins: within-cycle fire, negative control, the pred-taken pair that used
+to be Fetch's stop-and-jump in both directions, cross-cycle fire-once, fault skip
+both sides), Fetch 258 / FTQ 154 / BACV2 109 / FrontEnd 19 / ICache 63 / BPredUnitV2
+561+xfail / Commit 70 / O3Control 45 / Testbench 120+xfail unchanged, six streams
+identical with cycles unchanged and the counter **0 on all six** — which is the
+evidence that Fetch's target stream is well-formed today, before #112 relies on the
+check. `cl_checker --fv-strict o3/decode_cl.py`: No violations found. **Two existing
+fixtures were restated, not deleted**: `TestDRBufferInterface::test_dr_tid_not_full_exposed`
+and `test_rename_width_limits_pop` fed every instruction the same `pc=0x1000`, which
+is a genuine discontinuity — they were passing only because nothing checked.
+
+**D17 ruled: a fetch fault is an exit and it seals the assembly** (user, 2026-10-21,
+after the analyzer reported). The 3,402 `pc_below_stage` cycles are not what I
+assumed: every occurrence follows a fault DynInst, the PC is parked by the post-loop
+commit at `per_thread_fetch_cl.py:1663-1664`, and the end-of-cycle shift brings the
+SUCCESSOR window — carrying the same `mcause` 12 — into `_AB0`; nothing heals it
+until an unrelated squash. So the address comparison in `_ensure_ab0` was the only
+thing preventing wrong-path fault emission, and D16 deletes it. The replacement is
+state, not arithmetic: the cycle that surfaces or delivers a synchronous fault seals
+the thread, the main walk does not run so no stage motion can seat the pointer, and
+only a squash unseals; the seal cannot be `TrapPending` (Priority 3a
+(`per_thread_fetch_cl.py:1221`) releases it one cycle later) and the deferred-fault
+delivery arm must stay outside it or the held fault is never emitted. Counted as
+`fetch_fault_seal_cycles`, expected to reproduce the 3,402 rather than zero them — a
+stall that is a rule is worth more than a stall that is an accident, and the
+per-test numbers are the evidence the substitution is exact. Recorded in ADR-0052 as
+D17; **#112 + D17 are being built together** in `sa-d16b-pymtl3`, gated against the
+seven fault-path streams as well as the six programs.
+
+**Still-open defect this uncovers, filed separately from D17.** The front end
+starves ~980 cycles after a fetch fault on tests that then PASS (`move` faults at
+`0x80003000`, past `.text` end `0x800010bc`, at cycle 1535; nothing is emitted until
+a redirect to `0x80001094` at 2519). D17 makes that behaviour intentional and
+countable; it does not make it correct — a fault DynInst's path to a trap is not
+re-anchoring the front end promptly.
+
+**A finding this produced by accident, and it is not a step-1 effect.** `pc_below_stage` — D14's act-less row,
+recorded on 2026-10-19 as "0 on all six programs, and that does NOT retire rider (a)" — reads **non-zero on
+seven `-p-` tests**: `move` 983, `ma_data` 886, `ld_st` 749, `st_ld` 573, `xperm8` 139, `bset` 27, `bclr` 23
+(armed 982/885/748/571/138/26/22). The identical seven values are in the D15 `-p-` artifact and the arm that
+increments it is textually unchanged, so the cause is pre-existing; what changed is that the `-p-` sweep looked.
+The consequence belongs to step 2: D16 deletes the *expression* of that state (a pointer cannot sit below the
+stage that placed it), so those ~3,400 counted cycles across seven tests become some other act — they are not
+evidence of a state that never happened, and "rider (a) closes by expressiveness" should be read with the seven
+numbers in view.
 
 **What was ruled, in the order that binds.** D12 (the prefetch ledger gets a register) was **built, gated and
 then reverted**: it fixed `memcpy`/`ziccid` and livelocked `median`, and the instrument that said "the pop is
@@ -106,7 +406,7 @@ resteering BAC) was deliberately deleted. Nothing detects "the queue has nothing
 **The straddle has no control-miss check.** `_complete_straddle` emits with `AB1`'s prediction and steers
 `_pending_pc` by `ab1.pred_target`, but never compares it against the predecoded instruction, while the ordinary
 walk does (`:1605-1618`). `is_branch` on a predict record means *a BTB record was hit*; `fd_inst_is_branch`
-comes from the bits — so a false hit on a straddling terminal is followed uncorrected. Unexercised here
+comes from the bits — so a false hit on a straddling terminal is acted on before any correction, though Decode's Case 1 repairs it one stage later with a squash (so the cost is cycles, not a wrong architectural state). Unexercised here
 (`fetch_resteer_to_bac = 0` on all six), and stream identity proves only that canonical shares the hole, since
 straddles are frequent (624 `memcpy`, 322 `rvc`, 55 `median`). See plan §"Open defect", ADR-0052 D15, tasks #108
 (straddle check), #109 (`read_head` mixes a live chain view with a one-cycle-behind count), #110

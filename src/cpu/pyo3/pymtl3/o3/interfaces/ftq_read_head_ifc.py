@@ -47,7 +47,8 @@ class FTQHeadEntry:
     end_pc: int = 0  # End PC of the basic block, PCStateWidth=64
     pred_target: int = 0  # Predicted target PC, PCStateWidth=64 (valid when is_branch=1)
     is_branch: bool = False  # v2 delta §1.1: this FT ENDS THE BB
-    branch_taken: bool = False  # Branch predicted taken
+    term_kind: int = 0  # ADR-0052 D16: TermKind -- how this FT ends
+    term_slot: int = -1  # absolute window slot of the terminal granule
     # --- v2 delta (FTQ_Fetch_Decode_CL_v2_Delta_Spec.md §1.1) ---
     # Fetch reads `window_base` to compute `slot = (pc - window_base) >> 1`
     # (ABSOLUTE window slot) and `slots_valid` to test membership there
@@ -98,7 +99,8 @@ class FTQHeadEntry:
             "end_pc": self.end_pc,
             "pred_target": self.pred_target,
             "is_branch": bool(self.is_branch),
-            "branch_taken": bool(self.branch_taken),
+            "term_kind": int(self.term_kind),
+            "term_slot": self.term_slot,
             "window_base": self.window_base & 0xFFFFFFFFFFFFFFFF,
             "slots_valid": self.slots_valid & 0xFFFF,
         }
@@ -111,7 +113,8 @@ class FTQHeadEntry:
             end_pc=d.get("end_pc", 0),
             pred_target=d.get("pred_target", 0),
             is_branch=d.get("is_branch", False),
-            branch_taken=d.get("branch_taken", False),
+            term_kind=d.get("term_kind", 0),
+            term_slot=d.get("term_slot", -1),
             window_base=d.get("window_base", 0),
             slots_valid=d.get("slots_valid", 0),
         )

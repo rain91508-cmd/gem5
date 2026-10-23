@@ -199,6 +199,29 @@ def fault_code_of(f) -> int:
 from enum import IntEnum  # noqa: E402
 
 
+class TermKind(IntEnum):
+    """How a fetch target ENDS -- the one terminal-ness fact the assembly reads.
+
+    ADR-0052 D16: the producer STATES it; the assembly never derives it.  Every
+    fetch target has a terminal POSITION (`term_slot`, the 2-byte granule it ends
+    on, in absolute window slots like `slots_valid`); the kind says whether the
+    prediction sends execution away at that granule or lets the target simply run
+    out.
+
+    `TAKEN` is legal only with a non-zero `pred_target`.  That is not a consumer
+    rule: the producer demotes a target-less taken terminal before it publishes
+    the triple (BPU v2 §1.8 step 4b, counted as `demote_no_target`), so no entry
+    can name a jump with no address, and no assembly stage may re-check it.
+
+    `is_branch` is a DIFFERENT fact -- a BTB record was hit in this window -- and
+    neither implies the other: a window whose members are all not-taken is
+    `is_branch` with `NO_TERMINAL`.
+    """
+
+    NO_TERMINAL = 0  # ends at the window edge; nothing predicted taken
+    TAKEN = 1  # the member at `term_slot` is predicted taken
+
+
 class BranchType(IntEnum):
     NoBranch = 0
     Return = 1

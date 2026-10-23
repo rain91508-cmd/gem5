@@ -23,9 +23,12 @@ and of BAC's own `read_head`, not as anything Fetch stores.
   an unconsumed presentation, and requesting from it — allocate the prefetch entry, raise the I-cache request,
   consume the cursor — happens in one cycle or not at all (ADR-0052 D15).
 - **The assemble stage's FT stamp** (§2.1, §2.6): the `{start_pc, end_pc, bb_idx, window_base, slots_valid,
-  pred_target, is_branch, branch_taken}` created when the target was *requested* and travelling with its bytes
-  into `AB0`/`AB1`. The stamp is what says which fetch target a stage holds, and it is the only head view the
-  walk has: the FT boundary, the exit test, the stop-and-jump and the attribution all read it (Fetch §3.1).
+  pred_target, is_branch, term_kind, term_slot}` created when the target was *requested* and travelling with its
+  bytes into `AB0`/`AB1`. The stamp is what says which fetch target a stage holds, and it is the only head view
+  the walk has: the attribution and the terminal the walk stops at both read it (Fetch §3.1).
+  `term_kind`/`term_slot` are the terminal as BAC stated it (ADR-0052 D16) — the assembly consumes the **position**
+  instead of deriving one from `end_pc`, and it derives no address from it either: where execution continues is
+  the queue's decision, not one the stage makes.
 
 **Why, not what.** The cached head was a copy of a target the queue could destroy. The FTQ's push ran earlier in
 the cycle than Fetch dispatched a squash, so a delivery could name the very head the redirect was killing;
@@ -36,7 +39,8 @@ to hide the disagreement — an in-flight name ban with a two-cycle age, a walk 
 `FtqWait`'s veto of the request port — went with it. See FTQ §8 for the same deletion from the queue's side.
 
 **Consequences for the interface.** There is no `ftq_head_ready` gating signal and no "FTQ empty" status for
-Fetch to park in: a cycle whose `AB0` is empty or does not serve the PC simply writes no status (ADR-0052 D9.4
+Fetch to park in: a cycle whose `AB0` is empty, unstamped, or held under a **fault seal** simply writes no status
+(ADR-0052 D9.4
 ruling (1), D14 rule 1) — the refusal lives at the request port, not in a state. The per-thread tick request
 carries only the **peek** fields (`pt_ftq_peek_*`); the head fields (`pt_ftq_head_valid`,
 `pt_ftq_head_start_pc`, …) are deleted (D13 ruling 1).
@@ -45,14 +49,14 @@ carries only the **peek** fields (`pt_ftq_peek_*`); the head fields (`pt_ftq_hea
 
 | Signal                               | Width              | Description                                                                                                                                     |
 | ------------------------------------ | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pop_head_req_valid`                 | 1                  | Request to free the queue's head position. **Raised by exactly one event: an assemble-stage fill** (§2.6, ADR-0052 D13 ruling 3, D14 rule 3). Consumption, retirement, abandonment, stop-and-jump and resteers raise nothing |
+| `pop_head_req_valid`                 | 1                  | Request to free the queue's head position. **Raised by exactly one event: an assemble-stage fill** (§2.6, ADR-0052 D13 ruling 3, D14 rule 3). Consumption, retirement, abandonment, a pointer that has walked off the assembled stage, and a fault DynInst retired from a stage all raise nothing |
 | `pop_head_req_tid`                   | ThreadIdWidth      | Thread ID                                                                                                                                       |
 | `pop_head_req_end_pc`                | AddrWidth          | **Report only.** The keying boundary of the target the fill claims, compared with the queue head to count `pop_name_mismatch`. It may not choose, refuse or retry an entry — the pop is positional, because a fetch target's endpoints are not identities (a redirect moves `start_pc`, a re-form under a newer prediction moves `end_pc`) |
 | ~~`pop_head_resp_valid`~~            | — | **DELETED (ADR-0052 D13 ruling 5).** See FTQ §1.4: the pop's only failure case read a bit that only the pop's own same-cycle clear could clear, and its response was read by nobody. The pop is unconditional, so a request is the whole conversation |
 | ~~`pop_head_resp_success`~~          | — | **DELETED (ADR-0052 D13 ruling 5)** |
 | ~~`pop_head_resp_fail_reason`~~      | — | **DELETED (ADR-0052 D13 ruling 5)** — its one encoding was "0: `bpu_history_valid` still set", and that field no longer exists (FTQ §3.1) |
 | ~~`ftq_clear_head_history[MaxThreads]`~~ | — | **DELETED (ADR-0052 D13 ruling 5).** It cleared `bb_idx` and `bpu_history_valid` on the head entry before `popHead()`. Neither is clearable now, and the law it protected — never zero `bb_idx`, because a cleared row silently trains row 0 — survives as a prohibition (FTQ §4.5) |
-| ~~`ftq_invalidate[MaxThreads]`~~     | — | **No producer.** The FTQ keeps an `invalidate_ifc` callee (it is the only writer of the `Invalid` status), but nothing in the composed front end asserts it: Fetch's resteer does not carry an "invalidate the FTQ" flag, and a squash reaches the queue through BAC's `ftq_squash` (FTQ §3.4, §5.2 T9) |
+| ~~`ftq_invalidate[MaxThreads]`~~     | — | **No producer.** The FTQ keeps an `invalidate_ifc` callee (it is the only writer of the `Invalid` status), but nothing in the composed front end asserts it: Fetch never carried an "invalidate the FTQ" flag on any request, and since ADR-0052 D16 it carries no resteer request at all (§1.7); a squash reaches the queue through BAC's `ftq_squash` (FTQ §3.4, §5.2 T9) |
 | `ftq_peek_peek[MaxThreads]`          | `FTQHeadEntry` | **The presentation** — the fetch target at the request cursor's seat (FTQ §1.2). It is Fetch's only read of the queue, and it is what the requester stamps its prefetch entry from. Three cursor seat states, one observable: NEVER-SEATED names the head, SEATED names its node, PARKED names nothing (ADR-0052 D13 ruling 2 and its measurement) |
 | `ftq_peek_valid[MaxThreads]`         | MaxThreads         | The presentation names an entry. `0` covers both "queue empty" and "cursor parked on a non-empty queue" — the two are different states and are distinguished inside the storage manager, not by Fetch |
 | ~~`ftq_peek_read_stall[MaxThreads]`~~ | — | **Deleted (ADR-0052 D9.2):** the pop no longer consults the request cursor, so there is no stall to report |
@@ -81,9 +85,9 @@ Per-instruction field bundle. Fields marked with (D) are populated by Decode, no
 | ------------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
 | `fd_inst_seqnum`                     | SeqNumWidth (≥48)      | Global instruction sequence number                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Fetch  |
 | `fd_inst_tid`                        | ThreadIdWidth          | Thread ID                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Fetch  |
-| `fd_inst_pc`                         | AddrWidth              | Instruction PC address                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Fetch  |
-| `fd_inst_pred_pc`                    | AddrWidth              | Predicted next PC                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Fetch  |
-| `fd_inst_pred_taken`                 | 1                      | Branch predicted taken                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Fetch  |
+| `fd_inst_pc`                         | AddrWidth              | Instruction PC address — **a description of the assembly pointer's position** (the staged window's base plus the granule the pointer names, ADR-0052 D16), never stored state and never a decision: nothing in the assembly reads an address to choose where to assemble                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Fetch  |
+| `fd_inst_pred_pc`                    | AddrWidth              | Predicted next PC — the **pair** that steered fetch, written together with `fd_inst_pred_taken` from the staged target's stated terminal: the target's predicted target where that terminal is `TAKEN` on this instruction, the sequential fall-through everywhere else (§3.5, ADR-0052 D16)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Fetch  |
+| `fd_inst_pred_taken`                 | 1                      | Branch predicted taken. **Exit-scoped**: true only on the instruction the target's terminal lands on (key slot `>= term_slot`), so a non-exit instruction inside a taken target never inherits the prediction (§3.5, delta §2.1)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Fetch  |
 | `fd_inst_fault`                      | FaultWidth (8–16)      | Fault encountered during fetch/translation (`NoFault` for normal)                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Fetch  |
 | `fd_inst_bb_idx`                     | log2(ftq_entries) bits | The BB row the instruction is attributed to — carried on every DynInst so Decode can forward the anchor to BAC (`dec_bpu_bb_idx`) and the ROB can carry it to Commit for the `bc_commit_bb_idx` BTB-training walk. **Populated by `build_inst` from the assemble stage's FT stamp**, i.e. the row of the generation that was *requested* (ADR-0052 D13 ruling 4), not from a copy of the queue's head (deleted, §1.1) and not inherited from an earlier branch (deleted, delta §1.2: every FT carries the index the BPU returned for it). One consequence is accepted rather than discovered: when BAC re-forms the same range under a fresh row, Fetch assembles it with the row of the generation that got requested and does not notice. For the straddle the row comes from the **successor's** stage stamp, which is sound because a target cannot be re-formed before its predecessor is released (§3.3, FTQ §1.2). **2026-08-16 (rv64vv arc):** this field was previously undocumented (a spec gap — Decode §3.3 used `inst.bb_idx` but the Fetch carrier was missing). | Fetch  |
 | `fd_inst_size`                       | InstSizeWidth (8)      | Instruction byte size                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Fetch  |
@@ -151,26 +155,38 @@ Valid/Ready handshake:
 >
 > **Update (ADR o3_core 0003, 2026-07-23):** The "handled internally by the I-cache" wording above is stale. ITLB translation is now handled by the **external memory system** (pyo3_cpu_cl.py), not an I-Cache sub-component — FrontendCL does not instantiate ICacheCL. Fetch's `icache_req` (carrying the VA) is aliased directly to O3CoreCL's external I-side interface. The signal names (`icache_req`, `icache_resp`) and `icache_resp_fault` fault-reporting mechanism remain correct per ADR o3_core 0002 and are unchanged; only the *who handles translation* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
 
-### 1.7 Fetch → BAC: `bac_resteer` (Registered, 1-cycle)
+### 1.7 Fetch → BAC resteer — DELETED (ADR-0052 D16, 2026-10-21)
 
-Redirects BAC to a new PC on misprediction or FTQ mismatch. Also invalidates the FTQ. Uses acknowledgment to prevent multiple outstanding resteers per thread.
+**What was removed.** The whole Fetch→BAC correction leg: Fetch's request bundle
+(`bac_resteer_req_valid`/`_pc`/`_tid`/`_bb_idx`), the caller port that fired it, the per-thread response fields that
+carried it up from the assembly, the dispatch arm that turned a response into a BAC request, and the counter that
+counted it. Fetch now sends BAC nothing.
 
-| Signal                           | Width         | Description             |
-| -------------------------------- | ------------- | ----------------------- |
-| `bac_resteer_req_valid`          | 1             | Resteer request valid   |
-| `bac_resteer_req_pc`             | PCStateWidth  | New PC to redirect to   |
-| `bac_resteer_req_tid`            | ThreadIdWidth | Thread being resteered  |
-| `bac_resteer_req_invalidate_ftq` | 1             | Also invalidate the FTQ |
+**What replaced it.** Ownership of every front-end correction moved to the stages that can *name a causing
+instruction*: a control miss (a predicted-taken exit whose instruction is not a control) is Decode's Case 1 alone, a
+target disagreement is Decode's Case 2, a discontinuity in the assembled stream is Decode's stream-continuity check,
+and a retired mispredict or trap is Commit's squash. Each of those already reaches BAC through its own path, so the
+deleted leg was a second owner of one repair — and it was the weaker owner, because the assembly had no full decode
+and could only ever act on a pre-decode fact (ADR-0052 D16). The cost of the transfer is stated rather than assumed:
+where the leg once stopped a wrong path before it was fetched, the same event now costs a decode squash and the
+younger work it discards. That cost is **unmeasured**, not saved — the leg's counter read 0 on every workload, so no
+figure exists either way.
 
-Fetch tracks `resteering[tid]` flag: set on `bac_resteer_req_valid`, cleared on `bac_resteer_ack`. While set, no new resteer for same thread.
+**What #116 finished.** The leg's other half — BAC's resteer *input*, its resteer buffer,
+the tick leg that consumed it, and the acknowledgment it answered — was deleted on
+2026-10-22. An input whose only producer has been removed is not a dormant protocol; it is
+a surface that reads like one, and its own suite keeps it green while pinning an interface
+instead of a behaviour. Nothing in either block mentions the leg as live any more
+(BAC v2 §1.4).
 
-### 1.8 Fetch ← BAC: `bac_resteer_ack` (CalleeIfcCL)
+### 1.8 Fetch ← BAC: `bac_resteer_ack` — DELETED (ADR-0052 D16 #116, 2026-10-22)
 
-BAC provides a single-cycle registered pulse acknowledgment. FetchCL buffers it via `bac_resteer_from_bac` CalleeIfcCL into `_bac_resteer_ack_buf[tid]`.
-
-| Signal            | Width | Description                                                   |
-| ----------------- | ----- | ------------------------------------------------------------- |
-| `bac_resteer_ack` | 1     | Single-cycle registered pulse: BAC has processed the redirect |
+BAC used to answer a resteer request with a single-cycle registered pulse, which FetchCL
+buffered into a per-thread ack buffer. After §1.7 raised no request, the pulse could not
+arrive, nothing consumed the buffer, and the outstanding-resteer flag it gated was
+already stuck false. #116 removed the port, the buffer, the flag and the response field
+that carried them, together with the message module that held the request and the
+acknowledgment's structures.
 
 ### 1.10 Backward Bus Signals Consumed by Fetch
 
@@ -224,25 +240,27 @@ Internal Frontend signals for early mispredict from Decode. These are NOT on the
 | Variable                    | Type                     | Description                                                                                                                                                   |
 | --------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `fetchStatus[tid]`          | 4-bit enum               | FSM state (see Section 6 — `FtqWait` is deleted, so the state count is not the v1 nine)                                                                        |
-| `pc[tid]`                   | PCStateWidth             | The per-thread **assembly PC**. It is the arbiter of what is assembled and of which slot is useful next cycle (§3.1, ADR-0052 D14 rule 4) — not a pointer into a buffer |
-| `fetchOffset[tid]`          | AddrWidth                | Byte offset of `pc[tid]` within the slot being assembled (persistent across cycles)                                                                            |
+| **Assembly pointer**            | granule index over the two stages | **The position assembly is filling next, expressed inside the two assemble stages and nowhere else** (ADR-0052 D16; CONTEXT.md **Assembly pointer**). It names a stage and a granule of that stage, and it is the arbiter of what is assembled next: it advances by the width of the instruction just assembled, it is **seated** at a target's own first granule by every act that makes a new target the `AB0` content (a fill, or a shift of a target the assembly had not entered), **translated** by one stage by a shift of a target it HAD entered (the straddle, whose tail was the look-ahead's first granule) so the straddled instruction is emitted exactly once, and **un-seated** by a squash. An address is never this state: what the walk sits on is a position, and an instruction's address is a *description* of it. A target may begin mid-window — a taken exit's successor starts wherever the target landed — so seating is the target's first granule, not granule 0 |
+| ~~`pc[tid]`~~                  | —                        | **DELETED (ADR-0052 D16, 2026-10-21).** The per-thread assembly PC. It was D14 rule 4's arbiter stated as an address, and an address in the assembly is always a decision waiting to be made: the PC-valued assignments that read a range and the PC-valued assignments that jumped were the same defect. The **Assembly pointer** above is the arbiter D14 rule 4 asked for, expressed in the unit the stages actually have |
+| ~~`fetchOffset[tid]`~~         | —                        | **DELETED with the assembly PC (ADR-0052 D16).** A second stored position that had to be kept in step with the first. The offset into the assembled stage is now read off the pointer (granule × granule width) and reported to the tick response as a computed view |
 | `AB0` / `AB1` (`fetchBuf[2]`) | window bytes × 2       | **The two assemble stages, with FIXED roles** (ADR-0052 D14 rule 1, D3): `AB0` always holds the older bytes — the fetch target being assembled — and `AB1` always holds the successor whose first granule completes a straddle. Each holds one target's bytes, one window's worth (`FT_SIZE`), and that target's **FT stamp** |
 | `fetchBufPC[2]`             | AddrWidth × 2            | The window each stage's bytes were fetched for (`align_down(start_pc, FT_SIZE)`)                                                                                |
 | `fetchBufValid[2]`          | 2                        | The slot's **stored state: `E` or `V` only**. `E` holds no valid information; a `V` slot holds a fetch target. `C` — "this valid slot's target was used by the assembly in THIS cycle" — is a *combinational* condition, cleared at the top of every tick and never registered (ADR-0052 D14 rule 1) |
-| `abUsed[2]`                 | 2                        | The `C` flags above. `E\|V → V` on a fill; `V → E` when the slot is `C` and no fill lands in it. **Abandonment counts as used**: a resteer, a taken-exit redirect, a pass-over of a range the PC has left, or a retired fault all set `C`. Only `do_squash` forces a slot to `E` directly (D14 rule 2) |
+| `abUsed[2]`                 | 2                        | The `C` flags above. `E\|V → V` on a fill; `V → E` when the slot is `C` and no fill lands in it. **Abandonment counts as used**: reaching the target's stated terminal, a pointer that has walked off the assembled stage (the window edge), a look-ahead whose whole target the straddle spent, or a retired fault all set `C`. Only `do_squash` forces a slot to `E` directly (D14 rule 2) |
 | ~~`fetchBufActive[tid]`~~   | —                        | **DELETED (ADR-0052 D14 rule 1).** The rotating "which stage is active" index. The roles are the stages, so there is no index to keep in step with anything; say `AB0`, not "the active slot" |
 | ~~`fetchBufMerge[tid]`~~    | —                        | **DELETED (ADR-0052 C1/D9.4).** The merge register that stitched an instruction spanning a **cache-line** boundary. A line is not a front-end granularity (§1.5, ADR-0052 D7), and the crossing case that actually happens — an instruction spanning a **fetch-target** boundary — is the straddle, assembled from `AB1` in the predecessor's cycle (§3.3) |
 | ~~`fetchBufMergeValid[tid]`~~, ~~`fetchBufMergeLen[tid]`~~ | — | **DELETED with the merge register** (`_pending_fetch_buf_merge{,_valid,_len}`, `_prepare_merge` and the `remaining == 0` boundary rotation). ADR-0052 C1 deletes them rather than proving them unreachable |
 | ~~FT carry (`_hold_ft_carry` / `_carry_due` / `_complete_ft_carry`)~~ | — | **DELETED (ADR-0052 D9.4; CONTEXT.md, "FT carry").** The two-byte residue plus its latch/complete/drop cycle. It was a third place bytes lived; `AB0`/`AB1` hold everything the walk reads, and a straddle completes from `AB1` in the predecessor's cycle |
 | `macroop[tid]`              | MacroopIdWidth           | Current macro-op being expanded (0 if none)                                                                                                                   |
 | `delayedCommit[tid]`        | 1                        | Prevents interrupt handling during micro-op sequences                                                                                                         |
-| `resteering[tid]`           | 1                        | Outstanding `bac_resteer` awaiting acknowledgment                                                                                                             |
+| **Fault seal**                | 1 per thread             | **A synchronous fetch fault is an exit, and the cycle that surfaces or delivers one seals the thread** (ADR-0052 D17; CONTEXT.md **Fault seal**). While sealed the assembly does not run, so no stage motion can seat the **Assembly pointer** — which is the point: the target that shifts in behind a fault is a window the execution stream can no longer reach, and it often carries the same fault. Only a squash un-seals. A seal is NOT the `TrapPending` status: that status is released by the very next cycle's priority chain (§3.8), so it could not hold the assembly still across the wait. The delivery of a held (deferred) fault is not blocked by the seal, or the fault it is waiting for would never arrive. Counted as `fetch_fault_seal_cycles`, which is **not a want-0 number**: it replaces a stall that used to be an accident of comparing an address against a staged range |
+| ~~`resteering[tid]`~~       | —                        | **DELETED (ADR-0052 D16 #116).** "Outstanding resteer awaiting acknowledgment." Nothing had set it since §1.7 removed the request, so the request veto that read it (§3.10) never fired — a guard that cannot fire is not a safeguard, it is a claim about a protocol that no longer exists. The veto went with the flag |
 | `fault_pending_valid[tid]`  | 1                        | Deferred translation fault waiting                                                                                                                            |
 | `fault_pending_data[tid]`   | FaultDataWidth           | Fault and request data for deferred injection                                                                                                                 |
 | `stalls[tid].decode`        | 1                        | Decode backpressure active                                                                                                                                    |
 | `stalls[tid].drain`         | 1                        | Drain stall active                                                                                                                                            |
 | `issuePipelinedIfetch[tid]` | 1                        | Pipelined I-cache prefetch requested this cycle                                                                                                               |
-| `_bac_resteer_ack_buf[tid]` | 1                        | Buffered BAC resteer acknowledgment (set by `bac_resteer_from_bac` CalleeIfcCL)                                                                               |
+| ~~`_bac_resteer_ack_buf[tid]`~~ | —                    | **DELETED (ADR-0052 D16 #116)** with the port of §1.8: a buffer for an acknowledgment that no longer has a request to answer |
 
 **No cached FTQ head appears in this table** — that is the point (§1.1, ADR-0052 D13 ruling 1). The only thing
 in Fetch that says "the fetch target now" is the stamp latched off `AB0` when the walk settles a slot, and it is
@@ -283,7 +301,7 @@ Shared DynInst FIFO pool with per-thread linked lists (same StorageManager desig
 
 ### 2.5 Decoder Interface
 
-Pre-decoder for instruction size and type extraction. For RISC-V, supports both 32-bit (base) and 16-bit (compressed RVC) instructions. Fetch needs instruction size to advance PC and instruction type (branch/call/return) to resteer or update BAC.
+Pre-decoder for instruction size and type extraction. For RISC-V, supports both 32-bit (base) and 16-bit (compressed RVC) instructions. Fetch needs the instruction size to advance the **assembly pointer**; the instruction type (branch/call/return) is a fact it records on the DynInst for Decode and the BPU to act on — the pre-decoder does not act on it (ADR-0052 D16).
 
 | Signal            | Direction | Width                | Description                                            |
 | ----------------- | --------- | -------------------- | ------------------------------------------------------ |
@@ -475,7 +493,8 @@ fill is a stage's only writer.
 > response never arrives, the free list stays empty, fetch livelocks).
 
 ```
-onSquashOrResteer(tid, new_pc):
+onSquash(tid):                            // was `onSquashOrResteer`; a resteer cannot
+                                          // raise this and is deleted (§1.7, #116)
     // Mark the live chain's entries Discarded, start a FRESH chain.
     // Outstanding transactions cannot be cancelled, so each discarded entry
     // frees on its own response and delivers nothing.
@@ -500,31 +519,45 @@ onSquashOrResteer(tid, new_pc):
 
 **The stage law (what a walk may assemble from):**
 
-- The walk starts every cycle at **`AB0`** — always the older bytes — and continues into `AB1`; the per-thread
-  **assembly PC** decides what is next, advancing by the execution model of the instructions actually assembled
-  (ADR-0052 D14 rule 4). There is no rotating "active" index and no adjacency test to consult.
-- `AB0` is usable when it is `V` and its stamp's **range** covers the PC (`start_pc <= pc < end_pc`). Nothing
-  else. The gate that used to sit here — "the stage's stamp must **name** the queue head (by `end_pc`)"
-  (`_stage_names_head`) — is **deleted** (ADR-0052 D13 ruling 1): there is no head copy to name, and requiring
-  one is what deadlocked `median` and `memcpy` while it existed.
+- The walk starts every cycle at **`AB0`** — always the older bytes — and continues into `AB1`; the **Assembly
+  pointer** decides what is next, advancing by the width of the instruction actually assembled (ADR-0052 D14 rule 4,
+  restated as a position by D16). There is no rotating "active" index, no adjacency test to consult, and no address
+  anywhere in the assembly that a decision is made with.
+- `AB0` is usable when it is `V`, carries a stamp, and the thread is not under a **fault seal**. Nothing else — and
+  deliberately no range test. The gate that used to sit here, "the stage's stamp must **name** the queue head (by
+  `end_pc`)", is **deleted** (ADR-0052 D13 ruling 1): there is no head copy to name, and requiring one is what
+  deadlocked `median` and `memcpy` while it existed. The three-way judgement that replaced it — accept the staged
+  target, abandon it forward, or stall because the position had not reached it — is deleted too, because all three
+  asked an address where the assembly sits (ADR-0052 D16). Whether the staged targets *form a legal stream* is
+  Decode's question, not the assembly's (delta §3, D16 half (ii)).
+- **Seating is how a position comes into being** (ADR-0052 D16). Every act that makes a new target the `AB0` content
+  seats the pointer at that target's own first granule: a **Fill**, or a shift of a target the assembly had not
+  entered. A shift of a target the assembly HAD entered — the straddle, whose tail was the look-ahead's first
+  granule — **translates** the pointer by one stage instead, preserving the position, so the straddled instruction is
+  emitted exactly once and its successor resumes one granule in. A target may begin mid-window, because a taken
+  exit's successor starts wherever the target landed, so seating is the target's first granule and not granule 0. A
+  squash un-seats, and a **fault seal** refuses the walk that would consume the seat (§3.9).
 - A slot that is `E` is a **STALL**, not a bypass: the cycle ends without writing a status, and the fill that
   could end the stall happens at the end of the same cycle in the two-slot protocol (§2.6). No third state, no
   carried bytes around it (D14 rule 1).
-- A PC **past** the staged target's `end_pc` is a pass-over of a range the PC has left, so the slot is marked
-  **used** (`C`) and the cycle's fill may replace it. A PC **below** `start_pc` has not left the range, it has
-  not reached it: the slot keeps its target, nothing pops, and the cycle stalls (`pc_below_stage` counts this
-  row; it reads **0 on all six programs**, which retires it as a live state — ADR-0052 D15's pairing law).
+- A pointer that has walked **off** the assembled stage — past the target's stated terminal, or past the window's last
+  granule — is a pass-over, so the slot is marked **used** (`C`) and the cycle's fill may replace it (D14 rule 2).
+  The row that used to sit beside this one, "the position has not REACHED the staged range", is **deleted with the
+  address that expressed it** (ADR-0052 D16): a position inside a stage cannot be below that stage, so the state is
+  no longer statable rather than merely unobserved. What the arm was accidentally doing — holding the assembly still
+  behind a fetch fault — is now a rule with its own name and its own count, the **fault seal** (§3.9, D17).
 - **Bytes reach a stage by one route only**: the fill of the ledger's FIFO head, and only when that head has its
   data (`DataValid`). A response that is not the head's marks its own entry and touches no stage.
 - **The fill is the front end's only pop.** Freeing the ledger entry and releasing the queue's head position are
   one act, in one cycle, for whichever slot the target went into — `AB0` or the look-ahead `AB1` both pop
   (ADR-0052 D13 ruling 3, D14 rule 3). The `end_pc` carried with the pop is a report, never a selector.
-- Consumption never touches the queue: retiring a target, a stop-and-jump at a taken exit, a control-miss resteer
-  and an abandonment are all `C`, nothing more. That is why an entry that can never be filled can never be freed
-  either — D13's `memcpy` freeze — and why D14 rule 2 counts abandonment as *used*.
-- A thread has "enough data" when its `AB0` is `V` and covers the PC with at least `minInstSize` bytes remaining
-  in the window (`minInstSize = 2` if `misa.C` else 4, §2.5). Whether the *successor's* bytes are in hand is a
-  question the straddle asks, not the walk (§3.3).
+- Consumption never touches the queue: retiring a target at its stated terminal, walking off the assembled stage,
+  the straddle spending a look-ahead's whole target, and a retired fault are all `C`, nothing more. That is why an
+  entry that can never be filled can never be freed either — D13's `memcpy` freeze — and why D14 rule 2 counts
+  abandonment as *used*.
+- A thread has "enough data" when its `AB0` is `V`, carries a stamp, is unsealed, and leaves at least `minInstSize`
+  bytes of the window from the granule the pointer names (`minInstSize = 2` if `misa.C` else 4, §2.5). Whether the
+  *successor's* bytes are in hand is a question the straddle asks, not the walk (§3.3).
 
 **Buffer sizing:**
 
@@ -543,17 +576,21 @@ onSquashOrResteer(tid, new_pc):
 
 ### 3.1 The Fetch Target the Walk Assembles (was "FTQ consumption")
 
-**Description:** Establish which fetch target this cycle assembles from, and where in it the PC stands. There is
-**no FTQ consumption** here any more and no head to gate on: the fetch target is the one the staged `AB0` was
-*requested* for, read from that slot's own stamp (ADR-0052 D13 ruling 1, D14 rule 4).
+**Description:** Establish which fetch target this cycle assembles from, and whether the assembly may run at all.
+There is **no FTQ consumption** here any more and no head to gate on: the fetch target is the one the staged `AB0`
+was *requested* for, read from that slot's own stamp (ADR-0052 D13 ruling 1, D14 rule 4). And there is no question
+"does the PC reach this target?" any more either: since ADR-0052 D16 the assembly's position is the **Assembly
+pointer**, which is seated by the stage motion that changes `AB0`'s identity, so the predicate here answers only
+"is there anything to assemble" — a valid, stamped, unsealed `AB0`.
 
 **Trigger:** `fetchStatus[tid] == Running || IcacheAccessComplete`. There is no `ftq_head_ready` precondition —
 that signal gated a head copy Fetch no longer holds (§1.1).
 
-**Input data:** `AB0`'s bytes, window and **FT stamp**; the per-thread assembly PC.
+**Input data:** `AB0`'s bytes, window and **FT stamp**; the **Assembly pointer**; the thread's **fault seal**.
 
 **Output data:** the latched FT view the rest of the cycle reads — `start_pc`, `end_pc`, `bb_idx`, `window_base`,
-`slots_valid`, `pred_target`, `is_branch`, `branch_taken` — and the byte offset into the slot.
+`slots_valid`, `pred_target`, `is_branch`, `term_kind`, `term_slot` — and, if the pointer was un-seated, the pointer
+seated on the staged target's own first granule.
 
 **Pseudo code:**
 
@@ -563,34 +600,41 @@ ensureAb0(tid):                              // a PURE PREDICATE — it fills no
         status = TrapPending; return false
     if not AB0 valid:            return false        // `E`: a STALL. No status is written;
                                                      // the fill at the end of THIS cycle
-                                                     // (`_service_stages`) is what can change it
+                                                     // (§2.6) is what can change it
     if AB0.stamp == None:        return false        // cannot be produced by the machine
-    if AB0.stamp.start_pc <= pc < AB0.stamp.end_pc:
-        latch AB0's stamp as this cycle's FT view    // the ONLY head view Fetch has
-        fetchOffset = pc - AB0.window
-        return true
-    if pc >= AB0.stamp.end_pc:
-        mark AB0 used (C)                            // D14 rule 2: the pass-over of a range
-                                                     // the PC has left is an ABANDONMENT, and
-                                                     // only a fill can move it on
-    else:
-        pc_below_stage++                             // the PC has not REACHED the range: keep V,
-                                                     // pop nothing, stall
-    return false
+    if the thread is under a fault seal:             // ADR-0052 D17
+        fetch_fault_seal_cycles++                    // a valid, stamped stage that the
+        return false                                 // assembly may not run on: a STALL
+                                                     // the squash un-seals, never a fill
+    if assembly pointer is un-seated:                // a squash, a reset, or a stage that
+        seat it at AB0.stamp's own first granule     // was staged without a fill seats it
+                                                     // here — the same law the fill applies
+    latch AB0's stamp as this cycle's FT view        // the ONLY head view Fetch has
+    return true
 ```
 
-**The three things this replaced, and why each is gone:**
+There is **no range test in this predicate**, and that is the point (ADR-0052 D16). The form it used to take —
+`start_pc <= pc < end_pc`, with an accept branch, an abandon-forward branch and a stall-below branch — is deleted,
+because it made an address the judge of where the assembly sits. Where the old law re-derived a boundary from
+`end_pc`, the walk now reads the terminal the producer **stated** (§3.3).
+
+**The things this replaced, and why each is gone:**
 
 | Deleted | Why |
 |---|---|
 | Reading a **cached FTQ head** to learn `end_pc`/`pred_target`/`bb_idx` | The copy could name a target the queue had destroyed (ADR-0052 D11/D12/D13 ruling 1). The stage's stamp says the same thing and cannot be stale, because it was created for the bytes it travels with |
 | The gate "a stage is usable only if its stamp **names the queue head** (by `end_pc`)" (D9.3c law 1) | It was an identity test against a copy. With no copy there is nothing to disagree with, and requiring the match is what deadlocked `median` (157/661 name mismatches) and `memcpy` (D13 ruling 1, CONTEXT.md **Assemble stage**) |
 | Parking the thread in **`FtqWait`** when it could not proceed | ADR-0052 D9.4 ruling (1): a cycle that cannot proceed writes **no status**. The state's only load-bearing function was to veto the request port, and a thread-wide veto closed the port on the one cycle the prefetch had, at one FT consumed and one request slot per cycle. The refusal now lives at the port (§3.10), and under D15 even that disappears |
+| The three-way range judgement on the staged target — accept / abandon forward / **stall below** | All three read an address to decide where the assembly sits, which is exactly what a predecode stage may not do (ADR-0052 D16). The accept branch is replaced by **seating**, the abandon-forward branch by the pointer walking off the stage, and the stall-below row by expressiveness: a position inside a stage is never below it. The stall the arm was accidentally producing behind a fetch fault is now the **fault seal**, stated as a rule and counted (§3.9, D17) |
 
-**The FT boundary the walk obeys** (unchanged in law, restated without a head): assembly stops at the staged
-target's exclusive `end_pc`; the walk never emits an instruction whose PC is past it, so the fetch queue can only
-ever hold in-range instructions and a taken redirect never carries stale wrong-path bytes. At the boundary the
-uniform **stop-and-jump** applies the FT's own terminal (§3.3).
+**The FT boundary the walk obeys** (restated without an address, per ADR-0052 D16): assembly stops at the staged
+target's **terminal** — the position its producer stated (`term_slot`), read in the same absolute window frame as
+the key and the member bitmap. The walk never emits an instruction whose position is past it, so the fetch queue can
+only ever hold in-range instructions. **There is no stop-and-jump.** A fetch target's terminal says the target is
+*finished*; it does not say where execution goes next, and the next target in the queue IS the path the predictor
+chose, because BAC moved its own front when it predicted taken (§3.3). Retired with it is every row of the form
+"`pred_target != 0` ⇒ redirect at the target's edge": `pred_target` is DynInst data that Decode judges, never a
+Fetch decision variable.
 
 ### 3.2 I-Cache Access
 
@@ -652,20 +696,22 @@ at its boundary. If a thread has no usable stage, the cycle ends without a statu
 this side (§2.6, §3.1); the thread-selection layer (§3.11) simply finds it not producing.
 
 **Trigger:** `fetchStatus[tid] == Running` (or `IcacheAccessComplete`, which resolves to `Running` at the top of
-the loop) **and** `AB0` is `V` with a stamp whose range covers the assembly PC (§3.1).
+the loop) **and** `AB0` is `V` with a stamp, under no **fault seal** (§3.1). No range test, and no jump.
 
-**Input data:** `AB0`'s bytes at `fetchOffset`, its FT stamp; `AB1`'s bytes and stamp **only** for the straddle
-(below). There is no merge register and no shadow buffer to consult.
+**Input data:** `AB0`'s bytes at the granule the **Assembly pointer** names, its FT stamp; `AB1`'s bytes and stamp
+**only** for the straddle (below). There is no merge register and no shadow buffer to consult.
 
-**Output data:** DynInst entries pushed to `fetchQueue`.
+**Output data:** DynInst entries pushed to `fetchQueue`, each carrying an address that is a *description* of the
+position it was assembled at.
 
-**"Enough data" check (per thread), restated without the merge register:**
+**"Enough data" check (per thread), restated for the pointer law:**
 
 ```
 hasEnoughData(tid):
     if !AB0 valid: return False                     // `E` — a STALL, not a partial-line condition
-    if !AB0.stamp covers pc: return False           // §3.1 decides stall vs abandonment
-    remaining = FT_SIZE - (pc - AB0.window)
+    if AB0.stamp == None: return False              // cannot be produced by the machine
+    if the thread is under a fault seal: return False   // §3.1, ADR-0052 D17
+    remaining = FT_SIZE - (granule the pointer names * granule width)
     if remaining >= minInstSize: return True
     return False                                    // no merge register to fall back on:
                                                    // the instruction the old code would have
@@ -683,29 +729,42 @@ rather than proving them unreachable:
 
 **The straddle — completed from `AB1`, in the predecessor's cycle:**
 
-An instruction whose *key* (`pc + inst_size − 2`, the last-2-byte address, BAC §0.2(1)) is the staged target's
-exclusive `end_pc` is a 4-byte instruction starting at `end_pc − 2`. Its tail, its BTB record, its BB row and its
-prediction all belong to the **successor**, so it is emitted with the **successor's** facts — taken from `AB1`'s
-stamp, which is the one place a stage's own row is authoritative, because a queued target cannot be re-formed
-before its predecessor is released (ADR-0052 D4, D11's closing note, D13 ruling 4's exception).
+An instruction whose *key* (the last-2-byte address, BAC §0.2(1)) is the granule its own target does not claim — the
+target's **terminal slot** — is a 4-byte instruction whose head is the assembled stage's last granule. Its tail, its
+BTB record, its BB row and its prediction all belong to the **successor**, so it is emitted with the **successor's**
+facts — taken from `AB1`'s stamp, which is the one place a stage's own row is authoritative, because a queued target
+cannot be re-formed before its predecessor is released (ADR-0052 D4, D11's closing note, D13 ruling 4's exception).
+The trigger is **positional**, `granule == term_slot`, not `pc + 2 == end_pc` (ADR-0052 D16): for a terminal-less
+target, whose terminal slot IS the window's last granule, the two forms say the same thing; for a taken exit the
+walk never tests past the terminal, and the positional form additionally refuses a hand-made mid-window overrun.
 
 ```
-if inst_size == 4 and pc + 2 == ft.end_pc:
+if inst_size == 4 and granule == AB0.stamp.term_slot:
     if no room in the budget or the fetchQueue:
         break                       // emit NO half instruction, release nothing; the boundary
                                     // is re-reached next cycle with the predecessor still in place
-    if not (AB1 valid and AB1.stamp.start_pc == pc + 2 and AB1.window == pc + 2):
+    if not (AB1 valid and AB1's first granule IS this instruction's key
+            and AB1's window is the frame that numbers it):
         straddle_waited++           // a WAIT, never a guess and never a mis-attribution
         break
-    emit buildInst(pc, pc+4, machInst = AB0.low_halfword : AB1.granule0,
+    emit buildInst(head halfword : AB1's granule 0,
                    attribution = AB1's stamp, fault = AB1's fault)
-    // D14 rule 4: the assembly PC is the arbiter. If this emission SPENT the
-    // look-ahead's whole target (next_pc >= AB1.end_pc), the straddle applies that
-    // target's OWN terminal — jump to its pred_target if taken, else to its end_pc.
-    // The ordinary walk's stop-and-jump, which the straddle used to bypass by owning
-    // the PC as start+2, and which then made the claim untouchable forever (D14).
+    // ADR-0052 D16, the seating law: the emission has now ENTERED the look-ahead, and the
+    // pointer seats on the successor's SECOND granule, because its first was spent as this
+    // instruction's tail. The shift at the end of this cycle TRANSLATES that position by one
+    // stage (it becomes `AB0`'s second granule) instead of re-seating it, which is what makes
+    // the straddled instruction emit exactly once.
+    // There is no jump here. This emission used to apply the look-ahead's OWN terminal —
+    // if it spent the whole look-ahead, jump to its pred_target, else to its end_pc — which
+    // was the same stop-and-jump the ordinary walk has at its own target edge, reached by a
+    // second route and with an address the assembly had chosen for itself (D16). If the
+    // emission spent the look-ahead's target, the look-ahead is simply finished-with: it is
+    // marked used, it cannot be shifted, and the cycle's FILL of `AB0` seats the pointer on
+    // the next presented target — which IS the predicted path, because BAC moved its own
+    // front when it predicted taken.
     mark AB0 used
-    if spent: mark AB1 used
+    if spent the look-ahead's whole target (AB1.stamp.term_slot == its first granule):
+        mark AB1 used
     break
 ```
 
@@ -717,31 +776,33 @@ if inst_size == 4 and pc + 2 == ft.end_pc:
 | `fetchQueue[tid].size >= fetchQueueSize`                               | `fq_full_stall`                         |
 | `predictedBranch`                                                      | `branch_stall`                          |
 | `quiesce`                                                              | `quiesce_stall`                         |
-| Byte offset past the staged window (the pass-over of a range the PC left) | `buf_exhausted` — marks the slot **used**, never empty (§2.6) |
+| The pointer has walked off the assembled stage, or past its stated terminal | `buf_exhausted` / `target_done` — the slot is marked **used**, never empty (§2.6). This is one test in the code, not two: leaving the stage the pointer named *is* the window edge, and passing the producer's `term_slot` *is* the target's end |
 | `AB0` is `E` (no valid information in the slot)                          | `buf_miss` — the cycle writes **no status** (§3.1); there is no `FtqWait` to enter. The stall ends at the cycle's **fill**, never by a walk-side bypass (D14 rule 1) |
-| The PC is FORWARD of the staged target (`pc >= AB0.end_pc`)                | `abandon` — a pass-over of a range the PC has left: the slot is marked **used** (`C`), so the end-of-cycle protocol may replace or drain it (D14 rule 2). It raises no pop: the claim left the queue at the fill |
-| The PC is BELOW the staged target (`pc < AB0.start_pc`)                    | `pc_below` — **the row with no act.** Neither `E` nor used, so no fill condition fires and the slots keep their targets: the cycle stalls and writes no status. Counted as `pc_below_stage`; **open (task: D14's owed rider)** — nothing in the front end detects "the queue has nothing at or ahead of the PC", so escape depends on a squash arriving, which forces both slots `E`. Measured 0 on six programs, but reachable on demand when the backward bus is not driven |
+| The thread is under a **fault seal**                                     | `fetch_fault_seal_cycles` — the assembly does not run, so the walk can never put a seat to work on a stale successor (ADR-0052 D17, §3.9). Neither `E` nor used: the slot keeps its target and nothing pops, and **only a squash un-seals**. This is NOT a want-0 number. It replaces the row that used to read "the position has not reached the staged target's range", which was the same stall expressed as an accidental address comparison and is deleted with it (D16) |
 | The straddle's successor granule is not in `AB1`                        | `data_stall` — a wait, and the request port is NOT vetoed by it (§3.10) |
 | Interrupt / trap pending                                                | `intr_stall`                            |
-| FT end reached with a terminal (`pc + inst_size == ft.end_pc` and `pred_target != 0`) | `ftq_end_stall` (uniform stop-and-jump) |
+| The emitted instruction carries the target's taken terminal              | `branch_stall` — the walk stops for this cycle. It **jumps nowhere** (§3.1, ADR-0052 D16): the pointer simply stands one granule past the terminal, and the cycle's slot motion decides what `AB0` holds next |
 
-> **FT-bounded fetch — uniform stop-and-jump at the FT end (grill 2026-08-27 "fetch follows the FTQ", restated
-> 2026-10-19 for ADR-0052 D13/D14):** fetch's forward progress is bounded by the range on the staged target's
-> **stamp**, not by a head copy (§3.1). When the extraction loop consumes the FT's EXIT instruction — the
-> instruction ending at `ft.end_pc` — and the target has a terminal (`pred_target != 0`, the A-3 sentinel; BAC
-> sets it to the branch target when taken and to `end_pc + instSize` when not-taken), the fetch STOPS and jumps:
-> `pc = pred_target`, the per-cycle `redirected` flag is set, the staged slot is marked **used**, and the loop
-> breaks. **It raises nothing**: no `pt_ftq_pop_req` (the pair left the queue and the ledger at the slot's *fill*,
-> ADR-0052 D13 ruling 3 / D14 rule 3), no `pt_ftq_clear_head_history` (the signal is deleted, FTQ §4.5), and no
-> `FtqWait` (the state is deleted, §6.2). Applies to BOTH taken and not-taken exits — the not-taken case's
-> `pred_target = end_pc + instSize` is the next sequential target, the taken case's `pred_target` may be a
-> BACKWARD target before `end_pc`, which the linear continuation would skip. There is no second site for this:
-> the merge path it used to duplicate on ("the exit instruction spans a cache-line boundary") no longer exists,
-> and the straddle's own version of the jump is the one above. Fetch NEVER emits an instruction whose PC is past
-> `ft.end_pc`, so the fetch queue can only hold in-range instructions and a taken redirect never carries stale
-> wrong-path bytes. The post-loop commit `pc = current_pc` must not clobber a deliberate redirect, so it is
-> guarded by `not redirected`. Decode Case-1 control-miss and Case-2 mispredict squashes remain the correction
-> path for prediction errors; this mechanism only fixes the correctly-predicted redirect.
+> **FT-bounded fetch — the walk stops at the stated terminal; it does not jump (grill 2026-08-27 "fetch follows
+> the FTQ", restated 2026-10-19 for ADR-0052 D13/D14 and 2026-10-21 for D16).** Fetch's forward progress is bounded by
+> the **position the staged target's producer stated** — `term_slot`, the target's last granule in the same absolute
+> window frame as the key and the member bitmap — not by a head copy (§3.1) and not by an arithmetic comparison
+> against `end_pc`. When the extraction loop reaches the granule past that terminal, the walk **stops**: the staged
+> slot is marked **used** and the loop breaks. **It raises nothing and it chooses nothing**: no pop (the pair left the
+> queue and the ledger at the slot's *fill*, D13 ruling 3 / D14 rule 3), no `clear_head_history` (deleted, FTQ §4.5),
+> no `FtqWait` (deleted, §6.2), and above all no new address. The uniform **stop-and-jump this section used to state —
+> "if the target has a terminal (`pred_target != 0`) then `pc = pred_target`, set the per-cycle `redirected` flag and
+> break" — is retired by ADR-0052 D16**, and so is every table row of the form "`pred_target != 0` ⇒ jump at the
+> target edge". The reason is not that the jumps were wrong-path — most were the path BAC had already chosen — but
+> that they made a predecode stage into a second branch predictor: four separate assignments wrote the assembly's
+> position from a predicted target or from an `end_pc`, and the `redirected` flag then existed only to stop a
+> post-loop commit from clobbering the jump. Under the pointer law there is no post-loop commitment of an address to
+> guard, so there is no flag. **What replaced the jump is the queue:** a target's terminal says the target is
+> finished, and the next target in the queue IS the path the predictor chose, because BAC moved its own front when it
+> predicted taken. Applies to both taken and terminal-less exits alike: the terminal-less case's `term_slot` is the
+> window's last granule, which is the same position the old edge test derived from `end_pc`. Fetch NEVER emits an
+> instruction past the stated terminal, so the fetch queue can only hold in-range instructions. Every front-end
+> *correction* — the control miss, the target mismatch, a stream discontinuity — is Decode's, and Commit's (§3.4).
 
 **Thread selection (SMT):**
 
@@ -759,160 +820,116 @@ selectThread():
 tid = selectThread()
 if tid == INVALID: return    // no thread has a usable stage (§3.1: a stall, not a wait state)
 
-while numInst < fetchWidth && fetchQueue.size < fetchQueueSize
-      && !predictedBranch && !quiesce:
+while numInst < fetchWidth && fetchQueue.size < fetchQueueSize && !stallsDecode:
 
-    fetchAddr = pc[tid].instAddr()
-    fetchOffset[tid] = fetchAddr - AB0.window          // offset within the STAGED WINDOW
-    remaining = FT_SIZE - fetchOffset[tid]
+    // THE WALK IS A POSITION, NOT AN ADDRESS. The pointer names a stage and a granule of
+    // that stage; the stage it names is `AB0` unless a straddle has just ENTERED `AB1`.
+    (stage, granule) = decompose(assembly pointer)
 
-    // No line-boundary handling exists here. The bytes come from one fetch target's
-    // window; an instruction that overruns the window is the STRADDLE and is taken
-    // from AB1, in this same cycle (§3.3). `prepareMerge` and the merge register are
-    // deleted (ADR-0052 C1/D9.4).
-    machInst = AB0.bytes[fetchOffset : fetchOffset + maxInstSize]
-    instSize = decode_inst_size(machInst)
-
-    // Decode instruction
-    staticInst = decoder.decode_inst(machInst)
-
-    // Build DynInst, attributing from AB0's stamp (the request-time row, §1.4)
-    inst = buildInst(tid, staticInst, pc[tid], next_pc)
-    fetchQueue.push(inst)
-    numInst++
-
-    // Advance PC and offset
-    pc[tid] += instSize
-    fetchOffset[tid] += instSize
-    if fetchOffset[tid] >= FT_SIZE:
-        // The pass-over of a range the PC has left (ADR-0052 D14 rule 2): the slot is
-        // USED, not emptied, and NOTHING is requested here — the next window is
-        // `_request_next_ft`'s to ask for, in fetch-target order (§3.10).
+    // One test bounds the walk, replacing both `pc >= end_pc` and the window-edge
+    // pass-over: a pointer naming the OTHER stage means the assembly has walked off the
+    // target `AB0` holds, and a granule past the producer's `term_slot` means it has
+    // passed the target's stated terminal. Either way the slot is finished with.
+    if stage != AB0 or granule > AB0.stamp.term_slot:
         mark AB0 used
-        pc = current_pc; fetchOffset = 0
-        return
-
-    // PC update
-    set(next_pc, pc[tid])
-    predictedBranch |= pc[tid].branching()
-    // Pre-decode reconciliation: compare with the STAGED target's prediction (§3.4)
-    if decoder.isBranch:
-        if decoder.isUncond || decoder.isCall || decoder.isReturn:
-            actual_taken = 1
-            actual_target = computeTarget(staticInst, pc[tid])
-        else:
-            // Conditional: taken/not-taken unknown at fetch; trust prediction
-            actual_taken = ft.pred_taken
-            actual_target = ft.pred_target
-        if actual_taken != ft.pred_taken || (actual_taken && actual_target != ft.pred_target):
-            // Mismatch: resteer BAC with correct target
-            bacResteer(actual_target, tid)
-            break
-        // Match: continue normally. There is no per-target history clear and no pop
-        // to do here: the target left the queue at its FILL (§2.6).
-    else:
-        // Control miss: pre-decoded instruction is non-branch but the staged target
-        // was predicted taken
-        if ft.pred_taken:
-            pt_bac_resteer_req_valid = 1
-            pt_bac_resteer_req_pc = pc[tid] + instSize
-            pt_bac_resteer_req_bb_idx = inst.fd_inst_bb_idx   // mandatory, §3.7
-            retire AB0 (mark used)   // NOT a pop: the pair went at the fill
-            discard the whole ledger + re-arm the cursor   // every entry in it names a
-                                     // target along the path just abandoned (§2.6)
-            break                    // the resteer becomes a squash; no waiting state
-
-    // FT-bounded uniform stop-and-jump (§3.3 above): when the fetched instruction
-    // ENDS the staged target and the target has a terminal. It marks the slot used
-    // and raises nothing — no pop, no clear, no FtqWait.
-    if pc[tid] + instSize == ft.end_pc and ft.pred_target != 0:
-        pc[tid] = ft.pred_target          // the next FT's start
-        redirected = 1                    // per-cycle flag
-        retire AB0 (mark used)
         break
 
-    newMacro |= pc[tid].instAddr() != next_pc.instAddr()
-    set(pc[tid], next_pc)
+    // The ADDRESS is a description of the position, computed here and never stored:
+    // the staged window's base plus the granule.
+    addr = AB0.window + granule * granule width
 
-    if newMacro:
-        fetchAddr = pc[tid].instAddr() & pcMask
-        fetchOffset = fetchAddr - AB0.window
-        pcOffset = 0
-        macroop[tid] = NULL
+    // IALIGN=32: with misa.C clear, a fetch at a 2-mod-4 address is the
+    // instruction-address-misaligned fault (§2.5). It is a synchronous fetch fault
+    // DynInst, so it is an exit and the position moves past it (§3.9, ADR-0052 D17).
+    if addr is 2-mod-4 and misa.C == 0:
+        buildInst(fault = misaligned fetch, attribution = AB0's stamp)
+        advance the pointer past it
+        break
+
+    (machInst, instSize) = predecode at granule
+
+    // The straddle, completed from `AB1` in this same cycle (§3.3 above).
+    if instSize == 4 and granule == AB0.stamp.term_slot:
+        <straddle>                        // seats the pointer on the successor's SECOND
+                                          // granule; the cycle's shift TRANSLATES it
+        break
+
+    // Build DynInst, attributing from AB0's stamp (the request-time row, §1.4). `pc` and
+    // `next_pc` are the DESCRIPTION computed above, carried as DynInst data for Decode,
+    // the BPU and the resolver — they are not read by anything here to decide what is next.
+    buildInst(addr, addr + instSize, attribution = AB0's stamp, machInst)
+    numInst++
+
+    // A predicted-taken terminal ends this cycle's walk; it starts nothing elsewhere
+    // (§3.1: no jump, no redirect flag).
+    if this instruction carried the target's taken terminal: break
+
+    // ADVANCE THE POINTER by the width just assembled. There is no post-loop commitment
+    // of an address, so there is no flag protecting a jump from a clobbering commit.
+    assembly pointer += instSize / granule width
+
+// After the walk: the only thing left to say is which target the pointer is done with.
+if numInst > 0 and (the pointer names the other stage
+                    or the pointer is past AB0.stamp.term_slot):
+    mark AB0 used                 // the old post-loop `current_pc >= end_pc` retire,
+                                  // restated as a position. No pop: the pair left the
+                                  // queue at the stage's FILL (§2.6).
 ```
 
-### 3.4 Pre-Decode Reconciliation
+### 3.4 Pre-Decode Reconciliation — DELETED from Fetch (ADR-0052 D16, 2026-10-21)
 
-**Description:** Verify the prediction against the pre-decoded instruction. The prediction is read from the
-**assemble stage's FT stamp** — the facts of the fetch target whose bytes are staged — not from a copy of the
-FTQ's head (§1.1, §3.1). If they disagree, Fetch calls `bacResteer()` with the correct target. BAC handles all
-BPU state management (`bb_idx`, `hist_buf`) internally — Fetch never manipulates these fields, and there is no
-per-entry history permit left for it to manipulate (FTQ §4.5).
+**What was removed.** Fetch's comparison of its own pre-decode against the staged target's prediction, and every
+action taken on a disagreement: the request to resteer BAC, the abandonment of the staged target, the discarding of
+the ledger and the re-arming of the request cursor that a control miss used to raise. The whole reconciliation is
+gone, not narrowed.
 
-**Trigger:** After instruction extraction in F1 stage (combinational, same-cycle).
+**What replaced it: Decode, which already had the same comparison.** A control miss — a predicted-taken exit whose
+instruction is not a control — is Decode's Case 1, which resolves it as a squash anchored on the causing instruction
+with `is_branch_mispredict=False`, exactly the act Fetch performed. A direction or target disagreement on a real
+branch is Decode's Case 2. And because Fetch no longer judges the stream at all, the discontinuity that Fetch's
+range tests used to catch by accident is caught on purpose by Decode's stream-continuity check: for consecutive
+assembled instructions, the second must sit where the first says the stream continues — at its predicted target if
+predicted taken, otherwise at its first byte plus its width; a violation squashes the second and everything younger,
+resteers the front end there, and does NOT train the BPU (delta §3). That check is counted
+`decode_continuity_squashes` and is want-0.
 
-**Input data:** Pre-decoded instruction type from the decoder (`is_branch`, `is_call`, `is_return`, `is_uncond`, `branch_type`); the **staged target's** prediction (`pred_taken`, `pred_target`), read from `AB0`'s FT stamp (§3.1) — not from a copy of the FTQ head.
+**Why the transfer, stated as the law it is.** Two owners of one repair is how the front end came to give two
+different answers to the same predecode fact, and Fetch was the weaker of them: it had no full decode, so its
+correction could only ever be a pre-decode judgement, and the resteer it raised had no causing instruction to anchor
+on beyond the DynInst this cycle had already emitted. Under the pointer law it would also have had to *choose an
+address* to correct a path, which is precisely the decision D16 takes away from assembly. **The cost is stated, not
+assumed**: where Fetch once stopped a wrong path before it was fetched, the same event now costs a decode squash and
+the younger work it discards. It is unmeasurable on the current workloads — the leg's counter read 0 on all six
+programs and on the 204 `-p-` tests — so the honest claim is *ownership unified, cost unmeasured*.
 
-**Output data:** None to BAC directly. If mismatch detected, `bacResteer()` is called (see Section 3.7). On a control miss (non-branch predicted taken), the per-thread response uses `pt_bac_resteer_req_valid`, `pt_bac_resteer_req_pc` and `pt_bac_resteer_req_bb_idx` — and **nothing else**: no `pt_ftq_pop_req` (the pair left the queue at the stage's **fill**, §2.6) and no `pt_ftq_clear_head_history` (deleted, FTQ §4.5). It does discard the ledger and raise the cursor re-arm, because after abandoning a path every entry in it names a target on that path.
+**What Fetch still does with a prediction.** It **carries** it, and it carries it as stated data: the staged target's
+`term_kind`/`term_slot` are attached to the instruction whose key lands on that terminal (§3.5), and nothing else
+consumes them here. `is_branch` on the stamp is a separate fact ("a BTB record was hit in this window"), which
+Decode's BTB-miss detection reads; it is not terminal-ness (CONTEXT.md **Terminal**).
 
-**Reconciliation logic:**
+**Trigger:** none. There is no same-cycle Fetch action that depends on comparing a prediction with a predecode.
 
-```
-reconcilePreDecode(tid, decoder, ft):        // ft = AB0's stamp, latched in §3.1
-    if !decoder.isBranch:
-        // Control miss: non-branch but the staged target was predicted taken
-        if ft.pred_taken:
-            // Resteer BAC with the fall-through PC
-            pt_bac_resteer_req_valid = 1
-            pt_bac_resteer_req_pc = pc[tid] + instSize
-            pt_bac_resteer_req_bb_idx = inst.fd_inst_bb_idx  // MANDATORY: the row of the
-                  // instruction that caused this resteer — the FT's exit, which carried the
-                  // bogus taken prediction. BAC validates it and FAILS on absent/unreachable
-                  // (2026-09-25 anchor law, BAC §1.4). There is no anchor-less resteer.
-            retire AB0                        // mark it USED; not a pop, not a force-to-E (§2.6)
-            discard the ledger; raise the cursor re-arm   // the same act `do_squash` performs;
-                  // an outstanding transaction cannot be cancelled, so a discarded entry
-                  // drains on its own response and delivers no data
-            // The resteer becomes a squash, which is where the thread goes next;
-            // it needs no waiting state on the way there (ADR-0052 D9.4).
-        return
-    // (There is no pt_ftq_pop_req and no pt_ftq_clear_head_history to raise: the first
-    //  belongs to the fill, the second does not exist. §1.2, FTQ §4.3, FTQ §4.5.)
+**Input data (of what survives):** the staged target's stamp — `term_kind`, `term_slot`, `is_branch`, `pred_target`,
+`bb_idx`, `window_base`, `slots_valid` — latched in §3.1.
 
-    // Determine actual behavior from pre-decode
-    if decoder.isUncond || decoder.isCall || decoder.isReturn:
-        // Unconditional branch: target is known from pre-decode
-        actual_taken = 1
-        actual_target = computeTarget(staticInst, pc[tid])
-    else:
-        // Conditional branch: taken/not-taken unknown at fetch time
-        // Trust the BPU prediction; actual resolution happens in Execute
-        actual_taken = ft.pred_taken
-        actual_target = ft.pred_target
+**Output data:** none to BAC. Fetch sends BAC nothing at all (§1.7).
 
-    // Compare with the staged target's prediction
-    if actual_taken != ft.pred_taken
-       || (actual_taken && actual_target != ft.pred_target):
-        // Mismatch: resteer BAC with correct target
-        bacResteer(actual_target, tid)
-    // else: match — no action needed, and nothing to clean up: the fetch target was
-    // released when its stage was FILLED (§2.6). The v1/v2 "call clear_head_history()
-    // then popHead()" on a match is gone with both signals (§1.2).
-```
+**The table this section used to carry, and where each row lives now:**
 
-| Scenario                                    | Condition                                               | Fetch Action                                                                    | BAC Internal Handling                                                                 |
-| ------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Non-branch instruction, not predicted taken | `!is_branch && !pred_taken`                             | Continue normally                                                               | No action                                                                             |
-| Control miss (non-branch predicted taken)   | `pred_taken && !is_branch` on the exit instruction      | `pt_bac_resteer_req_valid` + `_pc` + `_bb_idx`; slot marked used; ledger discarded, cursor re-armed. **No pop, no clear, no wait state** | Resteer with the fall-through PC, anchored at the named row                            |
-| Prediction matches pre-decode               | `actual_taken == pred_taken && target matches`          | Continue normally                                                               | Nothing Fetch-triggered. The target was released at its **fill**; `clear_head_history()` and Fetch's `popHead()` are deleted (§1.2, FTQ §4.3, §4.5) |
-| Unconditional branch target mismatch        | `is_uncond \|\| is_call \|\| is_return`, target differs | `bacResteer(actual_target, tid)`                                                | BAC: BPU squash at the causing row + `predict()` + `ftq_squash` + regenerate the chain |
-| Conditional branch taken/not-taken mismatch | Conditional, `actual_taken != pred_taken`               | `bacResteer(actual_target, tid)`                                                | Same as above                                                                         |
+| Scenario                                     | Who owns it now |
+| -------------------------------------------- | ------------------------------------------------------------------------------- |
+| Non-branch instruction, not predicted taken  | Nothing to own: the walk continues; the target's claim left the queue at its fill (§2.6) |
+| Control miss (non-branch carrying a taken terminal) | Decode Case 1: squash the younger stream, anchor on the exit's row, do not train the BPU |
+| Prediction matches pre-decode                | Nothing to own. `clear_head_history()` and Fetch's `popHead()` are deleted regardless (§1.2, FTQ §4.3, §4.5) |
+| Unconditional branch / call / return target mismatch | Decode Case 2 (a real mispredict: redirect to the resolved target and train) |
+| Conditional taken/not-taken mismatch         | Resolution, not fetch — the branch direction is unknown at pre-decode by definition |
+| BTB miss discovered at pre-decode            | Neither Fetch nor Decode at fetch/decode time: Decode's Case 3 is **deferred to resolve** and has no decode-time block, and the placeholder squash it used to raise is deleted (Decode §3.3, BPU §3.6). A BTB-missed conditional flows through as a normal instruction |
 
-> **Key design principle:** Fetch never directly manipulates BPU state (`bb_idx`, `hist_buf`) and never did
-> manipulate a per-entry history permit — `bpu_history_valid` is deleted (FTQ §3.1, §4.5). All BPU state
-> management is handled internally by BAC. Fetch's only interface to BAC for misprediction recovery is
-> `bacResteer()`, and that request must **name a row**: BAC has no fallback anchor to borrow from the queue
-> (§3.7, FTQ §4.8, delta §1.2).
+> **Key design principle, unchanged and now complete:** Fetch never directly manipulates BPU state (`bb_idx`,
+> `hist_buf`) and never did manipulate a per-entry history permit — `bpu_history_valid` is deleted (FTQ §3.1, §4.5).
+> All BPU state management is internal to BAC, and all *initiation* of a correction is now internal to Decode or
+> Commit. There is no Fetch→BAC request left to name a row (§1.7); BAC's input for one still exists and waits for its
+> own deletion (task #116).
 
 ### 3.5 DynInst Creation (`buildInst`)
 
@@ -920,9 +937,22 @@ reconcilePreDecode(tid, decoder, ft):        // ft = AB0's stamp, latched in §3
 
 **Trigger:** Decoder produces `dec_inst_ready` in F4 stage.
 
-**Input data:** `staticInst`, `pc[tid]`, `next_pc`, `tid`.
+**Input data:** the pre-decoded `staticInst`, the **address described by the assembly pointer** (`pc`, `next_pc` —
+computed from the stage's window base and the granule, never read from stored state, ADR-0052 D16), the instruction's
+size, and the staged target's stamp (terminal kind and slot, `is_branch`, `bb_idx`, `window_base`, `slots_valid`,
+`pred_target`).
 
 **Output data:** DynInst pushed to `fetchQueue[tid]`.
+
+**Which instruction carries the prediction (ADR-0052 D16).** The instruction's key slot and the target's stated
+terminal slot are positions in the same absolute window frame, so exit-ness is one positional comparison — key slot
+`>=` `term_slot` — and the target's taken terminal attaches to the exit instruction alone (§1.4, delta §2.1's
+`>=`-not-`==` ruling). `{pred_taken, pred_pc}` is written as ONE pair, the pair that steered fetch: a
+predicted-taken exit carries the target's predicted target, anything else carries the sequential fall-through. A
+taken terminal with no target is not a prediction and is demoted at the **producer**, never repaired here; the
+counter that licenses that is `ftq_term_taken_no_target`, want-0 on every program (D16 step 1). The address
+arguments are DynInst data for Decode, the BPU and the resolver; no site in this block reads them back to decide
+what to assemble.
 
 **Pseudo code:**
 
@@ -974,27 +1004,29 @@ if fd_tid_sel_valid:
 
 > **Pull model:** Decode has visibility into per-thread fetchQueue status (`fd_tid_not_empty`, `fd_tid_count`) and selects the thread to drain. All instructions in one beat are from the same thread.
 
-### 3.7 `bacResteer()` — Fetch Redirect
+### 3.7 `bacResteer()` — Fetch Redirect: DELETED (ADR-0052 D16, 2026-10-21)
 
-**Description:** Redirect BAC after misprediction or PC mismatch. Uses dedicated `bac_resteer` bundle with acknowledgment. The acknowledgment is a single-cycle registered pulse: set in `bac_resteer()`, committed by @update_ff, cleared next cycle. FetchCL buffers the ack via `bac_resteer_from_bac` CalleeIfcCL into `_bac_resteer_ack_buf[tid]`.
+**What was removed.** Fetch's redirect of BAC: the request, its acknowledgment-gated outstanding flag, the anchor row
+it had to name, and the counter that watched it. §1.7 states the deletion at the interface; §3.4 states where the
+reconciliation that raised it went.
 
-**Trigger:** A prediction that disagrees with pre-decode — a control miss (§3.4) or a branch-direction/target mismatch. **`popHead()` failure is no longer a trigger**: the pop has no failure case (ADR-0052 D13 ruling 5, FTQ §1.4/§4.3), and Fetch's own pop-raising sites are deleted (§2.6). The PC-below-range case that used to produce a resteer here was withdrawn for the opposite reason: it duplicated a squash BAC had already taken and had no causing instruction to name, so it now **waits** (delta §2.5).
+**What replaced it.** Every front-end correction now originates in a stage that has a causing instruction to anchor
+on. Decode's Case 1 owns the control miss, Case 2 owns a target mismatch, Decode's stream-continuity check owns a
+discontinuity in the assembled stream (and is the *only* place one can be seen now that assembly judges no ranges —
+ADR-0052 D16 half (ii)), and Commit owns a retired mispredict or trap. BAC's own resteer **input**, its buffer and
+its acknowledgment went with the request on 2026-10-22 (ADR-0052 D16 #116, BAC §1.4), so no half of the leg survives
+to be re-attached.
 
-**Input data:** Corrected `next_pc`, `tid`, and the **mandatory anchor row** of the causing instruction.
+**Two historical triggers this section used to list, and their present state.** A `popHead()` **failure** is not a
+trigger because the pop has no failure case and Fetch raises the pop only at a fill (ADR-0052 D13 ruling 3/5, FTQ
+§1.4/§4.3). The PC-below-range case (delta §2.5) is not a trigger either, and no longer even a *state*: the address
+comparison that expressed it is deleted with the assembly PC (D16), and the stall it was accidentally producing
+behind a synchronous fetch fault is now the **fault seal**, which waits for a squash and never for a resteer (§3.9,
+D17).
 
-**Output data:** `bac_resteer_req_valid`, `bac_resteer_req_pc`, `bac_resteer_req_tid`, `bac_resteer_req_bb_idx`. There is no `bac_resteer_req_invalidate_ftq` field on the interface and no `ftq_invalidate` signal asserted by Fetch (§1.2): a resteer reaches the queue through BAC's own `ftq_squash`.
+**Trigger:** none — this function has no caller.
 
-**Pseudo code:**
-
-```
-bacResteer(new_pc, tid, bb_idx):
-    if resteering[tid]: return   // wait for ack
-    bac_resteer_req_valid = 1
-    bac_resteer_req_pc = new_pc
-    bac_resteer_req_tid = tid
-    bac_resteer_req_bb_idx = bb_idx    // absent or unreachable => BAC FAILS the run
-    resteering[tid] = 1
-```
+**Input data / Output data:** none. Fetch sends BAC nothing.
 
 ### 3.8 Squash Handling
 
@@ -1021,14 +1053,22 @@ cannot proceed writes no status at all and there is no state to arrive at or rec
 
 ```
 doSquash(new_pc, tid):
-    pc[tid] = new_pc
-    fetchOffset[tid] = 0
+    assembly pointer = UN-SEATED          // ADR-0052 D16: the squash carries a PC and Fetch
+                                          // keeps none. The redirected path is the queue's
+                                          // next presented target (BAC moved its own front for
+                                          // a prediction; Commit's redirect moves it for a trap),
+                                          // and the FILL that puts that target in `AB0` seats the
+                                          // pointer on its own first granule. `new_pc` is not
+                                          // stored: the re-anchored target names the position.
+    un-seal the assembly                  // ADR-0052 D17: a squash is the ONLY act outside reset
+                                          // that clears the fault seal. The trap a synchronous
+                                          // fetch fault provokes is what re-anchors the front end,
+                                          // so the un-seal and the un-seat belong to this event.
     macroop[tid] = NULL
     decoder[tid].reset()
     fetchStatus[tid] = Squashing
     fetchQueue.flush_all(tid)         // StorageManager flush: head/tail reset, background clears valid bits
     delayedCommit[tid] = true         // conservative: prevent interrupts during recovery
-    resteering[tid] = false           // squash invalidates any pending resteer
     AB0 = E; AB1 = E                  // BOTH assemble stages to `E` directly, every field of each
                                       // (bytes, window, fault, stamp) — not a merge register and
                                       // not a "double buffer" pair (§2.1). This is the only place
@@ -1037,39 +1077,78 @@ doSquash(new_pc, tid):
     // A squash is whole-thread, so Fetch carries no squash position and needs none.
     faultPendingValid[tid] = false    // squash cancels deferred faults
     faultPendingData[tid] = 0
-    onSquashOrResteer(tid)            // discard the ledger's chain, free `DataValid` entries,
+    onSquash(tid)                     // discard the ledger's chain, free `DataValid` entries,
                                       // mark the rest Discarded to drain on their responses,
                                       // and raise the cursor re-arm as a STANDING request (§2.6)
 ```
 
-### 3.9 Fault Handling
+### 3.9 Fault Handling and the Fault Seal
 
-**Description:** Translation faults (reported by I-cache in `icache_resp_fault`) are embedded in a NOP DynInst and flow through the pipeline to Commit. Faults are deferred if the fetchQueue is full (no room for the fault-carrying NOP) or if `delayedCommit[tid]` is set (during micro-op sequences, faults must wait until the sequence completes).
+**Description:** Translation faults (reported in the I-cache response, §1.5) are embedded in a fault DynInst and flow
+through the pipeline to Commit. Faults are deferred if the fetchQueue is full (no room for the fault-carrying entry)
+or if `delayedCommit[tid]` is set (during micro-op sequences, faults must wait until the sequence completes).
 
-**Trigger:** `icache_resp_fault != 0` in I-cache response (processed via reorder buffer, Section 2.6).
+**A synchronous fetch fault is an exit, and it seals the assembly (ADR-0052 D17).** The cycle that **surfaces** a
+fault DynInst from the staged bytes, or that **delivers** a held one, seals the thread: the assembly does not run
+while sealed, so the assembly can never put a seat to work on it, and only a squash un-seals. This is a rule about
+what a fault *is*, not a recovery expedient. A fault ends the thread's forward progress at that position, and the
+target that shifts in behind it is a window the execution stream can no longer reach — and on these tests it very
+often carries the same fault. Under the pointer law that combination is not merely inefficient but **unsafe**: a
+position can only be placed by a stage, so the stale successor would seat the pointer at its own first granule and the
+walk would emit a fresh fault DynInst per window per cycle — wrong-path exceptions younger than the parked fault,
+which is what a synchronous exception must not permit. Decode's continuity check is not the catcher, because its
+correct redirect would land inside the faulted window.
 
-**Input data:** Fault, request pointer.
+**Seal, and what it is not.** It is **not** the `TrapPending` status: the priority chain that releases `TrapPending`
+to `Running` does so the very next cycle (§3.8, Priority 3a), so a status could not hold the assembly still across a
+wait that ends only when a trap reaches the front end. It is its own per-thread state. And **the delivery of a held
+fault is not blocked by the seal** — the deferred-fault arm below is what raises the seal and must keep running under
+it, or the fault the thread is waiting on would never be emitted at all.
 
-**Output data:** NOP DynInst with `fd_inst_fault = fault`, `fd_inst_is_macroop = 0`.
+**Counted, and not want-0.** Sealed cycles read `fetch_fault_seal_cycles`. The number replaces `pc_below_stage`,
+which was the *same stall* expressed as an accidental address comparison (the assembly standing below the staged
+target's range) and is deleted with it (ADR-0052 D16). The substitution is cycle-for-cycle exact where it was
+measured — 983 cycles on `rv64ud-p-move`, 886 on `rv64ui-p-ma_data`, matching the old counter's figures — which is
+the evidence that the seal does the work the address arm was doing by accident, no more and no less. A stall that is
+a rule is worth more than a stall that is an accident, and the count is what lets a gate tell a fault consequence from
+a deadlock. It does **not** make the behaviour correct: the front end starving for ~980 cycles after a fetch fault on
+tests that then pass is a separate, filed defect — the fault DynInst's path to a trap is not what re-anchors the front
+end promptly (ADR-0052 D17's stated still-open consequence).
 
-**Deferred fault mechanism:**
+**Trigger:** a fault carried by the staged window (`icache_resp_fault != 0`, attributed to the entry it landed in),
+reached by the walk at the position the pointer names; or a held fault whose deferral conditions have cleared.
+
+**Input data:** Fault and faulting address (the address is the window's, so `mtval` maps the right page).
+
+**Output data:** a fault DynInst with `fd_inst_fault = fault`, attributed to the stage that surfaced it. A deferred
+fault DynInst carries **no terminal-ness** (`term_kind` inert, `term_slot` naming no position): a fault is a trap, not
+a redirect, and the taken/target pair it must not invent is the pair the prediction-record law forbids.
+
+**Fault mechanism:**
 
 ```
-// In processIcacheResponse() when fault != 0:
-if fault != NoFault:
-    if fetchQueue.size >= fetchQueueSize || delayedCommit[tid]:
-        // Defer: no room or in micro-op sequence
-        fault_pending_valid[tid] = 1
-        fault_pending_data[tid] = {fault, vaddr}
+// at the walk's position, when the staged window carries a fault:
+if the staged window has a fault:
+    mark the stage used (C)                        // D14 rule 2: a fault DynInst retired from a
+                                                   // slot finishes with that slot, whether it is
+                                                   // emitted now or parked
+    if fetchQueue full or delayedCommit[tid]:
+        park {fault, addr} in the deferred registers
+        stop this cycle's walk                     // the seal belongs to SURFACING or DELIVERING a
+                                                   // fault DynInst; parking the fault is neither
     else:
-        buildInst(tid, NOP, fault=fault)
-        fetchStatus[tid] = TrapPending
+        buildInst(fault DynInst, attribution = this stage's stamp)
+        status = TrapPending
+        SEAL the assembly                          // ADR-0052 D17
+        stop this cycle's walk
 
-// Each cycle, check deferred fault before normal extraction
-if fault_pending_valid[tid] && fetchQueue.size < fetchQueueSize && numInst < fetchWidth && !delayedCommit[tid]:
-    buildInst(tid, NOP, fault=fault_pending_data[tid].fault)
-    fault_pending_valid[tid] = 0
-    fetchStatus[tid] = TrapPending
+// each cycle, before the walk, ahead of it in priority:
+if a fault is parked and the queue has room and not delayedCommit[tid]:
+    buildInst(fault DynInst, attribution = AB0's own stamp)
+    clear the parked fault
+    status = TrapPending
+    SEAL the assembly                              // delivery is an exit too, and this arm is the
+                                                   // one that runs while the seal holds
 ```
 
 ### 3.10 The Fetch-Target Requester — the Presentation Handshake
@@ -1079,7 +1158,7 @@ address. It is the front end's only requester: the demand path inside the walk (
 demand/peek port arbitration are deleted (ADR-0052 D6/D9.2), because two sources could not be kept in
 fetch-target order, and the ledger's order is what the pair pop reads (§2.6).
 
-**Trigger:** end of `tick()`, after the walk (so the walk's own state — status, resteer — is settled) and before
+**Trigger:** end of `tick()`, after the walk (so the walk's own state — status and the pointer's seat — is settled) and before
 the two-slot protocol runs (which needs the walk's `C` flags). It is the only writer of the single request slot.
 
 **THE LAW (ADR-0052 D15, replacing every signature test).** *A seated cursor IS an unconsumed presentation.
@@ -1113,8 +1192,9 @@ thing that un-seats the cursor is a clear" was false):
 | PARKED | **nothing** | an advance from the tail landed on the free-list pointer. It is re-seated by the next append that lands past it, and it is NOT the same as "queue empty": reading the head from a parked position would re-name a target the ledger already backs, and because the fill is the only pop, that re-claim is a **second pop for one queue entry** (measured: `ziccid` 32 pops against 29 inserts, asserting on an empty queue) |
 
 **Pre-conditions for the request (all must hold):** the cursor names an entry; no squash re-arm is pending or
-unapplied; the thread is not in `QuiescePending`/`TrapPending` and is not resteering; the cycle's single request
-port is still free; **a free ledger slot exists**. There is deliberately **no address test** — two fetch targets
+unapplied; the thread is not in `QuiescePending`/`TrapPending`; the cycle's single request
+port is still free; (the outstanding-resteer veto that used to sit in this list is deleted — a veto that cannot fire
+is not a safeguard but a claim about a protocol that no longer exists, §1.7/§1.8, #116); **a free ledger slot exists**. There is deliberately **no address test** — two fetch targets
 naming one window each get their own request and their own entry (ADR-0052 D8) — and **no outstanding-transaction
 test**: a request is never blocked by an outstanding or completed transaction, because `IcacheAccessComplete` is
 set *by* a response arriving, so closing the port on it closed the port on the one cycle a transaction finished
@@ -1139,7 +1219,6 @@ requestNextFetchTarget(tid, presentation):
         return
     if !presentation.namesAnEntry: return               // empty queue, or cursor PARKED
     if fetchStatus in {QuiescePending, TrapPending}: return
-    if resteering: return
     if icache_req_valid_this_cycle: return              // one request slot
     if freeListEmpty: return                            // the ONLY capacity bound (D14 (c))
     window = alignToFetchWindow(presentation.start_pc)  // the START's window, not end_pc - 1
@@ -1214,9 +1293,9 @@ reading of the case table (§2.6), not something the counters settle.
 
 | Stage                                  | Cycles | Function                                                                                                                                                                                                                                                                                       |
 | -------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **F0: PC Select + Buffer Check**       | 1      | Select thread with `hasEnoughData(tid)` (SMT policy). Compute `fetchAddr` from `pc[tid] + fetchOffset[tid]`. Check `fetchBufValid[tid][active]` and PC match. If miss or partial line needing shadow, issue I-cache request                                                                    |
-| **F1: Pre-Decode + Build + PC Update** | 1      | Extract instruction bytes from `AB0` at `fetchOffset` (continuing into `AB1` when the instruction's key is the staged target's `end_pc` — the straddle), pre-decode (size/type), create DynInst, push to `fetchQueue`, compare pre-decode with the **staged target's** prediction (combinational). No buffer swap and no merge: slot motion is the end-of-cycle protocol's (§2.6) |
-| **F2: Slot motion (end of tick)** | 1 (same cycle) | The two-slot assembly protocol: shift `AB1→AB0`, **fill** `AB0` or `AB1` (at most one, and the fill is the only pop), then `V and C → E`. Runs whether or not F1 did anything (§2.6, §4.2) |
+| **F0: Thread Select + Stage Check**       | 1      | Select thread with `hasEnoughData(tid)` (SMT policy). Ask the single question the stage law allows: is there a valid, stamped, **unsealed** `AB0` for the pointer to stand on (§3.1). No address is compared to anything, and the byte position read by the walk is the description the pointer yields. If the slot is empty, the cycle writes no status; requesting is §3.10's act, never this one |
+| **F1: Pre-Decode + Build + Pointer Advance** | 1      | Extract instruction bytes from the granule the **Assembly pointer** names in `AB0` (continuing into `AB1` when the instruction's key is the target's stated terminal slot — the straddle), pre-decode (size/type), create DynInst whose address is the pointer's *description*, push to `fetchQueue`, advance the pointer by the assembled width. **No comparison of the pre-decode against the staged target's prediction happens here** (§3.4, ADR-0052 D16) and no address is written. No buffer swap and no merge: slot motion is the end-of-cycle protocol's (§2.6) |
+| **F2: Slot motion (end of tick)** | 1 (same cycle) | The two-slot assembly protocol: shift `AB1→AB0` (**translating** the pointer when the assembly had entered `AB1`, **re-seating** it when it had not), **fill** `AB0` or `AB1` (at most one, the fill is the only pop, and a fill of `AB0` seats the pointer), then `V and C → E`. Runs whether or not F1 did anything, and it is **not** blocked by a **fault seal** — what the seal stops is the *assembly* (F1), which is the only consumer of a seat (§2.6, §4.2) |
 
 ### 4.2 Per-Cycle Phase Ordering
 
@@ -1230,7 +1309,8 @@ Cycle N (tick):
     - Process arrived responses; each marks the entry its txn_id names and nothing else
     - IcacheAccessComplete → Running transition
   Phase 3: Fetch Execution (the walk)
-    - Settle `AB0`: does the staged target serve the assembly PC? (§3.1 — a predicate;
+    - Settle `AB0`: is there a valid, stamped, **unsealed** stage for the **Assembly pointer**
+      to stand on, and seat the pointer if it is un-seated? (§3.1 — a predicate;
       it fills nothing and reads no FTQ head)
     - Inner instruction extraction loop over `AB0`, continuing into `AB1` for the straddle
   Phase 4: The Requester (`_request_next_ft`) — §3.10
@@ -1265,7 +1345,7 @@ left to reorder around.
 | ------------------------ | -------- | --------------------------------------------------------------------- |
 | Commit → Fetch           | 1 cycle  | `commitToFetchDelay`                                                  |
 | Decode → Fetch           | 1 cycle  | `decodeToFetchDelay` (via internal Frontend `decode_squash_to_fetch`) |
-| Fetch → BAC              | 1 cycle  | `fetchToBacDelay` (via `bac_resteer` bundle)                          |
+| ~~Fetch → BAC~~            | —       | **No traffic since ADR-0052 D16** (§1.7). The latency below is retained only because BAC's input port still exists: N: request → N+1: consumed after the auto-transition, squash + ack pulse → N+2: Running. Nothing in the composed machine issues the request, and removing the port is open (task #116) |
 | Commit → Fetch (drain)   | 0 cycles | Same-cycle wire, bypasses pipeline register                           |
 | IEW → Fetch (SMT policy) | 1 cycle  | `iewToFetchDelay`                                                     |
 
@@ -1275,25 +1355,32 @@ left to reorder around.
 
 ```
 Cycle N:   Commit writes squash signals
-Cycle N+1: Fetch: doSquash() → Squashing, fetchQueue cleared, PC updated
-Cycle N+2: Fetch: Running → resumes from corrected PC
+Cycle N+1: Fetch: doSquash() → Squashing, fetchQueue cleared, BOTH stages forced `E`,
+           the Assembly pointer UN-SEATED and the fault seal cleared. No PC is stored: the
+           corrected PC is Commit's, and Fetch re-anchors when the successor's FILL seats it
+Cycle N+2: Fetch: Running → assembles the first target the queue presents on the redirected path
 ```
 
-**Fetch-originated redirect (bacResteer):**
+**Decode-originated correction (the timeline this section used to give for a Fetch-originated resteer):**
 
 ```
-Cycle N:   Fetch: pre-decode disagrees with the staged target's prediction (§3.4)
-           bacResteer(pc, tid, bb_idx) — no ftq_invalidate, no pop, no clear
-           (the ledger is discarded and the cursor re-armed in the same act, §2.6)
-Cycle N+1: BAC: BPU squash at the named row + ftq.squash()
-           BAC asserts bac_resteer_ack (single-cycle registered pulse)
-Cycle N+2: BAC resumes generateFetchTargets() from corrected PC
+Cycle N:   Decode: pre-decode disagrees with the staged target's terminal, or the assembled
+           stream is discontinuous (§3.4) → a decode squash anchored on the causing instruction
+Cycle N+1: Fetch: doSquash() as above (the decode squash reaches Fetch through the internal
+           Frontend signal, 1 cycle)
+           BAC: takes the same event on its OWN correction path (Decode → BAC, 1 cycle, BAC §4.4)
+           — the row it is anchored at comes from the causing instruction, never from a Fetch
+           request, and the BPU is trained only when the correction is a real mispredict
 ```
+
+Fetch-originated resteering is **gone from this timeline** (ADR-0052 D16, §1.7/§3.7): BAC moves its own front when it
+predicts taken, so the next target in the queue is already the predicted path and there is nothing for a predecode
+stage to resteer.
 
 There is no "popHead() failure" entry to this timeline any more: the pop is unconditional and its response was
-deleted (FTQ §1.4, ADR-0052 D13 ruling 5). The other historical entry, the PC-below-range arm, now **waits**
-instead of resteering (delta §2.5) — it duplicated a squash already in flight and had no causing instruction to
-name.
+deleted (FTQ §1.4, ADR-0052 D13 ruling 5). Nor is there a "PC below the staged range" entry: the address comparison
+that expressed it is deleted (D16), and the front end's wait behind a fetch fault is now the **fault seal**, which
+waits for a squash and was never a resteer (§3.9, D17).
 
 **Squash-to-resume latency:** 2 cycles minimum (1 cycle squash processing + 1 cycle state transition to `Running`).
 
@@ -1315,7 +1402,7 @@ I-cache response → marks its own entry only (D9.1)
     ↓
 _service_stages: THE FILL moves bytes + stamp into AB0 or AB1 and pops the pair
     ↓
-walk: settle AB0 against the assembly PC → pre-decode from the staged window
+walk: seat the Assembly pointer on the staged target → pre-decode from the position it names
 (into AB1 for a straddle) → buildInst() → fetchQueue
     ↓
 Fetch: Drain fetchQueue → fetch_to_decode → Decode
@@ -1332,7 +1419,7 @@ deleted order-blind delivery write (§2.6) and the deleted merge register (§3.3
 > **Update (ADR o3_core 0003, 2026-07-23):** The wording "performed entirely by the external I-cache" is stale. ITLB translation and I-cache miss handling are performed by the **external memory system** (pyo3_cpu_cl.py), not an I-Cache sub-component inside FrontendCL — FrontendCL does not instantiate ICacheCL. Fetch's `icache_req`/`icache_resp` are aliased directly to O3CoreCL's external I-side interface. The signal names and the VA-only request / response semantics remain correct per ADR o3_core 0002 and are unchanged; only the *who handles translation* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
 
 ```
-the walk finds AB0 does not serve the PC
+the walk finds no stage it may run on (`AB0` is `E`, or the thread is sealed by a fetch fault)
     → it STALLS: no status is written, no request is raised, no state is entered (§3.1)
     → the requester keeps asking for later targets, because a request is bounded only by
       a free ledger slot — never by an outstanding transaction (§3.10, ADR-0052 D14 (c))
@@ -1358,18 +1445,22 @@ Commit detects mispredict
     → Fetch: Running → resumes from corrected PC
 ```
 
-### 5.4 Pre-Decode Reconciliation Flow
+### 5.4 Where a Pre-Decode Disagreement Goes (Fetch raises nothing)
 
 ```
-Fetch extracts instruction -> pre-decode (is_branch, is_call, is_return, is_uncond, branch_type)
-    -> read the prediction from the STAGED target's FT stamp (pred_taken, pred_target)
-    -> compare pre-decode with the prediction
-    Non-branch + pred_taken:  control miss -> pt_bac_resteer_req_valid/_pc/_bb_idx,
-                              AB0 marked used, ledger discarded + cursor re-armed
-                              (no pop, no clear, no wait state — §3.4)
-    Match:                    continue normally; there is nothing to clean up, because the
-                              target was released when its stage was FILLED (§2.6)
-    Mismatch:                 bacResteer(correct_target, tid) -> BAC handles all BPU state internally
+Fetch extracts an instruction -> pre-decode (size/type) and attach the STAGED target's
+    stated terminal (term_kind / term_slot, is_branch, bb_idx) to the DynInst — carry only,
+    no comparison (§3.4, ADR-0052 D16)
+    |
+    +-- Non-branch carrying a taken terminal (control miss)
+    |       -> DECODE Case 1: squash the younger stream, anchor on the exit's row,
+    |          do NOT train the BPU. Fetch sends no request (§1.7).
+    +-- Branch whose resolved target differs -> DECODE Case 2 (a real mispredict: redirect
+    |          and train), or resolution if the direction was simply unknown.
+    +-- An assembled instruction that does not follow its predecessor -> DECODE's
+    |          stream-continuity check: the only place a discontinuity can be seen now
+    |          that assembly judges no ranges (delta §3; want-0 `decode_continuity_squashes`).
+    +-- Match -> nothing to own. The target's claim left the queue at its FILL (§2.6).
 ```
 
 ### 5.5 Fault Flow
@@ -1379,10 +1470,15 @@ Fetch extracts instruction -> pre-decode (is_branch, is_call, is_return, is_unco
 > **Update (ADR o3_core 0003, 2026-07-23):** The "reported by the I-cache" wording is stale. Translation faults are reported by the **external memory system** (pyo3_cpu_cl.py) — FrontendCL does not instantiate ICacheCL. Fetch's `icache_req` (carrying the VA) is aliased directly to O3CoreCL's external I-side interface, and the external MMU/cache model returns faults via `icache_resp_fault`. The signal name `icache_resp_fault` and the fault-reporting mechanism remain correct per ADR o3_core 0002 and are unchanged; only the *who reports the fault* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
 
 ```
-I-cache response with fault != 0
-    → fetchQueue has room: buildInst(NOP, fault) → TrapPending
-    → fetchQueue full: fault_pending_valid=1 → retry next cycle → TrapPending
-    → NOP DynInst flows: Fetch → Decode → Rename → IEW → Commit (handles fault)
+a staged window carries a fault, and the walk reaches it
+    → fetchQueue has room: build the fault DynInst → TrapPending → SEAL the assembly (§3.9, D17)
+    → fetchQueue full or delayedCommit: park {fault, addr}, mark the stage used, stop the walk
+      (the seal belongs to surfacing or delivering, not to parking)
+    → each cycle, ahead of the walk: a parked fault whose conditions cleared is delivered
+      → TrapPending → SEAL. This arm runs WHILE sealed, or the held fault never leaves.
+    → sealed cycles do not assemble; they are counted `fetch_fault_seal_cycles` (not want-0)
+    → the fault DynInst flows: Fetch → Decode → Rename → IEW → Commit (handles fault)
+    → the trap Commit takes from it is the squash that un-seals and un-seats the thread
 ```
 
 ---
@@ -1439,7 +1535,7 @@ I-cache response with fault != 0
 | `Running`              | 0        | Normal fetch. Instructions extracted from `AB0` (continuing into `AB1` for a straddle), pushed to fetchQueue. Issues no request of its own (§3.10 is the only requester) |
 | `Idle`                 | 1        | No work. Transitions to `Running` when the **request cursor presents an entry** (§3.11) or on activation. Also where a drain stall leaves a thread (replaces the deleted `Blocked`) |
 | `Squashing`            | 2        | Being squashed/redirected. FetchQueue flushed, decoder reset, **both slots forced to `E`**, ledger discarded, cursor re-armed (§3.8). Transitions to `Running` next cycle |
-| `TrapPending`          | 5        | Fault pending. Stalls until Commit handles it or a squash redirects                                                               |
+| `TrapPending`          | 5        | Fault pending. Stalls until Commit handles it or a squash redirects. **Not the fault seal**: this status is released by Priority 3a the next cycle (§3.8), whereas a seal holds until the squash the fault provokes arrives — the two are different state by design (ADR-0052 D17, §3.9) |
 | `QuiescePending`       | 6        | Quiesce instruction detected. Woken by `wakeFromQuiesce(tid)`                                                                    |
 | `IcacheAccessComplete` | 10       | Transient: a fetch target's bytes were DELIVERED — its entry was at the head of the ledger and could be moved into a stage (ADR-0052 D9.1). A response that only marks a non-head entry does not reach this state. Resolves to `Running` at the next cycle boundary |
 | `NoGoodAddr`           | 12       | Translated address outside physical memory. Stalls until squash                                                                   |
@@ -1450,10 +1546,11 @@ I-cache response with fault != 0
 
 | Current State          | Condition                                                   | Next State             | Action                                                                                    |
 | ---------------------- | ----------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------- |
-| `Running`              | `AB0` is `E`, or its stamp does not serve the PC             | `Running` (unchanged)  | **Nothing.** The cycle ends with no status write and no request from this side (§3.1); the end-of-cycle protocol may still fill (§2.6) |
-| `Running`              | Requester granted a presentation                             | `Running`              | One I-cache request raised by §3.10 — never by the walk                                    |
+| `Running`              | `AB0` is `E`, or carries no stamp            | `Running` (unchanged)  | **Nothing.** The cycle ends with no status write and no request from this side (§3.1); the end-of-cycle protocol may still fill (§2.6) |
+| `Running`              | The thread is under a **fault seal**          | `Running` (unchanged)   | **Nothing assembled**, and `fetch_fault_seal_cycles` increments (§3.9, ADR-0052 D17). The two-slot protocol still runs, so the seal is not a state: it is a refusal to consume a seat, and only a squash clears it |
+| `Running`              | Requester granted a presentation                             | `Running`              | One I-cache request raised by §3.10 — never by the walk, and never blocked by a seal either (a sealed thread still prefetches; what it must not do is assemble) |
 | `Running`              | Ledger head's response arrives                              | `IcacheAccessComplete` | Marks its own entry; the head's arrival is what can wake the walk                          |
-| `Running`              | Response with fault                                         | `TrapPending`          | Create a fault-carrying DynInst (deferred if the queue is full, §3.9)                      |
+| `Running`              | Response with fault, or a fault reached by the walk | `TrapPending`          | Create a fault-carrying DynInst (deferred if the queue is full, §3.9) **and seal the assembly** — the fault is an exit (ADR-0052 D17) |
 | `Running`              | Commit / decode squash                                       | `Squashing`            | `doSquash()`                                                                               |
 | `Running`              | Drain stall                                                 | `Idle`                 | (deleted `Blocked` arm)                                                                    |
 | `Running`              | Quiesce instruction                                         | `QuiescePending`       | Halt fetch; §3.10 also refuses to request while quiescing/trap-pending                      |
@@ -1461,7 +1558,7 @@ I-cache response with fault != 0
 | `Squashing`            | Next cycle, no new squash                                   | `Running`              | Priority 6, read against the **committed** status so the transient survives one edge; clears `delayedCommit`. The v1 alternative "`FtqWait` if FTQ empty" is deleted (§6.1) |
 | `Idle`                 | The request cursor presents an entry                          | `Running`              | **Replaces both v1 arms** "…or `FtqWait` if the FTQ is empty" and "`FtqWait` && FTQ non-empty → `Running`" (§3.8, ADR-0052 D13 ruling 2) |
 | `TrapPending`          | Commit squash                                               | `Squashing`            | New squash overrides (R1)                                                                  |
-| `TrapPending`          | `trap_pending` cleared && not a live `Squashing` transient (Priority 3a) | `Running` | Requires the thread to be fetch-eligible (§3.11) so it is ticked. **No "`FtqWait` if FTQ empty" alternative** |
+| `TrapPending`          | `trap_pending` cleared && not a live `Squashing` transient (Priority 3a) | `Running` | Requires the thread to be fetch-eligible (§3.11) so it is ticked. **No "`FtqWait` if FTQ empty" alternative.** This transition does **not** clear the **fault seal** — a status that resolves next cycle cannot hold the assembly across a wait, which is exactly why the seal is separate state (ADR-0052 D17, §3.9) |
 | `QuiescePending`       | `wakeFromQuiesce(tid)`                                      | `Running`              | Per-thread wake                                                                            |
 | `NoGoodAddr`           | Squash arrives                                              | `Squashing`            | New PC redirect                                                                            |
 | `Idle`                 | `clearStates(tid)`                                          | `Running`              | Thread activation                                                                          |
@@ -1487,19 +1584,21 @@ I-cache response with fault != 0
 | State                      | Reset Value              |
 | -------------------------- | ------------------------ |
 | `fetchStatus[tid]`         | `Idle`                   |
-| `pc[tid]`                  | `cpu->pcState(tid)`      |
-| `fetchOffset[tid]`         | 0                        |
+| **Assembly pointer**         | **un-seated** — no position until the first fill of `AB0` seats it on that target's own first granule (ADR-0052 D16). There is no stored start PC: `clearStates` hands BAC the address, and the target that arrives names the position |
+| ~~`pc[tid]`~~                | — **deleted field** (ADR-0052 D16); no reset value, because there is no stored PC to reset |
+| ~~`fetchOffset[tid]`~~       | — **deleted field** (ADR-0052 D16), read off the pointer instead |
+| **Fault seal**               | false (unsealed) — only reset and a squash clear it (ADR-0052 D17) |
 | `fetchBufPC[0..1]`           | 0                        |
 | `fetchBufValid[0..1]`        | false (`AB0 = AB1 = E`)  |
 | `abUsed[0..1]`               | false — `C` is combinational and is cleared at the top of every tick (§2.1) |
 | ~~`fetchBufActive[tid]`~~    | — **deleted field** (ADR-0052 D14 rule 1); there is no index to reset |
 | ~~`fetchBufMergeValid[tid]`~~, ~~`fetchBufMergeLen[tid]`~~ | — **deleted fields** (ADR-0052 C1/D9.4) |
-| `pc[tid]` reset value        | the redirect / start address handed to `doSquash` / `clearStates` |
+| pointer on `doSquash` / `clearStates` | **un-seated**, both times — the squash and the activation carry a PC for BAC, never one for the assembly (ADR-0052 D16, §3.8) |
 | `macroop[tid]`             | NULL                     |
 | `delayedCommit[tid]`       | false                    |
 | `stalls[tid].decode`       | false                    |
 | `stalls[tid].drain`        | false                    |
-| `resteering[tid]`          | false                    |
+| ~~`resteering[tid]`~~      | **deleted field** (ADR-0052 D16 §1.7, #116) |
 | `fault_pending_valid[tid]` | false                    |
 | `fetchQueue`               | empty (all entries Free) |
 | `icacheLinkedBuf`          | empty (all entries Free) |

@@ -1550,6 +1550,10 @@ class O3CoreBareMetalTbCL(Component):
             "core.frontend.bac.ftq",
             "get_perf[pop_name_mismatch]",
         ),
+        "ftq_term_taken_no_target": (
+            "core.frontend.bac.ftq",
+            "get_perf[ftq_term_taken_no_target]",
+        ),
         "pdb_allocs": (
             "core.frontend.fetch",
             "get_perf[pdb_allocs]",
@@ -1578,17 +1582,13 @@ class O3CoreBareMetalTbCL(Component):
             "core.frontend.fetch",
             "get_perf[pdb_pairing_residual]",
         ),
-        "pc_below_stage": (
+        "fetch_fault_seal_cycles": (
             "core.frontend.fetch",
-            "get_perf[pc_below_stage]",
+            "get_perf[fetch_fault_seal_cycles]",
         ),
         "fill_pop_residual": (
             "core.frontend",
             "get_perf[fill_pop_residual]",
-        ),
-        "fetch_resteer_to_bac": (
-            "core.frontend.fetch",
-            "_state_perf_resteer_to_bac",
         ),
         "load_committed": ("core.control.commit", "_state_perf_loads"),
         "lr_committed": ("core.control.commit", "_state_perf_lr"),
@@ -1597,6 +1597,13 @@ class O3CoreBareMetalTbCL(Component):
         "store_violation_squash": (
             "core.iew.lsq.lq_core",
             "_state_perf_store_violation",
+        ),
+        # ADR-0052 D16 step 2: Decode owns no counters before this; the
+        # want-0 continuity counter is read through its get_perf() accessor
+        # (same attr shape as the BPU/Fetch/FTQ rows).
+        "decode_continuity_squashes": (
+            "core.frontend.decode",
+            "get_perf[decode_continuity_squashes]",
         ),
         "all_squashes": ("core.control.rob", "_state_perf_squashes"),
     }

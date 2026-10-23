@@ -10,13 +10,24 @@
 
 ### 1.1 Fetch → I-Cache: Request Port
 
-Fetch issues cache-line-aligned virtual address requests with globally unique transaction IDs. The I-cache performs VIVT lookup, consults an external ITLB on misses, and returns data or fault information.
+Fetch issues **window-aligned** virtual address requests with globally unique transaction IDs: `icache_req_size`
+bytes, starting at an address aligned to that size (ADR-0052 D14 rebased the fetch unit from the cache line to the
+`FT_SIZE` window, and the two are equal only when `FT_SIZE == CacheBlkSize`). The I-cache performs VIVT lookup,
+consults an external ITLB on misses, and returns data or fault information.
+
+**What a sub-line request means against a line-granular cache.** Storage, tags and the index stay line-granular —
+`BlockOffsetWidth = log2(CacheLineWidth)` selects the way's line, and a window request is answered *out of that
+line*. The one thing the geometry must guarantee is that a request never straddles a line, and it is guaranteed by
+construction rather than by a runtime split: the front end refuses, at elaboration, a window wider than the cache
+line (`FT_SIZE <= CacheBlkSize`), so one request always lies inside one line. The response therefore carries the
+requested width, not a line, and the line that answered it is shared by every window that names it — which is also
+why coalescing is legal only at *equal* widths (§1.2, ADR-0052 D2).
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `icache_req_valid` | 1 | Request valid |
 | `icache_req_ready` | 1 | I-cache ready to accept request |
-| `icache_req_vaddr` | AddrWidth | Virtual address (cache-line-aligned) |
+| `icache_req_vaddr` | AddrWidth | Virtual address, aligned to `icache_req_size` |
 | `icache_req_tid` | ThreadIdWidth | Thread ID (for ITLB ASID selection) |
 | `icache_req_txn_id` | TxnIdWidth | Globally unique transaction ID |
 
@@ -28,7 +39,7 @@ Responses may arrive out-of-order relative to requests. Matched by `txn_id`. Inc
 |--------|-------|-------------|
 | `icache_resp_valid` | 1 | Response valid |
 | `icache_resp_ready` | 1 | Fetch ready to accept response |
-| `icache_resp_data` | CacheLineWidth | Cache line data |
+| `icache_resp_data` | CacheLineWidth (max) | The `icache_req_size` bytes of the line the request named; the field is sized to a line because a line is the maximum width |
 | `icache_resp_txn_id` | TxnIdWidth | Transaction ID (matches request) |
 | `icache_resp_fault` | FaultWidth | Translation fault (0 = no fault) |
 

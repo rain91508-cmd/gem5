@@ -17,11 +17,13 @@ from o3.interfaces.backward_ctrl_ifc import (
 )
 from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
+from o3.interfaces.types import TermKind
 from o3.per_thread_fetch_cl import FetchStatus, _AB0
 
 from .conftest import (
     make_backward_ctrl_bus,
     make_fetch,
+    make_per_thread_fetch,
     make_per_thread_tick_req,
 )
 
@@ -311,7 +313,8 @@ class TestResetClear:
         """F-51: reset_stage() resets all per-thread state."""
         fetch = make_fetch()
         fetch._cfg_per_thread[0]._state_status = FetchStatus.Running
-        fetch._cfg_per_thread[0]._state_pc = 0x1000
+        # ADR-0052 D16: the position a reset clears is the assembly POINTER.
+        fetch._cfg_per_thread[0]._pending_ptr = 8
         fetch.reset_stage()
         assert fetch._cfg_per_thread[0].get_status() == FetchStatus.Idle
         assert fetch._cfg_per_thread[0].get_pc() == 0
@@ -474,13 +477,19 @@ class TestSquashAtFetchCL:
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x2000
         fetch.backward_ctrl(bc)
         fetch.sim_tick()
-        assert pt.get_pc() == 0x2000
+        # ADR-0052 D16/D17: Fetch stores no PC any more, so a squash is not pinned
+        # by the address it left behind but by the position it DESTROYS: the pointer
+        # goes un-seated and `get_pc()` reports nothing.  The re-anchored address
+        # arrives with the next target's fill (the seating law), pinned by
+        # `test_no_assembly_position_survives_a_squash` in the per-thread suite.
+        assert pt._pending_ptr == -1
+        assert pt.get_pc() == 0
         # do_squash() sets _next_status=Squashing immediately (combinational).
         assert pt.get_status() == FetchStatus.Squashing
         # Squashing -> Running (Priority 6) requires _tick_dispatch.
@@ -507,7 +516,7 @@ class TestSquashAtFetchCL:
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         ds_req = DecodeSquashToFetchReq(
             dec_squash_valid=True,
             dec_squash_next_pc=0x3000,
@@ -515,7 +524,13 @@ class TestSquashAtFetchCL:
         )
         fetch.decode_squash_to_fetch.method(ds_req)
         fetch.sim_tick()
-        assert pt.get_pc() == 0x3000
+        # ADR-0052 D16/D17: Fetch stores no PC any more, so a squash is not pinned
+        # by the address it left behind but by the position it DESTROYS: the pointer
+        # goes un-seated and `get_pc()` reports nothing.  The re-anchored address
+        # arrives with the next target's fill (the seating law), pinned by
+        # `test_no_assembly_position_survives_a_squash` in the per-thread suite.
+        assert pt._pending_ptr == -1
+        assert pt.get_pc() == 0
         assert pt.get_status() == FetchStatus.Squashing
         # Squashing -> Running (Priority 6) via _tick_dispatch (see f100:
         # ADR-0052 D9.4 deleted the `FtqWait` recovery arm this leg used to land
@@ -532,7 +547,7 @@ class TestSquashAtFetchCL:
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].trapPending = True
         fetch.backward_ctrl(bc)
@@ -565,7 +580,7 @@ class TestSquashAtFetchCL:
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x2000
@@ -579,7 +594,13 @@ class TestSquashAtFetchCL:
         fetch.sim_tick()
         # Commit squash (Priority 2) wins: decode squash (Priority 4) is
         # skipped because the thread is already squashing from commit.
-        assert pt.get_pc() == 0x2000
+        # ADR-0052 D16/D17: Fetch stores no PC any more, so a squash is not pinned
+        # by the address it left behind but by the position it DESTROYS: the pointer
+        # goes un-seated and `get_pc()` reports nothing.  The re-anchored address
+        # arrives with the next target's fill (the seating law), pinned by
+        # `test_no_assembly_position_survives_a_squash` in the per-thread suite.
+        assert pt._pending_ptr == -1
+        assert pt.get_pc() == 0
         assert pt.get_status() == FetchStatus.Squashing
         # Squashing -> Running (Priority 6) via _tick_dispatch (see f100:
         # ADR-0052 D9.4 deleted the `FtqWait` recovery arm this leg used to land
@@ -596,20 +617,27 @@ class TestSquashAtFetchCL:
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x5000
         fetch.backward_ctrl(bc)
         fetch.sim_tick()
-        assert pt.get_pc() == 0x5000
+        # ADR-0052 D16/D17: Fetch stores no PC any more, so a squash is not pinned
+        # by the address it left behind but by the position it DESTROYS: the pointer
+        # goes un-seated and `get_pc()` reports nothing.  The re-anchored address
+        # arrives with the next target's fill (the seating law), pinned by
+        # `test_no_assembly_position_survives_a_squash` in the per-thread suite.
+        assert pt._pending_ptr == -1
+        assert pt.get_pc() == 0
+
 
     def test_f107_squash_clears_fetch_queue(self):
         """F-107: After commit squash, per-thread fetch queue is empty."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
         # build_inst writes to _next_fetch_queue_count; get_fetch_queue_size
@@ -627,7 +655,7 @@ class TestSquashAtFetchCL:
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         assert pt.get_delayed_commit() is False
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
@@ -650,44 +678,93 @@ class TestSquashAtFetchCL:
 
 
 # ======================================================================
-# F-120: BAC resteer protocol
+# F-120: the Fetch -> BAC resteer leg, deleted on both sides
 # ======================================================================
 
 
-class TestBACResteer:
-    """F-120 through F-130: BAC resteer protocol tests (Section 3.6)."""
+# F-120 / F-121 (`TestBACResteer`) were DELETED with ADR-0052 D16's ownership
+# transfer: the Fetch -> BAC resteer leg — `pt_bac_resteer_req_valid/_pc/_bb_idx` on
+# the per-thread response, `FetchCL._process_per_thread_resp`'s buffering of
+# `FetchToBACResteerReq`, the `bac_resteer_to_bac` caller and its dispatch arm — no
+# longer exists, so there is nothing left for these two pins to exercise.  A control
+# miss is Decode's Case 1 alone (`decode_cl._initiate_decode_squash(...,
+# is_branch_mispredict=False)`), and the general catcher is the continuity check
+# (`decode_continuity_squashes`, want 0).
+#
+# #116 finished the leg: BAC's `bac_resteer_from_fetch` input, its
+# `_pending_bac_resteer` buffer, the P0 consume leg, the ack response and THIS
+# component's receiving half (`bac_resteer_from_bac` and its ack buffer) are gone,
+# as is `o3/interfaces/fetch_bac_ifc.py`.  What remains here is not a test of the
+# protocol but a test that the protocol cannot be half-resurrected, because that is
+# the shape that hides a defect: an input with no producer stays green forever
+# (#55's `btb_flush_req` is the same class, filed as a defect).
 
-    def test_f120_bac_resteer_req_dispatched(self):
-        """F-120: When PerThreadFetchTickResp.pt_bac_resteer_req_valid is True, FetchCL buffers FetchToBACResteerReq."""
+
+class TestResteerLegIsDeleted:
+    """Each leg member is asserted absent by name, at the surface that would hold it."""
+
+    def test_fetch_has_no_resteer_ports(self):
         fetch = make_fetch()
-        pt = fetch._cfg_per_thread[0]
-        pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
-        # Manually set the resteer request flag on the per-thread component
-        pt._pending_resp = PerThreadFetchTickResp(
-            pt_bac_resteer_req_valid=True,
-            pt_bac_resteer_req_pc=0x4000,
-        )
-        # Simulate _process_per_thread_resp (buffers into _caller_*)
-        fetch._process_per_thread_resp(0, pt._pending_resp)
-        # Check the buffered request (dispatched by up_dispatch)
-        assert fetch._next_caller_bac_resteer_req_valid is True
-        assert fetch._next_caller_bac_resteer_req.bac_resteer_req_valid is True
-        assert fetch._next_caller_bac_resteer_req.bac_resteer_req_pc == 0x4000
-        assert fetch._next_caller_bac_resteer_req.bac_resteer_req_tid == 0
+        for name in (
+            "bac_resteer_to_bac",
+            "bac_resteer_from_bac",
+            "_pending_bac_resteer_ack",
+            "_state_bac_resteer_ack_buf",
+        ):
+            assert not hasattr(fetch, name), f"{name} reappeared on FetchCL"
 
-    def test_f121_bac_resteer_req_fields(self):
-        """F-121: BAC resteer request has correct pc and tid fields."""
-        fetch = make_fetch(cfg_max_threads=2)
-        pt = fetch._cfg_per_thread[1]
-        resp = PerThreadFetchTickResp(
-            pt_bac_resteer_req_valid=True,
-            pt_bac_resteer_req_pc=0x8000,
+    def test_per_thread_fetch_has_no_resteering_state(self):
+        pt = make_per_thread_fetch()
+        for name in (
+            "get_resteering",
+            "_state_resteering",
+            "_pending_resteering",
+        ):
+            assert not hasattr(pt, name), f"{name} reappeared on PerThreadFetchCL"
+
+    def test_the_tick_response_carries_no_resteer_fields(self):
+        resp = PerThreadFetchTickResp()
+        for name in (
+            "pt_new_resteering",
+            "pt_bac_resteer_req_valid",
+            "pt_bac_resteer_req_pc",
+            "pt_bac_resteer_req_bb_idx",
+        ):
+            assert not hasattr(resp, name), f"{name} reappeared on the response"
+            assert name not in resp.to_dict(), f"{name} reappeared in to_dict"
+
+    def test_the_resteer_message_module_is_gone(self):
+        """The module held nothing but the two resteer messages, so it goes with
+        them — a file of dead dataclasses reads like a protocol that exists."""
+        with pytest.raises(ModuleNotFoundError):
+            import o3.interfaces.fetch_bac_ifc  # noqa: F401
+
+
+class TestNoCacheLineSurfaceOnTheResponse:
+    """#111: `pt_new_cache_line_valid` / `_pc` were the response's last
+    "cache line" names, and both were written a constant at every assembly
+    site.  The getters that used to read them returned literals and were
+    deleted as false statements about live state (three Fetch tests then
+    asserted those literals); the fields outlived the getters.  A field that
+    can report exactly one value is not a fact about the machine."""
+
+    def test_the_response_has_no_cache_line_fields(self):
+        resp = PerThreadFetchTickResp()
+        for name in ("pt_new_cache_line_valid", "pt_new_cache_line_pc"):
+            assert not hasattr(resp, name), f"{name} reappeared on the response"
+            assert name not in resp.to_dict(), f"{name} reappeared in to_dict"
+            assert name not in PerThreadFetchTickResp.__dataclass_fields__
+
+    def test_nothing_in_the_model_writes_a_cache_line_field_any_more(self):
+        import inspect
+
+        from o3 import per_thread_fetch_cl as ptmod
+
+        src = inspect.getsource(ptmod)
+        assert "pt_new_cache_line" not in src, (
+            "the response fields are gone; a writer left behind would be "
+            "silently dropped, which is worse than a compile error"
         )
-        fetch._process_per_thread_resp(1, resp)
-        assert fetch._next_caller_bac_resteer_req_valid is True
-        assert fetch._next_caller_bac_resteer_req.bac_resteer_req_pc == 0x8000
-        assert fetch._next_caller_bac_resteer_req.bac_resteer_req_tid == 1
 
 
 # ======================================================================
@@ -1045,19 +1122,26 @@ class TestBackwardCtrlBusRestructure:
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         bc = make_backward_ctrl_bus()
         bc.commit_info[0] = CommitInfo(squash=True, pc=0xABCD)
         fetch.backward_ctrl(bc)
         fetch.sim_tick()
-        assert pt.get_pc() == 0xABCD
+        # ADR-0052 D16/D17: Fetch stores no PC any more, so a squash is not pinned
+        # by the address it left behind but by the position it DESTROYS: the pointer
+        # goes un-seated and `get_pc()` reports nothing.  The re-anchored address
+        # arrives with the next target's fill (the seating law), pinned by
+        # `test_no_assembly_position_survives_a_squash` in the per-thread suite.
+        assert pt._pending_ptr == -1
+        assert pt.get_pc() == 0
+
 
     def test_f328_decode_squash_to_fetch_triggers_squash(self):
         """F-328: DecodeSquashToFetchReq via decode_squash_to_fetch interface triggers do_squash in FetchCL."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         ds_req = DecodeSquashToFetchReq(
             dec_squash_valid=True,
             dec_squash_next_pc=0xBEEF,
@@ -1065,7 +1149,14 @@ class TestBackwardCtrlBusRestructure:
         )
         fetch.decode_squash_to_fetch.method(ds_req)
         fetch.sim_tick()
-        assert pt.get_pc() == 0xBEEF    # f329 removed 2026-10-01: drain-stall gating deleted with the drain FSM.
+        # ADR-0052 D16/D17: Fetch stores no PC any more, so a squash is not pinned
+        # by the address it left behind but by the position it DESTROYS: the pointer
+        # goes un-seated and `get_pc()` reports nothing.  The re-anchored address
+        # arrives with the next target's fill (the seating law), pinned by
+        # `test_no_assembly_position_survives_a_squash` in the per-thread suite.
+        assert pt._pending_ptr == -1
+        assert pt.get_pc() == 0
+        # f329 removed 2026-10-01: drain-stall gating deleted with the drain FSM.
 
     def test_f330_bc_commit_info_interrupt(self):
         """F-330: commit_info[tid].interruptPending triggers set_interrupt_pending.
@@ -1079,7 +1170,7 @@ class TestBackwardCtrlBusRestructure:
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         bc = make_backward_ctrl_bus()
         bc.commit_info[0] = CommitInfo(interruptPending=True)
         fetch.backward_ctrl(bc)
@@ -1091,7 +1182,7 @@ class TestBackwardCtrlBusRestructure:
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
-        pt._state_pc = 0x1000
+        pt._pending_ptr = 8  # D16: a seated assembly position
         pt._state_interrupt_pending = True
         bc = make_backward_ctrl_bus()
         bc.commit_info[0] = CommitInfo(clearInterrupt=True)
@@ -1186,17 +1277,19 @@ class TestFTExitPreDecodeFacts:
 
     def _inst_at_ft_exit(self, pt, insn, **kw):
         """Build the FT's EXIT instruction from real encoding bytes."""
+        # ADR-0052 D16: the exit is stated as a POSITION (window 0x1000, last
+        # granule slot 0), not as an address this stage compares its PC against.
         return pt.build_inst(
             pc=0x1000, next_pc=0x1002, machInst=insn,
-            ftq_end_pc=0x1002, **kw
+            stamp_window_base=0x1000, stamp_term_slot=0, **kw
         )
 
     def test_a_non_resident_control_transfer_at_the_ft_exit_is_a_branch(self):
-        """`ftq_is_branch=0` (the BTB has no record) but the exit instruction
+        """`stamp_is_branch=0` (the BTB has no record) but the exit instruction
         IS a control transfer: the pre-decode fact must still be there."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        inst = self._inst_at_ft_exit(pt, self.C_J, ftq_is_branch=False)
+        inst = self._inst_at_ft_exit(pt, self.C_J, stamp_is_branch=False)
         assert inst.fd_inst_is_branch is True, (
             "pre-decode must see a control transfer in c.j"
         )
@@ -1205,7 +1298,7 @@ class TestFTExitPreDecodeFacts:
         """The negative control: the same FT shape with a non-control exit."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        inst = self._inst_at_ft_exit(pt, self.ADDI, ftq_is_branch=False)
+        inst = self._inst_at_ft_exit(pt, self.ADDI, stamp_is_branch=False)
         assert inst.fd_inst_is_branch is False
 
     def test_the_ft_prediction_is_exit_scoped(self):
@@ -1215,8 +1308,9 @@ class TestFTExitPreDecodeFacts:
         pt = fetch._cfg_per_thread[0]
         inst = pt.build_inst(
             pc=0x1000, next_pc=0x1002, machInst=self.C_J,
-            ftq_end_pc=0x1008, ftq_is_branch=False,
-            ftq_predicted_taken=True,
+            stamp_window_base=0x1000, stamp_term_slot=3,
+            stamp_is_branch=False,
+            stamp_term_kind=int(TermKind.TAKEN),
         )
         assert inst.fd_inst_is_branch is True
         assert inst.fd_inst_pred_taken is False, (

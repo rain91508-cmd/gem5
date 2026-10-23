@@ -57,10 +57,14 @@ field's **meaning** changes.
 | `window_base` | AddrWidth | **NEW** | `align_down(start_pc, FT_SIZE)`. Carried so Fetch needs no `FT_SIZE` and Decode can compute slot indices. |
 | `slots_valid` | 16 bits | **NEW** | Member bitmap at 2B granularity of the window, indexed **absolutely**: bit *i* = a BTB-resident member's **last-2-byte** granule is at offset `2i` from `window_base` (BAC §0.2(1)), so the member's START is `2i` for a 16-bit branch and `2i − 2` for a 32-bit one. A member can therefore be marked in a window that fetched only its trailing half — BAC §0.2(6) rules which FT owns such an instruction, and §2.1 states Fetch's side of it. **Bit-for-bit identical to the BPU row's `ft_bitmap` (BPU v2 §2.1)** — chosen deliberately so the whole v2 frontend has **one member-set representation and no conversion at any boundary**. Member `i` sets bit `records[i].offset`, which is **absolute**, not the FT-relative index `i`. |
 | ~~`slot_size`~~ | — | ~~NEW~~ **DELETED (ADR-0051 OQ-2).** **DELETED by ADR-0051's OQ-2 ruling (2026-10-09).** The field existed because `inst_size` cannot be implied by a presence bit, and it died for the reason §0.2 gives: after §0.2(2) no range endpoint reads a size, after §0.2(1) no key does, and Fetch's attach takes the length from its own pre-decode of the instruction (delta §2.1). The audit that settled it is blunt — the payload was carried by four files and read by none.
-| `is_branch` | 1 | **MEANING CHANGED** | v1: "the exit instruction is a branch". v2: **"this FT ends the BB"** (BAC §1.1 R1). `is_branch=1` with `branch_taken=0` is **legal and common** — an all-not-taken member set ends the BB at the window edge, with no taken branch at all. |
+| `is_branch` | 1 | **MEANING CHANGED** | v1: "the exit instruction is a branch". v2: **"this FT ends the BB"** (BAC §1.1 R1) — at least one BTB record was hit in the window. It is NOT terminal-ness: `is_branch=1` with `term_kind=NO_TERMINAL` is **legal and common**, an all-not-taken member set that ends the BB at the window edge with no taken branch at all. |
+| `term_kind` | 2 | **NEW (ADR-0052 D16)** | How the FT ends, as ONE stated fact: `NO_TERMINAL` (the target runs out at its last granule, nothing predicted taken) or `TAKEN` (the granule at `term_slot` is predicted taken to `pred_target`). It replaces `branch_taken`, which was the same fact in a field named for a branch property and left "which granule is last" to be re-derived from `end_pc` by every consumer. `TAKEN` is legal only with a non-zero `pred_target`: the producer demotes a target-less taken terminal (BPU v2 §1.8 step 4b), and the FTQ counts any entry that arrives with the forbidden pair (`ftq_term_taken_no_target`, want 0). |
+| `term_slot` | 4 | **NEW (ADR-0052 D16)** | The FT's LAST granule in **absolute window slots** — the same keying as `slots_valid` and the DynInst's `slot`: `(end_pc - window_base) / 2 - 1`. Both end-of-FT laws put the last granule there (a taken exit at `key + 2`, an all-NT FT at the window edge), so one expression serves both and the assembly never re-derives a position from an address. `-1` = no boundary in view. |
 
 Unchanged and still required: `start_pc`, `end_pc` (exclusive), `pred_target`
-(`0` = no terminal, A-3 sentinel), `branch_taken`, `bb_idx`, `bpu_history_valid`.
+(`0` = no terminal, A-3 sentinel), `bb_idx`. Deleted since this table was first
+written: `branch_taken` (folded into `term_kind`, ADR-0052 D16) and
+`bpu_history_valid` (ADR-0052 D13 ruling 5).
 
 **Control-miss fact.** An FT exit that is *predicted taken* but is **not** a
 control instruction is a **control miss**: the FT-level prediction is
@@ -90,10 +94,12 @@ propagation. Consequences:
      `BPU.cur_bb_idx` either — that is the arena's newest row, and
      `hist_squash_to` frees only rows strictly younger than its anchor, so a
      newest-row anchor releases nothing. Per the 2026-09-25 anchor law each
-     squash/resteer carries the row of **its own causing instruction**
-     (`bc_bb_idx` / `dec_bpu_bb_idx` / `bac_resteer_req_bb_idx`), validated by
-     BAC. The port is now uncalled; the FTQ documents the same retirement
-     (FTQ §1.2).
+     squash carries the row of **its own causing instruction**
+     (`bc_bb_idx` / `dec_bpu_bb_idx`), validated by
+     BAC — the third name this list used to carry, `bac_resteer_req_bb_idx` from Fetch,
+     was deleted with the resteer leg by ADR-0052 D16 #116 (§2.3), so the law stands with
+     two sources. The port no longer exists rather than merely standing uncalled; the FTQ
+     documents the same retirement (FTQ §1.2).
   2. The per-thread `_entries_by_bb_idx` dict keyed on `bb_idx` collides across
      a BB's FTs (last insert wins). **`ftq_get_by_bb_idx` is deleted** (BAC §1.2
      already lists it as removed as v1-dead); nothing in v2 may key an FTQ
@@ -207,7 +213,9 @@ Per instruction, two facts are derived and one mark is set:
 key       = pc + inst_size - 2                # the branch's LAST-2-BYTE address (§0.2)
 slot      = (key - window_base) >> 1          # ABSOLUTE window slot, 0..15
 is_member = ftq_slots[slot].valid             # this inst IS a BTB-resident branch
-is_exit   = (pc + inst_size >= ftq_end_pc)    # this is the FT's last instruction
+is_exit   = (key_slot >= term_slot)           # this is the FT's last instruction — a
+                                              # POSITION against the stated terminal, not
+                                              # an address against ftq_end_pc (ADR-0052 D16)
 bb_idx    = the index of the FT that COMPLETED this instruction (§0.2(6))
 ```
 
@@ -234,19 +242,26 @@ its low halfword, and completed it once the successor became the queue head. It 
 constraint on the storage, not an optimization: **"there's no carry buffer, only AB0/AB1"**. A carried
 halfword was a third place bytes lived, and the two slots hold everything the walk reads.
 
-**The walk continues at the successor's second granule — and the successor's own terminal outranks it**
-(restated for ADR-0052 D14 rule 4, which supersedes the "two granules past `start_pc`" carry rule). The
-crossing instruction's key *is* `start_pc`, so its four bytes occupy the successor's first granule and a walk
-that resumed at `start_pc` would decode the tail half of an instruction it had already emitted — the shape
-that made `memcpy` die in the functional unit. What the assembly PC does next is not a special rule attached
-to the crossing instruction but the ordinary execution model applied to the target the instruction belongs to:
-when the emission **spends the successor's target** (`next_pc >= AB1.end_pc` — `memcpy`'s loop back-edge is
-exactly that, a 4-byte branch making the successor the single granule `[0x80002780,0x80002782)`), the
-successor's own terminal applies, taken → its `pred_target`, otherwise its `end_pc`; when it does not, the walk
-resumes at `next_pc`, which is the successor's second granule. The old "a carry that is DUE is either
-completed or stalls the walk; it is never skipped" survives as the look-ahead's refuse condition: if
-`AB1`'s stamp does not begin at the key, nothing is emitted and the walk stops — a WAIT, never a guess and
-never a mis-attribution.
+**The walk continues at the successor's second granule — because the position was translated, not because a
+terminal was obeyed** (restated for ADR-0052 D16, which supersedes D14 rule 4's address form of the same law, and
+which in turn supersedes the "two granules past `start_pc`" carry rule). The crossing instruction's key *is* the
+successor's first granule, so its four bytes spend that granule and a walk that resumed at the successor's first
+granule would decode the tail half of an instruction it had already emitted — the shape that made `memcpy` die in
+the functional unit. What the assembly does next is not a special rule attached to the crossing instruction and not a
+jump: the emission has **entered** the look-ahead, so the **Assembly pointer** seats on the successor's second
+granule, and the end-of-cycle shift **translates** that position by one stage rather than re-seating it. The
+straddled instruction is therefore emitted exactly once.
+
+**The successor's terminal is a statement, not a steering input** (D16). This section used to say that when the
+emission *spent* the look-ahead's whole target — an address test, `next_pc >= AB1.end_pc` — the successor's own
+terminal "applied": jump to its `pred_target` if taken, else to its `end_pc`. That was the ordinary walk's
+stop-and-jump reached by a second route, and it is **retired with the first route** (§2.2 below): a terminal says the
+target is finished, and the next target in the queue IS the path BAC chose. The positional form of "the emission
+spent the look-ahead" survives for one purpose only — saying the look-ahead is finished-with: `term_slot == 0`, the
+successor's stated last granule *is* its first. That marks the slot used so the cycle's fill may replace it; it
+moves nothing. The old "a carry that is DUE is either completed or stalls the walk; it is never skipped" survives as
+the look-ahead's refuse condition: if `AB1`'s stamp does not begin at the key, nothing is emitted and the walk stops
+— a WAIT, never a guess and never a mis-attribution.
 
 **The lifetime question has no subject, and the squash law replaced it.** A carry used to have a lifetime to
 reason about: it survived a store-to-fetch invalidation and was dropped by a squash (amended 2026-09 and again
@@ -293,14 +308,16 @@ FT. That is the correct reading of §0.2(5)/(6), not a hole — no BB ends there
   the BB row while the BB is still live (`is_branch` means "ends the BB", so an
   all-NT member FT — where the BB really does end — still marks).
 - **Broadening `is_exit` to `>=` does not leak the prediction onto the crossing
-  instruction.** For a terminal-less FT, `ftq_predicted_taken = 0` and
+  instruction.** For a terminal-less FT, `term_kind = NO_TERMINAL` and
   `pred_target = 0`, so `pred_taken` and `pred_pc` stay at their fall-through
   values; the prediction-attach rule is unchanged.
 - The per-instruction facts attached for interior members are
-  `{bb_idx, is_member, slot}`. **The FT-level `pred_target` / `branch_taken`
+  `{bb_idx, is_member, slot}`. **The FT-level `pred_target` / `term_kind`
   apply ONLY to the exit instruction**, unchanged from v1 — interior members
   must not inherit them (the v1 "non-branch instruction wrongly marked
-  predicted-taken" behaviour, the exit-scoped prediction).
+  predicted-taken" behaviour, the exit-scoped prediction). Exit-ness itself is
+  `slot >= term_slot` (ADR-0052 D16), the `>=` of §5.2's F-29 ruling restated in
+  positions instead of addresses.
 
 **No `k_cnt` field is attached.** It is derived at the BPU from the retained row
 (BPU v2 §0, BAC §0) — there is no `fd_inst_k_cnt`, no `dr_inst_k_cnt`, no
@@ -356,16 +373,29 @@ straddle-into-unmapped-region case, `rv64uc-v-rvc`, still fails pre-existing (#9
 `-v-` is not run locally, so #90 stays open on its own merits and this section states the law without
 claiming the gate read it.
 
-### 2.2 Stop-and-jump (delta on Fetch §3.1)
+### 2.2 The terminal is a stated position; Fetch steers with nothing (delta on Fetch §3.1)
 
-Unchanged predicate `pred_target != 0` (A-3's sentinel). **An all-NT ending FT
-has `is_branch=1` and `pred_target=0`**, so Fetch does NOT jump at its edge —
-it continues to the next FT's `start_pc` (which equals this FT's `end_pc`). That
-is the intended fall-through. Note this is the case v1 could not express
-(`is_branch=1, pred_target=0`), so any v1-derived assertion that
-"`is_branch ⇒ pred_target != 0`" must be retired.
+**Retired: the stop-and-jump.** This section used to state the rule as Fetch's predicate — `pred_target != 0` at the
+target's edge means jump there. **No row of that form survives** (ADR-0052 D16, 2026-10-21): a predecode stage that
+computes no program counter has nothing to jump with, and the jump was never needed. A fetch target's terminal says
+the target is **finished**; the next target in the queue IS the path the predictor chose, because BAC moved its own
+front when it predicted taken. Where the path is wrong, Decode says so (§2.3).
 
-### 2.3 Control-miss check (delta on Fetch §3.3)
+**What the stated facts are for.** `term_kind`/`term_slot` are the terminal in the producer's own vocabulary — a kind
+(`TAKEN` / `NO_TERMINAL`) and a position in the absolute window frame — and they travel to the DynInst, where they
+scope the prediction to the exit instruction (Fetch §1.4/§3.5, §2.1 above). The equivalence this section drew between
+`pred_target != 0` and `term_kind == TAKEN` still holds as a statement about the **producer** (A-3's sentinel; the two
+are equal because a taken terminal with no target is demoted at the producer, counted
+`ftq_term_taken_no_target`, want-0), but nothing consumes it as a Fetch decision any more, and `pred_target` is now
+purely instruction payload.
+
+**An all-not-taken ending FT still has `is_branch=1` and `pred_target=0`.** It ends at its terminal slot with kind
+`NO_TERMINAL`, and the queue's next target is simply the next target — the intended fall-through. Note this is the
+case v1 could not express (`is_branch=1, pred_target=0`), so any v1-derived assertion that
+"`is_branch ⇒ pred_target != 0`" must be retired, and so must any assertion that `is_branch` is terminal-ness: it
+means "a BTB record was hit in this window" (CONTEXT.md **Terminal**).
+
+### 2.3 Control-miss check (delta on Decode §3.3 Case 1 — was Fetch §3.3)
 
 **Control-miss trigger (normative):**
 
@@ -378,21 +408,32 @@ i.e. **"a predicted-taken FT whose exit is not a branch."** The FT-level
 prediction is already **exit-scoped**, so the trigger is one *pre-decode* fact
 about the exit instruction — no terminal bit is required.
 
-This is the model's **only** `bac_resteer` producer, and it names the exit
-instruction's row as the resteer anchor (`fd_inst_bb_idx`; §1.4 of the BAC v2
-spec makes that field mandatory).
+**Who owns it (ADR-0052 D16, 2026-10-21).** This section called Fetch's pre-decode the model's **only**
+`bac_resteer` producer. That producer no longer exists: Fetch raises no resteer at all (Fetch §1.7/§3.4/§3.7), and
+the check lives where the full decode does — Decode's Case 1, which compares exactly this pair of facts and resolves
+it as a squash anchored on the causing instruction with `is_branch_mispredict=False`, so the BPU is not trained. The
+**trigger is unchanged**; only the owner moved, and the row it names as its anchor (`fd_inst_bb_idx`, mandatory under
+BAC §1.4's anchor law) is the same row on either side of the transfer. BAC's leftover input is
+gone with it: task #116 (2026-10-22) deleted the rest of the leg end to end — BAC's
+`bac_resteer_from_fetch` input, its resteer buffer, the tick's consume leg and the ack pulse,
+Fetch's receiving half, and the `o3/interfaces/fetch_bac_ifc.py` module (BAC §1.4).
 
-### 2.4 FT pop (delta on Fetch §3.1)
+### 2.4 FT pop (delta on Fetch §2.6 — was "consume while `pc >= end_pc`")
 
-Unchanged: consume while `pc >= end_pc` with the single-owner `pop_owner_ft`
-guard. v2 adds no case — an all-NT FT pops by the same `>=` test once Fetch
-walks to the window edge.
+**Rewritten by ADR-0052 D13/D14/D16.** The rule this section stated — the queue position is freed as Fetch consumes a
+target past `pc >= end_pc`, under a single-owner `pop_owner_ft` guard — is gone in all three of its parts. The pop
+belongs to the **fill**: freeing the ledger entry and releasing the queue's head position are one act, in one cycle,
+at the moment the target's bytes and stamp move into a stage, whichever stage it is (Fetch §2.6, D13 ruling 3, D14
+rule 3). Consumption marks the slot used and touches the queue never again. There is no `pop_owner_ft` guard because
+there is no consumption-time pop left to arbitrate, and there is no `pc >= end_pc` test because the walk stops at the
+target's **stated terminal position**, not at an address (D16). An all-not-taken target pops by the same fill as any
+other; its terminal slot is the window's last granule, which is the position the old edge test derived from `end_pc`.
 
-### 2.5 PC-below-range arm: the resteer is DELETED, Fetch waits (2026-09-25)
+### 2.5 PC-below-range arm: deleted as a state, replaced by the fault seal (2026-09-25 → ADR-0052 D16/D17)
 
 Fetch's lower-bound guard (`pc < ftq_start_pc`) used to pop the head *and* ask
-BAC for a resteer to `pc`. Both actions were wrong, and the second is now
-forbidden by the anchor law:
+BAC for a resteer to `pc`. Both actions were wrong; the second is now deleted outright
+with the leg (ADR-0052 D16 #116, BAC §1.4) and was already forbidden by the anchor law:
 
 - **The resteer was a duplicate.** Measured on `rv64ui-p-add`: the corrective
   reached BAC at cycle 2346 (`type=1 anchor=2 pc=0x80000034 tgt=0x80000038`) and
@@ -401,19 +442,39 @@ forbidden by the anchor law:
 - **It had no row to name**, which is what the anchor law refuses to paper over.
 - **The pop discarded the wrong thing**: the FT BAC was about to build on.
 
-The condition itself is *reachable* — the arm is not dead code, so an
-assertion there would have failed the run. What it actually is: Fetch's PC was
-redirected **backwards into a region whose FT had already been popped**, while
-the squash that did it is still in flight (BAC `Squashing`, so no replacement FT
-exists yet). The correct response is to **wait one cycle**:
+**What replaced the 2026-09-25 ruling's "Fetch waits".** This section's answer was to park the thread in `FtqWait`
+for a cycle — a state that ADR-0052 D9.4/D13 had already deleted (a cycle that cannot proceed writes **no status**,
+§Fetch 3.1/6.1), and an address comparison that ADR-0052 D16 deletes outright: the guard asked whether a PC had
+reached a staged range, and under the pointer law the assembly's position cannot be below the stage it names, so the
+condition is no longer statable rather than merely unfired. The counter that watched it, `pc_below_stage`, is deleted
+rather than retired at 0.
 
-```
-if pc < ftq_head.start_pc:  status <- FtqWait        # no pop, no resteer
-```
+But the arm had a second, unnoticed job, and deleting it was not free. The stall was reached on seven `-p-` tests for
+3,402 cycles in total (983 `rv64ud-p-move`, 886 `rv64ui-p-ma_data`, 749 `ld_st`, 573 `st_ld`, 139 `xperm8`, 27
+`bset`, 23 `bclr`) — and **every one of those occurrences followed a synchronous fetch fault DynInst**: surfacing
+the fault marks the slot used but moves no position, so the end-of-cycle shift brings the SUCCESSOR window into the
+assembled stage, a window that very often carries the same instruction-page fault. With the address guard gone, the
+pointer would simply be seated on that stale successor and the walk would emit a fresh fault DynInst per window per
+cycle — wrong-path exceptions younger than the fault already in the stream, which is exactly what a synchronous
+exception must not permit. Decode's continuity check is not the catcher, because its correct redirect lands inside
+the faulted window.
 
-**Verified:** `o3-block-tests/Fetch` (208 green) including
-`TestAssertionANoBBLeftUnmarked::test_rv64ui_p_add_leaves_no_bb_unmarked`, which
-is the real-run guard that produced the trace above.
+**The law that replaces it is the fault seal (ADR-0052 D17).** A synchronous fetch fault DynInst is an exit: the
+cycle that surfaces or delivers one seals the thread, the assembly does not run while sealed, and only a squash
+un-seals. It is counted `fetch_fault_seal_cycles`, and it is **not a want-0 number** — it is the same stall with a
+rule behind it instead of an accident in front of it, and the substitution is cycle-for-cycle exact against the
+figures above (983 on `rv64ud-p-move`, 886 on `rv64ui-p-ma_data`). The seal is deliberately **not** the
+`TrapPending` status, which the priority chain releases the very next cycle; and the delivery of a held fault is not
+blocked by the seal, or the fault it waits for would never arrive. See Fetch §3.9.
+
+The wait this section described as one cycle is now bounded only by the trap the fault provokes, and that is the
+honest description of the change. The ~980-cycle starvation on tests that then **pass** is filed as a separate
+defect: a fault DynInst's path to a trap is not what re-anchors the front end promptly.
+
+**Verified:** `o3-block-tests/Fetch` (208 green at the time of the 2026-09-25 ruling) including
+`TestAssertionANoBBLeftUnmarked::test_rv64ui_p_add_leaves_no_bb_unmarked`, which is the real-run guard that produced
+the trace above. The seal's own anchors are the `fetch_fault_seal_cycles` reading and the fault-seal tests shipped
+with D17.
 
 ---
 
@@ -482,7 +543,7 @@ see §5.4).
 |---|---|---|---|
 | N | BAC drives `bac_to_ftq` (≤1 FT) | — | — |
 | N+1 | entry inserted; head register updated | read head; begin I-cache | — |
-| N+2 | — | per inst: `slot=(pc+inst_size−2−window_base)>>1` (key slot, §2.1); attach `{bb_idx, is_member}`; mark ① on `is_exit ∧ is_branch`; stop-and-jump on `pred_target≠0` | receives insts next cycle |
+| N+2 | — | per inst: `slot=(pc+inst_size−2−window_base)>>1` (key slot, §2.1); attach `{bb_idx, is_member}`; mark ① on `is_exit ∧ is_branch`; the exit carries the target's stated terminal (`term_kind`/`term_slot`) and **nothing else happens at the edge** — no jump, because assembly steers with no address (§2.2, ADR-0052 D16) | receives insts next cycle |
 
 Unchanged from v1 §4 of each spec except the two new entry fields riding the
 existing path.

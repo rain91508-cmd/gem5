@@ -24,6 +24,7 @@ downstream pins.
 import pytest
 
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickReq
+from o3.interfaces.types import TermKind
 from o3.per_thread_fetch_cl import (
     _AB0,
     _AB1,
@@ -71,15 +72,32 @@ def make_pt(pc, buf, cache_blk=64):
     The slots have FIXED roles — `_AB0` holds the older bytes, the fetch target being
     assembled, `_AB1` the look-ahead — so a fixture that wants "the walk has the
     window in hand" stages `_AB0` and nothing else.
+
+    Restated for ADR-0052 D16: `pc` is no longer written to a stored assembly PC (that
+    state is deleted). It is written as the POINTER, at the granule `pc` names inside
+    the staged window — the same expression `_load_stage_at`/'`get_pc()`' use, so a
+    fixture that parks the assembly mid-window says so positionally. When `pc` is the
+    window base this is granule 0, which is what the seating law would produce anyway.
     """
     pt = make_per_thread_fetch(cfg_cache_blk_size=cache_blk)
     pt._pending_status = FetchStatus.Running
-    pt._pending_pc = pc
     pt._pending_fetch_buf_valid[_AB0] = True
     # FetchCL/Fetch block tests align the line PC with _align_to_buffer.
-    pt._pending_fetch_buf_pc[_AB0] = pc & ~(cache_blk - 1)
+    base = pc & ~(cache_blk - 1)
+    pt._pending_fetch_buf_pc[_AB0] = base
     pt._pending_fetch_buf[_AB0] = buf
+    pt._pending_ptr = (pc - base) // 2  # D16: the position `pc` described
     return pt
+
+
+def _term_slot(end_pc, window_base):
+    """The producer's own position expression (ADR-0052 D16).
+
+    A fixture that stages a fetch target is playing BAC's part, so it states the
+    terminal's slot the way BAC does -- `(end_pc - window_base)/2 - 1` -- rather
+    than inventing a position the producer would never derive.
+    """
+    return -1 if not end_pc else (end_pc - window_base) // 2 - 1
 
 
 def v2_ft(pt, **kwargs):
@@ -99,15 +117,21 @@ def v2_ft(pt, **kwargs):
     on the target's RANGE covering the PC (`start_pc <= pc < end_pc`), not on a window
     match, because a fetch target's `start_pc` is window-aligned only by accident.
     """
+    _end = kwargs.pop("pt_ftq_end_pc", 0)
+    _wbase = kwargs.pop("pt_ftq_window_base", 0)
+    _taken = kwargs.pop("pt_ftq_predicted_taken", False)
     pt._pending_fetch_buf_ft[_AB0] = FetchTargetStamp(
         start_pc=kwargs.pop("pt_ftq_start_pc", 0),
-        end_pc=kwargs.pop("pt_ftq_end_pc", 0),
+        end_pc=_end,
         bb_idx=kwargs.pop("pt_ftq_bb_idx", None),
-        window_base=kwargs.pop("pt_ftq_window_base", 0),
+        window_base=_wbase,
         slots_valid=kwargs.pop("pt_ftq_slots_valid", 0),
         pred_target=kwargs.pop("pt_ftq_pred_target", 0),
         is_branch=kwargs.pop("pt_ftq_is_branch", False),
-        branch_taken=kwargs.pop("pt_ftq_predicted_taken", False),
+        term_kind=(
+            int(TermKind.TAKEN) if _taken else int(TermKind.NO_TERMINAL)
+        ),
+        term_slot=_term_slot(_end, _wbase),
     )
     assert not kwargs, f"unmapped tick-request fields: {sorted(kwargs)}"
     return PerThreadFetchTickReq()
@@ -240,7 +264,8 @@ class TestIsExitGeTest:
             start_pc=0x1000,
             end_pc=0x1020,
             is_branch=True,  # terminal-less all-NT: is_branch=1
-            branch_taken=False,
+            term_kind=int(TermKind.NO_TERMINAL),
+            term_slot=15,  # the window edge IS the last granule
             pred_target=0,  # §2.2: no jump at an all-NT edge
             bb_idx=3,
             window_base=0x1000,
@@ -277,7 +302,12 @@ class TestIsExitGeTest:
         assert pt._pending_ab_used[_AB0] is False, (
             "the walk treated a wait as an abandonment (D14 rule 2)"
         )
-        assert pt._pending_pc == 0x101E
+        assert pt._pending_ptr == 15, (
+            "a wait moved the assembly: the crossing granule is re-reached next cycle "
+            "with the predecessor still in place"
+        )
+        # ADR-0052 D16: the address is a VIEW of the position, not the state.
+        assert pt.get_pc() == 0x101E
         assert resp.pt_ftq_pop_req is False
 
         # Forward progress: the look-ahead lands, and the SAME instruction appears.
@@ -291,7 +321,8 @@ class TestIsExitGeTest:
             window_base=0x1020,
             slots_valid=0b1,  # key 0x1020 is slot 0 of window 0x1020
             is_branch=True,
-            branch_taken=True,
+            term_kind=int(TermKind.TAKEN),
+            term_slot=0,
             pred_target=0x2000,
         )
         resp2 = pt.tick(PerThreadFetchTickReq())
@@ -328,10 +359,11 @@ class TestIsExitGeTest:
             window_base=0x1020,
             slots_valid=0b1,
             is_branch=True,
-            branch_taken=True,
+            term_kind=int(TermKind.TAKEN),
+            term_slot=0,
             pred_target=0x2000,
         )
-        pt.tick(PerThreadFetchTickReq())
+        resp = pt.tick(PerThreadFetchTickReq())
         insts = drain(pt)
         carried = [i for i in insts if i.fd_inst_pc == 0x101E]
         assert len(carried) == 1, (
@@ -355,10 +387,23 @@ class TestIsExitGeTest:
             "the look-ahead's prediction must ride the instruction that IS its terminal"
         )
         assert c.fd_inst_pred_pc == 0x2000
-        # D14 rule 4: the emission spent the look-ahead's one-granule target, so the
-        # assembly PC takes THAT target's own terminal — the stop-and-jump whose
-        # absence froze `memcpy`.
-        assert pt._pending_pc == 0x2000
+        # D14 rule 4 as restated by ADR-0052 D16: the emission spent the look-ahead's
+        # whole one-granule target, and there is NO jump to its `pred_target` any more.
+        # The straddle SEATS the pointer in `_AB1` at its second granule (its first was
+        # this instruction's tail); the prediction rides the DynInst above, and the
+        # successor's own path is what the next presented target — BAC's, not a choice
+        # made here — will seat the next fill on.
+        assert pt._pending_ptr == pt._cfg_window_granules + 1, (
+            "the straddle did not seat the assembly on the look-ahead's second "
+            f"granule: ptr={pt._pending_ptr}"
+        )
+        # The response's `pt_new_pc` is the pointer's description against the stage the
+        # walk assembled (Phase 3, before the cycle's slot teardown); the spent
+        # look-ahead's own granule 1 is 0x1022.
+        assert resp.pt_new_pc == 0x1022, (
+            "the assembled position is not the look-ahead's second granule: the "
+            "assembly jumped instead of seating"
+        )
         assert pt._pending_ab_used[_AB0] is True
         assert pt._pending_ab_used[_AB1] is True, (
             "the straddle completed the look-ahead's target too, so both slots are "
@@ -481,6 +526,171 @@ class TestFTExitFactsForBranchlessAndMemberFTs:
         )
 
 
+
+# ======================================================================
+# ADR-0052 D16 — the terminal is STATED by the producer, not derived here
+# ======================================================================
+
+
+class TestTerminalIsStatedByTheProducer:
+    """`build_inst` reads `ftq_term_slot` / `ftq_term_kind`; it no longer owns an
+    address comparison, and it no longer repairs a producer that forgot its law.
+
+    These three pins are a pair of opposites with the BACV2 formation pins: BAC
+    states the position (`test_terminal_ft_ends_exclusive_at_the_terminal`), and
+    the assembly consumes the statement.  A fixture can therefore put a slot in
+    the stamp that `end_pc` would never have produced — the machine cannot reach
+    that state, and that is precisely what makes the pin say which field the code
+    reads instead of which field the address implies.
+    """
+
+    def _stamp_ft(self, pt, **over):
+        """Stage `_AB0` with an explicit terminal, bypassing `v2_ft`'s mapping.
+
+        `v2_ft` derives `term_slot` from `end_pc` the way BAC does; these pins need
+        a stamp whose slot is INDEPENDENT of its address, so the field is written
+        here and nowhere else.
+
+        The fixtures tile the window with BEQ: a non-control instruction carrying an
+        FT-level direction IS the control miss, and since ADR-0052 D16 the assembly
+        does not notice it — Decode's Case 1 squashes the front end one stage later,
+        which would discard the very granules these pins are counting.  These pins are
+        about which granule the STAMP selects, so pre-decode and prediction stay on the
+        same side.
+        """
+        ft = FetchTargetStamp(
+            start_pc=over.pop("start_pc", 0x1000),
+            end_pc=over.pop("end_pc", 0x1010),
+            bb_idx=over.pop("bb_idx", 7),
+            window_base=over.pop("window_base", 0x1000),
+            slots_valid=over.pop("slots_valid", 0b10001000),
+            pred_target=over.pop("pred_target", 0x3000),
+            is_branch=over.pop("is_branch", True),
+            term_kind=over.pop("term_kind", int(TermKind.TAKEN)),
+            term_slot=over.pop("term_slot", 7),
+        )
+        assert not over, f"unmapped stamp fields: {sorted(over)}"
+        pt._pending_fetch_buf_ft[_AB0] = ft
+        return PerThreadFetchTickReq()
+
+    def test_the_exit_is_the_stated_slot_and_not_the_end_address(self):
+        """Same bytes, same `end_pc`, an EARLIER stated slot: the whole emitted SET moves.
+
+        Under the law D16 replaces, exit-ness was `pc + size >= end_pc` and only the
+        instruction ending on `end_pc` could carry the FT's direction.  Here `end_pc`
+        says 0x1010 (key slot 7) while the stamp states slot 3.
+
+        Restated for ADR-0052 D16 step 2: the stated slot is not only the EXIT test, it
+        is the WALK'S BOUND (`granule > term_slot` stops the assembly), so a producer
+        that states an early terminal decides which instructions exist at all: the walk
+        emits the granules up to slot 3 and no further, and the last of them is the one
+        that carries the direction.  A pass that still read the address would emit four
+        instructions with `[False, False, False, True]`; a pass that read the slot for
+        the flag only would emit four as well.  Both are excluded by the SET, not by the
+        flag alone.
+        """
+        pt = make_pt(0x1000, window_words(BEQ, BEQ, BEQ, BEQ))
+        pt.tick(
+            self._stamp_ft(pt, term_slot=3, term_kind=int(TermKind.TAKEN))
+        )
+        insts = drain(pt)
+        assert [i.fd_inst_pc for i in insts] == [0x1000, 0x1004], (
+            "the assembly ran to the address, not to the slot the producer stated: "
+            f"{[hex(i.fd_inst_pc) for i in insts]}"
+        )
+        assert [i.fd_inst_pred_taken for i in insts] == [False, True], (
+            "the exit set came from `end_pc`, not from the slot the producer "
+            f"stated: {[hex(i.fd_inst_pc) for i in insts if i.fd_inst_pred_taken]}"
+        )
+        assert insts[-1].fd_inst_pred_pc == 0x3000
+        # Nothing past the stated terminal was assembled out of the bytes the slot
+        # still holds: the terminal, not the window, bounds the walk.
+        assert pt._pending_ptr > 3, (
+            f"the walk did not stop on the stated slot: ptr={pt._pending_ptr}"
+        )
+        assert pt._pending_ab_used[_AB0] is True, (
+            "reaching the stated terminal finishes the target (D14 rule 2 restated "
+            "positionally); a slot left V can never be replaced by a fill"
+        )
+
+    def test_the_same_stamp_with_the_producers_own_slot_marks_one_exit(self):
+        """The negative control for the pin above, at the slot BAC would state."""
+        pt = make_pt(0x1000, window_words(BEQ, BEQ, BEQ, BEQ))
+        pt.tick(
+            self._stamp_ft(pt, term_slot=_term_slot(0x1010, 0x1000))
+        )
+        insts = drain(pt)
+        assert [i.fd_inst_pred_taken for i in insts] == [
+            False,
+            False,
+            False,
+            True,
+        ]
+
+    def test_the_kind_carries_the_direction_and_the_slot_only_the_position(
+        self,
+    ):
+        """The fold, in one fixture: identical position, different kind.
+
+        `term_slot` says where the target ends.  `term_kind` says whether
+        execution leaves there.  An all-not-taken FT whose last granule is slot 7
+        selects an exit and predicts NOTHING taken; the same slot with `TAKEN`
+        predicts the exit.  So `branch_taken` (which used to be the direction and
+        nothing else) is not recoverable from the position, and the position is
+        not recoverable from the direction — which is why they are two fields and
+        why the third field they used to share a name with (`is_branch`, "a BTB
+        record was hit") is a third fact and stays out of both.
+        """
+        for kind, expected in (
+            (int(TermKind.NO_TERMINAL), [False, False, False, False]),
+            (int(TermKind.TAKEN), [False, False, False, True]),
+        ):
+            pt = make_pt(0x1000, window_words(BEQ, BEQ, BEQ, BEQ))
+            pt.tick(self._stamp_ft(pt, term_kind=kind, term_slot=7))
+            assert [
+                i.fd_inst_pred_taken for i in drain(pt)
+            ] == expected, f"kind={kind}"
+
+    def test_a_no_terminal_view_selects_no_exit_at_all(self):
+        """`term_slot = -1` is the "no boundary in view" case, and it is what the
+        deferred-fault DynInst is given.  With no position the prediction has no
+        carrier, whatever the kind says — the pair is inert, not taken-with-a-target."""
+        pt = make_pt(0x1000, window_words(BEQ, BEQ, BEQ, BEQ))
+        pt.tick(
+            self._stamp_ft(pt, term_kind=int(TermKind.TAKEN), term_slot=-1)
+        )
+        insts = drain(pt)
+        assert not any(i.fd_inst_pred_taken for i in insts)
+        assert all(i.fd_inst_pred_pc == i.fd_inst_pc + 4 for i in insts)
+
+    def test_the_deleted_assembly_side_demotion_is_now_the_producers_law(self):
+        """A `TAKEN` with no target emits the ghost — ON PURPOSE, and that is the
+        sentence that makes `ftq_term_taken_no_target` load-bearing.
+
+        `build_inst` used to repair this pair before building the DynInst.  ADR-0052
+        D16 deleted that copy because the producer already refuses to publish the
+        pair (BPU v2 §1.8 step 4b, pinned by
+        `test_targetless_taken_terminal_is_demoted_at_the_producer` and
+        `test_the_l2_triple_applies_step_4bs_demote_too`), and `ftq_cl` counts any
+        entry that arrives with it anyway.  This pin is the FALSIFICATION of "the
+        deleted guard was dead": the state is still expressible in a stamp, and in
+        this model it still produces the `{pred_taken=True, pred_pc=0}` contradiction
+        that made the `-v-` ghost destructive.  What changed is who prevents it.
+        """
+        pt = make_pt(0x1000, window_words(BEQ, BEQ, BEQ, BEQ))
+        pt.tick(
+            self._stamp_ft(
+                pt, term_kind=int(TermKind.TAKEN), term_slot=7, pred_target=0
+            )
+        )
+        exit_inst = drain(pt)[-1]
+        assert exit_inst.fd_inst_pred_taken is True
+        assert exit_inst.fd_inst_pred_pc == 0, (
+            "assembly repaired the pair, so the producer's law is not the only "
+            "thing preventing the ghost and this pin's premise is wrong"
+        )
+
+
 # ======================================================================
 # §2.1 — the FT-level prediction stays exit-scoped
 # ======================================================================
@@ -590,114 +800,85 @@ class TestAttachedFactsAndKcntAbsence:
 
 
 # ======================================================================
-# §2.3 — the control-miss re-expression
+# §2.3 — the control-miss re-expression: the coverage MOVED, it is not dropped
 # ======================================================================
 
+# `TestControlMissReExpression` (delta §2.3, three pins on
+# `resp.pt_bac_resteer_req_valid` / `_pc`) is retired with ADR-0052 D16 step 2: the
+# leg it pinned is deleted end to end (`pt_bac_resteer_req_*` on the per-thread
+# response, `FetchCL.bac_resteer_to_bac`, BAC's `bac_resteer_from_fetch`, the
+# `fetch_resteer_to_bac` counter), so there is nothing left to exercise here. The
+# coverage lives in Decode now, which already makes exactly this comparison and
+# resolves it as `_initiate_decode_squash(..., is_branch_mispredict=False)`:
+# `o3-block-tests/Decode/test_decode_cl.py` (Case 1) and
+# `o3-block-tests/Decode/test_decode_continuity.py` (the general catcher, counted by
+# `decode_continuity_squashes`, want 0).
 
-class TestControlMissReExpression:
-    """Delta §2.3: "a predicted-taken FT whose exit instruction is not a
-    control instruction".
 
-    Under v2 `end_of_bb` implies `is_branch`, so the landed predicate
-    `(not is_branch) ∧ end_of_bb ∧ predicted_taken` has an always-false
-    first conjunct and never fires.  These tests pin the re-expression:
-    the trigger must fire for a predicted-taken FT whose exit is a plain
-    ALU instruction, and must NOT fire for a predicted-taken FT whose
-    exit IS a control instruction.
+# ======================================================================
+# §2.2 — the deleted stop-and-jump, restated as the seating law
+# ======================================================================
+
+W = 32  # the fetch window (P.FtSize at MaxWidth 8): the frame a stamp numbers in
+
+
+def _stage_look_ahead(pt, start, end, data, taken=False, target=0, row=4):
+    """Stage `_AB1` the way a look-ahead fill does: bytes, frame, stated terminal.
+
+    A fill of `_AB1` never touches the pointer (the assembly has not entered it), so
+    this only makes the queue's NEXT presentation exist. `window_base` is the aligned
+    frame, exactly as BAC stamps it, so a target that starts mid-window has a
+    `_start_slot` other than 0 — which is the whole point of the two pins below.
     """
-
-    def test_predicted_taken_ft_with_non_control_exit_is_a_control_miss(self):
-        pt = make_pt(0x1000, window_words(ADDI, ADDI, ADDI, ADDI))
-        req = v2_ft(pt, 
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x1010,
-            pt_ftq_is_branch=True,
-            pt_ftq_predicted_taken=True,
-            pt_ftq_pred_target=0x9000,
-            pt_ftq_bb_idx=9,
-            pt_ftq_window_base=0x1000,
-        )
-        resp = pt.tick(req)
-        assert resp.pt_bac_resteer_req_valid is True, (
-            "a predicted-taken FT whose exit (0x100c) is not a control "
-            "instruction must resteer BAC (delta §2.3)"
-        )
-        assert resp.pt_bac_resteer_req_pc == 0x1010, (
-            "the resteer PC is the fallthrough past the mis-predicted exit"
-        )
-        # ADR-0052 D13 ruling 3 / D14 rule 3: THE FILL IS THE ONLY POP.  A control
-        # miss retires the slot it was assembling (`_retire_stage` -> `C`) and
-        # discards the ledger, and asks the queue for NOTHING; the pop belongs to
-        # the cycle whose fill takes a claim.
-        assert pt._pending_ab_used[_AB0] is True
-        assert resp.pt_ftq_pop_req is False
-        assert pt._pending_peek_rearm_raise is True, (
-            "the resteer destroys the prefetch buffer and arms the cursor re-arm for "
-            "the edge (D13 as-built, the `memcpy` freeze fix); the raise is the veto "
-            "that holds the request port this cycle"
-        )
-        assert resp.pt_icache_req_valid is False, (
-            "a cycle whose ledger is being destroyed asks for nothing"
-        )
-
-    def test_trigger_fires_without_the_ft_level_mark_one(self):
-        """The re-expressed trigger is a fact about the EXIT instruction, so
-        it must fire even when the FT-level mark ① is unavailable.
-
-        A head with `branch_taken=1` but `is_branch=0` carries a prediction
-        the FT does not back with a BB end: under the landed v1 predicate
-        `(not is_branch) ∧ end_of_bb ∧ predicted_taken` the middle conjunct
-        is False and the check silently does NOT fire, so Fetch would
-        instead follow the bogus prediction.  The delta §2.3 form
-        ("a predicted-taken FT whose exit instruction is not a control
-        instruction") fires.
-        """
-        pt = make_pt(0x1000, window_words(ADDI, ADDI, ADDI, ADDI))
-        req = v2_ft(pt, 
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x1010,
-            pt_ftq_is_branch=False,  # no BB end -> mark ① is unavailable
-            pt_ftq_predicted_taken=True,
-            pt_ftq_pred_target=0x9000,
-            pt_ftq_bb_idx=9,
-            pt_ftq_window_base=0x1000,
-        )
-        resp = pt.tick(req)
-        assert resp.pt_bac_resteer_req_valid is True, (
-            "a predicted-taken FT whose exit (0x100c) is not a control "
-            "instruction must resteer BAC (delta §2.3)"
-        )
-        assert resp.pt_bac_resteer_req_pc == 0x1010
-
-    def test_predicted_taken_ft_with_a_control_exit_is_not_a_control_miss(self):
-        pt = make_pt(0x1000, window_words(ADDI, ADDI, ADDI, BEQ))
-        req = v2_ft(pt, 
-            pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x1010,
-            pt_ftq_is_branch=True,
-            pt_ftq_predicted_taken=True,
-            pt_ftq_pred_target=0x9000,
-            pt_ftq_bb_idx=9,
-            pt_ftq_window_base=0x1000,
-        )
-        resp = pt.tick(req)
-        assert resp.pt_bac_resteer_req_valid is False, (
-            "a correctly predicted control exit is not a control miss"
-        )
+    base = start & ~(W - 1)
+    pt._pending_fetch_buf_valid[_AB1] = True
+    pt._pending_fetch_buf_pc[_AB1] = base
+    pt._pending_fetch_buf[_AB1] = data
+    pt._pending_fetch_buf_ft[_AB1] = FetchTargetStamp(
+        start_pc=start,
+        end_pc=end,
+        bb_idx=row,
+        window_base=base,
+        slots_valid=0,
+        pred_target=target,
+        is_branch=taken,
+        term_kind=int(TermKind.TAKEN) if taken else int(TermKind.NO_TERMINAL),
+        term_slot=_term_slot(end, base),
+    )
 
 
-# ======================================================================
-# §2.2 — stop-and-jump and the branch-less / all-NT continuation
-# ======================================================================
+def _start_slot(pt, stage=_AB0):
+    """The seating law read off a staged target (ADR-0052 D16)."""
+    ft = pt._pending_fetch_buf_ft[stage]
+    return (ft.start_pc - ft.window_base) // 2
+
+
+def _upper_window(*vals):
+    """Four-byte instructions packed into the SECOND half of a 32-byte window."""
+    return pack([(16 + 4 * i, v) for i, v in enumerate(vals)])
 
 
 class TestStopAndJumpV2:
-    """Delta §2.2: predicate unchanged (`pred_target != 0`); the new legal
-    state `is_branch=1 ∧ pred_target=0` continues to the next FT."""
+    """Delta §2.2's stop-and-jump is DELETED by ADR-0052 D16; these two pins keep its
+    coverage by stating the law that replaces it.
 
-    def test_all_nt_edge_ft_does_not_jump_and_pops(self):
+    The pair used to assert that the walk WROTE the assembly address: to the FT's
+    exclusive end for an all-not-taken edge, to `pred_target` for a taken terminal.
+    Both writes are gone. What happens now is that the target's STATED terminal bounds
+    the assembly, the walk leaves a position that is nothing but the pointer having
+    advanced, and no position is chosen for what follows: the successor reaches `_AB0`
+    by the cycle's fill or shift, and THAT motion seats the pointer on the successor's
+    own first granule. The direction the jump used to carry stays where it always was —
+    on the DynInst (`fd_inst_pred_taken`/`fd_inst_pred_pc`), for Decode to act on.
+
+    Both pins therefore assert on emitted `fd_inst_pc`s and on the pointer, never on a
+    stored PC.
+    """
+
+    def test_all_nt_edge_ft_finishes_the_target_and_chooses_no_position(self):
         pt = make_pt(0x1000, window_words(ADDI, ADDI, BEQ, ADDI))
-        req = v2_ft(pt, 
+        req = v2_ft(
+            pt,
             pt_ftq_start_pc=0x1000,
             pt_ftq_end_pc=0x1010,
             pt_ftq_is_branch=True,
@@ -706,38 +887,103 @@ class TestStopAndJumpV2:
             pt_ftq_bb_idx=5,
             pt_ftq_window_base=0x1000,
         )
-        resp = pt.tick(req)
-        # No jump: the next-cycle PC is the FT's exclusive end (the next
-        # FT's start_pc), which the normal linear commit already records.
-        assert pt._pending_pc == 0x1010, (
-            "an all-NT ending FT must continue to the next FT's start_pc"
+        # The queue's next presentation, staged the way a look-ahead fill stages it.
+        _stage_look_ahead(
+            pt, 0x1010, 0x1020, _upper_window(ADDI, ADDI, ADDI, ADDI)
         )
-        # ADR-0052 D13 ruling 3 / D14 rule 3: consuming the target marks `_AB0`
-        # used and pops nothing; the queue is released at the NEXT cycle's fill.
+        resp = pt.tick(req)
+        insts = drain(pt)
+        # The target is assembled to its stated slot and no further.
+        assert [i.fd_inst_pc for i in insts] == [
+            0x1000,
+            0x1004,
+            0x1008,
+            0x100C,
+        ], f"assembled {[hex(i.fd_inst_pc) for i in insts]}"
+        assert insts[-1].fd_inst_pred_taken is False
+        # D16: the walk ADVANCES THE POINTER and owns no address. The position it
+        # leaves is the granule the exclusive end names, DESCRIBED by the staged
+        # target — the same answer the deleted jump produced, arrived at by motion.
+        assert pt._pending_ptr == 8, f"ptr={pt._pending_ptr}"
+        assert pt.get_pc() == 0x1010
+        # ADR-0052 D13 ruling 3 / D14 rule 3: consuming the target marks `_AB0` used
+        # and pops nothing; the queue is released at the NEXT cycle's fill.
         assert pt._pending_ab_used[_AB0] is True
         assert resp.pt_ftq_pop_req is False
+        # The successor reached `_AB0` by the SHIFT (no request, no pop), and the
+        # seating law put the assembly on ITS first granule.
+        assert pt.get_stage_ft(_AB0).start_pc == 0x1010, (
+            "the look-ahead did not move into the assembly: the successor arrived by "
+            "something other than the slot protocol"
+        )
+        assert resp.pt_icache_req_valid is False, (
+            "the handover asked for bytes already in hand"
+        )
+        assert pt._pending_ptr == _start_slot(pt) == 8, (
+            "the shift did not seat the successor on its own first granule"
+        )
+        pt.tick(PerThreadFetchTickReq())
+        assert [i.fd_inst_pc for i in drain(pt)][:1] == [0x1010], (
+            "the successor's first granule is not what got assembled"
+        )
 
-    def test_taken_terminal_still_jumps_to_the_predicted_target(self):
+    def test_taken_terminal_seats_the_successor_instead_of_jumping_to_the_target(
+        self,
+    ):
         pt = make_pt(0x1000, window_words(ADDI, BEQ, ADDI, ADDI))
-        req = v2_ft(pt, 
+        req = v2_ft(
+            pt,
             pt_ftq_start_pc=0x1000,
-            pt_ftq_end_pc=0x1008,  # terminal beq at 0x1004, 4B: key+2 = 0x1008
+            pt_ftq_end_pc=0x1008,  # terminal beq at 0x1004, 4B: key 0x1006 = slot 3
             pt_ftq_is_branch=True,
             pt_ftq_predicted_taken=True,
             pt_ftq_pred_target=0x8000,
             pt_ftq_bb_idx=2,
             pt_ftq_window_base=0x1000,
-            pt_ftq_slots_valid=0b0100,  # terminal beq@0x1004 -> KEY slot 3
+            pt_ftq_slots_valid=0b0100,
+        )
+        # The queue's next presentation is deliberately NOT 0x8000 and it starts
+        # mid-window: only the seating law can put the assembly on its first granule.
+        _stage_look_ahead(
+            pt,
+            0x1010,
+            0x1020,
+            _upper_window(ADDI, ADDI, ADDI, ADDI),
+            taken=False,
         )
         resp = pt.tick(req)
-        assert pt._pending_pc == 0x8000, (
-            "a terminal with pred_target != 0 still stop-and-jumps"
+        insts = drain(pt)
+        assert [i.fd_inst_pc for i in insts] == [0x1000, 0x1004], (
+            f"the stated slot did not bound the assembly: "
+            f"{[hex(i.fd_inst_pc) for i in insts]}"
         )
-        # ADR-0052 D13 ruling 3 / D14 rule 3: the stop-and-jump RETIRES the slot
-        # (marks it `C`) and raises no pop; the pair left the queue and the ledger
-        # together when this target was FILLED.
+        # The prediction rides the instruction; it is not a place the assembly goes.
+        assert insts[-1].fd_inst_pred_taken is True
+        assert insts[-1].fd_inst_pred_pc == 0x8000
+        # The stop-and-jump is gone: the walk only advanced the pointer past the stated
+        # slot, and the position it left DESCRIBES the target's exclusive end (0x1008).
+        # `pt_new_pc` is that description as the cycle recorded it, before the slot
+        # motion below re-seated the pointer on the successor.
+        assert resp.pt_new_pc == 0x1008, (
+            "the assembly jumped to the prediction instead of finishing the target"
+        )
+        assert resp.pt_new_fetch_offset == 8, (
+            f"the walk left the pointer at offset {resp.pt_new_fetch_offset}"
+        )
         assert pt._pending_ab_used[_AB0] is True
         assert resp.pt_ftq_pop_req is False
+        # Next cycle: the successor was shifted in and seats the pointer at ITS granule
+        # 8 — not at the prediction (0x8000) and not at the stale position 4.
+        assert pt.get_stage_ft(_AB0).start_pc == 0x1010
+        assert pt._pending_ptr == _start_slot(pt) == 8, (
+            f"the shift did not re-seat the un-entered successor: ptr={pt._pending_ptr}"
+        )
+        pt.tick(PerThreadFetchTickReq())
+        after = [i.fd_inst_pc for i in drain(pt)]
+        assert after[:1] == [0x1010], f"assembled {[hex(p) for p in after]}"
+        assert 0x8000 not in after, (
+            "a fetch target's prediction was used as a position — that is the jump"
+        )
 
 
 # ======================================================================

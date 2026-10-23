@@ -52,6 +52,7 @@ from pymtl3 import *
 
 from .interfaces.ftq_ctrl_ifc import (
     FTQInsertReq,
+    TermKind,
 )
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
@@ -79,7 +80,8 @@ class FTQEntry:
       end_pc:           64 bits
       pred_target:      64 bits
       is_branch:        1 bit
-      branch_taken:     1 bit
+      term_kind:        2 bits (TermKind)
+      term_slot:        4 bits (absolute window slot of the terminal granule)
       bb_idx:           log2(ftq_entries) bits
       valid:            1 bit
       window_base:      AddrWidth
@@ -91,7 +93,11 @@ class FTQEntry:
     end_pc: int = 0
     pred_target: int = 0
     is_branch: bool = False
-    branch_taken: bool = False
+    # ADR-0052 D16: terminal-ness as ONE stated fact from the producer, never a
+    # derived one.  `term_slot` is the FT's last granule in absolute window slots
+    # (`is_branch` stays a separate fact: a BTB record was hit in this window).
+    term_kind: int = 0
+    term_slot: int = -1
     # I6 (plan-set 2026-09-22, Fix 3): `None` = no known BB row.  The FTQ's
     # own `-1` sentinel collides with a legal index once masked
     # (`_u8(-1) & 0xFF == 255`), so validity rides out of band.
@@ -247,11 +253,18 @@ class FTQCL(Component):
         s._pending_perf_ftq_pops_suppressed = 0
         s._pending_perf_ftq_pops_dropped = 0
         s._pending_perf_ftq_cleared = 0
+        # ADR-0052 D16: the witness that no entry states a taken terminal with no
+        # target.  The producer demotes such a terminal before publishing the
+        # triple (BPU v2 §1.8 step 4b, counted as `demote_no_target`), so the
+        # assembly-side re-check that this counter replaces is a duplicate, not a
+        # safeguard.  Want 0.
+        s._pending_perf_ftq_term_no_target = 0
         s._state_perf_ftq_inserts = 0
         s._state_perf_ftq_pops = 0
         s._state_perf_ftq_pops_suppressed = 0
         s._state_perf_ftq_pops_dropped = 0
         s._state_perf_ftq_cleared = 0
+        s._state_perf_ftq_term_no_target = 0
         s._pending_squash = [False] * cfg_max_threads
         s._pending_reset_state = [False] * cfg_max_threads
         s._pending_invalidate = [False] * cfg_max_threads
@@ -278,7 +291,8 @@ class FTQCL(Component):
                 end_pc=entry.end_pc,
                 pred_target=entry.pred_target,
                 is_branch=entry.is_branch,
-                branch_taken=entry.branch_taken,
+                term_kind=entry.term_kind,
+                term_slot=entry.term_slot,
                 # v2 delta §1.1: carried to Fetch for slot computation.
                 window_base=entry.window_base,
                 slots_valid=entry.slots_valid,
@@ -288,13 +302,22 @@ class FTQCL(Component):
 
         def _make_ftq_entry(req, valid=True):
             """Create an FTQEntry from an FTQInsertReq request."""
+            # ADR-0052 D16: this is where a fetch target's stated terminal-ness
+            # first becomes stored, so it is where a producer that failed to demote
+            # a target-less taken terminal is caught.
+            if (
+                req.ftq_term_kind == int(TermKind.TAKEN)
+                and req.ftq_pred_target == 0
+            ):
+                s._pending_perf_ftq_term_no_target += 1
             return FTQEntry(
                 tid=req.ftq_tid,
                 start_pc=req.ftq_start_pc,
                 end_pc=req.ftq_end_pc,
                 pred_target=req.ftq_pred_target,
                 is_branch=req.ftq_is_branch,
-                branch_taken=req.ftq_branch_taken,
+                term_kind=req.ftq_term_kind,
+                term_slot=req.ftq_term_slot,
                 bb_idx=req.ftq_bb_idx,
                 valid=valid,
                 # v2 delta §1.4: copied VERBATIM from the request — no
@@ -781,6 +804,7 @@ class FTQCL(Component):
                 s._pending_perf_ftq_pops_suppressed = 0
                 s._pending_perf_ftq_pops_dropped = 0
                 s._pending_perf_ftq_cleared = 0
+                s._pending_perf_ftq_term_no_target = 0
                 s._state_perf_ftq_inserts = 0
                 s._state_perf_ftq_pops = 0
                 s._state_perf_ftq_pops_suppressed = 0
@@ -803,6 +827,9 @@ class FTQCL(Component):
                     s._pending_perf_ftq_pops_dropped
                 )
                 s._state_perf_ftq_cleared += s._pending_perf_ftq_cleared
+                s._state_perf_ftq_term_no_target += (
+                    s._pending_perf_ftq_term_no_target
+                )
                 s._state_perf_pop_name_mismatch += (
                     s._pending_perf_pop_name_mismatch
                 )
@@ -812,6 +839,7 @@ class FTQCL(Component):
                 s._pending_perf_ftq_pops_suppressed = 0
                 s._pending_perf_ftq_pops_dropped = 0
                 s._pending_perf_ftq_cleared = 0
+                s._pending_perf_ftq_term_no_target = 0
                 s._process_update_ff()
 
         # ------------------------------------------------------------------
@@ -1001,11 +1029,11 @@ class FTQCL(Component):
             # Process bac_to_ftq insert (after regular insert)
             # bac_to_ftq inserts are gated by the squash/reset bitmask to prevent
             # stale entries from being re-inserted after a squash.  When a
-            # bac_resteer triggers a squash (via _squash → ftq_squash), the
-            # squash is pending in the same cycle.  However, due to cross-
-            # component M<U timing (up_tick may run before bac_resteer is
-            # called), BAC may generate a stale FTQ entry with the old PC
-            # before the resteer is processed.  This gate drops that stale
+            # corrective squash (Commit's or Decode's, issued by BAC) calls
+            # `ftq_squash`, the squash is pending in the same cycle.  However,
+            # due to cross-component M<U timing (up_tick may run before the
+            # squash is issued), BAC may generate a stale FTQ entry with the
+            # old PC before the squash is processed.  This gate drops that stale
             # entry.  Fresh entries generated in the NEXT cycle (after
             # Squashing → Running) are not affected because _pending_squash
             # was already consumed.
@@ -1146,4 +1174,6 @@ class FTQCL(Component):
             ),
             # The fill's name against the queue head, reported not gated (D13).
             "pop_name_mismatch": s._state_perf_pop_name_mismatch,
+            # Want 0: no entry states a taken terminal with no target (D16).
+            "ftq_term_taken_no_target": s._state_perf_ftq_term_no_target,
         }

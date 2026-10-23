@@ -1024,3 +1024,170 @@ guarding only `_pending_pop_tid` while the method also writes `_pending_pop_end_
 buffer whose slot is BOTH fields, so the guard now names both. Both changes are behaviour-neutral, proven by
 re-measurement rather than by argument: `add` identical at 2453 cycles with every counter unchanged, and
 `fill_pop_residual` still 0, which is the direct test that the stricter `rdy()` refuses no legitimate pop.
+
+
+**D16 — the assembly pointer replaces the assembly PC (ruled 2026-10-21, user; step 1 LANDED 2026-10-21, step 2 LANDED 2026-10-21 with D17, the leg's far end LANDED 2026-10-22 as #116).**
+
+The ruling has two halves, and the second is what makes the first safe. **(i) Predecode assembles; it does not
+compute program counters.** "Fetch's decode uses part of the decode info, so it is a true predecode; only the
+decode stage has full decode and target-PC calculation capability." So assembly carries a pointer into the two
+assemble stages — a 16-bit granule of `AB0` or `AB1`, re-based when a shift moves one into the other, un-seated
+when a squash empties them — and an instruction's address is a *description* of that position (the staged
+target's base plus the granule), never a decision. **(ii) Assembly does not judge whether the FT ranges are
+legal.** "That is left to Decode." The FT boundary is a limit it obeys, not a condition it verifies.
+
+What that deletes, all of it address arithmetic in assembly: `is_exit = pc + size >= ftq_end_pc` (the terminal
+is a fact BAC states, from `terminal_idx`, not something re-derived), the `pred_taken ∧ pred_target == 0`
+demotion (its home is the producer — plan-set 2026-09-24 P4 ruling 3 already said so), the three-way settle
+test in `_ensure_ab0` (assemble / abandon-forward / stall-below), and **the four PC-valued assignments that made
+fetch a branch predictor of its own**: `_pending_pc = pred_target` at an ordinary taken exit and
+`= ab1.pred_target` / `= ab1.end_pc` / `= next_pc` in the straddle. There is no jump because there is nothing
+to jump to: the next target in the queue *is* the path BAC predicted when it moved its own front.
+`do_squash` keeps no PC either — BAC takes the same event independently (`ftq_squash; _next_bacPC = new_pc`),
+so the fetch-side copy was duplicate state whose only use was the arithmetic being removed.
+
+**D14 rule 4 is revised, not rejected.** Its substance — a per-thread position is the arbiter, and the
+assembly starts from `AB0` because that is where the older bytes are — survives; the unit changes from an
+address to a slot. E/V + `C`, the case table, one fill per cycle and the fill-is-the-only-pop are untouched.
+The consequence nobody predicted is welcome: with no range judgement, "the PC is below both stages" cannot be
+stated, so **D14's act-less row and its owed rider (a) close by expressiveness**, and `pc_below_stage` is
+deleted rather than retired at 0.
+
+**The cost, stated rather than assumed.** `pt_bac_resteer_req_*` has exactly one producer, Fetch's control-miss
+site, so the whole Fetch→BAC resteer leg goes — every front-end correction now originates in Decode or Commit.
+That leg existed to stop a wrong path *before* it was fetched; without it the same event costs a decode squash
+and the younger work it discards. It cannot be measured on the current workloads (`fetch_resteer_to_bac = 0`
+on all six programs), so the honest claim is **ownership unified, cost unmeasured**, and the gate for this
+change is (a) `get_pc()`/`pt_new_pc` becoming a computed view so every trace, status line and test consumer is
+unchanged and "streams identical" still means something, and (b) **#101 — Decode's sequential-until-taken
+check — landing in the same change**, because once assembly stops judging ranges, Decode is the only place a
+discontinuity can be seen. #108 dissolves in the direction the ruling predicts: it was never a missing check
+but a PC decision assembly should not have been making.
+
+
+**D17 — a fetch fault is an exit, and it seals the assembly (ruled 2026-10-21, user).**
+D16 removes every range judgement from assembly, including the one that was
+accidentally keeping the front end alive after a synchronous fetch fault.
+`_ensure_ab0` used to stall when `_pending_pc < ft.start_pc`; measurement on
+`rv64ud-p-move` (analyzer copy `sa-pcbelow-pymtl3`, logs `/tmp/pcbelow/`) showed
+that arm is reached on **seven `-p-` tests, 3,402 cycles in total — `move` 983,
+`ma_data` 886, `ld_st` 749, `st_ld` 573, `xperm8` 139, `bset` 27, `bclr` 23 — and
+every single occurrence follows a fault DynInst**: `_surface_faulted_line` emits
+the fault and marks the slot used, but never advances the PC, so the post-loop
+commit parks it at the faulting address while the end-of-cycle shift brings the
+SUCCESSOR window into `_AB0` — a window carrying the same `mcause` 12. The state
+is not self-healing; each occurrence ends only when an unrelated squash arrives.
+
+Two consequences, both now ruled. **(1) Under the pointer law this is unsafe, not
+merely different**: a position can only be placed by a stage, so the stale
+successor seats the pointer at its own first granule and the walk emits a fresh
+fault DynInst per window per cycle — wrong-path exceptions younger than the parked
+fault, which is exactly what a synchronous exception must not permit. Decode's
+continuity check is NOT the catcher (its correct redirect would land inside the
+faulted window). **(2) So the law becomes explicit state**: a synchronous fault
+DynInst is an exit; the cycle that surfaces or delivers one **seals** the thread,
+the main walk does not run so no stage motion can seat the pointer, and only a
+squash — the trap the fault provokes — unseals. The seal cannot be
+`TrapPending`, because Priority 3a (`per_thread_fetch_cl.py:1221`) releases that
+the very next cycle; it is its own per-thread flag, and the deferred-fault delivery
+arm stays outside it or the held fault is never emitted. Counted as
+`fetch_fault_seal_cycles`, which is expected to reproduce the 3,402 rather than
+drive them to 0 — a stall that is a rule is worth more than a stall that is an
+accident, and the numbers are the evidence the substitution is exact.
+
+**What this exposes as still-open, and it is not D17's to fix**: the front end
+starves for ~980 cycles after a fetch fault on tests that then PASS. The seal makes
+that behaviour intentional and countable; it does not make it correct. The defect is
+that a fault DynInst's path to a trap is not what re-anchors the front end promptly,
+and it is filed separately.
+
+**D16 step 1 — the terminal as stated data (BAC→FTQ→stamp), LANDED 2026-10-21.**
+The first leg of D16 is the producer side, built alone because the assembly cannot
+stop deriving a boundary until something states it. `TermKind`
+(`interfaces/types.py`, alongside `BranchType`, which is the same
+"one convention, no private numbering" rule) is `NO_TERMINAL` or `TAKEN`;
+`term_slot` is the target's last granule in **absolute window slots** — the same
+frame as the Key and the member bitmap — and BAC states both at the insert from
+facts it already owns: the kind from `terminal_idx` (finalize-consume) or from the
+response's terminal (one-cycle), and the slot by the one expression
+`(end_pc - window_base)/2 - 1`, which is legal for BOTH end laws because a taken
+exit ends at `key + 2` and an all-NT FT at the window edge, and both land the last
+granule in the same place. `is_branch` survives as a separate fact ("a BTB record
+was hit in this window"), which is what Decode's BTB-miss detection reads; the
+fold's whole point is that it is not terminal-ness and never was.
+
+**Three fields went, one per duplicate.** `ftq_branch_taken` → `term_kind`
+(it stated the direction and was silent about the position, so every consumer
+recomputed the position from `end_pc`); `BPUFinalizedRecord.branch_taken` →
+deleted outright (it was `terminal_idx >= 0` written twice inside one message);
+and `build_inst`'s `ftq_end_pc` argument → deleted (an address must not be a
+second way of stating the boundary the stamp already states). The peek leg and the
+`FetchTargetStamp` carry the same two fields, so terminal-ness now travels from
+BAC to the assembly without any consumer touching an address to get it.
+
+**The assembly-side demotion is deleted, and the reason is measured, not asserted.**
+`pred_taken ∧ pred_target == 0` used to be repaired in `build_inst` as well as at
+the producer. It is the producer's law alone now (BPU v2 §1.8 step 4b — already
+pinned by `test_targetless_taken_terminal_is_demoted_at_the_producer`,
+`test_empty_ras_return_terminal_is_demoted_too` and
+`test_the_l2_triple_applies_step_4bs_demote_too`), and the licence for the deletion
+is a want-0 counter at the one place every target passes through:
+`ftq_term_taken_no_target`, which read **0 on all 204 `-p-` tests in both
+configurations and on all six programs**. The deletion is falsifiable in both
+directions — `test_a_taken_terminal_without_a_target_is_counted` proves the counter
+is wired to the pair it names, and
+`test_the_deleted_assembly_side_demotion_is_now_the_producers_law` proves the
+consumer no longer repairs it, so if the producer ever regresses the ghost reappears
+in the open rather than being silently fixed downstream.
+
+**What this step did NOT do.** No behaviour change: six committed streams
+byte-identical to canonical and every cycle figure unchanged, because the position
+BAC states is the position `end_pc` already implied. D16's actual timing claims —
+deleting the four PC-valued assignments, `_ensure_ab0`'s three-way range judgement,
+`pc_below_stage`, and Fetch's control-miss resteer with the whole Fetch→BAC leg —
+are step 2 (#112) with #101 (#114) in the same change.
+
+**D16 step 2 / #116 — the Fetch→BAC leg, deleted at both ends (2026-10-22).** Step 2 (#112 with D17 and #114)
+removed Fetch's request side and left BAC holding the other half: an input with no producer, a resteer buffer with
+no writer, a 1-cycle ack pulse with no requester, and in Fetch a receiving port for that ack plus a `resteering`
+flag that nothing could set. #116 deletes that remainder: BAC's `bac_resteer_from_fetch` CalleeIfcCL, `_resteer_slot_rdy`,
+`bac_resteer`, the tick's P0 consume leg, the ack state (`_state_next_resteer_ack`, `_state_resteer_ack_output` and
+their `_next_` pair, the pulse block, the `@update_ff` commit, `get_resteer_ack`), FetchCL's `bac_resteer_from_bac`
+and its ack buffer, `PerThreadFetchCL._pending_resteering`/`_state_resteering` with `get_resteering()` and the
+`_request_next_ft` veto that read it, `pt_new_resteering` on the per-thread response, and the message module
+`o3/interfaces/fetch_bac_ifc.py` (it held only the request and its acknowledgment).
+
+**The law the veto was protecting is unaffected.** "A squash outranks the same-cycle request" survives as the
+re-arm check that precedes it; the veto added a second condition keyed on a flag whose only setter had been deleted,
+so it could only ever read false. Deleting a guard that cannot fire changes no reachable state, which is why this
+step's gate is streams-and-suites rather than a behaviour argument: nothing in the model could observe the
+difference, and the burden is to show that claim rather than assert it.
+
+**Behaviour-neutrality is proven by enumeration, not assumed.** In the pre-#116 tree every assignment to
+`_pending_resteering` / `_state_resteering` in `per_thread_fetch_cl.py` is a literal `False` — construct, the
+per-tick accumulator init, the reset arm, `do_squash`, `reset_stage`, and the `@update_ff` commit of one from the
+other. There is no `= True` anywhere in the file, and the response field carried that constant to a parent that
+stored it. So the `_request_next_ft` veto that read it could not fire, and deleting it removes no reachable state;
+that is why this step's gate is streams-and-suites unchanged rather than a behaviour argument.
+
+**A gate reading I got wrong, recorded because it changes how the cycle columns in this ADR must be read.** The
+first `-p-` matched pair after #116 showed 6 of 204 dark rows moving cycles (illegal 4545→4541, `lrsc`
+18240→17301, three `fcmp` variants, `fence_i` 1956→1952), each with proportionally fewer predicted FTs, pops and
+row releases, while all 204 armed rows and the 13 compared streams held exactly. I concluded "reproducible per
+tree, therefore caused by the edit", and held the merge. Both six streams are byte-identical, and the cause is
+`@update_ff` order: `SimpleSchedulePass.schedule_ff` builds its list from a raw set of function objects ordered by
+`id()`, the deterministic scheduler neither permutes nor sorts it, and `tools/sched_order.py` hashes only the
+intra-cycle schedule, which excludes ff blocks. Pinning the FF order makes the candidate reproduce canonical's
+rows to the counter; moving one unrelated FF block (`s.core.iew.lsq::up_clear`) in untouched canonical reproduces
+all six candidate rows. **Consequence for this ADR, not just for #116: `perm=` plus `order=` does not identify a
+run, so no cross-tree cycle figure recorded here — including the ±4 "attribution band" and every matched-pair A/B
+— is evidence of a code effect unless the streams also moved. Streams are the oracle; the cycle columns are
+draws.** The FF-order gap is filed separately (#118) and is a defect of its own, not a gate detail; the ruling that
+came out of it — commit order stays unpinned, committed streams are the only cross-tree oracle, and
+reproducibility is not causality — is **ADR-0053**.
+
+**Why leaving it was not an option, stated as the rule it is.** A test can drive a port no component in the
+machine can call, and the suite stays green while pinning an interface instead of a behaviour. That is the same
+defect class `btb_flush_req` is filed under (#55), and the reason both BACV2's `test_no_deleted_ports_exist` and
+Fetch's `TestResteerLegIsDeleted` now assert absence by name, on both sides of the boundary, including that the
+message module itself is gone.

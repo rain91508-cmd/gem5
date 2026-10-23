@@ -52,10 +52,8 @@ from .interfaces.bpu_squash_ifc import (
 from .interfaces.bpu_update_ifc import (
     BPUUpdateReq,
 )
-from .interfaces.fetch_bac_ifc import (
-    BACToFetchResteerResp,
-)
 from .interfaces.ftq_ctrl_ifc import (
+    TermKind,
     FTQInsertReq,
 )
 from .params import O3Params as P
@@ -244,11 +242,8 @@ class BACV2(Component):
         s._state_windows_in_flight = [0] * s._cfg_num_threads
         s._state_consumed_record = [None] * s._cfg_num_threads
         s._state_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
-        s._state_next_resteer_ack = [False] * s._cfg_num_threads
-        s._state_resteer_ack_output = [False] * s._cfg_num_threads
 
         # --- Buffered inbound requests (written by CalleeIfcCL only) -------
-        s._pending_bac_resteer = [None] * s._cfg_num_threads
         s._pending_tick_req = [None] * s._cfg_num_threads
         s._pending_deactivate = [False] * s._cfg_num_threads
         # R9: the OUTSTANDING squash is REGISTER STATE, not a local.
@@ -297,8 +292,6 @@ class BACV2(Component):
 
         s._next_consumed_record = [None] * s._cfg_num_threads
         s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
-        s._next_next_resteer_ack = [False] * s._cfg_num_threads
-        s._next_resteer_ack_output = [False] * s._cfg_num_threads
 
         # --- Per-thread tick response (BACTickResp, §1.7) -----------------
         s._next_status_change = [False] * s._cfg_num_threads
@@ -358,14 +351,6 @@ class BACV2(Component):
         # ONLY (R19/R_FV05).
         # =======================================================================
 
-        # -- local response constructors (R32: no external calls in methods)
-        def _make_resteer_resp(ack=False):
-            return BACToFetchResteerResp(bac_resteer_ack=ack)
-
-        # Local response constructor (R32: methods call local helpers).
-        def _make_resteer_resp(ack=False):
-            return BACToFetchResteerResp(bac_resteer_ack=ack)
-
         def _receive_tick_req(req):
             """Buffer this cycle's backward-control bundle (§1.7 tick_req_ifc)."""
             for tid in range(s._cfg_num_threads):
@@ -377,34 +362,11 @@ class BACV2(Component):
                     return False
             return True
 
-        def _resteer_slot_rdy():
-            for tid in range(s._cfg_num_threads):
-                if s._pending_bac_resteer[tid] is None:
-                    return True
-            return False
-
         def _deactivate_slot_rdy():
             for tid in range(s._cfg_num_threads):
                 if not s._pending_deactivate[tid]:
                     return True
             return False
-
-        def bac_resteer(req):
-            """Fetch -> BAC resteer (§1.4): **buffer unconditionally**.
-
-            "BAC buffers unconditionally (no drop-guard)" — the v1 a66287a5 rule
-            kept verbatim at §2.1's `_pending_bac_resteer`.  Dropping a stale
-            resteer while BAC is Squashing deadlocks the FTQ drain: `up_tick`
-            transitions Squashing->Running BEFORE consuming the buffer, so a
-            resteer legitimately overrides that transition (§1.4 "resteer
-            overrides").  The request carries no `bb_idx` — its sender cannot
-            supply one.  The ack is registered and visible one tick later, so it
-            is not returned here.
-            """
-            if not req.bac_resteer_req_valid:
-                return _make_resteer_resp()
-            s._pending_bac_resteer[req.bac_resteer_req_tid] = req
-            return _make_resteer_resp()
 
         def deactivate_thread(tid):
             """§1.7: buffer a deactivate request for the tick."""
@@ -413,11 +375,6 @@ class BACV2(Component):
         # --- CalleeIfcCL (inbound) — declared after the defs above -------------
         s.tick_req_ifc = CalleeIfcCL(
             method=_receive_tick_req, rdy=_tick_req_rdy, Type=None
-        )
-        s.bac_resteer_from_fetch = CalleeIfcCL(
-            method=bac_resteer,
-            rdy=_resteer_slot_rdy,
-            Type=BACToFetchResteerResp,
         )
         s.deactivate_thread_ifc = CalleeIfcCL(
             method=deactivate_thread, rdy=_deactivate_slot_rdy, Type=None
@@ -772,6 +729,24 @@ class BACV2(Component):
                 next_pc = rec.pred_target
             else:
                 next_pc = rec.end_pc
+            # ADR-0052 D16: terminal-ness is BAC's to state, and the record's
+            # `terminal_idx` is the fact it states it FROM -- the provisional
+            # triple's own term, forwarded bit-for-bit by §3.9's emit.  The record
+            # used to carry a `branch_taken` alongside it; that was the same bit
+            # twice, and it is deleted with the fold.
+            term_kind = (
+                int(TermKind.TAKEN)
+                if rec.terminal_idx >= 0
+                else int(TermKind.NO_TERMINAL)
+            )
+            # ADR-0052 D16: the terminal's POSITION is stated here, once, in
+            # absolute window slots -- the same keying as `slots_valid` and the
+            # DynInst's `fd_inst_slot`.  Both end-of-FT laws put the target's last
+            # granule at `(end_pc - window_base)/2 - 1` (a taken exit ends at its
+            # own key + 2, an all-not-taken FT ends at the window edge), so ONE
+            # expression serves both and the assembly never re-derives a position
+            # from an address.
+            term_slot = (rec.end_pc - rec.window_base) // MIN_INST_SIZE - 1
 
             # --- INSERT (predicted program order), THEN re-check fullness.
             s.ftq_insert(
@@ -781,7 +756,8 @@ class BACV2(Component):
                     ftq_end_pc=rec.end_pc,
                     ftq_pred_target=rec.pred_target,
                     ftq_is_branch=rec.is_branch,
-                    ftq_branch_taken=rec.branch_taken,
+                    ftq_term_kind=term_kind,
+                    ftq_term_slot=term_slot,
                     ftq_bb_idx=rec.bb_idx,
                     ftq_window_base=rec.window_base,
                     ftq_slots_valid=rec.slots_valid,
@@ -1270,7 +1246,7 @@ class BACV2(Component):
                 end_pc = wbase + MIN_INST_SIZE * (recs[term].offset + 1)
                 next_pc = presp.pred_target
                 is_branch = True
-                branch_taken = True
+                term_kind = int(TermKind.TAKEN)
                 pred_target = presp.pred_target
             else:
                 # No terminal: window edge (all-NT member set) or branch-less.
@@ -1278,8 +1254,13 @@ class BACV2(Component):
                 end_pc = wbase + FT_SIZE
                 next_pc = end_pc
                 is_branch = n > 0
-                branch_taken = False
+                term_kind = int(TermKind.NO_TERMINAL)
                 pred_target = NO_PRED_TARGET  # §7 A-3 sentinel (BPU returns 0)
+
+            # ADR-0052 D16: one position expression for both laws -- see the
+            # finalize-consume insert for why `(end_pc - wbase)/2 - 1` is the
+            # target's last granule whichever law ended it.
+            term_slot = (end_pc - wbase) // MIN_INST_SIZE - 1
 
             # --- PROVISIONAL (§4.6): the response the callee just returned is
             #     the provisional answer, and only the lookahead consumes it.
@@ -1298,7 +1279,8 @@ class BACV2(Component):
                     ftq_end_pc=end_pc,
                     ftq_pred_target=pred_target,
                     ftq_is_branch=is_branch,
-                    ftq_branch_taken=branch_taken,
+                    ftq_term_kind=term_kind,
+                    ftq_term_slot=term_slot,
                     ftq_bb_idx=presp.bb_idx,
                     ftq_window_base=wbase,
                     ftq_slots_valid=_slots_bitmap(recs, n, MIN_INST_SIZE),
@@ -1317,11 +1299,6 @@ class BACV2(Component):
         # =======================================================================
         # Public accessors (same-cycle `next_*` view, as v1)
         # =======================================================================
-
-        def get_resteer_ack(tid):
-            """Registered 1-cycle ack pulse — asserted for exactly one cycle
-            (§1.4: "visible N+1")."""
-            return s._next_resteer_ack_output[tid]
 
         def get_status(tid):
             return s._next_bacStatus[tid]
@@ -1353,12 +1330,9 @@ class BACV2(Component):
 
         def clear_states(tid, committed_pc):
             """§3.5 clearStates."""
-            s._pending_bac_resteer[tid] = None
             s._next_bacStatus[tid] = BACStatusV2.Running
             s._next_bacPC[tid] = committed_pc
             s._next_lookaheadPC[tid] = committed_pc
-            s._next_next_resteer_ack[tid] = False
-            s._next_resteer_ack_output[tid] = False
             s.ftq_reset_state(tid)
             # 2A.4' T2: §3.5's reset is a committed-front reset too.
             if s._cfg_l2_enable:
@@ -1376,8 +1350,8 @@ class BACV2(Component):
 
         @update_once
         def up_tick():
-            """BAC v2 §3.1 per-cycle tick: P0 (consume a buffered resteer,
-            AFTER the Squashing→Running auto-transition) → P1
+            """BAC v2 §3.1 per-cycle tick: P8 (the Squashing→Running
+            auto-transition) → P0a (retry a squash a full BPU refused) → P1
             (checkSignalsAndUpdate, §3.2 P1–P10) → P2 (generateFetchTarget,
             only while Running)."""
             for _t in range(s._cfg_num_threads):
@@ -1406,14 +1380,6 @@ class BACV2(Component):
                 # exactly the R9 violation the register exists to prevent.
                 s._next_pending_squash[tid] = s._state_pending_squash[tid]
 
-                # P1 of §3.1: the registered resteer ack is a one-cycle
-                # pulse — asserted exactly for the cycle after the resteer
-                # was consumed (§1.4 "visible N+1").
-                s._next_resteer_ack_output[tid] = s._state_next_resteer_ack[
-                    tid
-                ]
-                s._next_next_resteer_ack[tid] = False
-
                 # P0 of §4.6 (2A.4' T3b): inform the BPU of this cycle's FTQ
                 # fullness BEFORE anything else reads it, because §3.9 puts the
                 # `ftq_full` test at the head of `finalize(w)` and BAC §4.6's
@@ -1440,9 +1406,9 @@ class BACV2(Component):
                 if s._cfg_l2_enable:
                     s.bpu_notify_ftq_full(tid, s.ftq_is_full(tid))
 
-                # P8 of §3.2: Squashing -> Running (auto).  Evaluated BEFORE
-                # P0's buffer consume so a buffered resteer can override it,
-                # and before P1 so a same-cycle squash re-enters Squashing.
+                # P8 of §3.2: Squashing -> Running (auto).  Evaluated before
+                # P1 so a same-cycle squash re-enters Squashing, and before the
+                # retry so the two cannot both claim this tid's transition.
                 if (
                     s._state_bacStatus[tid] == BACStatusV2.Squashing
                     and s._next_pending_squash[tid] is None
@@ -1451,55 +1417,12 @@ class BACV2(Component):
                     status_change = True
 
                 # P0a: re-issue a squash that a full BPU refused last cycle
-                # (§1.4 R9).  Done before the resteer/priority chain so a
-                # retained local retry keeps single ownership of this tid's
-                # one outstanding squash.
+                # (§1.4 R9).  Done before the priority chain so a retained
+                # local retry keeps single ownership of this tid's one
+                # outstanding squash.
                 if s._next_pending_squash[tid] is not None:
                     if _retry_squash(tid):
                         status_change = True
-
-                # P0: consume a buffered resteer (§3.1 P0 / §1.4).  It is
-                # consumed in the tick AFTER the auto-transition and
-                # overrides it.
-                #
-                # ANCHOR: the resteer carries the row of the instruction that
-                # caused it, stamped by the producer as
-                # `bac_resteer_req_bb_idx`.  BAC never substitutes one:
-                # `BPU.cur_bb_idx` is the list tail and `ftq_oldest_bb_idx`
-                # named a near-tail row — both have an empty strictly-younger
-                # set, which is the mechanism that stranded the lrsc rows.  The
-                # anchor is read BEFORE the ftq_squash below (both
-                # `_issue_squash` and `_buffer_retry` flush after it) and is
-                # latched into the retry slot so a back-pressured issue still
-                # pairs with the flush that already happened.
-                if s._pending_bac_resteer[tid] is not None:
-                    req = s._pending_bac_resteer[tid]
-                    s._pending_bac_resteer[tid] = None
-                    # 2026-09-25 anchor law, ABSOLUTE (user ruling): a resteer
-                    # with no reachable anchor FAILS here rather than degrading
-                    # into a PC-only repair.  The one producer that had no
-                    # causing instruction to name (Fetch's PC-below-range arm)
-                    # no longer issues a resteer at all — it asserts instead.
-                    anchor = _anchor_or_fail(
-                        tid,
-                        req.bac_resteer_req_bb_idx,
-                        "P0 fetch resteer (bac_resteer_req_bb_idx)",
-                    )
-                    if _issue_squash(tid, anchor, SQUASH_TYPE_BULK):
-                        _squash(tid, req.bac_resteer_req_pc)
-                        s._next_next_resteer_ack[tid] = True
-                    else:
-                        # R9: retry, never drop.  The redirect PC rides the
-                        # retry slot so it is applied exactly once, when the
-                        # squash actually lands.
-                        _buffer_retry(
-                            tid,
-                            anchor,
-                            SQUASH_TYPE_BULK,
-                            None,
-                            req.bac_resteer_req_pc,
-                        )
-                    status_change = True
 
                 # P1: checkSignalsAndUpdate (§3.2 P1-P10).
                 if s._pending_tick_req[tid] is not None:
@@ -1515,7 +1438,6 @@ class BACV2(Component):
                     s._next_bacStatus[tid] = BACStatusV2.Idle
                     s._next_bacPC[tid] = 0
                     s._next_lookaheadPC[tid] = 0
-                    s._next_resteer_ack_output[tid] = False
                     s.ftq_reset_state(tid)
                     # 2A.4' T2: this is one of the committed-PC reset sites,
                     # so under the transport it also discards the in-flight
@@ -1527,8 +1449,8 @@ class BACV2(Component):
                 # P1.5 of §4.6 (2A.4' T2): the FINALIZE-CONSUME leg, strictly
                 # BEFORE generation and strictly after every leg that can
                 # redirect this thread.  Ordering is the whole point:
-                #  - after P0/P1, because a squash or resteer voids the record
-                #    it is about to insert (§3.9's kill set);
+                #  - after P8/P0a/P1, because a squash voids the record it is
+                #    about to insert (§3.9's kill set);
                 #  - before P2, because a window cannot consume a record
                 #    finalized in its own cycle — `bac.up_tick` runs before
                 #    `bpu.up_process`, so what this reads is last cycle's
@@ -1628,13 +1550,8 @@ class BACV2(Component):
                 s._next_consumed_record = [None] * s._cfg_num_threads
                 s._state_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
                 s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
-                s._state_next_resteer_ack = [False] * s._cfg_num_threads
-                s._next_next_resteer_ack = [False] * s._cfg_num_threads
-                s._state_resteer_ack_output = [False] * s._cfg_num_threads
-                s._next_resteer_ack_output = [False] * s._cfg_num_threads
                 s._state_pending_squash = [None] * s._cfg_num_threads
                 s._next_pending_squash = [None] * s._cfg_num_threads
-                s._pending_bac_resteer = [None] * s._cfg_num_threads
                 s._pending_tick_req = [None] * s._cfg_num_threads
                 s._pending_deactivate = [False] * s._cfg_num_threads
                 s._next_status_change = [False] * s._cfg_num_threads
@@ -1656,12 +1573,6 @@ class BACV2(Component):
                         tid
                     ]
                     s._state_bacStatus[tid] = s._next_bacStatus[tid]
-                    s._state_next_resteer_ack[tid] = s._next_next_resteer_ack[
-                        tid
-                    ]
-                    s._state_resteer_ack_output[tid] = (
-                        s._next_resteer_ack_output[tid]
-                    )
                     s._state_pending_squash[tid] = s._next_pending_squash[tid]
 
         # Public accessors (same-cycle `next_*` view, v1's convention).
@@ -1670,7 +1581,6 @@ class BACV2(Component):
         s.get_pc = get_pc
         s.set_pc = set_pc
         s.set_status = set_status
-        s.get_resteer_ack = get_resteer_ack
         s.drain_complete = drain_complete
         s.update_bac_status = update_bac_status
         s.clear_states = clear_states

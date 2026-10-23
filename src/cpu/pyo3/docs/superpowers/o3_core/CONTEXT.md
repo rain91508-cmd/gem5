@@ -58,8 +58,9 @@ straddle. A stage is not a byte buffer with a label: it holds one fetch target's
 stage's target from a position in a prefetch queue, and nothing may ask a stage whether it "names the head":
 since D13 there is no head copy to name. What governs a stage is the two-slot protocol, not an identity test —
 `E` or `V` as stored state, `C` ("used by this cycle's assembly") as a combinational condition, and one
-**Fill** per cycle at most. The assembly PC is the arbiter: each cycle starts at `AB0` and continues into
-`AB1`, and a straddle applies the successor target's own terminal.
+**Fill** per cycle at most. The **Assembly pointer** is the arbiter: each cycle starts at `AB0` and continues into
+`AB1`, and a straddle consumes the successor's first granule without ever deciding where
+execution goes next.
 _See_: ADR 0052 D3/D9/D13/D14, **Fill**, **FT stamp**, **Fetch claim**. _Avoid_: "front/shadow buffer" (a
 storage fact, not the ownership fact), "the active slot" (D14 deleted the rotating index — say `AB0`), "the
 window says which target this is" (the stamp does), "a stage must match the queue head to be consumed"
@@ -103,6 +104,49 @@ is seated), "request it if the ledger doesn't name it" (deleted), "the cursor ru
 (it advances only on a grant), "parked means empty" (PARKED names nothing on a non-empty queue; EMPTY has
 nothing to name — one observable today, two states)
 
+**Assembly pointer**:
+The position assembly is filling next, expressed **within the two assemble stages and nowhere else** — a
+16-bit granule of `AB0` or of `AB1`, which is a slot of the stage, not an address. It advances by the width of
+what was just assembled and is **seated** — placed at the staged target's own first granule — by every act that
+makes a new target the `AB0` content (a fill, or a shift of a target the assembly had not entered); a shift of a
+target it HAD entered (the straddle) instead translates it by one stage, preserving the position. It is un-seated
+when a squash forces both stages empty, and it is never touched by a **fault seal**. It never names where execution continues: the target's own terminal facts say that, and only
+Decode decides whether they are right. An instruction's address is a **description** of a pointer position
+(the staged target's base plus the granule), not a decision, and nothing in assembly may branch on it.
+_See_: ADR-0052 D16, **Assemble stage**, **Fill**. _Avoid_: "assembly PC" (D14 rule 4's wording, revised by
+D16), "the pointer says which target is next" (the queue does), "Fetch checks the FT range" (Decode does).
+
+**Terminal** (a fetch target's), and **terminal kind** / **terminal slot**:
+The granule a fetch target ends on, and what the prediction says about it. The
+target always has a **position** — its last granule, the **terminal slot**, in the
+same absolute window slots as the **Key** and the member bitmap — and a **kind**:
+`TAKEN` (execution leaves at that granule, to the predicted target) or
+`NO_TERMINAL` (the target simply runs out, at the window edge). Both end-of-target
+laws put the position in one expression, `(end_pc - window_base)/2 - 1`, which is
+why the position is a *statement* the producer makes once rather than something
+every consumer recomputes from an address. `is_branch` is a third fact and is not
+terminal-ness: it says a BTB record was hit in this window, and an all-not-taken
+window has records and no taken terminal. `TAKEN` with no target is not a
+prediction — the producer demotes it — so nothing downstream has to repair the
+pair. _See_: ADR-0052 D16, **FT stamp**, **Assembly pointer**, **Key**.
+_Avoid_: "branch_taken" (one field naming both the direction and a branch
+property, and silent about the position — deleted by the fold), "the exit is
+where `pc + size == end_pc`" (a consumer deriving the position instead of
+reading it), "interior member" for the terminal (members are the records hit in
+the window; the terminal is one of them, chosen by direction).
+
+**Fault seal**:
+The state a thread is in from the cycle a synchronous fetch fault enters the instruction stream until a squash
+re-anchors the front end. While sealed the assembly does not run, so no stage motion can seat the **Assembly
+pointer** — which is the point: a fault is an exit, and the target that shifts in behind it is a window the
+execution stream can no longer reach (it often carries the same fault). Only a squash un-seals; the delivery of a
+held fault is not blocked by the seal, or the fault it is waiting for would never arrive. Counted by
+`fetch_fault_seal_cycles`, which is NOT a want-0 number — it replaced a stall that used to be an accident of
+comparing addresses and is now a rule.
+_See_: ADR-0052 D17, **Assembly pointer**, **Assemble stage**. _Avoid_: "the PC is below the staged target" (the
+address form of the same fact, deleted with the arm that tested it), "the seal is `TrapPending`" (that status is
+released one cycle later by design).
+
 **Fill**:
 The event that moves a ledger entry's bytes and stamp into an **Assemble stage** — and the front end's ONLY
 pop. One fill per cycle, its conditions mutually exclusive, so "one pop per cycle" is a consequence of the
@@ -116,7 +160,7 @@ one-granule successor `memcpy` proved it)
 
 **FT stamp**:
 The identity a stage or a prefetch entry carries for the fetch target it belongs to: `{start_pc, end_pc,
-bb_idx, window_base, slots_valid, is_branch, branch_taken, pred_target}` plus the fault of that target's
+bb_idx, window_base, slots_valid, is_branch, term_kind, term_slot, pred_target}` plus the fault of that target's
 bytes. It is created at request time, from the target the request was made for, and travels — never
 re-derived from whichever entry a cursor happens to point at. **It is not a coverage test**: since ADR 0052
 D15 nothing asks "has this target been asked for?" of the stamps, because the name in that question was the
@@ -242,3 +286,35 @@ _Avoid_: "two separate backward bus types at top level", "bac_backward_ctrl exte
 **5 LSQ pass-through CallerIfcCLs on CommitCL**:
 `commit_stores`, `commit_loads`, `nonSpecInstReady`, `fence_complete`, `violation_ack`. Aliased through O3ControlCL, wired at O3CoreCL to IEW's matching CalleeIfcCL inputs. See ADR 0008.
 _Avoid_: "IEW internally generates these signals", "Commit→LSQ signals routed via backward bus"
+
+## Scheduling Vocabulary
+
+Two orderings exist in the CL model and using one name for both is how a
+measurement got misread as a behavioural change (ADR 0053).
+
+**Intra-cycle order**:
+The sequence in which the combinational blocks run inside one cycle — `@update_once`
+bodies and the buffered operation applies. It is **pinned** by the deterministic
+scheduler, and a run names it (`order=`). Constraints between blocks are statements
+about this ordering and nothing else.
+_See_: ADR-0053, `tools/sched_order.py`. _Avoid_: "the schedule" (ambiguous with
+**Commit order**), "block order" for a constraint that was meant across the edge.
+
+**Commit order**:
+The sequence in which the state blocks are applied at the clock edge —
+`@update_ff` bodies. Hardware has no such sequence: every flip-flop takes its new
+value on the same edge. The model inherits one from the runtime's list order and it
+is **deliberately unpinned**, because order sensitivity here is a property to fix in
+the model, not a setting to choose. Measured: committed instruction streams are
+invariant to it, cycle counts are not (ADR 0053).
+_See_: ADR-0053, **Cross-edge read**, task #122. _Avoid_: "ff scheduling order" used
+as if it named a stable run property, "the schedule is pinned" (only
+**Intra-cycle order** is).
+
+**Cross-edge read**:
+A block at the clock edge observing another component's state before that
+component's edge has committed it. The only mechanism by which **Commit order** can
+change a cycle count, so a cycle count that moves when the commit order is
+re-perturbed is evidence of one — and the model's rule is to order the *methods*
+that read across the boundary, never the blocks that commit across it.
+_See_: ADR-0053 Consequences, task #122. _Avoid_: "fix it by sorting the blocks".

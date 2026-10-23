@@ -333,7 +333,9 @@ class TestT1FinalizeAllocatesOnce:
             "now veto it instead of agreeing)"
         )
         assert rec.pred_target == 0x9000
-        assert rec.branch_taken is True and rec.is_branch is True
+        # ADR-0052 D16: the record states terminal-ness as `terminal_idx` alone.
+        # Its deleted `branch_taken` was that same predicate written twice.
+        assert rec.terminal_idx >= 0 and rec.is_branch is True
 
     def test_the_finalized_record_is_ftqinsertreq_shaped(self):
         dut = build()
@@ -346,15 +348,17 @@ class TestT1FinalizeAllocatesOnce:
             "end_pc",
             "pred_target",
             "is_branch",
-            "branch_taken",
             "window_base",
             "slots_valid",
         }
         have = {f.name for f in dataclasses.fields(BPUFinalizedRecord)}
         assert need <= have, f"§1.8's finalized payload missing {need - have}"
         # The FTQInsertReq correspondence: the record's fields are that
-        # message's fields minus the `ftq_` prefix (plus the carried terminal
-        # index).  `slot_size` is gone from both — ADR-0051's OQ-2 ruling deleted
+        # message's fields minus the `ftq_` prefix, plus the carried terminal
+        # index, minus the two terminal-ness fields BAC states at the insert
+        # (`ftq_term_kind`, `ftq_term_slot`) -- ADR-0052 D16 moved terminal-ness
+        # from a flag the record duplicated to a position and a kind BAC owns.
+        # `slot_size` is gone from both — ADR-0051's OQ-2 ruling deleted
         # a field four files carried and none read.  `terminal_idx` is §1.8's provisional
         # triple, which the record must keep so the T3 compare can run.
         ftq = {f.name for f in dataclasses.fields(FTQInsertReq)}

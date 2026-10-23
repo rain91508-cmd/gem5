@@ -28,7 +28,7 @@ from conftest import (
     tick_commit,
 )
 
-from o3.interfaces.types import BranchType
+from o3.interfaces.types import BranchType, TermKind
 from o3.btb_v2_cl import (
     BTBv2CL,
     BTB_V2_TYPE_CALL,
@@ -639,7 +639,10 @@ class TestAllNotTakenEdgeFt:
                 ftq_end_pc=wbase + FT_SIZE,
                 ftq_pred_target=0,  # A-3 sentinel: no terminal
                 ftq_is_branch=True,  # ... but the BB ends here
-                ftq_branch_taken=False,
+                # ADR-0052 D16: terminal-ness is one stated field, and an all-NT
+                # FT names NO_TERMINAL with its last granule at the window edge.
+                ftq_term_kind=0,
+                ftq_term_slot=SLOTS - 1,
                 ftq_window_base=wbase,
                 ftq_slots_valid=0x0005,
                 ftq_bb_idx=77,
@@ -650,7 +653,8 @@ class TestAllNotTakenEdgeFt:
         e = ftq.read_head(0).head_entry
         assert e.is_branch is True
         assert e.pred_target == 0
-        assert e.branch_taken is False
+        assert e.term_kind == int(TermKind.NO_TERMINAL)
+        assert e.term_slot == SLOTS - 1
         assert e.ft_bb_idx == 77
         assert e.window_base == wbase
         assert e.slots_valid == 0x0005
@@ -669,18 +673,72 @@ class TestAllNotTakenEdgeFt:
                 ftq_end_pc=wbase + FT_SIZE,
                 ftq_pred_target=0,
                 ftq_is_branch=True,
-                ftq_branch_taken=False,
+                ftq_term_kind=0,
+                ftq_term_slot=SLOTS - 1,
             ),
         )
         tick_commit(ftq)
         e = ftq.read_head(0).head_entry
-        # The A-3 sentinel predicate Fetch uses (per_thread_fetch_cl.py:1349).
-        assert (e.pred_target != 0) is False
+        # ADR-0052 D16: the stop-and-jump predicate is the stated kind, not a
+        # sentinel read off an address -- an all-NT FT says NO_TERMINAL, so the
+        # target's granule is not an exit and Fetch falls through to the next
+        # target's start_pc.
+        assert e.term_kind != int(TermKind.TAKEN)
 
 
 # =====================================================================
 # 8 — get_oldest_bpu_anchor: mechanism intact, role retired
 # =====================================================================
+
+
+class TestTakenTerminalNeedsATarget:
+    """ADR-0052 D16: `ftq_term_taken_no_target` is the licence that let the
+    assembly-side re-check be deleted, so it is pinned BOTH ways — it fires on the
+    forbidden pair and it does not fire on either legal one.
+
+    The pair `{term_kind = TAKEN, pred_target = 0}` is what BPU v2 §1.8 step 4b
+    demotes before the triple is published, and what
+    `test_targetless_taken_terminal_is_demoted_at_the_producer` pins at the BPU.
+    This counter is the same law read at the one place every fetch target passes
+    through.  A run where it reads 0 while the ELF suite passes is evidence the
+    guard in `build_inst` was a duplicate; a non-zero run says the guard was a
+    safeguard and it must come back.
+    """
+
+    def _insert(self, ftq, wbase, kind, target):
+        ftq.insert(
+            0,
+            make_ftq_insert_req(
+                ftq_tid=0,
+                ftq_start_pc=wbase,
+                ftq_end_pc=wbase + 2 * SLOTS,
+                ftq_pred_target=target,
+                ftq_is_branch=True,
+                ftq_term_kind=int(kind),
+                ftq_term_slot=SLOTS - 1,
+                ftq_window_base=wbase,
+            ),
+        )
+        tick_commit(ftq)
+        return ftq._state_perf_ftq_term_no_target
+
+    def test_a_taken_terminal_with_a_target_is_not_counted(self):
+        ftq = make_ftq()
+        assert self._insert(ftq, 0x8000, TermKind.TAKEN, 0x9000) == 0
+
+    def test_an_all_not_taken_edge_with_no_target_is_not_counted(self):
+        """The legal `pred_target = 0` (§7 A-3): the sentinel is forbidden only
+        ALONGSIDE a taken kind, and that conjunction is the whole counter."""
+        ftq = make_ftq()
+        assert self._insert(ftq, 0x8100, TermKind.NO_TERMINAL, 0) == 0
+
+    def test_a_taken_terminal_without_a_target_is_counted(self):
+        ftq = make_ftq()
+        assert self._insert(ftq, 0x8200, TermKind.TAKEN, 0) == 1, (
+            "the counter is not wired to the pair it names, so every ELF run's "
+            "zero is worth nothing"
+        )
+        assert self._insert(ftq, 0x8300, TermKind.TAKEN, 0) == 2
 
 
 class TestGetOldestBpuAnchorMechanism:

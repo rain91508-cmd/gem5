@@ -174,13 +174,26 @@ l2b(pc, inst_size) = (pc + sz - 1) & ~1        # sz = 4 if inst_size else 2
    BAC), and attaches the **key-owning FT's** `bb_idx` so the resolve names the
    row that predicted the branch. The two FTs share that index by §1.3 (a
    member-free FT carries the index the BPU returned), so the duty is precisely
-   *not to re-derive it from the FT that fetched the head*. **One part of the duty is not yet met**: the ordinary walk
-   compares a taken prediction against the instruction it actually predecoded and
-   resteers when they disagree, and the crossing-instruction path does not, so a BTB
-   false hit on a straddling terminal would be followed uncorrected (ADR-0052 D15's
-   recorded open defect; task #108). Unexercised in every workload measured so far
-   (`fetch_resteer_to_bac` = 0 on all six programs), which is why stream identity
-   against the older tree does not exonerate it.
+   *not to re-derive it from the FT that fetched the head*. **The part of the duty this
+   clause called "not yet met" is closed by removal, not by a new check** (ADR-0052 D16,
+   2026-10-21). What it described was an *asymmetry*: the ordinary walk compared a taken
+   prediction against the instruction it actually predecoded and raised the Fetch→BAC
+   resteer when they disagreed — that leg was deleted end to end by #116 (§1.4) — while
+   the crossing-instruction path did not, so a BTB false hit on a
+   straddling terminal was assembled before any correction (the open defect D15 recorded,
+   task #108). The asymmetry is gone because **both** halves of it are: Fetch no longer
+   compares predictions with pre-decode at all, and the correction — a predicted-taken
+   instruction that is not a control — is Decode's Case 1 alone, reached identically
+   whether the instruction came from the ordinary walk or from the straddle. #108
+   dissolved exactly as the ruling predicted: it was never a missing check but a PC
+   decision a predecode stage should not have been making. **The consequence is still a
+   lost cycle, not a wrong architecture state**: Decode squashes to `pc + size` with
+   `is_branch_mispredict=False`, so the path is repaired one stage later at the cost of
+   discarding the younger work. That cost is **unmeasured, not saved**: the Fetch leg it
+   replaces counted 0 on all six programs, so no workload ever exercised the early repair
+   this clause used to credit Fetch with. Reachable mainly through #55: the BTB keeps a
+   taken record for a branch that self-modifying code removed, because the flush port has
+   no producer.
 7. **The cost is one FT, and it is stated rather than discovered.** A 32-bit
    *branch* in a window's last slot is fetched by two FTs and predicted by the
    second, whose whole byte range is its 2-byte tail: +1 FTQ entry, +1 predict
@@ -233,9 +246,10 @@ consumes. Any change to slot consumption is a separate spec decision.
 | `ftq_start_pc`     | AddrWidth             | FT start (= held `_bacPC`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `ftq_end_pc`       | AddrWidth             | Exclusive FT end. **Computed from the record's LAST-2-BYTE slot (§0.2), never from `inst_size`:** `window_base + 2*offset + 2`, where `offset` is the record's absolute window slot. Window edge (edge FT) remains `window_base + FT_SIZE`; over-cap truncation (§6 A-2) uses the last included member's slot the same way. **This is the single formula for all four branch classes and both instruction sizes** — `terminal_pc + inst_size` is the same address (`(pc+sz-1)&~1 = pc+sz-2`, so `2*offset_l2b + 2 = pc + sz`), but the last-2-byte form needs no `inst_size` at the end-pc site and cannot disagree with the keying convention                                                                                                                                                                                                                                                                                         |
 | `ftq_window_base`  | AddrWidth             | `align_down(start_pc, FT_SIZE)` — carried so downstream needs no FT_SIZE                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `ftq_pred_target`  | AddrWidth             | Terminal's predicted target; **0 = no terminal** (A-3 sentinel; fetch stop-and-jump predicate unchanged)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `ftq_pred_target`  | AddrWidth             | Terminal's predicted target; **0 = no terminal** (A-3 sentinel; equal to `term_kind == TAKEN` because the producer demotes a taken terminal with no target. It is **payload, not a Fetch decision input** — the stop-and-jump that read it as a predicate is retired by ADR-0052 D16 (§0.2(6), Fetch §3.1))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `ftq_is_branch`    | 1                     | **This FT ends the BB** (≥1 member; an all-NT member set still ends the BB at the window edge). Attach derives mark ① from it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `ftq_branch_taken` | 1                     | Terminal predicted taken                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `ftq_term_kind` | 2                     | ADR-0052 D16: how this FT ends — `NO_TERMINAL` or `TAKEN` (the granule at `ftq_term_slot` is predicted taken). Replaces `ftq_branch_taken`, which stated the direction but left the position to be re-derived from `ftq_end_pc`. `TAKEN` requires a non-zero `ftq_pred_target`: §3.1 step 4b demotes a target-less taken terminal at the producer, and FTQ §1.1 counts an entry that arrives with the forbidden pair (`ftq_term_taken_no_target`, want 0) |
+| `ftq_term_slot` | 4                     | ADR-0052 D16: `(ftq_end_pc - ftq_window_base) / 2 - 1`, the FT's last granule in absolute window slots. Both end laws land there: a taken exit ends at `key + 2`, an all-NT FT at the window edge                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `ftq_bb_idx`       | BBRowIdxWidth         | The BB row idx from `predict_ft` (shared across the BB's FTs; never a per-FT value)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `ftq_slots_valid`  | 16 bits               | **Member bitmap at 2B granularity of the window**, indexed **absolutely**: bit *i* = a BTB-resident member's **LAST-2-BYTE address** is at byte offset `2i` from `window_base` (§0.2(1)) — so the member's *start* is `2i` for a 16-bit branch and `2i − 2` for a 32-bit one, and a bit can name a member whose first two bytes were fetched by the previous FT (§0.2(6)). **This is bit-for-bit the same encoding as the BPU row's `ft_bitmap` (BPU v2 §2.1) — one representation for the whole frontend, no conversion.** Member `i` of the prediction request sets bit `records[i].offset`, where `offset = (l2b − window_base) >> 1 ∈ 0..15`; **this is NOT the FT-relative index `i`** (`records[]` is FT-relative 0..count−1). BAC pre-filters bits whose **key** is below `start_pc` (A-1, §0.2(5)). Leading members are not-taken direct conds by construction → per-slot type/pred redundant; terminal facts are the FT-level fields above. Absolute indexing is **required**, not merely convenient: the row bitmap's prefix popcount (BPU v2 §3.4-2) must be absolute for an over-cap split, where two FTs share one window and each row must mark only its own members |
 | ~~`ftq_slot_size`~~ | — | **DELETED by ADR-0051's OQ-2 ruling (2026-10-09).** The field existed because `inst_size` cannot be implied by a presence bit, and it died for the reason §0.2 gives: after §0.2(2) no range endpoint reads a size, after §0.2(1) no key does, and Fetch's attach takes the length from its own pre-decode of the instruction (delta §2.1). The audit that settled it is blunt — the payload was carried by four files and read by none.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
@@ -255,8 +269,9 @@ as a squash anchor (§1.3).
 caller ports — `ftq_oldest_bb_idx` → `FTQ.get_oldest_bpu_anchor()`, left with no
 consumer by the §1.4 anchor law (the FTQ method itself stays; only its anchor
 *role* is retired), and `ftq_invalidate`, whose only stated reason was the drain
-path deleted with P5 below. v1's `invalidate_ftq` resteer flag never landed in v2:
-a resteer flushes through `ftq_squash`, so `FTQ.invalidate_ifc` has no BAC-side
+path deleted with P5 below. v1's `invalidate_ftq` resteer flag never landed in v2, and
+the resteer it would have served is deleted (§1.4): every squash flushes through
+`ftq_squash`, so `FTQ.invalidate_ifc` has no BAC-side
 consumer.
 
 ### 1.3 FTQ → BAC_v2: status (combinational; as v1 §1.3)
@@ -272,26 +287,46 @@ strictly-younger set is empty).
 The squash anchor is specified in BPU v2 §1.4: it is the **flush point** of the
 squash — never the live in-flight row — and BAC resolves it from the squash's
 own source (the commit latch, or the `bb_idx` of the FTQ entry covering the
-resteer branch / resume PC).
+correcting branch / resume PC).
 
-### 1.4 Fetch → BAC_v2: `bac_resteer` (registered; protocol identical to v1 §1.4)
+### 1.4 Fetch → BAC_v2: `bac_resteer` — **DELETED** (ADR-0052 D16 #116, 2026-10-22)
 
-Req `{valid, pc, tid, bb_idx}` on cycle N (there is **no** `invalidate_ftq`
-field in v2 — §1.2); BAC buffers
-unconditionally (no drop-guard), consumes in tick **after** the
-Squashing→Running auto-transition (resteer overrides), issues
-`squash_req(type=0, flush_point_row)` + FTQ flush, `_bacPC ← pc`; ack
-`bac_resteer_ack` = single-cycle registered pulse visible N+1; Running N+2.
-**`bb_idx` is MANDATORY on this request** (anchor law, 2026-09-25). It names the
-row of the instruction that *caused* the resteer, stamped by the producer from
-`fd_inst_bb_idx`; `bb_idx` identifies an FT's row rather than a branch's, so any
-trigger with an instruction in hand can supply it. BAC validates it and **fails
-the run** on an absent, negative or unreachable value instead of substituting
-one. There is no anchor-less "repair-only" resteer: the only producer that could
-not name a row was fetch's PC-below-range arm, and measurement showed that arm is
-a **duplicate** — the same corrective had already reached BAC in the prior cycle
-— so it now waits a cycle for the flush and regeneration to become visible
-(`per_thread_fetch_cl`, Fetch §2.9).
+The leg is gone at both ends. Deleted: Fetch's request fields and its caller
+(Fetch §1.7/§3.4/§3.7); BAC's `bac_resteer_from_fetch` input, its resteer buffer, and
+the tick's P0 consume leg that read it; the registered `bac_resteer_ack` pulse and
+Fetch's receiving half of that acknowledgment; and
+`o3/interfaces/fetch_bac_ifc.py`, which carried nothing else.
+
+**Why the port died rather than sleeping.** BAC moves its own front when it predicts
+taken, so the queue's next target already *is* the predicted path, and after ADR-0052
+D16 the assembly neither computes a PC nor judges one — it cannot notice the
+disagreement that used to raise a resteer. Every front-end correction now originates in
+Decode (Case 1 control miss, Case 2 target mismatch, the §2 stream-continuity check) or
+in Commit, each with a causing instruction to anchor on. An input whose only producer
+has been deleted is not a dormant protocol: it is a surface a later reader mistakes for
+one, and its test suite keeps it green while pinning an interface instead of a
+behaviour. That is the same defect class as an unwired flush port, and the same remedy —
+delete the pair.
+
+**Where the laws this section carried live now.**
+
+- *Buffer unconditionally, merge oldest-wins, retry never drop* (§1.4 R9, §3.1, §3.2):
+  unchanged, and now exercised by the two surviving sources — Commit's `bc_bb_idx` latch
+  and Decode's `dec_bpu_bb_idx`.
+- *The anchor law*: a type-0 squash must name the row of its own causing instruction,
+  and BAC **fails the run** on an absent, negative or unreachable value rather than
+  substituting one (§1.3, BPU v2 §1.4). The request that carried the field is gone; the
+  law is not, and it is pinned by `TestType0AnchorSourcing` and
+  `TestSquashAnchorFreesTheFlushedRows` on the commit and decode arms.
+- *The 2-cycle resteer latency* (N request → N+1 consume + ack → N+2 Running) is no
+  longer a protocol and needs no acknowledgment to define. Decode's correction is a
+  squash on the backward-control bus with its own latency, stated in delta §3.
+
+**One day on the record.** Written 2026-10-21, this section said "the port below exists,
+is wired, and is specified in full — this is not a deletion notice", and left the removal
+open. The half-deletion was the problem: it is what made BAC's input undriven. Recording
+the sequence because the honest reading of a deletion is that the second half was not
+optional.
 
 **Backpressure rule (R9, applies to all squash sources).**
 `squash_req.rdy() == False` means **RETRY, never drop**. v2's corrective writes
@@ -300,7 +335,8 @@ reconstructed later (unlike v1, whose restore reads the live anchor row).
 A squash request under back-pressure must be **retried, never dropped** (§1.4 R9).
 
 **One winner per cycle, retried to completion.** BAC keeps a single pending
-squash slot per tid (generalizing v1's `_pending_bac_resteer` to all sources)
+squash slot per tid (v1's `_pending_bac_resteer` buffer generalized to all
+sources; after #116 the sources are Commit and Decode only — §1.4)
 plus a per-tick issue budget. The slot holds the **oldest** outstanding squash;
 it is retried until `rdy()` returns, and it is the cycle's winner while
 occupied. A squash arriving in the same cycle or while the slot is occupied
@@ -321,7 +357,8 @@ immediately on the winner — only the `squash_req` *issue* waits for `rdy()`.
 | `bc_branch_taken / bc_target / bc_pc / bc_br_type / bc_inst_size / bc_is_call / bc_is_uncond` | —             | Corrective payload forwarded verbatim to `squash_req`. **`bc_k_cnt` is deleted** — the BPU derives `k_cnt` from the BB row's bitmap (§0) |
 
 **Decode → BAC:** `dec_bpu_squash{tid, next_pc, branch_mispredict, bb_idx, …}`
-— type-mismatch resteers as v1 priority 3a. (`k_cnt` deleted, as above.)
+— Decode's own type-mismatch correction, on v1's priority-3a leg. (`k_cnt`
+deleted, as above.)
 **Not present in v2:** `dec_bpu_btb_miss` and the whole PlaceholderOnly path
 (priority 3b), `_pending_placeholder_squash`, `get_last_valid_bb_idx`
 (no producer in v2).
@@ -330,7 +367,7 @@ immediately on the winner — only the `squash_req` *issue* waits for `rdy()`.
 `stalls_drain` in any composed run, and the leg carried no anchor of its own, so
 BAC no longer reads `bc_drain_stall`. The signal stays on the bundle (its
 producer `IEWControl.stalls_drain` is live) until a consumer is specified; the
-resteer/flush paths, not a drain leg, are what truncate the FTQ.
+squash/flush paths, not a drain leg, are what truncate the FTQ.
 
 **Anchor contract (every source, both types).** `squash_req.bb_idx` names the
 **flush-point row of the causing instruction** (BPU v2 §1.4) — never
@@ -342,8 +379,8 @@ strands every row whose instructions the flush discarded. There is deliberately
 has a row to name — `bb_idx` identifies an FT's row, not a branch's, so even a
 non-control exit supplies one — and a stage that cannot name one owes no
 truncation and must not issue. The withdrawn fallbacks (`cur_bb_idx`,
-FTQ-oldest, and the resteer's anchor-less arm) are the measured cause of the
-`rv64ua-p-lrsc` strand.
+FTQ-oldest, and the anchor-less arm of the resteer leg deleted by #116 — §1.4)
+are the measured cause of the `rv64ua-p-lrsc` strand.
 
 ### 1.6 BAC_v2 ↔ BPredUnit_v2 (callee-comb; one pair per FT)
 
@@ -371,13 +408,13 @@ FTQ-oldest, and the resteer's anchor-less arm) are the measured cause of the
 
 | Structure                   | Width          | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | --------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bacPC[tid]`                | AddrWidth      | Next FT start pc; updated by §3.3, redirected by squash/resteer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `bacPC[tid]`                | AddrWidth      | Next FT start pc; updated by §3.3, redirected by a commit or decode squash (§3.2)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `bacStatus[tid]`            | 2b enum        | `Idle / Running / Squashing / FTQFull` — same 4 states as v1 §6 (reject-stall is NOT a state; see §3.3)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `stalls_drain[tid]`         | 1              | Drain request latch                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `_next_resteer_ack[tid]`    | 1              | Registered ack pulse                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ~~`_next_resteer_ack[tid]`~~ | — | **DELETED** (ADR-0052 D16 #116, 2026-10-22; §1.4) — was the registered ack pulse of the removed Fetch→BAC resteer leg; no pulse, no getter, no consumer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `pending_squash[tid]`       | struct or None | **REGISTER state** (`_state_`/`_next_`, committed by `@update_ff`), holding the oldest **un-issued** squash `{anchor, squash_type, payload, rc_pc}`. While occupied it is the cycle's single squash winner; younger events merge into it (§3.2). It **must be a register**: it has to survive an arbitrary number of back-pressured ticks, and `pending_*` buffers are a same-cycle hand-off (they do not cross cycles) while a per-tick local has no defined lifetime — either would silently **drop** the squash, which §1.4/R9 forbids. Cleared when it issues. `up_tick` seeds `_next_` from `_state_` each tick, like every other shadow (§2.2). |
 | `issued_tick[tid]`          | 1              | **Per-tick issue budget** (§1.4), a plain per-tick local (v1 keeps the analogous `num_taken` a local: set when this tid's one `squash_req` issues, cleared at the top of every tick. Must be an explicit budget — deriving "already issued?" from the register's occupancy fails, because the retry clears it before the priority chain runs and a later chain source would then issue a second squash.                                                                                                                                                                                                                                               |
-| `_pending_bac_resteer[tid]` | struct         | Buffer for resteer arriving any state (v1 a66287a5 rule kept verbatim). Feeds the merge: a buffered resteer is a *candidate* for `_pending_squash`, subject to oldest-wins.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ~~`_pending_bac_resteer[tid]`~~ | — | **DELETED** (ADR-0052 D16 #116, 2026-10-22; §1.4) — the interface, this buffer and the tick's consume leg are gone end to end. The buffering law it carried (buffer in any state, merge oldest-wins into `pending_squash`, R9 retry-never-drop) is unchanged and now has exactly two sources: Commit's `bc_bb_idx` and Decode's `dec_bpu_bb_idx`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `_num_taken` (per tick)     | 1b             | `max_taken_pred_per_cycle = 1` budget                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 No BTB scan state, no placeholder/pending-squash buffers, no predictor state
@@ -399,20 +436,20 @@ branch-fact slots.
 ```
 tick():
   for each active tid:
-    P0  consume _pending_bac_resteer[tid]  (after auto-transition, per §1.4)
     P1  checkSignalsAndUpdate(tid)          (§3.2)
     P2  if bacStatus == Running: generateFetchTarget(tid)   (§3.3, ≤1 FT)
   updateBACStatus()   // global Active/Inactive
 ```
 
-v1's Phase-0 placeholder retry deleted.
+v1's Phase-0 placeholder retry deleted; the fetch-resteer consume that held the P0 slot
+here was deleted by ADR-0052 D16 #116 (§1.4), and no number is re-assigned.
 
 ### 3.2 Signal checking (`checkSignalsAndUpdate`)
 
 > **ADR-0048 — the resolve is checked FIRST, above every leg that can truncate
 > a row.** Per tid, `commit_info[tid].resolve` (BPredUnit v2 §1.7) is validated
 > through the same `_anchor_or_fail` a corrective uses and handed to
-> `resolve_req` **before** the resteer/squash legs run, because a branch's own
+> `resolve_req` **before** the squash legs run, because a branch's own
 > train must see its anchor row and its `H₀` image alive. Two things follow,
 > and both are load-bearing:
 >
@@ -435,7 +472,6 @@ P1  bc_commit_squash:                       squash pipeline:
 P2  bc_commit_bb_idx valid && !P1:  update_req(bb_idx)
                                     (non-exclusive; falls through)
 P3a decode squash (type mismatch): as P1 with dec_ fields
-P4  (buffered fetch resteer — consumed P0/here per §1.4)
 P5  DELETED (2026-09-25): was "stalls_drain → type-0 squash + ftq_squash →
     Idle". No producer ever sets stalls_drain/bc_drain_stall, and the leg had
     no causing instruction from which to name a row, so it could only anchor
@@ -473,8 +509,9 @@ sources, and a chain event arriving while a retry is pending. Nothing is queued
 and nothing is lost: they fuse into the single older squash.
 
 - **Same-cycle ordering** (when the slot is empty and several sources fire):
-  commit (P1) > decode (P3a) > resteer (P4). Drain (P5) is deleted
-  (2026-09-25, §3.2). The leg markers present in the code are P2, P1, P3a,
+  commit (P1) > decode (P3a). Resteer (P4) is deleted (ADR-0052 D16 #116, §1.4) and
+  drain (P5) is deleted
+  (2026-09-25, §3.2), so two sources remain. The leg markers present in the code are P2, P1, P3a,
   P6, P7, P9, P10. The priority chain
   encodes this — it does not fall through to a second squash source. This
 - **Why the older squash dominates.** Two sources may fire in one cycle, but
@@ -506,7 +543,8 @@ load-bearing, not cosmetic. P8's auto-transition is gated on the pending slot
 being empty, so an un-issued squash keeps the status in `Squashing` and P2
 cannot form an FT through a redirect that has not taken effect. **Latency
 follows BPU v2 §4.4**: commit 2 cycles (N signal → N+1 squash + FTQ flush →
-**N+2 Running**), decode 1, resteer 2. The retry does **not** shorten this — a
+**N+2 Running**), decode 1; the figure this line carried for the fetch resteer
+is deleted with the leg (§1.4). The retry does **not** shorten this — a
 retried squash restores `Running` via P8 on the cycle after it lands, not on the
 cycle it lands.
 
@@ -539,13 +577,13 @@ term = presp.terminal_idx
 if term ≥ 0:
     end_pc = wbase + 2*recs[term].offset + 2               # exclusive = l2b+2 (§0.2(2))
     next_pc = presp.pred_target
-    is_branch, branch_taken = 1, 1
+    is_branch, term_kind = 1, TAKEN
 else:
     if trunc:      end_pc = wbase + 2*recs[-1].offset + 2  # A-2, same key form
     elif len(recs):end_pc = wbase + FT_SIZE                # edge, all-NT
     else:          end_pc = wbase + FT_SIZE                # branch-less
     next_pc = end_pc
-    is_branch = (len(recs) > 0); branch_taken = 0; pred_target = 0
+    is_branch = (len(recs) > 0); term_kind = NO_TERMINAL; pred_target = 0
 ftq_insert(§1.1 bundle with slots(recs))   # INSERT (predicted program order)
 bacPC = next_pc
 if ftq_full[tid]: status ← FTQFull          # AFTER the insert
@@ -590,7 +628,7 @@ event carries the per-member train fields (BPU v2 §1.3).
 
 | Phase | Content (cycle N)                                                                                                                                   | Becomes visible                                          |
 | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| P0    | resteer-buffer consume + `checkSignalsAndUpdate` (§3.1–§3.2); combinational, writes `_next_*`                                                       | immediately — P1 reads the `_next` view (same-tick rule) |
+| P0    | `checkSignalsAndUpdate` (§3.2); combinational, writes `_next_*` — the resteer-buffer consume formerly paired in this phase is deleted (§1.4)                                                       | immediately — P1 reads the `_next` view (same-tick rule) |
 | P1    | `generateFetchTarget`: `btb_window_req` → filter/slice → `predict_ft` callee chain (BPU v2 §4.1) — ONE combinational chain, no intermediate latches | FT payload complete within N                             |
 | P2    | `@update_ff`: `FTQInsertReq`, `bacPC`, `bacStatus` latch                                                                                            | cycle N+1 (FTQ insert/attach per §4.2)                   |
 
@@ -607,7 +645,7 @@ multi-cycle (L1/L2) configuration is specified in BPU v2 §1.8/§3.9/§6.1
 | ----- | ------------------------------ | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | N     | produce FT, drive `bac_to_ftq` | —            | —                                                                                                                                                   |
 | N+1   | —                              | insert entry | read head; begin I-cache access                                                                                                                     |
-| N+2   | —                              | —            | per inst: `slot = (pc−window_base)>>1` (absolute window index); branch insts get `{pred, size, bb_idx}`; stop-and-jump on `pred_target ≠ 0` at exit |
+| N+2   | —                              | —            | per inst: `slot = (pc−window_base)>>1` (absolute window index); branch insts get `{pred, size, bb_idx}`; the exit carries the stated terminal (`term_kind`/`term_slot`); no jump — assembly steers with no address (ADR-0052 D16) |
 
 ### 4.3 BB-Boundary Walk (BAC view; BPU-internal detail in BPU v2 §4.1–4.2)
 
@@ -624,7 +662,7 @@ multi-cycle (L1/L2) configuration is specified in BPU v2 §1.8/§3.9/§6.1
 | ---------------------- | ------- | --------------------------------------------------------------------------------------------------------------- |
 | Commit                 | 2       | N: `bc_commit_squash` → N+1: `squash_req` + FTQ flush, `bacPC ← pc` → N+2: Running, first FT of redirect target |
 | Decode (type mismatch) | 1       | N: `dec_bpu_squash` → N+1: Running                                                                              |
-| Fetch `bac_resteer`    | 2       | N: req buffered → N+1: consumed after auto-transition, `squash_req(type=0)`, ack pulse → N+2: Running           |
+| ~~Fetch `bac_resteer`~~    | —       | **DELETED** (§1.4, ADR-0052 D16 #116, 2026-10-22). The request, its buffer, the consume leg and the ack pulse are gone, so there is no latency to specify; Decode's correction is the squash row above.           |
 
 Corrective add-on: `squash_resp` is same-tick O(1); the redirected BB's row
 allocates at the first post-redirect predict (BPU §4.2), which observes the
@@ -656,7 +694,7 @@ when `L2Enable` is set (message shapes in BPU v2 §1.8, finalize law in §3.9):
 | Pools short           | `hist_full` reject: emit nothing, hold `bacPC` (§4.5) | **finalize stall** deasserting `ready`. The reject protocol does not apply: a window that cannot finalize never touches committed state, so the hazard "never emit a fall-through FT through a rejected predict" existed to prevent cannot arise |
 | FTQ full              | checked **after** the insert (§3.1's P2 rule)         | checked at **finalize**; a full FTQ stalls finalize and transitively `ready`                                                                                                                                                                     |
 | Retry                 | n/a                                                   | BAC restores `lookaheadPC` and discards its younger in-flight window records. `bacPC`, the FTQ and committed history are untouched — nothing younger than the retry point had finalized. The restore TARGET is `bacPC`, not the signal's `window_base`: rule 1 plus "retries target the oldest in-flight window only" is what makes them the same window, so `window_base` is validated against the committed front rather than acted on, and a same-tick squash or committed-PC reset SUPERSEDES the signal (its own restore is strictly further-reaching) — counted, never dropped |
-| Squash / resteer      | §3.2 P1 / P0                                          | law unchanged; the anchor names a **finalize-created** row                                                                                                                                                                                       |
+| Squash              | §3.2 P1 / P3a                                         | law unchanged; the anchor names a **finalize-created** row                                                                                                                                                                                       |
 | `ready`               | always True (backpressure was `hist_full`)            | **the** stall signal; `generateFetchTarget` is gated by it                                                                                                                                                                                       |
 
 **Lookahead state set (new, per thread).** BAC owns exactly one new view:
@@ -713,7 +751,8 @@ its BB and become its BB end** (R2), so Z retires marked ② and that commit
 releases its row (BPU v2 §3.3/§3.4).
 resolve not-taken → the resolve is still delivered and writes nothing: a branch
 that was never in the BTB and resolved not-taken has no counter to strengthen
-(BPU v2 §3.8's predicate), and no resteer fires.
+(BPU v2 §3.8's predicate), and no redirect follows — the only redirect left is
+a commit or decode squash (§3.2).
 ```
 
 ## 6. Control FSM
@@ -739,15 +778,20 @@ modeled in the transition table as "Running + predict reject → Running
   (`cfg_ft_max_branches = 16 = FT_SIZE/minInstSize` ⇒ `len(recs) ≤ cap` always,
   so `trunc` never fires). Retained for other configurations; do not implement
   or test the truncation path unless the cap is lowered.
-- **A-3** `pred_target = 0` sentinel for no-terminal FTs (fetch stop-and-jump
-  predicate unchanged).
+- **A-3** `pred_target = 0` sentinel for no-terminal FTs (the
+  predicate Fetch used to steer with is retired by ADR-0052 D16; the sentinel itself
+  stands, and equals `term_kind == TAKEN` because the producer demotes a targetless
+  taken terminal).
 - **A-4** the squash anchor is never sourced from an upstream bundle
   (§1.3/§1.4); it is the squash's **flush point** (BPU v2 §1.4), which BAC
   resolves from the squash's own source.
-- **A-5** FTQ keeps `bpu_history_valid` semantics (implicit 1 at insert).
-- **A-6** `ftq_is_branch` means "this FT ends the BB", so an all-NT member set
-  is an ending FT (§0); an exit instruction that is *not* a branch but carries
-  `ftq_predicted_taken` is a **control miss**.
+- **A-5** ~~FTQ keeps `bpu_history_valid` semantics (implicit 1 at insert).~~
+  **RETIRED by ADR-0052 D13 ruling 5**: the bit, `clear_head_history` and the
+  pop's refusal are deleted; the pop is unconditional.
+- **A-6** `ftq_is_branch` means "this FT ends the BB" — a BTB record was hit in
+  the window — and is NOT terminal-ness (ADR-0052 D16): the terminal is
+  `ftq_term_kind` + `ftq_term_slot`. An exit instruction that is *not* a branch
+  but carries `term_kind = TAKEN` is a **control miss**.
 
 ## 8. Delta vs v1 BAC (interface-disposition summary)
 
@@ -759,7 +803,7 @@ modeled in the transition table as "Running + predict reject → Running
 | type-2/PlaceholderOnly + retry buffer + `get_last_valid_bb_idx`                  | deleted                                                                                                                                                                            |
 | `ftq_get_by_bb_idx`, `update_predecode`                                          | deleted (dead)                                                                                                                                                                     |
 | `bc_commit_end_of_bb` (FT-exit)                                                  | **no counterpart** — no end-of-BB bit exists (§0.1-3)                                                                                                                              |
-| FT entry `{start,end,pred_target,is_branch,branch_taken,bb_idx}`                 | + `window_base`, `slots_valid` (16-bit member bitmap, **same encoding as the BPU's `ft_bitmap`**); `bb_idx` = BB row                                   |
+| FT entry `{start,end,pred_target,is_branch,term_kind,term_slot,bb_idx}`                 | + `window_base`, `slots_valid` (16-bit member bitmap, **same encoding as the BPU's `ft_bitmap`**); `bb_idx` = BB row                                   |
 | ≤1 branch/FT, FT end = `start+32` unaligned or branch end                        | ≤16 members/FT; ending FT: terminal exclusive end; edge FT: aligned window edge                                                                                                    |
 | `k_cnt` carried on the decode/commit squash bundles                              | **deleted** — BPU derives it from the row bitmap (§0)                                                                                                                              |
 | type-0 anchor = BAC's `_last_valid_bb_idx` / FTQ head                            | the squash's **flush point** (BPU v2 §1.4) — never the live in-flight row                                                                                                          |

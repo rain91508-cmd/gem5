@@ -25,6 +25,7 @@ from .conftest import (
     tick_commit,
 )
 from o3.ftq_cl import FTQCL
+from o3.interfaces.types import TermKind
 from o3.interfaces.ftq_read_head_ifc import FTQHeadEntry
 
 # =====================================================================
@@ -176,7 +177,8 @@ class TestInsertOperations:
             ftq_end_pc=0x1010,
             ftq_pred_target=0x2000,
             ftq_is_branch=True,
-            ftq_branch_taken=True,
+            ftq_term_kind=int(TermKind.TAKEN),
+            ftq_term_slot=7,
         )
         ftq.insert(0, req)
         tick_commit(ftq)
@@ -188,7 +190,8 @@ class TestInsertOperations:
         assert entry.end_pc == 0x1010
         assert entry.pred_target == 0x2000
         assert entry.is_branch is True
-        assert entry.branch_taken is True
+        assert entry.term_kind == int(TermKind.TAKEN)
+        assert entry.term_slot == 7
 
     def test_insert_empty_makes_head_valid(self):
         """Inserting into an empty queue makes the head view valid.
@@ -1173,7 +1176,8 @@ class TestFTQEntryComputedProperties:
             "end_pc": 0x1010,
             "pred_target": 0x2000,
             "is_branch": True,
-            "branch_taken": True,
+            "term_kind": int(TermKind.TAKEN),
+            "term_slot": 7,
         }
         defaults.update(kwargs)
         return FTQHeadEntry(**defaults)

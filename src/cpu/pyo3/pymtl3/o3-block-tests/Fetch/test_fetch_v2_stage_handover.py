@@ -61,36 +61,48 @@ def _cursor_at(pc, nbytes):
 
 
 def _stage(pt, stage, start, end, data=_NOP_WIN):
-    """Fill a slot the way `_load_stage_at` would, minus the ledger side effect."""
+    """Fill a slot the way `_load_stage_at` would, minus the ledger side effect.
+
+    ADR-0052 D16 adds two halves to that, and a fixture playing the producer owes both:
+    the stamp STATES its terminal (`(end - window_base)/2 - 1`, BAC's own expression —
+    the walk's bound reads it, so a stage without a stated terminal is a state the
+    machine cannot produce), and a fill of `_AB0` SEATS the pointer on the target's own
+    first granule. A fill of `_AB1` touches the pointer never: the assembly has not
+    entered the look-ahead.
+    """
+    base = start & ~(W - 1)
     pt._pending_fetch_buf_valid[stage] = True
-    pt._pending_fetch_buf_pc[stage] = start & ~(W - 1)
+    pt._pending_fetch_buf_pc[stage] = base
     pt._pending_fetch_buf[stage] = data
     pt._pending_fetch_buf_ft[stage] = FetchTargetStamp(
         start_pc=start,
         end_pc=end,
         bb_idx=1,
-        window_base=start & ~(W - 1),
+        window_base=base,
+        term_slot=(end - base) // 2 - 1,
     )
+    if stage == _AB0:
+        pt._pending_ptr = (start - base) // 2
 
 
 class TestStageHandover:
     def test_the_look_aheads_target_shifts_into_the_assembly_without_a_pop(self):
         """D14 rule 3: `shift AB1 -> AB0` is free — the pair went at its fill.
 
-        Restated from I4's "the swap continues the walk in this cycle".  A slot whose
-        range does not serve the PC cannot be assembled (D13-as-built 3: the settle
-        tests the target's RANGE), and the walk may not read `_AB1`; what the cycle
-        does is end, and what `_service_stages` does at the end is MOVE the
-        look-ahead into `_AB0`.  So the bytes already in hand cost no request and no
-        pop, which is the half of I4 the census measured, and the next cycle assembles
-        them.
+        Restated from I4's "the swap continues the walk in this cycle", and restated
+        again for ADR-0052 D16: what makes `_AB0` stop being the assembled target is no
+        longer an address outside its range but the assembly REACHING the terminal that
+        target states. So the fixture lets the walk finish `_AB0`'s own window (its
+        stated slot is the window edge) and the cycle's act is the handover: the
+        look-ahead MOVES into `_AB0`, the pointer — which had stepped off the finished
+        target into the look-ahead's frame — is translated by exactly one stage, and the
+        bytes already in hand cost no request and no pop. The next cycle assembles them.
         """
         pt = make_per_thread_fetch()
         pc = 0x1000 + W  # the SECOND window
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = pc
-        # `_AB0` holds the previous window (the PC has left it); `_AB1` holds exactly
-        # the target the PC is on.
+        # `_AB0` holds the target the assembly is finishing; `_AB1` holds exactly the
+        # successor, whose claim already went when it was filled into `_AB1`.
         _stage(pt, _AB0, 0x1000, 0x1020)
         _stage(pt, _AB1, pc, pc + 0x10)
 
@@ -98,6 +110,14 @@ class TestStageHandover:
         # the slot protocol and nothing else (D13 ruling 2, "no entry to pop, no
         # fill" — the requester reads only the cursor, never the staged target).
         resp = pt.tick(make_per_thread_tick_req())
+        assert resp.pt_new_num_inst == 8, (
+            "the walk did not finish the target `_AB0` states: the handover below is "
+            "then not a handover of a finished slot"
+        )
+        assert pt._pending_ab_used[_AB0] is True, (
+            "reaching the stated terminal must leave the slot finished-with, or the "
+            "shift cannot fire (D14 rule 2 restated positionally)"
+        )
         assert resp.pt_ftq_pop_req is False, (
             "the shift paid a pop: the look-ahead's claim already went when it was "
             "filled into `_AB1` (D14 rule 3)"
@@ -114,11 +134,22 @@ class TestStageHandover:
         assert resp.pt_icache_req_valid is False, (
             "the handover issued a request for bytes already in hand"
         )
+        assert len(pt.drain_fetch_queue(16)) == 8, (
+            "the finished target did not hand over exactly its own 8 granule-pairs"
+        )
+        # D16: the pointer had stepped to the look-ahead's frame, so the shift
+        # TRANSLATES it by one stage instead of re-seating it.
+        assert pt._pending_ptr == 0, (
+            f"the shift did not translate the entered look-ahead: ptr={pt._pending_ptr}"
+        )
         # The next cycle assembles what the shift moved: the forfeited-cycle class.
         resp2 = pt.tick(make_per_thread_tick_req())
         assert resp2.pt_new_num_inst > 0, (
             "a look-ahead that already had the bytes emitted no instruction on the "
             "cycle after the shift — the class the I0 census measured at 4.9-21.3%"
+        )
+        assert [i.fd_inst_pc for i in pt.drain_fetch_queue(16)][0] == pc, (
+            "the assembly continued somewhere other than the successor's first granule"
         )
 
     def test_a_real_miss_still_ends_the_cycle_with_one_request(self):
@@ -132,7 +163,9 @@ class TestStageHandover:
         pt = make_per_thread_fetch()
         pc = 0x1000 + 2 * W
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = pc
+        # Both stages are `E` and the assembly stands on nothing: D14 rule 1's stall,
+        # and there is no stored address that could be "served" by a stage (D16).
+        assert pt._pending_ptr == -1
 
         resp = pt.tick(_cursor_at(pc, 0x10))
         assert resp.pt_new_num_inst == 0
@@ -147,20 +180,20 @@ class TestStageHandover:
         )
 
     def test_the_target_end_outranks_the_bytes_in_hand(self):
-        """Continuing the walk consumes at most the staged target's range.
+        """Continuing the walk consumes at most the target's STATED terminal.
 
-        Restated from "the handover does not double-step past the fetch target end":
-        under D14 there is no handover inside the cycle, but the boundary law is
-        unchanged and now reads off the stage's own stamp — `is_exit`/`end_pc` stop
-        the walk even though the slot holds a whole window of further instructions, so
-        no instruction of the SUCCESSOR is emitted while this target is being
-        assembled.
+        Restated from "the handover does not double-step past the fetch target end",
+        and restated again for ADR-0052 D16: under D14 there is no handover inside the
+        cycle, and the boundary is no longer an address comparison against `end_pc` but
+        the slot the producer stated. The slot still holds a whole window of further
+        bytes, so what stops the walk can only be the terminal: two instructions out of
+        a window that could yield eight, and the target finished with at the position
+        its exclusive end names.
         """
         pt = make_per_thread_fetch()
         pc = 0x1000 + W
         ft_end = pc + 8  # two 4-byte instructions
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = pc
         _stage(pt, _AB0, pc, ft_end)
         pt._pending_fetch_buf[_AB0] = _NOP_WIN
 
@@ -168,8 +201,17 @@ class TestStageHandover:
         assert resp.pt_new_num_inst == 2, (
             f"expected the FT's two instructions, got {resp.pt_new_num_inst}"
         )
-        assert pt._pending_pc == ft_end
+        # D16: nothing stores an address, so "the target ended" is a POSITION — the
+        # pointer past the stated slot. `pt_new_pc` is the response's DESCRIPTION of it
+        # against the stage that was assembled (Phase 3, before the cycle's slot
+        # motion), and it IS the target's exclusive end.
+        assert pt._pending_ptr == 4, f"ptr={pt._pending_ptr}"
+        assert resp.pt_new_pc == ft_end
+        assert resp.pt_new_fetch_offset == 8
+        assert [i.fd_inst_pc for i in pt.drain_fetch_queue(16)] == [pc, pc + 4], (
+            "an instruction of the successor was assembled out of this target's window"
+        )
         assert pt._pending_ab_used[_AB0] is True, (
-            "finishing the target by `pc >= end_pc` must mark the slot used, or the "
-            "fill cannot replace it (D14 rule 2)"
+            "finishing the target at its stated terminal must mark the slot used, or "
+            "the fill cannot replace it (D14 rule 2 restated positionally)"
         )

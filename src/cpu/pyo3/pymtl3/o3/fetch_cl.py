@@ -8,9 +8,9 @@ SMT round-robin arbitration. Decoupled front-end mode only.
 Interface Contract:
   - sim_tick():  Drive one cycle (up_dispatch -> up_fetch)
   - sim_reset(): Reset state for one cycle
-  - CalleeIfcCL: icache_resp, backward_ctrl, bac_resteer_from_bac,
+  - CalleeIfcCL: icache_resp, backward_ctrl,
     decode_drain_sel, decode_squash_to_fetch
-  - CallerIfcCL: fetch_to_decode, icache_req, bac_resteer_to_bac,
+  - CallerIfcCL: fetch_to_decode, icache_req,
     ftq_pop_head, pt_tick_*, pt_squash_*,
     pt_control_*, pt_drain_*
 
@@ -27,10 +27,6 @@ from pymtl3 import *
 
 from .decode_cl import DecodeSquashToFetchReq
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
-from .interfaces.fetch_bac_ifc import (
-    BACToFetchResteerResp,
-    FetchToBACResteerReq,
-)
 from .interfaces.fetch_decode_ifc import (
     DynInstFetchDecode,
     FetchToDecodeReq,
@@ -215,16 +211,6 @@ class FetchCL(Component):
         # Per-thread stall flags (Fetch Block Spec Section 2.9)
         s._state_stalls = _make_default_stall_flags()
 
-        # ------------------------------------------------------------------
-        # Perf counter: total fetch resteers sent to BAC (extensible perf
-        # facility, plan-set 2026-09-02).  Counted in up_dispatch when the
-        # buffered FetchToBACResteerReq is actually dispatched (rdy() accepted)
-        # through _do_bac_resteer_send.  Committed by @update_ff from the
-        # _pending_ accumulator like the other perf counters.
-        # ------------------------------------------------------------------
-        s._state_perf_resteer_to_bac = 0
-        s._pending_perf_resteer_to_bac = 0
-
         # ===================================================================
         # Shared fetchQueue StorageManager (B2)
         # Per-thread linked lists in a shared pool for CL model
@@ -265,7 +251,6 @@ class FetchCL(Component):
 
         s._state_bc_snapshot = [None] * cfg_max_threads
         s._state_icache_resp_buf = [None] * cfg_max_threads
-        s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
 
         # ===================================================================
         # Next-cycle wire variables (written by tick(), latched in @update_ff)
@@ -291,8 +276,6 @@ class FetchCL(Component):
         s._pending_icache_resp_valid = [False] * cfg_max_threads
         s._pending_bc = None
         s._pending_bc_valid = False
-        s._pending_bac_resteer_ack = [None] * cfg_max_threads
-        s._pending_bac_resteer_ack_valid = [False] * cfg_max_threads
         s._pending_ftq_pop_req = [False] * cfg_max_threads
         s._pending_ftq_pop_end_pc = [0] * cfg_max_threads
         s._pending_decode_squash = None
@@ -313,8 +296,6 @@ class FetchCL(Component):
 
         s._next_caller_icache_req = None
         s._next_caller_icache_req_valid = False
-        s._next_caller_bac_resteer_req = None
-        s._next_caller_bac_resteer_req_valid = False
         s._next_caller_fetch_to_decode_req = None
         s._next_caller_fetch_to_decode_valid = False
 
@@ -403,26 +384,6 @@ class FetchCL(Component):
             rdy=lambda: not (s._pending_bc_valid or s._pending_bc is not None),
         )
 
-        # BAC resteer ack (Fetch Block Spec Section 3.6)
-        def bac_resteer_from_bac_method(resp):
-            """Receive BACToFetchResteerResp (ack) from BAC.  Buffer into pending wires.
-
-            Spec reference: Fetch Block Spec Section 3.6 Fetch -> BAC: bac_resteer.
-            """
-            if resp is None:
-                return
-            for tid in range(s._cfg_max_threads):
-                s._pending_bac_resteer_ack[tid] = resp
-                s._pending_bac_resteer_ack_valid[tid] = True
-
-        s.bac_resteer_from_bac = CalleeIfcCL(
-            method=bac_resteer_from_bac_method,
-            rdy=lambda: not (
-                any(s._pending_bac_resteer_ack_valid)
-                or any(a is not None for a in s._pending_bac_resteer_ack)
-            ),
-        )
-
         # Decode->Fetch drain selection (Spec Change 7: pull model)
         def decode_drain_sel_method(req):
             """Receive thread selection from Decode for pull-model drain.
@@ -484,8 +445,18 @@ class FetchCL(Component):
         s.fetch_to_decode = CallerIfcCL(Type=FetchToDecodeReq)
         # Fetch -> I-Cache (Fetch Block Spec Section 3.3.17)
         s.icache_req = CallerIfcCL(Type=FetchToICacheReq)
-        # Fetch -> BAC resteer (Fetch Block Spec Section 3.6)
-        s.bac_resteer_to_bac = CallerIfcCL(Type=FetchToBACResteerReq)
+        # Fetch -> BAC resteer: DELETED by ADR-0052 D16's ownership transfer.  A
+        # control miss is Decode's Case 1 alone; the whole leg (`pt_bac_resteer_req_*`
+        # on the per-thread response, this caller, the unpack in
+        # `_process_per_thread_resp`, the dispatch arm in `up_dispatch` and the
+        # `fetch_resteer_to_bac` counter) went together. ADR-0052 D16 #116 then
+        # finished the job: BAC's input port, its `_pending_bac_resteer` buffer and
+        # the P0 consume that read it are deleted with it, and so is this component's
+        # half of the handshake (`bac_resteer_from_bac` and its ack buffer), which had
+        # no caller left to push into it. A request/response pair whose request side
+        # cannot be raised is not a protocol that is merely idle — it is a description
+        # of a protocol that no longer exists, and reading it misleads the next reader
+        # the way `btb_flush_req` (#55) still does.
         # Fetch -> FTQ: pop_head (Fetch Block Spec Section 3.2)
         s.ftq_pop_head = CallerIfcCL(Type=PopHeadReq)
         # Plan-set 2026-08-28 round 4 (FTQ-peek-driven I-cache request):
@@ -517,8 +488,6 @@ class FetchCL(Component):
         def _do_icache_req_send(req):
             s.icache_req(req)
 
-        def _do_bac_resteer_send(req):
-            s.bac_resteer_to_bac(req)
 
         def _do_fetch_to_decode_send(req):
             s.fetch_to_decode(req)
@@ -542,7 +511,6 @@ class FetchCL(Component):
             return StallFlags(decode=decode_val)
 
         s._do_icache_req_send = _do_icache_req_send
-        s._do_bac_resteer_send = _do_bac_resteer_send
         s._do_fetch_to_decode_send = _do_fetch_to_decode_send
         s._do_ftq_pop_head = _do_ftq_pop_head
         s._do_ftq_peek_advance = _do_ftq_peek_advance
@@ -590,10 +558,8 @@ class FetchCL(Component):
 
             # Reset CallerIfcCL buffers for this cycle
             s._next_caller_icache_req_valid = False
-            s._next_caller_bac_resteer_req_valid = False
             s._next_caller_fetch_to_decode_valid = False
             s._next_caller_icache_req = None
-            s._next_caller_bac_resteer_req = None
             s._next_caller_fetch_to_decode_req = None
 
             # Step 2: Process squashes (commit + decode)
@@ -727,15 +693,6 @@ class FetchCL(Component):
                 if s.icache_req.rdy():
                     s._do_icache_req_send(s._next_caller_icache_req)
                     s._next_caller_icache_req_valid = False
-
-            if (
-                s._next_caller_bac_resteer_req_valid
-                and s.bac_resteer_to_bac.rdy()
-            ):
-                s._do_bac_resteer_send(s._next_caller_bac_resteer_req)
-                s._next_caller_bac_resteer_req_valid = False
-                # Perf counter: one fetch->BAC resteer actually dispatched.
-                s._pending_perf_resteer_to_bac += 1
 
             if (
                 s._next_caller_fetch_to_decode_valid
@@ -914,7 +871,6 @@ class FetchCL(Component):
             pt.clear_states()
             s._next_stalls_decode[tid] = False
             s._state_icache_resp_buf[tid] = None
-            s._state_bac_resteer_ack_buf[tid] = None
             s._fq_flush_all(tid)
 
         s.clear_states = clear_states
@@ -935,7 +891,6 @@ class FetchCL(Component):
                 s._cfg_per_thread[tid].reset_stage()
             s._next_stalls_decode = [False] * cfg_max_threads
             s._state_icache_resp_buf = [None] * cfg_max_threads
-            s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
             s._next_thread_skip = [False] * cfg_max_threads
             # Reset shared fetchQueue StorageManager (B2)
             s._state_fq_data = [None] * (
@@ -1078,10 +1033,11 @@ class FetchCL(Component):
                 pt_ftq_peek_is_branch=(
                     _peek_entry.is_branch if _peek_entry is not None else False
                 ),
-                pt_ftq_peek_predicted_taken=(
-                    _peek_entry.branch_taken
-                    if _peek_entry is not None
-                    else False
+                pt_ftq_peek_term_kind=(
+                    _peek_entry.term_kind if _peek_entry is not None else 0
+                ),
+                pt_ftq_peek_term_slot=(
+                    _peek_entry.term_slot if _peek_entry is not None else -1
                 ),
                 pt_ftq_peek_window_base=(
                     _peek_entry.window_base if _peek_entry is not None else 0
@@ -1169,17 +1125,6 @@ class FetchCL(Component):
                         icache_req_txn_id=resp.pt_icache_req_txn_id,
                     )
                 s._next_caller_icache_req_valid = True
-
-            # Buffer BAC resteer request for @update_once dispatch
-            # (Fetch Block Spec Section 3.6)
-            if resp.pt_bac_resteer_req_valid:
-                s._next_caller_bac_resteer_req = FetchToBACResteerReq(
-                    bac_resteer_req_valid=True,
-                    bac_resteer_req_pc=resp.pt_bac_resteer_req_pc,
-                    bac_resteer_req_tid=tid,
-                    bac_resteer_req_bb_idx=resp.pt_bac_resteer_req_bb_idx,
-                )
-                s._next_caller_bac_resteer_req_valid = True
 
             # Buffer FTQ pop_head signal (Spec Section 3.2)
             if resp.pt_ftq_pop_req:
@@ -1463,9 +1408,6 @@ class FetchCL(Component):
                 s._state_stalls = _make_default_stall_flags()
                 s._state_bc_snapshot = [None] * cfg_max_threads
                 s._state_icache_resp_buf = [None] * cfg_max_threads
-                s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
-                s._state_perf_resteer_to_bac = 0
-                s._pending_perf_resteer_to_bac = 0
 
                 # Reset next-state wires
                 s._next_seq_num_counter = 1
@@ -1483,9 +1425,7 @@ class FetchCL(Component):
                 s._pending_decode_squash = None
                 s._pending_decode_squash_valid = False
                 s._pending_icache_resp_valid = [False] * cfg_max_threads
-                s._pending_bac_resteer_ack_valid = [False] * cfg_max_threads
                 s._pending_icache_resp = [None] * cfg_max_threads
-                s._pending_bac_resteer_ack = [None] * cfg_max_threads
                 s._pending_icache_resp_consumed = [False] * cfg_max_threads
                 s._pending_ftq_pop_req = [False] * cfg_max_threads
                 s._pending_ftq_pop_end_pc = [0] * cfg_max_threads
@@ -1494,10 +1434,8 @@ class FetchCL(Component):
 
                 # Reset CallerIfcCL buffers
                 s._next_caller_icache_req_valid = False
-                s._next_caller_bac_resteer_req_valid = False
                 s._next_caller_fetch_to_decode_valid = False
                 s._next_caller_icache_req = None
-                s._next_caller_bac_resteer_req = None
                 s._next_caller_fetch_to_decode_req = None
 
                 # Reset Decode->Fetch drain selection buffer (Spec Change 7)
@@ -1576,17 +1514,6 @@ class FetchCL(Component):
                 if s._pending_bc_valid:
                     for tid in range(s._cfg_max_threads):
                         s._state_bc_snapshot[tid] = s._pending_bc
-
-                # BAC resteer ack (Fetch Block Spec Section 3.6)
-                for tid in range(s._cfg_max_threads):
-                    if s._pending_bac_resteer_ack_valid[tid]:
-                        s._state_bac_resteer_ack_buf[tid] = (
-                            s._pending_bac_resteer_ack[tid]
-                        )
-                        s._pending_bac_resteer_ack_valid[tid] = False
-                        s._pending_bac_resteer_ack[tid] = (
-                            None  # Clear stale ref so rdy() can accept next ack
-                        )
 
                 # NOTE: _pending_icache_resp_consumed is applied above (before
                 # _pending_icache_resp_valid commit) to prevent the stale
@@ -1679,13 +1606,6 @@ class FetchCL(Component):
                         s._pending_fq_push_valid[tid] = False
                         s._pending_fq_push_insts[tid] = []
 
-                # Flush perf counter: total fetch resteers dispatched to BAC.
-                # _pending_perf_resteer_to_bac is incremented in up_dispatch
-                # (Layer 4, @update_once); commit it here (@update_ff) so the
-                # TB reads a stable _state_ value at end of run.
-                s._state_perf_resteer_to_bac += s._pending_perf_resteer_to_bac
-                s._pending_perf_resteer_to_bac = 0
-
                 # Per-thread state is committed by PerThreadFetchCL's own
                 # @update_ff up_per_thread_fetch, which is automatically
                 # scheduled by the PyMTL3 framework.
@@ -1748,7 +1668,7 @@ class FetchCL(Component):
         consumes = 0
         requests = 0
         live = 0
-        pc_below = 0
+        fault_seal = 0
         for pt in s._cfg_per_thread:
             releases += pt.get_pair_pop_releases()
             mismatch += pt.get_pair_pop_mismatch()
@@ -1763,7 +1683,7 @@ class FetchCL(Component):
             consumes += pt.get_peek_consumes()
             requests += pt.get_icache_requests()
             live += pt.get_ledger_live()
-            pc_below += pt.get_pc_below_stage()
+            fault_seal += pt.get_fetch_fault_seal_cycles()
         return {
             "pair_pop_releases": releases,
             "pair_pop_mismatch": mismatch,
@@ -1780,6 +1700,6 @@ class FetchCL(Component):
             "peek_consumes": consumes,
             "icache_requests": requests,
             "pdb_live": live,
-            "pc_below_stage": pc_below,
+            "fetch_fault_seal_cycles": fault_seal,
             "pdb_pairing_residual": allocs - fills - discarded - live,
         }

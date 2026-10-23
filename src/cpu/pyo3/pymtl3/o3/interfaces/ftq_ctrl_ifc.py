@@ -21,6 +21,7 @@ from ..params import O3Params as P
 from .types import (
     _u8,
     _u64,
+    TermKind,
 )
 
 
@@ -44,7 +45,17 @@ class FTQInsertReq:
     ftq_is_branch: bool = False  # v2 delta §1.1: this FT ENDS THE BB (>=1
     # member; an all-not-taken member set still ends it at the window edge).
     # `is_branch=1` with `branch_taken=0` is legal and common.
-    ftq_branch_taken: bool = False  # Branch predicted taken
+    ftq_term_kind: int = int(
+        TermKind.NO_TERMINAL
+    )  # ADR-0052 D16: how this FT ends (TAKEN at `ftq_term_slot`, or the
+    # window edge).  Replaces `ftq_branch_taken`, which was the same fact in a
+    # field named for a branch property and left "which granule is the last" to
+    # be re-derived from `ftq_end_pc` by every consumer.
+    ftq_term_slot: int = (
+        -1  # ABSOLUTE window slot of the terminal granule, same keying as
+        # `ftq_slots_valid`: `(ftq_end_pc - ftq_window_base) // 2 - 1`.
+        # `-1` = no FT view (never emitted by BAC).
+    )
     # --- I6 (plan-set 2026-09-22, Fix 3): `None` = absent ------------------
     # `0` is a LEGAL allocated row index (BasicBlockIdxWidth=8), so it cannot
     # stand for "absent".  `None` is the out-of-band guard (same convention as
@@ -69,7 +80,8 @@ class FTQInsertReq:
             "ftq_end_pc": _u64(self.ftq_end_pc),
             "ftq_pred_target": _u64(self.ftq_pred_target),
             "ftq_is_branch": bool(self.ftq_is_branch),
-            "ftq_branch_taken": bool(self.ftq_branch_taken),
+            "ftq_term_kind": int(self.ftq_term_kind),
+            "ftq_term_slot": self.ftq_term_slot,
             # `_u8(None)` raises; guard before masking (types.py:35).
             "ftq_bb_idx": (
                 None if self.ftq_bb_idx is None else _u8(self.ftq_bb_idx)
@@ -86,7 +98,8 @@ class FTQInsertReq:
             ftq_end_pc=d.get("ftq_end_pc", 0),
             ftq_pred_target=d.get("ftq_pred_target", 0),
             ftq_is_branch=d.get("ftq_is_branch", False),
-            ftq_branch_taken=d.get("ftq_branch_taken", False),
+            ftq_term_kind=d.get("ftq_term_kind", int(TermKind.NO_TERMINAL)),
+            ftq_term_slot=d.get("ftq_term_slot", -1),
             # I6: an absent index stays `None`; never silently 0.
             ftq_bb_idx=d.get("ftq_bb_idx", None),
             ftq_window_base=d.get("ftq_window_base", 0),

@@ -66,7 +66,12 @@ class PerThreadFetchTickReq:
     pt_ftq_peek_bb_idx: Optional[int] = None
     pt_ftq_peek_pred_target: int = 0
     pt_ftq_peek_is_branch: bool = False
-    pt_ftq_peek_predicted_taken: bool = False
+    # ADR-0052 D16: terminal-ness as the producer stated it (TermKind) plus the
+    # absolute window slot of the target's last granule.  These replace
+    # `pt_ftq_peek_predicted_taken`, which said only that a branch was predicted
+    # taken and left the position to be re-derived from `end_pc`.
+    pt_ftq_peek_term_kind: int = 0
+    pt_ftq_peek_term_slot: int = -1
     pt_ftq_peek_window_base: int = 0
     pt_ftq_peek_slots_valid: int = 0
     # --- v2 delta §1.1 / §2.1: the window facts ride the STAMP now ---
@@ -90,9 +95,8 @@ class PerThreadFetchTickReq:
             ),
             "pt_ftq_peek_pred_target": _u64(self.pt_ftq_peek_pred_target),
             "pt_ftq_peek_is_branch": bool(self.pt_ftq_peek_is_branch),
-            "pt_ftq_peek_predicted_taken": bool(
-                self.pt_ftq_peek_predicted_taken
-            ),
+            "pt_ftq_peek_term_kind": int(self.pt_ftq_peek_term_kind),
+            "pt_ftq_peek_term_slot": self.pt_ftq_peek_term_slot,
             "pt_ftq_peek_window_base": _u64(self.pt_ftq_peek_window_base),
             "pt_ftq_peek_slots_valid": _u16(self.pt_ftq_peek_slots_valid),
         }
@@ -110,9 +114,8 @@ class PerThreadFetchTickReq:
             pt_ftq_peek_bb_idx=d.get("pt_ftq_peek_bb_idx", None),
             pt_ftq_peek_pred_target=d.get("pt_ftq_peek_pred_target", 0),
             pt_ftq_peek_is_branch=d.get("pt_ftq_peek_is_branch", False),
-            pt_ftq_peek_predicted_taken=d.get(
-                "pt_ftq_peek_predicted_taken", False
-            ),
+            pt_ftq_peek_term_kind=d.get("pt_ftq_peek_term_kind", 0),
+            pt_ftq_peek_term_slot=d.get("pt_ftq_peek_term_slot", -1),
             pt_ftq_peek_window_base=d.get("pt_ftq_peek_window_base", 0),
             pt_ftq_peek_slots_valid=d.get("pt_ftq_peek_slots_valid", 0),
         )
@@ -159,9 +162,6 @@ class PerThreadFetchTickResp:
     pt_new_stalls_decode: bool = False
     pt_new_fault_pending_valid: bool = False
     pt_new_fault_pending_data: int = 0
-    pt_new_resteering: bool = False
-    pt_new_cache_line_valid: bool = False
-    pt_new_cache_line_pc: int = 0
     pt_new_predicted_branch: bool = False
     pt_new_num_inst: int = 0
     pt_new_fetch_queue_size: int = 0
@@ -170,15 +170,12 @@ class PerThreadFetchTickResp:
     pt_icache_req_txn_id: int = 0
     pt_itlb_req_valid: bool = False
     pt_itlb_req_vaddr: int = 0
-    pt_bac_resteer_req_valid: bool = False
-    pt_bac_resteer_req_pc: int = 0
-    # 2026-09-25 anchor law: MANDATORY — the BB row of the instruction that
-    # caused the resteer (see `FetchToBACResteerReq.bac_resteer_req_bb_idx`,
-    # which this field feeds).  BAC validates it and fails the run otherwise;
-    # there is no anchor-less repair mode.
-    # `bb_idx` names an FT's row, not a branch's, so any trigger with an
-    # instruction in hand can supply it (`fd_inst_bb_idx`).
-    pt_bac_resteer_req_bb_idx: Optional[int] = None
+    # ADR-0052 D16 ownership transfer: the Fetch -> BAC resteer fields are DELETED.
+    # A control miss (a predicted-taken FT whose exit is not a control instruction) has
+    # ONE owner now — Decode's Case 1, which makes the same comparison and issues its own
+    # squash.  Fetch's half asked BAC for a re-anchoring with no causing instruction
+    # beyond one it had already emitted, and discarded the younger targets BAC was
+    # building on.
     pt_ftq_pop_req: bool = False
     # The target the pop was raised for. ASSERTION/DIAGNOSTIC ONLY -- the FTQ's
     # pop is positional and never selects on this (ADR-0052 D13, D9.3).
@@ -209,9 +206,6 @@ class PerThreadFetchTickResp:
                 self.pt_new_fault_pending_valid
             ),
             "pt_new_fault_pending_data": _u64(self.pt_new_fault_pending_data),
-            "pt_new_resteering": bool(self.pt_new_resteering),
-            "pt_new_cache_line_valid": bool(self.pt_new_cache_line_valid),
-            "pt_new_cache_line_pc": _u64(self.pt_new_cache_line_pc),
             "pt_new_predicted_branch": bool(self.pt_new_predicted_branch),
             "pt_new_num_inst": _u8(self.pt_new_num_inst),
             "pt_new_fetch_queue_size": _u8(self.pt_new_fetch_queue_size),
@@ -220,14 +214,6 @@ class PerThreadFetchTickResp:
             "pt_icache_req_txn_id": _u16(self.pt_icache_req_txn_id),
             "pt_itlb_req_valid": bool(self.pt_itlb_req_valid),
             "pt_itlb_req_vaddr": _u64(self.pt_itlb_req_vaddr),
-            "pt_bac_resteer_req_valid": bool(self.pt_bac_resteer_req_valid),
-            "pt_bac_resteer_req_pc": _u64(self.pt_bac_resteer_req_pc),
-            # `_u8(None)` raises; guard before masking (types.py:35).
-            "pt_bac_resteer_req_bb_idx": (
-                None
-                if self.pt_bac_resteer_req_bb_idx is None
-                else _u8(self.pt_bac_resteer_req_bb_idx)
-            ),
             "pt_ftq_pop_req": bool(self.pt_ftq_pop_req),
             "pt_ftq_pop_end_pc": _u64(self.pt_ftq_pop_end_pc),
             "pt_ftq_peek_advance": bool(self.pt_ftq_peek_advance),
@@ -254,18 +240,12 @@ class PerThreadFetchTickResp:
                 "pt_new_fault_pending_valid", False
             ),
             pt_new_fault_pending_data=d.get("pt_new_fault_pending_data", 0),
-            pt_new_resteering=d.get("pt_new_resteering", False),
-            pt_new_cache_line_valid=d.get("pt_new_cache_line_valid", False),
-            pt_new_cache_line_pc=d.get("pt_new_cache_line_pc", 0),
             pt_new_predicted_branch=d.get("pt_new_predicted_branch", False),
             pt_new_num_inst=d.get("pt_new_num_inst", 0),
             pt_new_fetch_queue_size=d.get("pt_new_fetch_queue_size", 0),
             pt_icache_req_valid=d.get("pt_icache_req_valid", False),
             pt_icache_req_vaddr=d.get("pt_icache_req_vaddr", 0),
             pt_icache_req_txn_id=d.get("pt_icache_req_txn_id", 0),
-            pt_bac_resteer_req_valid=d.get("pt_bac_resteer_req_valid", False),
-            pt_bac_resteer_req_pc=d.get("pt_bac_resteer_req_pc", 0),
-            pt_bac_resteer_req_bb_idx=d.get("pt_bac_resteer_req_bb_idx", None),
             pt_ftq_pop_req=d.get("pt_ftq_pop_req", False),
             pt_ftq_pop_end_pc=d.get("pt_ftq_pop_end_pc", 0),
             pt_ftq_peek_advance=d.get("pt_ftq_peek_advance", False),

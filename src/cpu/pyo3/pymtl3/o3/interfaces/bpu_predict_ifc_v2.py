@@ -224,7 +224,11 @@ class BPUFinalizedRecord:
     pred_target: int = 0
     terminal_idx: int = -1  # the provisional triple, carried verbatim
     is_branch: bool = False  # this FT ENDS the BB (>=1 member)
-    branch_taken: bool = False  # and its terminal is predicted taken
+    # ADR-0052 D16 deleted `branch_taken` from this record.  It was exactly
+    # `terminal_idx >= 0` -- a third statement of a fact the record already
+    # carried -- and the fold moved terminal-ness to BAC's `TermKind`, which BAC
+    # forms from `terminal_idx` at the insert.  A record field nobody reads is a
+    # licence for a producer and a consumer to disagree.
     window_base: int = 0
     slots_valid: int = 0  # 16-bit member bitmap, ABSOLUTE 2B slots
 
@@ -244,7 +248,6 @@ class BPUFinalizedRecord:
             "pred_target": _u64(self.pred_target),
             "terminal_idx": self.terminal_idx,
             "is_branch": bool(self.is_branch),
-            "branch_taken": bool(self.branch_taken),
             "window_base": _u64(self.window_base),
             "slots_valid": self.slots_valid & 0xFFFF,
         }
@@ -261,7 +264,6 @@ class BPUFinalizedRecord:
             pred_target=d.get("pred_target", 0),
             terminal_idx=d.get("terminal_idx", -1),
             is_branch=d.get("is_branch", False),
-            branch_taken=d.get("branch_taken", False),
             window_base=d.get("window_base", 0),
             slots_valid=d.get("slots_valid", 0),
         )

@@ -89,9 +89,11 @@ two reasons: Fetch reuses its buffer slots, so a `DynInstFetchDecode` handed
 out on an internal interface is mutated as the next instruction reuses it; and
 `fetch_to_decode` is INTERNALLY WIRED, so wrapping it with a spy replaces a
 PortConnect inside the DUT and changes its behaviour.  The driver therefore
-taps only (a) `decode_to_rename`, an external CallerIfcCL, and (b)
-`bac_resteer_to_bac`, also external.  The v2 attach facts (`fd_inst_is_member`,
-`fd_inst_slot`) are Fetch-internal and are read from Fetch's register state.
+taps only `decode_to_rename`, an external CallerIfcCL.  It used to tap
+`bac_resteer_to_bac` as well; that leg is deleted end to end (ADR-0052 D16 step 2
+and #116), so a composed run has exactly one external tap and no spy where a port
+used to be.  The v2 attach facts (`fd_inst_is_member`, `fd_inst_slot`) are
+Fetch-internal and are read from Fetch's register state.
 """
 
 import os
@@ -252,21 +254,6 @@ class FrontendV2Driver:
     def _dtr(self, req):
         for inst in req.dr_insts[: req.dr_size]:
             self.dr_insts.append(_dr_snap(inst))
-
-    def watch_bac_resteers(self):
-        """Tee the Fetch -> BAC resteer leg (delta §2.3 C1/C2 dispatches).
-
-        `bac_resteer_to_bac` is an external CallerIfcCL inside the frontend's
-        boundary but not wired to any internal peer, so this is non-intrusive.
-        """
-        _orig = self.dut.fetch.bac_resteer_to_bac.method.method
-
-        def _spy(req):
-            self.bac_resteers.append(req)
-            if _orig is not None:
-                return _orig(req)
-
-        self.dut.fetch.bac_resteer_to_bac.method.method = _spy
 
     # -- BTB installation (drives the composed BPU's BTB) ------------------
     def install_member(self, pc, target, br_type=5):
@@ -459,7 +446,22 @@ class TestComposition:
         assert dut.fetch.ftq_peek_valid.method.method is not None
         assert dut.fetch.ftq_peek_advance.method.method is not None
         assert dut.fetch.ftq_peek_reset.method.method is not None
-        assert dut.fetch.bac_resteer_to_bac.method is not None
+        # ADR-0052 D16 step 2 deleted the Fetch -> BAC resteer leg on BOTH sides
+        # (`pt_bac_resteer_req_*` on the per-thread response, `FetchCL
+        # .bac_resteer_to_bac` and the `fetch_resteer_to_bac` counter): Decode's
+        # Case 1 is the sole owner of a control-miss correction, so a second
+        # resteer path must not be re-attached.  #116 deleted the receiving end —
+        # BAC's `bac_resteer_from_fetch` input, its `_pending_bac_resteer` buffer,
+        # the P0 consume leg and the ack that answered it — so the pair is asserted
+        # absent together: an input with no caller is exactly the undriven surface
+        # #55 records for `btb_flush_req`.
+        assert not hasattr(dut.fetch, "bac_resteer_to_bac"), (
+            "the Fetch -> BAC resteer caller was deleted by ADR-0052 D16 step 2"
+        )
+        assert not hasattr(dut.bac, "bac_resteer_from_fetch"), (
+            "BAC's resteer input was deleted by ADR-0052 D16 #116; nothing in "
+            "the composed machine can raise it"
+        )
         # The deleted head path must be gone on BOTH sides of the boundary.
         for host, name, surface in (
             (dut.bac.ftq, "ftq_to_fetch", "the FTQ's head push"),
@@ -866,19 +868,20 @@ class TestComposedPathStall:
     actually computes.  These tests encode that condition explicitly so the
     diagnosis is reproducible rather than asserted.  See the module docstring.
 
-    FIXTURE NOTE (2026-10-19, ADR-0052 D13/D14).  This fixture drives the parent's
-    backward bus, which the straight-line fixtures above do not need.  Decode's
-    Case-2 correction is sunk into `FrontendV2.decode_bpu_correction_sink` and the
-    ONLY consumer that merges it into the bus BAC reads is `FrontendV2.backward_ctrl`
+    FIXTURE NOTE (2026-10-19, ADR-0052 D13/D14; restated 2026-10-21 for D16 step 2).
+    This fixture drives the parent's backward bus, which the straight-line fixtures
+    above do not need.  Decode's Case-2 correction is sunk into
+    `FrontendV2.decode_bpu_correction_sink` and the ONLY consumer that merges it into
+    the bus BAC reads is `FrontendV2.backward_ctrl`
     (`_forward_bac_bc_from_backward_bus`); without it BAC is never told about the
-    mispredict, never issues its `ftq_squash`, and keeps forming targets AHEAD of
-    the redirected PC.  Fetch used to rescue itself from exactly that state by
-    popping the head and resteering BAC to `_pending_pc` when the PC sat BELOW its
-    staged target; D13 ruling 1 / D14 rule 2 deleted that arm, so a fixture that
-    omits the backward bus legitimately parks in D14's act-less row (`AB0`/`AB1`
-    both `V`-and-unused with the PC below both starts, counted by
-    `pc_below_stage`).  Delivering the correction is the current protocol, not a
-    weakened assertion.
+    mispredict, never issues its `ftq_squash`, and keeps forming targets AHEAD of the
+    redirected path.  Fetch used to rescue itself from exactly that state by popping
+    the head and resteering BAC to its own PC when that PC sat BELOW the staged
+    target; D13 ruling 1 / D14 rule 2 deleted that arm and ADR-0052 D16 step 2 deleted
+    the PC and the judgement with it (and the `pc_below_stage` counter along with
+    them), so a fixture that omits the backward bus has no act left: the stages stay
+    valid-and-unused and nothing seats or moves the pointer.  Delivering the
+    correction is the current protocol, not a weakened assertion.
     """
 
     #: target field that does NOT match what `jal x0, +8` computes (0x1008).
@@ -917,26 +920,35 @@ class TestComposedPathStall:
             "fixture drift: the planted instruction is no longer a JAL"
         )
 
-    def test_case2_fires_and_leaves_fetch_past_its_staged_target(self):
-        """Decode's Case 2 redirects Fetch past the end of the fetch target it was
-        assembling -- the precondition of the stall.
+    def test_case2_fires_and_destroys_fetchs_assembly_position(self):
+        """Decode's Case 2 redirects Fetch, and the redirect DESTROYS the assembly
+        position rather than moving it -- the precondition of the stall.
 
-        Renamed 2026-10-19 from `..._on_a_stale_head`: ADR-0052 D13 ruling 1 deleted
-        the cached head it was "stale" against.  The precondition is unchanged and
-        still about the PC, not a copy: the redirect puts `_pending_pc` outside the
-        range of the target the assembly holds, which is the state D14 rule 2 calls
-        a pass-over and D13's fill-pop makes irreversible without BAC re-forming.
+        Renamed 2026-10-19 from `..._on_a_stale_head` (ADR-0052 D13 ruling 1 deleted
+        the cached head it was "stale" against) and renamed again for ADR-0052 D16
+        step 2: the precondition used to be "the redirect puts the assembly PC outside
+        the range of the target the stage holds", which is a judgement on an address
+        Fetch no longer keeps. A squash cannot carry a position, only destroy one: the
+        pointer goes un-seated, both assemble stages lose their whole payload, and
+        `get_pc()` -- a DESCRIPTION of the pointer against a staged target -- answers
+        0. The redirected path is named by whatever BAC re-anchors and the next FILL
+        seats; that is the state the two recovery tests below come out of.
         """
         dut, drv = self._dut_and_driver()
         drv.run(8)
 
-        f = dut.fetch
-        # Fetch's PC has been redirected past the end of the target it was
-        # assembling, which is what makes the stage stop serving the walk.
-        pt = f._cfg_per_thread[0]
-        assert pt.get_pc() > 0x1004, (
-            f"Fetch was not redirected past its staged target; "
-            f"pc={pt.get_pc():#x}"
+        pt = dut.fetch._cfg_per_thread[0]
+        assert pt._pending_ptr == -1, (
+            f"the redirect left a position in the assembly: ptr={pt._pending_ptr}; "
+            "a squash that stores the redirect PC is the deleted law"
+        )
+        assert pt.get_pc() == 0, (
+            f"Fetch reports {pt.get_pc():#x} for an un-seated assembly: it stores a "
+            "PC again"
+        )
+        assert pt.get_fetch_buffer_valid() is False, (
+            "the redirect left a staged target behind; D14 rule 1 makes `do_squash` "
+            "the only act that forces a slot empty, and it forces both"
         )
         # The one instruction Decode accepted is the mispredicted member.
         assert [i.dr_inst_pc for i in drv.dr_insts][:1] == [0x1000], (
@@ -946,20 +958,19 @@ class TestComposedPathStall:
     def test_frontend_recovers_from_a_flushed_stream(self):
         """The recovery the deleted idempotent head re-push used to be the only way
         to get: after the decode-squash redirect, BAC's own squash clears the stale
-        stream and re-anchors it on the redirect PC, so the queue re-presents a head
-        COVERING Fetch's PC and the fill restages.
+        stream and re-anchors it on the redirect PC, so a target the assembly CAN
+        stand on reaches `_AB0` and the fill seats the pointer on it.
 
-        Restated 2026-10-19 for ADR-0052 D13 rulings 1-3.  What this test pinned was
-        "`FetchCL._state_ftq_head` is non-empty again, because the FTQ re-pushes its
-        head every cycle a valid head exists" (delta §1.4's idempotent re-push, the
-        fix to the pre-Fetch-cache park).  The cache, the re-push and the push port
-        are all deleted, so there is nothing to refill: the queue's head view is the
-        SM chain, read 0-cycle by the requester's cursor.  The forward-progress the
-        re-push existed to deliver is now delivered by a different act, and THAT is
-        what is asserted here -- BAC's `_squash` pair (`ftq_squash` + bacPC <-
-        `dec_bpu_next_pc`), the re-armed cursor naming the new head (ruling 2: no
-        head, no prefetch becomes "no entry to pop, no fill"), and the fill taking it
-        (ruling 3 / D14 rule 3).  Also asserted: the deleted surface stays deleted.
+        Restated 2026-10-19 for ADR-0052 D13 rulings 1-3 (the head cache, its push and
+        the `FtqWait` state are all deleted, and the queue's view is the cursor), and
+        restated again for ADR-0052 D16 step 2: the test used to scan for a cycle whose
+        queue head COVERED Fetch's PC, i.e. for the range judgement that no longer
+        exists. What recovery is now, positionally: the squash destroys the position,
+        the re-armed cursor claims the re-anchored target, the FILL stages it and seats
+        the pointer at the target's own first granule -- so the asserted witness is a
+        seated assembly standing on a staged target that names the redirected path,
+        with its terminal stated by its producer. Also asserted: the deleted surfaces
+        stay deleted.
         """
         dut, drv = self._dut_and_driver()
         f = dut.fetch
@@ -974,91 +985,94 @@ class TestComposedPathStall:
             "the FTQ's head push was deleted by ADR-0052 D13 ruling 1"
         )
 
-        # Find the redirect (the PC stepping BACKWARD: the walk had run past
-        # 0x1004 while the true target is 0x1008), then scan the cycles after it
-        # for the queue re-presenting a head the walk can actually assemble --
-        # one whose range covers Fetch's PC.
-        prev_pc = None
-        redirect_pc = None
-        covered = None
-        chain_count_at_cover = None
+        seated_after = None
+        was_seated = False
         for _ in range(16):
             drv.run(1)
-            head = dut.get_ftq_head(0)
-            pc = pt.get_pc()
-            if redirect_pc is None:
-                if prev_pc is not None and pc < prev_pc:
-                    redirect_pc = pc
-            else:
-                if head is not None and head.start_pc <= pc < head.end_pc:
-                    covered = (head.start_pc, head.end_pc, pc)
-                    # The chain's OWN count, not `ftq.size()`: D13 deleted the head
-                    # register that used to hide the SM's 1-cycle commit latency, so
-                    # the live chain is one cycle ahead of `_state_ftq_count`.  The
-                    # pairing this clause asserts is head-view-vs-storage, and both
-                    # sides must be read from the storage manager for it to mean
-                    # "the queue holds the entry the view names".
-                    chain_count_at_cover = ftq.sm.count(0)
+            seated = pt._pending_ptr >= 0
+            ft = pt.get_stage_ft(0) if pt.get_fetch_buffer_valid() else None
+            if was_seated and not seated:
+                # The squash: the redirect destroys the position (test above).
+                was_seated = "squashed"
+            elif seated and was_seated == "squashed":
+                pos = pt.get_pc()
+                if (
+                    ft is not None
+                    and ft.start_pc <= pos < ft.end_pc
+                    and ft.start_pc > self.MISMATCHED_TARGET
+                    and ft.term_slot >= 0
+                ):
+                    seated_after = (ft.start_pc, ft.end_pc, pos, ft.term_slot)
                     break
-            prev_pc = pc
-        assert redirect_pc is not None, (
+            elif seated:
+                was_seated = True
+        assert was_seated == "squashed", (
             "the fixture never produced the redirect it exists to test"
         )
-        assert covered is not None, (
-            f"after the redirect (pc={redirect_pc:#x}) the queue never presented a "
-            f"head covering Fetch's pc (final head={dut.get_ftq_head(0)}, "
-            f"ftq size={ftq.size(0)}, pc={pt.get_pc():#x}): BAC did not re-anchor "
-            f"the stream on the redirect target, so the fill has nothing to stage"
+        assert seated_after is not None, (
+            f"after the redirect the assembly was never re-seated on a staged target "
+            f"of the redirected path (final ptr={pt._pending_ptr}, "
+            f"pc={pt.get_pc():#x}, ftq size={ftq.size(0)}): BAC did not re-anchor the "
+            "stream, or the fill never took it"
         )
-        assert chain_count_at_cover > 0, (
-            f"the covering head appeared while the chain counted "
-            f"{chain_count_at_cover} entries: the head view names something the "
-            f"storage manager does not hold"
+        start, end, pos, term_slot = seated_after
+        assert start > self.MISMATCHED_TARGET, (
+            f"the re-seated target is not the redirected path: {start:#x}"
+        )
+        assert pos == start, (
+            f"the fill seated the assembly at {pos:#x} instead of the staged target's "
+            f"own first granule {start:#x} (seating law, ADR-0052 D16)"
+        )
+        assert term_slot >= 0, (
+            "the re-anchored target arrived with no stated terminal, so the walk has "
+            "no bound to stop at"
         )
         assert pt.get_status().name != "FtqWait", (
             f"Fetch is still parked in {pt.get_status().name} after the redirect; "
-            f"the re-anchored head did not release the wait"
+            "the re-anchored head did not release the wait"
         )
 
     def test_the_frontend_keeps_making_progress_after_the_redirect(self):
-        """...and the recovery is not a one-cycle event: the PC walks on past the
-        redirect and Decode keeps receiving instructions.
+        """...and the recovery is not a one-cycle event: the assembled position walks
+        on past the redirect and Decode keeps receiving instructions.
 
         A re-anchored stream that only let the fill fire once, leaving Fetch
-        spinning on a target it cannot assemble, would pass the previous test and
+        standing on a target it can never finish, would pass the previous test and
         still be broken.
 
-        Restated 2026-10-19: the first sentence used to read "A re-push that refilled
-        the cache but left Fetch spinning on a stale FT", and ADR-0052 D13 ruling 1
-        deleted the cache, the push and the stale-head release site with it.  Under
-        D14/D15 the forward progress this pin exists to protect comes from
-        `do_squash` -> BAC's `ftq_squash` + re-anchor -> re-armed (unseated) cursor
-        naming the queue head -> requester grant -> fill restage, so that is the
-        sequence the assertion below is the end-to-end form of.  The fixture drives
-        the parent backward bus (see the class docstring): without Decode's
-        correction reaching BAC the frontend parks in D14's act-less row for real,
-        and that park is a missing STIMULUS here, not a weakened expectation.
+        Restated 2026-10-19 for D13/D14/D15, and restated again for ADR-0052 D16 step
+        2: the progress this pin exists to protect is read off the pointer's
+        DESCRIPTION (`get_pc()`, a staged target's frame plus the granule the pointer
+        names), sampled every cycle rather than at one fixed cycle -- because a
+        recovery window legitimately contains cycles in which the assembly is
+        un-seated and therefore describes nothing, and a single sample can land in
+        exactly those cycles. This is not a relaxation: the asserted quantity is the
+        furthest position the assembly describes in each window, and it must move.
         """
         dut, drv = self._dut_and_driver()
-        f = dut.fetch
-        pt = f._cfg_per_thread[0]
+        pt = dut.fetch._cfg_per_thread[0]
 
-        drv.run(8)
-        pc_a = pt.get_pc()
+        def furthest(n):
+            best = 0
+            for _ in range(n):
+                drv.run(1)
+                best = max(best, pt.get_pc())
+            return best
+
+        pos_a = furthest(8)
         dr_a = len(drv.dr_insts)
-        drv.run(8)
-        pc_b = pt.get_pc()
-        assert pc_b > pc_a, (
-            f"Fetch made no progress after the redirect: pc stayed {pc_a:#x} "
-            f"(the frontend is still stalled)"
+        pos_b = furthest(8)
+        assert pos_b > pos_a, (
+            f"Fetch made no progress after the redirect: the furthest position the "
+            f"assembly described stayed at {pos_a:#x} (the frontend is still stalled)"
         )
-        assert pc_b > 0x1004, (
-            f"Fetch never advanced past the mispredicted FT (pc={pc_b:#x})"
+        assert pos_b > self.MISMATCHED_TARGET, (
+            f"Fetch never advanced past the mispredicted FT ({pos_b:#x})"
         )
         assert len(drv.dr_insts) > dr_a, (
-            f"the PC moved but Decode received nothing more "
+            f"the position moved but Decode received nothing more "
             f"({dr_a} -> {len(drv.dr_insts)} instructions): the restage did not "
-            f"produce instructions, so the recovery is not a working stream"
+            "produce instructions, so the recovery is not a working stream"
         )
 
 

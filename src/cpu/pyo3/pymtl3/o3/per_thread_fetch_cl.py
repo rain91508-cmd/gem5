@@ -2,10 +2,17 @@
 
 Spec reference: Fetch Block Spec Sections 5-9.
 
-Per-thread fetch state machine: tracks the assembly PC, the two assemble stages
-`AB0`/`AB1` (each one fetch target's bytes plus its FT stamp), the prefetch data
+Per-thread fetch state machine: tracks the assembly POINTER into the two assemble
+stages `AB0`/`AB1` (each one fetch target's bytes plus its FT stamp), the prefetch data
 buffer (the outstanding claims), the fetch queue, and the instruction buffer
 (output to Decode).
+
+ADR-0052 D16: the assembly state is a POINTER, not an address. Predecode assembles; it
+does not compute program counters. `_pending_ptr` is a position in the two assemble
+stages (`stage = ptr // granules`, `granule = ptr % granules`, `-1` = un-seated) and the
+address an instruction needs is a DESCRIPTION of that position —
+`addr(stage, granule) = _pending_fetch_buf_pc[stage] + 2*granule` — never a decision.
+Nothing here branches on an address to choose where to assemble.
 
 Interface Contract:
   - tick_req     : CalleeIfcCL — per-cycle tick (advance one cycle)
@@ -64,6 +71,7 @@ from riscv.decoder import (
 )
 
 from .interfaces.bpu_btb_ifc_v2 import key_from_bytes
+from .interfaces.ftq_ctrl_ifc import TermKind
 from .interfaces.fetch_decode_ifc import (
     DynInstFetchDecode,
 )
@@ -273,8 +281,12 @@ class FetchTargetStamp:
     window_base: int = 0
     slots_valid: int = 0
     pred_target: int = 0
-    is_branch: bool = False
-    branch_taken: bool = False
+    is_branch: bool = False  # a BTB record was hit in this window (NOT terminal-ness)
+    # ADR-0052 D16: the terminal as the PRODUCER stated it -- `term_kind` is a
+    # TermKind, `term_slot` the absolute window slot of the target's last granule.
+    # Assembly reads those instead of re-deriving a boundary from `end_pc`.
+    term_kind: int = 0
+    term_slot: int = -1
 
     @property
     def ft_len(self) -> int:
@@ -358,6 +370,14 @@ class PerThreadFetchCL(Component):
         s._cfg_num_insts = cfg_fetch_buffer_size // cfg_inst_size
         s._cfg_max_outstanding = cfg_max_outstanding
         s._cfg_initial_pc = cfg_initial_pc
+        # ADR-0052 D16: the assembly state is a POINTER into the two assemble stages,
+        # counted in GRANULES of the window (an FT's endpoints are 2-byte granules, BAC
+        # v2 §0.2(1)). `_pending_ptr` runs 0 .. 2*granules-1, with the low half naming
+        # `_AB0` and the high half `_AB1`; -1 is un-seated. The two views the pointer
+        # answers with are `stage = ptr // granules` and `granule = ptr % granules`, and
+        # the address of the position is `stage base + granule * granule bytes`.
+        s._cfg_granule_bytes = 2
+        s._cfg_window_granules = s._cfg_fetch_window // 2
 
         if cfg_fetch_queue_size & (cfg_fetch_queue_size - 1) != 0:
             raise ValueError(
@@ -443,7 +463,10 @@ class PerThreadFetchCL(Component):
         # R_FV12: FetchStatus.Idle is a module-level IntEnum constant —
         # treated as a valid const initializer.
         s._state_status = FetchStatus.Idle
-        s._state_pc = s._cfg_initial_pc
+        # ADR-0052 D16: THE ASSEMBLY POINTER. `-1` is un-seated — no position at all,
+        # which is what a reset and a squash leave behind, and the only other value the
+        # pointer may hold is a granule of one of the two assemble stages.
+        s._state_ptr = -1
         # ADR-0052 D9.2 rule (i), held as a STANDING request: the request cursor must
         # be re-seated on the fetch target the walk is standing on.  It is raised by
         # whichever path destroys the prefetch buffer (`do_squash`) and cleared
@@ -457,7 +480,6 @@ class PerThreadFetchCL(Component):
         s._state_peek_rearm = False
         s._pending_peek_rearm_raise = False
         s._pending_peek_rearm_clear = False
-        s._state_fetch_offset = 0
         # ADR-0052 D9.4: TWO ASSEMBLE STAGES WITH FIXED ROLES. `_AB0` holds the fetch
         # target the queue is on and is the only source of an instruction's HEAD;
         # `_AB1` holds the target after it and is the source of the straddling
@@ -479,7 +501,15 @@ class PerThreadFetchCL(Component):
         s._state_fault_pending_data = 0
         # DECISION 1 (F3): faulting VA carried with a deferred fetch fault.
         s._state_fault_pending_data_addr = 0
-        s._state_resteering = False
+        # ADR-0052 D17: THE ASSEMBLY SEAL. A synchronous fault DynInst is an EXIT: the
+        # cycle that surfaces or delivers one seals the thread, so the main walk does not
+        # run and no stage motion can seat the pointer on the stale, also-faulted
+        # successor that the trap is about to invalidate. `TrapPending` cannot carry this
+        # law — Priority 3a releases `TrapPending -> Running` the very next cycle. Only a
+        # squash (the trap the fault provokes) and the reset clear it; the DEFERRED-fault
+        # DELIVERY arm stays outside the seal, because it is the arm that emits the held
+        # fault and sealing it would deadlock.
+        s._state_assembly_sealed = False
         s._state_predicted_branch = False
         # Interrupt/trap pending: next-state wires for CL discipline
         s._pending_interrupt_pending = False
@@ -494,8 +524,10 @@ class PerThreadFetchCL(Component):
 
         # Next-cycle wire variables (written by methods, committed by @update_ff)
         s._pending_status = FetchStatus.Idle
-        s._pending_pc = s._cfg_initial_pc
-        s._pending_fetch_offset = 0
+        # ADR-0052 D16: `-1` = un-seated (the literal is the SAME value the reset arm
+        # writes, R17). R_FV12: a plain literal, never a call.
+        s._pending_ptr = -1
+        s._pending_assembly_sealed = False
         s._pending_fetch_buf = [0, 0]
         s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_valid = [False, False]
@@ -528,18 +560,17 @@ class PerThreadFetchCL(Component):
         s._pending_perf_pdb_discarded = 0
         s._pending_perf_peek_consumes = 0
         s._pending_perf_icache_requests = 0
-        # D14's act-less row, counted: a cycle whose assembly PC is BELOW the
-        # target staged in `_AB0`.  The case table gives that state no act, so it
-        # stalls, and a stall with no filling act behind it is a permanent park --
-        # which is what `median` and `memcpy` did under D13.  Counting it turns
-        # "unreachable by construction" into a number a gate can require to be 0.
-        s._pending_perf_pc_below_stage = 0
+        # D17's replacement for D14's act-less row, counted: a cycle in which a valid,
+        # stamped `_AB0` was NOT assembled because a synchronous fetch fault sealed the
+        # thread.  It is not want-0 — it is the seal doing the work the address comparison
+        # used to do accidentally, so it must count roughly what `pc_below_stage` counted.
+        s._pending_perf_fetch_fault_seal = 0
         s._state_perf_pdb_allocs = 0
         s._state_perf_ab_fills = 0
         s._state_perf_pdb_discarded = 0
         s._state_perf_peek_consumes = 0
         s._state_perf_icache_requests = 0
-        s._state_perf_pc_below_stage = 0
+        s._state_perf_fetch_fault_seal = 0
         s._pending_perf_pair_pop_releases = 0
         s._pending_perf_pair_pop_mismatch = 0
         s._pending_perf_pair_pop_stale = 0
@@ -567,13 +598,10 @@ class PerThreadFetchCL(Component):
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
         s._pending_fault_pending_data_addr = 0
-        s._pending_resteering = False
         s._pending_predicted_branch = False
-        # Plan-set 2026-08-27 (Grill decision FINAL — Bug B): per-cycle
-        # "redirected" flag set by the uniform stop-and-jump at the FT end
-        # (current_pc == ftq_end_pc and pred_target != 0).  Guards the
-        # post-loop commit from clobbering _pending_pc = pred_target.
-        s._pending_redirected = False
+        # ADR-0052 D16 deletes the per-cycle `_pending_redirected` flag with the four
+        # PC-valued assignments it existed to protect: the walk now mutates the pointer in
+        # place, so there is no post-loop commit that could clobber a deliberate jump.
         # Fetch queue current-cycle state
         s._state_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
         s._state_fetch_queue_valid = [False] * s._cfg_fetch_queue_size
@@ -592,18 +620,22 @@ class PerThreadFetchCL(Component):
 
         # Per-cycle FTQ is_branch flag (set by _fetch, read by build_inst)
         # Spec change 5: fd_inst_is_branch is set by Fetch based on FTQ head
-        s._pending_ftq_is_branch = False
-        s._pending_ftq_predicted_taken = False
-        s._pending_ftq_pred_target = 0
+        s._pending_stamp_is_branch = False
+        # 0 IS `TermKind.NO_TERMINAL`.  The literal is required at an initial
+        # value (R_FV12 rejects a call there); the enum's numeric form is what
+        # the message fields carry, so the two never diverge.
+        s._pending_stamp_term_kind = 0
+        s._pending_stamp_pred_target = 0
+        s._pending_stamp_term_slot = -1
         # I6: `None` = no FTQ head this cycle (no known BB row).
-        s._pending_ftq_bb_idx = None
-        s._pending_ftq_end_pc = 0
+        s._pending_stamp_bb_idx = None
+        s._pending_stamp_end_pc = 0
         # v2 delta §1.1/§2.1: the FTQ head's window facts, latched per cycle
         # alongside the other pt_ftq_* fields so build_inst can derive
         # `slot = (pc - window_base) >> 1` and `is_member`.
-        s._pending_ftq_window_base = 0
-        s._pending_ftq_slots_valid = 0
-        s._pending_ftq_start_pc = 0
+        s._pending_stamp_window_base = 0
+        s._pending_stamp_slots_valid = 0
+        s._pending_stamp_start_pc = 0
 
         # ===================================================================
         # @update_ff --- Next-state commit (replaces latch_state)
@@ -615,11 +647,13 @@ class PerThreadFetchCL(Component):
                 # Reset all registered state. R17: must exactly match the
                 # initial value declared in construct.
                 s._state_status = FetchStatus.Idle  # matches construct
-                s._state_pc = s._cfg_initial_pc
+                # ADR-0052 D16/D17: the pointer goes back to un-seated and the seal
+                # goes down — the SAME literals the construct initialisers use (R17).
+                s._state_ptr = -1
+                s._state_assembly_sealed = False
                 s._state_peek_rearm = False
                 s._pending_peek_rearm_raise = False
                 s._pending_peek_rearm_clear = False
-                s._state_fetch_offset = 0
                 s._state_fetch_buf = [0, 0]
                 s._state_fetch_buf_pc = [0, 0]
                 s._state_fetch_buf_valid = [False, False]
@@ -635,8 +669,8 @@ class PerThreadFetchCL(Component):
                 s._state_perf_pdb_discarded = 0
                 s._state_perf_peek_consumes = 0
                 s._state_perf_icache_requests = 0
-                s._pending_perf_pc_below_stage = 0
-                s._state_perf_pc_below_stage = 0
+                s._pending_perf_fetch_fault_seal = 0
+                s._state_perf_fetch_fault_seal = 0
                 s._state_perf_pair_pop_mismatch = 0
                 s._state_perf_pair_pop_stale = 0
                 s._state_perf_pair_pop_undelivered = 0
@@ -651,7 +685,6 @@ class PerThreadFetchCL(Component):
                 s._state_fault_pending_valid = False
                 s._state_fault_pending_data = 0
                 s._state_fault_pending_data_addr = 0
-                s._state_resteering = False
                 s._state_predicted_branch = False
                 # Reset fetch queue ring buffer. R17: match construct init
                 # (whole-array assignment with [val] * cfg_N).
@@ -663,8 +696,8 @@ class PerThreadFetchCL(Component):
 
                 # Reset next-state wires
                 s._pending_status = FetchStatus.Idle  # matches construct
-                s._pending_pc = s._cfg_initial_pc
-                s._pending_fetch_offset = 0
+                s._pending_ptr = -1
+                s._pending_assembly_sealed = False
                 s._pending_fetch_buf = [0, 0]
                 s._pending_fetch_buf_pc = [0, 0]
                 s._pending_fetch_buf_valid = [False, False]
@@ -688,9 +721,7 @@ class PerThreadFetchCL(Component):
                 s._pending_fault_pending_valid = False
                 s._pending_fault_pending_data = 0
                 s._pending_fault_pending_data_addr = 0
-                s._pending_resteering = False
                 s._pending_predicted_branch = False
-                s._pending_redirected = False
                 # R17: match construct init (whole-array assignment).
                 s._pending_fetch_queue_entries = [
                     None
@@ -770,29 +801,32 @@ class PerThreadFetchCL(Component):
 
                 # Reset pending buffers (R17: every state var needs a reset).
                 s._pending_resp = None
-                s._pending_ftq_is_branch = False
-                s._pending_ftq_predicted_taken = False
-                s._pending_ftq_pred_target = 0
-                s._pending_ftq_bb_idx = None
-                s._pending_ftq_end_pc = 0
+                s._pending_stamp_is_branch = False
+                # 0 == TermKind.NO_TERMINAL, written as the literal because R17
+                # requires the reset arm to match the construct initial exactly.
+                s._pending_stamp_term_kind = 0
+                s._pending_stamp_pred_target = 0
+                s._pending_stamp_term_slot = -1
+                s._pending_stamp_bb_idx = None
+                s._pending_stamp_end_pc = 0
                 # R17: the latch is refreshed from `_AB0`'s stamp by
                 # `_latch_stage_stamp` in every cycle the walk runs, so a reset has to
                 # clear it too -- otherwise a previous life's FT start survives into a
                 # cycle where no live stage produced it.
-                s._pending_ftq_start_pc = 0
-                s._pending_ftq_window_base = 0
-                s._pending_ftq_slots_valid = 0
+                s._pending_stamp_start_pc = 0
+                s._pending_stamp_window_base = 0
+                s._pending_stamp_slots_valid = 0
             else:
                 # Commit: copy _next_* to _*
                 s._state_status = s._pending_status
-                s._state_pc = s._pending_pc
+                s._state_ptr = s._pending_ptr
+                s._state_assembly_sealed = s._pending_assembly_sealed
                 if s._pending_peek_rearm_raise:
                     s._state_peek_rearm = True
                     s._pending_peek_rearm_raise = False
                 elif s._pending_peek_rearm_clear:
                     s._state_peek_rearm = False
                     s._pending_peek_rearm_clear = False
-                s._state_fetch_offset = s._pending_fetch_offset
                 s._state_fetch_buf = list(s._pending_fetch_buf)
                 s._state_fetch_buf_pc = list(s._pending_fetch_buf_pc)
                 s._state_fetch_buf_valid = list(s._pending_fetch_buf_valid)
@@ -813,10 +847,10 @@ class PerThreadFetchCL(Component):
                 s._pending_perf_pdb_discarded = 0
                 s._pending_perf_peek_consumes = 0
                 s._pending_perf_icache_requests = 0
-                s._state_perf_pc_below_stage += (
-                    s._pending_perf_pc_below_stage
+                s._state_perf_fetch_fault_seal += (
+                    s._pending_perf_fetch_fault_seal
                 )
-                s._pending_perf_pc_below_stage = 0
+                s._pending_perf_fetch_fault_seal = 0
                 s._state_perf_pair_pop_releases += (
                     s._pending_perf_pair_pop_releases
                 )
@@ -847,7 +881,6 @@ class PerThreadFetchCL(Component):
                 s._state_fault_pending_data_addr = (
                     s._pending_fault_pending_data_addr
                 )
-                s._state_resteering = s._pending_resteering
                 s._state_predicted_branch = s._pending_predicted_branch
                 s._state_interrupt_pending = s._pending_interrupt_pending
                 s._state_trap_pending = s._pending_trap_pending
@@ -933,10 +966,12 @@ class PerThreadFetchCL(Component):
             Type=None,
         )
 
-        # Ensure squash_ifc always runs AFTER tick_ifc so do_squash
-        # overwrites _pending_pc with the correct redirect PC after _fetch
-        # has processed the previous fetch.  Under det=0 the scheduler may
-        # otherwise let _fetch advance _pending_pc past the redirect target.
+        # Ensure squash_ifc always runs AFTER tick_ifc so do_squash's UN-SEATING of the
+        # assembly pointer is the last word on it in this cycle: under det=0 the scheduler
+        # may otherwise let `_fetch` advance `_pending_ptr` past the squash, which would
+        # leave an assembly position surviving a squash — the one thing D16/D17 forbid
+        # (the squash is what un-seats the pointer, and the re-anchored target's own fill
+        # is what seats it again).
         s.add_constraints(
             M(s.tick_ifc) < M(s.squash_ifc),
         )
@@ -1007,8 +1042,11 @@ class PerThreadFetchCL(Component):
         # same-cycle visibility after do_squash)
         s._pending_resp = PerThreadFetchTickResp(
             pt_new_fetch_status=s._pending_status.value,
-            pt_new_pc=s._pending_pc,
-            pt_new_fetch_offset=s._pending_fetch_offset,
+            # ADR-0052 D16: the two position fields of the response are VIEWS of the
+            # pointer, computed here — stored position state is deleted.  They are filled
+            # again in Phase 3 from the pointer the walk left behind.
+            pt_new_pc=s.get_pc(),
+            pt_new_fetch_offset=s.get_fetch_offset(),
             pt_new_fetch_buffer_valid=s._pending_fetch_buf_valid[_AB0],
             pt_new_fetch_buffer_pc=s._pending_fetch_buf_pc[_AB0],
             pt_new_delayed_commit=s._pending_delayed_commit,
@@ -1017,18 +1055,12 @@ class PerThreadFetchCL(Component):
             pt_new_stalls_decode=tick_req.pt_stalls_decode,
             pt_new_fault_pending_valid=s._pending_fault_pending_valid,
             pt_new_fault_pending_data=s._pending_fault_pending_data,
-            pt_new_resteering=s._pending_resteering,
-            pt_new_cache_line_valid=False,
-            pt_new_cache_line_pc=0,
             pt_new_predicted_branch=s._pending_predicted_branch,
             pt_new_num_inst=0,
             pt_new_fetch_queue_size=s._pending_fetch_queue_count,
             pt_icache_req_valid=False,
             pt_icache_req_vaddr=0,
             pt_icache_req_txn_id=0,
-            pt_bac_resteer_req_valid=False,
-            pt_bac_resteer_req_pc=0,
-            pt_bac_resteer_req_bb_idx=None,
             pt_ftq_pop_req=False,
             pt_ftq_peek_advance=False,
             pt_dyninsts=[],
@@ -1059,8 +1091,9 @@ class PerThreadFetchCL(Component):
         # Phase 3: Build final response
         resp = s._pending_resp
         resp.pt_new_fetch_status = s._pending_status.value
-        resp.pt_new_pc = s._pending_pc
-        resp.pt_new_fetch_offset = s._pending_fetch_offset
+        # ADR-0052 D16: computed from the pointer the walk left, not from stored state.
+        resp.pt_new_pc = s.get_pc()
+        resp.pt_new_fetch_offset = s.get_fetch_offset()
         resp.pt_new_fetch_buffer_valid = s._pending_fetch_buf_valid[
             _AB0
         ]
@@ -1073,9 +1106,6 @@ class PerThreadFetchCL(Component):
         )
         resp.pt_new_fault_pending_valid = s._pending_fault_pending_valid
         resp.pt_new_fault_pending_data = s._pending_fault_pending_data
-        resp.pt_new_resteering = s._pending_resteering
-        resp.pt_new_cache_line_valid = False
-        resp.pt_new_cache_line_pc = 0
         resp.pt_new_predicted_branch = s._pending_predicted_branch
         resp.pt_new_fetch_queue_size = s._pending_fetch_queue_count
 
@@ -1084,7 +1114,7 @@ class PerThreadFetchCL(Component):
 
         # ADR-0052 D9.2: one requester for the whole front end, driven by the
         # fetch-target cursor.  It runs after the walk so the walk's own state
-        # (status, resteer) is settled, and it is the only writer of the single
+        # (status, the pointer) is settled, and it is the only writer of the single
         # request slot.  Must run before s._pending_resp is cleared below.
         # ADR-0052 D14 rule 3: THE TWO-SLOT ASSEMBLY PROTOCOL RUNS ONCE PER CYCLE,
         # HERE, unconditionally -- after the walk and after the requester -- because
@@ -1254,20 +1284,27 @@ class PerThreadFetchCL(Component):
         Called by FetchCL when a commit or decode squash is signalled.
         Forces BOTH assemble stages empty with their whole payload (D14 rule 1: only `do_squash`
         does this directly).
-        Writes to _pending_* variables (_pending_pc, _pending_fetch_offset,
-        _pending_status, _pending_delayed_commit, _pending_resteering,
+        ADR-0052 D16: the squash carries a PC, and Fetch no longer keeps one.  The
+        redirected path is the queue's next presented target (BAC moved its own front when
+        it predicted taken, and Commit's redirect moves it for a trap), and the fill of
+        `_AB0` with that target SEATS the pointer at the target's own first granule — which
+        is why the pointer goes to `-1` here instead of to `new_pc`.
+        ADR-0052 D17: a squash is also the ONLY thing outside the reset that clears the
+        assembly seal — the trap a synchronous fetch fault provokes is what un-seats it.
+        Writes to _pending_* variables (_pending_ptr, _pending_assembly_sealed,
+        _pending_status, _pending_delayed_commit,
         _pending_fetch_buf_*, _pending_fault_pending_*) plus
         _icache_buf_squash(); @update_ff commits to _* at cycle end.
 
         Args:
-            new_pc: The new PC to redirect fetch to.
+            new_pc: The new PC to redirect fetch to.  Fetch does not store it: the
+                re-anchored target names the position (D16).
         """
-        s._pending_pc = new_pc
-        s._pending_fetch_offset = 0
+        s._pending_ptr = -1
+        s._pending_assembly_sealed = False
         s._pending_status = FetchStatus.Squashing
         _fq_next_clear(s)
         s._pending_delayed_commit = True
-        s._pending_resteering = False
         # ADR-0052 D14 rule 1/2: `do_squash` is the ONLY site outside the clock-edge
         # commit and `_service_stages` that forces a slot to `E`, and it forces BOTH.
         # An `E` slot holds no valid information, so the whole view goes -- bytes and
@@ -1304,8 +1341,11 @@ class PerThreadFetchCL(Component):
         Spec reference: Section 2.4 Fetch Loop, Section 2.8 Per-Thread Fetch.
         Simplified for RISC-V: fixed 4-byte instructions, no macro-ops,
         no micro-op ROM, no variable-width.
-        Walks `AB0` then `AB1`, guided by the per-thread assembly PC (D14 rule 4), and completes a
-        boundary-crossing instruction from both stages in one cycle -- no merge, no carry.
+        Walks the assemble stage the POINTER names (ADR-0052 D16), guided by the target's
+        stated terminal, and completes a boundary-crossing instruction from both stages in
+        one cycle -- no merge, no carry.  There is no jump anywhere in it: a fetch target's
+        terminal says the target is finished, and the next target in the queue IS the
+        predicted path.
 
         Reads from _next_* for same-cycle visibility.
 
@@ -1317,10 +1357,6 @@ class PerThreadFetchCL(Component):
         # Fall through to instruction extraction — the shadow buffer was
         # populated by _process_cache_completion in the same @update_once.
 
-        # Plan-set 2026-08-27 (Bug B): per-cycle redirected flag.  Reset at
-        # the start of each fetch; set by the uniform stop-and-jump at the FT
-        # end.  Guards the post-loop commit from clobbering _pending_pc.
-        s._pending_redirected = False
         if s._pending_status == FetchStatus.IcacheAccessComplete:
             s._pending_status = FetchStatus.Running
             # Fall through to instruction extraction
@@ -1345,9 +1381,16 @@ class PerThreadFetchCL(Component):
             # with that slot's target just as an emitted instruction does, so the
             # slot is USED, not forced empty.  Freeing it is `_service_stages`'s
             # business at the end of the cycle.
+            # ADR-0052 D16: the fault's PC is a DESCRIPTION of the assembly position,
+            # computed from the pointer; it is DynInst data, not a decision.
+            # ADR-0052 D17: delivering a synchronous fault DynInst is an exit, so this
+            # arm seals the assembly — and it is also the arm that must run WHILE sealed,
+            # because it is the only way the held fault ever leaves (the seal is raised
+            # here for the cycles after this one, and the walk below is what it stops).
+            fault_pc = s.get_pc()
             fault_inst = s.build_inst(
-                pc=s._pending_pc,
-                next_pc=s._pending_pc + s._cfg_inst_size,
+                pc=fault_pc,
+                next_pc=fault_pc + s._cfg_inst_size,
                 fault=s._pending_fault_pending_data,
                 fault_addr=s._pending_fault_pending_data_addr,
                 **s._stage_ftq_kwargs(_AB0),
@@ -1355,6 +1398,7 @@ class PerThreadFetchCL(Component):
             if s._pending_fetch_buf_valid[_AB0]:
                 s._mark_stage_used(_AB0)
             s._pending_fault_pending_valid = False
+            s._pending_assembly_sealed = True
             s._pending_resp.pt_activity = True
             return
 
@@ -1373,28 +1417,25 @@ class PerThreadFetchCL(Component):
         # with the entry's bytes.  So the stage settles FIRST and every FT boundary,
         # exit test and attribution below reads the stamp it settled on.
         #
-        # ADR-0052 D14 rule 3: THE WALK NO LONGER FILLS ANYTHING.  `_ensure_ab0` is a
-        # pure predicate -- "does the staged slot serve this PC?" -- and the walk
-        # assembles whatever is staged.  A slot that is empty is a STALL: the cycle
-        # ends with no status written, and the fill that would have ended the stall
-        # happens at the end of this same cycle in `_service_stages`, which runs
-        # whether or not the walk did.  Filling the stage IS the pair pop: taking the
-        # ledger's FIFO head frees its entry and asks the FTQ to free the queue entry
-        # that names the same target, in the same cycle, and the assembly that
-        # follows consumes a stage and touches the queue never again.
+        # ADR-0052 D14 rule 3: THE WALK NO LONGER FILLS ANYTHING.  A slot that is empty
+        # is a STALL: the cycle ends with no status written, and the fill that would have
+        # ended the stall happens at the end of this same cycle in `_service_stages`,
+        # which runs whether or not the walk did.  Filling the stage IS the pair pop:
+        # taking the ledger's FIFO head frees its entry and asks the FTQ to free the
+        # queue entry that names the same target, in the same cycle, and the assembly
+        # that follows consumes a stage and touches the queue never again.
         #
-        # Both bound checks that used to sit here -- a PC redirected BACKWARDS in
-        # front of the staged target, and a PC that has run past its end -- are the
-        # same fact seen from the stage: the staged target does not serve this PC.
-        # D14 rule 2 makes that an ABANDONMENT, and `_ensure_ab0` raises it there so
-        # the pass-over marks the slot used and the cycle's fill can replace it.  The
-        # lower-bound arm used also to pop the head and ask BAC for a resteer to
-        # `_pending_pc`; the resteer duplicated a corrective that had already moved
-        # the PC and had no causing instruction to name (absolute anchor law, BAC v2
-        # §1.4), and the pop discarded the younger target BAC was about to build on.
+        # ADR-0052 D16 replaces the two range judgements that used to sit behind this
+        # gate (a PC BELOW the staged target and a PC that has run PAST its end) with the
+        # seating law: `_ensure_ab0` no longer asks whether the staged target serves an
+        # address, because the assembly's position IS the pointer and the pointer is
+        # seated by the stage motion that changes `_AB0`'s identity.  Where the old law
+        # re-derived a boundary from `end_pc`, the walk now reads the terminal the
+        # producer STATED (`term_slot`).
+        # ADR-0052 D17: the seal also answers here — a sealed thread has a valid staged
+        # target and assembles nothing, exactly as the address arm made it stall.
         if not s._ensure_ab0():
             return
-
 
         # Inner loop: extract up to fetch_width instructions
         # Spec reference: Section 2.4 Fetch Loop
@@ -1406,7 +1447,6 @@ class PerThreadFetchCL(Component):
         if remaining_budget <= 0:
             return
         insts_fetched = 0
-        current_pc = s._pending_pc
 
         for _ in range(s._cfg_fetch_width):
             if insts_fetched >= remaining_budget:
@@ -1419,22 +1459,28 @@ class PerThreadFetchCL(Component):
             if tick_req.pt_stalls_decode:
                 break
 
-            # FTQ boundary check: stop fetching if current_pc has reached
-            # the end of the FTQ entry.  Without this check, the fetch
-            # loop would overshoot end_pc and fetch instructions from
-            # the next FTQ entry without popping the current one first,
-            # causing UB-RESTEER and stale head desync.
-            # Frozen scheme (2026-09-10): end_pc exclusive -> `>=`.
-            if current_pc >= s._pending_ftq_end_pc:
+            # ADR-0052 D16: THE WALK'S BOUND IS THE STATED TERMINAL, not an address.
+            # `term_slot` is the last granule of the target as its producer stated it
+            # (ADR-0052 D16), and it is <= the window's last granule, so this one test
+            # covers both of the old loop's bounds: `current_pc >= end_pc` and the
+            # pass-over of the window edge (`byte_off >= cfg_fetch_window`) that used to
+            # sit inside the body.  The pointer naming the OTHER stage means the assembly
+            # has walked off the target `_AB0` holds; that is the pass-over, and D14 rule
+            # 2 says a pass-over MARKS THE SLOT USED so the cycle's fill may replace it.
+            granule = s._pending_ptr % s._cfg_window_granules
+            active = s._pending_ptr // s._cfg_window_granules
+            if active != _AB0 or granule > s._pending_stamp_term_slot:
+                s._mark_stage_used(_AB0)
                 break
 
-            # RVC per-instruction size (Fetch Block Spec §2.5): a 32-bit
-            # (base) instruction has bits[1:0] == 0b11; a 16-bit compressed
-            # (RVC) instruction has bits[1:0] != 0b11.  Fetch uses the size
-            # to advance PC and to detect the fetch target's straddle.
-            active = _AB0
-            byte_off = current_pc - s._pending_fetch_buf_pc[active]
-            s._pending_fetch_offset = byte_off
+            # ADR-0052 D16: the address of the position is a DESCRIPTION computed from
+            # the pointer — `_pending_fetch_buf_pc[stage] + granule bytes * 2` — never
+            # stored state and never a decision.
+            current_pc = (
+                s._pending_fetch_buf_pc[active]
+                + s._cfg_granule_bytes * granule
+            )
+            byte_off = s._cfg_granule_bytes * granule
 
             # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: IALIGN=32
             # fetch check. When misa.C == 0 (RVC disabled, IALIGN=32), a
@@ -1455,17 +1501,22 @@ class PerThreadFetchCL(Component):
                     pc=current_pc,
                     next_pc=current_pc + 4,
                     fault=RiscvISA.FAULT_TYPE_MISALIGNED_FETCH,
-                    ftq_is_branch=s._pending_ftq_is_branch,
-                    ftq_predicted_taken=s._pending_ftq_predicted_taken,
-                    ftq_pred_target=s._pending_ftq_pred_target,
-                    ftq_bb_idx=s._pending_ftq_bb_idx,
-                    ftq_end_pc=s._pending_ftq_end_pc,
-                    ftq_window_base=s._pending_ftq_window_base,
-                    ftq_slots_valid=s._pending_ftq_slots_valid,
+                    stamp_is_branch=s._pending_stamp_is_branch,
+                    stamp_term_kind=s._pending_stamp_term_kind,
+                    stamp_term_slot=s._pending_stamp_term_slot,
+                    stamp_pred_target=s._pending_stamp_pred_target,
+                    stamp_bb_idx=s._pending_stamp_bb_idx,
+                    stamp_window_base=s._pending_stamp_window_base,
+                    stamp_slots_valid=s._pending_stamp_slots_valid,
                 )
                 insts_fetched += 1
                 s._pending_resp.pt_activity = True
-                current_pc = current_pc + 4
+                # The fault DynInst is the instruction at this position and the walk
+                # stops here; the position still moves past it, as the old post-loop
+                # commit of `current_pc + 4` did.
+                s._pending_ptr += (
+                    s._cfg_inst_size // s._cfg_granule_bytes
+                )
                 break
             hw = (s._pending_fetch_buf[active] >> (byte_off * 8)) & 0xFFFF
             inst_size = 2 if (hw & 0x3) != 0x3 else 4
@@ -1485,14 +1536,22 @@ class PerThreadFetchCL(Component):
                     insts_fetched += 1
                     s._pending_resp.pt_activity = True
                     s._pending_status = FetchStatus.TrapPending
+                    # ADR-0052 D17: a synchronous fault DynInst is an EXIT.  The cycle
+                    # that surfaces one seals the thread, so no later cycle can seat the
+                    # pointer on the stale, also-faulted successor window; only the
+                    # squash the trap provokes un-seats it.  This replaces the address
+                    # comparison (`_pending_pc < ft.start_pc`) that used to be the only
+                    # thing stopping that assembly, and it is why the seal is its own
+                    # flag: Priority 3a releases `TrapPending -> Running` next cycle.
+                    s._pending_assembly_sealed = True
                 break
 
             # ADR-0052 D9.4 — THE STRADDLE, COMPLETED IN THIS CYCLE.
             #
-            # `end_pc` is exclusive and an FT's endpoints are 2-byte granules, so the
-            # only way an instruction overruns its fetch target is a 32-bit instruction
-            # at `end_pc - 2`: its LAST 2 bytes — its key, and so its BTB record, its BB
-            # row and its prediction — are the SUCCESSOR's slot 0 (BAC v2 §0.2(7)). It is
+            # An FT's endpoints are 2-byte granules, so the only way an instruction
+            # overruns its fetch target is a 32-bit instruction at the window's LAST
+            # granule: its LAST 2 bytes — its key, and so its BTB record, its BB row and
+            # its prediction — are the SUCCESSOR's first granule (BAC v2 §0.2(7)). It is
             # therefore the successor's instruction, and it is assembled HERE, from
             # `_AB1`, in the predecessor's cycle: the tail is a byte, not a path, and the
             # stage that holds it was named for its target at request time (ADR-0052 D9).
@@ -1502,7 +1561,19 @@ class PerThreadFetchCL(Component):
             # own row is authoritative: a queued target cannot be re-formed before its
             # predecessor is released, so `_AB1`'s generation IS the successor the queue
             # is about to become.
-            if inst_size == 4 and current_pc + 2 == s._pending_ftq_end_pc:
+            #
+            # ADR-0052 D16: the trigger is POSITIONAL — the head is the target's LAST
+            # granule, so its key is the granule the target does not claim, which is what
+            # makes the instruction the successor's — not `current_pc + 2 == end_pc`.
+            # `granule == term_slot` is the stated-terminal form of that law: the tail is
+            # still checked against the successor's stamp (`_complete_straddle`), because
+            # it is a byte the successor's stage has to actually hold at its own frame's
+            # first granule.  For a terminal-less FT, whose `term_slot` IS the window's
+            # last granule (BAC's own end-of-FT law), it is exactly "the window's last
+            # granule"; for a taken exit the walk steps over the terminal's key granule
+            # and never tests it, which is why the two forms agree on every target BAC
+            # can produce and this one also refuses a hand-made mid-window overrun.
+            if inst_size == 4 and granule == s._pending_stamp_term_slot:
                 if not (
                     insts_fetched < remaining_budget
                     and s._pending_fetch_queue_count
@@ -1518,44 +1589,29 @@ class PerThreadFetchCL(Component):
                     break
                 insts_fetched += 1
                 s._pending_resp.pt_activity = True
-                # `_complete_straddle` finished with the predecessor's target and
-                # owns `_pending_pc`: the look-ahead's own terminal when the emission
-                # spent its target, otherwise its second granule (its first is the
+                # `_complete_straddle` finished with the predecessor's target and seated
+                # the pointer in `_AB1` at its second granule (its first is the
                 # instruction just emitted).  It does NOT shift `_AB1` into `_AB0` --
                 # that is the end-of-cycle protocol's decision (D14 rule 3), and the
-                # PC it just chose is the arbiter of which slot is useful next cycle.
-                # `current_pc` stays behind the boundary on purpose: the post-loop
-                # retire test must not fire a second time for this target.
-                byte_off = 2
+                # pointer it just seated is what the shift translates.
                 break
 
             next_pc = current_pc + inst_size
 
-            # Check if we've exhausted the current fetch buffer.
-            # ADR-0052 D14 rule 1/2: this is a pass-over of a range the PC has left,
-            # so the slot is USED -- the walk never forces a slot to `E`, and it
-            # never asks the queue for anything either.  Freeing the slot and popping
-            # its pair is `_service_stages`'s act at the end of this cycle.
-            if byte_off >= s._cfg_fetch_window or byte_off < 0:
-                s._pending_pc = current_pc
-                s._pending_fetch_offset = 0
-                s._mark_stage_used(active)
-                # ADR-0052 D9.2: no request here any more. The next window is
-                # `_request_next_ft`'s to ask for, in fetch-target order.
-                return
-
             # Create DynInst via build_inst()
             # Spec reference: Section 2.5 DynInst Creation
-            inst = s.build_inst(
+            # ADR-0052 D16: `pc`/`next_pc` are DynInst DATA (fd_inst_pc for Decode, the
+            # BPU and the resolver), computed from the pointer, not read from state.
+            s.build_inst(
                 pc=current_pc,
                 next_pc=next_pc,
-                ftq_is_branch=s._pending_ftq_is_branch,
-                ftq_predicted_taken=s._pending_ftq_predicted_taken,
-                ftq_pred_target=s._pending_ftq_pred_target,
-                ftq_bb_idx=s._pending_ftq_bb_idx,
-                ftq_end_pc=s._pending_ftq_end_pc,
-                ftq_window_base=s._pending_ftq_window_base,
-                ftq_slots_valid=s._pending_ftq_slots_valid,
+                stamp_is_branch=s._pending_stamp_is_branch,
+                stamp_term_kind=s._pending_stamp_term_kind,
+                stamp_term_slot=s._pending_stamp_term_slot,
+                stamp_pred_target=s._pending_stamp_pred_target,
+                stamp_bb_idx=s._pending_stamp_bb_idx,
+                stamp_window_base=s._pending_stamp_window_base,
+                stamp_slots_valid=s._pending_stamp_slots_valid,
                 machInst=s._extract_inst(current_pc),
                 inst_size=inst_size,
             )
@@ -1563,113 +1619,63 @@ class PerThreadFetchCL(Component):
             insts_fetched += 1
             s._pending_resp.pt_activity = True
 
-            # Fetch pre-decode reconciliation (Spec Section 3.4)
-            # Control miss: the FT was predicted TAKEN but the instruction
-            # carrying that prediction is not a control instruction at all.
+            # ADR-0052 D16/OWNERSHIP: the control-miss site that used to sit here
+            # (`inst.fd_inst_pred_taken and not inst.fd_inst_is_branch` -> a Fetch -> BAC
+            # resteer, a stage retirement, a discarded ledger and a cursor re-arm) is
+            # DELETED, and Decode's Case 1 is its sole owner: it already makes exactly
+            # this comparison and resolves it as `_initiate_decode_squash(...,
+            # is_branch_mispredict=False)`.  Two owners of one repair is how the front end
+            # got two different answers to the same predecode fact; the Fetch half had no
+            # causing instruction to anchor its resteer on beyond the DynInst this cycle
+            # had already emitted, and it discarded the younger targets BAC was building.
+            # THE COST: the early repair this site provided for free is now paid by a
+            # decode squash plus the younger work it discards.  It was NOT measurable
+            # on the workloads at the time the transfer was made (`fetch_resteer_to_bac`
+            # read 0 on all six programs and on the 204 `-p-` tests -- the counter, and
+            # the leg it counted, are both deleted now), so this ruling claims an
+            # ownership unified, not a cost saved and not a cost paid.  The general
+            # catcher is the continuity check
+            # (`decode_continuity_squashes`), which is unchanged and want-0.
             #
-            # v2 delta §2.3: this trigger is a pre-decode fact about the
-            # EXIT instruction, not a function of the (deleted) block-end
-            # bit:
-            # "a predicted-taken FT whose exit is not a control
-            # instruction".  Only the exit instruction can carry
-            # fd_inst_pred_taken (delta §2.1 keeps the prediction
-            # exit-scoped), so gating on pred_taken + !is_branch is exactly
-            # that trigger and stays correct for interior members, which
-            # never inherit the FT-level prediction.
-            if inst.fd_inst_pred_taken and not inst.fd_inst_is_branch:
-                s._pending_resp.pt_bac_resteer_req_valid = True
-                s._pending_resp.pt_bac_resteer_req_pc = next_pc
-                # 2026-09-25 anchor law: this resteer HAS a causing
-                # instruction — the FT's exit, which carried a bogus
-                # taken prediction — so it names that instruction's row.
-                # `bb_idx` identifies the FT/BB, not a branch, so a
-                # non-control exit still owns a row (delta §2.1 keeps the
-                # prediction exit-scoped and §1.2 stamps every FT with the
-                # index the BPU returned).
-                s._pending_resp.pt_bac_resteer_req_bb_idx = inst.fd_inst_bb_idx
-                # ADR-0052 D13: nothing to pop -- the pair went when this stage was
-                # filled.  Consumption is stage motion only.
-                s._retire_stage()
-                # ADR-0052 D13 restated this site.  It used to stale every entry
-                # BEHIND the FIFO head and leave the head alone, because releasing the
-                # head was the pair pop's job and this path ran right after a release.
-                # Under fill-pop the head is no longer the abandoned target -- it is
-                # the NEXT one, and the abandoned target left the ledger when the stage
-                # was filled.  Discarding "after the head" therefore destroyed the
-                # successors and kept the stale entry, which can never be filled (the
-                # PC has passed its range) and so, under fill-pop, can never be freed:
-                # `memcpy` froze at pc=0x80002782 on exactly that head.
-                #
-                # The whole ledger is stale after a resteer: every entry in it names a
-                # target along the path just abandoned.  So this is the same act
-                # `do_squash` performs -- discard the ledger and re-arm the cursor by
-                # name (D9.2 rule (i)) -- and it is NOT a pop: the FTQ side of those
-                # targets dies with the resteer's own `ftq_squash`, and an outstanding
-                # transaction cannot be cancelled, so its entry drains on its response.
-                s._icache_buf_squash()
-                s._pending_peek_rearm_raise = True
-                # The resteer raised above becomes a squash, which is where the thread
-                # goes next; it needs no waiting state on the way there (D9.4).
-                break
-
-            # Plan-set 2026-08-27 (Grill decision FINAL — Bug A): uniform
-            # stop-and-jump at the FT end (main-path site).  When the fetched
-            # instruction IS the exit branch (current_pc == ftq_end_pc) and
-            # the FT ends at a branch (pred_target != 0), redirect the
-            # next-cycle PC to the predicted target (the next FT's start),
-            # pop the consumed FT head, and wait.  Applies to BOTH taken and
-            # not-taken exits.  Runs AFTER the pre-decode reconciliation
-            # control-miss check so mispredictions still resteer via the
-            # correction path; this only fixes the correctly-predicted
-            # redirect (fetch follows the FTQ).
-            if (
-                current_pc + inst_size == s._pending_ftq_end_pc
-                and s._pending_ftq_pred_target != 0
-            ):
-                s._pending_pc = s._pending_ftq_pred_target
-                s._pending_redirected = True
-                s._retire_stage()
-                break
-
             # Check predicted branch --- stop fetching after predicted taken
             # Spec reference: Section 2.4 Branch Prediction
             if s._pending_predicted_branch:
                 s._pending_predicted_branch = False
                 break
 
-            # Advance PC
-            current_pc = next_pc
-            byte_off += inst_size
+            # ADR-0052 D16: the walk ADVANCES THE POINTER.  There is no post-loop
+            # commitment of a local PC any more, so there is no `_pending_redirected`
+            # flag protecting a deliberate jump from a clobbering commit: the jump is gone
+            # with the address it jumped to.
+            s._pending_ptr += inst_size // s._cfg_granule_bytes
 
-        # Update PC and offset for next cycle
+        # ADR-0052 D16: the pointer is the state; the only thing left to do at the end of
+        # the walk is to say so about the target it has finished with.  This is the old
+        # post-loop `current_pc >= ftq_end_pc` retire, restated as the pointer having
+        # passed the terminal the producer stated (or having left the assembled stage, the
+        # window-edge case the deleted pass-over arm used to raise `C` for).  It is
+        # reached only after at least one emission, because only an emission advances.
         if insts_fetched > 0:
-            # Plan-set 2026-08-27 (Bug B): guard the post-loop commit.  The
-            # normal linear-stop commit records the next-unfetched PC after a
-            # multi-instruction scan; it must NOT clobber the deliberate
-            # stop-and-jump's _pending_pc = pred_target (the _redirected
-            # flag is set by the stop-and-jump sites).
-            if not s._pending_redirected:
-                s._pending_pc = current_pc
-            s._pending_fetch_offset = byte_off
-
-            # Pop FTQ entry if we've consumed it (Section 2.1)
-            # Frozen scheme (2026-09-10): end_pc exclusive -> `>=`.
-            # Consumed the whole target: retire the stage.  Its pair left the queue
-            # and the buffer when the stage was FILLED (D13), so there is no pop
-            # here and no wait state to enter; next cycle's `_ensure_ab0` takes the
-            # ledger head, which `_AB1` has been viewing all along.
-            if current_pc >= s._pending_ftq_end_pc:
+            if (
+                s._pending_ptr // s._cfg_window_granules != _AB0
+                or s._pending_ptr > s._pending_stamp_term_slot
+            ):
+                # Consumed the whole target: retire the stage.  Its pair left the queue
+                # and the buffer when the stage was FILLED (D13), so there is no pop
+                # here and no wait state to enter; next cycle's `_service_stages` takes
+                # the ledger head, which `_AB1` has been viewing all along.
                 s._retire_stage()
 
         s._pending_resp.pt_new_num_inst = insts_fetched
 
         # Clear per-cycle temporaries
-        s._pending_ftq_is_branch = False
-        s._pending_ftq_predicted_taken = False
-        s._pending_ftq_pred_target = 0
-        s._pending_ftq_window_base = 0
-        s._pending_ftq_slots_valid = 0
-        s._pending_ftq_start_pc = 0
+        s._pending_stamp_is_branch = False
+        s._pending_stamp_term_kind = int(TermKind.NO_TERMINAL)
+        s._pending_stamp_pred_target = 0
+        s._pending_stamp_term_slot = -1
+        s._pending_stamp_window_base = 0
+        s._pending_stamp_slots_valid = 0
+        s._pending_stamp_start_pc = 0
 
     # ==================================================================
     # FT stamps (ADR-0052 D9) --- the FT a prefetch is made FOR
@@ -1694,15 +1700,28 @@ class PerThreadFetchCL(Component):
             slots_valid=tick_req.pt_ftq_peek_slots_valid,
             pred_target=tick_req.pt_ftq_peek_pred_target,
             is_branch=tick_req.pt_ftq_peek_is_branch,
-            branch_taken=tick_req.pt_ftq_peek_predicted_taken,
+            term_kind=tick_req.pt_ftq_peek_term_kind,
+            term_slot=tick_req.pt_ftq_peek_term_slot,
         )
 
     # ==================================================================
     # _ensure_ab0() / _service_stages() --- Section 2.2 (the stage laws)
     # ==================================================================
 
+    def _start_slot(s, ft):
+        """The granule a fetch target BEGINS on, inside its own window (D16).
+
+        A fetch target's `start_pc` need only be window-aligned by accident (a taken
+        exit lands wherever it lands), so the pointer cannot simply be seated at 0.
+        `window_base` is what the window-relative frame is keyed on: BAC aligns its own
+        request front down to the window with the same expression Fetch's
+        `_align_to_buffer` uses, so the stage's byte base and the stamp's window base are
+        ONE value — asserted wherever a stamp is seated against a stage.
+        """
+        return (ft.start_pc - ft.window_base) // s._cfg_granule_bytes
+
     def _ensure_ab0(s):
-        """Does the staged `_AB0` serve `_pending_pc`?  Pure predicate: no fill.
+        """Is there a staged `_AB0` the assembly may run on at all?  No range judge.
 
         Spec reference: Section 2.2 (the fetch unit is the fetch target's window since
         ADR-0052 D1).
@@ -1713,25 +1732,32 @@ class PerThreadFetchCL(Component):
         holds the walk's window IS the head view, and the queue was released the moment
         it was filled.
 
-        ADR-0052 D14 rule 3 took the rest: the settle/fill role is gone, because the
-        walk no longer fills anything and the fill is the only pop.  `_service_stages`
-        owns every slot transition, and this function only reads what is staged.  It
-        still owns the ONE piece of the old law that the assembly must decide for
-        itself: when the staged target is not the target the PC is in, that target is
-        ABANDONED (D14 rule 2, "the pass-over of a range the PC has left"), so the
-        flag is raised here and the cycle's fill is allowed to replace the slot.
+        ADR-0052 D14 rule 3 took the settle/fill role: the walk fills nothing and the
+        fill is the only pop, so `_service_stages` owns every slot transition and this
+        function only reads what is staged.
 
-        The target is accepted by its RANGE covering the PC (`start <= pc < end`),
-        not by the window matching `align(pc)`: a fetch target's `start_pc` need only
-        be window-aligned by accident (a taken exit lands wherever it lands), and
-        after a straddle the walk's PC is a successor's second granule, which can sit
-        in the next window while naming this target.
+        ADR-0052 D16 takes the rest.  The three-way test on
+        `start_pc <= _pending_pc < end_pc` -- accept, abandon forward, stall below --
+        is DELETED, because it made an address the judge of where the assembly sits.
+        The pointer is seated by the stage motion itself (`_load_stage_at` seats a fresh
+        `_AB0`, a shift translates a target the assembly has already entered), and the
+        walk stops at the terminal the producer STATED.  What is left here is the answer
+        to "is there anything to assemble": a valid, stamped `_AB0`, unsealed.  The
+        seating of an un-seated pointer on the first cycle the slot becomes valid is the
+        same law the fill applies, applied once more so a stage staged without a fill
+        (a fixture, a control-path clear) still seats.
+
+        ADR-0052 D17: the seal answers here too, and it is COUNTED
+        (`fetch_fault_seal_cycles`) for the same reason `pc_below_stage` was counted --
+        a stall with no filling act behind it is a permanent park, and a number is what
+        lets a gate tell a fault consequence from a deadlock.
 
         Returns:
-            True if `_AB0` is valid and names a target covering `_pending_pc`, in
-            which case the walk assembles it this cycle; False otherwise -- an empty
-            slot is a STALL (D14 rule 1: no bypass, no third state), and the caller
-            ends the cycle without writing a status.
+            True if `_AB0` is valid, stamped and unsealed, in which case the walk
+            assembles it this cycle; False otherwise -- an empty slot is a STALL (D14
+            rule 1: no bypass, no third state) and a sealed one is a STALL for the
+            squash to resolve, and either way the caller ends the cycle without writing
+            a status.
         """
         # Guard: pending interrupt (unless delayed_commit)
         # Spec reference: Section 2.11 Priority 3
@@ -1751,42 +1777,33 @@ class PerThreadFetchCL(Component):
             # A valid stage with no stamp cannot be produced by the machine (every
             # entry is allocated with one, ADR-0052 D9.1); treat it as no view.
             return False
-        if ft.start_pc <= s._pending_pc < ft.end_pc:
-            s._latch_stage_stamp()
-            s._pending_fetch_offset = (
-                s._pending_pc - s._pending_fetch_buf_pc[_AB0]
-            )
-            return True
 
-        # A pass-over FORWARD out of the range is D14 rule 2's abandonment: the PC has
-        # left this target behind it, so no byte of it will ever be assembled and --
-        # since the claim left the queue at the fill -- only a fill can move it on.
-        # A PC BELOW `start_pc` has not left the range, it has not reached it: the
-        # cycle simply stalls (rule 1: "end the cycle, write no status"), the slot
-        # keeps its target and pops nothing, exactly as D13's lower-bound arm did.
-        if s._pending_pc >= ft.end_pc:
-            s._mark_stage_used(_AB0)
-        else:
-            s._pending_perf_pc_below_stage += 1
-            # D14 rule 2's other half: the PC has NOT reached this target.  The slot
-            # keeps `V` and no fill can fire while both slots are `V`-and-unused, so
-            # this arm is where a permanent starvation is created.  Printed, not
-            # inferred (ANALYZER probe).
-            _b1 = s._pending_fetch_buf_ft[_AB1]
-        return False
+        # ADR-0052 D17: a synchronous fetch fault sealed the thread.  No act of the
+        # assembly may seat or move the pointer past this point in the cycle; only the
+        # squash the trap provokes un-seats it.
+        if s._pending_assembly_sealed:
+            s._pending_perf_fetch_fault_seal += 1
+            return False
+
+        if s._pending_ptr < 0:
+            # ADR-0052 D16: un-seated means the walk stands on nothing, so it stands on
+            # the staged target's own first granule.
+            s._pending_ptr = s._start_slot(ft)
+
+        s._latch_stage_stamp()
+        return True
 
     def _mark_stage_used(s, stage):
         """D14 rule 1/2: THIS cycle's assembly finished with `stage`'s target.
 
-        The only legal ways that happen are the normal end of a target (`pc >=
-        end_pc`), the stop-and-jump at a taken exit, the control-miss resteer, a
-        pass-over of a range the PC has left, a fault DynInst retired from the slot,
-        and the straddle completing a look-ahead's target.  `C` is combinational --
-        it is raised here, read by `_service_stages` in the same cycle and cleared at
-        the top of every tick -- so a slot abandoned without it would stay `V`, the
-        fill conditions would then refuse a fresh `_AB0`, and the target's claim
-        (already popped at its fill) could never be re-formed: recovery would depend
-        on a squash arriving.
+        The only legal ways that happen are the walk reaching the target's stated
+        terminal, the pointer passing out of the assembled stage (the window edge), a
+        fault DynInst retired from the slot, and the straddle completing a look-ahead's
+        target.  `C` is combinational -- it is raised here, read by `_service_stages` in
+        the same cycle and cleared at the top of every tick -- so a slot abandoned
+        without it would stay `V`, the fill conditions would then refuse a fresh `_AB0`,
+        and the target's claim (already popped at its fill) could never be re-formed:
+        recovery would depend on a squash arriving.
         """
         s._pending_ab_used[stage] = True
 
@@ -1819,14 +1836,15 @@ class PerThreadFetchCL(Component):
         after the fact.
         """
         ft = s._pending_fetch_buf_ft[_AB0]
-        s._pending_ftq_start_pc = ft.start_pc
-        s._pending_ftq_end_pc = ft.end_pc
-        s._pending_ftq_bb_idx = ft.bb_idx
-        s._pending_ftq_window_base = ft.window_base
-        s._pending_ftq_slots_valid = ft.slots_valid
-        s._pending_ftq_pred_target = ft.pred_target
-        s._pending_ftq_is_branch = ft.is_branch
-        s._pending_ftq_predicted_taken = ft.branch_taken
+        s._pending_stamp_start_pc = ft.start_pc
+        s._pending_stamp_end_pc = ft.end_pc
+        s._pending_stamp_bb_idx = ft.bb_idx
+        s._pending_stamp_window_base = ft.window_base
+        s._pending_stamp_slots_valid = ft.slots_valid
+        s._pending_stamp_pred_target = ft.pred_target
+        s._pending_stamp_is_branch = ft.is_branch
+        s._pending_stamp_term_kind = ft.term_kind
+        s._pending_stamp_term_slot = ft.term_slot
 
 
     def _stage_ftq_kwargs(s, stage):
@@ -1840,21 +1858,29 @@ class PerThreadFetchCL(Component):
         ft = s._pending_fetch_buf_ft[stage]
         if ft is None:
             return {
-                "ftq_is_branch": False,
-                "ftq_predicted_taken": False,
-                "ftq_pred_target": 0,
-                "ftq_bb_idx": None,
-                "ftq_end_pc": 0,
-                "ftq_window_base": 0,
-                "ftq_slots_valid": 0,
+                "stamp_is_branch": False,
+                "stamp_term_kind": int(TermKind.NO_TERMINAL),
+                "stamp_term_slot": -1,
+                "stamp_pred_target": 0,
+                "stamp_bb_idx": None,
+                "stamp_window_base": 0,
+                "stamp_slots_valid": 0,
             }
+        # ADR-0052 D16: the deferred-fault DynInst carries NO terminal-ness.  Before
+        # this step it could not have any either: `ftq_end_pc` was never passed here,
+        # so `is_exit` was False and `pred_taken` therefore False whatever
+        # `branch_taken` said.  A fault is a trap, not a redirect, and the
+        # {pred_taken, pred_pc} pair it must not invent is the pair the
+        # prediction-record law forbids -- stating that with an inert kind/slot is the
+        # same law, no longer an accident of a missing argument.
         return {
-            "ftq_is_branch": ft.is_branch,
-            "ftq_predicted_taken": ft.branch_taken,
-            "ftq_pred_target": ft.pred_target,
-            "ftq_bb_idx": ft.bb_idx,
-            "ftq_window_base": ft.window_base,
-            "ftq_slots_valid": ft.slots_valid,
+            "stamp_is_branch": ft.is_branch,
+            "stamp_term_kind": int(TermKind.NO_TERMINAL),
+            "stamp_term_slot": -1,
+            "stamp_pred_target": ft.pred_target,
+            "stamp_bb_idx": ft.bb_idx,
+            "stamp_window_base": ft.window_base,
+            "stamp_slots_valid": ft.slots_valid,
         }
 
 
@@ -1917,6 +1943,21 @@ class PerThreadFetchCL(Component):
             # The look-ahead's pair went when it was filled into `_AB1`, so moving it
             # into `_AB0` pops nothing.
             s._copy_stage(_AB1, _AB0)
+            # ADR-0052 D16, the seating law's second half: a shift of the pointer's
+            # stage translates the position by ONE stage and nothing else -- but only if
+            # the assembly had already ENTERED `_AB1`, which is exactly the straddle
+            # handover (the successor's first granule was consumed as the straddle's
+            # tail, and the granule index is window-relative, so it survives the move).
+            # Otherwise the shifted target is FRESH content for the assembly: `_AB0`'s
+            # identity changed, so the pointer seats on its own first granule.  Plain
+            # `ptr -= granules` would be wrong in general: the ordinary case has the
+            # pointer in the low half, where subtracting gives a negative.
+            if s._pending_ptr >= s._cfg_window_granules:
+                s._pending_ptr -= s._cfg_window_granules
+            elif s._pending_ptr >= 0:
+                s._pending_ptr = s._start_slot(
+                    s._pending_fetch_buf_ft[_AB0]
+                )
             landed0 = True
         if fill_ab0:
             landed0 = s._load_stage_at(_AB0)
@@ -2022,10 +2063,10 @@ class PerThreadFetchCL(Component):
             # ADR0018 / Spike parity (Spike translates each insn parcel): the
             # faulting address is the REQUESTED line's VA (e.g. the straddle
             # tail 0x5000), NOT the fetch PC — the trap handler must map THE
-            # page containing this line.  Fall back to _pending_pc only when
+            # page containing this line.  Fall back to the assembly position only when
             # the entry has no vaddr (defensive).
             _fault_addr = (
-                s._pending_next_icache_buf_vaddr[idx] or s._pending_pc
+                s._pending_next_icache_buf_vaddr[idx] or s.get_pc()
             )
 
         if resp_fault != 0:
@@ -2153,8 +2194,13 @@ class PerThreadFetchCL(Component):
             FetchStatus.TrapPending,
         ):
             return
-        if s._pending_resteering:
-            return
+        # ADR-0052 D16 (#116): the `_pending_resteering` veto that used to sit here
+        # is deleted with the flag.  Its only producer was Fetch's control-miss site,
+        # and that site is gone -- Decode owns the correction now -- so nothing could
+        # set the flag and the veto could only ever read false.  A veto that cannot
+        # fire is not a safeguard; it is a claim about a protocol that no longer
+        # exists, and the reader it misleads is the next one who assumes the port
+        # whose ack it waited for is still there.
         if s._pending_resp.pt_icache_req_valid:
             return
 
@@ -2196,13 +2242,13 @@ class PerThreadFetchCL(Component):
         next_pc,
         fault=None,
         fault_addr=0,
-        ftq_is_branch=False,
-        ftq_predicted_taken=False,
-        ftq_pred_target=0,
-        ftq_bb_idx=None,
-        ftq_end_pc=0,
-        ftq_window_base=None,
-        ftq_slots_valid=None,
+        stamp_is_branch=False,
+        stamp_term_kind=int(TermKind.NO_TERMINAL),
+        stamp_term_slot=-1,
+        stamp_pred_target=0,
+        stamp_bb_idx=None,
+        stamp_window_base=None,
+        stamp_slots_valid=None,
         machInst=None,
         inst_size=4,
     ):
@@ -2218,40 +2264,38 @@ class PerThreadFetchCL(Component):
             fault: Fault code (0 if no fault).
             fault_addr: DECISION 1 — faulting VA for a fetch translation
                 fault (mcause 12) so mtval is no longer 0 (F3).
-            ftq_is_branch: FTQ head's is_branch flag (for BTB miss detection).
-            ftq_predicted_taken: FTQ head's branch_taken flag.
-            ftq_pred_target: BPU predicted target for the FTQ entry
+            stamp_is_branch: the fetch target's "a BTB record was hit in this
+                window" flag (for BTB miss detection). NOT terminal-ness.
+            stamp_term_kind / stamp_term_slot: ADR-0052 D16, the target's terminal as
+                its producer stated it -- a TermKind and the absolute window slot
+                of the target's last granule. Assembly consumes them; it derives
+                nothing from an address. `term_slot = -1` = no FT boundary in view,
+                which is what a deferred-fault DynInst carries.
+            stamp_pred_target: BPU predicted target for the FTQ entry
                 (branch target if predicted taken, PC+4 if not-taken,
                 0 if no branch). Used as fd_inst_pred_pc.
-            ftq_bb_idx: FTQ head entry's bb_idx (the basic-block anchor).
+            stamp_bb_idx: FTQ head entry's bb_idx (the basic-block anchor).
                 v2 delta §1.2: EVERY FT carries the index the BPU returned
                 for it — the v1 inheritance machinery is deleted — so a
                 branch-less FT's index is the OPEN BB's row, and a BB's FTs
                 deliberately share one bb_idx. Carried as fd_inst_bb_idx.
-            ftq_window_base: FTQ head entry's window_base. With
-                ftq_slots_valid it yields the per-instruction v2 facts
+            stamp_window_base: FTQ head entry's window_base. With
+                stamp_slots_valid it yields the per-instruction v2 facts
                 (delta §2.1): `slot = (key - window_base) >> 1`, the ABSOLUTE
                 window slot of the instruction's LAST-2-BYTE KEY, and
                 `is_member`. None = take the per-cycle latched value
-                (_pending_ftq_window_base).
-            ftq_slots_valid: FTQ head entry's 16-bit absolute member
+                (_pending_stamp_window_base).
+            stamp_slots_valid: FTQ head entry's 16-bit absolute member
                 bitmap, bit-for-bit the BPU row's ft_bitmap. None = take
                 the per-cycle latched value.
-            ftq_end_pc: FTQ head entry's end_pc. The FT's predicted-taken /
-                predicted-target apply ONLY to the EXIT instruction at
-                end_pc (the branch the prediction is about).  Non-exit
-                instructions (including non-branch instructions in a branch
-                FT) must NOT inherit the FT's prediction — otherwise a
-                non-branch instruction in a branch FT is wrongly marked
-                predicted-taken → Decode Case-1 control-miss on every
-                iteration (bpred arc 2026-08-16).
+            (There is deliberately no `ftq_end_pc` argument: exit-ness is the
+                `term_slot` comparison below, and an address must not become a
+                second way of stating the same boundary.)
             machInst: Raw 32-bit instruction encoding from fetch buffer.
 
         Returns:
             The created DynInstFetchDecode.
         """
-        if pc in (0x80001040, 0x80001050, 0x80001054, 0x80001058):
-            _f0 = s._pending_fetch_buf_ft[_AB0]
         # Pre-decode with pyisa when machInst is available
         is_branch = False
         is_call = False
@@ -2325,50 +2369,49 @@ class PerThreadFetchCL(Component):
         # §2.1).
         # `is_member` is the slots_valid bit at that slot: this instruction
         # starts a BTB-resident member of the combined FT.
-        if ftq_window_base is None:
-            ftq_window_base = s._pending_ftq_window_base
-        if ftq_slots_valid is None:
-            ftq_slots_valid = s._pending_ftq_slots_valid
-        slot = (key_from_bytes(pc, inst_size) - ftq_window_base) >> 1
-        is_member = bool((ftq_slots_valid >> slot) & 1) if slot >= 0 else False
+        if stamp_window_base is None:
+            stamp_window_base = s._pending_stamp_window_base
+        if stamp_slots_valid is None:
+            stamp_slots_valid = s._pending_stamp_slots_valid
+        slot = (key_from_bytes(pc, inst_size) - stamp_window_base) >> 1
+        is_member = bool((stamp_slots_valid >> slot) & 1) if slot >= 0 else False
 
-        # The FT's prediction applies ONLY to the exit instruction — the
-        # LAST instruction of this FT.
+        # ADR-0052 D16: the boundary is a POSITION the producer stated, never an
+        # address this stage compares against.  `slot` is already the absolute
+        # window slot of this instruction's last-2-byte key and `term_slot` is the
+        # slot of the target's last granule, so exit-ness is ONE comparison in the
+        # same frame the BTB record is keyed in.  `>=` is kept rather than `==` for
+        # the reason v2 delta §5.2 (F-29) gives: a terminal-less FT ends at the
+        # window edge, an address the instruction stream need not tile exactly, and
+        # under `==` such an FT would carry no prediction at all.
         #
-        # v2 delta §5.2 (F-29 ruling): the test is `>=`, not `==`.  For an
-        # FT WITH a terminal, end_pc = terminal + inst_size and the
-        # instructions are contiguous, so `>=` and `==` select the same
-        # instruction.  They differ only for a terminal-less FT, which BAC
-        # ends at the 32B-aligned window edge — an address the instruction
-        # stream need not tile exactly.  Under `==` such an FT would select
-        # NO instruction, so the FT-level prediction would have no carrier
-        # (delta §5.2, F-29).
-        is_exit = (ftq_end_pc != 0) and (pc + inst_size >= ftq_end_pc)
-        pred_taken = ftq_predicted_taken and is_exit
+        # The FT's prediction applies ONLY to the exit instruction — the LAST
+        # instruction of this FT.  Non-exit instructions (including non-branch
+        # instructions in a branch FT) must NOT inherit it, or a non-branch in a
+        # branch FT is marked predicted-taken → Decode Case-1 control-miss on every
+        # iteration (bpred arc 2026-08-16).
+        is_exit = stamp_term_slot >= 0 and slot >= stamp_term_slot
+        pred_taken = (stamp_term_kind == int(TermKind.TAKEN)) and is_exit
 
-        # PREDICTION-RECORD LAW (plan-set 2026-09-24 §"RESOLVED (2026-09-25
-        # grill) — P4 v-mode ghost record", ruling 3): `pred_taken` and
-        # `pred_pc` are ONE pair — the pair that steered fetch — and are
-        # written together.  A FTQ entry that says "taken" while carrying no
-        # target used to be substituted into `{pred_taken=True,
-        # pred_pc=pc+size}` here, which is a state fetch never acted on (the
-        # fetch-side resteer is already gated on `ftq_pred_target != 0`) and
-        # which Decode Case 2 could only resolve by resteering to the
-        # statically-decoded target — the `-v-` ghost's architectural resteer
-        # to the test's `fail:` label.  Such a prediction is now demoted to
-        # the sequential prediction it actually was, so the DynInst carries a
-        # pair the resolver can be compared against.
-        if pred_taken and ftq_pred_target == 0:
-            pred_taken = False
+        # PREDICTION-RECORD LAW (plan-set 2026-09-24 §"RESOLVED (2026-09-25 grill)
+        # — P4 v-mode ghost record", ruling 3): `{pred_taken, pred_pc}` is ONE
+        # pair, the pair that steered fetch, and it is written together.  The law
+        # used to be enforced HERE as well as at the producer — a re-check that
+        # demoted `taken with no target` before the DynInst was built.  ADR-0052
+        # D16 deletes this copy: BPU v2 §1.8 step 4b demotes the terminal before it
+        # publishes the triple (counted as `demote_no_target`), so an FT can carry
+        # no target-less "taken" to begin with, and `ftq_cl._make_ftq_entry` counts
+        # any entry that does (`ftq_term_taken_no_target`, want 0) as the witness
+        # that the guard here was a duplicate and not a safeguard.
 
         # MARK ① (the per-instruction block-end bit) is DELETED
         # 2026-09-22 with the block-end chain (plan-set remove-v1 step 3,
-        # Fix 6).  The mark was `is_exit ∧ ftq_is_branch` and existed for
+        # Fix 6).  The mark was `is_exit ∧ stamp_is_branch` and existed for
         # exactly one consumer: the ROB entry's block-end bit, which the
         # superseded ADR-0016 release discriminator read.  BPredUnit v2
         # §3.3's release rule keys on the `bb_idx` DISAGREEMENT alone, so
         # the bit -- and the `fd_inst`/`dr_inst`/`ri_inst` chain carrying
-        # it to the ROB -- is dead on the v2 path.  `ftq_is_branch` is NOT
+        # it to the ROB -- is dead on the v2 path.  `stamp_is_branch` is NOT
         # dead: it still rides the FTQ insert and `fd_inst_ftq_is_branch`;
         # only the mark computation and its propagation are gone.
 
@@ -2377,7 +2420,7 @@ class PerThreadFetchCL(Component):
         # pair: a predicted-taken exit branch carries the BPU target, anything
         # else carries the sequential fall-through.
         #
-        # The old `if ftq_pred_target != 0 else pc+4` substitution is REMOVED
+        # The old `if stamp_pred_target != 0 else pc+4` substitution is REMOVED
         # (plan-set 2026-09-24 §"RESOLVED (2026-09-25 grill)" ruling 3): it
         # kept `pred_taken=True` while inventing `pred_pc = pc+size`, i.e. it
         # manufactured a taken prediction with a fall-through target.  A
@@ -2385,7 +2428,7 @@ class PerThreadFetchCL(Component):
         # as well as at the producer (`bpred_unit_v2_cl.predict_ft` step 4), so
         # no DynInst can ever leave fetch carrying the contradiction.
         if pred_taken:
-            pred_pc = ftq_pred_target
+            pred_pc = stamp_pred_target
         else:
             pred_pc = next_pc
 
@@ -2393,7 +2436,7 @@ class PerThreadFetchCL(Component):
             fd_inst_seqnum=0,  # Assigned later by FetchCL
             fd_inst_tid=s._cfg_tid,
             fd_inst_pc=pc,
-            fd_inst_bb_idx=ftq_bb_idx,
+            fd_inst_bb_idx=stamp_bb_idx,
             # v2 delta §2.1: the per-instruction attach facts.  Interior
             # members get {bb_idx, is_member, slot}; the FT-level
             # pred_taken / pred_target stay exit-scoped (see above).
@@ -2409,7 +2452,7 @@ class PerThreadFetchCL(Component):
             fd_inst_can_issue=can_issue,
             fd_inst_pred_taken=pred_taken,
             fd_inst_is_branch=is_branch,
-            fd_inst_ftq_is_branch=ftq_is_branch,
+            fd_inst_ftq_is_branch=stamp_is_branch,
             fd_inst_is_call=is_call,
             fd_inst_is_return=is_return,
             fd_inst_is_uncond=is_uncond,
@@ -2491,11 +2534,11 @@ class PerThreadFetchCL(Component):
             next_pc=current_pc + inst_size,
             fault=s._pending_fetch_buf_fault[active],
             fault_addr=s._pending_fetch_buf_fault_addr[active],
-            ftq_is_branch=s._pending_ftq_is_branch,
-            ftq_predicted_taken=s._pending_ftq_predicted_taken,
-            ftq_pred_target=s._pending_ftq_pred_target,
-            ftq_bb_idx=s._pending_ftq_bb_idx,
-            ftq_end_pc=s._pending_ftq_end_pc,
+            stamp_is_branch=s._pending_stamp_is_branch,
+            stamp_term_kind=s._pending_stamp_term_kind,
+            stamp_term_slot=s._pending_stamp_term_slot,
+            stamp_pred_target=s._pending_stamp_pred_target,
+            stamp_bb_idx=s._pending_stamp_bb_idx,
             inst_size=inst_size,
         )
         # Pre-ADR0018 semantics: a faulted line is never kept in the fetch
@@ -2683,6 +2726,22 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_ft[stage] = ft
         s._pending_fetch_buf_valid[stage] = True
 
+        # ADR-0052 D16, THE SEATING LAW'S FIRST HALF: a fill of `_AB0` seats the pointer
+        # at the staged target's own first granule.  This is the ONE place the position is
+        # computed from a stamp, once per stage motion.  A fill of `_AB1` does NOT touch
+        # the pointer: `_AB1` is a look-ahead and the assembly has not entered it.
+        # The equality below is the invariant the whole frame rests on: the stage's byte
+        # base and the stamp's window base are one value, because BAC's `window_base` is
+        # `start_pc & ~(FT_SIZE-1)` and Fetch's `_align_to_buffer` is the same expression.
+        if stage == _AB0:
+            assert s._pending_fetch_buf_pc[stage] == ft.window_base, (
+                f"D16: `_AB0` is staged with byte base "
+                f"{s._pending_fetch_buf_pc[stage]:#x} but its stamp names window "
+                f"{ft.window_base:#x} (target {ft.start_pc:#x}->{ft.end_pc:#x}) — "
+                "the pointer's frame is not the stage's frame"
+            )
+            s._pending_ptr = s._start_slot(ft)
+
         # THE PAIR POP, for either stage.  Copy first, free second: `_release_head`
         # returns the entry to the free list, which clears its stamp and its bytes.
         s._release_head()
@@ -2715,11 +2774,13 @@ class PerThreadFetchCL(Component):
         Returns:
             True when the instruction was emitted and the predecessor released.
         """
-        key = current_pc + 2
+        key = current_pc + s._cfg_granule_bytes
         ab1 = s._pending_fetch_buf_ft[_AB1]
-        _a0 = s._pending_fetch_buf_ft[_AB0]
-        ab0fmt = "None" if _a0 is None else f"{_a0.start_pc:#x}->{_a0.end_pc:#x}"
-        _h = s._pending_next_icache_buf_head
+        # ADR-0052 D16: the agreement test stays, but it names a POSITION.  The tail is
+        # the granule `_AB1`'s window answers with at offset 0 (the bytes below are read
+        # from there), so the successor's stamp must name the target whose FIRST granule
+        # is the key.  Both halves of the old test say that: the stamp's `start_pc` is
+        # that first granule, and the stage's byte base is the frame it is numbered in.
         if (
             not s._pending_fetch_buf_valid[_AB1]
             or ab1 is None
@@ -2728,18 +2789,11 @@ class PerThreadFetchCL(Component):
         ):
             s._pending_perf_straddle_waited += 1
             return False
-        # D13-ANALYZER DIAGNOSTIC (env-gated, read-only): the successor's target
-        # is spent by THIS emission when its whole range is the one granule the
-        # straddle consumed, i.e. `next_pc == ab1.end_pc`.  Then the walk's PC
-        # lands on the successor's exclusive end and the successor's ledger claim
-        # can never be `_AB0`-filled (the fill test is `start <= pc < end`), and
-        # under fill-pop only an `_AB0` fill frees.  Also say whether the
-        # successor's own terminal prediction (pred_target) would have steered.
         s._pending_perf_straddle_emitted += 1
         mach_inst = (low_half & 0xFFFF) | (
             (s._pending_fetch_buf[_AB1] & 0xFFFF) << 16
         )
-        next_pc = current_pc + 4
+        next_pc = current_pc + s._cfg_inst_size
         # Window-keyed faults (#87, ADR-0018 restated): the instruction crosses INTO the
         # successor's window, so a translation fault on that window is THIS instruction's
         # fault — the same rule the deleted line-straddle merge carried.
@@ -2751,39 +2805,36 @@ class PerThreadFetchCL(Component):
             fault_addr=(
                 s._pending_fetch_buf_fault_addr[_AB1] if _fault else 0
             ),
-            ftq_is_branch=ab1.is_branch,
-            ftq_predicted_taken=ab1.branch_taken,
-            ftq_pred_target=ab1.pred_target,
-            ftq_bb_idx=ab1.bb_idx,
-            ftq_end_pc=ab1.end_pc,
-            ftq_window_base=ab1.window_base,
-            ftq_slots_valid=ab1.slots_valid,
+            stamp_is_branch=ab1.is_branch,
+            stamp_term_kind=ab1.term_kind,
+            stamp_term_slot=ab1.term_slot,
+            stamp_pred_target=ab1.pred_target,
+            stamp_bb_idx=ab1.bb_idx,
+            stamp_window_base=ab1.window_base,
+            stamp_slots_valid=ab1.slots_valid,
             machInst=mach_inst,
             inst_size=4,
         )
-        # ADR-0052 D14 rule 4: THE PER-THREAD ASSEMBLY PC IS THE ARBITER.  The
-        # instruction just emitted may have spent the whole of the look-ahead's
-        # target -- `memcpy`'s loop back-edge is exactly that, a 4-byte branch at
-        # 0x8000277e whose last-2-byte key 0x80002780 makes the successor the ONE
-        # granule [0x80002780, 0x80002782), which the straddle consumes as a tail.
-        # When it does, the straddle takes that target's OWN terminal: a taken exit
-        # jumps to its predicted target, otherwise the PC goes to its `end_pc`.  That
-        # is the stop-and-jump the ordinary walk has at its own FT end and which the
-        # straddle used to bypass by owning the PC as `start + 2 == succ.end_pc` --
-        # after which no PC could ever fall inside that range again, the claim taken
-        # at the look-ahead's fill became immortal, and the queue filled with re-forms
-        # until BAC stalled.
-        completed_lookahead = next_pc >= ab1.end_pc
-        if completed_lookahead:
-            if ab1.branch_taken and ab1.pred_target != 0:
-                s._pending_pc = ab1.pred_target
-            else:
-                s._pending_pc = ab1.end_pc
-        else:
-            # The look-ahead has granules left; the walk resumes at its second (the
-            # first was this instruction's tail) and the slot keeps its target.
-            s._pending_pc = next_pc
-        s._pending_redirected = True
+        # ADR-0052 D16: THE POINTER SEATS IN `_AB1` AT ITS SECOND GRANULE.  The
+        # instruction just emitted spent the look-ahead's first granule as its tail, so
+        # the assembly has ENTERED `_AB1` — which is precisely the case the shift
+        # translates by one stage instead of re-seating.  There is no jump to a target
+        # any more: the old law owned the PC as the look-ahead's `pred_target` or
+        # `end_pc` when the emission spent its whole target, and that jump was the same
+        # stop-and-jump the ordinary walk has at its own FT end.  Under D16 the spent
+        # look-ahead needs no position: its terminal is stated by `term_slot`, the slot is
+        # USED below, `_AB1` cannot be shifted (it is used too), so the cycle's FILL of
+        # `_AB0` re-seats the pointer on the next presented target — and the next target
+        # in the queue IS the predicted path, because BAC moved its own front when it
+        # predicted taken.
+        s._pending_ptr = s._cfg_window_granules + 1
+        # `memcpy`'s loop back-edge is the case this marks: a 4-byte branch at
+        # 0x8000277e whose last-2-byte key 0x80002780 makes the successor the ONE granule
+        # [0x80002780, 0x80002782).  Positionally, "the emission spent the whole
+        # look-ahead" is `term_slot == 0` — the successor's stated last granule IS the
+        # first one — which is the same fact `next_pc >= ab1.end_pc` used to state as an
+        # address, and it is the fact that makes `_AB1` finished-with in this cycle.
+        completed_lookahead = ab1.term_slot == 0
         # ADR-0052 D13/D14: the predecessor's pair went when `_AB0` was FILLED, so
         # emitting the straddle finishes with that slot and nothing else.  When the
         # emission spent the look-ahead's target too, `_AB1` is finished with in this
@@ -2898,10 +2949,27 @@ class PerThreadFetchCL(Component):
         return s._pending_status
 
     def get_pc(s):
-        return s._pending_pc
+        """ADR-0052 D16: the assembly position's ADDRESS, computed from the pointer.
+
+        There is no stored PC to report: `addr(stage, granule) = stage byte base + 2 *
+        granule` is a DESCRIPTION of where the assembly sits, and an un-seated pointer
+        (a reset, a squash) describes nothing, so it reports 0.
+        """
+        if s._pending_ptr < 0:
+            return 0
+        granule = s._pending_ptr % s._cfg_window_granules
+        stage = s._pending_ptr // s._cfg_window_granules
+        return (
+            s._pending_fetch_buf_pc[stage] + s._cfg_granule_bytes * granule
+        )
 
     def get_fetch_offset(s):
-        return s._pending_fetch_offset
+        """ADR-0052 D16: the byte offset inside the assembled stage, from the pointer."""
+        if s._pending_ptr < 0:
+            return 0
+        return (
+            s._pending_ptr % s._cfg_window_granules
+        ) * s._cfg_granule_bytes
 
     def get_fetch_buffer_valid(s):
         return s._pending_fetch_buf_valid[_AB0]
@@ -2933,9 +3001,12 @@ class PerThreadFetchCL(Component):
         """I-cache requests raised -- the foundation law's other side."""
         return s._state_perf_icache_requests
 
-    def get_pc_below_stage(s):
-        """Cycles the assembly PC sat below `_AB0`'s target: D14's act-less row."""
-        return s._state_perf_pc_below_stage
+    def get_fetch_fault_seal_cycles(s):
+        """Cycles a valid, stamped `_AB0` went unassembled because a fetch fault sealed
+        the thread (ADR-0052 D17).  NOT want-0: it is the seal doing the work D14's
+        address arm did by accident, so it should read about what `pc_below_stage`
+        used to."""
+        return s._state_perf_fetch_fault_seal
 
     def get_ledger_live(s):
         """Entries claimed and neither staged nor destroyed: the chain length."""
@@ -2984,9 +3055,6 @@ class PerThreadFetchCL(Component):
 
     def get_fault_pending_data(s):
         return s._pending_fault_pending_data
-
-    def get_resteering(s):
-        return s._pending_resteering
 
     def get_predicted_branch(s):
         return s._pending_predicted_branch
@@ -3096,8 +3164,10 @@ class PerThreadFetchCL(Component):
         Writes to _next_*; @update_ff commits to _*.
         """
         s._pending_status = FetchStatus.Idle
-        s._pending_pc = s._cfg_initial_pc
-        s._pending_fetch_offset = 0
+        # ADR-0052 D16/D17: a reset is the other act that un-seats the pointer and drops
+        # the seal — the SAME literals the construct initialisers and the reset arm use.
+        s._pending_ptr = -1
+        s._pending_assembly_sealed = False
         s._pending_fetch_buf = [0, 0]
         s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_valid = [False, False]
@@ -3108,7 +3178,6 @@ class PerThreadFetchCL(Component):
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
         s._pending_fault_pending_data_addr = 0
-        s._pending_resteering = False
         s._pending_predicted_branch = False
 
         # Reset fetch queue ring buffer
@@ -3148,6 +3217,11 @@ class PerThreadFetchCL(Component):
 
         Spec reference: Section 5.4 Per-Thread State Reset.
         Resets both assemble stages and the I-cache linked buffer.
+        ADR-0052 D16: the assembly POINTER is not part of this partial reset, exactly as
+        the assembly PC was not: only `do_squash` and the reset un-seat it, and the next
+        fill re-seats it on the target it stages.  What this does drop is the old
+        `_pending_fetch_offset` clear — the offset is no longer state, it is a view of the
+        pointer against the stage the pointer names.
         Writes to _next_*; @update_ff commits to _*.
         """
         s._pending_fetch_buf_pc = [0, 0]
@@ -3155,7 +3229,6 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_ft = [None, None]
         s._pending_fetch_buf_fault = [0, 0]
         s._pending_fetch_buf_fault_addr = [0, 0]
-        s._pending_fetch_offset = 0
         s._pending_fetch_buf = [0, 0]
 
         # Reset I-cache linked buffer

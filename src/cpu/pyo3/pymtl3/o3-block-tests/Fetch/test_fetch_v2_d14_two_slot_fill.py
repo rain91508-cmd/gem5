@@ -1,24 +1,32 @@
 """ADR-0052 D14 — the two-slot assembly protocol, and the fill is the ONLY pop.
 
-Five laws, all of them `PerThreadFetchCL`'s:
+Five laws, all of them `PerThreadFetchCL`'s, restated for what D15/D16/D17 turned
+them into (the wording in brackets is what this file said when D14 was new):
 
 1. **A slot's stored state is only `E` or `V`.** `C` is not a state: it is the
    combinational flag `_pending_ab_used`, "this valid slot's target was finished with
    by the assembly in THIS cycle", cleared every tick and consumed by `_service_stages`
    in the same cycle.  The edge turns `V and C` with nothing landing into `E`, and an
    `E` slot holds no valid information: its bytes, window, stamp and fault are cleared.
-2. **`C` includes abandonment, not only emission** — the forward pass-over of a range
-   the PC has left, the stop-and-jump, the control-miss resteer, a retired fault, and
-   the straddle that completes the look-ahead's target.  Only `do_squash` forces `E`.
+2. **`C` includes abandonment, not only emission** — the pointer walking off the
+   assembled stage, a target whose stated terminal the walk reached, a retired fault,
+   and the straddle that completes the look-ahead's target.  Only `do_squash` forces
+   `E`.  [This list used to name the stop-and-jump and the control-miss resteer; D16
+   deleted both, because assembly neither jumps to a target nor corrects a prediction.]
 3. **At most one fill per cycle, and the fill is the only pop**, computed on the
    cycle-entry slot states and this cycle's `C` flags in `_service_stages`, which runs
-   at the END of `tick()` unconditionally.  The walk fills nothing and pops nothing.
-4. **The per-thread assembly PC is the arbiter**, so the straddle that spends a
-   look-ahead's whole target applies *that target's own terminal* — the stop-and-jump
-   `memcpy`'s one-granule successor never got, and whose immortal claim froze it.
-5. **Isolation**: the ledger answers only "has the queue's target been claimed", and
-   the coverage test has no stage clause; a staged target's claim is gone by
-   construction.
+   once per tick, unconditionally, after the walk.  The walk fills nothing and pops
+   nothing.  [It said "at the END of `tick()`"; D15 made the order against the
+   requester not a law, because coverage is no longer a ledger lookup.]
+4. **The per-thread assembly POINTER is the arbiter** [D14 said PC], so the straddle
+   that spends a look-ahead's whole target applies *that target's own terminal* — the
+   stop-and-jump `memcpy`'s one-granule successor never got, and whose immortal claim
+   froze it.  A terminal is now stated data (`term_kind`/`term_slot`, D16 step 1), not
+   something the walk re-derives from `end_pc`.
+5. **Isolation**: the ledger answers no coverage question at all [D14: "coverage is a
+   ledger-name test with no stage clause"].  D15 deleted the lookup: a seated cursor IS
+   an unconsumed presentation, and the fill removes the claim, so a staged target
+   cannot be re-asked and cannot be double-popped.
 
 The parametrised case table below is the ruling's own table.  Its rows 4 and 6 name
 the SAME entry state (`AB0` used, `AB1` valid-and-used) and prescribe opposite acts;
@@ -34,6 +42,7 @@ from conftest import (  # noqa: F401
 )
 
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
+from o3.interfaces.types import TermKind
 from o3.per_thread_fetch_cl import (
     FetchStatus,
     FetchTargetStamp,
@@ -56,6 +65,16 @@ def _align(pc):
     return pc & ~(W - 1)
 
 
+def _term_slot(end_pc, window_base):
+    """The producer's own position expression (ADR-0052 D16).
+
+    A fixture that stages a fetch target is playing BAC's part, so it states the
+    terminal's slot the way BAC does -- `(end_pc - window_base)/2 - 1` -- rather
+    than inventing a position the producer would never derive.
+    """
+    return -1 if not end_pc else (end_pc - window_base) // 2 - 1
+
+
 def _stamp(start, end, taken=False, target=0, row=1):
     return FetchTargetStamp(
         start_pc=start,
@@ -65,7 +84,10 @@ def _stamp(start, end, taken=False, target=0, row=1):
         slots_valid=0,
         pred_target=target,
         is_branch=taken,
-        branch_taken=taken,
+        term_kind=(
+            int(TermKind.TAKEN) if taken else int(TermKind.NO_TERMINAL)
+        ),
+        term_slot=_term_slot(end, _align(start)),
     )
 
 
@@ -75,13 +97,36 @@ def _pt():
 
 
 def _stage(pt, stage, start, end, data=_WIN_A, taken=False, target=0, row=1):
-    """Put a fetch target into a slot the way a fill would (no ledger side effect)."""
+    """Put a fetch target into a slot the way a fill would (no ledger side effect).
+
+    ADR-0052 D16: staging `_AB0` the way a FILL does also SEATS the pointer on the
+    target's own first granule (`start_slot`), because a fill of `_AB0` is what seats it.
+    Staging `_AB1` does not touch the pointer: `_AB1` is the look-ahead and the assembly
+    has not entered it.  `_seat()` overrides for a fixture that wants the walk to stand
+    mid-target.
+    """
     pt._pending_fetch_buf_valid[stage] = True
     pt._pending_fetch_buf_pc[stage] = _align(start)
     pt._pending_fetch_buf[stage] = data
     pt._pending_fetch_buf_fault[stage] = 0
     pt._pending_fetch_buf_fault_addr[stage] = 0
     pt._pending_fetch_buf_ft[stage] = _stamp(start, end, taken, target, row)
+    if stage == _AB0:
+        pt._pending_ptr = _start_slot(pt._pending_fetch_buf_ft[_AB0])
+
+
+def _start_slot(ft):
+    """ADR-0052 D16: the granule a target begins on, inside its own window."""
+    return (ft.start_pc - ft.window_base) // 2
+
+
+def _seat(pt, pc):
+    """Stand the assembly on the granule `pc` names of the stage it already holds."""
+    base = pt._pending_fetch_buf_pc[_AB0]
+    assert base and pc >= base
+    pt._pending_ptr = (pc - base) // pt._cfg_granule_bytes
+    assert pt._pending_ptr < pt._cfg_window_granules, "outside the staged window"
+    return pc
 
 
 def _empty(pt, stage):
@@ -260,7 +305,8 @@ class TestTheFillIsTheOnlyPop:
         _empty(pt, _AB0)
         _empty(pt, _AB1)
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1000
+        # D16: nothing is seated yet — `_AB0` is empty, and only a fill seats it.
+        assert pt._pending_ptr == -1
         _entry(pt, 0x1000, 0x1020)
         resp = pt.tick(make_per_thread_tick_req())
         assert resp.pt_new_num_inst == 0, (
@@ -282,7 +328,7 @@ class TestTheFillIsTheOnlyPop:
         _stage(pt, _AB0, 0x1000, pc + 4, data=_WIN_A)
         _empty(pt, _AB1)
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = pc
+        _seat(pt, pc)
         nxt = _entry(pt, pc + 4, pc + 0x14, data=_WIN_B)
         resp = pt.tick(make_per_thread_tick_req())
         assert resp.pt_new_num_inst > 0
@@ -303,7 +349,7 @@ class TestTheFillIsTheOnlyPop:
         _stage(pt, _AB0, 0x1000, pc + 4, data=_WIN_A)
         _empty(pt, _AB1)
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = pc
+        _seat(pt, pc)
         # No ledger entry at all: the fill cannot land, so `C` must free the slot.
         pt._pending_resp = PerThreadFetchTickResp()
         pt._fetch(make_per_thread_tick_req())
@@ -324,34 +370,49 @@ class TestTheFillIsTheOnlyPop:
 
 class TestCAbstraction:
     def test_the_forward_pass_over_of_a_range_marks_the_slot_used(self):
-        pt = _pt()
-        _stage(pt, _AB0, 0x1000, 0x1020)
-        _empty(pt, _AB1)
-        pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x1020  # `end_pc` is exclusive: the PC has LEFT the range
-        assert pt._ensure_ab0() is False
-        assert pt._pending_ab_used[_AB0] is True
+        """D14 rule 2 restated for ADR-0052 D16: the pass-over is POSITIONAL.
 
-    def test_a_pc_that_has_not_reached_the_range_stalls_without_abandoning(self):
-        """A PC below `start_pc` has not left the range; it stalls (rule 1: "end the
-        cycle, write no status") and the slot keeps its target and pops nothing.
-
-        The stall is also COUNTED (`pc_below_stage`), which is what lets the
-        composed-model pin `test_d14s_act_less_row_is_never_reached` require 0
-        instead of trusting that the arm is dead: this fixture is the proof the
-        instrument fires when the row is reached.
+        What used to be "the assembly address is at or past `end_pc`, so the staged
+        range has been left behind" is now "the pointer names a granule past the terminal
+        the producer stated": the target is finished with, the slot is USED, and nothing
+        is assembled out of it.  `end_pc` is not a comparison any more.
         """
         pt = _pt()
         _stage(pt, _AB0, 0x1000, 0x1020)
         _empty(pt, _AB1)
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = 0x0FF0
+        pt._pending_ptr = 16  # past `term_slot` == 15: the target is LEFT
+        assert pt._ensure_ab0() is True  # D16: no range judge here any more
+        resp = pt.tick(make_per_thread_tick_req())
+        assert resp.pt_new_num_inst == 0
+        assert pt.drain_fetch_queue(16) == [], "a passed target was still assembled"
+        assert pt._pending_ab_used[_AB0] is True
+
+    def test_a_sealed_assembly_stalls_without_abandoning(self):
+        """ADR-0052 D17 replaces the act-less row, and its counter with it.
+
+        The old pin was "an address BELOW `start_pc` has not left the range, so the
+        cycle stalls (rule 1: end the cycle, write no status), the slot keeps its target
+        and pops nothing" — a range accident, counted because a stall with no filling act
+        behind it is a permanent park.  D16 deletes the address the judgement was made
+        against; the same act-less row is now a LAW about a fault: a sealed thread has a
+        valid, stamped `_AB0` and assembles nothing.  The slot keeps `V`, pops nothing and
+        writes no status, and the stall is COUNTED (`fetch_fault_seal_cycles`) for exactly
+        the reason the old one was: this fixture is the proof the instrument fires when
+        the row is reached, which is what lets the composed-model pin tell a fault
+        consequence from a deadlock.
+        """
+        pt = _pt()
+        _stage(pt, _AB0, 0x1000, 0x1020)
+        _empty(pt, _AB1)
+        pt._pending_status = FetchStatus.Running
+        pt._pending_assembly_sealed = True
         assert pt._ensure_ab0() is False
         assert pt._pending_ab_used[_AB0] is False
         assert pt._pending_fetch_buf_valid[_AB0] is True
-        assert pt._pending_perf_pc_below_stage == 1, (
+        assert pt._pending_perf_fetch_fault_seal == 1, (
             "the act-less row was reached and not counted, so the ELF-level "
-            "requirement that it never happens is measuring nothing"
+            "requirement on the seal is measuring nothing"
         )
 
     def test_the_straddle_completing_the_look_ahead_marks_BOTH_slots_used(self):
@@ -370,31 +431,67 @@ class TestCAbstraction:
         _stage(pt, _AB1, succ_start, succ_end, data=_WIN_A)
         _entry(pt, succ_end, succ_end + 0x10, data=_WIN_B)
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = pc
+        _seat(pt, pc)
         pt._pending_ab_used = [False, False]
         return pt
 
 
-class TestRule4ThePcIsTheArbiter:
-    """The straddle applies the look-ahead target's OWN terminal."""
+class TestRule4ThePointerIsThePosition:
+    """ADR-0052 D16: the straddle SEATS THE POINTER in the look-ahead; it jumps nowhere.
 
-    def test_a_spent_look_ahead_jumps_to_its_end_pc(self):
+    D14 rule 4 read "the per-thread assembly PC is the arbiter" and made the straddle
+    that spends a look-ahead's whole target apply THAT target's own terminal (a taken
+    exit jumped to `pred_target`, anything else to `end_pc`).  D16 deletes the jump: a
+    fetch target's terminal says the target is finished, and the next target in the queue
+    IS the predicted path, because BAC moved its own front when it predicted taken.  Both
+    halves of the old pair therefore have one answer now, and it is a position: the
+    emission seats the assembly in `_AB1` at its second granule, a spent look-ahead is
+    marked USED so the same cycle cannot shift it, and the fill that follows re-seats the
+    pointer on the next presented target's own first granule.
+    """
+
+    def test_a_spent_look_ahead_seats_the_fill_not_a_jump(self):
         pt = self._pt_straddle(0x1020, 0x1022, taken=False)
         pt.tick(make_per_thread_tick_req())
-        assert pt._pending_pc == 0x1022, (
-            "the look-ahead's target was completed, so the PC must take that "
-            "target's own terminal, not `start + 2`"
+        # The successor [0x1020,0x1022) is one granule, spent by the straddle, so the
+        # cycle's act is a FILL of `_AB0` with the next target — and the fill seats.
+        assert pt._pending_ab_used[_AB1] is True
+        assert pt._pending_fetch_buf_ft[_AB0].start_pc == 0x1022, (
+            "the spent look-ahead must not survive the cycle as the assembled target"
         )
+        assert pt._pending_ptr == _start_slot(pt._pending_fetch_buf_ft[_AB0]), (
+            "the position came from the fill's seating law, not from a jump"
+        )
+        assert pt.get_pc() == 0x1022
 
-    def test_a_spent_look_ahead_jumps_to_its_predicted_target_when_taken(self):
+    def test_a_taken_spent_look_ahead_seats_the_same_way(self):
+        """The taken case: no `pred_target` write, and the same answer.
+
+        The old pin asserted the assembly address equalled `pred_target` (0x9000) — a
+        position chosen by branching on a prediction.  Under D16 the taken target is the
+        queue's next presented target, so the fill seats it and the pointer is that
+        target's own first granule.  The fixture's ledger names 0x1022 (not 0x9000) on
+        purpose: the assembly follows the QUEUE, never the prediction.
+        """
         pt = self._pt_straddle(0x1020, 0x1022, taken=True, target=0x9000)
         pt.tick(make_per_thread_tick_req())
-        assert pt._pending_pc == 0x9000
+        assert pt._pending_ab_used[_AB1] is True
+        assert pt._pending_ptr == _start_slot(pt._pending_fetch_buf_ft[_AB0])
+        assert pt.get_pc() == 0x1022, (
+            "the assembly jumped to a prediction instead of seating on the staged "
+            "target — there is no jump anywhere in D16"
+        )
 
     def test_a_look_ahead_with_granules_left_continues_at_its_second_granule(self):
         pt = self._pt_straddle(0x1020, 0x1040, taken=False)
         resp = pt.tick(make_per_thread_tick_req())
-        assert pt._pending_pc == 0x1022
+        # D16: the straddle seats in `_AB1` at granule 1 (its first was this
+        # instruction's tail); the cycle's SHIFT translates a pointer that had already
+        # entered `_AB1` by exactly one stage, and that is the whole handover.
+        assert pt._pending_ptr == 1, (
+            f"the shift did not translate the straddled position: ptr={pt._pending_ptr}"
+        )
+        assert pt.get_pc() == 0x1022
         assert pt._pending_ab_used[_AB1] is False, (
             "the look-ahead is not finished with: its slot stays V so the shift "
             "can make it `_AB0`"
@@ -422,7 +519,7 @@ class TestRule4ThePcIsTheArbiter:
         )
         _entry(pt, succ_end, succ_end + 0x10, data=_WIN_B)
         pt._pending_status = FetchStatus.Running
-        pt._pending_pc = pc
+        _seat(pt, pc)
         pt._pending_ab_used = [False, False]
         return pt
 
@@ -480,3 +577,245 @@ class TestOnlySquashForcesEmpty:
         assert pt._pending_fetch_buf == [0, 0]
         assert pt._pending_fetch_buf_pc == [0, 0]
         assert pt._pending_fetch_buf_ft == [None, None]
+
+
+class TestTheSeatingLaw:
+    """ADR-0052 D16: the assembly's position is a POINTER, and the stage motion that
+    changes `_AB0`'s identity is the only thing that seats or translates it.
+
+    The law has two halves and each needs its own witness, because each is the only
+    thing that keeps one specific error out of the machine:
+
+    * a FILL of `_AB0` seats at the staged target's own first granule
+      (`_start_slot`). Without it a target that begins mid-window — which is the
+      ordinary shape after a taken exit, since `start_pc` is window-aligned only by
+      accident — would be assembled from its window base, i.e. from bytes of a target
+      nobody claimed;
+    * a SHIFT `AB1 -> AB0` translates the pointer by one stage ONLY when the assembly
+      has already entered `_AB1` (the straddle handover), and otherwise re-seats it on
+      the moved target's first granule. Translating always would take a pointer that
+      never left `_AB0` and put it at a negative; re-seating always would walk back
+      over the look-ahead's first granule, which the straddle already spent as the
+      crossing instruction's tail — i.e. it would emit half an instruction twice.
+    """
+
+    def test_the_fill_seats_the_pointer_at_the_targets_own_first_granule(self):
+        pt = _pt()
+        _empty(pt, _AB0)
+        _empty(pt, _AB1)
+        pt._pending_status = FetchStatus.Running
+        assert pt._pending_ptr == -1, "an assembly with no stage seats on nothing"
+        # The queue's next presentation STARTS MID-WINDOW: [0x1008, 0x1020) inside the
+        # window whose base is 0x1000. This is a taken exit's ordinary shape.
+        _entry(pt, 0x1008, 0x1020, data=_WIN_A)
+        # Cycle 1: the walk stalls on the empty slot (D14 rule 1) and the cycle's FILL
+        # takes the ledger head — the fill, not the walk, is the pop and the seating.
+        resp1 = pt.tick(make_per_thread_tick_req())
+        assert resp1.pt_new_num_inst == 0
+        assert resp1.pt_ftq_pop_req is True
+        ft = pt._pending_fetch_buf_ft[_AB0]
+        assert (ft.start_pc, ft.window_base) == (0x1008, 0x1000), (
+            "the staged target is not the mid-window one the fixture claimed"
+        )
+        assert pt._pending_ptr == _start_slot(pt._pending_fetch_buf_ft[_AB0]) == 4, (
+            f"the fill did not seat on the target's own first granule: "
+            f"ptr={pt._pending_ptr}"
+        )
+        # Cycle 2: the bytes that get assembled are the TARGET's, not the window's.
+        resp2 = pt.tick(make_per_thread_tick_req())
+        emitted = [int(i.fd_inst_pc) for i in pt.drain_fetch_queue(16)]
+        assert resp2.pt_new_num_inst == 2
+        assert emitted[0] == 0x1008, (
+            f"the assembly started at the window base: {[hex(p) for p in emitted]}; "
+            "the bytes below 0x1008 belong to no claimed target"
+        )
+        assert 0x1000 not in emitted and 0x1004 not in emitted, (
+            f"granules before the target's first were assembled: "
+            f"{[hex(p) for p in emitted]}"
+        )
+
+    def test_a_shift_translates_only_a_target_the_assembly_has_entered(self):
+        """The straddle handover, pinned by the emitted SET rather than by a flag.
+
+        `_complete_straddle` seats the pointer in `_AB1` at granule 1 (its granule 0
+        was this instruction's tail), so when the cycle's shift moves that look-ahead
+        into `_AB0` the position must be TRANSLATED by one stage, not re-seated:
+        re-seating would stand the assembly back on the granule it already spent, and
+        the crossing instruction's own tail halfword would be decoded as a new
+        instruction — the straddled instruction emitted twice over two cycles.
+        """
+        # `_AB0` = [0x1000, 0x1020), `_AB1` = a look-ahead with granules LEFT, the
+        # assembly standing on the window's last granule (the crossing instruction).
+        pc = 0x101E
+        pt = make_per_thread_fetch(cfg_fetch_width=8)
+        _stage(pt, _AB0, _align(pc), 0x1020, data=_WIN_A)
+        _stage(pt, _AB1, 0x1020, 0x1040, data=_WIN_A)
+        _entry(pt, 0x1040, 0x1050, data=_WIN_B)
+        pt._pending_status = FetchStatus.Running
+        _seat(pt, pc)
+        pt._pending_ab_used = [False, False]
+
+        resp1 = pt.tick(make_per_thread_tick_req())
+        first = [int(i.fd_inst_pc) for i in pt.drain_fetch_queue(16)]
+        assert resp1.pt_new_num_inst == 1, (
+            f"the straddle cycle emitted {[hex(p) for p in first]}"
+        )
+        assert first == [0x101E], f"{[hex(p) for p in first]}"
+        # The shift moved the look-ahead into `_AB0` and TRANSLATED the pointer.
+        assert _names(pt)[_AB0] == (0x1020, 0x1040), "the shift did not hand over"
+        assert pt._pending_ptr == 1, (
+            f"the shift re-seated a target the assembly had entered: "
+            f"ptr={pt._pending_ptr}"
+        )
+        assert pt.get_pc() == 0x1022, (
+            "the translated position does not describe the look-ahead's second granule"
+        )
+        resp2 = pt.tick(make_per_thread_tick_req())
+        second = [int(i.fd_inst_pc) for i in pt.drain_fetch_queue(16)]
+        assert second[:1] == [0x1022], f"{[hex(p) for p in second]}"
+        # NON-VACUITY: the straddled instruction appears exactly once across the two
+        # cycles, and its spent tail granule is never assembled as an instruction.
+        across = first + second
+        assert across.count(0x101E) == 1, (
+            f"the crossing instruction was emitted {across.count(0x101E)} times"
+        )
+        assert 0x1020 not in across, (
+            f"the look-ahead's first granule — the crossing instruction's tail — was "
+            f"decoded again: {[hex(p) for p in across]}"
+        )
+
+    def test_a_shift_re_seats_a_target_the_assembly_never_entered(self):
+        """The other half: an ordinary handover of a look-ahead the walk has not touched.
+
+        `_AB0`'s target is finished at its stated slot, which is NOT the window edge,
+        so the pointer is still in `_AB0`'s frame when the shift fires. Translating it
+        would give a negative; the law re-seats on the moved target's own first
+        granule — and here the successor deliberately starts mid-window, so a seat at
+        0 would be wrong in a way the emitted set can see.
+        """
+        pt = _pt()  # fetch_width 2: one cycle cannot finish `_AB0`'s window
+        _stage(pt, _AB0, 0x1000, 0x1008, data=_WIN_A)  # stated slot 3
+        _stage(pt, _AB1, 0x1008, 0x1020, data=_WIN_A)  # mid-window successor
+        pt._pending_status = FetchStatus.Running
+        pt._pending_ab_used = [False, False]
+        assert pt._pending_ptr == 0
+        resp = pt.tick(make_per_thread_tick_req())
+        emitted = [int(i.fd_inst_pc) for i in pt.drain_fetch_queue(16)]
+        assert emitted == [0x1000, 0x1004], f"{[hex(p) for p in emitted]}"
+        assert _names(pt)[_AB0] == (0x1008, 0x1020), "the shift did not hand over"
+        assert pt._pending_ptr == _start_slot(pt._pending_fetch_buf_ft[_AB0]) == 4, (
+            f"the shift did not re-seat the un-entered successor: "
+            f"ptr={pt._pending_ptr}"
+        )
+        pt.tick(make_per_thread_tick_req())
+        assert [int(i.fd_inst_pc) for i in pt.drain_fetch_queue(16)][0] == 0x1008, (
+            "the assembly resumed below the successor's first granule"
+        )
+
+
+class TestTheFetchFaultSeal:
+    """ADR-0052 D17: a synchronous fetch fault in the stream SEALS the assembly, and
+    only a squash un-seals it.
+
+    The seal replaced the address judgement that used to stop this: after a faulted
+    window is surfaced, the successor window is stale and faulted too, and the old law
+    kept the assembly from seating on it because the staged target's range did not
+    cover the PC. D16 deletes the PC, so the seal is a law of its own: while raised,
+    no act of the assembly may seat or move the pointer, and the stall is COUNTED
+    (`fetch_fault_seal_cycles`) for the reason the old one was — a stall with no
+    filling act behind it is a permanent park, and the number is what lets a gate tell
+    a fault consequence from a deadlock. The seal is cleared by the squash the trap
+    provokes (and by the reset), never by the assembly itself.
+    """
+
+    #: mcause 12, instruction page fault: what the I-cache/ITLB path attributes to a
+    #: faulted window (`_pending_fetch_buf_fault`). The value is DynInst data here.
+    IPF = 12
+
+    def _faulted(self):
+        """A faulted `_AB0` AND the stale successor staged as the look-ahead.
+
+        The successor matters: the faulted line's slot is finished with (D14 rule 2),
+        so the cycle's act is the shift that hands the LOOK-AHEAD over — and it is that
+        second, also-faulted window the seal exists to keep the assembly off. With no
+        look-ahead the slot would simply go empty and the seal arm would never be
+        reached, which is exactly the confusion the counter exists to resolve.
+        """
+        pt = _pt()
+        _stage(pt, _AB0, 0x1000, 0x1020, data=_WIN_A)
+        _stage(pt, _AB1, 0x1020, 0x1040, data=_WIN_A)
+        pt._pending_status = FetchStatus.Running
+        pt._pending_ab_used = [False, False]
+        pt._pending_fetch_buf_fault[_AB0] = self.IPF
+        pt._pending_fetch_buf_fault_addr[_AB0] = 0x1000
+        return pt
+
+    def test_a_fetch_fault_seals_and_a_squash_unseals(self):
+        pt = self._faulted()
+        assert pt._pending_assembly_sealed is False
+        resp = pt.tick(make_per_thread_tick_req())
+        insts = [i for i in pt.drain_fetch_queue(16)]
+        # The fault DID reach the stream: one fault DynInst, and it names the window.
+        assert len(insts) == 1, f"{[hex(int(i.fd_inst_pc)) for i in insts]}"
+        assert int(insts[0].fd_inst_fault) == self.IPF
+        assert int(insts[0].fd_inst_fault_addr) == 0x1000
+        assert resp.pt_new_num_inst == 1
+        # Sealed, by the arm that put the fault in the stream.
+        assert pt._pending_assembly_sealed is True
+        # Every later cycle assembles nothing and is counted, and nothing about the
+        # stage is destroyed: the slot keeps its target for the squash to clear.
+        for _ in range(3):
+            # Priority 3a releases TrapPending -> Running the next cycle; `tick()` alone
+            # does not run the clock edge, so the fixture applies that release itself.
+            pt._pending_status = FetchStatus.Running
+            r = pt.tick(make_per_thread_tick_req())
+            assert r.pt_new_num_inst == 0, "a sealed assembly emitted an instruction"
+            assert pt.drain_fetch_queue(16) == []
+        assert pt._pending_perf_fetch_fault_seal == 3, (
+            "the sealed cycles were not counted, so the ELF-level census that tells a "
+            "fault consequence from a deadlock measures nothing"
+        )
+        assert pt._pending_fetch_buf_valid[_AB0] is True
+        assert pt._pending_ab_used[_AB0] is False
+        # The squash the trap provokes un-seals...
+        pt.do_squash(0x2000)
+        assert pt._pending_assembly_sealed is False, (
+            "only a squash (or the reset) clears the seal; without it the thread can "
+            "never fetch again"
+        )
+        assert pt._pending_ptr == -1
+        # ...and the re-anchored target's own FILL emits again (seating law, D16).
+        _entry(pt, 0x2000, 0x2010, data=_WIN_B)
+        pt._pending_status = FetchStatus.Running
+        filled = pt.tick(make_per_thread_tick_req())
+        assert filled.pt_ftq_pop_req is True, "the un-sealed assembly did not re-fill"
+        assert pt._pending_ptr == _start_slot(pt._pending_fetch_buf_ft[_AB0])
+        assert pt._pending_perf_fetch_fault_seal == 3, (
+            "an un-sealed thread kept incrementing the fault-seal counter"
+        )
+        again = pt.tick(make_per_thread_tick_req())
+        assert again.pt_new_num_inst == 2, (
+            "the assembly stayed sealed: nothing emits after the squash"
+        )
+        assert [int(i.fd_inst_pc) for i in pt.drain_fetch_queue(16)][0] == 0x2000
+
+    def test_no_fault_never_seals(self):
+        """The negative control: the same staged window without a fault keeps the
+        assembly open, so the seal above is a fault consequence and not a fixture
+        artefact of the two-slot protocol."""
+        pt = _pt()
+        _stage(pt, _AB0, 0x1000, 0x1020, data=_WIN_A)
+        _empty(pt, _AB1)
+        pt._pending_status = FetchStatus.Running
+        pt._pending_ab_used = [False, False]
+        assert pt._pending_fetch_buf_fault[_AB0] == 0
+        for _ in range(3):
+            resp = pt.tick(make_per_thread_tick_req())
+            assert resp.pt_new_num_inst == 2
+            assert len(pt.drain_fetch_queue(16)) == 2
+        assert pt._pending_assembly_sealed is False
+        assert pt._pending_perf_fetch_fault_seal == 0, (
+            "a fault-free stream still lands in the seal stall"
+        )
+        # The pointer moved every cycle: the assembly is open.
+        assert pt._pending_ptr > 0

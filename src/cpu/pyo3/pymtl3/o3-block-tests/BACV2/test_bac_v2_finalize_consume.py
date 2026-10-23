@@ -39,7 +39,7 @@ from o3.interfaces.bpu_predict_ifc_v2 import (  # noqa: E402
     BPUPredictFTResp,
 )
 from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq  # noqa: E402
-from o3.interfaces.types import BranchType  # noqa: E402
+from o3.interfaces.types import BranchType, TermKind  # noqa: E402
 from test_bac_v2_cl import (  # noqa: E402
     FTP_RUNNING,
     cycle,
@@ -72,14 +72,23 @@ def inflight_empty(bpu, tid=0):
 
 
 def _insert_fields(req):
-    """The ten `FTQInsertReq` payload fields, in §1.1's order."""
+    """The payload fields §1.8's insert-verbatim law binds BAC to.
+
+    ADR-0052 D16 takes `ftq_term_slot` OUT of this tuple deliberately.  Every
+    other field is copied; the terminal's position is BAC's own statement of the
+    boundary it forms (`(end_pc - window_base)/2 - 1`), because the record carries
+    no slot -- `_terminal_slot_of` never leaves the BPU's provisional triple.  A
+    comparison that demanded the slot be "verbatim" would be asserting a mapping
+    that does not exist; it is pinned instead as consistency with `end_pc` right
+    after the equality below.
+    """
     return (
         req.ftq_tid,
         req.ftq_start_pc,
         req.ftq_end_pc,
         req.ftq_pred_target,
         req.ftq_is_branch,
-        req.ftq_branch_taken,
+        req.ftq_term_kind,
         req.ftq_bb_idx,
         req.ftq_window_base,
         req.ftq_slots_valid,
@@ -95,7 +104,9 @@ def _record_fields(rec):
         rec.end_pc,
         rec.pred_target,
         rec.is_branch,
-        rec.branch_taken,
+        int(TermKind.TAKEN)
+        if rec.terminal_idx >= 0
+        else int(TermKind.NO_TERMINAL),
         rec.bb_idx,
         rec.window_base,
         rec.slots_valid,
@@ -195,6 +206,10 @@ class TestBACV2FinalizeConsume:
 
         ins = ftq.inserts[0]
         assert isinstance(ins, FTQInsertReq)
+        # D16: the position is stated in the same frame as the boundary.
+        assert ins.ftq_term_slot == (
+            (ins.ftq_end_pc - ins.ftq_window_base) // 2 - 1
+        )
         assert _insert_fields(ins) == _record_fields(rec), (
             "§1.8's finalized-record law: BAC maps the record's fields onto the "
             "insert WITHOUT re-deriving or editing any of them"
@@ -269,7 +284,7 @@ class TestBACV2FinalizeConsume:
         assert len(ftq.inserts) == 1, "a branch-less FT is still an FT"
         first = ftq.inserts[0]
         assert first.ftq_is_branch is False
-        assert first.ftq_branch_taken is False
+        assert first.ftq_term_kind == int(TermKind.NO_TERMINAL)
         assert first.ftq_pred_target == 0  # §7 A-3 sentinel
         assert first.ftq_slots_valid == 0
         assert first.ftq_end_pc == first.ftq_window_base + 32
@@ -421,7 +436,7 @@ class TestBACV2ProvisionalGeneration:
 
 
 # ---------------------------------------------------------------------------
-# Pin 4 — the squash / resteer kill set
+# Pin 4 — the kill set on a squash or a front reset
 # ---------------------------------------------------------------------------
 
 
@@ -434,10 +449,14 @@ def squash_req(squash_pc=0x9000, bb_idx=5):
 
 
 class TestBACV2SquashDiscardsTransport:
-    """§3.9's kill set, restricted to its squash/resteer trigger: "a commit
+    """§3.9's kill set, restricted to its committed-front triggers: "a commit
     squash or a resteer voids all in-flight windows".  The reason is concrete:
     `ftq_squash` already flushed the FTQ, so a record that finalizes after the
-    squash would re-insert a dead path."""
+    squash would re-insert a dead path.
+
+    The resteer trigger left with ADR-0052 D16 #116; the two surviving arms are
+    the commit squash and §3.5's `clear_states`, which is why the group is now
+    named for what it can actually be driven with."""
 
     def test_a_squash_discards_the_record_that_was_about_to_be_consumed(self):
         dut, bpu, ftq = build(records=(), initial_pc=0x1000)
@@ -501,28 +520,6 @@ class TestBACV2SquashDiscardsTransport:
         assert not any(
             i.ftq_start_pc == 0x1020 for i in ftq.inserts
         ), "W1, accepted before the squash and latched after it, was inserted"
-
-    def test_a_resteer_voids_the_transport_too(self):
-        """§3.2 P0 goes through the same `_squash`, so the kill set applies."""
-        from test_bac_v2_cl import make_resteer_req
-
-        dut, bpu, ftq = build(records=())
-        cycle(dut, make_tick_req())  # accept W0 at 0x1000
-        dut.bac_resteer_from_fetch(
-            make_resteer_req(
-                bac_resteer_req_valid=True,
-                bac_resteer_req_pc=0x9000,
-                bac_resteer_req_tid=0,
-            )
-        )
-        cycle(dut, make_tick_req())  # consumed after the auto-transition
-        for _ in range(3):
-            cycle(dut, make_tick_req())
-        assert not any(
-            i.ftq_start_pc == 0x1000 for i in ftq.inserts
-        ), "the resteer left the dead window in flight"
-        assert dut.get_pc(0) >= 0x9000
-        assert inflight_empty(dut.bpu)
 
     def test_clear_states_voids_the_transport_too(self):
         """§3.5's reset is a committed-front reset: the outstanding window and
