@@ -35,6 +35,17 @@ AMBIGUITIES carried literally (per the W0 landing brief — do not fill in):
 
 Spec-text test: needs no DUT, no PyMTL3, no simulation. Pure stdlib +
 pytest, so it runs wherever the spec tree is checked out.
+
+Row variants (C-E28, 2026-10-21): the C-E28 amendment split the
+`execute_load` / `execute_store_addr` rows into "v1-frozen baseline" and
+"v2 contract" rows. Rows are keyed by (port set, variant): W0 asserts the
+frozen v1 signature against the baseline row only. The v2-contract rows
+are permitted census rows — W0 asserts they exist and keep the frozen
+Dir/Transport, but asserts nothing about their signatures (the v2 payload
+is LoadUnit §1.1's / StoreUnit §1.1's authority, not the frozen contract).
+A variant is the first-cell text after an em dash / spaced hyphen
+following the backticked port names; parenthetical first-cell prose
+(e.g. `` `iq_dispatch_echo` (W1's payload) ``) is not a variant.
 """
 
 import os
@@ -90,6 +101,7 @@ EXPECTED_ROWS = [
     },
     {
         "ports": ["execute_load"],
+        "variant": "v1-frozen baseline",  # C-E28 split: pin the baseline row
         "dir": "in",
         "transport": "CalleeIfcCL",
         "sig": [
@@ -101,6 +113,7 @@ EXPECTED_ROWS = [
     },
     {
         "ports": ["execute_store_addr"],
+        "variant": "v1-frozen baseline",  # C-E28 split: pin the baseline row
         "dir": "in",
         "transport": "CalleeIfcCL",
         "sig": [
@@ -328,6 +341,15 @@ EXPECTED_ROWS = [
 
 EXPECTED_PORTS = [p for row in EXPECTED_ROWS for p in row["ports"]]
 
+# Census rows outside the frozen contract (C-E28 split). These rows are
+# part of §3.1's census, so they must not be flagged as "unexpected" —
+# but W0 asserts nothing about their signatures, only that they exist and
+# keep the frozen Dir/Transport of their port.
+PERMITTED_NONFROZEN_ROWS = [
+    ("execute_load", "v2 contract"),
+    ("execute_store_addr", "v2 contract"),
+]
+
 
 def _normalize(text):
     """Strip Markdown emphasis/code ticks; collapse whitespace."""
@@ -346,10 +368,40 @@ def _section_31(text):
     return text[start:end]
 
 
-def _parse_table(section):
-    """Parse §3.1's Markdown table -> {row_key: {ports, dir, transport, sig}}.
+def _row_variant(first_cell, ports):
+    """Return the row's variant label, or None.
 
-    Row key is the normalised first cell (e.g. ``commit_loads / commit_stores``).
+    C-E28 split rows carry the label after an em dash / spaced hyphen
+    following the backticked port names, e.g.
+    `` `execute_load` — v1-frozen baseline `` -> ``v1-frozen baseline``.
+    Parenthetical first-cell prose (`` `iq_dispatch_echo` (W1's payload) ``)
+    is NOT a variant — only a leading dash starts one.
+    """
+    remainder = first_cell
+    for p in ports:
+        remainder = remainder.replace("`%s`" % p, "", 1)
+    remainder = _normalize(remainder).replace("/", "").strip()
+    m = re.match(r"[—–-]\s*(.+?)\s*$", remainder)
+    return m.group(1) if m else None
+
+
+def _expected_key(expected):
+    ports = expected["ports"]
+    if ports == ["Status reads"]:
+        return ("Status reads", expected.get("variant"))
+    return (
+        _normalize(" / ".join("`%s`" % p for p in ports)),
+        expected.get("variant"),
+    )
+
+
+def _parse_table(section):
+    """Parse §3.1's Markdown table -> {(port_key, variant): row}.
+
+    Row identity is (port set, variant), not the port set alone: the
+    C-E28 split gives `execute_load` two rows ("v1-frozen baseline" and
+    "v2 contract"). Keying by port set alone lets the later row shadow
+    the earlier — the exact failure mode of the pre-variant parser.
     Raises on a row that does not split into the 5 table columns — a
     malformed census row must fail loudly, never parse silently wrong.
     """
@@ -365,14 +417,18 @@ def _parse_table(section):
         if first == "Port" or set(first) <= set("-: "):
             continue  # header / separator row
         ports = re.findall(r"`([^`]+)`", first)
+        variant = None
         if not ports:
             ports = [first]  # e.g. "Status reads" — no backticked name
+        else:
+            variant = _row_variant(first, ports)
         # Row identity is its PORT SET, not the raw first cell: the cell
         # may carry first-cell prose (e.g. `iq_dispatch_echo` (W1's
         # payload)) that is not part of any port name.
         key = _normalize(" / ".join("`%s`" % p for p in ports))
-        rows[key] = {
+        rows[(key, variant)] = {
             "ports": ports,
+            "variant": variant,
             "dir": _normalize(cells[1]),
             "transport": _normalize(cells[2]),
             "sig": _normalize(cells[3]),
@@ -393,13 +449,13 @@ def check_spec_text(text):
         return [str(exc)]
 
     # 1. Every expected row present, with its Dir / Transport / signature.
+    #    A variant-bearing expected entry pins its variant row (the
+    #    "v1-frozen baseline" rows for the C-E28-split ports).
     for expected in EXPECTED_ROWS:
-        key = _normalize(" / ".join("`%s`" % p for p in expected["ports"]))
-        if key == "Status reads":
-            key = "Status reads"
+        key = _expected_key(expected)
         row = actual.get(key)
         if row is None:
-            violations.append("missing §3.1 row: %s" % key)
+            violations.append("missing §3.1 row: %s" % (key,))
             continue
         if row["dir"] != expected["dir"]:
             violations.append(
@@ -418,18 +474,41 @@ def check_spec_text(text):
                     % (key, frag)
                 )
 
-    # 2. No unexpected rows — the census may not grow silently.
-    expected_keys = set()
-    for expected in EXPECTED_ROWS:
-        if expected["ports"] == ["Status reads"]:
-            expected_keys.add("Status reads")
-        else:
-            expected_keys.add(
-                _normalize(" / ".join("`%s`" % p for p in expected["ports"]))
+    # 1b. The permitted non-frozen census rows (C-E28 v2-contract rows):
+    #     they must exist and keep the frozen Dir/Transport of their port.
+    #     Their signatures are out of W0's scope.
+    for port, variant in PERMITTED_NONFROZEN_ROWS:
+        pkey = (_normalize("`%s`" % port), variant)
+        fkey = (_normalize("`%s`" % port), "v1-frozen baseline")
+        if pkey not in actual:
+            violations.append(
+                "missing §3.1 census row: %s (update PERMITTED_NONFROZEN_ROWS "
+                "or EXPECTED_ROWS if the census split changed)" % (pkey,)
             )
+            continue
+        if fkey in actual:
+            if actual[pkey]["dir"] != actual[fkey]["dir"]:
+                violations.append(
+                    "%s: Dir %r differs from frozen baseline %r"
+                    % (pkey, actual[pkey]["dir"], actual[fkey]["dir"])
+                )
+            if actual[pkey]["transport"] != actual[fkey]["transport"]:
+                violations.append(
+                    "%s: Transport %r differs from frozen baseline %r"
+                    % (pkey, actual[pkey]["transport"], actual[fkey]["transport"])
+                )
+
+    # 2. No unexpected rows — the census may not grow silently. The
+    #    permitted non-frozen rows (1b) are part of the census, not
+    #    unexpected.
+    expected_keys = set(_expected_key(e) for e in EXPECTED_ROWS)
+    expected_keys |= set(
+        (_normalize("`%s`" % port), variant)
+        for port, variant in PERMITTED_NONFROZEN_ROWS
+    )
     for key in actual:
         if key not in expected_keys:
-            violations.append("unexpected §3.1 row: %s (frozen-port census grew)" % key)
+            violations.append("unexpected §3.1 row: %s (frozen-port census grew)" % (key,))
 
     # 3. The port-name set itself — catches a grouped row dropping a port
     #    while keeping its label (e.g. `commit_loads / commit_stores` ->
