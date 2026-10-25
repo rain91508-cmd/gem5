@@ -39,7 +39,7 @@ from .interfaces.fetch_icache_ifc import (
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
 )
-from .interfaces.ftq_read_head_ifc import (
+from .interfaces.ftq_head_entry_ifc import (
     FTQHeadEntry,
 )
 from .interfaces.per_thread_fetch_ifc import (

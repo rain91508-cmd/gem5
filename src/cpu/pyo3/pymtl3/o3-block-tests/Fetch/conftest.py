@@ -136,7 +136,7 @@ def make_per_thread_fetch(**kwargs):
 
 def make_ftq_head_entry(**kwargs):
     """Create an FTQHeadEntry with default values."""
-    from o3.interfaces.ftq_read_head_ifc import FTQHeadEntry
+    from o3.interfaces.ftq_head_entry_ifc import FTQHeadEntry
 
     return FTQHeadEntry(**kwargs)
 

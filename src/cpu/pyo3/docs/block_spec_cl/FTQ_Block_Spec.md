@@ -412,8 +412,8 @@ with itself in the cycle a pop or insert applied.
 **What reads the head now.** The pop (`pop_head`) and the request cursor (`ftq_peek_peek`)
 read the SM chain directly; the block tests read the same `sm_peek_front` and the live
 `sm_count` through a test-only helper. `FTQHeadEntry` survives as the peek response type
-(the interface module is now `FTQHeadEntry`-only; its `ftq_read_head_ifc` name is a rename
-candidate, deferred). Every later sentence that listed "`read_head`, the pop and the cursor"
+(the interface module was renamed `ftq_read_head_ifc.py` to `ftq_head_entry_ifc.py` when #109
+removed the port; the old module name is gone). Every later sentence that listed "`read_head`, the pop and the cursor"
 means "the pop and the cursor"; the port is gone.
 
 ### 4.3 PopHead (Dequeue Remove)
@@ -423,7 +423,7 @@ the entry at the front of the thread's chain, whoever asked.
 
 **Trigger:** `pop_head_req_valid == 1`. That request has exactly **one** producer: an assemble-stage **fill**
 (ADR-0052 D13 ruling 3, D14 rule 3 — the fill is the only pop). The walk's consumption, a release, an
-abandonment and a stop-and-jump all raise nothing; they are slot motion.
+abandonment and a terminal stop all raise nothing; they are slot motion.
 
 **Pre-condition:** the thread has a head. This is now an **assertion, not a refusal**: the raise side sees the
 entry the fill took from the ledger's FIFO head, and D13 made the pop unconditional, so popping a target the
@@ -731,7 +731,7 @@ BAC creates FetchTarget(start_pc, end_pc, bb_idx, window_base, slots_valid, …)
 ```
 
 **The one release act.** An entry has exactly one removing event other than a squash: the fill of the stage
-that takes its bytes. Consumption, release, abandonment and stop-and-jump are all slot motion and free nothing
+that takes its bytes. Consumption, release, abandonment and a terminal stop are all slot motion and free nothing
 (ADR-0052 D14 rule 3). The pairing is a counted number, not an inference:
 `fill_pop_residual = ab_fills − (ftq_pops + ftq_pops_suppressed + ftq_pops_dropped)` and the
 inserts/pops/cleared/live residual must both read 0 (ADR-0052 D15's pairing law).

@@ -131,16 +131,17 @@ Fetch on the five **head-change** events — squash, `reset_state`,
 
 **The hole.** Those are all *events*. A consumer that drops its cached copy
 **after** the one push is never re-supplied: the FTQ holds a perfectly good head
-while Fetch's cache is empty, and Fetch parks in `FtqWait` forever. Measured on
+while Fetch's cache is empty, and Fetch parks in `FtqWait` forever (the state is **DELETED**, D9.4 ruling 1; the name is
+the v1 bug's). Measured on
 the composed frontend: a decode-squash redirect makes Fetch drop the head via its
 own (required) pop + `clear_head_history` pair, whereupon
 
 ```
 cyc | ftq_count ftq_head_valid ftq_head | fetch_cached | Fetch status
   6 |     4        True          0x1004   | 0x1004       | Squashing
-  7 |     5        True          0x1004   | None         | FtqWait     <- dropped
-  8 |     6        True          0x1004   | None         | FtqWait     <- stuck
-  9 |     7        True          0x1004   | None         | FtqWait     <- stuck forever
+  7 |     5        True          0x1004   | None         | FtqWait (DELETED) <- dropped
+  8 |     6        True          0x1004   | None         | FtqWait (DELETED) <- stuck
+  9 |     7        True          0x1004   | None         | FtqWait (DELETED) <- stuck forever
 ```
 
 The FTQ is ready and its count is *climbing* (BAC keeps inserting); only the
@@ -173,7 +174,7 @@ the queue no longer holds.
 `False` for one cycle after a **pop**, while `_next_sram_read_pending` refills
 the head from the SRAM (the v1 read bubble). A re-push therefore does not fire
 during that bubble, and consumers must not treat a single-cycle `False` as an
-empty queue. With the guard, the frontend resumes: Fetch leaves `FtqWait` the
+empty queue. With the guard, the frontend resumes: Fetch leaves `FtqWait` (DELETED) the
 cycle the refilled head is available and PC advances (the head is available on the refill cycle, at
 c=7 → `Running` at c=8 → PC `0x1008 → 0x1014 → 0x101c`).
 

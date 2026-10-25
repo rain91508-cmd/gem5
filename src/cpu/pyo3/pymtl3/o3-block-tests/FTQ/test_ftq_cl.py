@@ -26,7 +26,7 @@ from .conftest import (
 )
 from o3.ftq_cl import FTQCL
 from o3.interfaces.types import TermKind
-from o3.interfaces.ftq_read_head_ifc import FTQHeadEntry
+from o3.interfaces.ftq_head_entry_ifc import FTQHeadEntry
 
 # =====================================================================
 # Group 1: Construction and Reset

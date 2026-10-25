@@ -36,7 +36,7 @@ ADR-0052 D11 made the clear consume the in-flight push, D12's registered ledger 
 same class, and D13's ruling is the user's model statement: *"in my model there should be no cached FTQ head,
 only the AB (assembly buffer)"*. With no copy there is nothing to keep honest, and the compensations that existed
 to hide the disagreement — an in-flight name ban with a two-cycle age, a walk skip, `_stage_names_head`, and
-`FtqWait`'s veto of the request port — went with it. See FTQ §8 for the same deletion from the queue's side.
+`FtqWait`'s veto of the request port — deleted with it. See FTQ §8 for the same deletion from the queue's side.
 
 **Consequences for the interface.** There is no `ftq_head_ready` gating signal and no "FTQ empty" status for
 Fetch to park in: a cycle whose `AB0` is empty, unstamped, or held under a **fault seal** simply writes no status
@@ -725,7 +725,7 @@ hasEnoughData(tid):
     if the thread is under a fault seal: return False   // §3.1, ADR-0052 D17
     remaining = FT_SIZE - (granule the pointer names * granule width)
     if remaining >= minInstSize: return True
-    return False                                    // no merge register to fall back on:
+    return False                                    // the merge register is DELETED; no fallback:
                                                    // the instruction the old code would have
                                                    // stitched is the STRADDLE, and it is the
                                                    // SUCCESSOR's instruction (§3.3 below)

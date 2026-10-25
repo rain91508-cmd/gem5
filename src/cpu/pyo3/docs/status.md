@@ -6,9 +6,25 @@
 
 ***
 
-Last updated: 2026-10-26 (**#109 deleted the dead FTQ `read_head` surface and its mixed view: BAC's
-never-called wire, `FrontendCL.get_ftq_head`, the interface types. Tests read the SM/peek view
-directly. All suites green; 204/204 dark and armed.**)
+Last updated: 2026-10-26 (**#126 closed the spec pass: `spec_law_scan.py` is at 0 findings, the v1
+BAC spec is explicitly historical and printed as excluded, the 10 live stale-law mentions are
+restated, and the FTQ head-entry interface module is renamed. 204/204 dark and armed.**)
+
+**#126 CLOSED 2026-10-26 — every live spec states only the laws the code follows.**
+`tools/spec_law_scan.py` reports **clean (0 findings, radius 3)**. The v1 `BAC_Block_Spec.md`
+gets a HISTORICAL header and a printed, by-name exclusion in the tool (`HISTORICAL_FILES`) — never
+a silent `--dir`; the exclusion only applies while the header is present. The 10 live findings
+were fixed at the text: the Delta spec's `FtqWait` trace rows are annotated as a **DELETED** state,
+FTQ's `stop-and-jump` is restated as a terminal stop, Fetch's `FtqWait` veto and merge-register
+fallback lines name the deletion, and BAC v2's `_pending_bac_resteer` buffer is marked deleted
+with #116. The scan's deleted-term list gains `ftq_read_head`, `get_ftq_head`, `ReadHeadResp`
+(#109), so the last deletion class cannot reappear silently. The interface module is renamed
+`ftq_read_head_ifc.py` → `ftq_head_entry_ifc.py` (now `FTQHeadEntry`-only; four imports updated).
+Gates: scan clean; FTQ 157, Fetch 269, FrontEnd 21; checker clean on the renamed module and its
+importers; six committed streams AND cycles identical (2462/4620/2726/37816/47941/1972);
+`-p-` **204/204 dark and 204/204 armed** (`/tmp/126_pm_*.log`).
+
+**#109 CLOSED 2026-10-26 — the last head view that had no consumer is gone.**
 
 **#109 CLOSED 2026-10-26 — the last head view that had no consumer is gone.**
 Deleted the FTQ `read_head` CalleeIfcCL and `ReadHeadResp`/`ReadHeadReq`, BAC's

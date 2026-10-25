@@ -30,6 +30,16 @@ TERMS = {
     "_state_ftq_head": "cached FTQ head deleted (D13 ruling 1)",
     "stop-and-jump": "deleted by D16 (terminal stops the target; no jump)",
     "invalidate_ftq": "flag never landed in v2",
+    "ftq_read_head": "FTQ read port deleted (#109); the pop and the peek read the head",
+    "get_ftq_head": "FrontEnd debug wrapper deleted (#109)",
+    "ReadHeadResp": "deleted with the FTQ read_head port (#109)",
+}
+
+# Files kept for history and excluded BY NAME (never by a silent --dir flag). The
+# exclusion is printed, and the file must carry the marker in its header so the
+# exclusion cannot outlive the header by accident.
+HISTORICAL_FILES = {
+    "BAC_Block_Spec.md": "v1 BAC spec, superseded by BAC_CL_v2_Block_Spec.md",
 }
 
 # Two tiers: a deletion NOTICE anywhere in the radius excuses a mention, and an
@@ -60,6 +70,10 @@ def main():
                 continue
             path = os.path.join(root, fn)
             lines = open(path, encoding="utf-8").read().split("\n")
+            hist = HISTORICAL_FILES.get(fn)
+            if hist and "HISTORICAL" in "\n".join(lines[:40]).upper():
+                print(f"{path}: excluded (historical: {hist})")
+                continue
             for i, line in enumerate(lines):
                 for term, why in TERMS.items():
                     if term.lower() not in line.lower():

@@ -1,5 +1,9 @@
 # BAC (Branch and Address Calculation) — Block Specification
 
+> **HISTORICAL (v1).** This document is the v1 BAC spec, kept for history. The live spec is
+> [`BAC_CL_v2_Block_Spec.md`](BAC_CL_v2_Block_Spec.md). It is excluded by name from
+> `tools/spec_law_scan.py` (the exclusion is printed); do not update its laws.
+
 > **Parent spec:** [Frontend_Block_Spec.md](Frontend_Block_Spec.md)
 > **Top spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md)
 > **Sibling specs:** [FTQ_Block_Spec.md](FTQ_Block_Spec.md), [Fetch_Block_Spec.md](Fetch_Block_Spec.md)

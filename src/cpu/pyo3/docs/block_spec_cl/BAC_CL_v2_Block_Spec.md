@@ -343,7 +343,8 @@ reconstructed later (unlike v1, whose restore reads the live anchor row).
 A squash request under back-pressure must be **retried, never dropped** (§1.4 R9).
 
 **One winner per cycle, retried to completion.** BAC keeps a single pending
-squash slot per tid (v1's `_pending_bac_resteer` buffer generalized to all
+squash slot per tid (v1's `_pending_bac_resteer` buffer, DELETED with the Fetch→BAC leg in #116,
+  generalized to all
 sources; after #116 the sources are Commit and Decode only — §1.4)
 plus a per-tick issue budget. The slot holds the **oldest** outstanding squash;
 it is retried until `rdy()` returns, and it is the cycle's winner while

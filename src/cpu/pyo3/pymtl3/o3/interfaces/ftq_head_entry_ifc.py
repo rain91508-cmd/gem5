@@ -7,9 +7,8 @@ Task #109 deleted `ReadHeadReq`/`ReadHeadResp` together with the FTQ's
 `read_head` port: the port had no model-side caller (BAC's `ftq_read_head`
 was wired and never called, and the FrontEnd's `get_ftq_head` was a
 test/diagnostic wrapper), and it mixed the SM chain's live view with a
-committed count one cycle behind.  The module is now `FTQHeadEntry`-only;
-it should be renamed to say so (e.g. `ftq_head_entry_ifc.py`) in a later
-sweep -- not renamed here.
+committed count one cycle behind.  The module is `FTQHeadEntry`-only, and it was
+renamed from `ftq_read_head_ifc.py` to say so (#126).
 
 Spec reference: Section 2.1 FTQ Entry Structure, Section 3.2.
 """

@@ -57,7 +57,7 @@ from .interfaces.ftq_ctrl_ifc import (
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
 )
-from .interfaces.ftq_read_head_ifc import FTQHeadEntry
+from .interfaces.ftq_head_entry_ifc import FTQHeadEntry
 from .params import O3Params as P
 from .storage_manager_cl import StorageManagerCL
 
