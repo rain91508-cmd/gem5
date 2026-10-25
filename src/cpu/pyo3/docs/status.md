@@ -6,9 +6,22 @@
 
 ***
 
-Last updated: 2026-10-26 (**#126 closed the spec pass: `spec_law_scan.py` is at 0 findings, the v1
-BAC spec is explicitly historical and printed as excluded, the 10 live stale-law mentions are
-restated, and the FTQ head-entry interface module is renamed. 204/204 dark and armed.**)
+Last updated: 2026-10-26 (**#128 pinned the straddle's granule-0 read: the base==key guard is
+the safety, in code comments and a non-vacuous mid-window test. It waits, never misreads. Fetch
+270; six streams/cycles identical.**)
+
+**#128 CLOSED 2026-10-26 — the mid-window straddle is a wait, and the guard is why.**
+`_complete_straddle` reads `_AB1` granule 0 and seats at `SLOTS + 1` only because its guard
+requires `ab1.start_pc == key` **and** `_pending_fetch_buf_pc[_AB1] == key`; the stage base is
+the request's window base, so the base check is exactly what makes granule 0 the key's bytes.
+A mid-window successor (`start_pc == key`, base `align(key) < key`) fails the check and waits —
+it cannot be mis-assembled. The code now says that at the guard and at the seat, and
+`test_a_mid_window_successor_waits_and_the_same_call_emits_at_the_key` pins it with an in-test
+control proving non-vacuity (deleting the base clause makes it fail). No behavior change:
+Fetch 270; six committed streams and cycles identical (2462/4620/2726/37816/47941/1972); no
+`-p-` leg warranted for a comment+test change. The analyzer's "latent correctness bug"
+framing is corrected: with the guard it is a wait, not a wrong read; generalizing to
+`(key - base)/2` would also have to move the seat and is not licensed.
 
 **#126 CLOSED 2026-10-26 — every live spec states only the laws the code follows.**
 `tools/spec_law_scan.py` reports **clean (0 findings, radius 3)**. The v1 `BAC_Block_Spec.md`

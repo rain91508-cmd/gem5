@@ -2822,6 +2822,14 @@ class PerThreadFetchCL(Component):
         # from there), so the successor's stamp must name the target whose FIRST granule
         # is the key.  Both halves of the old test say that: the stamp's `start_pc` is
         # that first granule, and the stage's byte base is the frame it is numbered in.
+        #
+        # #128 -- THE BASE CHECK IS THE SAFETY, NOT TIDINESS.  The granule-0 read below
+        # is the KEY's bytes only while `_pending_fetch_buf_pc[_AB1] == key`, because the
+        # stage base is the frame its offset 0 is numbered in and that read always takes
+        # offset 0.  A MID-WINDOW successor -- `start_pc == key`, but its fill base is
+        # `align(key) < key` -- fails this clause and WAITS here, never mis-assembled out
+        # of the window base's granule.  D16 permits such a target and no current law
+        # makes a straddle out of one, so this refuses rather than generalizes.
         if (
             not s._pending_fetch_buf_valid[_AB1]
             or ab1 is None
@@ -2868,6 +2876,13 @@ class PerThreadFetchCL(Component):
         # `_AB0` re-seats the pointer on the next presented target — and the next target
         # in the queue IS the predicted path, because BAC moved its own front when it
         # predicted taken.
+        #
+        # #128 -- THE `+ 1` IS THE SECOND GRANULE BECAUSE THE TAIL SPENT GRANULE 0.  The
+        # granule-0 read above and this seat are ONE law, kept true by the base check:
+        # the emitted instruction's high half was `_AB1` offset 0, so the assembly now
+        # stands on offset 1.  Generalizing the read to `(key - base) / 2` (what a
+        # mid-window straddle would need) must move this seat to that same granule + 1;
+        # today a mid-window shape never reaches here, because the guard refuses it.
         s._pending_ptr = s._cfg_window_granules + 1
         # `memcpy`'s loop back-edge is the case this marks: a 4-byte branch at
         # 0x8000277e whose last-2-byte key 0x80002780 makes the successor the ONE granule

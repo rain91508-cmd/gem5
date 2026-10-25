@@ -451,6 +451,85 @@ class TestIsExitGeTest:
 
 
 # ======================================================================
+# #128 — the straddle's granule-0 read is safe only while base == key
+# ======================================================================
+
+
+class TestStraddleGranuleZeroIsKeyedByTheBase:
+    """#128: `_complete_straddle`'s granule-0 read is the KEY's bytes only at base == key.
+
+    The straddle reads `_pending_fetch_buf[_AB1] & 0xFFFF` — offset 0 of the staged
+    buffer — as the emitted instruction's high half, then seats the pointer at
+    `SLOTS + 1` because that granule was the tail.  Both halves mean "the key's bytes
+    are at offset 0", which is true only while the stage's byte base IS the key.
+
+    D16 permits a target to start MID-WINDOW, and a fill of such a target stages it
+    with `_pending_fetch_buf_pc == align(start_pc) < start_pc` (the fill takes the
+    aligned window; the stamp keeps the target's own first granule).  On that shape
+    the straddle's offset-0 read would take the window base's granule, not the key's.
+    The guard's base check is what refuses it, and this pin is that refusal.
+
+    No current law produces a mid-window straddle — the walk triggers on
+    `granule == term_slot`, and a terminal-less FT's terminal IS the window's last
+    granule — so the state is built directly, the way a fill builds it, rather than
+    asking the walk for a shape it cannot produce.
+    """
+
+    def test_a_mid_window_successor_waits_and_the_same_call_emits_at_the_key(self):
+        # ---- REFUSAL: the key is mid-window, so the stage base is BELOW it ----
+        # The predecessor stands at 0x1012; its key (its last 2 bytes) is 0x1014,
+        # granule 10 of window 0x1000.  The successor's TARGET starts exactly at that
+        # key but mid-window, so its fill base is 0x1000 — below the key.
+        pt = make_pt(
+            0x1012, window_words(ADDI, ADDI, ADDI, ADDI, ADDI, ADDI, ADDI, ADDI)
+        )
+        ptr_before = pt._pending_ptr
+        _stage_look_ahead(
+            pt, 0x1014, 0x1020, _upper_window(ADDI, ADDI, ADDI, ADDI), row=9
+        )
+        assert pt._pending_fetch_buf_pc[_AB1] == 0x1000 < 0x1014, (
+            "the fixture did not build the mid-window shape: the stage base must be "
+            "align(key), not the key"
+        )
+        assert pt._complete_straddle(0x1012, 0x0463) is False, (
+            "the straddle assembled the key's instruction out of `_AB1`'s granule 0, "
+            "which on this shape is the window base's granule, not the key's"
+        )
+        assert pt._pending_perf_straddle_waited == 1
+        assert pt._pending_perf_straddle_emitted == 0
+        assert pt._pending_fetch_queue_count == 0 and drain(pt) == [], (
+            "a refused straddle pushed an instruction into the fetch queue"
+        )
+        assert pt._pending_ptr == ptr_before, "a refused straddle moved the assembly"
+        assert pt._pending_ab_used == [False, False], (
+            "a refused straddle retired a stage: a wait is not an abandonment"
+        )
+
+        # ---- CONTROL: the same call with base == key still emits ----
+        # The last-granule straddle every current law produces: the key 0x1020 is the
+        # successor's window base, so offset 0 IS the key and the seat is granule 1.
+        ctl = make_pt(0x101E, TestIsExitGeTest.STRADDLE_BUF)
+        _stage_look_ahead(
+            ctl,
+            0x1020,
+            0x1022,
+            (BEQ >> 16) & 0xFFFF,
+            taken=True,
+            target=0x2000,
+            row=7,
+        )
+        assert ctl._pending_fetch_buf_pc[_AB1] == 0x1020
+        assert ctl._complete_straddle(0x101E, BEQ & 0xFFFF) is True, (
+            "the control shape (base == key) did not emit, so the refusal above "
+            "would not be evidence about the base check"
+        )
+        assert ctl._pending_perf_straddle_emitted == 1
+        assert ctl._pending_perf_straddle_waited == 0
+        assert [i.fd_inst_pc for i in drain(ctl)] == [0x101E]
+        assert ctl._pending_ptr == ctl._cfg_window_granules + 1
+
+
+# ======================================================================
 # §2.1 — the FT-exit facts that survive the (removed) mark ①
 # ======================================================================
 
