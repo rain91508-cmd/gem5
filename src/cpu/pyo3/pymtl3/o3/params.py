@@ -95,6 +95,15 @@ class O3Params:
     # 1 = rf_read_data at Execute+1, handoff at Execute+1 (operand_buf latches
     # fromIQ[] at Execute via @update_ff).
     RF_READ_LATENCY = 0
+    # TB I-cache emulation latencies (plan-set #123). These are NOT core
+    # timing: no core block reads them. The bare-metal testbench's opt-in
+    # random I-cache responder (PYO3_IC_RAND=1) assigns each accepted fetch
+    # request one of these classes (90/9/1 percent) and delivers the
+    # response at request_cycle + latency, out of request order. Default
+    # (PYO3_IC_RAND unset) never uses them: the TB stays zero-latency FIFO.
+    L1_IC_LATENCY = 2
+    L2_IC_LATENCY = 10
+    MEM_IC_LATENCY = 100
     FTQEntries = 8
     maxFTPerCycle = 1  # BAC v2 §9: one fetch target generated per cycle. Was 4
     # (a v1-era/gem5 number that no v2 block enforced — only

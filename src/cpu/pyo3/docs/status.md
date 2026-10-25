@@ -6,9 +6,29 @@
 
 ***
 
-Last updated: 2026-10-25 (**#122 CLOSED: the `@update_ff` order no longer moves a cycle. The last
-cross-component read in any `@update_ff` is deleted; both ELF sweeps are flat; six streams and
-204/204 `-p-` dark and armed are green.**)
+Last updated: 2026-10-25 (**#123 added the opt-in random I-cache responder to the bare-metal TB:
+90/9/1 percent at 2/10/100 cycles, random pick among ready responses, seeded independently.
+Default-off rows are byte-identical; the random-on 204/204 leg is green.**)
+
+**#123 BUILT and GATED 2026-10-25 — the TB can now be late and out of order, reproducibly.**
+`O3CoreBareMetalTbCL` gained an opt-in random I-cache responder: `PYO3_IC_RAND=1` draws each
+accepted fetch request's latency i.i.d. (90% `L1_IC_LATENCY=2`, 9% `L2_IC_LATENCY=10`, 1%
+`MEM_IC_LATENCY=100`, new TB-only constants in `params.py`), queues the response at
+`req_cycle + latency`, and each cycle delivers one uniformly chosen *eligible* response
+(`PYO3_IC_RAND_SEED`, default 1). `txn_id` is echoed unchanged, so the front end's PDB matching is
+exercised out of order. Unset `PYO3_IC_RAND` keeps the zero-latency FIFO path untouched. This is
+the delivery-side referent #95 lacked without instantiating `ICacheCL`.
+
+Gates: default off -> six ELFs cycle-identical and stream-identical (`add` 2462, `illegal` 4620,
+`move` 2726, `memcpy` 37816, `median` 47941, `fence_i` 1972), `-p-` **204/204 dark and 204/204
+armed**; random on -> **204/204 dark seed 1**, six ELFs x seeds 1..5 **all 30 committed streams
+identical** to default-off with every ELF's cycles varying across seeds, and seed 7 reproduces
+streams AND cycles across processes. New Testbench pins: 90.15/8.81/1.04% over 10k draws, the
+ready-picker is non-vacuous, `"0"` is OFF. Checker: `params.py` clean; the TB adds 10 errors / 7
+warnings, all in the same bookkeeping classes as its pre-existing 79-error baseline (a testbench
+is not a synthesizable block) — recorded as a gate exception. `run_regression_status.sh` now
+prints `ic_rand=<0|1> ic_rand_seed=<n>` in its header, because the runner collapses worker stdout
+and the TB's own `[TB] ic_rand=on` line never reaches a suite log.
 
 **#122 CLOSED and MERGED 2026-10-25 — the cross-edge read was `lsq::up_clear`, and the old 4544 was an
 order artifact.** `lsq_parent_cl.py::up_clear` (`@update_ff`) read eight child-owned variables

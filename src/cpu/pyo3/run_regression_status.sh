@@ -178,7 +178,7 @@ export WORKER ISA_DIR MAX_CYCLES TIMEOUT FENCE_I_CYCLES MA_DATA_CYCLES \
        BASE_SEED PYO3_SCHED_PERM PYO3_SCHED_MODE
 
 echo "=== FULL STATUS.MD REGRESSION (canonical, PYMTL3_SEED=0 PYTHONHASHSEED=0, PYO3_PYMTL3_COPY=${PYO3_PYMTL3_COPY:-<unset/canonical>}) ==="
-echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} perm_base=${BASE_SEED} det=1 l2=${L2FLAG:-<off: one-cycle config>}"
+echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} perm_base=${BASE_SEED} det=1 l2=${L2FLAG:-<off: one-cycle config>} ic_rand=${PYO3_IC_RAND:-0} ic_rand_seed=${PYO3_IC_RAND_SEED:-1}"
 echo ""
 
 TMP_RESULTS="$(mktemp "$PYO3/.regression_results.XXXXXX")"
@@ -222,6 +222,8 @@ persist_results() {
     echo "# suite=${PYO3_SUITE_NAME:-p-}"
     echo "# sched_mode=${PYO3_SCHED_MODE:-pinned}"
     echo "# l2=${L2FLAG:-0}"
+    echo "# ic_rand=${PYO3_IC_RAND:-0}"
+    echo "# ic_rand_seed=${PYO3_IC_RAND_SEED:-1}"
     echo "# shard=${PYO3_SHARD:-none}"
     echo "# base_seed=${BASE_SEED}"
     if [ -n "$GEM5_SHA" ]; then

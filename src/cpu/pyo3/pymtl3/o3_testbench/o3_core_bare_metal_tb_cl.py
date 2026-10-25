@@ -12,6 +12,7 @@ ELF executables in bare-metal mode:
 """
 
 import os
+import random
 import sys
 
 _pymtl3_dir = os.path.dirname(__file__)
@@ -29,6 +30,47 @@ from pymtl3 import (
     update_ff,
     update_once,
 )
+
+
+# ---------------------------------------------------------------------------
+# Opt-in random I-cache latency/order (plan-set #123 §2-§3, TB-local)
+# ---------------------------------------------------------------------------
+# Class weights are TB-local constants: 90% L1, 9% L2, 1% memory. The
+# latencies themselves live in O3Params (L1_IC_LATENCY etc.) because the
+# testbench, not the core, is their only consumer.
+_IC_RAND_PCT_L1 = 90
+_IC_RAND_PCT_L2 = 9
+
+
+def _ic_rand_latency(rng):
+    """Draw one I-cache emulation latency (i.i.d. per accepted request).
+
+    Rolls 0..99: 0-89 -> L1_IC_LATENCY, 90-98 -> L2_IC_LATENCY, 99 ->
+    MEM_IC_LATENCY. Module-level so the 90/9/1 law is unit-testable without
+    constructing a testbench.
+    """
+    roll = rng.randrange(100)
+    if roll < _IC_RAND_PCT_L1:
+        return P.L1_IC_LATENCY
+    if roll < _IC_RAND_PCT_L1 + _IC_RAND_PCT_L2:
+        return P.L2_IC_LATENCY
+    return P.MEM_IC_LATENCY
+
+
+def _ic_pick_ready(queue, now, rng):
+    """Pick the queue index of a uniformly chosen ready response, or None.
+
+    `queue` entries are [resp, ready_cycle]; an entry is eligible once
+    `ready_cycle <= now`. The draw is over the ELIGIBLE indices only, so a
+    later-inserted response that is not yet due can never be returned and an
+    in-flight response never blocks a ready one behind it. No eligible
+    entry -> return None WITHOUT drawing from `rng` (a stalled cycle must
+    not advance the run's randomness).
+    """
+    eligible = [i for i, entry in enumerate(queue) if entry[1] <= now]
+    if not eligible:
+        return None
+    return eligible[rng.randrange(len(eligible))]
 
 
 class O3CoreBareMetalTbCL(Component):
@@ -240,6 +282,29 @@ class O3CoreBareMetalTbCL(Component):
         s._icache_pending = []  # list of FetchToICacheReq
         s._icache_resp_fifo = []  # list of [ICacheToFetchResp, countdown]
 
+        # Opt-in randomized I-cache timing/order (plan-set #123). Strict
+        # string compare: "0"/""/"false" are all OFF. `bool(os.environ...)`
+        # would turn the string "0" ON -- the trap this project has hit.
+        s._ic_rand_en = os.environ.get("PYO3_IC_RAND", "0") == "1"
+        s._ic_rand_seed = int(os.environ.get("PYO3_IC_RAND_SEED", "1") or 1)
+        s._ic_rand = random.Random(s._ic_rand_seed)
+        # Random-mode delivery queue: [ICacheToFetchResp, ready_cycle]. An
+        # entry may be delivered once s._dbg_cycle >= ready_cycle; among the
+        # eligible entries one is picked uniformly per cycle (single-slot
+        # icache_resp). The response DATA itself is read at request time
+        # (below, exactly as in default mode): the latency delays DELIVERY
+        # only, it does not re-read memory.
+        s._icache_rand_queue = []
+        if s._ic_rand_en:
+            # One line per run naming its randomness (never per cycle), so a
+            # cycle row can be tied to the seed that produced it.
+            print(
+                f"[TB] ic_rand=on seed={s._ic_rand_seed} "
+                f"lat=({P.L1_IC_LATENCY},{P.L2_IC_LATENCY},"
+                f"{P.MEM_IC_LATENCY}) p=(90,9,1)",
+                flush=True,
+            )
+
         def _icache_req_method(req):
             s._icache_pending.append(req)
 
@@ -285,7 +350,16 @@ class O3CoreBareMetalTbCL(Component):
                     icache_resp_fault_addr=fault_addr,
                     icache_resp_ready=True,
                 )
-                if s.core.icache_resp.rdy():
+                if s._ic_rand_en:
+                    # Opt-in random timing/order: the response is built
+                    # exactly as in default mode (data already read above);
+                    # only its DELIVERY is deferred to now + a fresh class
+                    # draw. It is queued whether or not the port is rdy.
+                    latency = _ic_rand_latency(s._ic_rand)
+                    s._icache_rand_queue.append(
+                        [resp, s._dbg_cycle + latency]
+                    )
+                elif s.core.icache_resp.rdy():
                     s.core.icache_resp(resp)
                 else:
                     # ROUND-2 FIX (rdy-guard): the core's icache_resp is a
@@ -297,6 +371,20 @@ class O3CoreBareMetalTbCL(Component):
                     # ICacheCL.up_forward_outputs (icache_cl.py:712-729).
                     s._icache_resp_fifo.append([resp, 0])
             s._icache_pending.clear()
+            if s._ic_rand_en:
+                # Random among ready: deliver at most ONE response per cycle
+                # (single-slot port), chosen uniformly from the entries whose
+                # ready_cycle has arrived. If the port is not rdy, or nothing
+                # is eligible, deliver nothing and leave the queue unchanged
+                # (and draw no RNG -- a stalled cycle is not a decision).
+                if s.core.icache_resp.rdy():
+                    pick = _ic_pick_ready(
+                        s._icache_rand_queue, s._dbg_cycle, s._ic_rand
+                    )
+                    if pick is not None:
+                        resp, _ready_cycle = s._icache_rand_queue.pop(pick)
+                        s.core.icache_resp(resp)
+                return
             remaining = []
             for entry in s._icache_resp_fifo:
                 if entry[1] == 0:
@@ -527,6 +615,11 @@ class O3CoreBareMetalTbCL(Component):
                 s._dcache_store_pending.clear()
                 s._tlb_resp_fifo.clear()
                 s._icache_resp_fifo.clear()
+                # Reset is the TB's only simulation start: re-seed the random
+                # I-cache responder here so a run's latency/order sequence is
+                # a pure function of PYO3_IC_RAND_SEED.
+                s._ic_rand.seed(s._ic_rand_seed)
+                s._icache_rand_queue.clear()
                 s._dcache_load_resp_fifo.clear()
                 s._dcache_store_resp_fifo.clear()
                 s.state_va_probe_phase = 0
