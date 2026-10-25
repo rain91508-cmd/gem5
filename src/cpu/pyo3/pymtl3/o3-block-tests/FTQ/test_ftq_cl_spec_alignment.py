@@ -10,7 +10,7 @@ Spec reference: FTQ Block Spec Sections 2-3, 9.
 from .conftest import (
     make_ftq,
     make_ftq_insert_req,
-    make_read_head_req,
+    read_head_view,
     tick_commit,
 )
 from o3.ftq_cl import FTQCL
@@ -119,9 +119,10 @@ class TestBbIdxRename:
         causing a TypeError.
 
         Spec reference: Section 9.2 - bb_idx is forwarded with the entry that
-        `read_head` converts.  (The rest of that sentence used to read "to the
-        ftq_to_fetch output"; ADR-0052 D13 deleted the FTQ -> Fetch push, and the
-        row now travels to Fetch only on the peek cursor / the fill's stamp.)
+        the head-view helper converts.  (The rest of that sentence used to read
+        "to the ftq_to_fetch output"; ADR-0052 D13 deleted the FTQ -> Fetch
+        push, and the row now travels to Fetch only on the peek cursor / the
+        fill's stamp.)
         """
         ftq = make_ftq()
         req = make_ftq_insert_req(
@@ -130,7 +131,7 @@ class TestBbIdxRename:
         ftq.insert(0, req)
         tick_commit(ftq)
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         assert resp.head_entry.ft_bb_idx == 42, (
             "ft_bb_idx should be 42 (forwarded from ftq_bb_idx), "
@@ -221,11 +222,11 @@ class TestPerThreadStorageManager:
         Restated 2026-10-19 for ADR-0052 D13 ruling 1.  This test's whole point was
         a sampling asymmetry: "sm.head(tid) is stale by 1 cycle because SM
         push_back is buffered, so use FTQ's own _state_head_valid[tid]".  The head
-        register is deleted, and `read_head` is now served by the very port the
-        peek and the pop use (`ftq_cl.read_head_method` returns
-        `sm_peek_front(tid)`), so the two views cannot be stale against each other
-        -- they are one read.  What is asserted now is that identity, which is the
-        law D13 replaced the asymmetry with.
+        register is deleted, and the test-only view is now served by the very
+        port the peek and the pop use (`sm_peek_front(tid)`), so the two views
+        cannot be stale against each other -- they are one read.  What is
+        asserted now is that identity, which is the law D13 replaced the
+        asymmetry with.
 
         Spec reference: Section 9.6 - head points to first entry after insert.
         """
@@ -233,7 +234,7 @@ class TestPerThreadStorageManager:
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_commit(ftq)
         entry = ftq.sm.peek_front(0)
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert entry is not None, (
             "the chain names the head after its commit (Section 9.6)"
         )
@@ -242,7 +243,7 @@ class TestPerThreadStorageManager:
             entry.start_pc,
             entry.end_pc,
         ), (
-            "read_head is a conversion of sm_peek_front, not a second copy "
+            "the test view is a conversion of sm_peek_front, not a second copy "
             "(ADR-0052 D13 ruling 1: the queue's only head view is the chain)"
         )
 
@@ -526,8 +527,8 @@ class TestResetStateNoReReadHead:
     written against was the CL re-reading a head after the reset and possibly
     populating `_head_reg`/`_head_valid` from another thread's entry.  The register
     is deleted, so the unconditional absence is now a property of the chain: a
-    per-thread clear frees that thread's chain and `read_head` -- which is
-    `sm_peek_front` -- has nothing left to re-read.
+    per-thread clear frees that thread's chain, and the only head view
+    (`sm_peek_front`) has nothing left to re-read.
 
     Spec reference: Section 2.9 - reset_state clears all state for the thread,
     including the head view (no re-read).
@@ -545,13 +546,13 @@ class TestResetStateNoReReadHead:
         tick_commit(ftq)
         ftq.insert(1, make_ftq_insert_req(ftq_tid=1, ftq_start_pc=0x2000))
         tick_commit(ftq)
-        assert ftq.read_head(0).head_valid is True
-        assert ftq.read_head(1).head_valid is True
+        assert read_head_view(ftq, 0).head_valid is True
+        assert read_head_view(ftq, 1).head_valid is True
 
         ftq.reset_state(0)
         tick_commit(ftq)
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is False, (
             "the reset thread has no head view: the chain it was read from is "
             "cleared, and there is no register to re-populate from another "
@@ -560,7 +561,7 @@ class TestResetStateNoReReadHead:
         assert resp.head_entry is None
         assert ftq.sm.peek_front(0) is None
         # The other thread's head is NOT what a re-read would have found.
-        assert ftq.read_head(1).head_entry.start_pc == 0x2000
+        assert read_head_view(ftq, 1).head_entry.start_pc == 0x2000
 
     def test_reset_state_no_head_register_surface_exists(self):
         """There is no head register left to re-read into after reset_state.
@@ -588,4 +589,4 @@ class TestResetStateNoReReadHead:
                 f"that outlives the chain it is read from is the defect class "
                 f"this class pins"
             )
-        assert ftq.read_head(0).head_entry is None
+        assert read_head_view(ftq, 0).head_entry is None

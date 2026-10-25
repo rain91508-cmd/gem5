@@ -309,7 +309,6 @@ class BACV2(Component):
         s.ftq_insert = CallerIfcCL(Type=None)
         s.ftq_squash = CallerIfcCL(Type=None)
         s.ftq_reset_state = CallerIfcCL(Type=None)
-        s.ftq_read_head = CallerIfcCL(Type=None)
         s.ftq_is_full = CallerIfcCL(Type=None)
         s.ftq_is_ready = CallerIfcCL(Type=None)
         # Type-0 decode anchor rung 2 (user ruling 2026-09-23, PART 2):
@@ -340,7 +339,6 @@ class BACV2(Component):
         s.ftq_insert //= s.ftq.bac_to_ftq
         s.ftq_squash //= s.ftq.squash
         s.ftq_reset_state //= s.ftq.reset_state
-        s.ftq_read_head //= s.ftq.read_head
         s.ftq_is_full //= s.ftq.is_full
         s.ftq_is_ready //= s.ftq.is_ready
         s.ftq_bb_idx_covering //= s.ftq.bb_idx_covering_pc

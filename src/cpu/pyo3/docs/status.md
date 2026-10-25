@@ -6,10 +6,24 @@
 
 ***
 
-Last updated: 2026-10-25 (**#125 gave `ftq_pops_suppressed` a block-level witness: the pop and the
-squash are callable in one cycle and the arm counts it exactly. The composed machine cannot reach
-it today (min fill-after-squash gap 6 cycles), but that is a scheduling fact, not a law — the arm
-and the residual term stay.**)
+Last updated: 2026-10-26 (**#109 deleted the dead FTQ `read_head` surface and its mixed view: BAC's
+never-called wire, `FrontendCL.get_ftq_head`, the interface types. Tests read the SM/peek view
+directly. All suites green; 204/204 dark and armed.**)
+
+**#109 CLOSED 2026-10-26 — the last head view that had no consumer is gone.**
+Deleted the FTQ `read_head` CalleeIfcCL and `ReadHeadResp`/`ReadHeadReq`, BAC's
+`ftq_read_head` CallerIfcCL and its wire (wired in 2022, never called), and
+`FrontendCL.get_ftq_head`. The port mixed a live chain (`sm_peek_front`, 0-cycle) with a
+committed count (`_state_ftq_count`), so it disagreed with itself in the cycle a pop or insert
+applied; #122's pattern, one layer down. The block tests now read the same view the model uses —
+`sm_peek_front` plus the live `sm_count`, through the test-only `read_head_view` helper (60 FTQ
+sites, 5 FrontEnd sites, one BACV2 stub removed). `FTQHeadEntry` survives for the peek. Specs
+restated: FTQ §4.2 is a deletion notice; BAC §1.2, FrontEnd §6.3 and Fetch §1.1 no longer
+document the port. Gates: FTQ 157, FrontEnd 21, BACV2 95, Fetch 269 (plus O3Control 45, Commit
+70, ROB 59); six committed streams and cycles identical; checker no new findings (one R32 waiver
+retired with the code); `-p-` **204/204 dark and 204/204 armed** (`/tmp/109_pm_*.log`). Cosmetic
+follow-up: the interface module is `FTQHeadEntry`-only but still named `ftq_read_head_ifc.py`;
+rename folded into #126.
 
 **#125 CLOSED 2026-10-25 — the suppressed-pop arm has a witness, and it stays.**
 `FTQ/test_ftq_pops_suppressed_witness.py` builds the state directly at the FTQ's own contract:

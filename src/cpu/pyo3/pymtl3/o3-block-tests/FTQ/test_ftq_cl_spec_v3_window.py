@@ -25,6 +25,7 @@ from conftest import (
     make_ftq,
     make_ftq_insert_req,
     make_pop_head_req,
+    read_head_view,
     tick_commit,
 )
 
@@ -173,7 +174,7 @@ class TestWindowFieldsRoundTrip:
     """
 
     def test_window_base_and_slots_valid_round_trip(self):
-        """insert -> read_head preserves all three new fields verbatim."""
+        """insert -> head view preserves all three new fields verbatim."""
         ftq = make_ftq()
         start_pc = 0x1008
         wbase = align_down(start_pc)
@@ -192,7 +193,7 @@ class TestWindowFieldsRoundTrip:
         )
         tick_commit(ftq)
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         e = resp.head_entry
         assert e.window_base == wbase
@@ -207,7 +208,7 @@ class TestWindowFieldsRoundTrip:
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
         tick_commit(ftq)
-        e = ftq.read_head(0).head_entry
+        e = read_head_view(ftq, 0).head_entry
         assert e.window_base == 0
         assert e.slots_valid == 0
         assert e.start_pc == 0x2000
@@ -246,7 +247,7 @@ class TestSlotsValidIsAbsolutelyIndexed:
         )
         tick_commit(ftq)
 
-        e = ftq.read_head(0).head_entry
+        e = read_head_view(ftq, 0).head_entry
         assert e.slots_valid == slots_valid, (
             "slots_valid must stay ABSOLUTE-indexed; a compaction to 0..n-1 "
             f"would give {bin(0b111)}"
@@ -277,7 +278,7 @@ class TestSlotsValidIsAbsolutelyIndexed:
         )
         tick_commit(ftq)
 
-        e = ftq.read_head(0).head_entry
+        e = read_head_view(ftq, 0).head_entry
         assert e.slots_valid == 0xFFFF
         # 16 members at 2B granularity exactly tile the window.
         assert bin(e.slots_valid).count("1") == SLOTS
@@ -297,7 +298,7 @@ class TestSlotsValidIsAbsolutelyIndexed:
             ),
         )
         tick_commit(ftq)
-        e = ftq.read_head(0).head_entry
+        e = read_head_view(ftq, 0).head_entry
         assert e.slots_valid == 0xFFFF
 
 
@@ -343,7 +344,7 @@ class TestNoBbIdxInheritance:
             ),
         )
         tick_commit(ftq)
-        assert ftq.read_head(0).head_entry.ft_bb_idx == 11
+        assert read_head_view(ftq, 0).head_entry.ft_bb_idx == 11
 
         # Pop FT1 -- unconditional since ADR-0052 D13, no arming event needed.
         ftq.pop_head(make_pop_head_req(tid=0))
@@ -361,7 +362,7 @@ class TestNoBbIdxInheritance:
         )
         tick_commit(ftq)
 
-        e = ftq.read_head(0).head_entry
+        e = read_head_view(ftq, 0).head_entry
         assert e.ft_bb_idx == 22, (
             "a branch-less FT must carry its own bb_idx (22), not the "
             "previous branch FT's (11)"
@@ -389,7 +390,7 @@ class TestNoBbIdxInheritance:
             ),
         )
         tick_commit(ftq)
-        assert ftq.read_head(0).head_entry.ft_bb_idx == 0
+        assert read_head_view(ftq, 0).head_entry.ft_bb_idx == 0
 
     def test_a_bac_to_ftq_insert_also_does_not_inherit(self):
         """The `bac_to_ftq` twin path lost its propagation branch too."""
@@ -409,7 +410,7 @@ class TestNoBbIdxInheritance:
             )
         )
         tick_commit(ftq)
-        assert ftq.read_head(0).head_entry.ft_bb_idx == 44
+        assert read_head_view(ftq, 0).head_entry.ft_bb_idx == 44
 
 
 # =====================================================================
@@ -456,7 +457,7 @@ class TestDuplicateBbIdxIsLegal:
         assert ftq.size(0) == 2, (
             "duplicate bb_idx must not dedupe: both of a BB's FTs are entries"
         )
-        e = ftq.read_head(0).head_entry
+        e = read_head_view(ftq, 0).head_entry
         assert e.ft_bb_idx == 7
         assert e.start_pc == 0x1000
 
@@ -468,7 +469,7 @@ class TestDuplicateBbIdxIsLegal:
         tick_commit(ftq, 2)
 
         assert ftq.size(0) == 1
-        e2 = ftq.read_head(0).head_entry
+        e2 = read_head_view(ftq, 0).head_entry
         assert e2 is not None
         assert e2.ft_bb_idx == 7
         assert e2.start_pc == 0x1008
@@ -490,9 +491,9 @@ class TestDuplicateBbIdxIsLegal:
                 f"{name} must be gone: a bb_idx-keyed lookup collides across "
                 "a BB's FTs (delta §1.2)"
             )
-        # `read_head` answers from the head register, not from any such dict.
+        # The head view is a conversion of the SM chain, not any such dict.
         self._insert_two_sharing_a_bb_idx(ftq)
-        e = ftq.read_head(0).head_entry
+        e = read_head_view(ftq, 0).head_entry
         assert e.ft_bb_idx == 7
         assert e.start_pc == 0x1000
         assert e.is_branch is False
@@ -535,7 +536,7 @@ class TestDuplicateBbIdxIsLegal:
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq, 2)
 
-        e = ftq.read_head(0).head_entry
+        e = read_head_view(ftq, 0).head_entry
         assert e is not None
         assert e.start_pc == wbase + 16
         assert e.window_base == wbase
@@ -570,14 +571,14 @@ class TestPopRemovesTheHead:
             ),
         )
         tick_commit(ftq)
-        assert ftq.read_head(0).head_entry.ft_bb_idx == 55
+        assert read_head_view(ftq, 0).head_entry.ft_bb_idx == 55
 
         # The pop Fetch issues on every correctly-predicted target: nothing to
         # arm it with (D13), and no response to read.
         assert ftq.pop_head(make_pop_head_req(tid=0)) is None
         tick_commit(ftq)
 
-        head = ftq.read_head(0)
+        head = read_head_view(ftq, 0)
         assert head.head_valid is False, (
             "a popped FT must not remain readable"
         )
@@ -608,7 +609,7 @@ class TestPopRemovesTheHead:
         tick_commit(ftq)
         tick_commit(ftq)
 
-        head = ftq.read_head(0)
+        head = read_head_view(ftq, 0)
         assert head.head_valid is True
         assert head.head_entry.ft_bb_idx == 66, (
             "the next FT must carry its own bb_idx, not a cleared 0"
@@ -650,7 +651,7 @@ class TestAllNotTakenEdgeFt:
         )
         tick_commit(ftq)
 
-        e = ftq.read_head(0).head_entry
+        e = read_head_view(ftq, 0).head_entry
         assert e.is_branch is True
         assert e.pred_target == 0
         assert e.term_kind == int(TermKind.NO_TERMINAL)
@@ -678,7 +679,7 @@ class TestAllNotTakenEdgeFt:
             ),
         )
         tick_commit(ftq)
-        e = ftq.read_head(0).head_entry
+        e = read_head_view(ftq, 0).head_entry
         # ADR-0052 D16: the stop-and-jump predicate is the stated kind, not a
         # sentinel read off an address -- an all-NT FT says NO_TERMINAL, so the
         # target's granule is not an exit and Fetch falls through to the next

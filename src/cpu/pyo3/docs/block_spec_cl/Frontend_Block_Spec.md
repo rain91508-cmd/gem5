@@ -775,7 +775,7 @@ commit time.
 
 | Interface | Direction | Purpose |
 |-----------|-----------|---------|
-| `ftq_to_fetch` (read_head) | FTQ → Fetch | Combinational read of head entry |
+| ~~`ftq_to_fetch` (read_head)~~ | — | **DELETED (ADR-0052 D13; task #109).** The combinational head delivery to Fetch went with the head cache; `read_head` was a BAC-side port with no caller, deleted in #109. Fetch's only queue read is the cursor |
 | `pop_head` | Fetch → FTQ | Dequeue head entry after consumption |
 | `invalidate` | Fetch → FTQ | Block Fetch consumption after popHead failure or PC out-of-range |
 

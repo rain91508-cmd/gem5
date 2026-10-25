@@ -14,7 +14,6 @@ the whole pop_head refusal protocol; see the note under Spec Change 4 below.
 from .conftest import (
     make_ftq,
     make_ftq_insert_req,
-    make_read_head_req,
     tick_commit,
 )
 from o3.ftq_cl import FTQCL

@@ -30,7 +30,7 @@ State Invariants:
   - All state mutations occur only in @update_ff (via pending buffers)
 
 Interface Contract:
-  - CalleeIfcCL (read): read_head, is_full, is_ready,
+  - CalleeIfcCL (read): is_full, is_ready,
     is_head_ready, size, num_free_entries, is_empty,
     get_oldest_bpu_anchor (mechanism kept, squash-anchor role retired — §1.2),
     get_by_bb_idx_ifc (v1-dead; raises — §1.2)
@@ -57,11 +57,7 @@ from .interfaces.ftq_ctrl_ifc import (
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
 )
-from .interfaces.ftq_read_head_ifc import (
-    FTQHeadEntry,
-    ReadHeadReq,
-    ReadHeadResp,
-)
+from .interfaces.ftq_read_head_ifc import FTQHeadEntry
 from .params import O3Params as P
 from .storage_manager_cl import StorageManagerCL
 
@@ -365,39 +361,15 @@ class FTQCL(Component):
 
         # Combinational read interfaces (CalleeIfcCL, always ready)
         # ------------------------------------------------------------------
-
-        def read_head_method(tid):
-            """Read the queue head straight off the storage manager.
-
-            Spec reference: Section 2.3.1, Section 3.2.
-            Returns ReadHeadResp.
-
-            ADR-0052 D13: this used to read `_head_reg[tid]`, a register whose job
-            was to present a head one cycle before the SM's commit made it peekable.
-            Its only real consumer was Fetch's head cache; what is left (BAC's read
-            port, which is wired and never called, and the block tests) wants the
-            queue's ACTUAL head, which is the same `sm_peek_front` the peek port and
-            the pop read -- so head and peek can no longer disagree.
-            """
-            head_ready = (
-                s._state_ftq_status[tid] != FTQCL.INVALID
-                and s._state_ftq_count[tid] > 0
-            )
-            entry_count = s._state_ftq_count[tid]
-            entry = s.sm_peek_front(tid)
-            head_valid = entry is not None and (
-                s._state_ftq_status[tid] != FTQCL.INVALID
-            )
-            return ReadHeadResp(  # cl_check: allow=R32
-                head_valid=head_valid,
-                head_entry=(
-                    None if entry is None else _entry_to_head_entry(entry)
-                ),
-                head_ready=head_ready,
-                entry_count=entry_count,
-            )
-
-        s.read_head = CalleeIfcCL(method=read_head_method, rdy=lambda: True)
+        #
+        # ADR-0052 D13 + task #109 deleted the `read_head` port.  Its only
+        # model-side consumer was Fetch's head cache (deleted by D13); BAC's
+        # `ftq_read_head` caller was wired and never called, and the FrontEnd's
+        # `get_ftq_head` was a test/diagnostic wrapper.  The port also mixed the
+        # SM chain's 0-cycle view (`sm_peek_front`) with `_state_ftq_count`, a
+        # committed count one cycle behind -- the split #109 exists to remove.
+        # The queue's ONE head view is `sm_peek_front(tid)`; the peek port below
+        # converts that same entry to `FTQHeadEntry`.
 
         def is_full_method(tid):
             """Check if FTQ is full for a given thread (back-pressure).

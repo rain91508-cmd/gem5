@@ -18,6 +18,7 @@ Module caching strategy:
 import os
 import sys
 import types
+from dataclasses import dataclass
 
 # Step 1: Import real pymtl3 FIRST
 import pymtl3
@@ -66,7 +67,6 @@ from o3.ftq_cl import FTQCL
 # Import interface types needed by factory helpers
 from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
 from o3.interfaces.ftq_pop_head_ifc import PopHeadReq
-from o3.interfaces.ftq_read_head_ifc import ReadHeadReq
 
 # ---------------------------------------------------------------------------
 # FTQ-specific factory helpers
@@ -101,9 +101,46 @@ def make_pop_head_req(**kwargs):
     return PopHeadReq(**kwargs)
 
 
-def make_read_head_req(**kwargs):
-    """Create a ReadHeadReq with default values."""
-    return ReadHeadReq(**kwargs)
+@dataclass
+class ReadHeadView:
+    """The four fields the tests read off the deleted `read_head` port."""
+
+    head_valid: bool = False
+    head_entry: object = None
+    head_ready: bool = False
+    entry_count: int = 0
+
+
+def read_head_view(ftq, tid):
+    """TEST-ONLY head view, computed from ONE source.
+
+    Task #109 deleted `FTQCL.read_head`: it had no model-side caller (BAC's
+    `ftq_read_head` was wired and never called, the FrontEnd's `get_ftq_head`
+    was a test/diagnostic wrapper), and it mixed the SM chain's 0-cycle view
+    (`sm_peek_front`) with `_state_ftq_count`, a committed count one cycle
+    behind.  This helper preserves what the block tests actually used while
+    keeping every field on the SM's live chain plus the per-thread status:
+
+      - head_entry: `ftq._entry_to_head_entry(ftq.sm_peek_front(tid))`
+      - head_valid: a chain head exists and the thread is not INVALID
+      - head_ready: the same condition (it was `status != INVALID and
+        count > 0`; the chain's live count is > 0 exactly when the head exists)
+      - entry_count: `ftq.sm_count(tid)` -- the SM's live chain count, NOT the
+        one-cycle-behind `_state_ftq_count`
+
+    Tests must use this instead of reaching for either `_state_ftq_count` or a
+    second head notion; there is one head view (ADR-0052 D13 ruling 1).
+    """
+    entry = ftq.sm_peek_front(tid)
+    status_ok = ftq._state_ftq_status[tid] != FTQCL.INVALID
+    return ReadHeadView(
+        head_valid=entry is not None and status_ok,
+        head_entry=(
+            None if entry is None else ftq._entry_to_head_entry(entry)
+        ),
+        head_ready=status_ok and entry is not None,
+        entry_count=ftq.sm_count(tid),
+    )
 
 
 def tick_commit(ftq, n=1):

@@ -330,7 +330,15 @@ class FrontendV2Driver:
                 )
             )
         dut.sim_tick()
-        self.ftq_heads.append(dut.get_ftq_head(0))
+        # The queue's ONE head view is the SM chain.  Convert the live peek to
+        # the FTQHeadEntry shape this driver records (task #109 deleted the
+        # FrontEnd wrapper and the FTQ port it read).
+        entry = dut.bac.ftq.sm_peek_front(0)
+        self.ftq_heads.append(
+            None
+            if entry is None
+            else dut.bac.ftq._entry_to_head_entry(entry)
+        )
         self.bpu_anchors.append(dut.bac.bpu.cur_bb_idx_value())
         self.fd_insts.extend(self.fetch_pool(0))
 
@@ -436,9 +444,9 @@ class TestComposition:
         assert dut.bac.btb_window_req.method.method is not None
         assert dut.bac.predict_ft.method.method is not None
         assert dut.bac.ftq_insert.method.method is not None
-        # BAC's own read port survives: `FTQHeadEntry` is what the queue's read
-        # head returns off the SM chain (D13 kept the type, deleted the push).
-        assert dut.bac.ftq.read_head.method is not None
+        # `FTQHeadEntry` survives on the peek port (the queue's one head view);
+        # Fetch's old cached-head caller is deleted (#109).
+        assert dut.bac.ftq.ftq_peek_peek.method is not None
         # The Fetch <-> FTQ pop/peek handshake is the path the L9a stall trace
         # runs through; assert every leg is bound.
         assert dut.fetch.ftq_pop_head.method.method is not None
@@ -567,7 +575,7 @@ class TestComposition:
         `bpu._state_cur_bb_idx`, a committed register one cycle behind the
         allocation, and it held because the head it was paired with was the FTQ's
         committed HEAD REGISTER — also one cycle behind.  D13 deleted the register
-        and made `get_ftq_head` read the SM chain (0-cycle), so the pair now mixes
+        and made the head view the SM chain (0-cycle), so the pair now mixes
         a live head with a stale anchor and the first head of a run reads row 0
         against anchor -1.  Both sides are therefore read from the live view the
         model publishes: `bpu.cur_bb_idx_value()` ("the newest allocated row",
@@ -684,6 +692,15 @@ class TestComposition:
         thing that can happen.  Both are stronger than what they replace, and the
         parked state this pin exists to catch — a head that is absent WHILE THE PC
         FREEZES — is still what fails them.
+
+        Restated 2026-10-26 for task #109: the FrontEnd's head-read wrapper (and
+        the FTQ port behind it) is deleted.  The parent-side read in clause (a) is
+        now the FTQ's own `sm_peek_front` caller port, compared with the SM
+        child's `peek_front` — two paths onto the same chain, so a disagreement
+        is still a second-source bug.  Clause (b)'s "entries present" test is
+        the chain's own walk (`sm.count_entries`), not the committed
+        `_state_ftq_count`; the mixed committed-count/head view this test used
+        to pin is exactly the split #109 removes.
         """
         dut = make_frontend_v2(cfg_initial_pc=0x1000)
         drv = FrontendV2Driver(dut, words=[JAL_X0_8, NOP, NOP, NOP])
@@ -698,22 +715,21 @@ class TestComposition:
         headless_cycles = 0
         for _ in range(6):
             drv.run(1)
-            head = dut.get_ftq_head(0)
-            entry = ftq.sm.peek_front(0)
-            assert (head is None) == (entry is None), (
-                "the queue has one head view: the parent's read and the chain "
+            entry = ftq.sm_peek_front(0)
+            child_entry = ftq.sm.peek_front(0)
+            assert (entry is None) == (child_entry is None), (
+                "the queue has one head view: the FTQ's read and the chain "
                 "disagree on whether a head exists"
             )
-            if head is not None and entry is not None:
-                assert head.start_pc == entry.start_pc, (
-                    f"head view {head.start_pc:#x} != chain head "
-                    f"{entry.start_pc:#x}"
+            if entry is not None and child_entry is not None:
+                assert entry.start_pc == child_entry.start_pc, (
+                    f"head view {entry.start_pc:#x} != chain head "
+                    f"{child_entry.start_pc:#x}"
                 )
-            if ftq.size(0) > 0 and head is None:
-                # The committed count is the STRICTER side here: the chain can
-                # present a head a cycle before `_state_ftq_count` commits it, so
-                # "count > 0 and no head" cannot be excused as a sampling skew in
-                # the other direction.
+            if ftq.sm.count_entries(0) > 0 and entry is None:
+                # One-view check: `sm_peek_front` and `count_entries` both walk
+                # `_next_head`, so this counts a disagreement, not a sampling
+                # skew between the chain and a committed count.
                 headless_cycles += 1
 
         assert pt.get_pc() > pc_at_6, (
@@ -1100,7 +1116,9 @@ for _c in range(10):
     anchor_before = dut.bac.bpu._next_cur_bb_idx[0]
     drv.tick()
     bp = dut.bac.bpu
-    head = dut.get_ftq_head(0)
+    # The queue's ONE head view is the SM chain (task #109 deleted the
+    # FrontEnd wrapper and the FTQ read port it used).
+    head = dut.bac.ftq.sm_peek_front(0)
     traj.append((
         anchor_before,
         bp._state_cur_bb_idx[0],
@@ -1108,7 +1126,7 @@ for _c in range(10):
         int(dut.bac.get_status(0)),
         bp._state_alloc_total,
         bp._state_predicted_ft,
-        head.ft_bb_idx if head else -1,
+        head.bb_idx if head else -1,
         head.slots_valid if head else -1,
     ))
 summary = (

@@ -1,6 +1,6 @@
 """Comprehensive tests for FTQCL component.
 
-Tests cover all 15 groups: construction/reset, insert, readHead, popHead,
+Tests cover all 15 groups: construction/reset, insert, head view, popHead,
 squash, invalidate, resetState, status queries,
 control signal arbitration, the head view and the surfaces ADR-0052 D13 deleted,
 SMT multi-thread, recovery timing, FTQ entry computed properties,
@@ -11,8 +11,8 @@ ADR-0052 D13 ruling 1 (2026-10-18) deleted the FTQ's head register and its
 SRAM-read bubble: `FTQCL._state_head_reg` / `_state_head_valid` /
 `_state_sram_read_pending` / `_pending_push_to_fetch` / the `ftq_to_fetch` send
 port.  Every head assertion below therefore reads the surviving view -- the
-storage manager's chain (`sm_peek_front`, served by `read_head`) -- or pins the
-deletion.
+storage manager's chain (`sm_peek_front`, via the test-only `read_head_view`
+helper) -- or pins the deletion.
 """
 
 import pytest
@@ -21,7 +21,7 @@ from .conftest import (
     make_ftq,
     make_ftq_insert_req,
     make_pop_head_req,
-    make_read_head_req,
+    read_head_view,
     tick_commit,
 )
 from o3.ftq_cl import FTQCL
@@ -90,7 +90,7 @@ class TestConstructionAndReset:
         assert ftq._state_ftq_status[0] == FTQCL.VALID
         assert ftq.is_ready(0) is True
         assert ftq.is_empty(0) is True
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is False
         assert resp.head_entry is None
 
@@ -183,7 +183,7 @@ class TestInsertOperations:
         ftq.insert(0, req)
         tick_commit(ftq)
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         entry = resp.head_entry
         assert entry.start_pc == 0x1000
@@ -197,20 +197,20 @@ class TestInsertOperations:
         """Inserting into an empty queue makes the head view valid.
 
         Restated 2026-10-19 for ADR-0052 D13 ruling 1: there is no head register
-        to be "made valid by the forward path" -- `read_head` reads the same
+        to be "made valid by the forward path" -- the chain head is the same
         `sm_peek_front` the peek port and the pop read, so the head view appears
         with the entry's commit and nothing precedes it.  The "empty queue first"
         half of the pin is now the absence of a head view, read off the same port.
         """
         ftq = make_ftq()
-        assert ftq.read_head(0).head_valid is False, (
+        assert read_head_view(ftq, 0).head_valid is False, (
             "an empty queue presents no head: the chain is the only head view"
         )
 
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_commit(ftq)
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
 
     def test_insert_full_status(self):
@@ -225,7 +225,7 @@ class TestInsertOperations:
         assert ftq.is_full(0) is True
 
     def test_insert_bb_idx_forwarding(self):
-        """`ft_bb_idx` reaches the head view that `read_head` returns.
+        """`ft_bb_idx` reaches the head view that the SM chain publishes.
 
         Spec reference: Section 9.2 -- bb_idx is the universal index into the
         StorageManager.  The v1 continuation of that sentence ("forwarded from
@@ -241,21 +241,21 @@ class TestInsertOperations:
         ftq.insert(0, req)
         tick_commit(ftq)
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         assert resp.head_entry.ft_bb_idx == 42
 
 
 # =====================================================================
-# Group 3: ReadHead Operations
+# Group 3: Head View Operations
 # =====================================================================
 
 
-class TestReadHeadOperations:
-    """Group 3: FTQ read_head operations."""
+class TestHeadViewOperations:
+    """Group 3: FTQ head-view operations (the deleted read port's restatement)."""
 
-    def test_read_head_returns_entry(self):
-        """read_head returns the head entry after insert."""
+    def test_head_view_returns_entry(self):
+        """The head view returns the head entry after insert."""
         ftq = make_ftq()
         ftq.insert(
             0,
@@ -265,23 +265,23 @@ class TestReadHeadOperations:
         )
         tick_commit(ftq)
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         assert resp.head_entry is not None
         assert resp.head_entry.start_pc == 0x1000
         assert resp.head_entry.end_pc == 0x1010
 
-    def test_read_head_empty(self):
-        """read_head on empty queue returns head_valid=False."""
+    def test_head_view_empty(self):
+        """The head view on an empty queue returns head_valid=False."""
         ftq = make_ftq()
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is False
         assert resp.head_entry is None
         assert resp.head_ready is False
         assert resp.entry_count == 0
 
-    def test_read_head_invalid(self):
-        """read_head when INVALID returns head_valid=False."""
+    def test_head_view_invalid(self):
+        """The head view when INVALID returns head_valid=False."""
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_commit(ftq)
@@ -290,13 +290,13 @@ class TestReadHeadOperations:
         ftq.invalidate_ifc(0)
         tick_commit(ftq)
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         # head_valid requires status != INVALID
         assert resp.head_valid is False
         assert resp.head_ready is False
 
-    def test_read_head_correct_thread(self):
-        """read_head returns the correct thread's head entry."""
+    def test_head_view_correct_thread(self):
+        """The head view returns the correct thread's head entry."""
         ftq = make_ftq(cfg_max_threads=2)
         ftq.insert(
             0,
@@ -309,12 +309,12 @@ class TestReadHeadOperations:
         )
         tick_commit(ftq)
 
-        resp0 = ftq.read_head(0)
-        resp1 = ftq.read_head(1)
+        resp0 = read_head_view(ftq, 0)
+        resp1 = read_head_view(ftq, 1)
         assert resp0.head_entry.start_pc == 0x1000
         assert resp1.head_entry.start_pc == 0x2000
 
-    def test_read_head_not_valid_after_pop(self):
+    def test_head_view_not_valid_after_pop(self):
         """After the last entry is popped the queue presents no head (ADR-0052 D13
         ruling 1: the head view is the chain, and the chain is empty)."""
         ftq = make_ftq()
@@ -326,7 +326,7 @@ class TestReadHeadOperations:
         tick_commit(ftq)
 
         # head_valid should be False (queue is empty)
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is False
 
     def test_head_ready_signal(self):
@@ -388,10 +388,10 @@ class TestPopHeadOperations:
         """
         ftq = make_ftq()
         # No insert at all: thread 0 has no head.  (Read off the head VIEW --
-        # ADR-0052 D13 ruling 1 deleted the head register, so `read_head` and the
-        # SM chain are the only way to say "no head".)
+        # ADR-0052 D13 ruling 1 deleted the head register, so the SM chain is
+        # the only way to say "no head".)
         assert ftq.size(0) == 0
-        assert ftq.read_head(0).head_valid is False
+        assert read_head_view(ftq, 0).head_valid is False
 
         with pytest.raises(AssertionError) as excinfo:
             ftq.pop_head(make_pop_head_req(tid=0))
@@ -425,7 +425,7 @@ class TestPopHeadOperations:
         )
 
     def test_pop_head_advances_head(self):
-        """pop_head removes the head and next read_head returns the next entry."""
+        """pop_head removes the head and the next head view returns the next entry."""
         ftq = make_ftq()
         ftq.insert(
             0,
@@ -445,7 +445,7 @@ class TestPopHeadOperations:
         tick_commit(ftq, n=2)
 
         # After bubble resolves, head should be the second entry
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         assert resp.head_entry.start_pc == 0x2000
 
@@ -473,12 +473,12 @@ class TestPopHeadOperations:
             make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000),
         )
         tick_commit(ftq)
-        assert ftq.read_head(0).head_entry.start_pc == 0x1000
+        assert read_head_view(ftq, 0).head_entry.start_pc == 0x1000
 
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)  # one commit is enough: there is nothing to re-read
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         assert resp.head_entry.start_pc == 0x2000
         # The head view and the chain are one and the same object's fields
@@ -510,7 +510,7 @@ class TestPopHeadOperations:
             tick_commit(ftq)
 
         for i in range(3):
-            resp = ftq.read_head(0)
+            resp = read_head_view(ftq, 0)
             assert resp.head_valid is True
             assert resp.head_entry.start_pc == 0x1000 + i * 0x100
             ftq.pop_head(make_pop_head_req(tid=0))
@@ -611,11 +611,11 @@ class TestSquashOperations:
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0))
         tick_commit(ftq)
-        assert ftq.read_head(0).head_valid is True
+        assert read_head_view(ftq, 0).head_valid is True
 
         ftq.squash(0)
         tick_commit(ftq)
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is False
         assert resp.head_entry is None
         assert ftq.sm.peek_front(0) is None
@@ -639,8 +639,8 @@ class TestSquashOperations:
         Restated 2026-10-19 for ADR-0052 D13 ruling 1: the per-thread
         independence this pinned is a property of the SM chains now, not of a
         per-thread head register (which is deleted).  Spec reference: Section 2.7
-        -- per-thread state is independent; `read_head(tid)` is that thread's
-        chain head, so a flush of tid 0 must not rename or void tid 1's head.
+        -- per-thread state is independent; each thread's chain head is its own,
+        so a flush of tid 0 must not rename or void tid 1's head.
         """
         ftq = make_ftq(cfg_max_threads=2)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
@@ -649,16 +649,16 @@ class TestSquashOperations:
         tick_commit(ftq)
 
         # Verify both head views name their own thread's entry.
-        assert ftq.read_head(0).head_entry.start_pc == 0x1000
-        assert ftq.read_head(1).head_entry.start_pc == 0x2000
+        assert read_head_view(ftq, 0).head_entry.start_pc == 0x1000
+        assert read_head_view(ftq, 1).head_entry.start_pc == 0x2000
 
         ftq.squash(0)
         tick_commit(ftq)
 
-        assert ftq.read_head(0).head_valid is False, (
+        assert read_head_view(ftq, 0).head_valid is False, (
             "the flushed thread presents no head"
         )
-        resp1 = ftq.read_head(1)
+        resp1 = read_head_view(ftq, 1)
         assert resp1.head_valid is True
         assert resp1.head_entry.start_pc == 0x2000
         assert ftq.size(1) == 1
@@ -877,7 +877,7 @@ class TestHeadViewAndDeletedSurfaces:
         so the pin is now `hasattr` rather than a bit read.
         """
         ftq = make_ftq()
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is False
         assert resp.head_entry is None
         assert ftq.is_empty(0) is True
@@ -894,9 +894,9 @@ class TestHeadViewAndDeletedSurfaces:
 
     def test_head_view_is_the_sm_chain_after_insert(self):
         """ADR-0052 D13 ruling 1: the queue's only head view IS the storage
-        manager's chain -- `read_head` converts the same `sm_peek_front` entry the
-        peek port and the pop read, so the two can no longer disagree, and there
-        is no SRAM-read bubble between an insert and a head.
+        manager's chain -- the test helper converts the same `sm_peek_front`
+        entry the peek port and the pop read, so the two can no longer disagree,
+        and there is no SRAM-read bubble between an insert and a head.
 
         Restated from `test_head_reg_set_on_insert` and the deleted
         `test_head_reg_forward_on_insert_empty` (the "forward path" it named was
@@ -911,14 +911,14 @@ class TestHeadViewAndDeletedSurfaces:
         )
         tick_commit(ftq)
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         entry = ftq.sm.peek_front(0)
         assert resp.head_valid is True
         assert resp.head_entry.start_pc == 0x1000
         assert resp.head_entry.end_pc == 0x1010
         assert entry is not None, (
-            "the chain itself names the head: read_head is a conversion of it, "
-            "not a second copy"
+            "the chain itself names the head: the test view is a conversion of "
+            "it, not a second copy"
         )
         assert (resp.head_entry.start_pc, resp.head_entry.end_pc) == (
             entry.start_pc,
@@ -939,13 +939,13 @@ class TestHeadViewAndDeletedSurfaces:
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        assert ftq.read_head(0).head_valid is False, (
+        assert read_head_view(ftq, 0).head_valid is False, (
             "the request alone is not a head: nothing is peekable until the "
             "insert commits"
         )
         tick_commit(ftq)
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
 
     def test_head_view_has_no_pending_state_after_a_pop(self):
@@ -974,7 +974,7 @@ class TestHeadViewAndDeletedSurfaces:
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)  # one commit: the pop is applied like any SM operation
 
-        assert ftq.read_head(0).head_entry.start_pc == 0x2000
+        assert read_head_view(ftq, 0).head_entry.start_pc == 0x2000
         assert not hasattr(ftq, "_push_ftq_to_fetch"), (
             "the push that used to repair a popped head is deleted with the "
             "head register (ADR-0052 D13 ruling 1)"
@@ -1109,8 +1109,8 @@ class TestSMTMultiThread:
         ftq.insert(1, make_ftq_insert_req(ftq_tid=1, ftq_start_pc=0x2000))
         tick_commit(ftq)
 
-        resp0 = ftq.read_head(0)
-        resp1 = ftq.read_head(1)
+        resp0 = read_head_view(ftq, 0)
+        resp1 = read_head_view(ftq, 1)
         assert resp0.head_entry.start_pc == 0x1000
         assert resp1.head_entry.start_pc == 0x2000
 
@@ -1265,7 +1265,7 @@ class TestConcurrentOperations:
         # Expected: size = 2 (was 2, net zero change)
         assert ftq.size(0) == 2
         # Pop still removes the head entry (0x1000)
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         assert resp.head_entry.start_pc == 0x2000  # Second entry is now head
 
@@ -1302,7 +1302,7 @@ class TestEdgeCases:
         assert ftq.size(0) == 1
         assert ftq.is_full(0) is True
 
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         assert resp.head_entry.start_pc == 0x1000
 
@@ -1341,7 +1341,7 @@ class TestEdgeCases:
         tick_commit(ftq)
 
         assert ftq.size(0) == 1
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         assert resp.head_entry.start_pc == 0x4000
 
@@ -1357,7 +1357,7 @@ class TestEdgeCases:
         tick_commit(ftq)
 
         assert ftq.size(0) == 1
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         assert resp.head_entry.start_pc == 0x2000
 
@@ -1397,7 +1397,7 @@ class TestEdgeCases:
         tick_commit(ftq)
 
         # First entry has bb_idx=10 (forwarded on insert)
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_entry.ft_bb_idx == 10
 
         ftq.pop_head(make_pop_head_req(tid=0))
@@ -1407,6 +1407,6 @@ class TestEdgeCases:
         tick_commit(ftq, n=2)
 
         # Second entry's bb_idx is correctly read from SRAM
-        resp = ftq.read_head(0)
+        resp = read_head_view(ftq, 0)
         assert resp.head_valid is True
         assert resp.head_entry.ft_bb_idx == 20  # bb_idx stored in SRAM

@@ -57,8 +57,9 @@ Fetch's only view of the queue is the request cursor's position, read through th
 | `ftq_peek_reset[MaxThreads]` | MaxThreads | Re-seat the cursor on the current head (squash / reset). Idempotent per thread |
 | ~~`ftq_peek_read_stall[MaxThreads]`~~ | — | **Deleted (ADR-0052 D9.2):** the pop no longer consults the request cursor, so there is no stall to report |
 
-BAC's own read of the head is a separate port (`read_head`, §4.2) and answers from the SM chain, not from a
-register: the queue has one head, and it is the chain's front.
+BAC's old head-read port (`read_head`) is **DELETED** (task #109, §4.2): it had no model-side caller and mixed
+the live chain with a committed count. The queue still has one head, and it is the chain's front; the pop and
+the peek read it.
 
 ### 1.3 Fetch → FTQ: Control Signals (Combinational)
 
@@ -157,7 +158,7 @@ register whose job was to hide one):**
 | Assemble | — | — | The walk reads `AB0 ∪ AB1`; consumption is slot motion only and raises no pop (D14 rule 3) |
 
 There is no "pop, then wait one cycle for the next head" step: with no head register, the head is the chain's
-front, which every reader (`read_head`, the peek port, the pop) reads from the same place.
+front, which the peek port and the pop read from the same place.
 
 ### 2.2 BB-Row Lifecycle Flow
 
@@ -307,9 +308,9 @@ Per thread:
 
 SRAM port requirements: 1 write port (BAC enqueue) + 1 head read port + 1 **request-cursor read port**.
 
-- The **head read** answers every reader of "what is the queue's front" from the chain itself: `read_head`
-  (§4.2, BAC's port) and the pop's own positional apply both take it from the same place, so a head and a peek
-  can no longer name different entries (ADR-0052 D13 ruling 1 deleted the register that made the two
+- The **head read** answers every reader of "what is the queue's front" from the chain itself: the pop's own
+  positional apply in `pop_head` and the request cursor's `ftq_peek_peek` both take it from the same place, so a
+  head and a peek can no longer name different entries (ADR-0052 D13 ruling 1 deleted the register that made the two
   distinguishable).
 - The **request-cursor port** is not optional for this instance and is no longer "a second read of the next
   line": since D13 ruling 2 it is the front end's *only* read of the queue by Fetch. It is a second read
@@ -326,7 +327,7 @@ SRAM port requirements: 1 write port (BAC enqueue) + 1 head read port + 1 **requ
 | State Variable | Type | Description |
 |----------------|------|-------------|
 | `ftqStatus[tid]` | 1-bit enum | FTQ status: `Invalid=0`, `Valid=1`. (`Full` and `Locked` states from gem5 are dead code — omitted; use counter comparison for full, squash for mismatch recovery) |
-| `head[tid]`, `tail[tid]`, `count[tid]` | log2(N) / log2(N)+1 | The thread's StorageManager list state. **This is the head**: the queue holds no second copy of it, so `read_head`, the pop and the cursor all read the chain (ADR-0052 D13 ruling 1) |
+| `head[tid]`, `tail[tid]`, `count[tid]` | log2(N) / log2(N)+1 | The thread's StorageManager list state. **This is the head**: the queue holds no second copy of it, so the pop and the cursor all read the chain (ADR-0052 D13 ruling 1; #109 deleted the `read_head` port) |
 | ~~`ftq_head_reg[tid]`~~ | — | **DELETED (ADR-0052 D13 ruling 1).** A registered copy of the head entry, whose stated purpose was to present a head one cycle before the SM's commit made it peekable and to give Fetch a combinational read. What it actually was is in the glossary as **Head view**: a name the queue could no longer honour — the queue pushes earlier in the cycle than Fetch dispatches a squash, so the copy could name a target the queue had already destroyed (ADR-0052 D11 patched the copy, D12 could not fix it, D13 removed it). Nothing replaces the register; Fetch's assemble stage carries the stamp of the target it holds, and that is the only head view it has |
 | ~~`ftq_head_valid[tid]`~~ | — | **DELETED with `ftq_head_reg`.** Every condition it distinguished (pop availability, the "1-cycle SRAM read bubble", "empty vs. Invalid") is now answered by `count[tid] > 0` and `ftqStatus[tid]` against the chain, so the 1-cycle bubble the flag marked no longer exists |
 | `_pending_reset_state[tid]` | 1 bit | Pending reset_state request, processed in @update_ff |
@@ -399,39 +400,21 @@ insert(tid, fetchTarget):
 makes it part of the list — there is no "insert forwards the head register, other cases wait one SRAM read
 cycle" split, because there is no register (§3.3).
 
-### 4.2 ReadHead (Dequeue Read)
+### 4.2 ReadHead — DELETED (task #109, 2026-10-26)
 
-**Description:** Return the head fetch target without removing it.
+**What was removed.** The `read_head` CalleeIfcCL, `ReadHeadResp` and `ReadHeadReq`. It had no
+model-side caller: BAC's `ftq_read_head` was wired and never called, `FrontendCL.get_ftq_head`
+was a test/diagnostic wrapper, and the FTQ block tests were the only callers. It also mixed
+views — `head_valid`/`head_entry` from the live chain (`sm_peek_front`) with
+`entry_count`/`head_ready` from the committed `_state_ftq_count` — so the surface disagreed
+with itself in the cycle a pop or insert applied.
 
-**Trigger:** A `read_head(tid)` call on the FTQ's CalleeIfcCL.
-
-**Pre-condition:** `ftqStatus[tid] != Invalid`.
-
-**Input data:** `tid`.
-
-**Output data:** `ReadHeadResp{head_valid, head_entry, head_ready, entry_count}`, where `head_entry` is an
-`FTQHeadEntry` built from the entry at the **chain's front** — the same `sm_peek_front` the pop reads and the
-same entry the cursor can be seated on, which is why a head and a peek can no longer disagree.
-
-**Pseudo code:**
-```
-readHead(tid):
-    if ftqStatus[tid] == Invalid:        head_valid = false
-    entry = sm_peek_front(tid)           // the chain, not a register
-    head_valid = (entry != None) and ftqStatus[tid] != Invalid
-    head_ready = ftqStatus[tid] != Invalid and count[tid] > 0
-    return {head_valid, head_entry: toHeadEntry(entry), head_ready, entry_count: count[tid]}
-```
-
-**Timing:** Combinational, 0-cycle from the StorageManager's committed state. **There is no read bubble**: the
-"1-cycle SRAM read before the new head is available" belonged to `ftq_head_reg`, which ADR-0052 D13 ruling 1
-deleted (the register existed to hide the SM's own 1-cycle allocation latency from Fetch's head **cache**, and
-with no cache there is nothing left to hide).
-
-**Who reads it (verified against the model):** BAC wires `ftq_read_head` to this port and **never calls it**,
-`FrontendCL.get_ftq_head` uses it for debug/performance reporting, and the FTQ block tests exercise it. Fetch
-does not have a read port — Fetch's only queue read is the cursor (§1.2). So the port survives as BAC-side
-infrastructure with no live consumer in the composed model.
+**What reads the head now.** The pop (`pop_head`) and the request cursor (`ftq_peek_peek`)
+read the SM chain directly; the block tests read the same `sm_peek_front` and the live
+`sm_count` through a test-only helper. `FTQHeadEntry` survives as the peek response type
+(the interface module is now `FTQHeadEntry`-only; its `ftq_read_head_ifc` name is a rename
+candidate, deferred). Every later sentence that listed "`read_head`, the pop and the cursor"
+means "the pop and the cursor"; the port is gone.
 
 ### 4.3 PopHead (Dequeue Remove)
 
@@ -627,7 +610,7 @@ The FTQ control FSM is per-thread (`ftqStatus[tid]`). It has 2 states with well-
 
 | State | Encoding | count | ftq_ready | head visible to a reader | Description |
 |-------|:---:|:---:|:---:|:---:|-------------|
-| **Valid** | `1` | ≥ 0 | 1 | `count > 0` | Normal operation. BAC can insert; the pop, the cursor and `read_head` read the chain's front |
+| **Valid** | `1` | ≥ 0 | 1 | `count > 0` | Normal operation. BAC can insert; the pop and the cursor read the chain's front |
 | **Invalid** | `0` | ≥ 0 | 0 | no | Frozen. No insert accepted. **No live producer** (§3.4): entries may still exist in SRAM awaiting a squash |
 
 There is no `ftq_head_valid` column in this table any more, and no state in which the queue "has entries but no
@@ -764,7 +747,7 @@ The table below is retained in its old shape only to say what is gone; it has no
 only make sense for a copy (insert-into-empty forwards `bac_to_ftq` data; a successful pop with entries
 remaining deasserts validity for one SRAM read cycle).
 
-**What replaced it:** nothing. The chain *is* the head, and `read_head`, the pop and the request cursor all read
+**What replaced it:** nothing. The chain *is* the head, and the pop and the request cursor all read
 the same committed front (§3.2, §4.2). The "1-cycle SRAM read bubble" is not a state a reader can observe any
 more.
 
@@ -811,7 +794,7 @@ Key rules that survive, restated without a register:
 | State | Clock Gate? | Rationale |
 |-------|:---:|-----------|
 | Valid + count == 0 | Yes | No active entries |
-| Valid + count > 0 | No | A reader (the cursor, `read_head`, the pop) may reach the chain at any time |
+| Valid + count > 0 | No | A reader (the cursor, the pop) may reach the chain at any time |
 | Invalid + count > 0 | No | Entries must remain readable until the squash frees them. **Unreachable in the composed model** — nothing drives `Invalid` (§3.4) — so this row is the contract, not a measured state |
 | Invalid + count == 0 | Yes | No active entries |
 

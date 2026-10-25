@@ -269,9 +269,11 @@ as a squash anchor (§1.3).
 
 ### 1.2 BAC_v2 → FTQ: control (callee-comb; names/semantics as v1 §1.2)
 
-`ftq_squash(tid)` flush ≥ `squash_pc`'s FT; `ftq_reset_state(tid)`;
-`ftq_read_head() → head view` (all §1.1 fields + valid).
-**Not present in v2:** `ftq_get_by_bb_idx`; and as of 2026-09-25 two further
+`ftq_squash(tid)` flush ≥ `squash_pc`'s FT; `ftq_reset_state(tid)`.
+**`ftq_read_head` DELETED (task #109, 2026-10-26):** it was wired and never called; the port
+also mixed the live chain (`sm_peek_front`) with a committed count, so it disagreed with itself
+in the cycle a pop or insert applied. The head is read by the FTQ pop and the request cursor.
+**Not present in v2:** `ftq_read_head`; `ftq_get_by_bb_idx`; and as of 2026-09-25 two further
 caller ports — `ftq_oldest_bb_idx` → `FTQ.get_oldest_bpu_anchor()`, left with no
 consumer by the §1.4 anchor law (the FTQ method itself stays; only its anchor
 *role* is retired), and `ftq_invalidate`, whose only stated reason was the drain

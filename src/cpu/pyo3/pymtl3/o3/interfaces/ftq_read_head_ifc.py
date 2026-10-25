@@ -1,34 +1,24 @@
-"""FTQ read_head interface (Spec Section 3.2).
+"""FTQ head-entry type (Spec Sections 2.1 and 3.2).
 
-Fetch reads the head entry for I-cache access.
-Combinational (same-cycle) read.
+`FTQHeadEntry` is the converted head/peek payload: the FTQ's peek port
+(`ftq_peek_peek`) returns it, and Fetch imports it for that read.
 
-Spec reference: Section 3.2 ftq_to_fetch.
+Task #109 deleted `ReadHeadReq`/`ReadHeadResp` together with the FTQ's
+`read_head` port: the port had no model-side caller (BAC's `ftq_read_head`
+was wired and never called, and the FrontEnd's `get_ftq_head` was a
+test/diagnostic wrapper), and it mixed the SM chain's live view with a
+committed count one cycle behind.  The module is now `FTQHeadEntry`-only;
+it should be renamed to say so (e.g. `ftq_head_entry_ifc.py`) in a later
+sweep -- not renamed here.
+
+Spec reference: Section 2.1 FTQ Entry Structure, Section 3.2.
 """
 
 from dataclasses import dataclass
 from typing import (
     Any,
     Dict,
-    Optional,
 )
-
-
-@dataclass
-class ReadHeadReq:
-    """Read head request from Fetch.
-
-    Spec reference: Section 3.2 ftq_head_entry access.
-    """
-
-    tid: int = 0  # Thread ID, MaxThreadBits (4 bits max)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {"tid": self.tid}
-
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "ReadHeadReq":
-        return cls(tid=d.get("tid", 0))
 
 
 @dataclass
@@ -117,41 +107,4 @@ class FTQHeadEntry:
             term_slot=d.get("term_slot", -1),
             window_base=d.get("window_base", 0),
             slots_valid=d.get("slots_valid", 0),
-        )
-
-
-@dataclass
-class ReadHeadResp:
-    """Read head response from FTQ.
-
-    Spec reference: Section 3.2 ftq_to_fetch signals.
-    """
-
-    head_valid: bool = False  # Head entry is valid and ready for consumption
-    head_entry: Optional[FTQHeadEntry] = (
-        None  # Head entry data (valid when head_valid=1)
-    )
-    head_ready: bool = False  # isHeadReady: status != Invalid && count > 0
-    entry_count: int = (
-        0  # Number of valid entries for the thread, log2(FTQSize+1) bits
-    )
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "head_valid": bool(self.head_valid),
-            "head_entry": (
-                self.head_entry.to_dict() if self.head_entry else None
-            ),
-            "head_ready": bool(self.head_ready),
-            "entry_count": self.entry_count,
-        }
-
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "ReadHeadResp":
-        entry_d = d.get("head_entry")
-        return cls(
-            head_valid=d.get("head_valid", False),
-            head_entry=FTQHeadEntry.from_dict(entry_d) if entry_d else None,
-            head_ready=d.get("head_ready", False),
-            entry_count=d.get("entry_count", 0),
         )

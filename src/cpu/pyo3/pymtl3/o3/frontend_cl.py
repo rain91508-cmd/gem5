@@ -456,14 +456,5 @@ class FrontendV2(Component):
         )
         return merged
 
-    def get_ftq_head(s, tid):
-        """The queue head for `tid` (None when empty).
-
-        ADR-0052 D13: this used to read the FTQ's head REGISTER.  The register is
-        gone and `read_head` answers off the storage manager's peek port, which is
-        the same head the pop and the request cursor see.
-        """
-        return s.bac.ftq.read_head(tid).head_entry
-
     def line_trace(s):
         return ""

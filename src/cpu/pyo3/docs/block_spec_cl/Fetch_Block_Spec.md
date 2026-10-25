@@ -14,8 +14,8 @@
 **What was removed.** `ftq_to_fetch` (the combinational head delivery: `ftq_head_entry`, `ftq_head_valid`,
 `ftq_entry_count`, `ftq_empty`, `ftq_head_ready`) and, on Fetch's side, the per-thread **cached head** that held
 the last delivered entry — Fetch's `_state_ftq_head`, its pending buffer, `_pending_clear_ftq_head`,
-`_head_ft_stamp` and the `_pending_ftq_*` head latch. `FTQHeadEntry` survives as the type of the peek response
-and of BAC's own `read_head`, not as anything Fetch stores.
+`_head_ft_stamp` and the `_pending_ftq_*` head latch. `FTQHeadEntry` survives as the type of the peek response (BAC's own `read_head` port was deleted
+by task #109: wired and never called), not as anything Fetch stores.
 
 **What replaced it.** Two things, and neither is a head view:
 

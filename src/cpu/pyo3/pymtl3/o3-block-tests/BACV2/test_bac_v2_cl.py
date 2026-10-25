@@ -346,7 +346,6 @@ def make_bac_v2(
     # would answer from their own state, which the old stubs never did).
     dut.ftq_is_full.method.method = lambda tid: ftq.full
     dut.ftq_is_ready.method.method = lambda tid: ftq.ready
-    dut.ftq_read_head.method.method = lambda tid: None
     dut.ftq_bb_idx_covering.method.method = lambda tid, pc: ftq.covering_bb_idx
     dut.bpu_drain_complete.method.method = lambda tid: bpu.drain
 
