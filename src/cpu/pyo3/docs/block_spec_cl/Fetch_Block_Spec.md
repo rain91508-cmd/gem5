@@ -151,6 +151,18 @@ Valid/Ready handshake:
 |          1          |          0          | Fetch cannot accept → I-cache must hold response |
 |          0          |          X          | No response                                      |
 
+> **The request is held when refused (#129, 2026-10-25).** `icache_req_ready = 0` does not
+> drop the request: it is kept in one persistent pending slot with its `txn_id`, and
+> re-presented unchanged until accepted. While the slot is occupied, every per-thread
+> requester receives `pt_icache_req_blocked = True` and returns **before** allocating a
+> prefetch-buffer entry or advancing the cursor, so a refused target is asked for later,
+> never skipped, and one slot has one writer by construction. A squash of the holding
+> thread clears the hold **and frees the entry the never-sent request had allocated**
+> (`abandon_unsent_icache_entry`): no response will ever drain it, so leaving it
+> `Discarded` would leak the slot. This is the law the TB's outstanding-cap responder
+> exercises; with a responder that never refuses, the hold is empty and the behavior is
+> byte-identical to the old per-cycle buffer.
+
 > **Note:** ITLB translation is handled internally by the I-cache. Fetch never sees physical addresses or ITLB states. Translation faults are reported in the I-cache response via `icache_resp_fault`.
 >
 > **Update (ADR o3_core 0003, 2026-07-23):** The "handled internally by the I-cache" wording above is stale. ITLB translation is now handled by the **external memory system** (pyo3_cpu_cl.py), not an I-Cache sub-component — FrontendCL does not instantiate ICacheCL. Fetch's `icache_req` (carrying the VA) is aliased directly to O3CoreCL's external I-side interface. The signal names (`icache_req`, `icache_resp`) and `icache_resp_fault` fault-reporting mechanism remain correct per ADR o3_core 0002 and are unchanged; only the *who handles translation* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
@@ -783,6 +795,17 @@ if inst_size == 4 and granule == AB0.stamp.term_slot:
 | Interrupt / trap pending                                                | `intr_stall`                            |
 | The emitted instruction carries the target's taken terminal              | `branch_stall` — the walk stops for this cycle. It **jumps nowhere** (§3.1, ADR-0052 D16): the pointer simply stands one granule past the terminal, and the cycle's slot motion decides what `AB0` holds next |
 
+> **The straddle wait, classified (#124, 2026-10-25).** All 2,013 waited cycles measured on `memcpy` / `rvc` /
+> `median` (default and random I-cache) are `AB1`-empty — never a wrong stamp, never a base mismatch. They are
+> exactly two classes: (a) the successor's claim is `Allocated`, i.e. its response has not marked it `DataValid`
+> — absent bytes, the only class that grows with I-cache latency (849/906 on `memcpy` under seed 1, with
+> 98-cycle episodes at the memory-latency class); and (b) the successor is `DataValid` but this cycle's single
+> fill was scheduled to `AB0`, so its `AB1` fill lands after the walk — exactly one cycle per straddle, and the
+> fill **is** the pop. So "the straddle stops waiting for a pop" means **no wait for consumption and no wait for
+> the successor to become the queue head**; it does not mean no wait for the fill that stages the successor,
+> and it cannot mean no wait for the bytes. An early-fill variant that would remove (b) is filed as optional
+> (#127); the mid-window hazard this classification exposed is #128.
+
 > **FT-bounded fetch — the walk stops at the stated terminal; it does not jump (grill 2026-08-27 "fetch follows
 > the FTQ", restated 2026-10-19 for ADR-0052 D13/D14 and 2026-10-21 for D16).** Fetch's forward progress is bounded by
 > the **position the staged target's producer stated** — `term_slot`, the target's last granule in the same absolute
@@ -1219,7 +1242,7 @@ requestNextFetchTarget(tid, presentation):
         return
     if !presentation.namesAnEntry: return               // empty queue, or cursor PARKED
     if fetchStatus in {QuiescePending, TrapPending}: return
-    if icache_req_valid_this_cycle: return              // one request slot
+    if icache_req_valid_this_cycle: return              // #129: one held request (blocked)
     if freeListEmpty: return                            // the ONLY capacity bound (D14 (c))
     window = alignToFetchWindow(presentation.start_pc)  // the START's window, not end_pc - 1
     txn_id = allocate(window, stamp(presentation))      // the entry names its target (D9.1)

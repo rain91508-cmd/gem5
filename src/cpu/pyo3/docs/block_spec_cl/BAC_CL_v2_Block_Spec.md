@@ -200,10 +200,16 @@ l2b(pc, inst_size) = (pc + sz - 1) & ~1        # sz = 4 if inst_size else 2
    access, +1 read of a row its successor reads again. **The fourth cost this
    clause used to state — "predecode cannot emit that branch until the next FT's
    bytes arrive" — is gone (ADR-0052 D9.4/D14): the branch is emitted in the
-   predecessor's cycle from the look-ahead stage, and it waits for DATA, never for a
-   queue position. Measured on this tree: `straddle_emitted` 624 (`memcpy`), 322
-   (`rv64uc-p-rvc`), 55 (`median`), of which `straddle_waited` 24 / 21 / 34 — the
-   honest residue. Static population of the class
+   predecessor's cycle from the look-ahead stage, and it no longer waits for a
+   queue position or for the successor to be consumed. Two waits remain, and
+   #124 measured both: the successor's **bytes** while its claim is not yet
+   `DataValid` (the only class under I-cache lateness), and the single **fill**
+   that stages the successor into `AB1` — the fill is the pop, so that class is
+   exactly one cycle per straddle on the zero-latency TB. Measured on this
+   tree: `straddle_emitted` 624 (`memcpy`), 322 (`rv64uc-p-rvc`), 55
+   (`median`), of which `straddle_waited` 24 / 21 / 34 — the honest residue
+   (#124 re-measured on the 2026-10-25 tree: 626/26, 323/21, 55/34; every
+   default wait is that fill→use cycle). Static population of the class
    across the 395 `riscv-tests` dumps: 73 conditional branches whose `l2b` leaves
    their own window, 16 dumps containing at least one, 3 in `memcpy` — one of them
    inside its byte-copy inner loop.

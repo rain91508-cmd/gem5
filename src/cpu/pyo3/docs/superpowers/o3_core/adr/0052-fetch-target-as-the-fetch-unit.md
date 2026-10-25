@@ -1191,3 +1191,37 @@ machine can call, and the suite stays green while pinning an interface instead o
 defect class `btb_flush_req` is filed under (#55), and the reason both BACV2's `test_no_deleted_ports_exist` and
 Fetch's `TestResteerLegIsDeleted` now assert absence by name, on both sides of the boundary, including that the
 message module itself is gone.
+
+## D9.4 amendment 2026-10-25 (#124): what "the straddle stops waiting" actually means
+
+D9.4's record said the two-deep load did not move `rvc` and that the binding dependency was a
+ledger one. #124 instrumented every straddle wait and classified it; the ruling is to **retire the
+claim** to its precise meaning rather than change the fill protocol.
+
+**Classification**, 2,013 waited cycles across `memcpy` / `rv64uc-p-rvc` / `median`, default and
+random I-cache (`PYO3_IC_RAND=1`, seeds 1 and 3), on the 2026-10-25 tree:
+
+- **Always `AB1`-empty.** No wait was a wrong stamp (`start_pc != key`) or a base mismatch
+  (`_pending_fetch_buf_pc != key`). Classes B and C are zero — C only because every straddle
+  observed sits at the window's last granule (see the latent hazard below).
+- **A2i — bytes absent.** The successor's claim exists but is `Allocated`; its response has not
+  marked it `DataValid`. This is the only class that grows with I-cache latency:
+  `memcpy` 849/906 waits under seed 1, with 98-cycle episodes tracking the 100-cycle memory
+  class. No Fetch rule can remove it.
+- **A3f — the fill→use cycle.** The successor is `DataValid`, but this cycle's single fill was
+  scheduled to `AB0` and the `AB1` fill lands at end-of-cycle, after the walk. Exactly one cycle
+  per straddle. The fill is the pop (D13 ruling 3 / D14), so this is the pop, not a missing
+  mechanism. Default waits are almost entirely this class (26/21/34; measured counters
+  626/26, 323/21, 55/34 versus D9.4's 624/24 etc. from an earlier tree).
+
+**Ruling (user, 2026-10-25): retire the claim; do not change the fill timing.** "The straddle stops
+waiting for a pop" means **no wait for consumption and no wait for the successor to become the
+queue head**; it does not mean no wait for the fill that stages the successor, and it cannot mean
+no wait for the bytes. The early-`AB1`-fill variant that would remove A3f (predicted A3f→0, waits
+become A2i only, default cycles −27/−21/−34) is filed as optional #127; it would amend D14 rule 3
+and add a shift-seating special case for a 0.07–1.2% gain, so it is not taken.
+
+**Latent hazard found by the classification (#128).** `_complete_straddle` reads `_AB1` granule 0
+and seats the pointer at `granules + 1`, which is correct only because the key is window-aligned in
+every observed straddle (`pc & 31 == 30`, `term_slot == 15`). D16 permits mid-window targets, so a
+future terminal law could make that read skip a byte. Filed, not patched.
