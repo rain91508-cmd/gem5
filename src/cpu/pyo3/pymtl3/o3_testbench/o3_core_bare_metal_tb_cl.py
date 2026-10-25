@@ -288,6 +288,21 @@ class O3CoreBareMetalTbCL(Component):
         s._ic_rand_en = os.environ.get("PYO3_IC_RAND", "0") == "1"
         s._ic_rand_seed = int(os.environ.get("PYO3_IC_RAND_SEED", "1") or 1)
         s._ic_rand = random.Random(s._ic_rand_seed)
+        # Plan-set 2026-10-25 #129: an outstanding cap on the I-cache port.
+        # 0 = unlimited (the default).  Active ONLY with PYO3_IC_RAND=1; the
+        # default zero-latency path keeps rdy always true.  `outstanding` is
+        # what the TB has accepted and not yet delivered:
+        #   _icache_pending      -- accepted this cycle, not yet moved to queue
+        #   _icache_rand_queue   -- queued responses waiting for their delivery
+        s._ic_max_outstanding = max(
+            0, int(os.environ.get("PYO3_IC_MAX_OUTSTANDING", "0") or 0)
+        )
+        # Report-only records (#129): the run's peak accepted-outstanding count,
+        # and the number of CYCLES in which the port refused (one count per
+        # cycle, however many times rdy was consulted).
+        s._ic_peak_outstanding = 0
+        s._ic_refusal_cycles = 0
+        s._ic_last_refusal_cycle = -1
         # Random-mode delivery queue: [ICacheToFetchResp, ready_cycle]. An
         # entry may be delivered once s._dbg_cycle >= ready_cycle; among the
         # eligible entries one is picked uniformly per cycle (single-slot
@@ -301,7 +316,8 @@ class O3CoreBareMetalTbCL(Component):
             print(
                 f"[TB] ic_rand=on seed={s._ic_rand_seed} "
                 f"lat=({P.L1_IC_LATENCY},{P.L2_IC_LATENCY},"
-                f"{P.MEM_IC_LATENCY}) p=(90,9,1)",
+                f"{P.MEM_IC_LATENCY}) p=(90,9,1) "
+                f"max_os={s._ic_max_outstanding}",
                 flush=True,
             )
 
@@ -444,6 +460,16 @@ class O3CoreBareMetalTbCL(Component):
                     if not s._perf_printed:
                         s._perf_printed = True
                         s.print_perf_counters()
+                        # #129: the outstanding-cap report line, only when the
+                        # randomness/cap machinery is enabled.  `runner/tests`
+                        # read the same two values as attributes.
+                        if s._ic_rand_en:
+                            print(
+                                f"[TB] ic_cap max_os={s._ic_max_outstanding} "
+                                f"peak_os={s._ic_peak_outstanding} "
+                                f"refusal_cycles={s._ic_refusal_cycles}",
+                                flush=True,
+                            )
                 elif req.cbo_type == 4:
                     # CBO.ZERO (plan-set DECISION 2, 2026-08-13): zero the
                     # full 64-byte cache block.  The TB does the block
@@ -620,6 +646,10 @@ class O3CoreBareMetalTbCL(Component):
                 # a pure function of PYO3_IC_RAND_SEED.
                 s._ic_rand.seed(s._ic_rand_seed)
                 s._icache_rand_queue.clear()
+                # #129 report records: a run's count is reset with its queue.
+                s._ic_peak_outstanding = 0
+                s._ic_refusal_cycles = 0
+                s._ic_last_refusal_cycle = -1
                 s._dcache_load_resp_fifo.clear()
                 s._dcache_store_resp_fifo.clear()
                 s.state_va_probe_phase = 0
@@ -631,6 +661,15 @@ class O3CoreBareMetalTbCL(Component):
                 # backpressured responses at countdown 0 (rdy-guard) that must
                 # stay at 0 until the core accepts them.
                 s._dbg_cycle += 1
+                # #129: sample peak accepted-outstanding once per edge.  A
+                # request accepted during this cycle's update phase is already
+                # in `_icache_pending`, so this captures the real peak.
+                if s._ic_rand_en:
+                    _out = len(s._icache_pending) + len(
+                        s._icache_rand_queue
+                    )
+                    if _out > s._ic_peak_outstanding:
+                        s._ic_peak_outstanding = _out
                 for entry in s._tlb_resp_fifo:
                     if entry[1] > 0:
                         entry[1] -= 1
@@ -1431,7 +1470,30 @@ class O3CoreBareMetalTbCL(Component):
         s.core.lsq_dtlb_req.method = s._dtlb_req_method
         s.core.lsq_dtlb_req.rdy.method = lambda: True
         s.core.icache_req.method = s._icache_req_method
-        s.core.icache_req.rdy.method = lambda: True
+
+        def _icache_req_rdy():
+            """I-cache request accept: false at the outstanding cap (#129).
+
+            Active only in random mode with a non-zero cap.  `outstanding` counts
+            requests the TB has ACCEPTED and not delivered -- the same two lists
+            `up_icache_resp` moves between -- so capacity is freed by delivery,
+            not by acceptance.  Cap 0 / random off are always true, leaving the
+            default path byte-identical.
+            """
+            if not s._ic_rand_en or s._ic_max_outstanding == 0:
+                return True
+            outstanding = len(s._icache_pending) + len(
+                s._icache_rand_queue
+            )
+            if outstanding >= s._ic_max_outstanding:
+                if s._ic_last_refusal_cycle != s._dbg_cycle:
+                    s._ic_last_refusal_cycle = s._dbg_cycle
+                    s._ic_refusal_cycles += 1
+                return False
+            return True
+
+        s._icache_req_rdy = _icache_req_rdy
+        s.core.icache_req.rdy.method = _icache_req_rdy
         s.core.lsq_dcache_load_pa_req.method = s._dcache_load_pa_req_method
         s.core.lsq_dcache_load_pa_req.rdy.method = lambda: True
         s.core.lsq_dcache_store_pa_req.method = s._dcache_store_pa_req_method
@@ -1663,6 +1725,10 @@ class O3CoreBareMetalTbCL(Component):
             "core.frontend.fetch",
             "get_perf[pdb_live]",
         ),
+        "pdb_live_peak": (
+            "core.frontend.fetch",
+            "get_perf[pdb_live_peak]",
+        ),
         "peek_consumes": (
             "core.frontend.fetch",
             "get_perf[peek_consumes]",
@@ -1670,6 +1736,12 @@ class O3CoreBareMetalTbCL(Component):
         "icache_requests": (
             "core.frontend.fetch",
             "get_perf[icache_requests]",
+        ),
+        # #129: ledger-full refusals — the measurement that distinguishes
+        # "the port cap bound" from "the ledger depth bound".
+        "pdb_full_refusals": (
+            "core.frontend.fetch",
+            "get_perf[pdb_full_refusals]",
         ),
         "pdb_pairing_residual": (
             "core.frontend.fetch",

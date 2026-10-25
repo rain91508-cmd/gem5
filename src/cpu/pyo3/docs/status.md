@@ -6,9 +6,58 @@
 
 ***
 
-Last updated: 2026-10-25 (**#123 added the opt-in random I-cache responder to the bare-metal TB:
-90/9/1 percent at 2/10/100 cycles, random pick among ready responses, seeded independently.
-Default-off rows are byte-identical; the random-on 204/204 leg is green.**)
+Last updated: 2026-10-25 (**Depth sweep #130: FTQ=PDB 4/8/16 under random+cap is a null — the
+deeper ledger is taken and refusals fall, but throughput does not improve; default-off cycles
+are identical. Keep 8, no model change.**)
+
+**#130 CLOSED 2026-10-25 — FTQ=PDB depth 8 is not a throughput bottleneck (null result).**
+Swept FTQEntries and FetchLookaheadBytes together (1:1 preserved) at 4/8/16 in a copy, random
+I-cache with the port above depth (`PYO3_IC_MAX_OUTSTANDING=32`), six ELFs at seed 1, seed 3 on
+memcpy/median, and default-off at every depth. Depth was really taken: `pdb_live_peak == depth`
+at 6/6 ELFs for each depth; refusals fall sharply (median 6973 → 3533 → 1452, memcpy 314 → 186 →
+12); TB peak outstanding rises 8 → 10 at 16; `finalize_stalled = 0`. But throughput does not
+improve: d16 vs d8 is −52/+24 cycles on memcpy (sign flips across seeds, inside the same-depth
+spread), +431/+433 on median (slower at both seeds), and default-off cycles are identical at
+4/8/16 (2459/4617/2723/37813/47938/1969 within the copy; its 2–3-cycle offset from canonical is
+the id()-derived ff order, ADR-0053). All 42 committed streams identical. Decision (rule stated
+before measuring): keep 8; the port cap, not depth, was the only thing worth changing, and #129
+already showed it is not binding above depth. No model change.
+
+**#129 CLOSED 2026-10-25 — the request port can now refuse, and a refused request is held,
+not dropped.** `up_dispatch` used to rebuild the caller I-cache request buffer every cycle, so
+a refused request disappeared with its allocated ledger entry and advanced cursor. The fix:
+`pt_icache_req_blocked` on `PerThreadFetchTickReq` is the first veto in `_request_next_ft`
+(no allocation, no cursor advance), and the caller request is a persistent
+`_pending_caller_icache_req` sent only on `rdy`, cleared by a squash of its tid or reset;
+`_build_tick_req` re-reads the hold per thread iteration, so the single slot has one writer by
+construction. A squash of a held, **never-sent** request now frees its ledger entry directly
+(`abandon_unsent_icache_entry`) — the squash marks it Discarded and no response would ever
+drain it; the implementer flagged this and it is pinned. TB: `PYO3_IC_MAX_OUTSTANDING`
+(0 = off, random mode only) deasserts `rdy` at the cap; the runner header now names
+`ic_cap=<n>`.
+
+Gates: default off -> six rows 2462/4620/2726/37816/47941/1972 and streams identical; cap 4 ->
+refusals fire (peak outstanding 4) and all six streams identical (cycles 2665/4620/2808/37858/
+50096/1979); cap 16 -> byte-for-byte the no-cap random row, outstanding peaks at 8, and
+`pdb_full_refusals` still fires. **Depth 8 is the binding limit, not the I-cache port; no depth
+change is licensed.** Suites: Fetch 269, FrontEnd 21, Testbench 134 + 1 xfail. Checker clean on
+`fetch_cl`, `per_thread_fetch_cl`, `per_thread_fetch_ifc`, `perf_counters`. `-p-` **204/204
+dark, 204/204 armed, and 204/204 cap-4 random dark** (logs `/tmp/129_pm_*.log`).
+
+**#124 CLOSED 2026-10-25 — the straddle waits for bytes and for its fill, not for a pop.**
+Every waited cycle across `memcpy` / `rv64uc-p-rvc` / `median`, default and random I-cache
+(`PYO3_IC_RAND=1`, seeds 1/3): all are `AB1`-empty, never a wrong stamp or base. Two classes only.
+**A2i** — the successor's claim is `Allocated` (bytes absent); the only class that grows with
+lateness (849/906 on `memcpy` seed 1, 98-cycle episodes at the memory class). **A3f** — the
+successor is `DataValid` but this cycle's single fill went to `AB0`, so its `AB1` fill lands after
+the walk: one cycle per straddle, and the fill **is** the pop. Default counters on the 2026-10-25
+tree: 626/26, 323/21, 55/34 (D9.4's 624/24 etc. came from an earlier tree); default waits are
+almost entirely A3f. Ruling: **retire the claim**, no model change — "stops waiting for a pop" means
+no wait for consumption or for the successor to become head, not no wait for the fill and not no
+wait for bytes. Specs restated (`BAC_CL_v2` §0.2(7), `Fetch_Block_Spec` §3.5 wait table, ADR-0052
+D9.4 amendment). Filed: **#127** optional early-`AB1` fill (A3f→0, default cycles −27/−21/−34, needs
+a D14 rule-3 amendment — not taken) and **#128** latent mid-window hazard (the granule-0 read and
+`+1` seat are safe only for last-granule straddles; D16 permits mid-window targets).
 
 **#123 BUILT and GATED 2026-10-25 — the TB can now be late and out of order, reproducibly.**
 `O3CoreBareMetalTbCL` gained an opt-in random I-cache responder: `PYO3_IC_RAND=1` draws each

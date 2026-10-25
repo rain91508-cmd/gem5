@@ -294,8 +294,18 @@ class FetchCL(Component):
         # dispatched in @update_once with rdy() check
         # ===================================================================
 
-        s._next_caller_icache_req = None
-        s._next_caller_icache_req_valid = False
+        # Plan-set 2026-10-25 #129: the ONE I-cache request slot is a PERSISTENT
+        # pending buffer, not a per-cycle `_next_` wire.  A request is buffered
+        # here when the per-thread requester GRANTS it (allocation + cursor
+        # advance), and it is cleared only by its last consumer -- the Step 7
+        # send -- or by a squash that destroys the ledger entry it names.  It is
+        # deliberately NOT reset in Step 1: with a port that can refuse, a
+        # request cleared every cycle is not a hold, and its entry (txn_id =
+        # ledger index) plus the cursor advance would be orphaned while the
+        # target is never re-asked.  While the slot is occupied, `_build_tick_req`
+        # carries `pt_icache_req_blocked=True` so no requester allocates.
+        s._pending_caller_icache_req = None
+        s._pending_caller_icache_req_valid = False
         s._next_caller_fetch_to_decode_req = None
         s._next_caller_fetch_to_decode_valid = False
 
@@ -519,6 +529,33 @@ class FetchCL(Component):
         s._make_pop_head_req = _make_pop_head_req
         s._make_stall_flags = _make_stall_flags
 
+        # --- _clear_held_icache_req() ---
+        def _clear_held_icache_req(tid):
+            """#129: a squash destroys the ledger the HELD request was allocated from.
+
+            `do_squash` marks the thread's ledger entries Discarded and raises the
+            cursor re-arm, so a request still waiting to be sent would name an entry
+            the squash has voided -- clear it with the entry.  The test is per
+            thread: the pending slot carries the tid it was requested for
+            (`icache_req_tid`), and a squash of a DIFFERENT thread does not destroy
+            that entry, so clearing there would drop a live request and orphan its
+            still-Allocated entry.
+            """
+            if (
+                s._pending_caller_icache_req_valid
+                and s._pending_caller_icache_req is not None
+                and s._pending_caller_icache_req.icache_req_tid == tid
+            ):
+                _txn = s._pending_caller_icache_req.icache_req_txn_id
+                s._pending_caller_icache_req_valid = False
+                s._pending_caller_icache_req = None
+                # The request was never sent, so no response will drain the
+                # Discarded entry the squash left behind.  Free it here or the
+                # slot leaks until the next full reset.
+                s._cfg_per_thread[tid].abandon_unsent_icache_entry(_txn)
+
+        s._clear_held_icache_req = _clear_held_icache_req
+
         # ===================================================================
         # @update_once --- per-cycle dispatch logic (BACCL pattern)
         # ===================================================================
@@ -556,10 +593,10 @@ class FetchCL(Component):
                 s._pending_ftq_peek_advance[tid] = False
                 s._pending_ftq_peek_reset[tid] = False
 
-            # Reset CallerIfcCL buffers for this cycle
-            s._next_caller_icache_req_valid = False
+            # Reset the per-cycle CallerIfcCL buffer for Decode.  The I-cache
+            # pending request is NOT reset here (#129): it is a persistent hold,
+            # cleared only by the Step 7 send or by a squash.
             s._next_caller_fetch_to_decode_valid = False
-            s._next_caller_icache_req = None
             s._next_caller_fetch_to_decode_req = None
 
             # Step 2: Process squashes (commit + decode)
@@ -581,6 +618,9 @@ class FetchCL(Component):
                     s._cfg_pt_squash[tid](s._make_squash_req(ci.pc, tid))
                     s._fq_flush_all(tid)
                     s._next_thread_skip[tid] = True
+                    # #129: the squash voided this thread's ledger; a request held
+                    # for it must go too (a request for another thread stays).
+                    s._clear_held_icache_req(tid)
             # GAP-02: Decode squash (Priority 4)
             # Spec reference: Fetch Block Spec Section 2.11 Priority 4:
             #   "dec_squash_valid (if not already squashing)".
@@ -609,6 +649,7 @@ class FetchCL(Component):
                     )
                     s._fq_flush_all(tid)
                     s._next_thread_skip[tid] = True
+                    s._clear_held_icache_req(tid)
                 s._pending_decode_squash = None
                 s._pending_decode_squash_valid = False
 
@@ -665,8 +706,11 @@ class FetchCL(Component):
             # (Fetch Block Spec Section 2.20 step 5) — deleted by plan-set
             # ADR-0052 D9.2: the I-cache request source is the fetch-target
             # requester inside the per-thread tick (`_request_next_ft`) — one
-            # source per thread per cycle, so the single-slot
-            # _next_caller_icache_req has no second writer.
+            # source per thread per cycle, so the single pending
+            # `_pending_caller_icache_req` slot has no second writer.  #129
+            # closed the remaining one: `pt_icache_req_blocked` is re-read per
+            # thread iteration, so a request buffered for one thread in this
+            # cycle blocks the next thread's requester in the same cycle.
 
             # Step 6: Drain fetch queues via _pt_drain
             # (Fetch Block Spec Section 2.7, 2.20 step 6)
@@ -689,10 +733,13 @@ class FetchCL(Component):
 
             # Step 7: Dispatch buffered CallerIfcCL requests with rdy() checks
             # (Fetch Block Spec Section 1.6 I-Cache handshake)
-            if s._next_caller_icache_req_valid:
-                if s.icache_req.rdy():
-                    s._do_icache_req_send(s._next_caller_icache_req)
-                    s._next_caller_icache_req_valid = False
+            # #129: a refused request is HELD, not dropped -- it survives the
+            # cycle and is re-presented with the same txn_id (the ledger index it
+            # was allocated) until the port accepts it.  Only the send clears it.
+            if s._pending_caller_icache_req_valid and s.icache_req.rdy():
+                s._do_icache_req_send(s._pending_caller_icache_req)
+                s._pending_caller_icache_req_valid = False
+                s._pending_caller_icache_req = None
 
             if (
                 s._next_caller_fetch_to_decode_valid
@@ -872,6 +919,9 @@ class FetchCL(Component):
             s._next_stalls_decode[tid] = False
             s._state_icache_resp_buf[tid] = None
             s._fq_flush_all(tid)
+            # #129: clear_states destroys this thread's ledger (`_icache_buf_squash`
+            # inside `pt.clear_states`), so a request held for it goes too.
+            s._clear_held_icache_req(tid)
 
         s.clear_states = clear_states
 
@@ -892,6 +942,10 @@ class FetchCL(Component):
             s._next_stalls_decode = [False] * cfg_max_threads
             s._state_icache_resp_buf = [None] * cfg_max_threads
             s._next_thread_skip = [False] * cfg_max_threads
+            # #129: a full stage reset drops the persistent I-cache request hold
+            # (the ledger it named is reset with the per-thread stages above).
+            s._pending_caller_icache_req_valid = False
+            s._pending_caller_icache_req = None
             # Reset shared fetchQueue StorageManager (B2)
             s._state_fq_data = [None] * (
                 cfg_fetch_queue_size * cfg_max_threads + 1
@@ -1050,6 +1104,13 @@ class FetchCL(Component):
                 # (0x301) from the CSRFile each cycle; default 1 (C set) when
                 # the read port is unwired (Fetch/FrontEnd block tests).
                 pt_misa_c=_read_misa_c(tid),
+                # #129: a persistent pending request blocks every requester until
+                # its Step 7 send.  Re-read per thread iteration (this closure is
+                # called once per thread in Step 4), so a request buffered for an
+                # earlier thread THIS CYCLE also blocks the later ones.
+                pt_icache_req_blocked=(
+                    s._pending_caller_icache_req_valid
+                ),
             )
 
         s._build_tick_req = _build_tick_req
@@ -1084,6 +1145,23 @@ class FetchCL(Component):
             # Buffer I-cache request for @update_once dispatch
             # (Fetch Block Spec Section 3.3.17)
             if resp.pt_icache_req_valid:
+                # #129: the slot is single and PERSISTENT.  A second request while
+                # it is occupied is a protocol violation, not something to
+                # overwrite: `_build_tick_req` carries `pt_icache_req_blocked` for
+                # exactly this cycle, so a requester that ignored it would drop the
+                # first request's ledger entry (txn_id = index) and cursor advance.
+                assert not s._pending_caller_icache_req_valid, (
+                    "Fetch I-cache request slot protocol violation (#129): a "
+                    f"request for tid={tid} (vaddr="
+                    f"0x{resp.pt_icache_req_vaddr:x}, "
+                    f"txn={resp.pt_icache_req_txn_id}) arrived while the pending "
+                    "slot still held the unsent request for tid="
+                    f"{s._pending_caller_icache_req.icache_req_tid} (vaddr="
+                    f"0x{s._pending_caller_icache_req.icache_req_vaddr:x}, "
+                    f"txn={s._pending_caller_icache_req.icache_req_txn_id}). "
+                    "The blocked flag should have prevented it; overwriting "
+                    "would orphan the first request's ledger entry."
+                )
                 # DECISION 1: read the committed VM context at request-emit
                 # time and carry it on the I-Cache request so the TB responder
                 # can run the Sv39 fetch walker.  MPRV/MPP do NOT apply to
@@ -1099,7 +1177,7 @@ class FetchCL(Component):
                     except Exception:
                         _vctx = None
                 if _vctx is not None:
-                    s._next_caller_icache_req = FetchToICacheReq(
+                    s._pending_caller_icache_req = FetchToICacheReq(
                         icache_req_valid=True,
                         icache_req_vaddr=resp.pt_icache_req_vaddr,
                         icache_req_size=s._cfg_ft_size,
@@ -1117,14 +1195,14 @@ class FetchCL(Component):
                         icache_req_hade_h=_vctx.hade_h,
                     )
                 else:
-                    s._next_caller_icache_req = FetchToICacheReq(
+                    s._pending_caller_icache_req = FetchToICacheReq(
                         icache_req_valid=True,
                         icache_req_vaddr=resp.pt_icache_req_vaddr,
                         icache_req_size=s._cfg_ft_size,
                         icache_req_tid=tid,
                         icache_req_txn_id=resp.pt_icache_req_txn_id,
                     )
-                s._next_caller_icache_req_valid = True
+                s._pending_caller_icache_req_valid = True
 
             # Buffer FTQ pop_head signal (Spec Section 3.2)
             if resp.pt_ftq_pop_req:
@@ -1432,10 +1510,12 @@ class FetchCL(Component):
                 s._pending_ftq_peek_advance = [False] * cfg_max_threads
                 s._pending_ftq_peek_reset = [False] * cfg_max_threads
 
-                # Reset CallerIfcCL buffers
-                s._next_caller_icache_req_valid = False
+                # Reset CallerIfcCL buffers.  #129: the I-cache pending request
+                # is a hold, so reset is its only other clear site (a squash and
+                # the Step 7 send are the others).
+                s._pending_caller_icache_req_valid = False
+                s._pending_caller_icache_req = None
                 s._next_caller_fetch_to_decode_valid = False
-                s._next_caller_icache_req = None
                 s._next_caller_fetch_to_decode_req = None
 
                 # Reset Decode->Fetch drain selection buffer (Spec Change 7)
@@ -1668,7 +1748,9 @@ class FetchCL(Component):
         consumes = 0
         requests = 0
         live = 0
+        live_peak = 0
         fault_seal = 0
+        pdb_full = 0
         for pt in s._cfg_per_thread:
             releases += pt.get_pair_pop_releases()
             mismatch += pt.get_pair_pop_mismatch()
@@ -1683,7 +1765,9 @@ class FetchCL(Component):
             consumes += pt.get_peek_consumes()
             requests += pt.get_icache_requests()
             live += pt.get_ledger_live()
+            live_peak = max(live_peak, pt.get_pdb_live_peak())
             fault_seal += pt.get_fetch_fault_seal_cycles()
+            pdb_full += pt.get_pdb_full_refusals()
         return {
             "pair_pop_releases": releases,
             "pair_pop_mismatch": mismatch,
@@ -1700,6 +1784,10 @@ class FetchCL(Component):
             "peek_consumes": consumes,
             "icache_requests": requests,
             "pdb_live": live,
+            # #129 geometry measurement: the high-water mark, not the end count.
+            "pdb_live_peak": live_peak,
             "fetch_fault_seal_cycles": fault_seal,
+            # #129 (measurement only): presented targets the LEDGER refused.
+            "pdb_full_refusals": pdb_full,
             "pdb_pairing_residual": allocs - fills - discarded - live,
         }

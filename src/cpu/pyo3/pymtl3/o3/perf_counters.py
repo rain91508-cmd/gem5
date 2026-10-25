@@ -276,6 +276,16 @@ REGISTRY = {
         "owner": "fetch_cl",
         "desc": "the foundation law stated on the port side: one request per fetch target the queue presented (ADR-0052 D15; the user's 'prefetch keeps icache request 1:1 to the FTQ entries')",
     },
+    "pdb_full_refusals": {
+        "label": "targets the ledger refused (#129, measure)",
+        "owner": "per_thread_fetch_cl",
+        "desc": "cycles a presented target could not be asked for because no ledger entry was free (free_list_head == 0). Not want-0: it is the measurement that says whether the ledger depth, not the port cap, is the binding limit",
+    },
+    "pdb_live_peak": {
+        "label": "ledger chain high-water mark (#129)",
+        "owner": "per_thread_fetch_cl",
+        "desc": "peak of the registered chain length over the run; with a port cap above the depth, peak == depth is the evidence that the ledger is the binding limit",
+    },
     "pdb_pairing_residual": {
         "label": "allocs - fills - discarded - live (want 0)",
         "owner": "fetch_cl",

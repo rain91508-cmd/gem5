@@ -1518,3 +1518,78 @@ class TestAssertionANoBBLeftUnmarked:
             f"the hist head -- the release rule can free a live row. First: "
             f"{violations[:5]}"
         )
+
+
+class TestHeldIcacheRequestClear:
+    """Plan-set 2026-10-25 #129: the held request is cleared per THREAD.
+
+    The one pending caller-request slot carries the tid it was requested for
+    (`icache_req_tid`).  A squash destroys ONLY that thread's ledger, so the
+    clear must match on tid: an unconditional clear would drop a live request
+    for another thread, orphaning its still-Allocated entry (txn_id = index)
+    and the cursor advance that named it.
+    """
+
+    @staticmethod
+    def _fetch_with_held_request(tid):
+        from o3.interfaces.fetch_icache_ifc import FetchToICacheReq
+
+        fetch = make_fetch(cfg_max_threads=2)
+        fetch._pending_caller_icache_req = FetchToICacheReq(
+            icache_req_valid=True,
+            icache_req_vaddr=0x1000,
+            icache_req_tid=tid,
+            icache_req_txn_id=3,
+        )
+        fetch._pending_caller_icache_req_valid = True
+        return fetch
+
+    def test_a_commit_squash_of_another_thread_keeps_the_hold(self):
+        fetch = self._fetch_with_held_request(tid=0)
+
+        fetch._clear_held_icache_req(1)
+
+        assert fetch._pending_caller_icache_req_valid is True, (
+            "a squash of tid 1 dropped the request held for tid 0"
+        )
+        assert fetch._pending_caller_icache_req.icache_req_txn_id == 3
+
+    def test_a_squash_of_the_naming_thread_clears_the_hold(self):
+        fetch = self._fetch_with_held_request(tid=1)
+
+        fetch._clear_held_icache_req(1)
+
+        assert fetch._pending_caller_icache_req_valid is False
+        assert fetch._pending_caller_icache_req is None
+
+    def test_a_squash_of_the_naming_thread_frees_the_unsent_entry(self):
+        """The held request was never sent, so no response will drain it.
+
+        `_icache_buf_squash` marks an Allocated entry Discarded and relies on
+        its response to free the slot.  A held request has no response coming;
+        dropping it without freeing the entry leaks a PDB slot until reset.
+        """
+        from o3.per_thread_fetch_cl import _ICacheBufState
+
+        fetch = self._fetch_with_held_request(tid=1)
+        pt = fetch._cfg_per_thread[1]
+        txn = fetch._pending_caller_icache_req.icache_req_txn_id
+        # The state the thread's squash leaves for an unsent request.
+        pt._pending_next_icache_buf_state[txn] = _ICacheBufState.Discarded
+        pt._pending_next_icache_buf_next[txn] = 0
+        pt._pending_next_icache_buf_head = 0
+        pt._pending_next_icache_buf_tail = 0
+        pt._pending_next_icache_buf_count = 0
+
+        fetch._clear_held_icache_req(1)
+
+        assert (
+            pt._pending_next_icache_buf_state[txn] == _ICacheBufState.Free
+        ), (
+            "the held request's unsent ledger entry leaked: the squash marked "
+            "it Discarded and no response will ever drain it"
+        )
+        assert pt._pending_next_icache_free_list_head == txn, (
+            "the freed entry is not back on the free list"
+        )
+

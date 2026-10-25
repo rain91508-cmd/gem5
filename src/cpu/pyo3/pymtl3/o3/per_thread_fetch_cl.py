@@ -560,6 +560,12 @@ class PerThreadFetchCL(Component):
         s._pending_perf_pdb_discarded = 0
         s._pending_perf_peek_consumes = 0
         s._pending_perf_icache_requests = 0
+        # Plan-set 2026-10-25 #129 (measurement only, the grant law is unchanged):
+        # cycles in which a presented target could not be asked for because the
+        # ledger had no free entry (`_pending_next_icache_free_list_head == 0`).
+        # With the TB's port cap ABOVE the ledger depth this is the path that
+        # binds, so the #95 geometry question needs its count.
+        s._pending_perf_pdb_full_refusals = 0
         # D17's replacement for D14's act-less row, counted: a cycle in which a valid,
         # stamped `_AB0` was NOT assembled because a synchronous fetch fault sealed the
         # thread.  It is not want-0 — it is the seal doing the work the address comparison
@@ -570,6 +576,11 @@ class PerThreadFetchCL(Component):
         s._state_perf_pdb_discarded = 0
         s._state_perf_peek_consumes = 0
         s._state_perf_icache_requests = 0
+        s._state_perf_pdb_full_refusals = 0
+        # #129 report: the high-water mark of the ledger chain, sampled at each
+        # edge.  `pdb_live` itself is the END-of-run count; the geometry question
+        # ("is depth 8 the binding limit?") needs the peak.
+        s._state_perf_pdb_live_peak = 0
         s._state_perf_fetch_fault_seal = 0
         s._pending_perf_pair_pop_releases = 0
         s._pending_perf_pair_pop_mismatch = 0
@@ -664,11 +675,14 @@ class PerThreadFetchCL(Component):
                 s._pending_perf_pdb_discarded = 0
                 s._pending_perf_peek_consumes = 0
                 s._pending_perf_icache_requests = 0
+                s._pending_perf_pdb_full_refusals = 0
                 s._state_perf_pdb_allocs = 0
                 s._state_perf_ab_fills = 0
                 s._state_perf_pdb_discarded = 0
                 s._state_perf_peek_consumes = 0
                 s._state_perf_icache_requests = 0
+                s._state_perf_pdb_full_refusals = 0
+                s._state_perf_pdb_live_peak = 0
                 s._pending_perf_fetch_fault_seal = 0
                 s._state_perf_fetch_fault_seal = 0
                 s._state_perf_pair_pop_mismatch = 0
@@ -842,11 +856,25 @@ class PerThreadFetchCL(Component):
                 s._state_perf_icache_requests += (
                     s._pending_perf_icache_requests
                 )
+                s._state_perf_pdb_full_refusals += (
+                    s._pending_perf_pdb_full_refusals
+                )
+                # #129: the chain length this cycle left behind is the observable
+                # the peak is defined on (the working copy is what the update
+                # phase just settled).
+                if (
+                    s._pending_next_icache_buf_count
+                    > s._state_perf_pdb_live_peak
+                ):
+                    s._state_perf_pdb_live_peak = (
+                        s._pending_next_icache_buf_count
+                    )
                 s._pending_perf_pdb_allocs = 0
                 s._pending_perf_ab_fills = 0
                 s._pending_perf_pdb_discarded = 0
                 s._pending_perf_peek_consumes = 0
                 s._pending_perf_icache_requests = 0
+                s._pending_perf_pdb_full_refusals = 0
                 s._state_perf_fetch_fault_seal += (
                     s._pending_perf_fetch_fault_seal
                 )
@@ -2140,6 +2168,17 @@ class PerThreadFetchCL(Component):
         The vetoes below stop the REQUEST and leave the cursor where it is, which is the
         whole point: a vetoed target is asked for next cycle, not skipped.
         """
+        # Plan-set 2026-10-25 #129: THE PORT'S REFUSAL VETO COMES FIRST.  FetchCL owns
+        # the one persistent pending caller-request slot.  While it is occupied, a
+        # request raised here would be neither buffered (the slot is full) nor held
+        # across the cycle, yet the allocation and the cursor advance would already
+        # have happened -- an orphan entry and a skipped target.  So a blocked tick
+        # allocates nothing, advances no cursor and raises no request; the SAME
+        # presentation is asked for once the slot frees.  It must sit before every
+        # other arm, including the squash/rearm logic: a blocked cycle changes no
+        # state at all, so those arms lose nothing by waiting a cycle.
+        if tick_req.pt_icache_req_blocked:
+            return
         # ADR-0052 D9.4: THE SQUASH OUTRANKS THE SAME-CYCLE REQUEST.  `do_squash` clears
         # the ledger AND raises the re-arm flag in this cycle, but the flag only becomes
         # `_state_peek_rearm` at the clock edge, so without this term the requester would
@@ -2211,6 +2250,8 @@ class PerThreadFetchCL(Component):
 
         # ADR-0052 D9.4: the bound is a FREE SLOT, never a count of what is in flight.
         if s._pending_next_icache_free_list_head == 0:
+            # #129 measurement: the ledger, not the port, is the binding limit here.
+            s._pending_perf_pdb_full_refusals += 1
             return
         txn_id = s._icache_buf_allocate(window, stamp)
         if txn_id == 0:
@@ -2889,6 +2930,25 @@ class PerThreadFetchCL(Component):
         )
         s._pending_next_icache_free_list_head = idx
 
+    def abandon_unsent_icache_entry(s, idx):
+        """#129: free an entry whose request was never sent.
+
+        FetchCL holds an I-cache request across a refused cycle.  A squash of
+        that thread drops the held request, and because the request was never
+        sent, no response will ever drain its ledger entry — which
+        `_icache_buf_squash` has already marked Discarded and taken off the
+        fresh chain.  Free it directly; leaving it would leak a slot until the
+        next full reset.  The state guard keeps this to the two states an
+        unsent request can leave behind.
+        """
+        if idx <= 0 or idx >= s._cfg_num_icache_entries:
+            return
+        if s._pending_next_icache_buf_state[idx] in (
+            _ICacheBufState.Discarded,
+            _ICacheBufState.Allocated,
+        ):
+            s._icache_free_entry(idx)
+
     def _icache_buf_squash(s):
         """Mark-Discarded + fresh chain (plan-set 2026-08-28, v3.1).
 
@@ -3000,6 +3060,14 @@ class PerThreadFetchCL(Component):
     def get_icache_requests(s):
         """I-cache requests raised -- the foundation law's other side."""
         return s._state_perf_icache_requests
+
+    def get_pdb_full_refusals(s):
+        """Presented targets refused for want of a free ledger entry (#129)."""
+        return s._state_perf_pdb_full_refusals
+
+    def get_pdb_live_peak(s):
+        """High-water mark of the ledger chain (#129, geometry measurement)."""
+        return s._state_perf_pdb_live_peak
 
     def get_fetch_fault_seal_cycles(s):
         """Cycles a valid, stamped `_AB0` went unassembled because a fetch fault sealed

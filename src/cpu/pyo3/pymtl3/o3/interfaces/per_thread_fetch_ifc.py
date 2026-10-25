@@ -45,6 +45,16 @@ class PerThreadFetchTickReq:
     # (a fetch to a 2-mod-4 PC is the instruction-address-misaligned fault).
     # Default 1 (C set) so unwired/block-test contexts keep RVC-always-on.
     pt_misa_c: int = 1
+    # Plan-set 2026-10-25 #129: the I-cache port can now REFUSE (the TB's
+    # outstanding cap).  FetchCL owns the one persistent pending caller-request
+    # slot, so while that slot is occupied no per-thread requester may allocate
+    # or raise: a request raised but not buffered would be dropped while its
+    # ledger entry and cursor advance stay behind.  The flag is a VETO, read
+    # FIRST by `_request_next_ft` -- before the squash/rearm logic, before any
+    # allocation and before the cursor advance -- so a vetoed target is asked
+    # for later, never skipped.  Default False keeps every un-refused context
+    # exactly as it was.
+    pt_icache_req_blocked: bool = False
     # Plan-set 2026-08-28 round 4 (FTQ-peek-driven I-cache request): the
     # FTQ peek port (the next-FT entry at the SM peek cursor's position).
     # FetchCL reads the FTQ peek each cycle and carries it in the tick req
@@ -85,6 +95,7 @@ class PerThreadFetchTickReq:
             "pt_interrupt_pending": bool(self.pt_interrupt_pending),
             "pt_num_inst": _u8(self.pt_num_inst),
             "pt_misa_c": bool(self.pt_misa_c),
+            "pt_icache_req_blocked": bool(self.pt_icache_req_blocked),
             "pt_ftq_peek_valid": bool(self.pt_ftq_peek_valid),
             "pt_ftq_peek_start_pc": _u64(self.pt_ftq_peek_start_pc),
             "pt_ftq_peek_end_pc": _u64(self.pt_ftq_peek_end_pc),
@@ -108,6 +119,7 @@ class PerThreadFetchTickReq:
             pt_interrupt_pending=d.get("pt_interrupt_pending", False),
             pt_num_inst=d.get("pt_num_inst", 0),
             pt_misa_c=d.get("pt_misa_c", 1),
+            pt_icache_req_blocked=d.get("pt_icache_req_blocked", False),
             pt_ftq_peek_valid=d.get("pt_ftq_peek_valid", False),
             pt_ftq_peek_start_pc=d.get("pt_ftq_peek_start_pc", 0),
             pt_ftq_peek_end_pc=d.get("pt_ftq_peek_end_pc", 0),

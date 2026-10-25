@@ -392,5 +392,84 @@ class TestPrefetchBufferBound:
         assert resp.pt_icache_req_txn_id != 0
 
 
+class TestBlockedPortRefusal:
+    """Plan-set 2026-10-25 #129: `pt_icache_req_blocked` is the FIRST veto.
+
+    FetchCL owns ONE persistent pending caller-request slot.  While it is
+    occupied, a request raised here could not be buffered, so it must not be
+    raised either -- and it must not allocate (the allocation would be an orphan
+    entry) nor advance the cursor (the advance would skip the target).  Both
+    properties are atomic with "raise no request", which is why the check sits
+    before every other arm, including the squash/rearm logic.
+    """
+
+    def test_blocked_tick_allocates_nothing_and_advances_nothing(self):
+        pt = make_per_thread_fetch()
+        req = _running_at(pt, 0x1000, _NOP_LINE, 0x1004)
+        req.pt_icache_req_blocked = True
+        free_before = pt._pending_next_icache_free_list_head
+        allocs_before = pt._pending_perf_pdb_allocs
+        consumes_before = pt._pending_perf_peek_consumes
+        entries_before = pt._pending_next_icache_buf_count
+
+        resp = pt.tick(req)
+
+        assert resp.pt_icache_req_valid is False, "a blocked tick raised a request"
+        assert resp.pt_ftq_peek_advance is False, "a blocked tick advanced the cursor"
+        assert pt._pending_next_icache_free_list_head == free_before, (
+            "a blocked tick consumed a ledger entry"
+        )
+        assert pt._pending_perf_pdb_allocs == allocs_before, (
+            "a blocked tick allocated"
+        )
+        assert pt._pending_perf_peek_consumes == consumes_before
+        assert pt._pending_next_icache_buf_count == entries_before
+        # The veto is part of the message, so it must ride the round-trip.
+        from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickReq
+
+        assert PerThreadFetchTickReq.from_dict(req.to_dict()).pt_icache_req_blocked
+
+    def test_unblocked_tick_still_grants(self):
+        """Non-vacuity for the pin above: the same fixture, flag cleared, asks.
+
+        Without this leg a requester that never asked for anything would pass
+        the blocked pin.
+        """
+        pt = make_per_thread_fetch()
+        req = _running_at(pt, 0x1000, _NOP_LINE, 0x1004)
+        assert req.pt_icache_req_blocked is False
+        allocs_before = pt._pending_perf_pdb_allocs
+
+        resp = pt.tick(req)
+
+        assert resp.pt_icache_req_valid is True, "an unblocked tick did not ask"
+        assert resp.pt_ftq_peek_advance is True
+        assert pt._pending_perf_pdb_allocs == allocs_before + 1
+
+    def test_blocked_precedes_the_squash_rearm_logic(self):
+        """The check is FIRST: a blocked cycle does not consume or raise the rearm.
+
+        If the veto sat below the rearm arm, a blocked cycle would set
+        `pt_ftq_peek_reset`/`_pending_peek_rearm_clear` and the rearm would be
+        spent without the requester ever seeing a settled cursor.
+        """
+        pt = make_per_thread_fetch()
+        pt._pending_peek_rearm_raise = True
+        req = make_per_thread_tick_req(
+            pt_ftq_peek_valid=True,
+            pt_ftq_peek_start_pc=0x1020,
+            pt_ftq_peek_end_pc=0x1040,
+        )
+        req.pt_icache_req_blocked = True
+
+        resp = pt.tick(req)
+
+        assert resp.pt_ftq_peek_reset is False, (
+            "the rearm arm ran in a blocked cycle"
+        )
+        assert pt._pending_peek_rearm_clear is False
+        assert resp.pt_icache_req_valid is False
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

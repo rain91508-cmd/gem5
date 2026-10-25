@@ -136,3 +136,84 @@ class TestEnabledConstruct:
         assert (
             "[TB] ic_rand=on seed=7 lat=(2,10,100) p=(90,9,1)" in out
         ), out
+
+
+class TestOutstandingCap:
+    """Plan-set 2026-10-25 #129: the port refuses at the outstanding cap.
+
+    `PYO3_IC_MAX_OUTSTANDING` is read at construct and is active ONLY with
+    `PYO3_IC_RAND=1`; 0 means unlimited.  `outstanding` is
+    `len(_icache_pending) + len(_icache_rand_queue)` -- accepted and not yet
+    delivered -- so capacity frees on delivery, not on acceptance.
+
+    `make_testbench` re-wires `core.icache_req.rdy` to always-true as part of
+    its own harness, so each pin re-installs the production handler with
+    `wire_handlers()` before consulting the port.
+    """
+
+    @staticmethod
+    def _dut(monkeypatch, rand, cap):
+        monkeypatch.setenv("PYO3_IC_RAND", rand)
+        monkeypatch.setenv("PYO3_IC_RAND_SEED", "1")
+        if cap is None:
+            monkeypatch.delenv("PYO3_IC_MAX_OUTSTANDING", raising=False)
+        else:
+            monkeypatch.setenv("PYO3_IC_MAX_OUTSTANDING", str(cap))
+        dut = make_testbench()
+        dut.wire_handlers()
+        return dut
+
+    def test_rdy_true_below_the_cap_and_false_at_it(self, monkeypatch):
+        dut = self._dut(monkeypatch, "1", 4)
+        dut._icache_pending = ["a", "b"]
+        dut._icache_rand_queue = [["r1", 0]]
+        assert dut.core.icache_req.rdy() is True, "refused below the cap"
+        dut._icache_rand_queue.append(["r2", 0])  # 2 + 2 == 4
+        assert dut.core.icache_req.rdy() is False, "accepted at the cap"
+        # One count per CYCLE however many times rdy is consulted.
+        dut._dbg_cycle = 7
+        dut._ic_refusal_cycles = 0
+        dut._ic_last_refusal_cycle = -1
+        for _ in range(3):
+            assert dut.core.icache_req.rdy() is False
+        assert dut._ic_refusal_cycles == 1, "refusals counted per call, not per cycle"
+        dut._dbg_cycle = 8
+        assert dut.core.icache_req.rdy() is False
+        assert dut._ic_refusal_cycles == 2
+        # A delivery frees capacity: the port opens without any acceptance.
+        dut._icache_rand_queue.pop()
+        assert dut.core.icache_req.rdy() is True
+
+    def test_cap_zero_is_unlimited(self, monkeypatch):
+        """The default: cap 0 leaves rdy always true, however much is out."""
+        dut = self._dut(monkeypatch, "1", 0)
+        dut._icache_pending = ["x"] * 50
+        dut._icache_rand_queue = [["r", 0]] * 50
+        assert dut.core.icache_req.rdy() is True
+
+    def test_default_env_is_cap_zero(self, monkeypatch):
+        dut = self._dut(monkeypatch, "1", None)
+        assert dut._ic_max_outstanding == 0
+        assert dut.core.icache_req.rdy() is True
+
+    def test_cap_is_inactive_when_random_is_off(self, monkeypatch):
+        """Cap 4 + PYO3_IC_RAND unset: the default path must stay untouched."""
+        dut = self._dut(monkeypatch, "0", 4)
+        dut._icache_pending = ["x"] * 10
+        assert dut._ic_rand_en is False
+        assert dut.core.icache_req.rdy() is True
+
+    def test_peak_outstanding_is_recorded(self, monkeypatch):
+        dut = self._dut(monkeypatch, "1", 4)
+        dut._icache_pending = ["a", "b", "c"]
+        dut._icache_rand_queue = [["r", 0]]
+        dut.up_tb()
+        assert dut._ic_peak_outstanding == 4, (
+            f"peak recorded {dut._ic_peak_outstanding}, expected 4"
+        )
+        # A later, emptier cycle does not lower the peak.
+        dut._icache_pending = []
+        dut._icache_rand_queue = []
+        dut.up_tb()
+        assert dut._ic_peak_outstanding == 4
+

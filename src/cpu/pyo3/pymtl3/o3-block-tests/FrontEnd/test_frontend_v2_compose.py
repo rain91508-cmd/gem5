@@ -1181,3 +1181,111 @@ class TestScheduleSeedSweep:
         assert "predicted_ft=0" not in summary, (
             f"the composed BPU never predicted an FT; {summary}"
         )
+
+
+class TestCallerIcacheRequestHold:
+    """Plan-set 2026-10-25 #129: a refused caller request is a HOLD.
+
+    FetchCL's one I-cache caller-request slot is persistent: a request the port
+    refuses survives the cycle and is re-presented with the SAME `txn_id` (the
+    ledger index it was allocated from), no new request is raised while it is
+    held, and a squash of its thread clears it.  Driven through the composed
+    frontend so the whole path -- per-thread requester, pending slot, Step 7
+    send -- is the real one.
+    """
+
+    @staticmethod
+    def _frontend():
+        """A walking stream: the jal member redirects, then NOPs continue."""
+        dut = make_frontend_v2(cfg_initial_pc=0x1000)
+        drv = FrontendV2Driver(dut, words=[JAL_X0_8, NOP, NOP, NOP])
+        drv.install_member(0x1000, 0x1008, br_type=5)
+        # BTB install visibility is 1 cycle after accept (BTB v2 spec §3.6).
+        dut.sim_tick()
+        drv.run(6)
+        return dut, drv
+
+    @staticmethod
+    def _hold_one(dut, drv, max_cycles=80):
+        """Refuse the port until a granted request is stuck in the pending slot."""
+        dut.icache_req.rdy.method = lambda: False
+        fetch = dut.fetch
+        for _ in range(max_cycles):
+            if fetch._pending_caller_icache_req_valid:
+                return fetch._pending_caller_icache_req
+            drv.tick()
+        raise AssertionError(
+            "no granted request reached FetchCL's pending slot within "
+            f"{max_cycles} refused cycles"
+        )
+
+    def test_a_refused_request_survives_and_is_sent_with_the_same_txn(self):
+        dut, drv = self._frontend()
+        held = self._hold_one(dut, drv)
+        fetch = dut.fetch
+        txn = held.icache_req_txn_id
+        vaddr = held.icache_req_vaddr
+        sent_before = len(drv.icache_reqs)
+
+        # One settling cycle: counters are committed at the edge, so the
+        # granting cycle's allocation must be visible before it is compared.
+        drv.tick()
+        allocs = fetch.get_perf()["pdb_allocs"]
+        requests = fetch.get_perf()["icache_requests"]
+
+        # The hold survives cycles of refusal -- same request, no new claim.
+        for _ in range(3):
+            drv.tick()
+            assert fetch._pending_caller_icache_req_valid, (
+                "the refused request was dropped at the cycle boundary"
+            )
+            assert (
+                fetch._pending_caller_icache_req.icache_req_txn_id == txn
+            ), "the held request was overwritten while the port refused"
+            assert len(drv.icache_reqs) == sent_before, (
+                "a request was accepted while the port was refusing"
+            )
+        assert fetch.get_perf()["pdb_allocs"] == allocs, (
+            "a new ledger entry was allocated during the hold"
+        )
+        assert fetch.get_perf()["icache_requests"] == requests, (
+            "a new I-cache request was raised during the hold"
+        )
+
+        # The port accepts again: the SAME request goes, same txn_id.
+        dut.icache_req.rdy.method = lambda: True
+        drv.tick()
+        assert len(drv.icache_reqs) == sent_before + 1, (
+            "the held request was not sent on the first ready cycle"
+        )
+        sent = drv.icache_reqs[-1]
+        assert sent.icache_req_txn_id == txn, (
+            f"txn_id changed across the hold: held {txn}, sent "
+            f"{sent.icache_req_txn_id}"
+        )
+        assert sent.icache_req_vaddr == vaddr
+        assert fetch._pending_caller_icache_req_valid is False
+
+    def test_a_squash_clears_the_held_request(self):
+        """A squash destroys the ledger the hold names, so the hold goes too."""
+        from o3.interfaces.backward_ctrl_ifc import (
+            BackwardCtrlBus,
+            CommitInfo,
+        )
+
+        dut, drv = self._frontend()
+        self._hold_one(dut, drv)
+        fetch = dut.fetch
+
+        fetch.backward_ctrl(
+            BackwardCtrlBus(
+                commit_info=[CommitInfo(squash=True, pc=0x1008)]
+            )
+        )
+        drv.tick()
+
+        assert fetch._pending_caller_icache_req_valid is False, (
+            "the held request survived the squash of its own thread"
+        )
+        assert fetch._pending_caller_icache_req is None
+
