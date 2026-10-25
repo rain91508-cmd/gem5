@@ -2,6 +2,9 @@
 
 **Status: ACCEPTED (user ruling 2026-10-23).** Measurement in `tools/diag/ff_order_sweep.py`,
 record in `docs/status.md` (#118) and in ADR-0052's D16 step-2/#116 record.
+**Amended 2026-10-25 (#122):** the "no single-block placement moves a cycle" claim is falsified
+and the offending cross-edge read has been deleted; the sweep is now flat. See the amendment at
+the end of this file.
 
 ## Context
 
@@ -96,3 +99,64 @@ magnitude that makes it fidelity work: the sweep found no stream that moved and 
 - Two orderings now have distinct names, because conflating them caused this: **intra-cycle order**
   (pinned, `@update_once`), **commit order** (unpinned by decision, `@update_ff`). They are recorded
   in `docs/superpowers/o3_core/CONTEXT.md`.
+
+## Amendment 2026-10-25 (#122): the sensitivity did NOT need a wholesale reorder, the read is gone, and the sweep is flat
+
+**The "never under a single-block placement" sentence is falsified.** On canonical at
+`4fa8cebe4b`, with the sweep's path-sorted baseline:
+
+```
+sorted                              4544  350 lines
+reversed                            4548  350 lines
+move sq_store::up_clear to end      4548  350 lines
+move lsq::up_clear to end           4544  350 lines
+```
+
+So one block move is enough. The original 46/46-at-4544 row is a measured result that the
+instrument did not reproduce on this tree; the discrepancy is recorded here rather than
+explained away (the move matcher and the captured block list are the things to re-check if a
+future sweep disagrees again). Also recorded: the sweep's `--perm` is inert —
+`tools/run_o3_trace.py:243` overwrites `PYMTL3_SCHED_PERM_SEED` from `--seed 1` — so the
+`perm=` labels in the table above are decorative. Both legs of every comparison still used the
+same seed, so the comparisons themselves stand.
+
+**Root cause, localized.** `o3/lsq_parent_cl.py::up_clear` (`@update_ff`) read eight variables
+owned by its children's `@update_ff` blocks:
+`lq_core.state_lq_count`; `sq_store.state_store_count`, `state_storesToWB`,
+`state_storesInFlight`, `pending_store_complete(+_tid)`, `pending_commit_stores(+_tid)`.
+Those children write/clear with plain `=` on the same edge, so the commit order decided whether
+the parent saw the pre-write or post-write value. An AST scan of all 46 `@update_ff` blocks
+found no other cross-component `state_*`/`pending_*` read. The bisect showed the moving pair is
+`sq_store::up_clear` -> `lsq::up_clear`.
+
+**No constraint can express the missing order.** `SimpleSchedulePass.schedule_intra_cycle`
+builds its ready set from `final_upblks − get_all_update_ff()`, so constraints with an ff endpoint
+are discarded; `schedule_ff` never consults `all_constraints`; `GenDAGPass` skips ff writers when
+synthesising implicit `WR<RD`. M<M / M<U order methods and update blocks, never the edge phase.
+The only remedy is to remove the cross-edge read.
+
+**Remedy as built (task #122, revision 2 — user-ruled).** The three status registers
+(`state_free_lq_entries`, `state_free_sq_entries`, `state_has_stores_to_wb`) are deleted.
+`free_lq_entries(tid)` / `free_sq_entries(tid)` are exact committed-state computations at every
+use (the four insert guards, the backward-bus contribution, and public queries); `has_stores_to_wb`
+is computed by SQStoreCL in its own `@update_once` from its **own** committed state and **own**
+pendings and published to the parent **in the same cycle**. No `@update_ff` body reads a
+peer-owned variable, so invariance is by construction rather than by schedule.
+
+**Measured.** Full sweep on the merged tree, path-sorted baseline:
+
+| ELF | perturbations | cycles | streams |
+|---|---|---|---|
+| `rv64mi-p-illegal` | 46 single-block moves + reversal + baseline = 47 | **4620, all 47** | identical (350) |
+| `memcpy` | 48 (same shape) | **37816, all 48** | identical (25,716) |
+
+Six committed streams byte-identical to the pre-#122 baselines (`add`, `illegal`, `move`,
+`memcpy`, `median`, `fence_i`); cycles are `2462 / 4620 / 2726 / 37816 / 47941 / 1972`. The
+cycle movement versus the old rows is the price of (a) same-cycle `has_stores` publication —
+which is what the fence constraint always required — and (b) a changed intra-cycle schedule;
+per this ADR's own rule it is a measurement, not evidence. The evidence is the flatness, which
+is stronger than the pre-fix tree ever was (0 versus +4/+2 under reversal), plus the streams.
+
+**Status of the decision above: unchanged.** `schedule_ff` stays unpinned; cycles remain
+non-evidence; streams remain the cross-tree oracle. #122 is closed by removing the read, not by
+choosing an order.

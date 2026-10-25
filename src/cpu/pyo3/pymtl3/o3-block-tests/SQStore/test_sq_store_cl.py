@@ -788,9 +788,10 @@ class TestFenceOrdering:
         """SQStoreCL exposes state_storesToWB (Spec §1.4 drain gate).
 
         P1 R30 (2026-08-11): sq_store.has_stores_to_wb CalleeIfcCL was
-        DELETED — the parent duplicates the logic in up_clear via
-        state_has_stores_to_wb, so the port is genuinely dead.  The FENCE
-        drain gate reads state_storesToWB directly.
+        DELETED.  #122 rev 2: the aggregate is computed once per cycle in
+        up_once_publish_status (own state + own pendings) and published via
+        status_to_parent; the FENCE drain gate reads state_storesToWB
+        directly.
         """
         dut = make_sq_store()
         assert hasattr(dut, "state_storesToWB")

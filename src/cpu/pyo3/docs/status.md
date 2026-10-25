@@ -6,13 +6,42 @@
 
 ***
 
-Last updated: 2026-10-22 (**#116, #110 and #111 all MERGED to canonical: the Fetch→BAC resteer leg is
+Last updated: 2026-10-25 (**#122 CLOSED: the `@update_ff` order no longer moves a cycle. The last
+cross-component read in any `@update_ff` is deleted; both ELF sweeps are flat; six streams and
+204/204 `-p-` dark and armed are green.**)
+
+**#122 CLOSED and MERGED 2026-10-25 — the cross-edge read was `lsq::up_clear`, and the old 4544 was an
+order artifact.** `lsq_parent_cl.py::up_clear` (`@update_ff`) read eight child-owned variables
+(`lq_core.state_lq_count`; `sq_store.state_store_count`, `state_storesToWB`, `state_storesInFlight`,
+`pending_store_complete(+_tid)`, `pending_commit_stores(+_tid)`), which the children write with plain `=` on the
+same edge — so commit order decided pre- vs post-write. The AST scan says these were the only cross-component
+reads in all 46 `@update_ff` blocks. No constraint can order the edge (`schedule_intra_cycle` excludes ff
+endpoints; `schedule_ff` ignores constraints; `GenDAGPass` skips ff writers), so the remedy was to remove the
+read: the three status registers are DELETED, the free counts are exact `cfg − committed_count` computations at
+every use (the four insert guards — which treat them as exact and hard-raise — the backward bus, and public
+queries), and `has_stores_to_wb` is computed by `SQStoreCL` in its own `@update_once` from its **own** state +
+pendings and published to the parent **same-cycle**. The earlier routed revision was measured and rejected: its
+free count lagged one edge and could over-admit into the `insert_load` hard-raise. One constraint was dropped
+(the SC-failure `U(up_once_writeback_stores) < U(publish)` closes a 16-block SCC; the pending is redundant with
+committed `storesToWB` in that cycle — recorded in `sq_store_cl.py`), and one R20 waiver matches the 23 existing
+pure-state setters.
+
+Gates on canonical: six committed streams byte-identical to pre-#122 (`add` 473, `illegal` 350, `move` 1037,
+`memcpy` 25716, `median` 11490, `fence_i` 316 lines); full ff sweep **47/47 at 4620** (`illegal`) and
+**47/47 at 37816** (`memcpy`), streams identical; `-p-` **204/204 dark and 204/204 armed**
+(`PYO3_BASE_SEED=20261008`, logs `/tmp/122_pminus_{dark,armed}.log`); LSQParent 261 / LQCore 127 / SQStore 119 /
+StoreSet 22 / DTLBProbe 29; `cl_checker --fv-strict` at the HEAD baseline (8 errors on `lsq_parent`, 0 new).
+Cycle rows move (illegal 4544→4620, memcpy 37793→37816): same-cycle has_stores + a changed intra-cycle
+schedule — a measurement, not evidence (ADR-0053, amended in place with the falsified single-block claim and the
+inert `--perm`). `LSQ_Block_Spec` §1.4 restated.
+
+**2026-10-22 —** #116, #110 and #111 all MERGED to canonical: the Fetch→BAC resteer leg is
 deleted at both ends, the assembly's stage stamp is named for what it is, and the two constant-valued
 `pt_new_cache_line_*` response fields are gone. Fetch is at 263. The 6 `-p-` dark rows that moved cycles under
 #116 were `@update_ff` order, not the edit (#118), which weakens every cross-tree cycle claim in this file and in
 ADR-0052 — streams are the only cross-tree oracle. #117's cause is now two layers deeper than Fetch: Rename is
 held `Unblocking` by Dispatch's accept-port headroom rule refusing 810 of 810 gated cycles, and the LSQ was at
-full capacity (32/32) on a memory-op head — so the seal mirrors a middle-of-machine stall, not a fetch rule.**)
+full capacity (32/32) on a memory-op head — so the seal mirrors a middle-of-machine stall, not a fetch rule.
 
 **#110 + #111 MERGED 2026-10-22 — the naming pass, and it was a third of the feared size.**
 `_pending_ftq_*` → `_pending_stamp_*` (9 names, 57 sites in one file) and `build_inst`'s `ftq_*` parameters →

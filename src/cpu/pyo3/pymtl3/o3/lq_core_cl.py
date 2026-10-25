@@ -831,6 +831,10 @@ class LQCoreCL(Component):
         # entries with has_stale_translation=1.  Parent wires
         # lq_core.translate_req //= dtlb_probe.translate_req.
         s.translate_req = CallerIfcCL()  # @export  (tag, vaddr, tid)
+        # #122 rev 2: lq_core publishes NO status.  The parent computes
+        # free_lq_entries(tid) from this child's COMMITTED state_lq_count at
+        # each use (a legal committed-state read), so no routed LQ status and
+        # no status_to_parent port exist.
 
         # Layer 1: insert CalleeIfcCL — dispatch insert (no phys_addr)
         # ADR 0024 D1: lq_idx is passed in from the parent (dispatch-time

@@ -203,24 +203,32 @@ class TestDrainStatus:
     # port + state_drain_done aggregate deleted (dead-interface sweep).
 
     def test_free_lq_entries_exists(self):
-        """LSQParentCL has free_lq_entries output (Spec §1.4)."""
+        """LSQParentCL has the free_lq_entries(tid) query (Spec §1.4).
+
+        #122 rev 2: the status is computed, not registered — the query is a
+        plain Python method and the sampled `state_free_lq_entries` surface
+        is deleted.
+        """
         dut = make_lsq_parent()
-        assert hasattr(dut, "state_free_lq_entries")
+        assert callable(getattr(dut, "free_lq_entries", None))
+        assert not hasattr(dut, "state_free_lq_entries")
 
     def test_free_sq_entries_exists(self):
-        """LSQParentCL has free_sq_entries output (Spec §1.4)."""
+        """LSQParentCL has the free_sq_entries(tid) query (Spec §1.4)."""
         dut = make_lsq_parent()
-        assert hasattr(dut, "state_free_sq_entries")
+        assert callable(getattr(dut, "free_sq_entries", None))
+        assert not hasattr(dut, "state_free_sq_entries")
 
     def test_has_stores_to_wb_exists(self):
-        """LSQParentCL has has_stores_to_wb output (Spec §1.4)."""
+        """LSQParentCL has the has_stores_to_wb() query (Spec §1.4)."""
         dut = make_lsq_parent()
-        assert hasattr(dut, "state_has_stores_to_wb")
+        assert callable(getattr(dut, "has_stores_to_wb", None))
+        assert not hasattr(dut, "state_has_stores_to_wb")
 
     def test_free_lq_entries_when_empty(self):
         """free_lq_entries equals LQSize when empty."""
         dut = make_lsq_parent()
-        assert dut.state_free_lq_entries[0] == dut.cfg_lq_size
+        assert dut.free_lq_entries(0) == dut.cfg_lq_size
 
 
 class TestInterfaces:
@@ -330,17 +338,17 @@ class TestMultiThread:
         assert dut.state_lq_alloc[0] == 0
 
     def test_free_lq_entries_per_thread(self):
-        """state_free_lq_entries is per-thread."""
+        """free_lq_entries is per-thread."""
         dut = make_lsq_parent(cfg_lq_size=8, cfg_sq_size=8, cfg_max_threads=2)
         # Initially, each thread has 4 free entries (8 total / 2 threads)
-        assert dut.state_free_lq_entries[0] == 4
-        assert dut.state_free_lq_entries[1] == 4
+        assert dut.free_lq_entries(0) == 4
+        assert dut.free_lq_entries(1) == 4
 
     def test_free_sq_entries_per_thread(self):
-        """state_free_sq_entries is per-thread."""
+        """free_sq_entries is per-thread."""
         dut = make_lsq_parent(cfg_lq_size=8, cfg_sq_size=8, cfg_max_threads=2)
-        assert dut.state_free_sq_entries[0] == 4
-        assert dut.state_free_sq_entries[1] == 4
+        assert dut.free_sq_entries(0) == 4
+        assert dut.free_sq_entries(1) == 4
 
     def test_squash_tid0_does_not_invalidate_tid1(self):
         """Squash walk only invalidates entries in the squashed thread's partition."""

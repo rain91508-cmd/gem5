@@ -159,7 +159,34 @@ class LSQParentCL(Component):
             cfg_sq_size=cfg_sq_size,
         )  # cl_check: allow=R30
 
+        # --- #122 rev 2: sq_store's has-stores level, routed same-cycle ---
+        # The free LQ/SQ counts are NOT routed: they are exact committed-state
+        # reads, computed on demand (free_lq_entries / free_sq_entries
+        # below).  Only the aggregate `has_stores_to_wb` needs routing,
+        # because it ORs sq_store's OWN pendings (pending_commit_stores /
+        # pending_store_complete) that this parent cannot read at the edge.
+        # sq_store.up_once_publish_status computes the aggregate from its own
+        # committed state + own pendings and sends it through
+        # status_to_parent into this always-ready setter.
+        s._pending_has_wb = False  # construct init; a LEVEL, never a latch
+
+        def _sq_status_method(has_wb):
+            # Layer 1: store the fresh level only (R19).  This is a LEVEL
+            # refreshed EVERY cycle by sq_store.up_once_publish_status; its
+            # reader (up_bc_contribute) does not clear it, and no edge block
+            # writes it.
+            s._pending_has_wb = has_wb
+
+        s.sq_status_in = CalleeIfcCL(  # cl_check: allow=R20  (a level
+            # refreshed every cycle by the child's publish: there is no
+            # buffer whose availability rdy could report.)
+            method=_sq_status_method, rdy=lambda: True
+        )
+
         # --- Cross-component //= wiring ---
+        # #122 rev 2: sq_store publishes its has-stores level
+        # (CallerIfcCL -> parent CalleeIfcCL).
+        s.sq_store.status_to_parent //= s.sq_status_in
         # LQ queries SQ for forwarding (LQ CallerIfcCL -> SQ CalleeIfcCL)
         s.lq_core.forward_query //= s.sq_store.forward_query
         # SQ triggers violation scan on LQ (SQ CallerIfcCL -> LQ CalleeIfcCL)
@@ -419,12 +446,14 @@ class LSQParentCL(Component):
             Type=int
         )  # @export (Spec §1.9, ADR 0013)
 
-        # --- Status output signals (Spec §1.4) — per-thread arrays ---
-        s.state_free_lq_entries = [s.cfg_lq_per_thread] * s.cfg_max_threads
-        s.state_free_sq_entries = [s.cfg_sq_per_thread] * s.cfg_max_threads
-        s.state_has_stores_to_wb = (
-            False  # aggregate: True if any thread has stores
-        )
+        # --- Status outputs (Spec §1.4) — #122 rev 2: NO status registers ---
+        # The free LQ/SQ counts are exact committed-state computations, made
+        # at every use: free_lq_entries(tid) / free_sq_entries(tid), defined
+        # as public plain-Python methods at the bottom of this class (after
+        # construct).  has_stores_to_wb() reads the same-cycle level sq_store
+        # publishes into _pending_has_wb.  A register sample of either
+        # quantity lags one edge (that is the #122 rev-1 defect class), and
+        # the insert guards read their free count as exact.
         # M2 (Spec §1.4): update_next_cycle — 1-bit pulse, True on the cycle
         # the SQ head is popped (by sq_store.up_ff_store_complete).  Computed
         # in up_once_update_next_cycle (@update_once, which runs after all
@@ -695,18 +724,21 @@ class LSQParentCL(Component):
                 sre_id=-1,
             ):
                 # LSQ refactor (batch 3): per-thread capacity hard-raise —
-                # the exact enforcement (rdy is advisory under same-cycle
-                # bursts because free counts commit in up_clear).
+                # the exact enforcement.  #122 rev 2: the base term is the
+                # EXACT committed count (cap - lq_core.state_lq_count), not a
+                # register sampled at the edge, so the guard is exact even
+                # under same-cycle bursts once _outstanding is folded in.
                 _outstanding = sum(
                     1
                     for _sl in s.pending_insert_load_slots
                     if _sl is not None and _sl["tid"] == tid
                 )
-                if s.state_free_lq_entries[tid] - _outstanding < 1:
+                _free = s.free_lq_entries(tid)
+                if _free - _outstanding < 1:
                     raise RuntimeError(
                         "insert_load: LQ per-thread capacity exceeded "
                         f"(tid={tid} "
-                        f"free={s.state_free_lq_entries[tid]} "
+                        f"free={_free} "
                         f"outstanding={_outstanding}) — Dispatch must gate "
                         "inserts on the bc_free_lq_entries broadcast"
                     )
@@ -766,9 +798,9 @@ class LSQParentCL(Component):
             return method
 
         # LSQ refactor (batch 3): rdy = any slot free AND per-thread room
-        # (free entries minus outstanding uncommitted insert slots; the
-        # free count itself commits in up_clear, so this is conservative
-        # under same-cycle bursts — the method's hard-raise is exact).
+        # (exact committed free count minus outstanding uncommitted insert
+        # slots; #122 rev 2 computes the base term from committed child
+        # state, so only same-tick outstanding inserts remain to subtract).
         def _lq_insert_room():
             for _t in range(s.cfg_max_threads):
                 _out = sum(
@@ -776,7 +808,7 @@ class LSQParentCL(Component):
                     for _sl in s.pending_insert_load_slots
                     if _sl is not None and _sl["tid"] == _t
                 )
-                if s.state_free_lq_entries[_t] - _out < 1:
+                if s.free_lq_entries(_t) - _out < 1:
                     return False
             return True
 
@@ -820,17 +852,18 @@ class LSQParentCL(Component):
                 dispatch_slot=-1,
             ):
                 # LSQ refactor (batch 3): per-thread capacity hard-raise
-                # (see insert_load).
+                # (see insert_load; #122 rev 2: exact committed base term).
                 _outstanding = sum(
                     1
                     for _sl in s.pending_insert_store_slots
                     if _sl is not None and _sl["tid"] == tid
                 )
-                if s.state_free_sq_entries[tid] - _outstanding < 1:
+                _free = s.free_sq_entries(tid)
+                if _free - _outstanding < 1:
                     raise RuntimeError(
                         "insert_store: SQ per-thread capacity exceeded "
                         f"(tid={tid} "
-                        f"free={s.state_free_sq_entries[tid]} "
+                        f"free={_free} "
                         f"outstanding={_outstanding}) — Dispatch must gate "
                         "inserts on the bc_free_sq_entries broadcast"
                     )
@@ -909,7 +942,7 @@ class LSQParentCL(Component):
                     for _sl in s.pending_insert_store_slots
                     if _sl is not None and _sl["tid"] == _t
                 )
-                if s.state_free_sq_entries[_t] - _out < 1:
+                if s.free_sq_entries(_t) - _out < 1:
                     return False
             return True
 
@@ -2203,13 +2236,11 @@ class LSQParentCL(Component):
                 s.pending_squash_tid = 0
                 # C2: reset StoreSet squash pending state
                 s.pending_store_set_squash = False
-                s.state_free_lq_entries = [
-                    s.cfg_lq_per_thread
-                ] * s.cfg_max_threads
-                s.state_free_sq_entries = [
-                    s.cfg_sq_per_thread
-                ] * s.cfg_max_threads
-                s.state_has_stores_to_wb = False
+                # #122 rev 2: the derived status registers are DELETED.
+                # `_pending_has_wb` is a Layer-1 level refreshed every cycle
+                # by the child's publish; reset it to the empty-queue value
+                # only so R17 has an explicit initial state.
+                s._pending_has_wb = False
                 # M2 (Spec §1.4): reset update_next_cycle pulse + head snapshot
                 s.pending_update_next_cycle = False
                 s.state_sq_head_last = [0] * s.cfg_max_threads
@@ -2280,46 +2311,12 @@ class LSQParentCL(Component):
                             s.pending_next_sq_head_last[tid_idx]
                         )
                         s.pending_next_sq_head_last[tid_idx] = None
-                # Status signal computation (Spec §1.4) — per-thread arrays
-                for tid_idx in range(s.cfg_max_threads):
-                    lq_count = s.lq_core.state_lq_count[tid_idx]
-                    sq_count = s.sq_store.state_store_count[tid_idx]
-                    s.state_free_lq_entries[tid_idx] = (
-                        s.cfg_lq_per_thread - lq_count
-                    )
-                    s.state_free_sq_entries[tid_idx] = (
-                        s.cfg_sq_per_thread - sq_count
-                    )
-                # Aggregate has_stores_to_wb: True if any thread has stores
-                # pending D-cache writeback (committed stores with canWB=True).
-                # Spec: LSQ_Block_Spec.md §1.4 — has_stores_to_wb[tid] =
-                # state_storesToWB[tid] > 0.
-                #
-                # BUGFIX: previously used state_store_count (all valid SQ
-                # entries, including uncommitted/unexecuted younger stores),
-                # which deadlocked non-speculative CSR instructions at the ROB
-                # head — younger stores in the SQ blocked the CSR's
-                # nonSpecInstReady release, but the CSR had to commit before
-                # those stores could execute (cycle). Use state_storesToWB
-                # (committed stores pending writeback) per the spec.
-                any_stores = False
-                for tid_idx in range(s.cfg_max_threads):
-                    if (
-                        s.sq_store.state_storesToWB[tid_idx] > 0
-                        or s.sq_store.state_storesInFlight[tid_idx]
-                        or (
-                            s.sq_store.pending_store_complete
-                            and s.sq_store.pending_store_complete_tid
-                            == tid_idx
-                        )
-                        or (
-                            s.sq_store.pending_commit_stores
-                            and s.sq_store.pending_commit_stores_tid == tid_idx
-                        )
-                    ):
-                        any_stores = True
-                        break
-                s.state_has_stores_to_wb = any_stores
+                # #122 rev 2: NO status commit here.  The free counts are
+                # exact committed-state reads at each use
+                # (free_lq_entries / free_sq_entries) and has_stores_to_wb()
+                # reads the child's same-cycle published level — a register
+                # sample of either would lag one edge (the rev-1 defect).
+                # up_clear therefore reads no child-owned state at all.
 
         s.up_clear = up_clear
 
@@ -2353,12 +2350,14 @@ class LSQParentCL(Component):
         # -------------------------------------------------------------------
         # Phase 3 (W4): Backward bus contribution.
         # Fires every cycle with LSQ's contribution to the backward bus:
-        #   bc_free_lq_entries[tid]       - from state_free_lq_entries
-        #   bc_free_sq_entries[tid]       - from state_free_sq_entries
-        #   bc_iew_has_stores_to_wb[tid]  - from state_has_stores_to_wb
-        # state_* fields are updated in up_clear @update_ff. Reading them
-        # in @update_once (runs BEFORE @update_ff in same cycle) gives
-        # last cycle's committed values - correct for a backward bus.
+        #   bc_free_lq_entries[tid]       - free_lq_entries(tid), EXACT
+        #   bc_free_sq_entries[tid]       - free_sq_entries(tid), EXACT
+        #   bc_iew_has_stores_to_wb[tid]  - has_stores_to_wb(), same-cycle
+        # #122 rev 2: the free counts are computed here from the children's
+        # COMMITTED counts (state_lq_count / state_store_count), whose
+        # @update_ff already ran at this cycle's edge — exact, no register
+        # sample, no lag.  The has-stores level arrives through sq_status_in
+        # (see the M(sq_status_in) < U(up_bc_contribute) constraint below).
         # -------------------------------------------------------------------
         s.bc_contribution = CallerIfcCL(Type=BackwardCtrlBus)
 
@@ -2372,10 +2371,13 @@ class LSQParentCL(Component):
             bus = _make_backward_bus()
             # Build lists of cfg_max_threads size (BackwardCtrlBus defaults
             # to P.MaxThreads which may be smaller than cfg_max_threads).
-            bus.bc_free_lq_entries = list(s.state_free_lq_entries)
-            bus.bc_free_sq_entries = list(s.state_free_sq_entries)
+            bus.bc_free_lq_entries = [0] * s.cfg_max_threads
+            bus.bc_free_sq_entries = [0] * s.cfg_max_threads
+            for _t in range(s.cfg_max_threads):
+                bus.bc_free_lq_entries[_t] = s.free_lq_entries(_t)
+                bus.bc_free_sq_entries[_t] = s.free_sq_entries(_t)
             bus.bc_iew_has_stores_to_wb = [
-                s.state_has_stores_to_wb
+                s.has_stores_to_wb()
             ] * s.cfg_max_threads
             s.bc_contribution(bus)
 
@@ -2388,7 +2390,46 @@ class LSQParentCL(Component):
         s.add_constraints(
             M(s.sq_store.commit_stores) < U(up_bc_contribute),
             M(s.sq_store.store_complete) < U(up_bc_contribute),
+            # #122 rev 2: the setter stores sq_store's published has-stores
+            # level before up_bc_contribute reads it (same-cycle M<U).  The
+            # setter is invoked from the child's publish block, so GenDAGPass
+            # propagates this to U(child publish) < U(up_bc_contribute): the
+            # contribution must not run before the publish that feeds it.
+            M(s.sq_status_in) < U(up_bc_contribute),
         )
+
+    # -------------------------------------------------------------------
+    # #122 rev 2 (Spec §1.4): exact status queries — plain Python methods,
+    # no interface.  These replace the deleted state_free_lq_entries /
+    # state_free_sq_entries / state_has_stores_to_wb registers.
+    #
+    # Reading a child's COMMITTED `state_*` in a callee method / @update_once
+    # is legal: the 5-layer rule forbids uncommitted cross-component reads
+    # (a peer's @update_ff write staged for this edge), not committed ones.
+    # `state_lq_count` / `state_store_count` are committed by the children's
+    # own @update_ff at this cycle's edge, so the values below are stable for
+    # the whole cycle and already include every allocation/deallocation
+    # applied at that edge — exactly what the canonical children-first edge
+    # read produced, with no one-cycle sample lag.
+    # -------------------------------------------------------------------
+
+    def free_lq_entries(s, tid):
+        """Exact free LQ entries for thread `tid` (Spec §1.4)."""
+        return s.cfg_lq_per_thread - s.lq_core.state_lq_count[tid]
+
+    def free_sq_entries(s, tid):
+        """Exact free SQ entries for thread `tid` (Spec §1.4)."""
+        return s.cfg_sq_per_thread - s.sq_store.state_store_count[tid]
+
+    def has_stores_to_wb(s):
+        """Aggregate: any thread has committed stores pending D-Cache WB.
+
+        Reads sq_store's same-cycle publish (own committed state + own
+        pendings).  `_pending_has_wb` is a LEVEL refreshed every cycle by
+        the child, never cleared by this reader, so no edge block needs to
+        clear or reset it.
+        """
+        return s._pending_has_wb
 
     def line_trace(s):
         return "LSQParentCL"

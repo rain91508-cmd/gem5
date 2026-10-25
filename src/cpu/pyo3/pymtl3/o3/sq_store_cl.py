@@ -726,6 +726,11 @@ class SQStoreCL(Component):
         )  # @export LSQExecuteRespBundle
         s.fu_real_complete = CallerIfcCL()  # @export (cluster_id, iq_local_id)
         s.sb_setReg = CallerIfcCL()  # @export (dest_phys_reg)
+        # #122 rev 2: CallerIfcCL -> LSQParentCL.sq_status_in.
+        # up_once_publish_status below sends the bool `any_stores_to_wb`
+        # computed from this child's OWN committed state + OWN pendings; the
+        # parent consumes it same-cycle (no register).
+        s.status_to_parent = CallerIfcCL()  # @export  (bool)
 
         # Layer 1: insert CalleeIfcCL — dispatch insert (no phys_addr)
         # ADR 0024 D1: sq_idx is passed in from the parent (dispatch-time
@@ -1335,9 +1340,10 @@ class SQStoreCL(Component):
             method=_set_dependent_method(), rdy=lambda: True
         )
 
-        # P1 R30: sq_store.has_stores_to_wb was DELETED (grill decision
-        # 2026-08-11) — the parent duplicates the logic in up_clear via
-        # state_has_stores_to_wb, so the port is genuinely dead.
+        # P1 R30: sq_store.has_stores_to_wb (the port) was DELETED (grill
+        # decision 2026-08-11).  #122 rev 2: the aggregate is computed in
+        # up_once_publish_status (@update_once, own state + own pendings) and
+        # sent through status_to_parent -> the parent's sq_status_in setter.
 
         # C3: tlbi_inv CalleeIfcCL — TLB invalidation notification (Spec §1.10,
         # ADR 0021 C3).  Sets pending_tlbi_inv[tid] for up_once_tlbi_stale_mark
@@ -3038,6 +3044,64 @@ class SQStoreCL(Component):
 
         s.up_once_diag_sq_dump = up_once_diag_sq_dump
 
+        # -------------------------------------------------------------------
+        # #122 rev 2 (Layer 4): publish this child's has-stores-to-writeback
+        # level to the parent.  The parent cannot compute it: it ORs this
+        # child's OWN pendings (pending_commit_stores / pending_store_complete)
+        # which no peer may read at the clock edge.  The free SQ count is NOT
+        # published — the parent computes it from this child's committed
+        # state_store_count (a legal committed-state read).
+        #
+        # `any_stores_to_wb` reproduces the former parent expression verbatim
+        # (LSQ_Block_Spec §1.4; per-thread OR across all threads).
+        #
+        # Ordering: M(commit_stores) / M(store_complete) < U(this) cover the
+        # two Layer-1 writers of the pendings.  There is deliberately NO
+        # U(up_once_writeback_stores) < U(this) edge: it would close a cycle
+        # (publish -> parent sq_status_in -> up_bc_contribute -> IEW backward
+        # bus -> lsq up_process -> sq_store's staged writer chain ->
+        # up_once_writeback_stores).  It is not needed: the SC-failure path's
+        # pending_store_complete is redundant with this child's own committed
+        # state in the cycle it fires — the matching storesToWB decrement is
+        # staged into next_storesToWB and only commits at the NEXT edge, so
+        # state_storesToWB[tid] still counts that entry in this cycle.  After
+        # that edge the pending is cleared by up_clear's batch-pop exactly as
+        # the former parent edge read would have found it.
+        # The publish-before-consumer order is declared by the PARENT
+        # (M(s.sq_status_in) < U(up_bc_contribute)); GenDAGPass propagates it
+        # to U(this block) < U(parent's up_bc_contribute) because this block
+        # is the method's caller.  No M(status_to_parent) < U(this)
+        # self-constraint is added — it would suppress that propagation.
+        # -------------------------------------------------------------------
+        @update_once
+        def up_once_publish_status():
+            # A standalone block test may instantiate SQStoreCL without wiring
+            # status_to_parent (the same convention every optional
+            # CallerIfcCL in this model follows); then the publish is inert.
+            if (
+                s.status_to_parent.rdy.method is not None
+                and s.status_to_parent.rdy()
+            ):
+                any_stores = False
+                for tid_idx in range(s.cfg_max_threads):
+                    if (
+                        s.state_storesToWB[tid_idx] > 0
+                        or s.state_storesInFlight[tid_idx]
+                        or (
+                            s.pending_store_complete
+                            and s.pending_store_complete_tid == tid_idx
+                        )
+                        or (
+                            s.pending_commit_stores
+                            and s.pending_commit_stores_tid == tid_idx
+                        )
+                    ):
+                        any_stores = True
+                        break
+                s.status_to_parent(any_stores)
+
+        s.up_once_publish_status = up_once_publish_status
+
         s.add_constraints(
             # ---- Staged per-writer buffer chain (R14b single-writer next) ----
             # Each entry-writer @update_once owns exactly ONE next_sq_* buffer and
@@ -3100,6 +3164,14 @@ class SQStoreCL(Component):
             # stale flag / fires a cycle late, breaking the SC-fail un-stall.
             U(up_once_writeback_stores) < U(up_once_store_complete_notify),
             M(s.store_complete) < U(up_once_store_complete_notify),
+            # #122 rev 2: the publish block reads the two pendings that the
+            # Layer-1 methods set this cycle, so it runs after both writers.
+            # NO U(up_once_writeback_stores) < U(up_once_publish_status): see
+            # the block comment above — it would close a cycle, and the
+            # SC-failure pending is redundant with the child's own committed
+            # storesToWB in the cycle it fires.
+            M(s.commit_stores) < U(up_once_publish_status),
+            M(s.store_complete) < U(up_once_publish_status),
             # C3: tlbi_inv stores before stale_mark reads
             M(s.tlbi_inv) < U(up_once_tlbi_stale_mark),
             M(s.tlbi_inv.rdy) < U(up_once_tlbi_stale_mark),

@@ -429,10 +429,11 @@ class O3CoreCL(Component):
         # ------------------------------------------------------------------
         # Same-cycle dataflow: the IQ completion markers (up_fu_early_complete)
         # sit between the real _fu_early_complete method and lsq's backward-bus
-        # contribution block.  lsq::up_bc_contribute reads the store/branch
-        # completion state (state_has_stores_to_wb / pending_store_complete /
-        # pending_commit_stores) that the IQ FU-early-complete path has updated
-        # within the same cycle to build bc_iew_has_stores_to_wb.  When
+        # contribution block.  lsq::up_bc_contribute reads the has-stores
+        # level that sq_store::up_once_publish_status computed from its own
+        # completion state (storesToWB / storesInFlight / pending_store_complete
+        # / pending_commit_stores) within the same cycle to build
+        # bc_iew_has_stores_to_wb.  When
         # up_bc_contribute runs BEFORE the IQ completion marker it reads the
         # stale flag, stalling the fence/BC handshake and the frontend deadlocks
         # (schedule-order dependent: rv64uzbs-v-bclri hangs at perm 711016624).
