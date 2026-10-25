@@ -6,9 +6,26 @@
 
 ***
 
-Last updated: 2026-10-25 (**Depth sweep #130: FTQ=PDB 4/8/16 under random+cap is a null — the
-deeper ledger is taken and refusals fall, but throughput does not improve; default-off cycles
-are identical. Keep 8, no model change.**)
+Last updated: 2026-10-25 (**#125 gave `ftq_pops_suppressed` a block-level witness: the pop and the
+squash are callable in one cycle and the arm counts it exactly. The composed machine cannot reach
+it today (min fill-after-squash gap 6 cycles), but that is a scheduling fact, not a law — the arm
+and the residual term stay.**)
+
+**#125 CLOSED 2026-10-25 — the suppressed-pop arm has a witness, and it stays.**
+`FTQ/test_ftq_pops_suppressed_witness.py` builds the state directly at the FTQ's own contract:
+`pop_head(tid)` and `squash(tid)` in one cycle (both call orders pinned; both are independent
+one-slot buffers). The counters read `inserts=2, pops=0, pops_suppressed=1, cleared=2, live=0,
+residual=0`, and the no-squash control pops normally — so the arm is live and the counter read is
+not vacuous. **Composed reachability is nil today, and it is a scheduling fact, not a protocol
+law:** Fetch's Step 2 `do_squash` empties the ledger before Step 4's tick, the rearm vetoes the
+requester on the squash tick and the next, so the earliest fill is N+3; a gap probe measured
+2,614 squashes against 17,730 fills with a minimum fill-after-squash gap of **6** cycles (histogram
+starts at 6), and a 12-run random-I-cache stress (seeds 1/3) read `pops_suppressed=0` on all six.
+So the `pops_suppressed` term is kept and the residual identity is **not** simplified: the state
+is legal at the FTQ interface, and deleting the term would turn a future merge-slip or new squash
+source into a `-1` residual. No model change; FTQ suite 157 (154 + 3).
+
+**#130 CLOSED 2026-10-25 — FTQ=PDB depth 8 is not a throughput bottleneck (null result).**
 
 **#130 CLOSED 2026-10-25 — FTQ=PDB depth 8 is not a throughput bottleneck (null result).**
 Swept FTQEntries and FetchLookaheadBytes together (1:1 preserved) at 4/8/16 in a copy, random
