@@ -743,6 +743,15 @@ complete. The older one-step form of this rule is retained here only as history:
   clause stands** and is now load-bearing: it presumes every commit carries a
   valid `bb_idx`.
 
+**A live row is a pre-rename prediction, not an in-flight instruction
+(2026-10-27).** A row is held from its predict allocation until the commit
+latch releases it; between the FTQ/PDB hand-off and Rename it is legitimately
+unnamed by the backend, and the measured holder is Rename's input FIFO. The
+arena is therefore a **pre-rename lookahead window**, and `hist_full` is
+expected backpressure rather than evidence of a release defect. The release
+rule above is unchanged and remains commit/squash-only; no per-row holder
+count or discard notification is part of this design.
+
 - **Assertion A is ENFORCED, not assumed** (should-never-fire): every commit
   for a row carries that row's own `bb_idx` — a violation means the rule can
   free a row that is still live, so it must fail the run. **Every ROB commit carrying a valid `bb_idx` is a

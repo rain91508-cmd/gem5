@@ -117,6 +117,7 @@ class MockROB(Component):
     def construct(s, max_threads=1):
         from o3.interfaces.commit_rob_ifc import (
             ROBClearCanCommitResp,
+            ROBFindResp,
             ROBReadHeadResp,
             ROBRetireResp,
             ROBSquashResp,
@@ -127,7 +128,19 @@ class MockROB(Component):
             []
         )  # Legacy CommitToROBReq captures (for test assertions)
         s.next_resp = None  # Pre-canned ROBToCommitResp for rob_read_head
+        s.next_peek = None  # Pre-canned ROBFindResp for the resolve join
         s._max_threads = max_threads
+
+        def _rob_peek_method(req):
+            """ADR-0048 P2.4: the resolve join's O(1) slot read."""
+            if s.next_peek is not None:
+                return s.next_peek
+            return ROBFindResp()
+
+        s.rob_peek = CalleeIfcCL(
+            method=_rob_peek_method,
+            rdy=lambda: True,
+        )
 
         # --- rob_read_head: read-only, always ready ---
         def _rob_read_head_method(req):
@@ -516,6 +529,8 @@ class CommitTestHarness(Component):
         s.commit.rob_retire //= s.rob_mock.rob_retire
         s.commit.rob_squash //= s.rob_mock.rob_squash
         s.commit.rob_clear_can_commit //= s.rob_mock.rob_clear_can_commit
+        # ADR-0048 P2.4: the resolve join reads the branch's own ROB slot.
+        s.commit.rob_peek //= s.rob_mock.rob_peek
         # Design A': the SRE shadow query consumed by the IEW-squash guard.
         s.commit.rob_sre_query //= s.sre_mock.rob_sre_query
         # Legacy rob_req (kept for backward compat; CommitCL no longer drives it)
@@ -600,6 +615,7 @@ def make_iew_req(
     branch_taken=False,
     mispredict_inst=None,
     sre_id=0,
+    resolve=None,
 ):
     """Create an IEWToCommitReq for squash injection.
 
@@ -618,6 +634,8 @@ def make_iew_req(
     req.ic_squash_sre_id[tid] = sre_id
     if mispredict_inst is not None:
         req.ic_mispredict_inst = [mispredict_inst]
+    if resolve is not None:
+        req.ic_resolve = resolve
     return req
 
 

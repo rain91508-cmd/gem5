@@ -42,11 +42,11 @@ from o3.interfaces.bpu_predict_ifc_v2 import (
     BPUPredictFTReq,
     BPUPredictFTResp,
 )
-from o3.interfaces.types import TermKind
 from o3.interfaces.bpu_squash_ifc import (
     BPUSquashReq,
     BPUSquashResp,
 )
+from o3.interfaces.types import TermKind
 from pymtl3 import (
     CalleeIfcCL,
     Component,
@@ -100,6 +100,10 @@ class StubBPU:
         s.squash_rdy = True
         s.squash_calls = []
         s.squash_resp_bb_idx = None  # None => echo cur_bb_idx
+
+        # --- resolve_req (ADR-0048 §3.8 / BPU v2 §1.7) ---
+        s.resolve_rdy = True
+        s.resolve_calls = []
 
         # --- update_req (§1.6 / BPU v2 §1.3) ---
         s.update_rdy = True
@@ -341,6 +345,15 @@ def make_bac_v2(
     dut.squash_req.method.method = _script_squash
     # R9: BAC polls this guard (the ONLY rdy() BAC checks) — script it.
     dut.squash_req.rdy.method = lambda: bpu.squash_rdy
+
+    # ADR-0048 §3.8: the resolve is an egress call like squash_req.  Record it
+    # and answer from the harness; the real BPU child is not asked, so the pin
+    # is about BAC's delivery, not the BPU's training side effects.
+    def _script_resolve(req):
+        bpu.resolve_calls.append(req)
+
+    dut.resolve_req.method.method = _script_resolve
+    dut.resolve_req.rdy.method = lambda: bpu.resolve_rdy
 
     # FTQ status reads + drain: scripted, never forwarded (the real children
     # would answer from their own state, which the old stubs never did).
@@ -1533,6 +1546,7 @@ class TestBACV2RetryNeverDrop:
         assert bpu.squash_calls[0].bpu_squash_bb_idx == 13
         assert bpu.squash_calls[0].bpu_squash_bb_idx >= 0
 
+
 # ---------------------------------------------------------------------------
 # §1.4/§3.2 "Squash merge" — oldest wins; younger is DROPPED, not queued
 # ---------------------------------------------------------------------------
@@ -2271,3 +2285,67 @@ class TestBACV2LookaheadPC:
         assert bpu.window_calls[1].start_pc == lookahead
         assert bpu.predict_calls[1].start_pc == lookahead
         assert bpu.window_calls[1].start_pc != bpu.window_calls[0].start_pc
+
+
+class TestResolveLeg:
+    """ADR-0048 §3.8: the resolve is delivered ahead of every status-gated
+    leg, including `Squashing`, and a full BPU resolve slot is a RAISE, not a
+    silently dropped training event."""
+
+    ROB_IDX = 7
+    BB_IDX = 3
+
+    @classmethod
+    def _resolve(cls):
+        from o3.interfaces.backward_ctrl_ifc import BranchResolve
+
+        return BranchResolve(
+            bc_resolve_valid=True,
+            bc_resolve_tid=0,
+            bc_resolve_rob_idx=cls.ROB_IDX,
+            bc_resolve_bb_idx=cls.BB_IDX,
+            bc_resolve_pc=0x2000,
+            bc_resolve_inst_size=1,
+            bc_resolve_taken=False,
+            bc_resolve_target=0,
+            bc_resolve_branch_type=0,
+        )
+
+    @classmethod
+    def _tick_req(cls, resolve):
+        from o3.interfaces.backward_ctrl_ifc import CommitInfo
+
+        return make_tick_req(
+            commit_info=[
+                CommitInfo(
+                    pc=0x2000,
+                    mispredictInst=None,
+                    resolve=resolve,
+                )
+            ]
+        )
+
+    def test_a_resolve_is_delivered_while_squashing(self):
+        """The status must not defer training: the resolve is ordered ABOVE
+        the squash leg, so a commit arriving while the BAC is `Squashing`
+        still trains.  `Squashing` is otherwise a transient (the FSM pin)."""
+        from o3.bac_v2_cl import BACStatusV2
+
+        dut = make_bac_v2()
+        dut.set_status(0, BACStatusV2.Squashing)
+        resolve = self._resolve()
+        cycle(dut, self._tick_req(resolve))
+        assert len(dut.bpu.resolve_calls) == 1, (
+            "the resolve was deferred by Squashing; ADR-0048 §3.8 delivers it "
+            "ahead of every status-gated leg"
+        )
+        assert dut.bpu.resolve_calls[0].bc_resolve_rob_idx == self.ROB_IDX
+        assert dut.bpu.resolve_calls[0].bc_resolve_bb_idx == self.BB_IDX
+
+    def test_a_resolve_slot_refusal_raises_instead_of_dropping(self):
+        """A refused resolve is lost training that no correctness test can
+        see.  BAC must raise, never swallow it (§3.5's install may be
+        abandoned; training may not)."""
+        dut = make_bac_v2(bpu_script={"resolve_rdy": False})
+        with pytest.raises(AssertionError, match="resolve slot is full"):
+            cycle(dut, self._tick_req(self._resolve()))

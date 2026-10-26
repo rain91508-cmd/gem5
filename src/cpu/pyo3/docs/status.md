@@ -6,10 +6,149 @@
 
 ***
 
-Last updated: 2026-10-27 (**#80: the dhrystone armed DOUBLE-ALLOC was a checkpoint tag-window
-alias: 64 checkpoints x 16 instructions > the 4x192 (rob_idx, 2-bit gen) window. The CAM is now
-tag-only, the pool derives from the ROB (47) with the D7 assert, every restore re-arms coverage,
-and a miss asserts. 204/204 dark and armed.**)
+Last updated: 2026-10-27 (**#56 + #24 CLOSED — the BAC/BPU block's test/spec close-out; no model
+change. New pins: the hist catch-up drain, the atomic dual-install refusal, BAC's
+resolve-while-Squashing/raise, and Commit's own-vs-foreign suppression key. Suites: BPU 570+1xf,
+BACV2 99, Commit 74. #136/#137 stay closed no-defect.**)
+
+**#136 CLOSED 2026-10-27 — memcpy's 0.179 FT/cycle is demand-limited; the BPU arena depth is not a
+throughput lever.** Two analyzer passes (`sa-136-ft-supply-pymtl3`, external read-only
+`/tmp/136/probe.py`; probe-off vs probe-on PERF counters identical, streams unchanged) plus a
+matched A/B (`sa-136-depth-pymtl3`, only the `cfg_hist_depth` default changed and restored).
+**Refusal census:** memcpy 37,823 cycles / 37,599 Running / **30,826 refused (82.0%)**;
+`refuse_both=30,826`, `hist_full=0`, `ckpt_not_rdy=0` — the history row and its checkpoint are
+allocated/released as a pair, so both arenas are full together (32/32, free lists 0 on all 37,823
+cycles; `predict_alloc=2,824`, `rel_commit=2,531` + `rel_squash=291`, final live 2). add/rvc never
+refuse and instead hit `FTQFull` (499/159 cycles; live ≤6); median refuses 3,853 (7.8%). On the
+30,826 refused memcpy cycles `bac_st=Run`, `ins_d=0`, ROB 20–39 of 192 (mean 31.9), FTQ 0–2 of 8,
+and `fq=pb=dr=0` on 21,079 of the 26,074 empty-FTQ cycles; retirement continues on 11,437. **A/B:**
+depth **16 / 32 / 64** in one copy, 32 run twice (0-cycle spread, identical counters): cycles are
+**bit-identical** at 37,823 / 49,602 / 2,463, all committed streams byte-identical (normalize
+`seq=`; 42,860 / 18,290 lines), while refusals move memcpy 30,993 / 30,826 / 30,698
+(81.9 / 81.5 / 81.2%) and median 13,128 / 3,853 / 2,078 (26.5 / 7.8 / 4.2%) and inserts move
+(median 33,325 / 42,410 / 44,088) with no extra retired instructions. A 4× capacity cut with zero
+cycle effect means the refusals are **off the critical path**: the front end is idle because the
+machine is slow (~0.76 IPC with the ROB at 32/192), not because BAC under-supplies. **Verdict:**
+retire #136; 0.179 FT/cyc is the demand rate, not a defect. Replace the census metric with (a) the
+refusal census (`predict_refused_cycles` / Running cycles plus pool-full state) and (b)
+front-end-starved-with-backend-slack (FTQ empty AND `fq=pb=dr=0` AND ROB/rename has room), never
+bare `inserts/cycle`. **Anomaly filed as #137, not folded into #136:** the live rows scale with
+capacity and the arena is full 94–95% at 16/32/64; #137 measured them and they are **not** a leak —
+99.7% are in Rename's input FIFO, i.e. the legitimate pre-rename lookahead (see the #137 record).
+The first analyzer's release-watermark mechanism is not warranted. Caveat: the probe's `commit_insts`
+(seqnum delta) is not a retirement oracle
+(#135); exact counts come from commit traces, and identical streams are the oracle. Artifacts:
+`/tmp/136/{memcpy3,median3}.probe.json`, `/tmp/136depth/`; commands pinned at
+`PYMTL3_DETERMINISTIC_SCHED=1 PYMTL3_SCHED_PERM_SEED=1 PYMTL3_SEED=1 PYTHONHASHSEED=1`.
+
+**#137 CLOSED 2026-10-27 — no defect: the hist/ckpt arena tracks the pre-rename lookahead, not a
+release leak.** The first analyzer's "872 FTQ clears vs 224 BPU squashes; the clears never reach the
+BPU" was a **unit error**: `ftq_cleared` is incremented by the queue length at one clear
+(`ftq_cl.py:902`), so 872 entries = 224 clear events × 3.893 mean queued entries; the FTQ clear and
+the BPU `_do_squash` are paired **224/224 in the same cycle** (215 type-1 + 9 type-0; median
+3,321/3,321). The ~25 "stale" rows are neither dead nor held by Fetch/PDB/AB: a read-only holder probe
+(`/tmp/137/probe3.py`, `memcpy7`; streams and all PERF counters identical on/off) finds **99.685% of
+the 25.38 class-5 row-cycles in Rename's input FIFO** (`_state_insts` + `_state_skid_buffer` +
+pending), 0.0065% in Fetch's fetch queue, 0.308% in a one-cycle handoff gap, and **0 dead**
+(2,630 row-incarnations ever class-5, 100% had Fetch-queue entries; no FTQ pop/clear, AB retire or
+PDB discard left a row with zero emitted instructions). Arena-full cycles have mean Rename-FIFO
+occupancy **28.4**; other cycles 3.6. So the arena is full because the front end legitimately runs
+~28 BBs ahead — it is the **pre-rename window**, and its 32 rows are sized against that window, not
+against the 2–4 FTs visible in FTQ/PDB/ROB. This is the same conclusion as #136's depth A/B
+(16/32/64 leaves cycles and committed streams bit-identical): occupancy is backpressure, not a
+throughput or release defect. **No model change.** Do not implement a holder count, an FTQ discard
+forward, or a release watermark; the first analyzer's mechanism is refuted. The real geometry
+question is the Rename/Dispatch input depth: the measured effective FIFO is **28–30 entries**, not the
+16 the specs declare (#119/#120).
+
+**#56 + #24 CLOSED 2026-10-27 — the BAC/BPU close-out, test/spec only (no model file changed).**
+#56's hist-SM leg: the squash/resteer truncation was already pinned
+(`TestOneOwnerBothPoolsSameAnchor`, both types, same anchor); the missing non-vacuity was the
+**catch-up release walk**. New
+`test_the_catchup_walk_drains_every_older_row_over_successive_cycles`: 4 live rows, one commit on the
+newest, the count falls to 1 over successive cycles (never more than the 1-row/cycle budget) and stops
+at the named anchor with `rel_commit == 3`; the superseded one-step rule leaves rows pinned. The
+remaining BTB write axis was the **dual-install / L2-update refusal**: new
+`test_the_dual_install_is_atomic_when_the_l2_update_port_refuses` forces the L2 bank's update port
+not-ready and shows neither L1 nor L2 receives the record, with
+`btb_dual_install_queue_full == 1` (the non-vacuity half of `L1 ⊆ L2`). BPU §3.3 now states that a
+live hist row is a **pre-rename prediction** (the #137 finding): the arena is a lookahead window,
+`hist_full` is expected backpressure, and the release rule is unchanged.
+#24: BACV2 gains a resolve egress harness and two pins —
+`test_a_resolve_is_delivered_while_squashing` (§3.8's resolve is above every status-gated leg) and
+`test_a_resolve_slot_refusal_raises_instead_of_dropping` (a refused slot is a raise, not lost
+training). Commit gains a `rob_peek` mock and the **suppression-key** pins:
+`test_the_branches_own_squash_does_not_suppress_its_resolve` (same `rob_idx` → the resolve rides its
+own corrective) and `test_a_foreign_squash_suppresses_the_resolve` (a different/older `rob_idx` →
+dropped). TrapPending remains a separate trap-FSM condition, not part of this key pin. The session
+log carries the close-out narrative.
+Gate: BPredUnitV2 **570 passed + 1 xfailed**, BACV2 **99 passed**, Commit **74 passed**, one pytest
+session per directory. No model file changed, so no ELF-stream or `cl_checker` gate applies. The
+BACV2 count is the current collection (the 109 in the D15/D16 records predates the current test-file
+set); the two new BACV2 pins are present and pass. #136/#137 remain the measurement authority; this
+record lands their test/spec consequences.
+
+**#134 CLOSED 2026-10-27 — `no_head` is FTQ-empty, so the memcpy limit is upstream.**
+The #57 census was extended with passive FTQ/seat reads (copy-only probe; read point = the
+requester's `_next_*` snapshot at the `peek_peek` call, 0/59,588 mismatches). Every one of the
+59,588 `no_head` cycles across the 10 program×config runs is **FTQ-empty**; cursor PARKED = 0,
+other = 0; every row took the `pt_ftq_peek_valid==0` return with no request and no veto. The
+memcpy 62.2→35.7% drop under randomization is not a seat change: `ftq_inserts`/cycle is flat
+(0.179→0.174) and the same cycles now carry late bytes (byte_wait 8071→17634). Supply vs
+no_head: add 0.4% @0.776 inserts/cyc, rvc 3.8% @0.845, median 8.2% @0.855, memcpy 62.2%
+@0.179; FTQ live only 3–4 of 16, PDB peak 5–7, `pdb_full_refusals` 0 — no backlog upstream of
+the queue. Neutrality: 4 on/off pairs, full commit-file md5 and every PERF counter identical.
+A permanent counter trio (`fetch_nohead_{ftq_empty,cursor_parked,other}`, FetchCL perf, on the
+peek0 branch) is proposed, not added. **The Fetch module has no open issue; the next question is
+upstream — #136 (why memcpy's FT supply is 0.179/cyc).**
+
+**#57 CLOSED 2026-10-27 — the census has one protocol, and the cycle gap was a scheduler family.**
+The 2454 vs 1870 on `add` is **not** a harness difference: pymtl3's default intra-cycle schedule
+(`DynamicSchedulePass`) picks a fast/slow family per process by `id()` order; at HEAD 10/10 runs
+took the slow family (2463/2466). Child-side path-sorted and reversed `@update_ff` leave the
+counts unchanged (trace 2466/2466/2466, worker 2463/2463/2463), so the ff order is not the
+mediator (ADR-0053 confirmed). The residual 3 cycles are pure reset accounting:
+`sim_cycle_count()` counts the three reset ff propagations while the worker reports its
+post-reset tick index (one process: `tick_index=2463 sim_cycle_count=2466`). **Census protocol:**
+canonical `O3CoreBareMetalTbCL` construction; `PYMTL3_DETERMINISTIC_SCHED=1
+PYMTL3_SCHED_PERM_SEED=1 PYMTL3_SEED=1 PYTHONHASHSEED=1`; child-side ff sorted by component
+path; cycle basis = post-reset `sim_tick` count (`run_o3_trace` CYCLES − 3); the normalized
+committed stream is the oracle. Minor: `run_o3_trace`'s `--max-cycles` bounds ticks but prints
+reset-inclusive cycles (a printed count can exceed the cap by 3).
+
+**Fetch census under randomized I-cache (2026-10-27) — latency-robust; #127 declined.**
+Neutral driver (streams and all PERF counters byte-identical with/without it), four programs,
+default vs `PYO3_IC_RAND=1` seed 1 (median/memcpy also seed 3). Under lateness **only
+`byte_wait` grows**, and it grows by absorbing idle `no_head` cycles: add 6.3→38.6% while
+no_head 0.4→0.3%; rvc 17.3→46.8%; median 20.7→50.5%; memcpy 21.3→46.6% while no_head
+62.2→35.7%. Run-time cost: add +68 (+2.8%), rvc +40 (+2.3%), median +1602 (+3.2%) / +1917
+(+3.9%), memcpy +7 (+0.0%) / +96 (+0.3%). The one-FT-per-cycle `ft_bnd` cap is 0–8.5% and
+**does not grow** under lateness (8.5→7.5%, 6.7→7.1%); `free_swap` is 0 in every run (D14's
+end-of-cycle fill/shift makes AB0-empty/AB1-valid unreachable at tick entry); `peek_port_lost`,
+`backpressure`, `sealed` are 0. Straddle waits are ≤2.0% worst case (memcpy 818 events, total
++7 cycles), so **#127 is declined**: the early-AB1 fill would change the census by ≤2 points on
+one program and 0 elsewhere. Streams identical in every config. Gaps filed: **#134** `no_head`
+conflates FTQ-empty with cursor-parked (memcpy 62% of the run cannot be split), **#135** the
+committed PC stream is not a retirement log (473/1485 on add) — a valid equality oracle, not a
+commit census.
+
+**#121 CLOSED 2026-10-27 — the float IQ is dependency-bound, not wedged.**
+Out-of-model probe on `rv64ud-p-move` c=1540..2520, neutral (cycles 2720; PC stream md5 and all
+66 PERF counters identical with/without the probe). The 589 float-blocked no-pop cycles: IQ
+12/12 with `pending_inserts=0`; 93.2% of entry-cycles are unissued waiting on operands (the
+test's `fmv.d.x`/`fsgnj.s`/`fmv.x.d` chain), 5.9% in flight (all free at exactly 5 cycles), 0.9%
+ready-unissued, 0 other-thread, 0 waits on a later producer. Issue = free = 116/981 (0.118/cyc);
+blocking is 86 short runs (mean 6.8, max 11), equilibrium. The stop is
+`dispatch_cl.py:961-976` (`free_count - already_in_batch < slot_cost: break`) at a full FP head;
+free_count is `size - used - pending` (`int_iq_cl.py:383-388`), entries gated on
+`all_srcs_ready` (`:894-895`). Q2: `_rename_rdy` leaves at most 8 of 16 FIFO slots (#119), yet
+Dispatch popped on 246 of 981 cycles — **the IQ is the real window; the `2 × rename_width` FIFO
+rule is decorative**. No correctness fix for the float IQ. Filed: **#131** issue-port width
+(one-entry `fromIQ`, `read_operand_base_cl.py:171-180`; IQ breaks on `iq_issue.rdy()`,
+`int_iq_cl.py:1002-1003`; never >1 issue/cluster/cycle despite `IssueWidth_Int=4`/`Float=2` and
+two specs; measured Int IQ >=2 ready-unissued in ~700/981 cycles), **#132** `fsgnj.s` decodes
+No_OpClass → Int cluster (26 insts/1700 cycles; `decode_cl.py:1344`), **#133** the implicit
+FFLAGS RMW chain on non-flag-raising moves (latent, 4.5% of unready cycles).
 
 **#80 CLOSED 2026-10-27 — the checkpoint CAM is tag-only and sized to its window.**
 `dhrystone --l2 2` asserted at c=2610 (`PHYS_REG_INVARIANT DOUBLE-ALLOC`, x10–x15). Root cause:

@@ -351,6 +351,37 @@ class TestL2IsInertUntilLatencyOpens:
         assert d._state_l1_subset_violation == 0
         d.assert_should_never_fire()
 
+    def test_the_dual_install_is_atomic_when_the_l2_update_port_refuses(
+        self,
+    ):
+        """§1.8 / T5 point 3 / ADR-0050 D5: the L1+L2 install is ATOMIC.
+
+        When either bank's update port is unavailable, NEITHER array receives
+        the record and the queue leg is counted once.  This is the non-vacuity
+        half of `L1 subset L2`: a model that wrote L1 while L2 refused would
+        leave a record L2 has never seen, which a later L2 eviction cannot
+        heal.  The earlier pins assert the counter is 0; this one forces the
+        refusal and proves the arithmetic identity is exercised.
+        """
+        b = build(cfg_l2_enable=True)
+        one_predict(b)
+        fin = b.finalized_record(0)
+        assert fin is not None, "the window must have finalized to be resolved"
+
+        l2_bank = b.l2.bank_of(WBASE)
+        b.l2_update_req[l2_bank].rdy = lambda: False
+        correct(b, fin.bb_idx, WBASE, 0x9000, True)
+
+        assert (
+            b._state_btb_dual_install_queue_full == 1
+        ), "the refused dual install was not counted on the queue leg"
+        assert b.btb.committed_window(WBASE).count == 0, (
+            "L1 accepted an install whose L2 leg was refused: the pair is not "
+            "atomic and L1 is no longer a subset of L2"
+        )
+        assert b.l2.committed_window(WBASE).count == 0
+        assert b._state_l1_subset_violation == 0
+
     def test_the_l2_ports_are_never_called_by_the_one_cycle_path(self):
         """Replacement state is the observable, and T5 sharpens what it means.
 

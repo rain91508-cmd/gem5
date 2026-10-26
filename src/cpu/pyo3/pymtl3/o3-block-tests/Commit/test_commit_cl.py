@@ -1769,3 +1769,75 @@ class TestCommitRequiresBBIdx:
             "a head the law rejected must not retire: the run fails at the "
             "naming stage, it does not degrade"
         )
+
+
+class TestResolveSuppressionKey:
+    """ADR-0048 P2.4: suppression is keyed on WHOSE squash it is, not merely
+    whether one exists.  A mispredicting branch fires both WriteBack handlers
+    in one completion scan, so its resolve rides its own corrective; dropping
+    on "a squash exists" would leave every mispredict untrained.  A foreign
+    (different/older `rob_idx`) squash suppresses the resolve.  (TrapPending
+    is the other suppression condition, reached through the trap FSM and not
+    part of this key pin.)"""
+
+    ROB_IDX = 7
+    BB_IDX = 3
+
+    @classmethod
+    def _resolve(cls):
+        from o3.interfaces.backward_ctrl_ifc import BranchResolve
+
+        return BranchResolve(
+            bc_resolve_valid=True,
+            bc_resolve_tid=0,
+            bc_resolve_rob_idx=cls.ROB_IDX,
+            bc_resolve_bb_idx=cls.BB_IDX,
+            bc_resolve_pc=0x100,
+            bc_resolve_inst_size=1,
+            bc_resolve_taken=False,
+            bc_resolve_target=0,
+            bc_resolve_branch_type=0,
+        )
+
+    @classmethod
+    def _run(cls, squash_rob_idx):
+        from o3.interfaces.commit_rob_ifc import ROBFindResp
+
+        h, c, rob, _, _, _ = make_commit()
+        rob.next_peek = ROBFindResp(
+            found=True,
+            inst=make_head_inst(
+                seqnum=10,
+                rob_idx=cls.ROB_IDX,
+                pc=0x100,
+                bb_idx=cls.BB_IDX,
+            ),
+        )
+        c.rob_resp(make_rob_resp(youngest_seqnum=[100]))
+        iew = make_iew_req(
+            squash=True,
+            tid=0,
+            seqnum=10,
+            next_pc=0x200,
+            resolve=cls._resolve(),
+        )
+        iew.ic_squash_rob_idx[0] = squash_rob_idx
+        c.iew_from(iew)
+        h.sim_tick()
+        return c
+
+    def test_the_branches_own_squash_does_not_suppress_its_resolve(self):
+        c = self._run(self.ROB_IDX)
+        assert c._next_bc_resolve[0] is not None, (
+            "the branch's own corrective suppressed its resolve; mispredicts "
+            "would never train"
+        )
+        assert c._next_bc_resolve[0].bc_resolve_bb_idx == self.BB_IDX
+        assert c._next_bc_resolve[0].bc_resolve_pc == 0x100
+
+    def test_a_foreign_squash_suppresses_the_resolve(self):
+        c = self._run(self.ROB_IDX - 1)
+        assert c._next_bc_resolve[0] is None, (
+            "a squash naming a different/older instruction did not suppress "
+            "the resolve"
+        )

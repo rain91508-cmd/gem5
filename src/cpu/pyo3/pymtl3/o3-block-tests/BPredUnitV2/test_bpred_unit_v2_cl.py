@@ -469,9 +469,7 @@ class TestL3TakenMaskAndTerminal:
         `(key_i, H0)` for cond members."""
         b = make_bpu_v2(num_counters=256)
         recs = [mk_rec(0), mk_rec(4)]
-        keys = [
-            key_at(0x1000, r.offset) for r in recs
-        ]
+        keys = [key_at(0x1000, r.offset) for r in recs]
         set_counter(b, keys[1], 0, 3)  # second member: taken
         set_counter(b, keys[0], 0, 0)  # first member: not taken
         resp = predict(b, 0x1000, recs)
@@ -505,9 +503,7 @@ class TestL3TakenMaskAndTerminal:
         # §"RESOLVED (2026-09-25 grill)" ruling 3) and is demoted — see
         # test_targetless_taken_terminal_is_demoted_at_the_producer.
         recs = [mk_rec(0), mk_rec(4, target=0xABCD0), mk_rec(8)]
-        keys = [
-            key_at(0x1000, r.offset) for r in recs
-        ]
+        keys = [key_at(0x1000, r.offset) for r in recs]
         set_counter(b, keys[0], 0, 0)
         set_counter(b, keys[1], 0, 3)  # lowest taken
         set_counter(b, keys[2], 0, 3)
@@ -527,9 +523,7 @@ class TestL3TakenMaskAndTerminal:
         record's slot-resolved target."""
         b = make_bpu_v2(num_counters=256)
         recs = [mk_rec(0), mk_rec(4, target=0xABCD0)]
-        keys = [
-            key_at(0x1000, r.offset) for r in recs
-        ]
+        keys = [key_at(0x1000, r.offset) for r in recs]
         set_counter(b, keys[1], 0, 3)
         resp = predict(b, 0x1000, recs)
         assert resp.terminal_idx == 1
@@ -555,9 +549,7 @@ class TestL3TakenMaskAndTerminal:
         """
         b = make_bpu_v2(num_counters=256)
         recs = [mk_rec(0), mk_rec(4)]  # index 1 taken by its counter, target 0
-        keys = [
-            key_at(0x1000, r.offset) for r in recs
-        ]
+        keys = [key_at(0x1000, r.offset) for r in recs]
         set_counter(b, keys[1], 0, 3)
         resp = predict(b, 0x1000, recs)
         assert (
@@ -598,9 +590,7 @@ class TestL3TakenMaskAndTerminal:
         # demote (see test_targetless_taken_terminal_is_demoted_at_the_producer);
         # this test is about the PUSH RANGE, not the target.
         recs = [mk_rec(0), mk_rec(4, target=0xABCD0), mk_rec(8)]
-        keys = [
-            key_at(0x1000, r.offset) for r in recs
-        ]
+        keys = [key_at(0x1000, r.offset) for r in recs]
         set_counter(b, keys[1], 0, 3)  # terminal at index 1
         set_counter(b, keys[2], 0, 3)  # after the terminal: must NOT push
         predict(b, 0x1000, recs)
@@ -838,6 +828,49 @@ class TestL4Release:
         assert b.hist_head(0) == r1.bb_idx, "the head did not advance to r1"
         perf = b.get_perf()
         assert perf["rel_commit"] == 1
+
+    def test_the_catchup_walk_drains_every_older_row_over_successive_cycles(
+        self,
+    ):
+        """§3.3 (2026-09-25 catch-up): one commit naming the newest row proves
+        EVERY older row complete, and the walk frees them from the head one per
+        cycle (the SM's `release_head.rdy()` budget), not one per commit event.
+
+        Non-vacuity for the history StorageManager's release leg: with 4 live
+        rows and one commit, the count must fall to 1 across successive cycles
+        and stop at the named anchor.  The superseded one-step rule frees one
+        row per releasing event and leaves the other two pinned, so it fails
+        the final assertion.
+        """
+        b = make_bpu_v2()
+        r = []
+        for i in range(4):
+            r.append(
+                predict(b, 0x1000 + 0x1000 * i, [mk_rec(0, target=0x9000)])
+            )
+            b.sim_tick()
+        assert rows(b) == 4, "fixture must start with 4 live rows"
+        assert b.hist_head(0) == r[0].bb_idx, "r0 is the head"
+
+        # The newest row's commit proves r0..r2 complete; the named row L=r3
+        # survives (it is the row still under commit).
+        commit(b, r[3].bb_idx)
+        seen = []
+        for _ in range(5):
+            b.sim_tick()
+            seen.append(rows(b))
+        assert seen[-1] == 1, (
+            "the catch-up walk did not drain to the named anchor: "
+            f"rows={seen}"
+        )
+        assert all(
+            seen[i] - seen[i + 1] <= 1 for i in range(len(seen) - 1)
+        ), f"the walk freed more than the 1-row/cycle budget: {seen}"
+        assert b.hist_head(0) == r[3].bb_idx, "the named anchor was released"
+        assert b.get_perf()["rel_commit"] == 3, (
+            "exactly the three older rows must be counted as commit releases; "
+            f"got {b.get_perf()['rel_commit']}"
+        )
 
     def test_a_commit_matching_the_head_does_not_release(self):
         """§3.3 basis: a commit naming the HEAD row names a row that is still
@@ -1801,7 +1834,8 @@ class TestL5Kcnt:
         for bmap, ft_off, expect in cases:
             row = {"ft_wbase": 0x1000, "ft_bitmap": bmap}
             assert (
-                b.kcnt_of(row, start_from_key(0x1000 + 2 * ft_off, 1), 1) == expect
+                b.kcnt_of(row, start_from_key(0x1000 + 2 * ft_off, 1), 1)
+                == expect
             ), f"bitmap={bmap:#06b} ft_off={ft_off}: want k_cnt={expect}"
 
     def test_g_prime_is_h0_shifted_by_k_plus_one_or_the_taken_bit(self):
