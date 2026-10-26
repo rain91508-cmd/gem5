@@ -1498,9 +1498,43 @@ class BPredUnitV2CL(Component):
             s.btb_update_req[_b] //= s.btb.banks[_b].update_req
             s.btb_fill_req[_b] //= s.btb.banks[_b].fill_req
         # Flush stays ONE port: it has no address to route on, so the array is its
-        # unit and `BTBv2CL` broadcasts it to every bank.
-        s.btb_flush_req = CallerIfcCL(Type=None)
-        s.btb_flush_req //= s.btb.flush_req
+        # unit and `BTBv2CL` broadcasts it to every bank.  It is a CALLEE, not a
+        # forwarding caller: BAC owns the BPU and is the only block that knows a
+        # serialize-after (fence.i / CSR / sfence) squash is landing, so the
+        # pulse arrives here and is fanned out below.  The fan-out is L1 AND —
+        # when the transport is armed — L2: ADR-0049 requires one flush to clear
+        # both arrays, because a stale L2 window re-installs on the next probe.
+        #
+        # The two aliases are the same shape as the per-bank
+        # `btb_window_req_caller` legs above.  They exist so the callee body
+        # reaches each array through an interface port rather than calling a
+        # child attribute directly (R26), and so both arrays' `flush_req`
+        # surfaces stay exposed at this level (R30, which keys on the name).
+        s.btb_flush_caller = CallerIfcCL(Type=None)
+        s.btb_flush_caller //= s.btb.flush_req
+        if cfg_l2_enable:
+            s.l2_flush_caller = CallerIfcCL(Type=None)
+            s.l2_flush_caller //= s.l2.flush_req
+
+        def _flush_all_arrays(req):
+            """Invalidate every bank of L1, and of L2 when it exists."""
+            s.btb_flush_caller(req)
+            if cfg_l2_enable:
+                s.l2_flush_caller(req)
+
+        def _flush_all_arrays_rdy():
+            """AND over both arrays' guards (each is itself the AND over banks)."""
+            if not s.btb_flush_caller.rdy():
+                return False
+            if cfg_l2_enable and not s.l2_flush_caller.rdy():
+                return False
+            return True
+
+        s.btb_flush_req = CalleeIfcCL(
+            method=_flush_all_arrays,
+            rdy=_flush_all_arrays_rdy,
+            Type=None,
+        )
 
         s.hist_alloc = CallerIfcCL(Type=None)
         s.hist_alloc //= s.hist_buf.alloc
@@ -5873,6 +5907,16 @@ class BPredUnitV2CL(Component):
         s.up_commit = up_commit
 
         s.add_constraints(U(up_commit) < U(up_process))
+
+        # Serialize-after BTB invalidation: `_flush_all_arrays` calls the two
+        # arrays from PYTHON, so the scheduler sees only this block's callee
+        # node — it cannot derive that the arrays' own `flush_req` nodes (and
+        # therefore every bank's `up_process`) must follow it.  These edges
+        # state exactly that, and they are what makes the bank apply the
+        # invalidate in the redirect cycle R rather than a pass later.
+        s.add_constraints(M(s.btb_flush_req) < M(s.btb.flush_req))
+        if cfg_l2_enable:
+            s.add_constraints(M(s.btb_flush_req) < M(s.l2.flush_req))
 
     # ==================================================================
     # Spec-visible accessors (not ports; BAC reads `cur_bb_idx` directly)

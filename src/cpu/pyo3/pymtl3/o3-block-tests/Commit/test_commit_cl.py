@@ -682,6 +682,72 @@ class TestSquashAfter:
         assert c.get_commit_status(0) == CommitStatus.ROBSquashing
         assert c.get_bc_squash(0) == True
 
+    def test_squash_after_drives_the_serialize_after_btb_level(self):
+        """§3.8 + #55: the BTB flush level is a LEVEL on the backward bus,
+        high in the SAME cycle as the Phase-2 squash it belongs to.
+
+        It is not raised on the Phase-1 cycle (nothing redirects there) and it
+        drops once the FSM leaves SquashAfterPending.  This is what lets BAC
+        pulse the flush at the redirect instead of guessing from a one-cycle
+        event.
+        """
+        h, c, _, _, _, _ = make_commit()
+        head = make_head_inst(
+            seqnum=10,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            serialize_after=True,
+        )
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head,
+            youngest_seqnum=[10],
+        )
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        # Phase 1: the instruction retires, no redirect has been issued yet.
+        assert c.get_commit_status(0) == CommitStatus.SquashAfterPending
+        assert c.get_bc_serialize_after_squash(0) is False
+
+        # Phase 2: the fire cycle — the level and the squash are simultaneous.
+        resp2 = make_rob_resp(
+            head_valid=False, head_ready=False, is_empty=[True]
+        )
+        c.rob_resp(resp2)
+        h.sim_tick()
+        assert c.get_bc_squash(0) is True
+        assert c.get_bc_serialize_after_squash(0) is True
+        # The unrelated, dead `bc_serialize_after_active` stays untouched.
+        assert c.get_bc_serialize_after_active(0) is False
+
+        # Leaving the pending state drops the level.
+        resp3 = make_rob_resp(
+            head_valid=False, head_ready=False, is_empty=[True]
+        )
+        c.rob_resp(resp3)
+        h.sim_tick()
+        assert c.get_commit_status(0) == CommitStatus.ROBSquashing
+        assert c.get_bc_serialize_after_squash(0) is False
+
+    def test_a_plain_commit_does_not_drive_the_btb_level(self):
+        """CONTROL for the pin above: an ordinary retire never flushes the BTB."""
+        h, c, rob, _, _, _ = make_commit()
+        head = make_head_inst(
+            seqnum=10, pc=0x100, can_commit=True, executed=True, num_dests=0
+        )
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert len(rob.captured_reqs) > 0  # the retire happened
+        assert c.get_bc_serialize_after_squash(0) is False
+
 
 class TestEmptyROB:
     """Spec Section 3.9: emptyROB four-way conjunction."""

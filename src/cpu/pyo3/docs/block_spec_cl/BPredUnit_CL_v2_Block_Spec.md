@@ -231,7 +231,8 @@ its record's slot address already IS the key.  Renaming rather than re-documenti
 deliberate: a field called `pc` holding a key is how two conventions survive under one
 name, and the array's out-of-slot case used to `return 0` (a silently lost record)
 where it is now an assertion.
-(invalidate-all; called from reset/SMC path as v1).
+(invalidate-all; **driven since #55 by the committed serialize-after redirect** — see the
+note after the bank paragraph; ADR-0054).
 
 **Every one of these ports belongs to a BANK, not to the array** (ADR-0050 D1, §7.1's
 "1R1W per bank"). The array is `btb_num_banks` banks, each owning whole sets of §3.6's
@@ -245,6 +246,17 @@ does not own to be a caller bug, not a miss. `btb_flush` is the single exception
 no address, so it is the whole array's operation and no bank selection applies. Buffer
 depths (§7.1's `btb_install_buf_depth`, `btb_fill_buf_depth`) are per bank for the same
 reason: the buffer is the bank's.
+
+> **The flush's driver (#55, ADR-0054).** `btb_flush` is driven by the committed
+> **serialize-after** redirect: Commit raises a per-thread LEVEL (`bc_serialize_after_squash`)
+> while its FSM sits in `SquashAfterPending`, BAC turns that level into exactly **one** pulse at
+> the `_squash` it is applying, and this port fans the pulse out to **L1 and — when armed — L2**.
+> The flush is global (no tid, no address): a stale L2 window would re-install on the next probe,
+> so an L1-only flush is not a flush (ADR-0049). The bank latches the flush in the redirect cycle
+> and commits it at the edge, so the first post-redirect read (R+1) sees an empty array; a
+> same-cycle read answers from committed state and is not protected, but no post-redirect read
+> occurs in R. The trigger is every serialize-after (fence.i, CSR writes, `sfence.vma`), not only
+> fence.i; narrowing it needs an explicit `is_fence_i` bit on the ROB head (not present).
 
 #### 1.6.2 cPred_v2 (gshare_v2):
 

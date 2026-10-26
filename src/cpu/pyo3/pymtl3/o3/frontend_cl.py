@@ -230,6 +230,11 @@ class FrontendV2(Component):
                 bac_bus.commit_info[tid] = bc.commit_info[tid]
                 bac_bus.bc_bb_idx[tid] = bc.bc_bb_idx[tid]
                 bac_bus.bc_commit_bb_idx[tid] = bc.bc_commit_bb_idx[tid]
+                # Serialize-after BTB invalidation: forwarded verbatim so the
+                # level rides the SAME beat as `bc_commit_squash`.
+                bac_bus.bc_serialize_after_squash[tid] = (
+                    bc.bc_serialize_after_squash[tid]
+                )
                 # bc_committed_pc: BackwardCtrlBus carries no such field;
                 # commit_info.pc serves the same role (v1 verbatim).
                 bac_bus.bc_committed_pc[tid] = bc.commit_info[tid].pc

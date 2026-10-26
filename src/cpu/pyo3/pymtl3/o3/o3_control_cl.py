@@ -341,6 +341,7 @@ class O3ControlCL(Component):
                 bus.bc_rob_empty = [False] * nt
                 bus.bc_used_rob = [False] * nt
                 bus.bc_serialize_after_active = [False] * nt
+                bus.bc_serialize_after_squash = [False] * nt
                 bus.bc_iew_block = [False] * nt
                 bus.bc_iew_unblock = [False] * nt
                 bus.bc_iew_squash = [False] * nt
@@ -472,6 +473,13 @@ class O3ControlCL(Component):
                 )
                 bus.bc_serialize_after_active[tid] = (
                     s.commit._next_bc_serialize_after_active[tid]
+                )
+                # Serialize-after BTB invalidation level (per-thread): Commit
+                # raises it while the FSM is in SquashAfterPending — the same
+                # cycle it raises bc_squash — and BAC pulses the BTB flush at
+                # the redirect it applies for that squash.
+                bus.bc_serialize_after_squash[tid] = (
+                    s.commit._next_bc_serialize_after_squash[tid]
                 )
 
                 # Merge IEW backward bus signals

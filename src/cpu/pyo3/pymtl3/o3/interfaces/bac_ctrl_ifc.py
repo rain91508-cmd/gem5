@@ -44,6 +44,14 @@ class BACBackwardCtrlBus:
     bc_commit_bb_idx: List[int] = field(
         default_factory=lambda: [None] * P.MaxThreads
     )  # BasicBlockIdxWidth per thread (for training walk boundary); None means not provided
+    # Serialize-after (fence.i / CSR / sfence) squash pending, per thread.
+    # A LEVEL copied from BackwardCtrlBus: high while Commit's FSM sits in
+    # `SquashAfterPending`, i.e. in the cycle it fires the redirect.  BAC
+    # pulses the BTB flush at `_squash` only when this level is set, so a
+    # non-serialize squash (trap/mispredict) never flushes.
+    bc_serialize_after_squash: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
 
     # --- Decode signals (Section 3.3.2) ---
     # Decode squash can only occur for one thread per cycle (scalar + tid)
@@ -81,6 +89,9 @@ class BACBackwardCtrlBus:
                 _u8(v) if v is not None else None
                 for v in self.bc_commit_bb_idx
             ],
+            "bc_serialize_after_squash": list(
+                self.bc_serialize_after_squash
+            ),
             "dec_bpu_squash": bool(self.dec_bpu_squash),
             "dec_bpu_tid": self.dec_bpu_tid,
             "dec_bpu_next_pc": _u64(self.dec_bpu_next_pc),
@@ -108,6 +119,9 @@ class BACBackwardCtrlBus:
             ],
             bc_bb_idx=d.get("bc_bb_idx", [0] * P.MaxThreads),
             bc_commit_bb_idx=d.get("bc_commit_bb_idx", [None] * P.MaxThreads),
+            bc_serialize_after_squash=d.get(
+                "bc_serialize_after_squash", [False] * P.MaxThreads
+            ),
             dec_bpu_squash=d.get("dec_bpu_squash", False),
             dec_bpu_tid=d.get("dec_bpu_tid", 0),
             dec_bpu_next_pc=d.get("dec_bpu_next_pc", 0),

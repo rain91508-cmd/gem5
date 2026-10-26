@@ -6,9 +6,30 @@
 
 ***
 
-Last updated: 2026-10-26 (**#128 pinned the straddle's granule-0 read: the base==key guard is
-the safety, in code comments and a non-vacuous mid-window test. It waits, never misreads. Fetch
-270; six streams/cycles identical.**)
+Last updated: 2026-10-26 (**#55 wired the BTB flush's missing driver: a committed serialize-after
+raises a Commit level, BAC pulses once at the redirect, and the BPU clears L1 and L2. Streams
+identical; 204/204 dark and armed. Cost: +155 illegal, +390 median from CSR-driven flushes.**)
+
+**#55 CLOSED 2026-10-26 — the BTB is invalidated by a committed serialize-after.**
+The flush port existed since v1 and was never driven; #54 kept it and ADR-0052 D10 deleted the
+I-cache flush, so `fence.i` reached the front end only as a squash. Now: Commit raises a per-thread
+**level** `bc_serialize_after_squash` while its FSM is in `SquashAfterPending` (a new backward-bus
+field; the dead `bc_serialize_after_active` is not overloaded); BAC turns it into **one pulse** at
+the `_squash` it applies, so a deferred redirect still flushes once; the BPU fans the pulse out to
+**L1 and, when armed, L2** (ADR-0049: a stale L2 window would re-install). The trigger is every
+serialize-after (fence.i, CSR writes, `sfence.vma`), ruled by the user; a fence.i-only ROB bit is
+the deferred narrow alternative. The two ordering edges are load-bearing (`BAC.up_tick < flush
+call`; `M(flush_req) < U(bank up_process)`), and a same-cycle read is committed-state and
+unprotected — no post-redirect read occurs in the redirect cycle, so R+1 sees an empty array.
+
+Gates: BPredUnitV2 **568 + 1 xfail**, Commit **72**, BACV2 **97**, FrontEnd **21**, O3Control
+**45**; the flush fixture's 7 tests (one-pulse, L1+L2 pin, same-cycle/next-cycle, non-serialize
+control); `-p-` **204/204 dark and 204/204 armed** (`/tmp/55_pm_*.log`); checker at the recorded
+in-tree baseline (BPU 39/3, the 2 R30s pre-existing); spec scan clean. Six committed streams
+byte-identical; cycles `add` 2462, `illegal` **4775 (+155)**, `move` 2726, `memcpy` 37816,
+`median` **48331 (+390)**, `fence_i` 1972 — the broad trigger's CSR flushes, recorded, not
+explained away. Docs: BPU §1.6.1, **ADR-0054**, ADR-0050 R7 amendment; the `btb_v2_cl.py`
+"WIRED, NEVER DRIVEN" block is now "WIRED, NOW DRIVEN".
 
 **#128 CLOSED 2026-10-26 — the mid-window straddle is a wait, and the guard is why.**
 `_complete_straddle` reads `_AB1` granule 0 and seats at `SLOTS + 1` only because its guard

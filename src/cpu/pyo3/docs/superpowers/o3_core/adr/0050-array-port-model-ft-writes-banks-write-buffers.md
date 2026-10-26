@@ -1082,6 +1082,13 @@ correctness hole — a stale target is caught by the mispredict it causes, which
 the absence tolerable and also what makes it invisible to every suite we run. It is an
 accuracy gap, and it is the driver this port is waiting for. Filed as #55.
 
+> **Amended 2026-10-26 (ADR-0054, #55):** the driver landed. The flush is pulsed by BAC at the
+> committed serialize-after redirect (Commit's `SquashAfterPending` level) and fans out to both
+> arrays. The paragraph above's "`fetch_cl.py` issues an I-Cache invalidate on a committed store"
+> is historical — ADR-0052 D10 deleted that path; the BTB flush is the surviving, now-driven
+> mechanism. The repair attribution is Decode Case 1 / the D16 continuity check (or resolve), not
+> "the mispredict it causes".
+
 ### R8 — The shipped cPred bank counts stay 1 (L1) and 2 (L2) until a collision can cost a cycle. **Ruled 2026-10-04, on #49's sweep.**
 
 The sweep gives D2 a real demand curve and no real service number: with no per-bank refusal, a

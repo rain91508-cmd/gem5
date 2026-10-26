@@ -365,6 +365,18 @@ class BackwardCtrlBus:
     bc_serialize_after_active: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )
+    # The serialize-after (fence.i / CSR / sfence) squash commit is driving.
+    # A LEVEL, not an event: high in every cycle Commit's per-thread FSM sits
+    # in `CommitStatus.SquashAfterPending` (Commit's Phase 2 fires the
+    # redirect in the same cycle), low otherwise.  BAC consumes it as the
+    # permission to flush the BTB at the redirect, so the flush needs no
+    # event ordering of its own: the level is high exactly when
+    # `commit_info[tid].squash` is the serialize-after redirect.
+    # (bc_serialize_after_active above is a separate, dead field — do not
+    # merge them.)
+    bc_serialize_after_squash: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
     bc_iew_block: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )
@@ -443,6 +455,7 @@ class BackwardCtrlBus:
             "bc_rob_empty": list(self.bc_rob_empty),
             "bc_used_rob": list(self.bc_used_rob),
             "bc_serialize_after_active": list(self.bc_serialize_after_active),
+            "bc_serialize_after_squash": list(self.bc_serialize_after_squash),
             "bc_iew_block": list(self.bc_iew_block),
             "bc_iew_unblock": list(self.bc_iew_unblock),
             "bc_iew_squash": list(self.bc_iew_squash),
@@ -521,6 +534,9 @@ class BackwardCtrlBus:
             bc_used_rob=d.get("bc_used_rob", [False] * P.MaxThreads),
             bc_serialize_after_active=d.get(
                 "bc_serialize_after_active", [False] * P.MaxThreads
+            ),
+            bc_serialize_after_squash=d.get(
+                "bc_serialize_after_squash", [False] * P.MaxThreads
             ),
             bc_iew_block=d.get("bc_iew_block", [False] * P.MaxThreads),
             bc_iew_unblock=d.get("bc_iew_unblock", [False] * P.MaxThreads),

@@ -397,6 +397,10 @@ class CommitCL(Component):
         s._next_bc_non_spec_seqnum = [0] * s._cfg_max_threads
         s._next_bc_strictly_ordered = [False] * s._cfg_max_threads
         s._next_bc_serialize_after_active = [False] * s._cfg_max_threads
+        # Serialize-after BTB invalidation level (see `_next_bc_serialize_after_active`
+        # for the unrelated dead field).  A LEVEL: refreshed every cycle from the
+        # committed FSM state, high while this thread sits in SquashAfterPending.
+        s._next_bc_serialize_after_squash = [False] * s._cfg_max_threads
         s._next_bc_decode_squash = [False] * s._cfg_max_threads
 
         # ------------------------------------------------------------------
@@ -778,6 +782,17 @@ class CommitCL(Component):
                 s._next_bc_non_spec_seqnum[tid] = 0
                 s._next_bc_strictly_ordered[tid] = False
                 s._next_bc_serialize_after_active[tid] = False
+                # The serialize-after squash is the one this thread's FSM is
+                # ABOUT TO FIRE: Phase 2 (:1088) runs in the cycle the committed
+                # state is SquashAfterPending and raises `_next_bc_squash` in
+                # that same cycle.  Driving this from the committed status
+                # (not from a one-cycle event) keeps it a LEVEL for the whole
+                # pending dwell, so a bus beat deferred by back-pressure still
+                # carries it with the redirect that follows.
+                s._next_bc_serialize_after_squash[tid] = (
+                    s._state_commit_status[tid]
+                    == CommitStatus.SquashAfterPending
+                )
                 s._next_bc_decode_squash[tid] = False
 
             # --------------------------------------------------------------
@@ -3590,6 +3605,9 @@ class CommitCL(Component):
                 s._next_bc_serialize_after_active = [
                     False
                 ] * s._cfg_max_threads
+                s._next_bc_serialize_after_squash = [
+                    False
+                ] * s._cfg_max_threads
                 s._next_bc_decode_squash = [False] * s._cfg_max_threads
             else:
                 for tid in range(s._cfg_max_threads):
@@ -3893,6 +3911,11 @@ class CommitCL(Component):
             return s._next_bc_serialize_after_active[tid]
 
         s.get_bc_serialize_after_active = get_bc_serialize_after_active
+
+        def get_bc_serialize_after_squash(tid):
+            return s._next_bc_serialize_after_squash[tid]
+
+        s.get_bc_serialize_after_squash = get_bc_serialize_after_squash
 
         def get_bc_decode_squash(tid):
             return s._next_bc_decode_squash[tid]

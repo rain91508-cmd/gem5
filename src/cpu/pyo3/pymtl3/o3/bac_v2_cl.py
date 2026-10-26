@@ -26,6 +26,7 @@ from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
     Component,
+    M,
     U,
     update_ff,
     update_once,
@@ -41,6 +42,7 @@ from .interfaces.bac_ctrl_ifc import (
     BACTickResp,
 )
 from .interfaces.bpu_btb_ifc_v2 import (
+    BTBFlushReq,
     BTBWindowReq,
 )
 from .interfaces.bpu_predict_ifc_v2 import (
@@ -268,6 +270,14 @@ class BACV2(Component):
         # succeeds, so occupancy alone would let a later chain source issue a
         # SECOND squash in the same cycle.
         issued_tick = [False] * s._cfg_num_threads
+        # The tick_req's serialize-after squash level, per thread, re-seeded at
+        # the top of every tick exactly like `issued_tick`.  It is what lets
+        # `_squash` pulse the BTB flush at the redirect it is applying: the
+        # pulse belongs to the redirect site, not to the bus level, so a level
+        # that spans several cycles still yields ONE pulse per redirect.  For a
+        # trap or a mispredict squash the level is False and nothing is
+        # flushed.
+        serialize_after_tick = [False] * s._cfg_num_threads
 
         # --- Per-thread next-state wires (committed by up_commit) ---------
         s._next_bacPC = [s._cfg_initial_pc] * s._cfg_num_threads
@@ -325,6 +335,11 @@ class BACV2(Component):
         s.bpu_void_inflight = CallerIfcCL(Type=None)
         s.bpu_notify_ftq_full = CallerIfcCL(Type=None)
         s.bpu_retry_pending = CallerIfcCL(Type=None)
+        # Serialize-after BTB invalidation (ADR-0049: one flush clears BOTH
+        # arrays).  BAC is the BPU's only caller and the redirect site is the
+        # only event that knows a serialize-after squash is landing, so the
+        # pulse is issued here — from `_squash`, once, in the redirect cycle.
+        s.btb_flush_req = CallerIfcCL(Type=None)
 
         s.btb_window_req //= s.bpu.btb_window_req
         s.predict_ft //= s.bpu.predict_ft
@@ -336,6 +351,7 @@ class BACV2(Component):
         s.bpu_void_inflight //= s.bpu.void_inflight
         s.bpu_notify_ftq_full //= s.bpu.notify_ftq_full
         s.bpu_retry_pending //= s.bpu.retry_pending
+        s.btb_flush_req //= s.bpu.btb_flush_req
         s.ftq_insert //= s.ftq.bac_to_ftq
         s.ftq_squash //= s.ftq.squash
         s.ftq_reset_state //= s.ftq.reset_state
@@ -584,6 +600,19 @@ class BACV2(Component):
             """
             s.ftq_squash(tid)
             s._next_bacPC[tid] = new_pc
+            # Serialize-after (fence.i / CSR / sfence) BTB invalidation: the
+            # redirect this call is applying is the ONE cycle in which the
+            # arrays may still be read on the old path and must already be
+            # invalid for the next one.  The bank latches the flush in this
+            # cycle (its `up_process`) and commits it at the R -> R+1 edge, so
+            # the first post-redirect read (R+1) sees an empty array; a read
+            # in R itself answers from committed state, which is the same
+            # read the redirect already superseded.  `rdy()` is the AND over
+            # L1's banks and L2 — False only when a flush is ALREADY buffered
+            # this cycle (a second thread's serialize-after, which needs no
+            # second pulse: the flush is global).
+            if serialize_after_tick[tid] and s.btb_flush_req.rdy():
+                s.btb_flush_req(BTBFlushReq(valid=True))
             # §4.6 rule 1: a committed-PC reset restores the lookahead to the
             # same front — nothing younger than the squash had finalized.
             s._next_lookaheadPC[tid] = new_pc
@@ -1354,6 +1383,7 @@ class BACV2(Component):
             only while Running)."""
             for _t in range(s._cfg_num_threads):
                 issued_tick[_t] = False
+                serialize_after_tick[_t] = False
 
             # §2.1: `_num_taken` is a PER-TICK budget (1 bit), not a register.
             # With maxFTPerCycle == 1 and <=1 taken terminal per FT it is
@@ -1377,6 +1407,15 @@ class BACV2(Component):
                 # latched squash would never be retried — losing it, which is
                 # exactly the R9 violation the register exists to prevent.
                 s._next_pending_squash[tid] = s._state_pending_squash[tid]
+
+                # Seed this tick's serialize-after level from the bus beat this
+                # thread is about to process.  It gates the BTB flush in
+                # `_squash`, so it must be the level that rides the SAME beat
+                # as the commit squash it belongs to (`bc_commit_squash`).
+                if s._pending_tick_req[tid] is not None:
+                    serialize_after_tick[tid] = bool(
+                        s._pending_tick_req[tid].bc_serialize_after_squash[tid]
+                    )
 
                 # P0 of §4.6 (2A.4' T3b): inform the BPU of this cycle's FTQ
                 # fullness BEFORE anything else reads it, because §3.9 puts the
@@ -1603,3 +1642,32 @@ class BACV2(Component):
         # added, so the one-cycle configuration's schedule is untouched.
         if s._cfg_l2_enable:
             s.add_constraints(U(up_tick) < U(s.bpu.up_process))
+
+        # Serialize-after BTB invalidation — the flush pulse is issued from
+        # inside `up_tick` (via `_squash`), but PyMTL3 sees calls made from a
+        # helper as plain Python: no edge is derived.  This one orders the
+        # block before its own outgoing call, and the callee's own chain
+        # (BPU fan-out -> each array's `flush_req` -> every bank's
+        # `up_process`) then carries the flush into the SAME update pass, so
+        # the arrays are invalid at the R -> R+1 edge.  Without it the call
+        # lands a pass late and the first post-redirect read still sees stale
+        # targets.  Both configurations need it, so it is NOT under the
+        # `cfg_l2_enable` guard above.
+        s.add_constraints(U(up_tick) < M(s.btb_flush_req))
+
+        # ... and here is the composed-model half of that chain.  The BPU's
+        # `btb_flush_req` is a CALLEE of this block, so in the composed core
+        # PyMTL3 has no calling block to anchor `M(btb_flush_req)` (the call
+        # is one level down, in `_squash`); the M-edge above therefore
+        # reaches no bank on its own.  The bank blocks are grandchildren, and
+        # ordering a parent block against a grandchild block is this repo's
+        # established parent edge (`frontend_cl.py`'s
+        # `U(bac.up_tick) < U(bac.bpu.up_process)`), so the redirect pass is
+        # stated directly.  Both arrays, because ADR-0049's flush clears both.
+        for _b in range(len(s.bpu.btb.banks)):
+            s.add_constraints(U(up_tick) < U(s.bpu.btb.banks[_b].up_process))
+        if s._cfg_l2_enable:
+            for _b in range(len(s.bpu.l2.banks)):
+                s.add_constraints(
+                    U(up_tick) < U(s.bpu.l2.banks[_b].up_process)
+                )

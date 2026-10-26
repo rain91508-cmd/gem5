@@ -187,25 +187,23 @@ class BTBv2CL(Component):
         # (ADR-0050 #54, decided 2026-10-04: keep the broadcast, do not
         # componentize it.)
         #
-        # WIRED, NEVER DRIVEN — in this model or in v1.  §1.6.1 names the port
-        # and §3.6 says what it does ("clear all ways"), and no event in either
-        # configuration issues it: the only event that would want it is
-        # `fence.i`, and fence.i reaches the front end as a squash (serialize
-        # after → squash-after), never as an invalidation — Fetch's old
-        # I-Cache-flush path was removed as over-specification (ADR-0052 D10,
-        # ruling 2026-10-14).  A stale BTB target is caught by mispredict
-        # recovery, so the absence is an accuracy gap rather than a wrong
-        # answer.  #54's option (c) — delete it as dead — was rejected because
-        # that would rewrite four spec places to remove a port whose only
-        # defect is that no one has connected the event yet; `L1 ⊆ L2` and the
-        # reset law both want a destination when that event lands.
+        # WIRED, NOW DRIVEN — by the serialize-after leg.  §1.6.1 names the
+        # port and §3.6 says what it does ("clear all ways").  The event is a
+        # committed serialize-after (fence.i / CSR / sfence): Commit raises a
+        # level while its FSM sits in `SquashAfterPending`, BAC turns that
+        # level into ONE pulse at the `_squash` it is applying, and the BPU
+        # fans the pulse out to BOTH arrays (ADR-0049: a stale L2 window
+        # would re-install on the next probe, so L1-only is not a flush).  A
+        # stale BTB target was already caught by mispredict recovery; this
+        # closes the accuracy gap, and it is also the destination `L1 ⊆ L2`
+        # and the reset law want.
         # ------------------------------------------------------------------
 
         def _buffer_flush(req):
-            """Broadcast an invalidate-all to every bank (§1.6.1); no v2 event drives it.
+            """Broadcast an invalidate-all to every bank (§1.6.1).
 
-            The §1.6.1 named path is reset/self-modifying-code; see the port block
-            above for why the surface stays and who would eventually call it.
+            Driven by the serialize-after redirect (see the block above); the
+            BPU is the one caller and issues at most one pulse per cycle.
             """
             for b in range(s._cfg_num_banks):
                 s.banks[b].flush_req(req)
@@ -220,6 +218,17 @@ class BTBv2CL(Component):
         s.flush_req = CalleeIfcCL(
             method=_buffer_flush, rdy=_flush_free, Type=None
         )
+
+        # The bank's own `M(flush_req) < U(up_process)` edge orders a call made
+        # ON that bank's port, but this array's method reaches the banks from
+        # Python: the scheduler would only see this array's callee node and
+        # could run `up_process` first, applying the flush one pass late —
+        # exactly too late for the first post-redirect read at R+1.  One edge
+        # per bank is required because `rdy()`/the broadcast is the AND over
+        # all of them; they are not a cycle (the array method has no other
+        # successor).
+        for _b in range(s._cfg_num_banks):
+            s.add_constraints(M(s.flush_req) < U(s.banks[_b].up_process))
 
         # ------------------------------------------------------------------
         # The address law, written once in the bank and routed from here.
