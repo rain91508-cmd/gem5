@@ -341,11 +341,11 @@ When Commit initiates a squash at sequence number `SQ`, RenameMap is restored us
 
 > **Update (ADR o3_control 0006, 2026-07-23):** FreeList no longer has checkpoints. ADR 0003's atomicity applies to RenameMap ONLY. The "atomic with FreeList" header text and "Restore FreeList state (head/tail/count) atomically" in step 2 below are superseded — Phase 1 restores RenameMap only; FreeList state is reconstructed by Phase 3 `addReg` (see FreeList_Block_Spec.md §3.2 which says "Removed per ADR 0006").
 
-1. CAM lookup: parallel comparison across all `NumCheckpoints` slots; find the largest `ckpt_seqNum` such that `ckpt_valid[slot] == 1 AND ckpt_tid[slot] == tid AND ckpt_seqNum[slot] <= SQ`. The interval-counter safety net guarantees a match (`SquashCheckpointInterval ≤ ROBSize`).
+1. CAM lookup (P8 D7 / #80): the functional key is the per-slot tag `(rob_idx, 2-bit gen)`; select the valid slot of the tid with the minimum extended distance `ext(m) = ((cur_gen − tag.gen) mod 4) × M + (A − tag.rob_idx)` subject to `ext(m) ≥ ext(B)`, where `B` is the squash boundary's ROB position (a boundary before slot 0 is clamped to 0 and selects the boot checkpoint) and `M` is the per-thread ROB partition. **The seqnum is diagnostic only.** The pool is sized to the tag window (`NumCheckpoints × SquashCheckpointInterval < 4 × M`, asserted at construction), every restore re-arms interval coverage, and a CAM miss asserts (construction/protocol error).
 2. Restore `spec_map` from `ckpt_map[slot]`. Restore FreeList state (head/tail/count) atomically.
 3. Invalidate bypass write buffer.
-4. Invalidate younger checkpoints: for all slots `m` where `ckpt_valid[m] == 1 AND ckpt_tid[m] == tid AND ckpt_seqNum[m] > ckpt_seqNum[slot]`, set `ckpt_valid[m] = 0` (LIFO for nested mispredict recovery).
-5. Record `ckpt_seqNum` of the restored checkpoint for Phase 2 range.
+4. Invalidate younger checkpoints: for all valid slots `m` of the tid with `ext(m) < ext(restored)`, set `ckpt_valid[m] = 0` (strictly younger by extended distance; LIFO for nested mispredict recovery). The seqnum is not used.
+5. Record the restored tag for Phase 2; the restored seqnum is diagnostic payload only.
 
 **Phase 2 — Forward replay of surviving entries (OLDEST → YOUNGEST):**
 1. Walk ROB entries `e` where `ckpt_seqNum < e.seqNum <= SQ`, in program order (oldest → youngest).

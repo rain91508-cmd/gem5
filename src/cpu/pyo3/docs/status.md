@@ -6,9 +6,31 @@
 
 ***
 
-Last updated: 2026-10-26 (**#55 wired the BTB flush's missing driver: a committed serialize-after
-raises a Commit level, BAC pulses once at the redirect, and the BPU clears L1 and L2. Streams
-identical; 204/204 dark and armed. Cost: +155 illegal, +390 median from CSR-driven flushes.**)
+Last updated: 2026-10-27 (**#80: the dhrystone armed DOUBLE-ALLOC was a checkpoint tag-window
+alias: 64 checkpoints x 16 instructions > the 4x192 (rob_idx, 2-bit gen) window. The CAM is now
+tag-only, the pool derives from the ROB (47) with the D7 assert, every restore re-arms coverage,
+and a miss asserts. 204/204 dark and armed.**)
+
+**#80 CLOSED 2026-10-27 — the checkpoint CAM is tag-only and sized to its window.**
+`dhrystone --l2 2` asserted at c=2610 (`PHYS_REG_INVARIANT DOUBLE-ALLOC`, x10–x15). Root cause:
+the P8 D7 tag `(rob_idx, 2-bit gen)` was shipped with a 64-checkpoint × 16-instruction pool =
+1024 seqnums, outside the `4 × ROBSize = 768` tag window; the D7 construction assert was never
+implemented. Tags aliased; a restore selected an ancient checkpoint and invalidated the
+younger ones; the next squash fell before the next interval save (the trap path's re-arm was
+never applied to non-trap restores); the ancient fallback was unrankable; and the miss path
+proceeded with no restore while the FIP walk freed the wrong-path regs. Fix (user-ruled, seqnum
+diagnostic only): (1) the CAM lives only in RenameMap, selects/invalidates by extended distance,
+and a miss asserts; (2) `MaxCheckpoints = (4×M−1)//Interval` per instance (47 at M=192) with the
+D7 assert; (3) every restore arms the interval counter and forces a save on the first
+post-restore renamed instruction; (4) a `B<0` squash-everything boundary clamps to 0 and selects
+the boot checkpoint. `ckpt_seqnum` is diagnostic; Phase 2/3 uses the ROB walk's phase bit.
+Gates: Rename 94, O3Control 45, Commit 72, ROB 59; six committed streams byte-identical;
+checker at baseline; `-p-` **204/204 dark and 204/204 armed** (`/tmp/80_pm_*.log`); dhrystone
+`--l2 2`/`--l2 1` run past c=2610 with no assert (120k progress; a full halt needs ≈4.3M
+cycles; dark is the same program, not a hang). Cost: `median` 48331 → **49605** (+1274), the
+rest are ≤42. Docs: Rename §3.9 / RenameMap §4.6 tag law, **ADR-0055**.
+
+**#55 CLOSED 2026-10-26 — the BTB is invalidated by a committed serialize-after.**
 
 **#55 CLOSED 2026-10-26 — the BTB is invalidated by a committed serialize-after.**
 The flush port existed since v1 and was never driven; #54 kept it and ADR-0052 D10 deleted the

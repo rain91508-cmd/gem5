@@ -642,9 +642,9 @@ class RenameMapCL(Component):
         s._pending_ckpt_save = None
 
         # checkpoint_restore: None = idle, tuple = (found_slot_id, tid, SQ).
-        # found_slot_id is determined by CAM lookup in the CalleeIfcCL
-        # method (Spec Section 4.6 Phase 1).  None when CAM lookup
-        # found no match (architectural impossibility per ADR 0005).
+        # found_slot_id is determined by the single-source CAM in the
+        # CalleeIfcCL method (Spec Section 4.6 Phase 1).  A CAM miss is
+        # asserted there (construction/protocol error), never buffered.
         s._pending_ckpt_restore = None
 
         # arch_map_restore: None = idle, int = restore_tid.
@@ -666,6 +666,8 @@ class RenameMapCL(Component):
         s._pre_rename_resp = RenameMapRenameResp()
         s._pre_set_resp = RenameMapSetResp()
         s._pre_commit_resp = CommitRenameMapResp()
+        # P8/#80: single-source restore CAM result returned to Rename.
+        s._pre_ckpt_restore_resp = RenameMapCheckpointRestoreResp()
         s._pre_fl_alloc_req = RenameFreeListReq()
 
         # ------------------------------------------------------------------
@@ -1197,27 +1199,48 @@ class RenameMapCL(Component):
             OLDNESS rank; genDelta = 0 tags rank in [0, A) and
             genDelta = 1 tags in (M, M + A], so an out-of-window tag can
             never outrank an in-window one (the wrap-alias fix).
-            Qualify ``valid AND tid AND ext(m) >= ext(B)`` (≈ ckpt_seqnum
-            <= SQ, equality INCLUDED — the original semantics reproduced
-            exactly) and select MIN ext (the youngest qualifying
-            checkpoint — the original max-seqnum select).
+            Qualify ``valid AND tid AND ext(m) >= ext(B)`` (equality
+            INCLUDED) and select MIN ext (the youngest qualifying
+            checkpoint).  Selection reads TAGS and counters only — the
+            seqnum is never a CAM key (it is diagnostic payload).
 
-            The interval-counter safety net guarantees a match (ADR 0005).
+            The pool cap (NumCheckpoints x Interval < 4 x partition, the
+            Rename construct assert) plus the per-restore coverage re-arm
+            guarantee a match.  A miss is therefore a construction/protocol
+            error: ASSERT (no silent no-restore path — that let the free
+            walk run without a restore, #80 DOUBLE-ALLOC).
 
             If found: buffers the restore with ``(found_slot_id, tid,
             SQ, A, cur_gen, best_ext)``; the @update_ff copies
             ckpt_map[found_slot] → spec_map[tid] and invalidates slots
             strictly newer than the restored one (extended distance).
-            If not found (architectural impossibility): does not buffer
-            and does not forward; restore_done stays False.
 
             rdy(): returns s._pending_ckpt_restore is None (can't
             restore if already pending).
+
+            Returns the CAM result combinationally:
+            ``rmap_ckpt_restore_found`` / ``_slot`` / ``_seqnum``.  Rename
+            keeps no tag mirror and consumes this result, so this array is
+            the one and only checkpoint-tag source.
             """
+            resp = s._pre_ckpt_restore_resp
+            resp.rmap_ckpt_restore_done = False
+            resp.rmap_ckpt_restore_id = 0
+            resp.rmap_ckpt_restore_found = False
+            resp.rmap_ckpt_restore_slot = -1
+            resp.rmap_ckpt_restore_seqnum = 0
             restore_tid = req.rmap_ckpt_restore_tid
             restore_sq = req.rmap_ckpt_restore_seqnum
             # P8: restore CAM key (B) + ROB window state (A, cur_gen).
-            _p8_B = req.rmap_ckpt_restore_rob_idx
+            _p8_B_raw = req.rmap_ckpt_restore_rob_idx
+            # A boundary before slot 0 (`include_squash_inst` on the oldest
+            # in-flight instruction) means "squash everything": the only
+            # state that can restore it is the boot checkpoint, whose tag is
+            # slot 0.  Clamp for the distance key only; the diagnostic keeps
+            # the raw value.  Without this the tag-0 checkpoint is rejected
+            # by one (`ext_b = A - (-1) = A + 1`), which is the #80 fixture
+            # miss, not a protocol error.
+            _p8_B = _p8_B_raw if _p8_B_raw >= 0 else 0
             _p8_A = req.rmap_ckpt_restore_alloc_ptr
             _p8_gen = req.rmap_ckpt_restore_gen & 0x3
             _p8_M = s._cfg_rob_max_entries
@@ -1241,27 +1264,45 @@ class RenameMapCL(Component):
                     ):
                         best_ext = _p8_ext_m
                         found_slot = slot
-            if found_slot >= 0:
-                # Single composite pending var: (found_slot_id, tid, SQ,
-                # A, cur_gen, best_ext).  @update_ff copies
-                # ckpt_map[found_slot] → spec_map[tid], invalidates
-                # younger checkpoints (extended distance), sets
-                # restore_done.
-                s._pending_ckpt_restore = (
-                    found_slot,
-                    restore_tid,
-                    restore_sq,
-                    _p8_A,
-                    _p8_gen,
-                    best_ext,
-                )
-                # FreeList checkpoint forwarding removed per ADR 0006.
-            # else: CAM miss (architectural impossibility per ADR 0005).
-            # Do not buffer; restore_done stays False.
+            # P8 / #80: after the pool cap (NumCheckpoints x Interval <
+            # 4 * partition) and the per-restore re-arm, a CAM miss is a
+            # construction/protocol error.  There is no functional
+            # fallback: a no-restore would let the FIP free walk release
+            # wrong-path registers while spec_map still maps them
+            # (DOUBLE-ALLOC).  Assert instead of the old silent
+            # "do not buffer" path.
+            assert found_slot >= 0, (
+                "P8/#80: checkpoint CAM miss is a construction/protocol "
+                "error (tag space must cover NumCheckpoints x Interval; "
+                "every restore re-arms coverage): "
+                f"tid={restore_tid} A={_p8_A} gen={_p8_gen} B={_p8_B} "
+                f"extB={_p8_ext_b} M={_p8_M} sq={restore_sq} (diagnostic)"
+            )
+            # Single composite pending var: (found_slot_id, tid, SQ,
+            # A, cur_gen, best_ext).  @update_ff copies
+            # ckpt_map[found_slot] → spec_map[tid], invalidates
+            # younger checkpoints (extended distance), sets
+            # restore_done.
+            s._pending_ckpt_restore = (
+                found_slot,
+                restore_tid,
+                restore_sq,
+                _p8_A,
+                _p8_gen,
+                best_ext,
+            )
+            # FreeList checkpoint forwarding removed per ADR 0006.
+            resp.rmap_ckpt_restore_found = True
+            resp.rmap_ckpt_restore_id = found_slot
+            resp.rmap_ckpt_restore_slot = found_slot
+            # Diagnostic payload only (never a ranking key).
+            resp.rmap_ckpt_restore_seqnum = s._state_ckpt_seqnum[found_slot]
+            return resp
 
         s.checkpoint_restore = CalleeIfcCL(
             method=_checkpoint_restore_method,
             rdy=lambda: s._pending_ckpt_restore is None,
+            Type=RenameMapCheckpointRestoreResp,
         )
 
         # ------------------------------------------------------------------
@@ -1354,7 +1395,7 @@ class RenameMapCL(Component):
 
         # Debug: capture top component to read the existing simulation
         # cycle counter (top._sim.simulated_cycles) for invariant prints.
-        _dbg_top = s._dsl.elaborate_top
+
 
         @update_ff
         def up_rename_map():
@@ -1487,6 +1528,13 @@ class RenameMapCL(Component):
                 #     Discards any in-flight bypass apply.
                 if s._pending_arch_restore is not None:
                     restore_tid = s._pending_arch_restore
+                    # P8/#80 single-source ordering: a save buffered from
+                    # before the trap is WRONG-PATH and must not be applied
+                    # after the arch restore (Rename already discards its
+                    # save-pending flag).  Discarding it here keeps RenameMap
+                    # the only tag store with exactly the same save stream
+                    # Rename believes it issued, and keeps next_free aligned.
+                    s._pending_ckpt_save = None
                     # Copy arch_map[restore_tid] → spec_map[restore_tid]
                     for c in range(s._cfg_num_renameable_classes):
                         for a in range(s._cfg_max_arch_regs):
@@ -1554,6 +1602,7 @@ class RenameMapCL(Component):
                                 s._state_spec_map[restore_tid][c][a] = (
                                     s._state_ckpt_map[found_slot][c][a]
                                 )
+                    # window, only when those arch regs exist.
                     # Invalidate younger checkpoints (Spec Section 4.6
                     # Phase 1 step 4, Constraint 7; LIFO for nested
                     # mispredict recovery).  P8 (ruling D7): by extended
@@ -1706,6 +1755,7 @@ class RenameMapCL(Component):
                     s._state_ckpt_gen[save_id] = save_gen
                     s._state_save_done = True
                     s._state_save_id = save_id
+                    # window, only when those arch regs exist.
                     # Advance circular-next-free pointer (Spec Section 4.8 M8)
                     s._state_ckpt_next_free = (
                         s._state_ckpt_next_free + 1
@@ -1779,7 +1829,7 @@ class RenameMapCL(Component):
                                         _src[_src_count] = (_t, _a)
                                         _src_count += 1
                         assert False, (
-                            f"BGE_DBG PHYS_REG_INVARIANT cyc={_dbg_top._sim.simulated_cycles}: "
+                            "BGE_DBG PHYS_REG_INVARIANT: "
                             f"DOUBLE-ALLOC class={_c} "
                             f"phys_regs={_overlap} "
                             f"free_count={_fl_count} "
@@ -1794,7 +1844,7 @@ class RenameMapCL(Component):
                             f"pend_arch_restore={s._pending_arch_restore is not None} "
                             f"restore_done={s._state_restore_done} "
                             f"save_done={s._state_save_done} "
-                            f"ckpt_valid={s._state_ckpt_valid}",
+                            f"ckpt_valid={s._state_ckpt_valid}"
                         )
                     _total = s._cfg_num_phys_regs_per_class[_c]
                     _in_flight = _total - _fl_count - len(_mapped)

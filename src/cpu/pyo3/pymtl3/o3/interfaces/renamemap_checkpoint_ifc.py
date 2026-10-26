@@ -165,22 +165,35 @@ class RenameMapCheckpointRestoreReq:
 
 @dataclass
 class RenameMapCheckpointRestoreResp:
-    """RenameMap -> Rename checkpoint restore done signal (spec RenameMap_Block_Spec.md §2.3).
+    """RenameMap -> Rename checkpoint restore result (spec RenameMap_Block_Spec.md §2.3).
 
     Per ADR 0003 naming convention: ``rmap_ckpt_restore_done`` (was
     ``rmap_checkpoint_restore_ack``). Asserted one cycle after the restore
     request (1-cycle registered restore per ADR 0003).
+
+    P8 (ruling D7) / #80: RenameMap owns the ONLY per-slot checkpoint tag
+    store and runs the only restore CAM.  The combinationally returned
+    ``rmap_ckpt_restore_found`` / ``rmap_ckpt_restore_slot`` are what Rename
+    consumes (no tag mirror), and ``rmap_ckpt_restore_seqnum`` is DIAGNOSTIC
+    payload only — the selection was made on ``(rob_idx, gen)`` tags and
+    counters.
     """
 
     rmap_ckpt_restore_done: bool = False
     rmap_ckpt_restore_id: int = (
         0  # ceil(log2(NumCheckpoints)) - Checkpoint slot ID that was restored
     )
+    rmap_ckpt_restore_found: bool = False  # CAM selected a slot this call
+    rmap_ckpt_restore_slot: int = -1  # Selected slot (same source as the CAM)
+    rmap_ckpt_restore_seqnum: int = 0  # Selected slot's seqnum (diagnostic)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "rmap_ckpt_restore_done": bool(self.rmap_ckpt_restore_done),
             "rmap_ckpt_restore_id": _u8(self.rmap_ckpt_restore_id),
+            "rmap_ckpt_restore_found": bool(self.rmap_ckpt_restore_found),
+            "rmap_ckpt_restore_slot": int(self.rmap_ckpt_restore_slot),
+            "rmap_ckpt_restore_seqnum": _u48(self.rmap_ckpt_restore_seqnum),
         }
 
     @classmethod
@@ -188,6 +201,13 @@ class RenameMapCheckpointRestoreResp:
         return cls(
             rmap_ckpt_restore_done=d.get("rmap_ckpt_restore_done", False),
             rmap_ckpt_restore_id=d.get("rmap_ckpt_restore_id", 0),
+            rmap_ckpt_restore_found=d.get(
+                "rmap_ckpt_restore_found", False
+            ),
+            rmap_ckpt_restore_slot=d.get("rmap_ckpt_restore_slot", -1),
+            rmap_ckpt_restore_seqnum=d.get(
+                "rmap_ckpt_restore_seqnum", 0
+            ),
         )
 
 

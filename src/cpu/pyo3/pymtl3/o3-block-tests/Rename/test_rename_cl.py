@@ -628,6 +628,29 @@ class TestADR0005CheckpointState:
         assert rename.get_free_walk_done(0) is False
         assert rename.get_rob_squashing(0) is False
 
+    def test_ckpt_pool_cap_construction_assert(self):
+        """P8 D7 / #80: NumCheckpoints x Interval must fit the tag window.
+
+        The capped default (47 x 16 = 752 < 4 x 192 = 768) constructs; the
+        shipped 64-slot pool (64 x 16 = 1024) must fail the construction
+        assert.  The expression lives in the Rename construct, not here.
+        """
+        import pytest
+
+        from o3.params import O3Params as P
+        from o3.rename_cl import RenameCL
+
+        assert P.MaxCheckpoints == 47
+        assert (
+            P.MaxCheckpoints * P.SquashCheckpointInterval
+            < P.CheckpointWindowCount * P.ROBPartitionSize
+        )
+        # Capped pool holds.
+        RenameCL().elaborate()
+        # Too large a pool (the pre-fix 64) must assert.
+        with pytest.raises(AssertionError):
+            RenameCL(cfg_num_checkpoints=64).elaborate()
+
     def test_branch_confidence_high_default_false(self):
         """ri_inst_branch_confidence_high defaults to False on DynInstRename
         (Spec §1.10, ADR 0005)."""
@@ -819,3 +842,65 @@ class TestADR0005SquashRecovery:
         rename.backward_ctrl(make_backward_ctrl())
         rename.sim_tick()
         assert rename.get_status(0) == RenameStatus.Running
+
+    def test_mispredict_restore_rearms_and_forces_new_target_save(self):
+        """#80: a NON-trap restore re-arms coverage exactly like the trap
+        path and forces a checkpoint on the first post-restore renamed
+        instruction (the new target).
+
+        The CAM/restore itself is RenameMap's single-source tag CAM; this
+        test pins Rename's coverage policy: interval counter armed to its
+        threshold, stale save-pending discarded, forced flag latched, and
+        the first renamed instruction after the squash saves.
+        """
+        from o3.params import O3Params as P
+        from o3.interfaces.types import RegId
+        from o3.rename_cl import RenameStatus
+
+        rename = make_rename()
+        # Mispredict squash at seq 5 (boot-seed tag qualifies → restore).
+        rename.backward_ctrl(
+            make_backward_ctrl(squash=True, squash_seqnum=5)
+        )
+        rename.sim_tick()
+        assert rename.get_restore_pending(0) is True
+        assert rename.get_interval_counter(0) == (
+            P.SquashCheckpointInterval
+        )
+        assert rename.get_ckpt_save_pending(0) is False
+        # _pending_* is written this cycle and latched by the NEXT ff
+        # (CL schedule: ff -> flip -> update_once).
+        assert rename._pending_ckpt_forced[0] is True
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename._state_ckpt_forced[0] is True
+
+        # Finish the walks → Running.
+        rename.rob_squash_walk(
+            make_walk_resp(seqnum=10, replay_done=True, free_done=True)
+        )
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_status(0) in (
+            RenameStatus.Running,
+            RenameStatus.Idle,
+        )
+
+        # First post-restore instruction (non-trigger op class) is renamed
+        # and MUST save a checkpoint at the new target.
+        inst = make_dyn_inst(
+            seqnum=10,
+            tid=0,
+            num_dests=1,
+            dest_regs=[RegId(reg_class=0, index=0)],
+            op_class=0,
+        )
+        rename.decode_from(make_decode_req([inst]))
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_ckpt_save_pending(0) is True
+        # The forced flag is consumed by the trigger selection this cycle
+        # (one-shot clear is committed by the next ff).
+        assert rename._next_ckpt_forced_clear[0] is True

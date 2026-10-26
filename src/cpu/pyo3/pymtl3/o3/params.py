@@ -147,7 +147,19 @@ class O3Params:
     # comparison. Default 0 = byte-granular. Non-zero for cache-line granularity.
     LSQDepCheckShift = 0
     MaxBPUHistoryDepth = 64
-    MaxCheckpoints = 64
+    # P8 (ruling D7): the checkpoint tag is (rob_idx, 2-bit ROB window
+    # generation), so one tag window spans 4 per-thread ROB partitions
+    # (the 2-bit generation wraps after 4 alloc-pointer wraps).  A
+    # checkpoint older than one window aliases, so the pool must be
+    # small enough that successive mandatory saves cannot span a window:
+    #   MaxCheckpoints * SquashCheckpointInterval < 4 * partition
+    # At ROBSize 192 / MaxThreads 1 / Interval 16: 47 * 16 = 752 < 768.
+    # The Rename construct asserts this same expression (no literal).
+    CheckpointWindowCount = 4
+    ROBPartitionSize = (ROBSize + MaxThreads - 1) // MaxThreads
+    MaxCheckpoints = (
+        CheckpointWindowCount * ROBPartitionSize - 1
+    ) // SquashCheckpointInterval
     MDU_WakeupWidth = 4
 
     # --- MemDepUnit parameters (MemDepUnit_Block_Spec §7) ---

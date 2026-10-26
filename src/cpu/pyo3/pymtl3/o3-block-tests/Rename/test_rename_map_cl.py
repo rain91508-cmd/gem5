@@ -735,13 +735,17 @@ class TestCheckpointRestoreCAMLookup:
         # Slot 1 (ext 1 < restored ext 51: strictly newer) invalidated
         assert not rmap.is_ckpt_valid(1)
 
-    def test_checkpoint_restore_no_match(self):
-        """CAM miss leaves restore_done=False (safety net prevents this).
+    def test_checkpoint_restore_no_match_asserts(self):
+        """A CAM miss is a construction/protocol error (#80 hardening).
 
-        Spec Section 4.6 Phase 1: if no match, this is an architectural
-        impossibility (interval-counter safety net guarantees a match).
-        The CL model handles it gracefully by not buffering.
+        The pool cap (NumCheckpoints x Interval < 4 x partition) and the
+        per-restore coverage re-arm make a miss impossible in a correct
+        configuration.  The old silent "do not buffer, restore_done=False"
+        path let the free walk run without a restore (DOUBLE-ALLOC), so it
+        is replaced by an assert.
         """
+        import pytest
+
         rmap = make_rename_map()
 
         # Save one checkpoint with seqnum=100 (tag rob_idx=100)
@@ -751,13 +755,15 @@ class TestCheckpointRestoreCAMLookup:
         rmap.sim_tick()
 
         # Restore with B=50, A=101 → no qualify (tag rob_idx=100 is
-        # younger than the boundary; ext 1 < ext_B 51)
-        rmap.checkpoint_restore(
-            make_ckpt_restore_req(0, tid=0, seqnum=50, rob_idx=50, alloc_ptr=101)
-        )
-        rmap.sim_tick()
+        # younger than the boundary; ext 1 < ext_B 51) → assert.
+        with pytest.raises(AssertionError):
+            rmap.checkpoint_restore(
+                make_ckpt_restore_req(
+                    0, tid=0, seqnum=50, rob_idx=50, alloc_ptr=101
+                )
+            )
+            rmap.sim_tick()
 
-        # restore_done should be False (no restore applied)
         assert not rmap.is_restore_done()
 
 
@@ -876,20 +882,25 @@ class TestP8RobIdxTagCAM:
     (genDelta >= 1) has ext >= M and can never outrank an in-window one.
     """
 
-    def test_restore_no_valid_slots_cam_miss(self):
-        """Restore with no valid slots for the tid → CAM miss, no restore.
+    def test_restore_no_valid_slots_cam_miss_asserts(self):
+        """Forced CAM miss (no valid slot for the tid) asserts.
 
-        The CAM-miss fallback is rename's replay-all (no spec_map
-        restore): restore_done stays False and the maps are untouched.
-        tid=1 has no checkpoints (the boot seed belongs to tid 0).
+        #80 hardening: the old replay-all fallback freed without a
+        restore.  tid=1 has no checkpoints (the boot seed belongs to
+        tid 0), so the restore is a protocol error.
         """
+        import pytest
+
         rmap = make_rename_map()
         before = rmap.get_spec_map_entry(0, 0, 0)
 
-        rmap.checkpoint_restore(
-            make_ckpt_restore_req(0, tid=1, seqnum=20, rob_idx=20, alloc_ptr=21)
-        )
-        rmap.sim_tick()
+        with pytest.raises(AssertionError):
+            rmap.checkpoint_restore(
+                make_ckpt_restore_req(
+                    0, tid=1, seqnum=20, rob_idx=20, alloc_ptr=21
+                )
+            )
+            rmap.sim_tick()
 
         assert not rmap.is_restore_done()
         assert rmap.get_spec_map_entry(0, 0, 0) is before
@@ -1019,6 +1030,63 @@ class TestP8RobIdxTagCAM:
         assert rmap.is_ckpt_valid(4)
         # Restored spec_map is slot 3's snapshot (index 9)
         assert rmap.get_spec_map_entry(0, 0, 0).index == 9
+
+    def test_capped_pool_ranks_across_a_full_generation_rotation(self):
+        """#80 CAM age: a capped pool (47 x 16 = 752 < 4 x 192) rotated
+        through the full 2-bit window still ranks the newest checkpoint.
+
+        Tags are saved at the mandatory interval (16 instructions) from
+        position 100 for 47 saves.  The newest tag is 16 behind the restore
+        pointer A=84/gen=0; the oldest (752 behind) has the SAME 2-bit gen
+        (a full 4-window alias) and computes ext = A - rob = -16, which is
+        newer than A and therefore NOT a qualifier.  The CAM selects the
+        newest tag, proving the pool cap keeps every live tag's extended
+        distance in the meaningful range.
+        """
+        from o3.params import O3Params as P
+
+        rmap = make_rename_map(
+            num_checkpoints=P.MaxCheckpoints
+        )  # capped default: 47 slots
+        assert P.MaxCheckpoints == 47
+        assert (
+            P.MaxCheckpoints * P.SquashCheckpointInterval
+            < P.CheckpointWindowCount * P.ROBPartitionSize
+        )
+
+        base = 100
+        for i in range(P.MaxCheckpoints):
+            pos = base + i * P.SquashCheckpointInterval
+            rmap.checkpoint_save(
+                make_ckpt_save_req(
+                    i,
+                    tid=0,
+                    seqnum=i,  # diagnostic marker only
+                    rob_idx=pos % P.ROBSize,
+                    gen=(pos // P.ROBSize) & 0x3,
+                )
+            )
+            rmap.sim_tick()
+            assert rmap.is_ckpt_valid(i)
+
+        end = base + P.MaxCheckpoints * P.SquashCheckpointInterval
+        resp = rmap.checkpoint_restore(
+            make_ckpt_restore_req(
+                0,
+                tid=0,
+                seqnum=9999,  # diagnostic only
+                rob_idx=end % P.ROBSize,
+                alloc_ptr=end % P.ROBSize,
+                gen=(end // P.ROBSize) & 0x3,
+            )
+        )
+        assert resp is not None and resp.rmap_ckpt_restore_found
+        # Newest tag (slot 46, 16 instructions old), not the gen-aliased
+        # ancient slot 0 (which ranks as newer than A and is disqualified).
+        assert resp.rmap_ckpt_restore_slot == P.MaxCheckpoints - 1
+        rmap.sim_tick()
+        assert rmap.is_restore_done()
+        assert rmap.get_spec_map_entry(0, 0, 0) is not None
 
     def test_trap_reseed_resets_next_free_first_save_overwrites(self):
         """Post-trap re-seed: next_free reset to 0; first save overwrites

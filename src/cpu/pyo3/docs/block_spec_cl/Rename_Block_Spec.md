@@ -528,13 +528,13 @@ If a new squash arrives during the walk, abort the current walk, clear any specu
 
 Checkpoints are **mandatory for all ROB sizes** (ADR 0005). Forward replay is the only squash-recovery path: checkpoint restore + forward replay of survivors + free collection of squashed (3-phase, §3.8).
 
-**Per-slot state (consumer-side):** Rename maintains a shadow of `ckpt_seqNum[slot]`/`ckpt_tid[slot]`/`ckpt_valid[slot]` (stored in RenameMap §3.4) for CAM lookup. These are read-only views; RenameMap is the owner.
+**Per-slot state (single source, P8 D7 / #80):** RenameMap owns the per-slot tag `(rob_idx, 2-bit gen)` and the diagnostic seqnum. Rename keeps **no shadow**; it calls `checkpoint_restore` and consumes the returned slot, so the CAM and the map can never disagree.
 
-**CAM lookup:** On squash, parallel search across `NumCheckpoints` slots for the largest `ckpt_seqNum` where `ckpt_valid[slot]==1 AND ckpt_tid[slot]==tid AND ckpt_seqNum[slot]<=SQ`. Priority encoder selects the max among matching slots. The interval-counter safety net guarantees a match (`SquashCheckpointInterval ≤ ROBSize`).
+**CAM lookup (tag-only functional key):** On squash, find the valid slot of the tid whose extended distance `ext(m) = ((cur_gen − tag.gen) mod 4) × M + (A − tag.rob_idx)` is the minimum subject to `ext(m) ≥ ext(B)`, where `B` is the squash boundary's ROB position and `M` is the per-thread ROB partition. A boundary before slot 0 (`B < 0`, "squash everything") is clamped to 0, selecting the boot checkpoint. **The seqnum is never a functional key** — it is diagnostic payload. The pool is sized to the tag window: `NumCheckpoints × SquashCheckpointInterval < 4 × M` (47 at M=192, interval 16), asserted at construction. Every restore re-arms the interval counter and forces a save on the first post-restore renamed instruction, so a checkpoint at the new target exists before the interval window closes. A CAM miss is a construction/protocol error and asserts (#80); there is no silent no-restore path.)
 
 **Slot allocation:** Circular next-free pointer. On wrap-around past a still-valid slot, either stall or evict the oldest (implementation choice). `rmap_ckpt_overflow` pulses on wrap-around.
 
-**Invalidation after restore:** After restoring checkpoint N, clear `ckpt_valid[slot]` for all slots with `ckpt_seqNum > N.seqNum` and `ckpt_tid == tid` (LIFO for nested mispredict recovery).
+**Invalidation after restore:** After restoring checkpoint N, clear `ckpt_valid[slot]` for all slots of the tid with `ext(m) < ext(N)` (strictly younger by extended distance; LIFO for nested mispredict recovery). The seqnum is not used.
 
 **Save triggers (4 conditions, per ADR 0005):**
 
@@ -757,8 +757,8 @@ Re-queue serializeInst[tid] at front; renameStatus = Running
 | `CombinationalOccupancyReadback` | true | If true, backward bus provides same-cycle occupancy readback with write-bypass (§3.1 prerequisite satisfied); shadow counters (`instsInProgress`/`loadsInProgress`/`storesInProgress`) and cached state (`freeEntries`/`emptyROB`) unused. If false, Rename maintains shadow counters and §3.6 SerializeStall exit condition includes `instsInProgress==0` clause |
 | `FreeInProgressBufDepth` | `2 × SquashWidth × MaxDestRegs` (streaming-drain with back-pressure via `cmt_fip_full`, per ADR 0002). Alternative: `ROBSize × 2` (large-buffer no-back-pressure). | Per-thread FIP buffer depth |
 | `FreeInProgressDrainWidth` | max(1, MaxWidth × MaxDestRegs / 4) | Min FIP drain slots per cycle |
-| `NumCheckpoints` | 8 | Checkpoint slots (globally-unique IDs, no `[tid]` dimension — see FreeList spec §2.4). Must equal FreeList `NumCheckpoints` for atomic save/restore. Slot ID width: `ceil(log2(NumCheckpoints))` |
-| `SquashCheckpointInterval` | 32 | Instructions between interval checkpoints (safety net; §3.9) |
+| `NumCheckpoints` | derived: `(4 × M − 1) // SquashCheckpointInterval` (47 at M=192, interval 16) | Checkpoint slots, sized to the `(rob_idx, 2-bit gen)` tag window; the construction assert enforces the strict inequality. No `[tid]` dimension |
+| `SquashCheckpointInterval` | 16 | Instructions between interval checkpoints (safety net; §3.9); every restore re-arms the counter |
 | `decodeToRenameDelay` | 1 | Decode→Rename pipeline delay |
 | `skidBufferMax` | (decodeToRenameDelay + 1) × decodeWidth | Max skid buffer entries per thread |
 
