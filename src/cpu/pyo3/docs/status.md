@@ -6,6 +6,17 @@
 
 ***
 
+Last updated: 2026-10-28 (**L2 TAGE phase 2B spec written — BPU §1.6.2a.** 8 tagged
+tables × 1024 (32 banks × 32, direct-mapped, 17-bit entry, 1RW + 2-entry read-first
+buffer/write-to-read bypass) plus a separate 1024 × 2b base; history ladder
+[4,8,16,32,64,128,256,400]; 400-bit branch-PC path (10 b/branch, 8×10 H_i folds,
+`G_i = rotl10(H_i,i)`, 80-bit checkpoint image); classic S17; D6 provider-only;
+compact terminal checkpoint map over the L1-owned generalized checkpoint; four-stage
+pipeline (accept+index / 9-array SRAM / tag+priority+snapshot / BPU finalize) with
+`predict_latency=4`; `window_at` at stage 1, values/snapshot stage 3, checkpoint write
+stage 4. Header, §1.6.2, §7.1 and §9 updated; `spec_law_scan` clean; docs-only, no
+model change. Next: the phase-2B implementation plan under #138.)
+
 Last updated: 2026-10-27 (**#56 + #24 CLOSED — the BAC/BPU block's test/spec close-out; no model
 change. New pins: the hist catch-up drain, the atomic dual-install refusal, BAC's
 resolve-while-Squashing/raise, and Commit's own-vs-foreign suppression key. Suites: BPU 570+1xf,
