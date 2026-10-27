@@ -11,6 +11,11 @@
 - **Z:(UNC) 上 Edit 存量文件常失败**(`ModifyBackup failed ... UNC\wsl.localhost\`)⇒
   「Write 到 Temp + 托管 python 复制」;删除用 wsl rm。
 - 绝不在 wrapper 里嵌 heredoc(TRAPS #21/#24);bash `python -c` 禁止含反引号。
+- **wsl -e bash -lc "..." 内嵌 python 时禁止出现 ${}** => 外层双引号触发 bad substitution,
+  整条命令失败。解法:脚本先用 Write 写成 .py,再 python3 xxx.py(跑完 wsl rm 删掉)。
+- **用户要求:git / shell 一律走 WSL,路径 /home/cp/gem5**(git bash 直跑 UNC 偶发 fatal)。
+- **交付长中文 Markdown 前必扫同形字符**:生成过程会混入西里尔/格鲁吉亚/泰文字符、
+  模板占位符,以及个别英文词顶替中文词。交付前跑一遍「非 CJK 非标点字符」扫描 + 人工通读。
 - CRLF 陷阱(#24):改源码/规格前查 `count(b"\r\n")`,交付前必验 CRLF=0/CR=0。
 - 确定性复现一律 `det=1`(PYMTL3_DETERMINISTIC_SCHED=1);A/B 对比禁用 det=0(Trap #19)。
 - 同文件并行 Edit 会竞争丢改动 ⇒ 串行。替换前先 repr() 验证(反引号分组/U+2013 易错)。
@@ -26,7 +31,7 @@
   要求:HW 友好、gem5 可追溯、自包含、**不留变更史**(作废处只留一行 supersession note)。
 - 性能类调查先看 TRAPS #22(byte-exact 基线)、#23(表访问两端打点)。
 
-## LSQv2 规格集 — 现状(2026-10-06)
+## LSQv2 规格集 — 现状(2026-10-07)
 
 - 15 份规格 `src/cpu/pyo3/docs/block_spec_cl/LSQv2_*.md`。
 - **权威链:ADR 0043(`docs/superpowers/o3_execute/adr/0043-lsqv2-gather-scatter-*.md`,
@@ -40,6 +45,25 @@
   Q-9 PMA 来源(module 级=手写 oracle,core 级=ELF 段属性);V2-F3 clear_lfst 无条件;
   C_SO/C_ST 只吃 uop 标志位;**seqnum 不得出现在功能代码**(键一律 rob_idx/lq_idx/
   sq_phys_idx/(cluster_id,iq_local_id)/tid)。
+- **2026-10-07 综合评审(只读,基线 eabc1d9e62)**:采取 Phase 1 编排、11 个并行分析单元
+  (A0 ADR 权威 + A1–A8 分组保真度 + A9 跨文件一致性 + A10 自包含/模板合规)。
+  结论:**机制内核忠实落地**(作废旧模型全集合 0 功能残留、15/15 CRLF=0),
+  但 **「ZERO OPEN FLAGS」不成立** ⇒ 去重后 B 17 / M 39 / m 41。
+  总报告 `docs/reviews/review_2026-10-07-lsqv2-spec-comprehensive.md`,单元明细在
+  `docs/reviews/_lsqv2_comprehensive_2026-10-07/A0..A10-*.md`。未经架构师裁决队列(报告 §7)
+  前不应进入 Phase 2。
+- **2026-10-20 独立综合评审(只读,基线 ce6fd93f58,主代理直读、未用子代理产出)**:
+  五维(一致/清晰/自包含/自洽/重复冗余)。四个 gate 全 PASS(live=0、38 行 70 比对 0 mismatch、
+  139 clean、41 clean;transport_census 因无 pymtl3 模块不可用);死链 0/97、CRLF 15/15=0、
+  已删 token 无规范性残留。残余缺陷是 **gate 结构上看不见的传播/登记卫生类**:B 0 / M 2 / m 6。
+  M1: Block §6.2 step6+§8 M3 "两个触发" 未跟进 §20 G-42 第三着陆(VSQ §3.2 #1a 已带);
+  M2: ADR Application state 段内 per-entry retired-state 同时列"未着陆/已着陆"(7801354189 已落地)。
+  m: MB §8 #10 引用已废 gathered bytes、`boundary_pos`/`xlate_epoch` 一词两义、
+  TB:186 悬空引用、TB:133 U+2011 同形字符、Parent §6 行号漂移。
+  报告 `docs/reviews/review_2026-10-20-lsqv2-spec-set-independent-comprehensive.md`。
+- **方法论裁决(建议)**:按文件分波(per-file wave)修订在结构上无法保证跨文件传播,
+  每一次跨文件核对单元都抓到了同形态缺陷。建议改为 **per-ruling checklist**:
+  每条裁决自带「必须出现的文件清单」,以此交付。
 - 评审记录:`docs/reviews/response_2026-10-03-lsq-v2-spec-set-reviews.md`(84 条)、
   `response_2026-10-05-gate2-cflow-spec-reviews.md` + 两份 review + 五份 fixlog、
   `analysis_2026-10-03-lsq-v2-{A,B,C}-*.md`。历史细节查这些,不复写到记忆。

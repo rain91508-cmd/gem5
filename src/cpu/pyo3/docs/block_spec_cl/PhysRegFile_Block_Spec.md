@@ -2,7 +2,7 @@
 
 > **Parent spec:** [O3_Execution_Spec.md](O3_Execution_Spec.md)
 > **Top spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md)
-> **Sibling specs:** [IEW_Block_Spec.md](IEW_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md), [LSQ_Block_Spec.md](LSQ_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
+> **Sibling specs:** [IEW_Block_Spec.md](IEW_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md), [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) (supersedes ~~[LSQ_Block_Spec.md](LSQ_Block_Spec.md)~~ — ADR 0043 LSQv2 cutover), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), ~~[MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md)~~ (eliminated per ADR 0020), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
 > **gem5 reference:** `src/cpu/o3/regfile.hh`, `src/cpu/o3/regfile.cc`
 > **gem5 block spec (source of truth for HW details):** [../block_spec_gem5/PhysRegFile_Block_Spec.md](../block_spec_gem5/PhysRegFile_Block_Spec.md)
 

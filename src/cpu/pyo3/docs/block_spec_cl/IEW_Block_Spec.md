@@ -2,8 +2,8 @@
 
 > **Parent spec:** [O3_Execution_Spec.md](O3_Execution_Spec.md)
 > **Top spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md)
-> **Child specs (control plane):** [Dispatch_Block_Spec.md](Dispatch_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md) (with [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) grandchild), [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md)
-> **Sibling specs (datapath):** [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [LSQ_Block_Spec.md](LSQ_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md)
+> **Child specs (control plane):** [Dispatch_Block_Spec.md](Dispatch_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md) (with ~~[MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md)~~ grandchild — eliminated per ADR 0020; StoreSet home: [LSQv2_StoreSetCL_SubBlock_Spec.md](LSQv2_StoreSetCL_SubBlock_Spec.md)), [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md)
+> **Sibling specs (datapath):** [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) (supersedes ~~[LSQ_Block_Spec.md](LSQ_Block_Spec.md)~~ — ADR 0043 LSQv2 cutover), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md)
 > **Sibling specs (shared):** [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md), [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md)
 > **gem5 reference:** `src/cpu/o3/iew.hh`, `src/cpu/o3/iew.cc`
 > **Architectural decision:** [ADR 0007 — IEW Control/Datapath Split](../changes/o3_execute/adr/0007-iew-control-datapath-split.md)
@@ -98,7 +98,7 @@ Rename (rename_to_iew) → Dispatch
 IQ wakeup → select → FU-alloc → ReadOperand.
 
 ```
-WriteBack.wb_wake_seqnum (or MemDepUnit event) → IQ.wakeDependents → ready queue
+WriteBack.wb_wake_seqnum (or ~~MemDepUnit event~~ — MDU eliminated per ADR 0020) → IQ.wakeDependents → ready queue
     ↓ IQ.select (cross-queue age arbiter, ADR 0008) + FUPool.getUnit (FU-alloc)
     ↓ IQ → ReadOperand via iq_to_exec pipeline register (issueToExecuteDelay cycles)
 ```
@@ -122,7 +122,7 @@ WriteBack (Phase C): see §2.4
 
 FUPool owns Phase B compute (ADR 0006); Phase A is in ReadOperand; Phase B2 (memory) is in LSQ; Phase C is in WriteBack. The phased-vs-monolithic fallback decision is made at the category level (see §4).
 
-**References:** [ReadOperand_Block_Spec.md §3.1](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md) (Phase B), [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (Phase B2), ADR 0006.
+**References:** [ReadOperand_Block_Spec.md §3.1](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md) (Phase B), [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) (Phase B2; supersedes ~~[LSQ_Block_Spec.md](LSQ_Block_Spec.md)~~), ADR 0006.
 
 ### 2.4 Writeback Flow
 
@@ -136,7 +136,7 @@ WriteBack (Phase C, canonical ordering per ADR 0001):
     4. ROB.update (wb_rob_update)                [off critical path]
 ```
 
-Same-cycle wakeup (when `IQ_WAKE_SELECT_CYCLES = 1`) is via the Scoreboard's combinational `setReg` (readiness-bypass) — NOT via PhysRegFile value-bypass (see [CONTEXT.md](../changes/o3_execute/CONTEXT.md)). FUPool completions route FUPool→WriteBack→IQ (single FUPool output port; WriteBack CAMs its in-flight table — ADR 0009).
+Wakeup→select is pipelined (`WAKE_LEAD = ISS_LAT + 1 = 3`, signal-fire → operand-read; ADR §20 G-58 (ISS_LAT merge) as amended by §20 G-61) — there is no same-cycle wakeup-select mode. The Scoreboard's combinational `setReg` still provides the readiness-bypass — NOT PhysRegFile value-bypass (see [CONTEXT.md](../changes/o3_execute/CONTEXT.md)). FUPool completions route FUPool→WriteBack→IQ (single FUPool output port; WriteBack CAMs its in-flight table — ADR 0009).
 
 **References:** [WriteBack_Block_Spec.md §3.1–3.2](WriteBack_Block_Spec.md) (completion consumption, canonical ordering), ADR 0001 (Phase C ordering), ADR 0009 (FUPool→WriteBack routing).
 
@@ -182,7 +182,7 @@ IEWControl owns the unified retry mechanism (ADR 0004): gem5's 5 distinct replay
 | `block` | D-cache blocked | Re-send on `cacheUnblocked` |
 | `defer` | TLB miss / translation deferred | FUPool/LSQ datapath direct re-entry (bypasses IQ `scheduleReadyInsts`); see IEWControl §3.5 |
 
-**References:** [IEWControl_Block_Spec.md §3.5](IEWControl_Block_Spec.md), ADR 0004, [IQ_Block_Spec.md §4.7](IQ_Block_Spec.md) (replay lists), [LSQ_Block_Spec.md §3.3](LSQ_Block_Spec.md) (load_retry/load_block).
+**References:** [IEWControl_Block_Spec.md §3.5](IEWControl_Block_Spec.md), ADR 0004, [IQ_Block_Spec.md §4.7](IQ_Block_Spec.md) (replay lists), [LSQv2_LoadQueueReplay_SubBlock_Spec.md](LSQv2_LoadQueueReplay_SubBlock_Spec.md) (LRQ retry scheduler — the v1 [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §3.3 load_retry/load_block mechanism is retired, LSQv2 Block §8).
 
 ---
 
@@ -271,7 +271,7 @@ End-to-end timing (`RF_READ_LATENCY = 0`, `issueToExecuteDelay = 1`):
 Cycle N   (Issue):     IQ issues → iq_to_exec reg → rf_read_req → rf_read_data (Phase A)
 Cycle N+1 (Execute):   Phase B (compute, FUPool) → Phase B2 (LSU, if applicable) → fu_complete
 Cycle N+2 (Writeback): Phase C (WriteBack): wakeDependents → setReg → rf_write → wb_rob_update
-                       (if IQ_WAKE_SELECT_CYCLES = 1: woken dependents selectable same cycle)
+                       (woken dependents selectable at N+3: pipelined wakeup→select, `WAKE_LEAD = ISS_LAT + 1 = 3` — ADR §20 G-61)
 ```
 
 With `RF_READ_LATENCY = 1` (registered read): add 1 cycle between Issue and Execute; `issueToExecuteDelay` should be ≥ 2. Load timing adds `DCACHE_HIT_CYCLES` (hit) or variable (miss) between Execute and the async WriteBack.
@@ -280,7 +280,7 @@ With `RF_READ_LATENCY = 1` (registered read): add 1 cycle between Issue and Exec
 
 Instructions whose `compute()` is impure fall back to the monolithic `inst.execute(xc)` path **inside FUPool** (ReadOperand hands off with a `monolithic` flag; FUPool calls `inst.execute(xc)` instead of the pyisa `inst.compute()` dispatch — see ReadOperand §3.1, FUPool §3.2, ADR 0006): `CSR`, `SYSTEM_PRIV`, `SYSTEM_FENCE`, `SYSTEM_FENCE_I`, `LSU_ATOMIC`, `LSU_LR_SC`, `ZCMP_STACK`, `ZCMP_MV`, `PSEUDO_OP`, `SYSTEM_VSETVL`, `VEC_*`. Atomics route via async LSQ writeback like loads (not synchronous `setExecuted`). SC instructions defer `setExecuted()` to store writeback (LL/SC reservation check).
 
-**Reference:** [O3_Execution_Spec.md §3.3.2](O3_Execution_Spec.md) (fallback model), §4.1 (compatible categories), [LSQ_Block_Spec.md §3.9](LSQ_Block_Spec.md) (SC/AMO), [WriteBack_Block_Spec.md §3.5](WriteBack_Block_Spec.md) (SC result datapath).
+**Reference:** [O3_Execution_Spec.md §3.3.2](O3_Execution_Spec.md) (fallback model), §4.1 (compatible categories), [LSQv2_Block_Spec.md §6.3](LSQv2_Block_Spec.md) (LR/SC / AMO — AMO-DRAIN, ADR 0043 §10; replaces the v1 [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §3.9), [WriteBack_Block_Spec.md §3.5](WriteBack_Block_Spec.md) (SC result datapath).
 
 ---
 
@@ -326,18 +326,19 @@ Cycle N (tick):
 |-----------|-----------|
 | Dispatch (Phase 3) before Execute (Phase 4) | Newly dispatched instructions may be ready to issue; IQ ready queue populated before `scheduleReadyInsts()` |
 | Execute before Writeback (Phase 4) | Same-cycle writeback requires FUPool/LSQ completion to have reached WriteBack |
-| Writeback `wakeDependents` before `scheduleReadyInsts` | Woken dependents must be visible to IQ selector in the current cycle (when `IQ_WAKE_SELECT_CYCLES = 1`) |
+| Writeback `wakeDependents` before `scheduleReadyInsts` | Woken dependents must be visible to IQ selector in the next cycle (pipelined wakeup→select; `WAKE_LEAD = ISS_LAT + 1 = 3` — ADR §20 G-61) |
 
 **References:** [Dispatch_Block_Spec.md §4.2](Dispatch_Block_Spec.md), [IQ_Block_Spec.md §5.2](IQ_Block_Spec.md), [IEWControl_Block_Spec.md §4.3](IEWControl_Block_Spec.md).
 
 ### 5.3 Wakeup-Select Critical Path
 
-Tightest path in the O3 pipeline, controlled by `IQ_WAKE_SELECT_CYCLES`:
+Tightest path in the O3 pipeline. Wakeup→select→operand-read takes `WAKE_LEAD = ISS_LAT + 1 = 3` (signal-fire → operand-read; ADR §20 G-58 (ISS_LAT merge) as amended by §20 G-61). There is no same-cycle wakeup-select mode — `IQ_WAKE_SELECT_CYCLES` is removed from this spec (block_spec_cl only; block_spec_gem5 retains it untouched).
 
-| `IQ_WAKE_SELECT_CYCLES` | Path | Latency |
-|-------------------------|------|---------|
-| 1 (default, combined) | WriteBack `wakeDependents` → CAM → set ready bits → select → FU-alloc → issue | 1 cycle |
-| 2 (pipelined) | Wakeup (Cycle N) → Select (Cycle N+1) | 2 cycles (relaxes timing) |
+| Stage | Path | Latency |
+|-------|------|---------|
+| Wakeup → Select | WriteBack `wakeDependents` → pending → commit → select → FU-alloc → issue | 1 cycle (signal at N → select at N+1) |
+| Select → ReadOperand | `issue_req` → `iq_to_exec` register → ReadOperand | 1 cycle (issue at N+1 → operand read at N+2) |
+| **Total (signal-fire → operand-read)** | | **2 cycles = `ISS_LAT`** |
 
 **Reference:** [IQ_Block_Spec.md §5.1](IQ_Block_Spec.md).
 
@@ -361,7 +362,7 @@ Only IEW-level (cross-block) parameters are listed here. Each child and sibling 
 | `wbWidth` | — | Max instructions written back per cycle (WriteBack) |
 | `numThreads` | 1 | Hardware threads (≤ `MaxThreads`) |
 | `MaxThreads` | compile-time | Max hardware thread count |
-| `IQ_WAKE_SELECT_CYCLES` | 1 | Wakeup+select: 1 (combined) or 2 (pipelined) |
+| `ISS_LAT` | 2 | Wakeup-signal-fire → consumer-operand-read latency (merged; supersedes `IQ_WAKE_SELECT_CYCLES` — ADR §20 G-58 (ISS_LAT merge)). `WAKE_LEAD = ISS_LAT + 1 = 3` (the `+1` is the NACK-guard cycle — ADR §20 G-61, amending §20 G-58). Scope: block_spec_cl only; block_spec_gem5 retains `IQ_WAKE_SELECT_CYCLES` untouched |
 | `DCACHE_HIT_CYCLES` | — | D-cache load hit latency (LSQ) |
 | `RF_READ_LATENCY` | 0 | PhysRegFile read latency: 0 (combinational) or 1 (registered). When 1, `issueToExecuteDelay` should be ≥ 2 |
 | `issueToExecuteDelay` | 1 | Pipeline register delay Issue→Execute (`iq_to_exec`, ReadOperand) |
@@ -381,13 +382,13 @@ Only IEW-level (cross-block) parameters are listed here. Each child and sibling 
 ### Child specs (control plane)
 - [Dispatch_Block_Spec.md](Dispatch_Block_Spec.md) — rename→IQ/LSQ routing, skid buffer, dispatch FSM
 - [IQ_Block_Spec.md](IQ_Block_Spec.md) — issue scheduling, dependency graph, 5 clusters (ADR 0008)
-- [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) — memory dependence prediction (IQ grandchild)
+- ~~[MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md)~~ — memory dependence prediction (IQ grandchild) — eliminated per ADR 0020; StoreSet home: [LSQv2_StoreSetCL_SubBlock_Spec.md](LSQv2_StoreSetCL_SubBlock_Spec.md)
 - [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md) — squash, drain, retry, SC control, backward bus
 
 ### Sibling specs (datapath)
 - [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md) — Phase A operand read
 - [FUPool_Block_Spec.md](FUPool_Block_Spec.md) — Phase B compute (ADR 0006)
-- [LSQ_Block_Spec.md](LSQ_Block_Spec.md) — Phase B2 memory access
+- [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) — Phase B2 memory access (supersedes ~~[LSQ_Block_Spec.md](LSQ_Block_Spec.md)~~ — ADR 0043 LSQv2 cutover)
 - [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md) — Phase C writeback, in-flight tracking
 
 ### Sibling specs (shared)

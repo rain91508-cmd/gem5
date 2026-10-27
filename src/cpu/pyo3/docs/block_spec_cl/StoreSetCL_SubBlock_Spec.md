@@ -1,6 +1,8 @@
 # StoreSetCL — StoreSet Predictor Sub-Block Spec
 
-> **Parent spec:** [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (§1.11, §1.12, §1.13)
+> **SUPERSEDED (ADR 0043, LSQv2 cutover; was: the StoreSet predictor LSQ sub-block spec).** Replaced by [LSQv2_StoreSetCL_SubBlock_Spec.md](LSQv2_StoreSetCL_SubBlock_Spec.md) — LSQv2 Block §8's disposition row reads "`StoreSetCL_SubBlock_Spec.md` — **deleted** — replaced by LSQv2_StoreSetCL". This file is retained as historical record only — do not implement from it. Authority: [ADR 0043](../superpowers/o3_execute/adr/0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md).
+
+> **Parent spec:** [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (§1.11, §1.12, §1.13) — **superseded parent**; the live parent is [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md)
 > **ADRs:** [ADR 0020 — LSQ owns re-execution](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (NEW sub-block), [ADR 0017 — Direct LSQ→MDU StoreSet training](../changes/o3_execute/adr/0017-direct-lsq-mdu-store-set-training.md)
 > **CONTEXT.md:** [LSQ 4-component decomposition](../changes/o3_execute/CONTEXT.md), [Dependent-loads bit vector](../changes/o3_execute/CONTEXT.md), [LSQ-owns-re-execution](../changes/o3_execute/CONTEXT.md) (LSQ Round 8)
 > **Reference (predictor logic relocated from):** [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) §2.1–2.4, §3.1 (insertStore), §3.5 (issue), §3.6 (violation), §3.7 (squash) — the predictor logic is unchanged, just relocated from MDU to StoreSetCL

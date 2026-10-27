@@ -1,6 +1,8 @@
 # SQStoreCL — Store Queue + Forwarding CAM + Store Buffer Sub-Block Spec
 
-> **Parent spec:** [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (§2.2, §2.4, §3.4, §3.5)
+> **SUPERSEDED (ADR 0043, LSQv2 cutover; was: the SQ-side LSQ sub-block spec).** Split into the LSQv2 store-side set per [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §4/§8 ("split into VSQ / PSQ / StoreUnit"): [LSQv2_VirtualStoreQueue_SubBlock_Spec.md](LSQv2_VirtualStoreQueue_SubBlock_Spec.md) (VSQ), [LSQv2_PhysicalStoreQueue_SubBlock_Spec.md](LSQv2_PhysicalStoreQueue_SubBlock_Spec.md) (PSQ), [LSQv2_StoreUnit_SubBlock_Spec.md](LSQv2_StoreUnit_SubBlock_Spec.md). This file is retained as historical record only — do not implement from it. Authority: [ADR 0043](../superpowers/o3_execute/adr/0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md).
+
+> **Parent spec:** [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (§2.2, §2.4, §3.4, §3.5) — **superseded parent**; the live parent is [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md)
 > **CONTEXT.md:** [Physical-address dependency checking](../superpowers/o3_execute/CONTEXT.md)
 
 The SQStoreCL is a sub-block of the LSQ responsible for store queue management, store-to-load forwarding CAM, store buffer writeback, and SC/LR reservation handling. It owns SQ entries, the forwarding CAM (called by LQCoreCL), the two-stage store commit-writeback pipeline, and the violation trigger (calls LQCoreCL for address overlap check at store execute time).

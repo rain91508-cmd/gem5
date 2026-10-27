@@ -1,6 +1,8 @@
 # LQCoreCL — Load Queue + Violation Detector + Forwarding Trigger Sub-Block Spec
 
-> **Parent spec:** [LSQ\_Block\_Spec.md](LSQ_Block_Spec.md) (§2.1, §2.5, §3.3, §3.7)  
+> **SUPERSEDED (ADR 0043, LSQv2 cutover; was: the LQ-side LSQ sub-block spec).** Split into the LSQv2 load-side set per [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §4/§8 ("split into VLQ / RAW / LRQ / LoadUnit (+ LQSupport)"): [LSQv2_VirtualLoadQueue_SubBlock_Spec.md](LSQv2_VirtualLoadQueue_SubBlock_Spec.md) (VLQ), [LSQv2_LoadQueueRAW_SubBlock_Spec.md](LSQv2_LoadQueueRAW_SubBlock_Spec.md) (RAW), [LSQv2_LoadQueueReplay_SubBlock_Spec.md](LSQv2_LoadQueueReplay_SubBlock_Spec.md) (LRQ), [LSQv2_LoadUnit_SubBlock_Spec.md](LSQv2_LoadUnit_SubBlock_Spec.md) (+ [LSQv2_LQSupport_SubBlock_Spec.md](LSQv2_LQSupport_SubBlock_Spec.md)). This file is retained as historical record only — do not implement from it. Authority: [ADR 0043](../superpowers/o3_execute/adr/0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md).
+
+> **Parent spec:** [LSQ\_Block\_Spec.md](LSQ_Block_Spec.md) (§2.1, §2.5, §3.3, §3.7) — **superseded parent**; the live parent is [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md)  
 > **CONTEXT.md:** [Physical-address dependency checking](../superpowers/o3_execute/CONTEXT.md)
 
 The LQCoreCL is a sub-block of the LSQ responsible for load queue management, memory-ordering violation detection (called by SQStoreCL at store execute time), forwarding trigger (calls SQStoreCL for store-to-load forwarding), D-Cache response handling, and execute response to WriteBack. It owns LQ entries and the sticky violation state.
@@ -630,12 +632,14 @@ def up_once_dcache_resp_merge():
 
 > **ADR 0033 §12 (Q15/Q16), extended by the D4 fix (commit `c7b5e8759f`):** loads use two sequential **speculation stages** whose early-complete-ack timing is enforced by **shift registers** (latency-info pipelines), not a global cycle counter. The mechanism lives in ADR 0033 §12; this subsection documents its LQCore-facing surface. `cfg_L1_HIT_LAT` / `cfg_L2_HIT_LAT` are compile-time parameters (`lq_core_cl.py`).
 
-**Purpose:** a load fires `fu_early_complete` **before** its result is known (speculative wakeup), hiding the wakeup→ReadOperand latency. The shift register delays the fire by exactly `LAT - ISS_LAT` so the early-ack arrives at the consumer just as its ReadOperand phase begins.
+**Purpose:** a load fires `fu_early_complete` **before** its result is known (speculative wakeup), hiding the wakeup→ReadOperand latency. The shift register delays the fire by exactly `LAT - ISS_LAT`; the consumer's ReadOperand phase begins at `early + WAKE_LEAD = early + ISS_LAT + 1` (ADR §20 G-61, :367 form), one cycle past the predicted data arrival — the ruled `+1` cost on the early path. The shift depth `LAT − ISS_LAT` is unchanged by §20 G-61.
 
 **Two stages (ADR 0033 §12):**
 
 - **L1 speculation** — pushed at `T_issue` with `(cluster_id, iq_local_id, seqnum)`; fires early-ack at `T_issue + L1_LAT - ISS_LAT`. If the VA probe returns L1 miss, a NACK undoes the ack.
 - **L2 speculation** — entered only after L1 NACK. Pushed at `T_tlb` (when TLB returns PA and the L2 PA read is issued); fires early-ack at `T_tlb + L2_LAT - ISS_LAT`. Sound because `L2_LAT >= L1_LAT`.
+
+**Requirement (ADR §20 G-58, ISS_LAT merge, as amended by §20 G-61):** `ISS_LAT ∈ [1, 3]` (default 2; canonical `params.py` uses 1), `L1_HIT_LAT ∈ [1, 3]`, `L2_HIT_LAT ∈ [4, 20]` (canonical uses 10), with `L1_HIT_LAT ≥ ISS_LAT` (the shift depth `LAT − ISS_LAT` must stay ≥ 0) and `L2_HIT_LAT ≥ L1_HIT_LAT` (automatic within the ranges, since L2 min 4 > L1 max 3). `IQ_WAKE_SELECT_CYCLES` merged into `ISS_LAT`; `WAKE_LEAD = ISS_LAT + 1` (3 at the default, the `+1` being the NACK-guard cycle — ADR §20 G-61). `block_spec_gem5` keeps `IQ_WAKE_SELECT_CYCLES`, untouched.
 
 **Entry payload:** `(cluster_id, iq_local_id, seqnum)` — the seqnum field (D4 amendment) enables **seqnum-mismatch suppression** at pop: the IQ compares the popped `producer_seqnum` against the entry's `seqnum` and drops the early-complete on mismatch, so a stale slot (entry already completed/squashed) cannot wake dependents.
 

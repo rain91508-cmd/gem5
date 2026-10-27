@@ -90,6 +90,9 @@ Commit issues read/retire/clear as combinational operations; squash is a one-cyc
 |--------|-------|-------------|
 | `rob_read_head_req` | 1 | Read the head entry of `rob_read_head_thread` |
 | `rob_read_head_thread` | ThreadIdWidth | Thread for head read/free-entry query |
+| `rob_read_entry_req` | 1 | Read the entry at `rob_read_entry_rob_idx` — the **arbitrary-index (non-head) entry read, scoped to the squash-anchor use**: Commit's squash emission fetches the boundary entry's `vsq_snap`/`lq_snap` frontiers through it (`rob_entry(anchor)`, Commit §3.7 — ADR 0043 **§20 G-38**). Combinational (0-cycle), like the head read |
+| `rob_read_entry_thread` | ThreadIdWidth | Thread whose entry is targeted |
+| `rob_read_entry_rob_idx` | ROBIdxWidth | ROB slot to read — the squash boundary anchor (`ic_squash_rob_idx`, or `ic_mispredict_inst[0].ic_misp_rob_idx` on the mispredict path — Commit §3.7) |
 | `rob_retire_req` | 1 | Retire up to `rob_retire_count` head instructions |
 | `rob_retire_thread` | ThreadIdWidth | Thread to retire |
 | `rob_retire_count` | log2(commitWidth+1) | Maximum instructions Commit intends to retire this cycle |
@@ -107,6 +110,8 @@ Commit issues read/retire/clear as combinational operations; squash is a one-cyc
 
 **Squash-source agnostic.** All squash types (branch mispredict, memory violation, fault/trap, TC-write, `SquashAfter`) arrive via the same `rob_squash_req` interface. The ROB does not distinguish between squash sources — it only processes `rob_squash_seqnum` and `rob_squash_thread`. Commit drives the appropriate seqnum value depending on the source.
 
+**Why the anchor read is its own port (and not an existing one).** `rob_read_entry_*` exists for exactly one consumer: the §20 G-38 squash emission's read of `rob_entry(anchor).vsq_snap`/`.lq_snap` (Commit §3.7; the entry fields are §2.2's). It is **not** routed through the head read (that returns `head_ptr[tid]`'s entry, §3.2) or through `rob_find_*` (a seqnum CAM, §3.7): the boundary seqNum is a **diagnostic mirror** of the slot (Commit §1.1's `ic_squash_seqnum` row — it never decides the squash), and §20 G-38 anchors the range on the **slot**, so the frontier read is indexed by `rob_idx`, never by seqnum. No other Commit access needs an arbitrary-index read.
+
 ### 1.7 ROB → Commit: Response
 
 Head read and find responses are combinational. Retire and squash acknowledgements are asserted in the request cycle (squash completion is multi-cycle, see Section 3.5).
@@ -119,6 +124,8 @@ Head read and find responses are combinational. Retire and squash acknowledgemen
 | `rob_head_valid_per_thread[MaxThreads]` | MaxThreads | Per-thread head-exists signals |
 | `rob_head_ready_per_thread[MaxThreads]` | MaxThreads | Per-thread head-ready signals |
 | `rob_can_commit` | 1 | OR-reduction of `rob_head_ready_per_thread`; quick check for Commit |
+| `rob_entry_vsq_snap` | `VSQIdW` = `IdxW(VSQSize) + 2` | Response to `rob_read_entry_req` (§1.6): the read entry's `vsq_snap` (§2.2) — combinational (0-cycle); the VSQ-id range bound the squash emission drives out (Commit §3.7; ADR 0043 **§20 G-38**) |
+| `rob_entry_lq_snap` | `LQIdW` = `IdxW(VLQSize) + 2` | Response to `rob_read_entry_req` (§1.6): the read entry's `lq_snap` (§2.2) — combinational (0-cycle); the LQ-position range bound (§20 G-38; width per **§20 G-33**) |
 | `rob_retire_ack` | 1 | Retire request accepted |
 | `rob_retire_count_actual` | log2(commitWidth+1) | Number of instructions actually retired |
 | `rob_squash_done[MaxThreads]` | MaxThreads | Per-thread squash walk completed |
@@ -226,6 +233,10 @@ A single physical entry layout. Fields written by Rename are stable from allocat
 | `num_misc_dests` | log2(MaxMiscRegs+1) | Rename | Number of misc-destination registers |
 | `dest_misc_reg_idx[MaxMiscRegs]` | MiscRegIdxWidth | Rename | Misc-register destination indices |
 | `dest_misc_reg_val[MaxMiscRegs]` | DataWidth | WB | Misc-register destination values |
+| `vsq_snap` | `VSQIdW` = `IdxW(VSQSize) + 2` (VSQ-id age-key space) | Rename | Dispatch-time **VSQ allocation frontier** at this instruction's dispatch position, sampled **before the instruction's own SQ half reserves** — the per-instruction store of the quantity the execute ports carry per-uop as `sq_snap` (LSQv2 Block §0; ADR 0043 §20 G-38). Read off the boundary entry by the squash emission (note below) |
+| `lq_snap` | `LQIdW` = `IdxW(VLQSize) + 2` (LQ-position age-key space) | Rename | Dispatch-time **VLQ allocation frontier** at this instruction's dispatch position, sampled **before its LQ half reserves** — the load-side counterpart of `vsq_snap` (ADR 0043 §20 G-38). Same squash-emission read (note below) |
+
+> **`vsq_snap`/`lq_snap` — write edge and read edge (ADR 0043 §20 G-38).** The squash boundary is instruction-granular — a **ROB slot** — so these are **two per-entry fields, not a per-uop array** (§20 G-38 rejected the per-uop id array and the ~~`(rob_idx, uop_idx)`~~ pair; the family-wide fan-out contract is LSQParentCL §3.2, the emission Commit §2/§3.7). **Write edge:** both fields ride the `rob_insert_inst` payload (§1.1) and are latched at Rename→ROB insertion (§3.1's payload copy), from the dispatch router's **combinational `enq_alloc` returns** — the VSQ and VLQ both return combinationally (ADR 0024 D1), which is why the pre-own-reserve frontier is available on the allocation cycle (the sample is taken at the instruction's dispatch position, before its own SQ/LQ halves reserve — ADR 0043 §12 R1). **Read edge:** the squash emission reads them off the **boundary** entry — the ROB slot `ic_squash_rob_idx` names (`rob_entry(anchor).vsq_snap` / `.lq_snap`, Commit §3.7) — and drives them out alongside it; `ic_include_squash_inst` selects the range comparison **`≥` (boundary instruction dies) vs `>` (it survives)** (Commit §1.1/§3.7), and the VSQ/VLQ apply that range against their own indexed pointers — no CAM over `rob_idx`, no `uop_idx` anywhere. Like every Rename-written field the values are stable from allocation; the squash walk (§3.5) modifies only `is_squashed`/`can_commit`, so they survive to the emission.
 
 ### 2.3 SMT Sharing Policies
 

@@ -9,6 +9,8 @@
 
 > **DEPRECATED by ADR 0020 (2026-07-06):** The MemDepUnit is superseded by StoreSetCL (LSQ sub-block) for the StoreSet predictor (SSIT/LFST/storeList/clear-counter), and by the LSQ itself for per-instruction memory-dependency tracking. The per-instruction tracking layer (memDeps, dependInsts, instsToReplay, pendingWakeups, iq_wakeup, memDepHash, instList, regsReady, stallCounter, squashed) is ELIMINATED — the LQ/SQ entries own this state directly. The CalleeIfcCL methods (insert, insertNonSpec, insertBarrier, regsReady, nonSpecInstReady, issue, completeInst, reschedule, replay) are eliminated — the LSQ handles these directly. The CallerIfcCL outputs (iq_wakeup, mdu_squash_done, mdu_drain_done, mdu_insert_full) are eliminated. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md). This spec is retained for historical reference and for the StoreSet predictor algorithm documentation (§2.1-2.4, §3.1, §3.5, §3.6, §3.7) which is reused by StoreSetCL.
 
+> **SUPERSEDED (ADR 0043, LSQv2 cutover; was: the StoreSet predictor algorithm documentation home).** The predictor documentation retained above is continued by [LSQv2_StoreSetCL_SubBlock_Spec.md](LSQv2_StoreSetCL_SubBlock_Spec.md) — the StoreSet predictor's live home in the LSQv2 set (LSQv2 Block §4 row 15 / §8). The MDU block itself was already eliminated by ADR 0020; this file is historical record only. Authority: [ADR 0043](../superpowers/o3_execute/adr/0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md).
+
 ---
 
 ## 1. Interfaces and Signals

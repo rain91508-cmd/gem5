@@ -1,7 +1,7 @@
 # ReadOperand Block — Block Specification
 
 > **Parent spec:** [O3_Execution_Spec.md](O3_Execution_Spec.md)
-> **Sibling specs (datapath):** [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [LSQ_Block_Spec.md](LSQ_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md)
+> **Sibling specs (datapath):** [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md)
 > **Sibling specs (control plane):** [IEW_Block_Spec.md](IEW_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md)
 > **Sibling specs (shared):** [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
 > **Child specs:** none (leaf datapath block)
@@ -10,6 +10,12 @@
 > **gem5 reference:** `src/cpu/o3/iew.hh`, `src/cpu/o3/iew.cc` (Phase A logic extracted from `executeInsts()`, iew.cc:1265-1273)
 
 ReadOperand is the **Phase A owner** of the O3 execution datapath. It receives issued instructions from the IQ (registered through the `iq_to_exec` pipeline register), reads source operand values from the PhysRegFile, packages them into typed `Operands` dataclasses (see [O3_Execution_Spec.md](O3_Execution_Spec.md) §4.3), performs the pre-execution fault short-circuit and predicate-false `forwardOldRegs` handling that used to live in IEW `executeInsts()` (iew.cc:1265-1273), and hands the packaged operands off to the FUPool (Phase B) for compute and to the LSQ (Phase B2) for memory access. Per ADR 0006, FUPool owns Phase B; per ADR 0007, ReadOperand is a datapath sibling of FUPool/LSQ/WriteBack (a child of the O3 Execution block, **not** a child of IEW). ReadOperand owns Phase A only — it has no compute logic and no PhysRegFile write port. Per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md), the `iq_to_exec` and `fu_operand` bundles carry the **pyisa Instruction object reference** (not a `DynInst`); instruction metadata (`op_class`, `seqNum`, `tid`, `srcRegSpecs`, `destRegSpecs`, `csr_num`, ...) is read from the object by the consuming block. ReadOperand reads `inst.srcRegSpecs`/`inst.numSrcRegs` from the object to allocate PhysRegFile read ports, and reads CSR value(s) via a CSR read port (§1.7) for CSR/VSETVL/SYSTEM_PRIV categories so they can be packaged into the Operands dataclass and passed to `compute()`.
+
+---
+
+## 0. Variant
+
+Variant: LSQv2 variant declared at Block §0 (Variant statement); this file's §0/§§ structure and §9.2 follow that declaration.
 
 ---
 
@@ -71,7 +77,7 @@ ReadOperand is the **producer** of the Phase B compute request; FUPool is the **
 
 ### 1.4 ReadOperand → LSQ: `lsq_execute_req` (Combinational, Execute cycle)
 
-For memory instructions (loads, stores, atomics, SC), ReadOperand drives the LSQ execute request to enter Phase B2. The LSQ owns Phase B2 (D-Cache access); ReadOperand hands off the **pyisa Instruction object reference** + base/store-data operand values and the LSQ performs the access. Per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md), the LSQ reads `inst.seqNum`/`inst.pc`/`inst.IsLoad`/`inst.IsStore`/`inst.IsAtomic`/`inst.IsStoreConditional`/`inst.srcRegSpecs`/`inst.destRegSpecs`/etc. directly from the object reference — no `seqNum`/`tid`/`op_class`/`category`/`flags` Bits wires on `lsq_execute_req`. Authoritative LSQ-side timing is [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §4.1.
+For memory instructions (loads, stores, atomics, SC), ReadOperand drives the LSQ execute request to enter Phase B2. The LSQ owns Phase B2 (D-Cache access); ReadOperand hands off the **pyisa Instruction object reference** + base/store-data operand values and the LSQ performs the access. Per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md), the LSQ reads `inst.seqNum`/`inst.pc`/`inst.IsLoad`/`inst.IsStore`/`inst.IsAtomic`/`inst.IsStoreConditional`/`inst.srcRegSpecs`/`inst.destRegSpecs`/etc. directly from the object reference — no `seqNum`/`tid`/`op_class`/`category`/`flags` Bits wires on `lsq_execute_req`. Authoritative LSQ-side timing is [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §3.1 and the sub-block §4s (v1 §4.1 folded there at the cutover, ADR 0043).
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
@@ -80,6 +86,31 @@ For memory instructions (loads, stores, atomics, SC), ReadOperand drives the LSQ
 | `lsq_execute_inst[MaxWidth]` | InstRefWidth each | RO → LSQ | **pyisa Instruction object reference** (pyisa ADR 0002). Same object reference that arrived on `fromIQ_inst[]` (§1.1), forwarded unchanged. LSQ reads `inst.seqNum`/`inst.pc`/`inst.IsLoad`/`inst.IsStore`/`inst.IsAtomic`/`inst.IsStoreConditional`/`inst.srcRegSpecs`/`inst.destRegSpecs`/etc. directly from the object. NOT a `DynInst` |
 | `lsq_execute_base_data[MaxWidth]` | MaxDataWidth | RO → LSQ | Base-address source operand value (read from PhysRegFile in Phase A) — LSQ computes effective address in Phase B |
 | `lsq_execute_store_data[MaxWidth]` | MaxDataWidth | RO → LSQ | Store data operand value (read from PhysRegFile in Phase A); valid only for stores/AMOs |
+
+**The vector operand set — the gather/scatter enabler (ADR 0043 §1 "Operand delivery (the B-6 fix, cflow form)", §20 G-7).** The scalar rows above carry one base value and one store-data value; a vector memory op needs five, because a `STRIDED` stride, an `INDEXED` gather/scatter index, and the load-side mask and merge template are all register values the LSQ is forbidden to fetch for itself (Q-2/B-6: VectorLSQ/LoadUnit/StoreUnit never read a register and never use a dispatch-time register value for addressing). ADR 0043 §1 therefore routes all five through **this Phase A read** and onto the vector execute ports, symmetric with the frozen vector `execute_store_data` producer — ADR §1 calls that delivery path the gather/scatter enabler, and without it no `INDEXED` address can be formed anywhere downstream. The ruled payload shapes (Block §3.5(a) E4a — the same field spellings LoadUnit §1.1, StoreUnit §1.1, VectorLSQ §1.1 and the parent's W2 carry):
+
+```
+execute_vec_load (tid, rob_idx, uop_idx, base_vaddr, stride, idx_operand[≤VLEN],
+                   vma_mask[VLEN], old_vd[VLEN], mb_index, lq_idx,
+                   vecMode, eew, nf, vl, vstart, nsLsElem, field_idx, chunk_idx, cluster_id, iq_local_id)
+
+execute_vec_store(tid, rob_idx, uop_idx, base_vaddr, stride, idx_operand[≤VLEN],
+                  vma_mask[VLEN], vecMode, eew, nf, vl, vstart, nsLsElem, field_idx, chunk_idx, cluster_id, iq_local_id)
+```
+
+ReadOperand produces the **operand half** of those two payloads — the five fields in the table below. The fields riding beside them are **not** register reads and are not ReadOperand's to produce: `uop_idx` (M18), `mb_index`/`lq_idx` (the ADR §16 `g-L15` dispatch-latched echoes) and the uop-SHAPE group `(vecMode, eew, nf, vl, vstart, nsLsElem, field_idx, chunk_idx)` (ADR §20 M4 — `field_idx` = SEGMENT's per-uop field-group ordinal, `chunk_idx` = the chunking modes' per-uop chunk ordinal, carried so a field group/chunk of the vector operand is addressable at the port) are dispatch-latched echoes of the uop's own `VecLSQUop` and of the parent's Q-5′ pending-table record — the shape is explicitly **not** a register value, which is precisely why Q-2 places it on the port and not in a register read (Block §3.5(a); LSQParentCL §1.2b W2). **`cluster_id`/`iq_local_id` — the IQ-entry addressing pair (Block §3.5(d)) — ride both payloads the same way: neither is a register read, and neither is ReadOperand's to produce.**
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `base_vaddr` | `MaxDataWidth` | RO → LSQ | **Base virtual-address operand** for `UNIT_STRIDE`/`STRIDED`/`INDEXED` addressing — a register value read in Phase A on §1.2's `rf_read` ports, the vector twin of `lsq_execute_base_data` above. Carried on **both** `execute_vec_load` and `execute_vec_store` |
+| `stride` | `MaxDataWidth` | RO → LSQ | **Signed byte stride** for `STRIDED` (negative strides are legal — VectorLSQ §3.4's `STRIDED` row computes `base + e × stride`). Read in Phase A; carried on both vector ports. The field rides the payload for every vector memory op; only `STRIDED` consumes it (ADR 0043 §1) |
+| `idx_operand` | `≤ VLEN` | RO → LSQ | **Index operand for `INDEXED` — the gather/scatter address source, one register slice**, ≤ `VLEN` bits (ADR 0043 §1). Returned on the wide PhysRegFile read of [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md) §1/§7 — the `Vec` class returns `MaxDataWidth` in a single combinational `readReg` call. Carried on both vector ports |
+| `vma_mask` | `VLEN` | RO → LSQ | **Per-element active mask** for this uop's `VLEN`-wide register slice. **Unmasked encoding (ADR 0043 §20; MergeBuffer §1.1/§2): an instruction carrying no mask (`vm = 1`) presents `vma_mask = all-ones`** — a producer contract on this read / the `execute_vec_load` port side, never an inference a consumer may draw, because `mask[e] = 1 ∀e` is what keeps the participation test `[vstart, min(vl, vl_eff)) ∩ mask ∩ [uop_idx·(VLEN/EEW), (uop_idx+1)·(VLEN/EEW))` (LoadUnit §3.1a #1 — the uop element-range term is part of it) from evaluating empty on the highest-frequency path. The same value supplies the `vma_mask` argument of `vec_exec_context(tid, mb_index, vma_mask, old_vd)`, which the parent fires on the `execute_vec_load` edge (W2a; Block §3.6) — one Phase A read, two consumers, no dispatch copy |
+| `old_vd` | `VLEN` | RO → LSQ | **Pre-write value of the uop's destination vector register `dest_vec_reg`** — the template the MergeBuffer assembles against (`vma`/`vta`/`< vstart`, MergeBuffer §3.2 #2) and the value a zero-participation completion re-commits (ADR 0043 §15 R2). A register value read here at Phase A, **never** a dispatch payload (Q-2: a dispatch-time register value is unreadable). Carried on **`execute_vec_load` only** — the store port carries no `old_vd` (Block §3.5(a)). **On trap-resume this read carries the COMMITTED pre-trap partial result (the faulting instruction's destination commits at trap entry — Commit §3.6, §20 G-49's carrier), so the below-vstart initialization reproduces the preserved elements exactly (ADR §20 G-49 — MergeBuffer §3.1 #2/§3.5, LoadUnit §3.1a #4).** |
+
+**Which register-file ports, and in which phase.** All five are read on **§1.2's `rf_read` ports** — `rf_read_req_valid`/`rf_read_phys_reg`/`rf_read_reg_class` out, `rf_read_data` in, `PhysRegFile.readReg` as a combinational `CalleeIfcCL` — driven in the **Execute cycle**, i.e. inside Phase A, and packaged with the scalar sources before the §3.5 handoff. There is no second read interface and no CSR-port read (§1.7 serves the CSR/VSETVL/SYSTEM_PRIV categories only): a vector memory op's operand set exists exactly once in the design, produced by this read, and no LSQ block may re-read a register to recover it. `RF_READ_LATENCY` (§4.2) applies to these five exactly as it does to the scalar sources — 0 = same Execute cycle, 1 = Execute+1. Sources are named by `inst.srcRegSpecs[]`/`inst.numSrcRegs` read off the pyisa Instruction object; `old_vd`'s source is the destination's renamed physical register `dest_vec_reg`, read for its **pre-write** value, which is why it is listed separately from the object's source list rather than folded into it.
+
+**Replay does not re-enter this read (ADR 0043 §1).** A **live-entry LRQ replay** (cause-driven re-issue) re-translates and re-queries from its LRQ entry's stored resolved address — line + `bank_map` — and the operand group is **never re-read**. Only a **nuke** (RAW violation or RAR `flushAfter`), which is squash + refetch, brings a fresh dynamic instance back through Phase A to read the operand set again (LoadUnit §1.1/§3.1a #1; Block §3.5(a)).
 
 > Atomics and store-conditionals route through the LSQ (Phase B2), not the synchronous FUPool Phase B path — matching the gem5 C++ model where atomics complete via async LSQ writeback like loads (`iew.cc:1197-1209`, round-2 resolution C2). ReadOperand drives `lsq_execute_req` for these categories and does **not** assert `fu_operand_valid` for them.
 
@@ -269,7 +300,7 @@ phaseA_read():
 
 > Incompatible categories (CSR, SYSTEM_*, LSU_ATOMIC, LSU_LR_SC, ZCMP_*, PSEUDO_OP, SYSTEM_VSETVL, VEC_* — see [O3_Execution_Spec.md](O3_Execution_Spec.md) §4.2) now flow through the **same phased path** per ADR 0012. All FU operations use pure `compute(operands)` — there is no `monolithic` flag and no `inst.execute(xc)` fallback on the `fu_operand` interface. ReadOperand reads their operands (+ CSR value(s) for CSR/VSETVL/SYSTEM_PRIV via the CSR read port, §1.7), packages them into the appropriate typed dataclass, and hands them to FUPool which dispatches to `compute()` for all categories. Per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md), `compute()` produces only source-operand-dependent values: CSR write results (`new_csr_val`) are returned in the Result dataclass (WriteBack writes them at Phase C); memory side effects (AMO, LR/SC) are handled by the LSQ (Phase B2); operand-dependent faults (illegal SRET from U-mode, misaligned EA, div-by-zero) are detected by `compute()` returning `fault_detect`/`fault_type`, while unconditional traps (ECALL/MRET/SRET/WFI) come from `op_class` read by Commit from the object (pyisa ADR 0002 refines ADR 0012).
 
-> **Readiness invariant (M2):** the IQ guarantees `src_ready[s] == 1` for all `s` of every issued instruction (IQ §3.4 Select pre-condition). ReadOperand does **not** check `readySrcIdx[]` and unconditionally reads all `MaxSrcRegs` source operands for every issued slot. `readySrcIdx[]` is therefore not carried in the `fromIQ_inst[]` payload. If a mis-speculated issue occurs (e.g., a wakeup race), ReadOperand reads whatever value is in PhysRegFile — the result is later squashed via §3.6.
+> **Readiness invariant (M2):** the IQ guarantees `src_ready[s] == 1` for all `s` of every issued instruction (IQ §3.4 Select pre-condition). ReadOperand does **not** check `readySrcIdx[]` and unconditionally reads all `MaxSrcRegs` source operands for every issued slot. `readySrcIdx[]` is therefore not carried in the `fromIQ_inst[]` payload. If a mis-speculated issue occurs (e.g., a wakeup race), ReadOperand reads whatever value is in PhysRegFile — the result is later squashed via §3.6. **NACK gate (ADR §20 G-61):** a NACK arriving in the read cycle suppresses the read — the IQ drops the NACKed consumer at ReadOperand (IQ §6.1a); such a consumer never reaches this block's unconditional read.
 
 ### 3.2 Pre-Execution Fault Short-Circuit (fault → skip FUPool → forward to WriteBack)
 
@@ -318,7 +349,7 @@ predicate_false_handling(slot):
     return False
 ```
 
-> **`forwardOldRegs` is unconditional for predicate-false instructions** — it applies to both memory and non-memory instructions (the round-2 resolution C6 scoped the *unconditional* `forwardOldRegs` bug to the non-memory path in the old IEW spec; in ReadOperand the predicate-false check is the sole gate, and it correctly applies to all instruction types since a predicate-false memory op also produces no useful D-cache write). For non-conditional stores/atomics with a false predicate, the short-circuit matches the gem5 "store early completion on fault/false-predicate" path (iew.cc:1242-1251): they are marked complete and sent to WriteBack immediately, bypassing the store writeback path. **Exception:** store-conditionals defer `setExecuted()` to store writeback (see [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §3.9) — a predicate-false SC still short-circuits (it cannot succeed without a reservation), but a predicate-true SC proceeds to the LSQ.
+> **`forwardOldRegs` is unconditional for predicate-false instructions** — it applies to both memory and non-memory instructions (the round-2 resolution C6 scoped the *unconditional* `forwardOldRegs` bug to the non-memory path in the old IEW spec; in ReadOperand the predicate-false check is the sole gate, and it correctly applies to all instruction types since a predicate-false memory op also produces no useful D-cache write). For non-conditional stores/atomics with a false predicate, the short-circuit matches the gem5 "store early completion on fault/false-predicate" path (iew.cc:1242-1251): they are marked complete and sent to WriteBack immediately, bypassing the store writeback path. **Exception:** store-conditionals defer `setExecuted()` to store writeback (see [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §6.3 — AMO-DRAIN; v1 §3.9 retired at the cutover) — a predicate-false SC still short-circuits (it cannot succeed without a reservation), but a predicate-true SC proceeds to the LSQ.
 
 ### 3.4 FUPool Handoff (Drive fu_operand: object reference + source_operands + csr_val + squashed flag)
 
@@ -389,7 +420,39 @@ lsq_handoff(slot):
     ro_inst_issued_short_circuit[slot]  = 0   # WB waits for ro_inst_executed from LSQ
 ```
 
-> Atomics and store-conditionals route through the LSQ, not the synchronous FUPool Phase B path (round-2 resolution C2). The LSQ performs the effective-address computation (Phase B for memory ops is EA calc, which the LSQ owns) and the D-Cache access (Phase B2). Authoritative timing is [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §4.1: forwarded load = `DTLB_HIT_CYCLES` (combinational; `FORWARDING_LATENCY` deleted -- LSQ spec §4.5); D-Cache load = `DTLB_HIT_CYCLES + DCACHE_HIT_CYCLES` (hit) or variable (miss); store/AMO execute = same cycle (combinational); AMO old-value = async; SC failure = 1-cycle `WritebackEvent`.
+**Vector memory ops — the Phase A read behind the vector execute ports (ADR 0043 §1 B-6/Q39; §20 G-7).** A `VEC_*` load/store passes the same §3.2 / §3.3 / §3.7 gates as a scalar one; what differs is the payload. ReadOperand reads the five operands of §1.4's vector table **in this same Execute cycle** and presents them as the operand half of the vector execute ports (Block §3.5(a) E4a) — the vector members of this same Phase B2 handoff. ReadOperand computes no flow, forms no cflow, and reads no register on the LSQ's behalf: VectorLSQ/LoadUnit/StoreUnit never read a register and never use a dispatch-time register value for addressing (Q-2). The identity and shape fields that ride beside the operand half on the port (`uop_idx`, `mb_index`, `lq_idx`, and `(vecMode, eew, nf, vl, vstart, nsLsElem, field_idx, chunk_idx)`) are dispatch-latched on the LSQ's issue-router edge (LSQParentCL §1.2b W2) — they are not register reads, and ReadOperand produces none of them.
+
+**Pseudo-code (combinational `@update_once`, Execute cycle):**
+```
+lsq_handoff_vector(slot):
+    inst = operand_buf_inst[slot]   # pyisa Instruction object reference (pyisa ADR 0002)
+    # Gate: the same three Phase A gates as the scalar path (§3.2 / §3.3 / §3.7).
+    if pre_exec_fault_short_circuit(slot):    return
+    if predicate_false_handling(slot):        return
+    if not is_memref[slot]:                   return
+
+    # Phase A read of THIS cycle (§1.2 rf_read ports; §1.4's vector table) yields
+    #   base_vaddr, stride, idx_operand[≤VLEN], vma_mask[VLEN], old_vd[VLEN]
+    # and those five values are the operand half of the vector execute ports:
+    #   execute_vec_load  <- base_vaddr, stride, idx_operand, vma_mask, old_vd
+    #   execute_vec_store <- base_vaddr, stride, idx_operand, vma_mask
+    #   (Block §3.5(a) E4a — the field spellings the consumers carry)
+    lsq_execute_req_valid[slot]  = 1
+    lsq_execute_is_load[slot]    = inst.IsLoad       # read from object
+    lsq_execute_inst[slot]       = inst              # object reference (pyisa ADR 0002)
+    # The scalar members lsq_execute_base_data / lsq_execute_store_data declared in
+    # §1.4 belong to the scalar path; a vector memory op's base / stride / index /
+    # mask / old_vd travel on the vector half declared in §1.4.
+
+    # Signal WriteBack: in-flight, awaiting LSQ completion (as in §3.5 above).
+    ro_inst_issued_valid[slot]          = 1
+    ro_inst_issued_seqnum[slot]         = inst.seqNum            # read from object
+    ro_inst_issued_short_circuit[slot]  = 0   # WB waits for ro_inst_executed from LSQ
+```
+
+> **What the LSQ may assume of this read (the contract).** The five values are present and valid at the Execute cycle for every vector memory op that passes the §3.2/§3.3/§3.7 gates. `stride` is the signed byte stride; `idx_operand` is one register slice ≤ `VLEN` bits; `old_vd` is the pre-write `dest_vec_reg` value; and `vma_mask` is **all-ones when the instruction carries no mask** (`vm = 1` — the ruled encoding, §1.4). Nothing downstream may substitute a dispatch-time value for any of them, and no downstream block may read a register to recover them (Q-2/B-6). The operand group reaches this point **once per dynamic instance**: a live-entry LRQ replay never re-reads it, a nuke brings a fresh instance back through Phase A (§1.4's replay note).
+
+> Atomics and store-conditionals route through the LSQ, not the synchronous FUPool Phase B path (round-2 resolution C2). The LSQ performs the effective-address computation (Phase B for memory ops is EA calc, which the LSQ owns) and the D-Cache access (Phase B2). Authoritative timing is [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §3.1 and the sub-block §4s (ADR 0043 cutover): forwarded load = `DTLB_HIT_CYCLES` (combinational; `FORWARDING_LATENCY` deleted -- LSQ spec §4.5); D-Cache load = `DTLB_HIT_CYCLES + DCACHE_HIT_CYCLES` (hit) or variable (miss); store/AMO execute = same cycle (combinational); AMO old-value = async; SC failure = 1-cycle `WritebackEvent`.
 
 > **M4 — faulted-mem operand data is don't-care.** For memory instructions carrying a pre-execution fault, `lsq_execute_base_data`/`lsq_execute_store_data` are **don't-care**: the LSQ detects the fault inside `executeLoad`/`executeStore` (gem5 `iew.cc:1213, 1229`) before using the operands to compute an effective address. ReadOperand still drives the operands (the read happened in Phase A regardless of fault), but their values are ignored by the LSQ for faulted instructions.
 
@@ -535,6 +598,9 @@ Cycle N (tick) — Execute-cycle path (C1 fix, ADR 0011):
     - if inst.category in CsrReadCategories: csr_read_* driven from inst.csr_num (§1.7)
     - rf_read_data[] + csr_read_* available same cycle (RF_READ_LATENCY = 0) or next cycle (1)
     - package_operands(inst, rf_read_data, csr_val)                     [§3.1]
+    - vector memory ops: base_vaddr / stride / idx_operand / vma_mask / old_vd
+      come from this same Phase A pass and leave on the vector half of the LSQ
+      handoff (§3.5 — the operand half of execute_vec_load / execute_vec_store)
     - §3.2 pre-exec fault check -> §3.3 predicate check -> §3.7 NoNeedFU short-circuit
     - §3.4 FUPool handoff (fu_operand_*) OR
       §3.5 LSQ handoff (lsq_execute_req_*) OR
@@ -716,6 +782,7 @@ ReadOperand §3.6 on_squash
 | `MaxSrcRegs` | compile-time (3–4, ISA-dependent) | Max source registers per instruction — sizes `rf_read_req_*` and `fu_operand_data[MaxSrcRegs]` arrays. ReadOperand iterates `s < inst.numSrcRegs` (read from the object) to drive the actual read requests (pyisa ADR 0002) |
 | `MaxDestRegs` | compile-time (2–4, ISA-dependent) | Max destination registers per instruction — bounds the `fu_complete_result_data[MaxDestRegs]` array on FUPool→WriteBack (ADR 0006 D6). NOT carried on `fu_operand` per pyisa ADR 0002 — FUPool/WriteBack read `inst.destRegSpecs`/`inst.numDestRegs` from the object reference |
 | `MaxDataWidth` | compile-time | Max operand data bus width across all register classes (Int/Float/Vec/CC/VecElem/VecPred/Mat). Sizes `rf_read_data`, `fu_operand_data`, `lsq_execute_base_data`, `lsq_execute_store_data` (M5). See [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md) §7 — scalar classes use only the low `DataWidth[class]` bits |
+| `VLEN` | — (ISA/config vector register width, LSQv2 Block §2) | Vector register width in **bits**. Sizes the vector operand half of the LSQ handoff (§1.4, §3.5): `idx_operand` is one register slice ≤ `VLEN` bits, and `vma_mask` and `old_vd` are `VLEN` bits each. ReadOperand's `Vec`-class operand staging must cover it — PhysRegFile §1/§7 return the `Vec` class on the `MaxDataWidth` bus in one combinational `readReg` call, so the `MaxDataWidth` row above is the bus these three ride |
 | `MaxThreads` | compile-time | Max hardware thread count — sizes `ic_squash_valid[MaxThreads]`. `tid` is NOT carried as a Bits wire on `fu_operand` (read from `inst.tid` by FUPool per pyisa ADR 0002) |
 | `InstRefWidth` | compile-time (CL: pointer-width; RTL: micro-op bundle width) | Width of the pyisa Instruction object reference (pyisa ADR 0002). In CL simulation, a Python reference (pointer-width); in RTL, the decoded micro-op bit bundle. Sizes `fromIQ_inst[]`, `fu_operand_inst[]`, `lsq_execute_inst[]`, `operand_buf_inst[]` |
 | `CsrDataWidth` | compile-time (XLEN, e.g., 64) | Width of a CSR value. Sizes `fu_operand_csr_val[]`, `csr_read_data[]` (§1.7) |

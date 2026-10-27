@@ -7,3 +7,6 @@
 [submodule "src/cpu/pyo3/riscv-isa-sim"]
 	path = src/cpu/pyo3/riscv-isa-sim
 	url = git@github.com:rain91508-cmd/riscv-isa-sim.git
+[submodule ".trae/skills/asd-ste100"]
+	path = .trae/skills/asd-ste100
+	url = git@github.com:danyuchn/asd-ste100-skill.git

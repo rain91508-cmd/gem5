@@ -588,210 +588,289 @@ _Avoid_: "same-cycle order by seqnum", "slot defaults to 0", "slot key needs a w
 
 ### LSQv2 gather/scatter: cflow & PSQ re-architecture (2026-10-04 grill session)
 
-**Cflow (coalesced flow)**:
-A Vector-STA output unit: ALL active element bytes of one vector-store uop that fall into ONE 64B cache line, up to one byte per dcache bank per beat. Banks = VLENB always (16/32/64 banks at VLEN=128/256/512); a PSQ entry's data buffer is VLEN-sized, buffer byte n is hard-aligned to dcache bank n; per-byte bankaddr (log2(64/VLENB) = 2/1/0 bits) = which of the bank's line-positions the byte occupies (line offset = n + VLENB·bankaddr[n]). One dcache beat per cflow. A bank conflict within a line (two active bytes, same bank, different bankaddr) SPLITS into a new cflow — so cflows-per-(uop,line) = max bank multiplicity, and worst-case cflows per uop = the uop's flow count (the dispatch worst-case reservation stays a true upper bound). Cflow count is known only at Vector-STA time (addresses are runtime data), and cflow_count ≤ issued flows (≤ numLsElem).
-_Avoid_: merging cflows by address contiguity (coalescing is by line membership, not adjacency); treating a cflow as one 16B access at VLEN>128 (banks scale with VLEN).
+**Cflow (coalesced flow)** → StoreUnit §3.1a; LoadUnit §3.1a.
 
-**PSQ free-list + dispatch worst-case reservation + STA-time release**:
-The PSQ is free-list-managed: at dispatch a vector store uop reserves its worst-case flow entries (numLsElem) by decrementing a free counter; Vector-STA computes the cflows and releases the over-reservation (increment) once cflow_count is known. Actual PSQ entries are allocated from the free list at STA time, one per cflow. The free counter's initial value = PSQ entries + PSQ ORB entries (see PSQ ORB).
-_Avoid_: allocating PSQ entries at dispatch (reservation is a counter, allocation is at STA); assuming the reservation upper bound is tight (it is numLsElem, released down to cflow count at STA).
+**PSQ free-list + dispatch worst-case reservation + STA-time release** → PSQ §3.0.
+~~numLsElem~~
 
-**PSQ ORB (over-reserve buffer)**:
-A FIFO staging buffer that absorbs the dispatch-time over-reservation so PSQ occupancy stays high. The PSQ free counter is initialized to PSQSize + ORBSize. Entries in the ORB do not participate in forwarding or address translation; they exist so the worst-case reservation can be admitted at dispatch without holding real PSQ entries idle.
-_Avoid_: ORB entries as forwarding candidates; ORB as a second store queue.
+**PSQ ORB (over-reserve buffer)** → PSQ §3.6.
 
-**Vector-uop age via VSQ id + pre-computed age matrix**:
-When the PSQ is allocated dynamically (free-list), physical slot order is not program order, so store-to-load forwarding youngest-match selection uses a pre-computed age matrix over VSQ ids; each PSQ entry carries its VSQ id. PSQ entries of the same VSQ entry are linked (per-VSQ linked list); the VSQ entry holds the PSQ id of its link head, usable for events (e.g. whole-uop PSQ release).
-_Avoid_: physical-slot-order age (wrong under free-list allocation); seqnum age (banned in functional code).
+**Vector-uop age via VSQ id + pre-computed age matrix** → VSQ §3.4.
 
-**Uniform line+bitmap forwarding key (cflow-era PSQ)**:
-Every PSQ entry — scalar or cflow — presents one uniform forwarding key: {line PA (64B), 64-bit byte-present bitmap}. A cflow's per-bank map expands combinationally to its line bitmap; a scalar store's byte mask is already one. Coverage = requested-byte-set ⊆ entry bitmap (single entry, no merge across entries); youngest match via VSQ-id age. RAW queries run at line granularity — one RAW payload slot per cflow (conservative false positives accepted, XS §7.3 parity), which also collapses the per-fragment RAW slots of F-59/F-60.
-_Avoid_: two match rules in one CAM (scalar vs cflow); per-byte comparison against the bank map directly.
+**Uniform line+bitmap forwarding key (cflow-era PSQ)** → PSQ §3.3.
 
-**Intra-uop match guard (uniform, three sites)**:
-Cflow-vs-cflow matching (forwarding CAM, RAW violation query, RAW registration eligibility) requires line match AND bitmap overlap AND DIFFERENT VSQ uop — same-uop cflow pairs never match. One rule that replaces three mechanisms: v1's AMO self-skip (the LQ half never forwards from its own SQ half — same VSQ id), Analyzer A's HD-2, and the forwarding half of Analyzer C's C-1. NOT a load self-skip: two uops of one instruction are different VSQ entries, so cross-uop ordering within an instruction stays enforced (vs2's load can genuinely depend on vs0's store bytes).
-_Avoid_: applying the guard only at the forward CAM (leaves the C-1 RAW self-hit hazard open).
+**Intra-uop match guard (uniform, three sites)** → PSQ §3.3; RAW §3.3.
 
-**Cflow drain order (VSQ-ordered, K beats)**:
-Cflow entries drain in VSQ program order; within one VSQ entry, up to K beats (K = DcacheWritePorts) may be in flight simultaneously. A VSQ entry retires/frees only when its whole cflow link list is drained and freed. storesInFlight counts allocated cflow entries, not reserved credits. I4 holds at uop granularity: "no store leaves the LSQ before its VSQ entry is non-speculative at the ROB head".
-_Avoid_: strict global FIFO drain of cflows (serializes every multi-line scatter).
+**Cflow drain order (VSQ-ordered, K beats)** → PSQ §3.5.
+~~retires/frees~~
 
-**ORB as physical parking with not-yet-issued visibility**:
-The ORB physically parks post-STA cflow entries that found no real PSQ slot (they carry data+line, already translated), holding them until promotion into drain-freed slots; an entry is forwardable only in the real PSQ. Only PSQ-resident stores are visible: ORB entries are treated as NOT YET ISSUED for visibility — the address-ready frontier does not advance past a VSQ entry while any of its cflows is ORB-resident, so younger loads RAW-register and are caught by the promotion-time RAW query. Parking in the ORB (rather than holding the STA pipeline) also releases the IQ entry — the IQ is as precious as the PSQ.
-_Avoid_: making ORB entries forward-CAM candidates; advancing st_addr_ready_ptr past a VSQ entry with ORB-resident cflows.
+**ORB as physical parking with not-yet-issued visibility** → PSQ §3.6; PSQ §3.8.
 
-**NSQ is vector-only (scalar stalls dispatch)**:
-Only vector store STA/STD uops park in the NSQ; scalar stores that fail the 1-credit reservation stall their (scalar, separate) IQ's dispatch path instead — scalar and vector use different IQs, so the two conditions need not share a mechanism. A VLD-side NSQ is anticipated symmetrically (gating resource to be ruled). Dispatch promotion from NSQ is in VSQ order when the free counter covers the head uop's worst case.
-_Avoid_: parking scalar stores in the vector NSQ; per-uop out-of-order NSQ promotion.
+**NSQ is vector-only (scalar stalls dispatch)** → Parent §3.6.
+~~scalar stores need 1 credit~~
+**SUPERSEDED (ADR §15 R4):**
 
-**PSQ-ORB full bidirectional swap (frontier carries all)**:
-The ORB is a smart extension of the PSQ, not a mere parking lot: ORB is free-list + linked-list managed per-thread with age order (insertion maintains order); entries lacking address or data PREFER to stay in ORB; ORB selects the oldest-best entry into PSQ; a new issue from ORB may replace the youngest PSQ entry into ORB (PSQ maintains a youngest-PSQ record); moves between ORB and PSQ keep the PSQ in best use. FULL bidirectional swap is allowed, INCLUDING evicting addr-ready entries — with the visibility frontier as the SOLE correctness pillar: the frontier never passes any VSQ entry that has any cflow outside the real PSQ (addr-ready or not); a younger load may not complete until every older VSQ entry is PSQ-visible or drained, woken on promote-or-drain. Same-cycle guard: a swap STALLS if the target entry is currently undergoing a forward (a forward query reading it this cycle). A cflow's RAW query fires at PSQ promotion (= visibility), not at STA compute — for straight-to-PSQ entries these coincide.
-_Avoid_: assuming the addr-ready frontier alone suffices under eviction (only the visibility frontier covers evicted-addr-ready entries); evicting an entry mid-forward.
+**PSQ-ORB full bidirectional swap (frontier carries all)** → PSQ §3.6.
 
-**D-1 ruling (vector uop → ROB identity)**:
-Direction chosen 2026-10-04: D-1=B — one ROB entry per vector INSTRUCTION (XS model), with a partial-commit companion rule. Ruled 2026-10-04 (Spike-grounded, see ADR 0043): D-1=B is kept — one ROB entry per vector INSTRUCTION — with three companion rules: R1 head-early per-uop drain (at the ROB head, each EXECUTED uop's VSQ entry retires and its cflows drain immediately in uop order, freeing PSQ credits — this feeds NSQ/ORB and closes the B-3 deadlock without the 8x ROB cost); R2 drain-then-trap (a later uop's fault waits until every older sibling uop's cflows have drained, then traps with vstart = uop_idx*(VLEN/EEW)+elem — byte-exact Spike parity at trap time: elements < vstart in memory, >= vstart not written); R3 post-vstart cancel (the fault cancels younger siblings' VSQ entries and undrained cflows pre-drain; re-execution from vstart treats uops fully below vstart as no-access no-ops). My earlier 'unsound' claim was wrong: a head-of-ROB instruction cannot be squashed by younger-path events under I4, so its own later-uop fault is the only cancel — the ISA-blessed partial-completion case (Spike VI_ST_INDEX/VI_LD write elements immediately and never roll back).
-_Avoid_: draining any store cflow before the whole instruction is fault-resolved (all uops executed) under D-1=B.
+**D-1 ruling (vector uop → ROB identity)** → Block §0; VSQ §3.2.
 
 **VLD-NSQ: WITHDRAWN (superseded by the load-side redesign, same session)**:
 The earlier VLD-NSQ ruling is withdrawn: the load side needs no NSQ and no ORB at all. In the ruled load-side model, the LRQ itself is the metering structure — LRQ-full stalls cflow GENERATION at the source (see LRQ as the load's PSQ+ORB), so there is nothing to park and no dispatch stall. Vector-load dispatch backpressure = VLQ full (per-uop, small) or MergeBuffer full only.
 _Avoid_: reviving a VLD-side NSQ or load-side ORB; stalling vector-load dispatch on LRQ fullness (generation-side stall only).
 
-**Vector unaligned: unsupported (raise)**:
-Vector LSQv2 does NOT support unaligned vector memory access: an element/flow whose address is not naturally aligned to its EEW raises the address-misaligned exception (LoadUnit/StoreUnit s0 alignment check gains a vector term). The UnalignQueue serves SCALAR cross-page stores only. This supersedes the LoadUnit/StoreUnit §3.6 misaligned-vector-flow merge rules (F-61) — those paths become unreachable (the raise fires first) and are deleted from the spec at Gate 2.
-_Avoid_: routing vector misaligned flows through the UnalignQueue or the two-fragment machinery (retired by this ruling).
+**Vector unaligned: unsupported (raise)** → LoadUnit §3.1; StoreUnit §3.1.
+~~The UnalignQueue serves SCALAR cross-page stores only.~~
+**SUPERSEDED by ADR §15 R4:**
 
-**Vector-store LFST entries (CSR-gated)**:
-Vector stores DO get LFST entries (against the prior no-vector-MDP posture), so vector loads can MDP-wait on predicted vector-store producers. A custom CSR register controls whether vector stores get LFST entries (default TBD at parameterization); when enabled, entries are per-uop (not per-cflow — the SSIT is PC-indexed and per-cflow entries would thrash the 64-entry LFST); vector-load SSIT query/training stays at instruction PC. Correctness remains backstopped by the per-cflow RAW query (Q-1 generalizes); the LFST path is performance-only for vectors.
-_Avoid_: per-cflow LFST entries (churn at swap rate); un-gated vector LFST (the CSR gate is part of the ruling).
+**Vector-store LFST entries (CSR-gated)** → StoreSetCL §3.1.
+~~A custom CSR register controls whether vector stores get LFST entries (default TBD at parameterization)~~
 
-**VLQ is per-uop (mirrors the VSQ)**:
-Ruled 2026-10-04 (load-side redesign): the VLQ is the per-UOP program-order ledger — ONE entry per load uop allocated at dispatch, freed at uop completion (scalar load = 1 uop = 1 entry). This mirrors the VSQ's per-uop shape, replaces the per-flow range reservation and whole-range marking (a per-uop mark instead), closes A-2 (both queues share the uop-granular retire space) and B-13 (no ranges to split — squash is naturally uop-granular). cflows never enter the VLQ.
-_Avoid_: per-flow VLQ ranges (retired); per-cflow VLQ entries (runtime-dependent reservation — unsound at dispatch).
+**VLQ is per-uop (mirrors the VSQ)** → VLQ §3.1.
 
-**LRQ as the load's PSQ+ORB (per-cflow physical structure)**:
-Ruled 2026-10-04: the LRQ is the load side's physical per-CFLOW structure, analogous to the store side's PSQ+ORB. EVERY load cflow — scalar or vector — allocates ONE LRQ entry at generation and frees it at completion, OUT of order; replay reuses the same entry with a cause code; RAR registration rides the entry. LRQ-full stalls cflow generation at the source (no NSQ, no load ORB — loads need no CAM visibility). LRQSize is an independent Block §2 throughput parameter (NOT tied to VLQSize; I12's LRQ==VLQ is superseded). No-cycle argument: a stalled generator holds no LRQ entry and blocks no wake producer; in-flight cflows complete independently. RAR/RAW occupancy is bounded by LRQSize.
-_Avoid_: LRQ==VLQ sizing (I12 retired); an always-ready LRQ enqueue (superseded by generation-side backpressure); treating the LRQ as failure-only (it now holds every load cflow).
+**LRQ as the load's PSQ+ORB (per-cflow physical structure)** → LRQ §3.1.
 
-**Scalar loads are uniform cflows**:
-A scalar load is trivially 1 flow = 1 cflow = 1 LRQ entry — one rule for all loads (no separate scalar path into the replay machinery); its RAR registration rides the LRQ entry like any cflow.
-_Avoid_: an XS-shaped scalar exception (enter LRQ only on replay).
+**Scalar loads are uniform cflows** → LRQ §3.1; LoadUnit §3.1a.
 
-**Vector loads mirror the store commit rules (R1-R3)**:
-Ruled 2026-10-04: vector loads follow D-1=B + the R1-R3 shape — one ROB entry per instruction; at the ROB head, each EXECUTED uop's MergeBuffer writeback (create_vec_load) fires per-uop; NSQ-parked or failing uops hold the entry open; the load's own fault (or vleff's vl truncation) plays the R2/R3 role with vstart-resume semantics (Spike VI_LD leaves vd[0..i-1] dirty at traps — the same ISA blessing as stores).
-_Avoid_: whole-instruction-only load commit (a head entry held open by a parked uop blocks all younger commits).
+**Vector loads mirror the store commit rules (R1-R3)** → MergeBuffer §3.2; VLQ §3.3.
 
-**MDP/ordering gates are per-uop**:
-The load-side access gates (ss_dep/C_MA wait with block_ref = the predicted VSQ entry, C_SO strictly-ordered, C_ST aq-class) apply at UOP granularity: the uop's whole cflow generation is held until the gate passes, then all its cflows proceed. The StoreSet prediction is per-instruction-PC; the wait is atomic for the uop; matches the intra-uop guard's uop-granular registration eligibility.
-_Avoid_: per-cflow gating (a per-cflow overlap test against a uop-granular prediction is ill-defined).
+**MDP/ordering gates are per-uop** → LoadUnit §3.3.
 
-**nsLsElem / psLsElem**:
-nsLsElem (non-scheduling) = the static worst-case credit count reserved at dispatch (XS's numLsElem meaning, repurposed); psLsElem (post-scheduling) = the actual allocated entry count, known at STA (the cflow count), released down from the reservation. The E4a payload, VSQ/PSQ/NSQ admission checks, and the free-counter arithmetic all use the new names; the existing numLsElem is renamed nsLsElem by a mechanical sweep at Gate 2.
-_Avoid_: using numLsElem for either new concept (ambiguous once psLsElem exists).
+**nsLsElem / psLsElem** → Block §2.
 
-**Squash is uop-granular; vstart three-case semantics**:
-Redirect/RAW-nuke kills at UOP granularity (both queues per-uop; no ranges to split — B-13 vanishes by construction); a half-executed uop's in-flight cflows die via the redirect kill filter (LRQ freed with cause=killed, ORB/PSQ entries of squashed VSQ entries canceled), and re-execution restarts cflow generation from scratch. vstart three cases: (1) redirect/nuke — vstart=0 at re-execution BY INVARIANT (vstart is set only by a taken trap; R2 computes it at trap time at the head, never speculatively — a discarded fault carries none; assertable); (2) trap-resume — vstart IS the R2/R3 resume mechanism (Spike VI_ELEMENT_SKIP shape: elements < vstart skipped = R3's uop-granular no-access no-ops); (3) interrupt mid-R1-drain — drain-then-interrupt: the interrupt waits for the head instruction's full drain + commit (R2's shape; async latency is architecturally invisible, so the wait is free, and no interrupt-resume bookkeeping exists).
-_Avoid_: vstart as a redirect-resume mechanism (fault-only); preempting a partially-drained head instruction with done-prefix bookkeeping.
+**Squash is uop-granular; vstart three-case semantics** → Block §0; Parent §3.2.
 
-**STD routing under cflows (uop-granular STD, per-cflow delivery)**:
-STD delivery stays uop-granular (execute_store_data once per uop latches vstd[uop], Q-3-amended); a per-cflow write_data loop routes each element byte into the cflow entry holding its line via the STA-computed element-to-cflow map (stored on the uop record / reachable via the VSQ link head); an ORB-parked cflow's data bytes accumulate in the ORB entry itself (it is a full entry: data+line). STD-before-STA: if STD arrives before STA, the store data is TEMP-STORED in the ORB (an ORB entry may exist for the uop holding data only, no line yet); when STA issues, the ORB's STD data is read out and routed into the computed cflows. Pacing = VStoreDataPorts; a cflow entry is dataValid when its bitmap's bytes are all written.
-_Avoid_: per-element delivery consulting the flow-to-entry map each cycle (couples delivery to ORB-PSQ swaps).
+**STD routing under cflows (uop-granular STD, per-cflow delivery)** → StoreUnit §3.3; PSQ §3.2.
 
-**VSQ-only barrier placeholder (supersedes ADR 0041's PSQ-slot shape for pure placeholders)**:
-Pure ordering placeholders (FENCE, aq-load anchors) occupy ONLY a VSQ entry — no PSQ slot, no free-list credit, never NSQ/ORB — with six companion rules: (1) barrier_processed lives on the VSQ entry ctrl; (2) the addr-ready frontier holds at barrier AND NOT processed (a VSQ flag consult); (3) the visibility frontier gains the barrier clause (a zero-cflow VSQ entry would otherwise be vacuously passed); (4) the drain gate: a head VSQ entry that is barrier AND NOT processed holds, processed skips (retires with its rob_idx; no pop exists); (5) the H1 no-op-pop classes lose the barrier class; (6) placeholders are scalar-only (RVV vector memory carries no aq/rl; vector ordering is via FENCE). rl-stores and aq-AMOs keep REAL PSQ entries (they have bytes; they hold the frontiers as ordinary stores).
-_Avoid_: allocating a PSQ slot/credit for a pure placeholder; consulting only the PSQ frontiers for a barrier (the VSQ flag is the anchor now).
+**VSQ-only barrier placeholder (supersedes ADR 0041's PSQ-slot shape for pure placeholders)** → VSQ §3.6.
 
-**VSQ-id ordering frontiers (re-key; fixes C-5/F-7 and dissolves A-4)**:
-The three ordering frontiers — st_addr_ready, drain, visibility — are VSQ-id prefix pointers (per thread), published by the parent (this IS the C-5/F-7 producer fix under cflows). st_addr_ready_frontier = the oldest VSQ entry (with store bytes) not yet fully address-visible (all its cflows PSQ-resident or drained); drain_frontier = the oldest VSQ entry not fully drained (link list empty AND ORB-empty); visibility_frontier = ADR 0043's rule + the barrier clause. C_ST/C_SMF/C_MA/AMO-DRAIN arithmetic is is_not_before(frontier, sq_snap) over VSQ ids — the same space as the age matrix; sq_snap is now a VSQ id (VSQ ids have no reqNum skew, so A-4's off-by-reqNum issue dissolves).
-_Avoid_: PSQ-position pointers as ages (physical slot order is not program order under the free list); sq_snap as a PSQ position.
+**VSQ-id ordering frontiers (re-key; fixes C-5/F-7 and dissolves A-4)** → Parent §3.4; PSQ §3.8.
+~~The three ordering frontiers~~
 
-**AMO-DRAIN at scope AMO+LR+SC (under VSQ-id frontiers)**:
-An atomic's load half is marked aq_class at dispatch (derived from the frozen is_atomic), so the EXISTING C_ST cause holds its PA read until drain_frontier >= its sq_snap (VSQ ids). When the gate passes, the forward window is provably empty (no self-skip field needed — the intra-uop guard plus the empty window covers C-1's forwarding half) and the RMW hook fires exactly once (no post-gate replay cause can fire). Scope AMO+LR+SC (XS section 12/14.2 fidelity; one drain wait per atomic). NC/MMIO atomics are NOT drain-gated — they fault (C-8), keeping the I11 principle. The atomic's SQ half is a real PSQ entry (one cflow) that holds the frontiers as an ordinary store.
-_Avoid_: drain-gating NC/MMIO-classified accesses (a fault question, not a drain question); an AMO self-skip field (subsumed by the empty window + intra-uop guard).
+**AMO-DRAIN at scope AMO+LR+SC (under VSQ-id frontiers)** → Block §6.3; LoadUnit §3.9.
 
-**aq/rl retention package (G-5/G-6/C-12/C-11 ruled)**:
-G-5: XS's blanket NoSpec+BlockBack is REJECTED — v2 keeps per-instruction aq/rl marks + placeholders; XS's rule is recorded as a rejected alternative with its per-atomic full-drain cost. G-6: v2 keeps the ROB-head aq-disable timing (vs v1's execute-time); the behavior delta (younger loads held longer) is RECORDED and the Q-8 window absorbs it. C-12: a placeholder VSQ entry carries the anchor instruction's rob_idx (an aq-load anchor SHARES the load's rob_idx — this is what makes nonSpecInstReady's routing work). C-11: the parent's squash fan-out gains LoadUnit/StoreUnit rows (the rsv clear via the rob_idx boundary; the committed-redirect register's publisher named). C-6 (SC verdict three terms) and C-7 (sc_eval armed-intent) ride along unchanged from Analyzer C.
-_Avoid_: blanket NoSpec+BlockBack; leaving the aq-disable timing delta unrecorded.
+**aq/rl retention package (§10 G-5/G-6/C-12/C-11 ruled)** → VSQ §3.6; Block §6.5.
 
-**TLBI under cflows: stale-on-entry + epoch (closes A-20, SG-1/2/3, HD-4/HD-5)**:
-Stale marks live ON the structure entries — load cflows in their LRQ entries, store cflows in their PSQ/ORB entries (every translated thing is housed; no pipeline-latch hunting). TLBI invalidation marks matching entries stale (level/epoch compare); BOTH ordering frontiers hold at stale entries (a stale store cflow is not address-visible — the HD-4 freeze form for free); a stale load cflow re-issues its translate replay-shaped from its LRQ entry; a stale store cflow re-translates from its PSQ/ORB entry; translate responses carry an epoch stamp (ADR 0022 tag + epoch) so a re-issue can never consume the pre-invalidation result (SG-3 closed); tlbi_sync_comp = zero stale entries across LRQ/PSQ/ORB (parent aggregates). SG-2 (parked pass) dissolves — no unhoused pipeline passes exist under cflow residency. Stale-clear = the fresh result (HD-5a; the delta vs v1's post-D-Cache clear is recorded).
-_Avoid_: pipeline-latch epoch state (duplicates what the entries already carry); advancing any frontier past a stale entry.
+**TLBI under cflows: stale-on-entry + epoch (closes A-20, SG-1/2/3, HD-4/HD-5)** → Block §6.7; LRQ §3.6; PSQ §3.9.
 
-**Violation register: class-pending bits (HD-1b; fixes A-21)**:
-The parent arbiter keeps one payload register + two class-pending bits (RAW, RAR); detectors NEVER drop their own detections (the drop moves to the output side); same-cycle priority RAW > RAR (loser held, re-asserted next cycle); a same-class retry while that class is pending is dropped only if its window is covered (RAW: always — the anchor law's inclusive squash covers every younger violation; RAR: only against an older-or-equal pending anchor). StoreSet trains per PRESENTED payload (re-word "exactly once per nuke"). ADR 0003's frozen sticky+ack port is untouched; nothing is ever silently lost.
-_Avoid_: literal one-register drop (loses a RAR flushAfter — proven correctness hole); two payload registers (re-opens ADR 0003's frozen port).
+**Violation register: class-pending bits (HD-1b; fixes A-21)** → Parent §3.5.
 
-**Addressed CBOs are real PSQ entries (A-12/HD-3 closed)**:
-An addressed CBO is a memory-ordering event on a line: cbo.zero = a real cflow of zero bytes (forwards zeros, v1 parity); cbo.clean/flush/inval = a real PSQ entry with a WHOLE-LINE bitmap and no data bytes — a forward/RAW candidate by the uniform line+bitmap key (a younger load must not read the line after it; a VSQ-only placeholder would be invisible to load-side queries — the Q6 visibility hole), holds the frontiers as an ordinary entry, and its drain beat issues the maintenance ACTION to the TB/cache instead of a write. A FENCE and a CBO are never the same VSQ entry (two entries if both occur) — the dual-class encoding problem dissolves; no fence_store bit. Addressless ops (pure FENCE) stay VSQ-only per Q26.
-_Avoid_: CBOs as addressed VSQ placeholders (a second match site outside the uniform key); folding CBO type into the placeholder encoding.
+**Addressed CBOs are real PSQ entries (A-12/HD-3 closed)** → PSQ §3.5.
 
-**Scalar misaligned: in-line native, cross-line UnalignQueue (v1 paddr2 superseded; refines the earlier keep-UQ note)**:
-Misaligned WITHIN one 64B line (any bank pattern, incl. 16B-crossing) = ONE bank-mapped entry — the per-byte bank map represents the misalignment natively (no UnalignQueue, no derived address, one beat). CROSSING a 64B line boundary = ONE entry + a second address parked in the UnalignQueue (XS shape): the entry carries the low-side line's bytes/address, the UQ entry the high-side PA, drain issues both sides in order. Loads are symmetric: an in-line misaligned load = one cflow; a line-crossing load = one cflow + its high-side completion (the hold.frag0 splice generalized to line granularity). The UnalignQueue is the second-address home (v1's in-entry paddr2 stays superseded). The UnalignQueue engages if and only if the access crosses a line.
-_Avoid_: using the UnalignQueue for in-line misalignment (native in the bank map); in-entry second addresses (paddr2).
+**Scalar misaligned: in-line native, cross-line = TWO ordinary cflows (v1 paddr2 superseded; the UnalignQueue is DELETED by ADR §15 R4)** → StoreUnit §3.6.
+~~CROSSING a 64B line boundary = ONE entry + a second address parked in the UnalignQueue (XS shape): the entry carries the low-side line's bytes/address, the UQ entry the high-side PA, drain issues both sides in order.~~
+**SUPERSEDED (ADR §15 R4):**
 
-**Store admission: credit edge + NSQ slack (closes A-6)**:
-A vector store uop is admitted iff VLQ/VSQ has a free entry AND (free_counter >= nsLsElem OR the vector NSQ has a free parking slot); credits are checked per request and taken at the SAME edge as admission (no within-bundle subtraction window). Scalar stores need 1 credit; counter=0 stalls the scalar IQ path (the NSQ is vector-only, Q7) — bounded by the STA release window. The over-allocate hazard cannot occur: psLsElem <= nsLsElem by construction, so the free list never goes negative. The child's hard-raise stays as an assert tripwire.
-_Avoid_: within-bundle running subtraction (subsumed by credit-at-edge); dispatch-side PSQ entry allocation.
+**Store admission: credit edge + NSQ slack (closes A-6)** → Parent §3.1 #2.
+~~Scalar stores need 1 credit~~
+**SUPERSEDED (ADR §15 R4):**
 
-**Cflow translate Nack: entry-driven retry (closes B-7)**:
-A store cflow whose translate_req Nacks (TLB miss) stays in its PSQ/ORB entry with a Nack mark — the SAME machinery as TLBI stale (Q30): 'entry has no valid translation'. Re-issue is driven FROM THE ENTRY (the ORB/PSQ re-translate path), not by re-issuing a Vector-STA uop from the IQ; the VectorLSQ uop record may be freed at loop end because the ENTRY is the retry producer. The VSQ addr-ready frontier holds at Nacked entries (not address-visible — same rule as stale). No store-side LRQ entries, no IQ re-issue, no STA pipeline replay.
-_Avoid_: nacking a cflow-translate miss back to the IQ (re-runs the whole uop's STA, re-races allocation, needs the uop record alive).
+**Cflow translate Nack: entry-driven retry (closes B-7)** → PSQ §3.9.
 
-**fu_early_complete: entry-deduped compensation (closes SG-6)**:
-fu_early_complete fires when a load cflow's s2 probe hits L1 (before its LRQ entry completes); the compensating fu_real_complete fires at the cflow's final completion OR at its kill (redirect/nuke) — ONE per early, deduped by the LRQ ENTRY (the entry's once-per-completion discipline is the dedupe point; the entry holds the early_fired bit). A replayed or re-translated cflow does not re-early. SG-6's park-cycle ambiguity dissolves — no parked passes exist; the LRQ entry IS the parked state; kill-after-early is covered by the entry's kill path. Probe-skip (I11) unchanged: an NC cflow never probes, never early-completes.
-_Avoid_: per-park-cycle nack accounting; re-early on replay.
+**fu_early_complete: entry-deduped compensation (closes SG-6)** → LoadUnit §3.8; LRQ §3.7.
 
-**Credit-metered sizing constraint set (closes B-11 + D-6 remnant)**:
-Per-uop reservation bounds are the correctness constraints: PSQCredits = PSQSize + ORBSize >= nsLsElem_max = MaxFlowNum; LRQSize >= MaxFlowNum (a uop's cflows are all LRQ-resident simultaneously; cflows <= flows); MergeBuffer >= 8 (uopNum_max); VSQ/VLQ >= their ROB share (unchanged). NO instruction-level PSQ constraint exists anymore — the credit system meters it (uops reserve serially, the NSQ holds overflow; B-3 was closed by D-1=B+R1, not by sizing). RAR/RAW sizes are throughput knobs with Nack replay, NOT correctness bounds (occupancy <= LRQSize by construction); the only hard rule is >= 2 (a line-crossing cflow pair). VLEN tiers (D-6): keep XS sizes at VLEN=128 parity; scale PSQ/ORB/LRQ/MaxFlowNum with VLEN above (the tiered table).
-_Avoid_: instruction-level PSQ capacity constraints (metered); hard RAW/RAR sizing bounds (throughput, not correctness).
+**Credit-metered sizing constraint set (closes B-11 + D-6 remnant)** → Block §2.6.
 
-**Parent status publication table (completes the frontiers; closes the F-7 residuals)**:
-The parent publishes (per tid), alongside the three VSQ-id frontiers (st_addr_ready, drain, visibility): rob_head (a rob_idx) for the C_SO wake — a strictly-ordered load completes only when it IS the head (v1's nonSpecInstReady analog, no new mechanism); tlb_walk_done as an epoch/event pulse that re-arms all stale entries' re-translation (Q30's machinery; XS's replay_all shape); mb_free_count as part of the admission conjunction (a load uop reserves its VLQ entry AND its MergeBuffer slot at dispatch). st_data_ready_vec is RETIRED: its only consumer (the non-strict C_MA single-slot-vector disjunct) is superseded by the per-uop gate (Q21) — strict and non-strict both wait on the uop-granular st_addr_ready frontier; XS's single-slot shortcut is dropped for the stricter uniform rule.
-_Avoid_: publishing per-VSQ data-ready bit vectors (retired); a C_MA wake with two branches.
+**Parent status publication table (completes the frontiers; closes the F-7 residuals)** → Parent §3.4.
+~~three~~
+~~tlb_walk_done as an epoch/event pulse that re-arms all stale entries' re-translation (Q30's machinery; XS's replay_all shape)~~
+**SUPERSEDED (ADR §14 G-7, ratified at §17 `g-P4`):**
 
-**MergeBuffer exec-context call (normative, ratified)**:
-vec_exec_context(tid, mb_index, vma_mask[VLEN], old_vd[VLEN]) is fired with execute_vec_load (generalizing old_vd_write); the MergeBuffer slot gains mask/has_mask; completion counts elements in [vstart, min(vl, vl_eff)) INTERSECT mask.
-_Avoid_: an alloc_slot carrying the mask value (dispatch-time — unreadable, Q-2).
+**MergeBuffer exec-context call (normative, ratified)** → MergeBuffer §1.1.
 
-**Per-uop create_vec_load (E4b under R1-load, ratified)**:
-The ONE create_vec_load for uop k fires when uop k's bitmap is full — not when the whole instruction completes (required by R1-load: the head commits uop k's register while younger siblings still gather). The vector scoreboard ready-bit is per-uop-destination (a consumer of vd+k can issue as soon as uop k's create_vec_load lands). vstart-resume: a re-executed instruction's uops below vstart re-issue create_vec_load with no-access semantics (the spec pins re-write vs skip).
-_Avoid_: whole-instruction writeback (the head would wait for every uop — the exact stall R1-load removes).
+**Per-uop create_vec_load (E4b under R1-load, ratified)** → MergeBuffer §3.2.
 
-**sq_snap is pre-own-reserve (R1 ruling, 2026-10-05)**:
-`sq_snap` = the VSQ allocation frontier at the INSTRUCTION's dispatch position, taken BEFORE the instruction's own SQ/LQ halves reserve. So an AMO's own SQ half lands at `vsq_id >= sq_snap`: the `C_ST` gate (`drain_frontier >= sq_snap`) waits only for strictly-older stores (no cycle), and the forwarding window (`vsq_id < sq_snap`) excludes the pair by construction (the empty-window claim is proven, not asserted). Ordinary loads unchanged (no own reserves); an aq-load anchor excludes its own placeholder likewise.
-_Avoid_: taking sq_snap after the SQ half reserves (re-creates the AMO-DRAIN cycle).
+**sq_snap is pre-own-reserve (R1 ruling, 2026-10-05)** → VSQ §3.3a.
 
-**PSQCredits is owned by the PSQ (R2 ruling)**:
-`free_credits` lives in the PSQ (init PSQSize + ORBSize). The parent READS it combinationally for admission and has no `state_psq_credits` FF. Mutators: parent W1 `reserve_credits(-nsLsElem)`; StoreUnit STA release `(+nsLsElem - psLsElem)`; PSQ drain frees `(+1/entry)`; the cancel increment on the parent's PSQ fan-out row.
-_Avoid_: two counters (parent FF + PSQ FF); "the parent's counter" wording.
+**PSQCredits is owned by the PSQ (R2 ruling)** → PSQ §3.0.
 
-**LRQ entries allocate at generation (R3 ruling)**:
-Every load cflow allocates its LRQ slot AT GENERATION. The s3 `enqueue` edge is the REPLAY re-enqueue only (cause/block_ref rewrite, sched_index reuse). The free-list-exhaustion hard raise is a generation-time condition; the hold is `free_count >= k` (k = cflows generating this cycle, <= LoadPorts) with an atomic combined prealloc.
-_Avoid_: s3 allocation; a per-generator free_count poll that can race the same slot.
+**LRQ entries allocate at generation (R3 ruling)** → LRQ §3.1.
 
-**VSQ retire vs free/dealloc are two events (R4 ruling)**:
-RETIRE (R1 head walk, executed-gate): fires set_can_wb, advances the retire pointer, feeds stores_to_wb/fence.i — entry stays `allocated`. FREE/DEALLOC (drained AND freed AND ORB-empty): clears `allocated`, advances the dealloc pointer (= state_deq_ptr), feeds vsq_free + the drain frontier. The entry holds its slot and VSQ-id age key from enqueue to fully-drained.
-_Avoid_: clearing `allocated` at retire (aliases the age key while cflows are still resident).
+**VSQ retire vs free/dealloc are two events (R4 ruling)** → VSQ §3.2.
 
 **Gate-2 coined symbols (added 2026-10-05 — the ADR says terms are recorded here).**
 
-**BankAddrW**: per-byte bank-address width of a cflow PSQ entry = `log2(64/VLENB)` bits (2 bits at VLEN=128, 1 at 256, 0 at 512) — which of the bank's line-positions a byte occupies. Block §2.1.
-**BytePresentW**: width of the uniform forwarding key's byte-present bitmap = 64 (one bit per line byte). Replaces the superseded `ByteMaskW`. Block §2.1.
-**VStdEntries**: named Block §2 bound on `vstd[]` = one entry per in-flight vector store uop in delivery; delivery back-pressure = the ReadOperand-path `execute_store_data` call stalls (Q-3-amended/B-9).
-**VecUopEntries**: named Block §2 bound on the VectorLSQ `uops[]` record table (B-10); admission folded into the W1 reservation echo.
-**NSQSize**: named Block §2 bound on the vector store NSQ (ADR 0043 §6) — parked vector store uop-halves.
-**ORBSize**: named Block §2 bound on the over-reserve buffer; `PSQCredits = PSQSize + ORBSize` (ADR 0043 §5).
-**FlowIssueRate**: the pre-ADR pacing knob for per-flow issue; **retired with the flow loops** (cflow generation is gated instead by LRQ-full and the per-uop MDP/ordering gate). Retained as a Block §2.3 gloss only where a legacy cite remains — flagged [g-1] for final disposition.
+**BankAddrW** → Block §2.1.
+**BytePresentW** → Block §2.1.
+**VStdEntries** → Block §2.
+**VecUopEntries** → Block §2 deletion record (ADR §20 DELETES the parameter; the VectorLSQ table is now `ls_insts[]`).
+**NSQSize** → Block §2.
+**ORBSize** → Block §2.
+**FlowIssueRate** → Block §2.2.
+~~retired with the flow loops~~
 
 **Retire vs free (VSQ), PSQCredits ownership, sq_snap pre-own-reserve, LRQ generation allocation**: see the four R1–R4 records above (2026-10-05).
 
-**Visibility hold = RAW registration on the visibility condition (R5 ruling, 2026-10-05)**:
-The load's RAW registration/release key on the visibility condition — an older store neither (PSQ-resident ∧ check-complete) nor drained — via a per-entry VSQ check or the `visibility_frontier` (equivalent). It SUBSUMES the addr-ready condition (an addr-unknown store has no PSQ entry ⇒ outside the PSQ). The store's RAW check fires on **PSQ entry** (STA straight, promotion ORB). On a violation the RAW nuke squashes the load + younger; the load replays from its LRQ entry's stored VA. The row-6b PARK is replaced (no in-place s2 re-query for the visibility case).
-_Avoid_: keying the load's registration only on `st_addr_ready_frontier` (misses ORB-resident stores); the park for the visibility case.
+**Visibility hold = RAW registration on the visibility condition (R5 ruling, 2026-10-05)** → LRQ §3.2a; RAW §3.1.
 
-**Store retire requires PSQ-residency + check-complete (R1 AMENDMENT, 2026-10-05)**:
-R1's retire precondition is strengthened: a store retires only when its cflows are PSQ-resident AND its RAW check has completed (both added to `set_can_wb`'s fire condition). An ORB-resident store therefore holds the ROB head until it promotes; a younger load is held by program order. Accepted cost: the ORB's ROB-freeing benefit is reduced (the ORB store holds the ROB, bounded by PSQ drain).
-_Avoid_: retiring a store whose cflows are ORB-resident (re-opens the commit-before-visibility window).
+**Store retire requires PSQ-residency + check-complete (R1 AMENDMENT, 2026-10-05)** → PSQ §3.4; VSQ §3.2.
 
-**SEGMENT with nf=0 is a hard-raise (R6 ruling)**:
-`vecMode = SEGMENT ∧ nf = 0` is a contract violation (VectorLSQ §3.1 #1 hard-raise) — Spike shows the encoding field 0 = 1 field = non-segment; segment-ness is derived from nf≠0.
-_Avoid_: treating it as legal-equals-UNIT_STRIDE.
+**SEGMENT with nf=0 is a hard-raise (R6 ruling)** → VectorLSQ §3.1.
 
-**ORB cflows cannot drain; promotion is the only path (liveness invariant, 2026-10-05)**:
-The ORB has NO D-Cache interface — the drain engine issues `dcache_store_pa_req` for PSQ-resident entries only (PSQ §3.5). An ORB-resident cflow can reach memory ONLY by being promoted into the PSQ. The ORB's **promote-oldest / evict-youngest** policy keeps the PSQ holding the OLDEST in-flight cflows, so the VSQ-program-order drain frontier always advances: the oldest store is PSQ-resident ⇒ retires (R1-amended) ⇒ canWB ⇒ drains ⇒ frees a slot ⇒ promotes the next-oldest ORB cflow — monotone, no deadlock.
-_Avoid_: assuming an ORB cflow can drain in place; an eviction/promotion policy that could leave the oldest in-flight cflow ORB-resident (would stall the drain frontier).
+**ORB cflows cannot drain; promotion is the only path (liveness invariant, 2026-10-05)** → PSQ §3.5.
 
-**Closure-review rulings G-1…G-13 (2026-10-06, ADR 0043 §14 — the five closure reviews' architect queue).**
+**Closure-review rulings §14 G-1…§14 G-13 (2026-10-06, ADR 0043 §14 — the five closure reviews' architect queue).** *`G-n` ids are the §14 closure-review batch; the lower-case `g-n` ids are the `[g-*]` grill's and are the live ones (ADR §20's standing rule). `§20 G-10` is superseded by §15 R1 + §20 M2; `§14 G-13` by §15 R4.*
 
-**G-1 third RAW fire site**: PSQ §3.9's fresh epoch-stamped-result handler ALSO fires the RAW slot with the now-valid PA (replacing the pre-TLBI slot, once per (cflow, epoch)); `raw-check-complete` = "the check reached its outcome OR is vacuous" (a `has_exception`/NC store has no address ⇒ trivially complete).
-**G-2 g-5 5th frozen extension**: `StoreToDCacheReq` gains a `VLENB`-wide beat-data field + per-byte bank-address map; the D-Cache read/write data width aligns to `VLEN` (`LoadToDCacheReq` too).
-**G-3 `retire_ready_frontier`**: a fourth VSQ-id prefix pointer in the parent publication table (oldest VSQ entry not all-PSQ-resident ∧ check-complete); the VSQ retire walk reads it and ANDs its own `executed` conjunct.
-**G-4 RAR owns its registration lifetime**: born `None` at `generation_alloc`, written at the s2 `alloc_and_query` response, freed by RAR's own law (`deq_not_block`/squash/revoke); LRQ's `rar_reg` is a back-reference.
-**G-5 I16 sites = match-site-only** (forward CAM + RAW query P1); "RAW registration eligibility" dropped.
-**G-6 nuke = squash + refetch** (both triggers are redirects to the load's own PC); "stored VA replay" is for live-entry LRQ replays only.
-**G-7 `tlb_walk_done` splits**: `C_TM` wake = per-request TLB response matching the entry's `tlb_hint_id`; stale re-arm = the per-tid epoch LEVEL `state_tlb_walk_epoch[tid]` (monotone, bumped at walk-drain; entry latches `stale_epoch`).
-**G-8 `promoted()` folds into visibility**: `C_SMF` wake = `drain ∨ visibility_frontier` (a PSQ-resident store with an un-ready address fails check-complete ⇒ not visible).
-**G-9 ORB data-only entry: no new credit decrement** (draws from the uop's reserved `nsLsElem`; the credit is accounted at STA).
-**G-10 cancel return**: VSQ sums `nsLsElem` and carries it on `redirect_clean` (`(tid, boundary_vsq_id, credit_return)`).
-**G-11 load uop-record frees at `execute_vec_load` accept.**
-**G-12 vector ordering marks ride the Q-5′ dispatch-latched pending table** (not `VecLSQUop`).
-**G-13 cross-line high side = a pipeline half** (high-side Nack retries via `xhold` + the StoreUnit's own `translate_req`); the UnalignQueue holds only the post-success high-side PA.
+**§20 G-1 third RAW fire site** → PSQ §3.9.
+**§14 G-2 g-5 5th frozen extension** → Block §3.1.
+**§14 G-3 `retire_ready_frontier`** → Parent §3.4.
+**§14 G-4 RAR owns its registration lifetime** → RAR §3.3.
+~~LRQ's `rar_reg` is a back-reference.~~
+**SUPERSEDED by ADR §17 `g-L13`:**
+**§14 G-5 I16 sites = match-site-only** → PSQ §3.3; RAW §3.3.
+**§14 G-6 nuke = squash + refetch** → Parent §3.2.
+**§14 G-7 `tlb_walk_done` splits** → Parent §3.4.
+**§14 G-8 `promoted()` folds into visibility** → LRQ §3.2.
+**§14 G-9 ORB data-only entry: no new credit decrement** → PSQ §3.0.
+**§14 G-10 cancel return** → PSQ §3.7.
+~~VSQ sums `nsLsElem` and carries it on `redirect_clean`~~
+**SUPERSEDED by ADR §15 R1:**
+**§14 G-11 load uop-record frees at `execute_vec_load` accept.** → VectorLSQ §3.2.
+**§14 G-12 vector ordering marks ride the Q-5′ dispatch-latched pending table** → Parent §3.7.
+**§14 G-13 cross-line high side = a pipeline half** → StoreUnit §3.6.
+~~(high-side Nack retries via `xhold` + the StoreUnit's own `translate_req`); the UnalignQueue holds only the post-success high-side PA.~~
+**SUPERSEDED by ADR §15 R4:**
+
+---
+
+### LSQv2 grill pass (ADR 0043 §16–§19, 2026-10-06) — the terms the grill introduced
+
+**`data_ready_frontier` (the FIFTH VSQ-id frontier)** → Parent §3.4; LRQ §3.2.
+
+**`reader_guard` (PSQ-internal)** → PSQ §3.6.
+
+**`uop_drained(tid, vsq_id)` (the PSQ → VSQ row)** → PSQ §3.5; VSQ §3.2.
+
+**The W-row discipline (the verification unit for this spec set)** → Parent §1.2b.
+
+**`bc_free_sq_entries` under credit metering (ADR §19 `g-7`)** → Parent §3.4.
+
+**`barrier_processed`'s setter (ADR §19 `g-10`)** → Parent §3.2; VSQ §3.6.
+
+### LSQv2 six-review grill (ADR 0043 §20, 2026-10-07) — the terms this round introduced
+
+**`sta_done` (the pre-STA vacuity fix — ADR §20 M1)** → PSQ §3.8.
+
+**`reserve_credits` keyed by `vsq_id` (ADR §20 M2)** → PSQ §3.0.
+
+**The VSQ FREE/DEALLOC step's TWO triggers (ADR §20 M3)** → VSQ §3.2.
+
+**The uop shape rides the vector execute ports (ADR §20 M4)** → Block §3.5.
+
+**`is_frag1` as the cross-line line index (ADR §20 M5)** → Block §2.1; StoreUnit §3.1.
+
+**`write_addr` is a per-cflow call (ADR §20 M6)** → PSQ §3.1.
+**Supersedes an inference, not just a bound:** `PSQ:122` claimed "§14 G-2's ruling lists g-5a among the flags it closes, so chunking is out, the single wide call is the interface". ADR §14 G-2 rules only the **beat width** (`StoreToDCacheReq` gains the `VLENB` data field + bank map; "one cflow **beat** rides one call" = the *dcache* call) and says nothing about `write_addr`'s granularity. A flag-closure was read as a mechanism ruling.
+_Avoid_: calling `write_addr` once per uop with the whole `slots` set; treating `storeAddrPorts` as a completion bound.
+
+**The `W4a`/`W4b` split (ADR §20, reconciled)** → Parent §1.2b.
+
+**`ORBSize` — size from §17, rationale from §2 (ADR §20)** → Block §2.2.
+
+**The per-ruling delivery unit (ADR §20's process ruling)**:
+A ruling is delivered as a **per-ruling checklist** — each ruling names the files it must appear in — not as a per-file wave. Evidence: the "§8 register says OPEN while the file's own body says RULED" class was **diagnosed in wave 2**, remedied in wave 3 by another per-file pass, and **recurred at ~21 sites one generation later**. A per-file wave guarantees only that every file was read by someone. Two mechanical gates precede any further "closed" claim: **(i)** a **live-open-flag census** keyed on *semantic status under a surviving flag-id* — not on struck-identifier spellings, which is why every prior sweep missed this class; **(ii)** the **W-row seam matrix** (producer → consumer: does the payload agree, does the row exist), the unit that has caught every cross-file defect in this set. The in-spec `grep = 0 / verified` attestations are **deleted, not re-certified** — 4 of 7 were false and 2 were unachievable (the token's only occurrence sitting inside the sentence asserting its absence).
+_Avoid_: auditing per file; certifying cleanliness with in-spec greps; claiming "closed" from a body-only read.
+
+### LSQv2 five-review grill (ADR 0043 §20, 2026-10-08) — the terms this round introduced
+
+**`psLsElem_latched` (ADR §20 G-1, the partial-allocation cancel)** → PSQ §3.7.
+
+**`drained` carries `sta_done` (ADR §20 G-2)** → PSQ §3.8.
+
+**`sta_done` clears at the ADMISSION edge (ADR §20 G-3)** → VSQ §7.
+
+**The `(rob_idx, uop_idx)` squash key (ADR §20 G-4)** → Parent §3.2.
+
+**The LSQ→IQ interface (ADR §20 G-5)** → Parent §1.2b; Block §3.5.
+
+**The DTLBProbeCL E2 addendum (ADR §20 G-6)** → DTLBProbeCL §3.1.
+
+**§20 G-7 / G-8 — ReadOperand's vector operand set and WriteBack's `create_vec_load` sink each get an OWNER and a BLOCKING BATCH** → status.md (owner/batch registration) · ReadOperand §3.5 · WriteBack §3. Owner/batch: the dedicated external-spec authoring pass, before Batch-1 (blocking).
+
+**`tlb_hint` and the store TLB transaction table (ADR §20 G-11 / G-11a)** → DTLBProbeCL §2; PSQ §2.
+
+**The zero-participation STORE uop (ADR §20 G-12)** → StoreUnit §3.1a; PSQ §3.8.
+
+**`vl`/`vstart` are instruction-level (ADR §20 G-13)** → Block §3.5.
+
+**`state_free_mask` / `free_width` is a DRAIN RATE (ADR §20 G-14)** → LQSupport §3.5.
+
+
+**`create_vec_load.squashed` covers both skips (ADR §20 G-15)** → MergeBuffer §3.2.
+
+**A TLB transaction's identity outlives the kill (ADR §20 G-16)** → PSQ §2; LRQ §3.5.
+
+**The age key is an `(n+2)`-bit serial number, and a stale target is never compared (ADR §20 G-18)** → VSQ §3.3b; Block §0.
+
+**The transaction table's edge and its home (ADR §20 G-19)** → PSQ §1.1; PSQ §2.
+
+**The delivery unit, restated (this round's own lesson)**:
+A ruling's `Homes:` clause must name **consumers**, not sections, and must be checked **row by row** inside each named section. Four of this round's own `Homes:` clauses were wrong on first drafting — a section cited where the text lives elsewhere, an order subset out of a 14-row table, a formula restatement list that stopped at the cflow-former and left a dangling citation at its own source.
+_Avoid_: routing a fix by ruling name; enumerate the readers first and verify from the consumer side after.
+
+### LSQv2 four-review grill (ADR 0043 §20, 2026-10-09) — the terms this round introduced
+
+**The clear-at-admission doctrine (ADR §20 G-23)** → Block §0.
+
+**`asserts:` — the ruling's applied form (ADR §20 G-24)** → Block §7.
+
+**The standing age-exchange swap (ADR §20 G-25)** → PSQ §3.6.
+
+**The drain cursor's skip rule (ADR §20 G-26)** → PSQ §3.5.
+
+**The running credit balance (ADR §20 G-27)** → Parent §3.1 #2; PSQ §3.0.
+
+**Post-take head priority (ADR §20 G-28)** → Parent §3.6.
+
+**The DTLB keys its state by routing, not by identity (ADR §20 G-29)** → DTLBProbeCL §2.
+
+**The epoch advances at the TLBI mark, not at walk-drain (ADR §20 G-30)** → Parent §3.4; DTLBProbeCL §3.4.
+
+**The Nacked slot keeps its pre-translation fields; `line_idx` is deleted (ADR §20 G-31)** → PSQ §3.1.
+
+**Squash-on-TLBI is rejected: the trigger has no order position (ADR §11, recorded)**:
+`tlbi_inv` is **not** a CMO instruction — CMOs are `cbo.*` — but a **core-external** invalidation arriving as a snooped packet flagged `isTlbiExtSync()` (gem5 `LSQ::recvTimingSnoopReq`), carrying a transaction id. So "cancel everything **younger**" is undefined: the causing instruction is not in this core's ROB. And the mark is the **stronger** primitive — it reaches a store whose instruction has retired but which has not yet drained (`entry.valid() && entry.hasRequest()`), an entry a squash could not cancel and must not let write to a now-invalid PA. The fence-completion condition is already specified as `tlbi_sync_comp` (ADR 0021 C3.6 = gem5's `TLBI_EXT_SYNC_COMP` reply).
+_Avoid_: proposing squash as a fix for the stale path without an order position for the trigger — and note B9's defect is closed by `§20 G-30`, not by this.
+
+**A faulting vector store clips at the producer *and* at the retry (ADR §20 G-32)** → StoreUnit §3.1a; PSQ §3.9.
+
+**The load side gets its own age-key width (ADR §20 G-33)** → Block §2; RAR §3.3.
+
+**`kill_real_complete` gets the identity it was always missing (ADR §20 G-34)** → LRQ §1.1; LRQ §1.3.
+
+**Per-cflow partial writeback; the first arrival initialises the rest (ADR §20 G-35)** → MergeBuffer §3.1; VLQ §2.
+
+**REGISTERED OPEN — load beat attribution, NOT RULED (§20 G-35's dependency):** a bank-conflict split makes two cflows of one uop share one line, hence the same `(idx, is_frag1)` D-Cache tag; `LoadDCacheResp` carries no bank key and no cflow id, and `MB:83`'s filter is per **uop**. A wrong beat can therefore be placed under correct element lanes **silently**. §20 G-35's partial writeback does **not** close it — it relocates the ambiguity from the MB scatter to the VRF write port. Owner: architect. Blocking. Candidates: at most one outstanding request per `(uop, line)`; or the bank key echoed on the response (a frozen v1 port).
+
+**RAW's store check bypasses the CAM's write latency (ADR §20 G-36)** → RAW §3.3.
+
+**RAR splits allocation width from query width (ADR §20 G-37)** → RAR §3.1; RAR §3.4.
+
+**A squash boundary is a ROB slot; the ROB names the range (ADR §20 G-38)** → Block §6.6; Parent §3.2.
+
+**REGISTERED OPEN — eager cancel vs mark-and-drain (independent of §20 G-38):** `cancel_after` and `redirect_clean` free eagerly, and the eager clear is what `§20 G-3`/`§20 G-16`/`§20 G-18` were built to survive. The **ROB already does the alternative** — `Commit:59`'s `rob_retire_squashed_only` marks and bulk-drains over cycles — so mark-and-drain is the set's own house style, and it would likely *reduce* the live-reference pressure that has produced three review rounds of defects. It is **not ruled** because it costs: every one of the five VSQ-id frontiers needs a "skip squashed" term (an un-freed marked entry is still `allocated` and would hold them — the F1-A wedge class), and the PSQ needs a **free-without-drain** arm, since a squashed store cflow must be discarded and never issued a beat. Both shapes need §20 G-38's boundary keys, so the mapping ruling stands either way.
+
+**§20 G-5's dispatch echo gains its producer — ADR 0033 is integrated (ADR §20 G-39)** → Block §3.5; Parent §1.2b.
+
+**The redirect source is not an LSQ concern (ADR §20 G-40)** → Block §0.
+
+### LSQv2 post-commit audit counts (grill record, 2026-10-11 / 2026-10-14)
+
+**Audit counts:** `cc583ea9d5` (2026-10-11 audit-fix round) — the two post-commit audits found **12 coherence breaks** (coherence audit) and a coverage audit of **7 ADDRESSED · 16 PARTIAL · 12 UNADDRESSED**; `004886cdf8` (2026-10-14 audit-repair round) — **18 findings (9 coherence + 9 coverage)**, all repaired. Full prose lives in `status.md` (2026-10-11 / 2026-10-15 entries); the counts are recorded here so they do not live only in commit messages.
+
+### LSQv2 F6 grill (ADR 0043 §20, 2026-10-16) — the terms this round introduced
+
+**§20 G-50 — `free_store` listener on the VSQ FREE/DEALLOC edge; Parent order 8b fires for squashed pre-STA uops too** → PSQ §1.1; VSQ §3.2; Parent §1.2b.
+
+**§20 G-51 — LoadUnit parks at s3 until its RAR slot is valid** → LoadUnit §3.4; RAR §2/§3.
+
+**§20 G-52 — multi-call NOT allowed; `write_addr`/`alloc_tlb_txn` multi-interface, `fu_real_complete` consolidated `vec[W]`** → PSQ §1.1/§1.3/§2; StoreUnit §1.2/§3.2; Block §3.1.
+
+**§20 G-53 — `set_can_wb` per-cycle number ≥ store retire number per cycle; per-entry retired recording stays open** → VSQ §1.2; PSQ §1.1.
+
+**§20 G-54 — `uop_drained` bound = PSQ pop rate, one vec call up to N `vsq_id`s** → PSQ §3.5; VSQ §3.2.
+
+**§20 G-55 — `reserve_credits` bound = draw rate, one vec call up to 2 (`vsq_id`, `nsLsElem`) pairs** → PSQ §1.1/§3.0.
+
+**§20 G-56 — vector-pattern principle: one call/cycle, fixed-width vec with valid bits, never a variable-length list** → Block §0.
+
+**§20 G-57 — commit load/store retire numbers are configurable; commit width unchanged** → Commit §6.1; Block §2.

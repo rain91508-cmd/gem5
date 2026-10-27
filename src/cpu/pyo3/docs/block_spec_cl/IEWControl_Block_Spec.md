@@ -3,7 +3,7 @@
 > **Parent spec:** [IEW_Block_Spec.md](IEW_Block_Spec.md) (control-plane parent, per ADR 0007)
 > **Top spec:** [O3_Execution_Spec.md](O3_Execution_Spec.md); [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md)
 > **Sibling specs (inside IEW control plane):** [Dispatch_Block_Spec.md](Dispatch_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md)
-> **Peer specs (datapath + shared, siblings of IEW inside O3 Execution):** [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [LSQ_Block_Spec.md](LSQ_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md), [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md)
+> **Peer specs (datapath + shared, siblings of IEW inside O3 Execution):** [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) (supersedes ~~[LSQ_Block_Spec.md](LSQ_Block_Spec.md)~~ — ADR 0043 LSQv2 cutover), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md), [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md)
 > **Upstream peer:** [Commit_Block_Spec.md](Commit_Block_Spec.md), [Rename_Block_Spec.md](Rename_Block_Spec.md), [Fetch_Block_Spec.md](Fetch_Block_Spec.md)
 > **ADRs:** [0004 — Unified Memory Retry](../changes/o3_execute/adr/0004-unified-memory-retry.md), [0007 — IEW Control/Datapath Split](../changes/o3_execute/adr/0007-iew-control-datapath-split.md), [0003 — Sticky+ack Violation](../changes/o3_execute/adr/0003-sticky-ack-violation.md); round-3 also references ADRs 0006 (FUPool completion routing) and 0009 (FUPool completion via WriteBack)
 > **gem5 reference:** `src/cpu/o3/iew.hh`, `src/cpu/o3/iew.cc` (control logic extracted from the former monolithic IEW); `src/cpu/o3/lsq_unit.hh`, `lsq_unit.cc`, `lsq.cc`, `inst_queue.cc` (violation/cacheUnblocked/squash sources)
@@ -86,10 +86,10 @@ IEW Control consumes mispredict/violation detection and drain-status from the da
 | `wb_mispredict_inst[MaxThreads]` | WriteBack | BranchInfoWidth | Mispredicted branch info (seqNum, tid, pc, branchType, predictedTarget, branchTaken). Valid when `wb_mispredict_valid` |
 | `wb_branch_taken[MaxThreads]` | WriteBack | MaxThreads | Actual branch direction (valid when `wb_mispredict_valid`) |
 | `lsq_violation_valid[MaxThreads]` | LSQ | MaxThreads | Memory ordering violation detected (**sticky until `violation_ack`**, ADR 0003). Per-thread. Held by LSQ until IEW Control asserts the ack. Replaces the round-2 `lsq_store_violation` (round-3 C1) |
-| `lsq_violation_store_seqnum[MaxThreads]` | LSQ | SeqNumWidth | Violator **store** seqNum — the older store whose address matched (for StoreSet SSIT training + MemDepUnit). Valid while `lsq_violation_valid[tid]` is sticky. Matches LSQ `state_violator_store_seq` (LSQ §2.3) |
-| `lsq_violation_store_pc[MaxThreads]` | LSQ | PCStateWidth | Violator store PC (for SSIT training in MemDepUnit). Matches LSQ `state_violator_store_pc` |
+| `lsq_violation_store_seqnum[MaxThreads]` | LSQ | SeqNumWidth | Violator **store** seqNum — the older store whose address matched (for StoreSet SSIT training — ~~+ MemDepUnit~~; training is LSQ-internal per ADR 0017/0043, [LSQv2_StoreSetCL_SubBlock_Spec.md](LSQv2_StoreSetCL_SubBlock_Spec.md)). Valid while `lsq_violation_valid[tid]` is sticky. Matches LSQ `state_violator_store_seq` (LSQ §2.3) |
+| `lsq_violation_store_pc[MaxThreads]` | LSQ | PCStateWidth | Violator store PC (for SSIT training — ~~in MemDepUnit~~; LSQ-internal per ADR 0017/0043). Matches LSQ `state_violator_store_pc` |
 | `lsq_violation_load_seqnum[MaxThreads]` | LSQ | SeqNumWidth | Victim **load** seqNum — the younger load that executed early. This is the **squash boundary** (younger instructions are invalidated relative to this seqNum; see §3.1/§3.2 + round-3 CR1). Matches LSQ `state_violator_load_seq` |
-| `lsq_violation_load_pc[MaxThreads]` | LSQ | PCStateWidth | Victim load PC (for LFST training in MemDepUnit, AND for fetch redirect `ic_next_pc` — no advance). Matches LSQ `state_violator_load_pc` |
+| `lsq_violation_load_pc[MaxThreads]` | LSQ | PCStateWidth | Victim load PC (for LFST training — ~~in MemDepUnit~~; LSQ-internal per ADR 0017/0043 — AND for fetch redirect `ic_next_pc` — no advance). Matches LSQ `state_violator_load_pc` |
 | `violation_ack[MaxThreads]` | IEW Control → LSQ | MaxThreads | Per-thread ack. Asserted as a **one-cycle combinational pulse** in the same `@update_once` cycle IEW Control consumes the violation (ADR 0003, §4.5). LSQ clears the sticky violation (`lsq_violation_valid[tid]` and payload fields) on receipt in `@update_ff` of the next cycle |
 | `wb_inflight_count` | WriteBack | log2(MaxInFlight+1) | In-flight instruction count (issued-but-not-completed). Queried by IEW Control for drain readiness (§3.4) |
 | `wb_drain_complete` | WriteBack | 1 | No in-flight instructions in WriteBack's table (drain-side assertion of `wb_inflight_count == 0`) |
@@ -120,6 +120,8 @@ Forwards Commit's `bc_non_spec_seqnum` (§1.2) to the IQ as the non-speculative 
 | `iq_non_spec_thread` | ThreadIdWidth | Per-thread target for the non-speculative release. Resolves the scalar/per-thread inconsistency: `bc_non_spec_seqnum[MaxThreads]` is per-thread (§1.2), so the IQ must know which thread the release targets |
 
 ### 1.6b IEW Control → IQ: violation forwarding for StoreSet training (Combinational)
+
+> **SUPERSEDED (ADR 0043, LSQv2 cutover; was: the IQ→MemDepUnit StoreSet training path).** StoreSet training is **LSQ-internal** — the violation trains the StoreSet predictor directly inside the LSQ (ADR 0017: no IQ/MDU hop; predictor home: [LSQv2_StoreSetCL_SubBlock_Spec.md](LSQv2_StoreSetCL_SubBlock_Spec.md)). The `ic_violation_*` forward below is retained as the pre-ADR-0020/0043 record.
 
 IEW Control forwards the violation payload (store + load info) to the IQ so the IQ's MemDepUnit can train the StoreSet predictor (SSIT + LFST). This replaces gem5's direct `instQueue.violation(inst, violator)` call (`iew.cc:1334`) — round-3 C1.
 
