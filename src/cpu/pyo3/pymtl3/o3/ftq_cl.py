@@ -605,8 +605,11 @@ class FTQCL(Component):
             DECODE squash anchor — "the `bb_idx` of the FT that contains the
             resteer branch" when the decode bundle's stamped row is absent or
             stale (BPU v2 §1.4 flush-point rule).  BAC calls this with the
-            resteer branch's PC (`dec_bpu_pc`) and falls back to
-            `get_oldest_bpu_anchor` when no queued entry covers it.
+            resteer branch's PC (`dec_bpu_pc`); when no queued entry covers
+            it, this returns `None` and BAC FAILS the run in
+            `_anchor_or_fail` — there is no fallback to
+            `get_oldest_bpu_anchor` (that rung was removed, and it has no
+            BAC caller).
 
             `end_pc` is EXCLUSIVE (`start_pc <= pc < end_pc` — the FT spans
             `[start, end)`, `end = start + FT_SIZE` at BAC §3.3).

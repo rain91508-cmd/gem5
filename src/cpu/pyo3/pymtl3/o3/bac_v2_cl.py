@@ -903,8 +903,9 @@ class BACV2(Component):
                 #    residual F-73 orphan source): the round-28 LATCH
                 #    (`bc_bb_idx`, the ROB head's own row = the flush point
                 #    for the ROB-from-head + whole-FTQ discard), reachability
-                #    pre-filtered, FTQ-oldest as fallback — see
-                #    `_type0_anchor`.  NOT `BPU.cur_bb_idx` (the LIST TAIL,
+                #    checked in `_type0_anchor`; there is NO FTQ-oldest
+                #    fallback (removed — see `_type0_anchor`, fallback:
+                #    NONE).  NOT `BPU.cur_bb_idx` (the LIST TAIL,
                 #    frees nothing — BAC §3.2 P1's "else BPU.cur_bb_idx" is
                 #    FLAGGED DEFECTIVE).
                 anchor = (
@@ -999,8 +1000,11 @@ class BACV2(Component):
                 # not at the list-tail `BPU.cur_bb_idx`.  Type-0 decode
                 # squashes (PART 2, ruling 3) anchor at the FT that CONTAINS
                 # the resteer branch: the stamped row when it is live, else
-                # the FTQ entry covering the branch PC, else FTQ-oldest —
-                # NEVER `BPU.cur_bb_idx` (the list tail frees nothing).
+                # the FTQ entry covering the branch PC, else FAIL in
+                # `_anchor_or_fail` — NEVER `BPU.cur_bb_idx` (the list tail
+                # frees nothing) and never FTQ-oldest (the former rung 3
+                # fallback, removed; `get_oldest_bpu_anchor` has no BAC
+                # caller).
                 anchor = (
                     _anchor_or_fail(
                         tid,
