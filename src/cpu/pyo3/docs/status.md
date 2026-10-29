@@ -6,6 +6,20 @@
 
 ***
 
+Last updated: 2026-10-29 (**L2 TAGE spec review answered; BPU §1.6.2a amended.** The
+2026-10-28 review's T-01/T-03 were already ruled (S16/S17, ADR-0049 §10/§11), so they became
+spec text; T-02 corrected (the review's `front ← lookahead` is wrong: `front` advances at
+finalize with the FT's final branch keys; the checkpoint path is the pre-window image; the
+resolve mutates no history; a corrective restores raw `P` and re-applies the leading members +
+`Z`); **R-1 found and ruled**: the 80-bit `H_i` image cannot restore/advance the 400-bit `P`,
+so the checkpoint stores raw `P` + `H_i` (568 b + valid, 576 b with spare, ≈18 Kib per thread at
+32 rows); T-04 accepted and expanded (per-bank buffer depth **4** per ADR-0050 D5, a refused
+event held/never dropped, resolve read budget = 8 tagged + base, active-bank port rule); T-05
+budget recorded (stage 3 ≈8–13 NAND2; latency stays 4); T-06/T-07/T-08/T-09 fixes applied;
+BAC §9 TAGE row and the `params.py` `BPULatency` comment fixed. Response:
+`docs/reviews/bpu-l2-tage-spec-review-response-2026-10-29.md`. `spec_law_scan` clean; docs-only,
+no model change. Next: the phase-2B implementation plan under #138.)
+
 Last updated: 2026-10-28 (**L2 TAGE phase 2B spec written — BPU §1.6.2a.** 8 tagged
 tables × 1024 (32 banks × 32, direct-mapped, 17-bit entry, 1RW + 2-entry read-first
 buffer/write-to-read bypass) plus a separate 1024 × 2b base; history ladder

@@ -187,8 +187,10 @@ class O3Params:
     )
     TakenOnlyHistory = False  # GHR built from all branches (Spec Section 6)
 
-    # BPU pipeline latency: 1 or 2 cycles (Spec Section 8.1)
-    BPULatency = 1  # Default single-cycle; set to 2 for TAGE
+    # BPU pipeline latency: 1 for the one-cycle configuration. TAGE is an L2
+    # engine selected by L2Enable + predict_latency = 4 (BPU §1.6.2a/§7.1),
+    # not this knob.
+    BPULatency = 1
 
     # BTB configuration (Spec Section 6, Section 8.2)
     BTBEntries = 4096
