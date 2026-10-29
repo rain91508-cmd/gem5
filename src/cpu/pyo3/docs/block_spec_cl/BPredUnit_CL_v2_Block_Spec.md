@@ -420,8 +420,9 @@ requires the multi-cycle transport (`L2Enable = true`) and
 `predict_latency = 4`; no single-cycle TAGE configuration exists (GK-2). The
 design record is ADR-0049 §10/§11, ADR-0050, and the plan-set
 `2026-09-26-plan-set-l1-l2-tage.md` S2/S3/S13–S17/S20/S21b. This section is
-normative for phase 2B; the current model rejects `TAGE` until the phase-2B
-implementation lands.
+normative for phase 2B; the model selects `TAGE` only with `L2Enable = true`
+and `predict_latency = 4`. The transport's finalize/checkpoint wiring is the
+remaining phase-2B increment.
 
 **1. Geometry.**
 
@@ -711,23 +712,42 @@ store from the L1 alone must see that it widens.
 - **Selection:** `cfg_cpred_l2_type = {gshare, bimodal, TAGE}`; TAGE requires
   `L2Enable = true` and `predict_latency = 4`, and the construct rejects any
   other latency for TAGE. There is no one-cycle TAGE path.
-- **Model (phase 2B target):** `TageV2CL` (`o3/tage_v2_cl.py`) **will
-  implement** the L2 direction engine's `window_at`, `train_req` and
-  `counter_at` ports, plus the snapshot query and the path/checkpoint
+- **Model (phase 2B):** `TageV2CL` (`o3/tage_v2_cl.py`) implements the L2
+  direction engine's `window_at`, `train_req` and `counter_at` ports, the
+  stage-3 `window_result`, the path writers and the snapshot/checkpoint
   readers. The BPU owns the L2 transport and the checkpoint; the TAGE is a
-  child selected by `cfg_cpred_l2_type`. Until phase 2B lands the construct
-  rejects `"TAGE"` (§1.6.2a scope), so no configuration can silently run a
-  larger gshare in its place.
+  child selected by `cfg_cpred_l2_type`. Phase 2B builds one thread's path
+  state, so the construct refuses `cfg_num_threads != 1` until the
+  per-thread split lands. The construct selects TAGE only with
+  `L2Enable = true` and `predict_latency = 4`, so no configuration can
+  silently run a larger gshare in its place.
 - **Ports.** The shared `train_req` shape is §1.6.2's; the TAGE-specific
   fields and purposes are:
 
   | Port | Shape | Purpose |
   |---|---|---|
-  | `window_at` | `{keys[16], count, tag_image {ghr[20], H_i[8][10]}} → {value[16]}` | the stage-1 window read; each `value` is the final 2-bit counter, available at stage 3 |
+  | `window_at` | `{keys[16], count, tag_image {ghr[20], H_i[8][10]}}, path_mode` | the stage-1 window read; path mode advances the lookahead by the FT's resident keys; each `value` is the final 2-bit counter, available at stage 3 |
+  | `window_result` | `{} → {in_flight_id, slots[16], h_i}` | the stage-3 answer, consumed exactly once by stage 4; `h_i` is the pre-advance image the checkpoint stores |
+  | `finalize_path` | `{keys[k]}` | stage 4 advances the raw-`P` front with the FT's final resident keys (program order) |
+  | `retry_path` | `{}` | §3.9 retry: `lookahead ← front` |
+  | `squash_path` | `{ckpt, leading_keys, z_key}` | §3.4's corrective raw-`P` restore; wired with 6c.3 |
+  | `flush_pipeline` | `{}` | a squash/retry voids every accepted-but-unfinalized window; clear stages 1-3 and a pending accept |
   | `train_req` | `{key, taken, ckpt_idx}`, with `rdy()` | the sole training event (§3.8); atomic four-write; a false `rdy()` is held and re-offered, never dropped |
   | `counter_at` | `{key} → value` | debug/fv single-cell read; **not** the fill or triple source (those use the stage-3 values) |
   | snapshot query | `{ckpt_idx, slot} → {provider, alternate, sat, base}` | the terminal snapshot and the BPU's stage-3 query |
   | checkpoint readers | `chkpt_ghr_at(idx)`, `chkpt_path_at(idx) → {P, H_i}` | §3.4's restore and diagnostics |
+
+  **Ordering.** The BPU's accept is captured at `predict_ft` and its `window_at`
+  is issued from the BPU's own pass **after** that pass's finalize, with the
+  parent edge `U(up_process) < U(TAGE.up_process)` making the stage-1 register
+  enter in the accepted cycle. The shared pipeline admits a window only if a
+  stage is free **now**, or that pass's finalize will consume the held result
+  — the eldest in-flight window is due and the finalize is not stalled on the
+  FTQ-full / entry-coverage terms. A due-but-stalled finalize therefore refuses
+  the accept (a refused `window_at.rdy()` is a construction bug, not
+  backpressure). A squash flushes the pipeline at the kill; a §3.9 retry both
+  flushes it and drops the younger window's accept, because BAC generates
+  before the retry is known.
 - **Bank/port:** 32 banks/table, 1RW, 4-entry buffer, write-to-read bypass,
   16 active/16 idle banks, 144 reads/window, four stages. The base is the same
   geometry at 1024 × 2 b.

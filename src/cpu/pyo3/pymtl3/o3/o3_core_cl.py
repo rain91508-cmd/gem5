@@ -75,6 +75,7 @@ class O3CoreCL(Component):
         cfg_initial_pc=0,
         cfg_l2_enable=False,
         cfg_predict_latency=2,
+        cfg_cpred_l2_type="gshare",
     ):
         # ------------------------------------------------------------------
         # Sub-components (ADR 0001)
@@ -95,6 +96,7 @@ class O3CoreCL(Component):
             cfg_initial_pc=cfg_initial_pc,
             cfg_l2_enable=cfg_l2_enable,
             cfg_predict_latency=cfg_predict_latency,
+            cfg_cpred_l2_type=cfg_cpred_l2_type,
         )
 
         _control_kwargs = {

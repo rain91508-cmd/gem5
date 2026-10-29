@@ -215,8 +215,9 @@ class O3Params:
     # BPredUnit v2 1.8/7.1). Off with L2Enable: the stage is constructed with
     # the transport, exactly like the L2 BTB array. Same engine family at a
     # larger, BANKED geometry; its checkpoints are the L1 cPred's list, not a
-    # second chain. `TAGE` is phase 2B and raises rather than falling back.
-    CPredL2Type = "gshare"  # {gshare, bimodal}; "TAGE" -> phase 2B (raises)
+    # second chain. `TAGE` is phase 2B and requires the armed four-stage
+    # transport; it never falls back to a larger gshare table.
+    CPredL2Type = "gshare"  # {gshare, bimodal, TAGE}; TAGE needs L2Enable + latency 4
     # ADR-0050 D2: cPred-L1's bank count. Separate from L2's by R2 — the two
     # levels are two tables with two index spaces, and a sweep that moves them
     # ADR-0050 R10 — both counts are sized for a WINDOW-WIDE read, because the BTB

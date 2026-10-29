@@ -330,6 +330,10 @@ class GshareV2CL(Component):
             # so the raw SM forwarding port is named `chkpt_alloc_sm`.
             s.chkpt_alloc_sm = CallerIfcCL()
             s.chkpt_alloc_sm //= s.chkpt.alloc
+            # TAGE-6c.3a: the finalize completes an allocated entry with the
+            # TAGE map (the gshare payload stays the `(valid, ghr)` prefix).
+            s.chkpt_write_sm = CallerIfcCL()
+            s.chkpt_write_sm //= s.chkpt.write_entry
             s.chkpt_release_head = CallerIfcCL()
             s.chkpt_release_head //= s.chkpt.release_head
             s.chkpt_squash_to = CallerIfcCL()
@@ -872,6 +876,12 @@ class GshareV2CL(Component):
                 rdy=lambda: not s._chkpt_full(),
                 Type=CPredChkptAllocReq,
             )
+            # The finalize's field update into the entry it just allocated.
+            s.chkpt_write = CalleeIfcCL(
+                method=lambda idx, data: s._do_chkpt_write(idx, data),
+                rdy=lambda: s.chkpt_write_sm.rdy(),
+                Type=None,
+            )
 
         # Query set (debug / fv / drain; untyped, as v1).
         s.curr_ghr = CalleeIfcCL(
@@ -879,6 +889,13 @@ class GshareV2CL(Component):
         )
         s.chkpt_ghr_at = CalleeIfcCL(
             method=lambda tid, idx: s._chkpt_ghr_at(tid, idx),
+            rdy=lambda: True,
+            Type=None,
+        )
+        # TAGE-6c.3b: the stored map at `idx` (None for a gshare/bimodal
+        # entry, which carries only the ghr prefix).
+        s.chkpt_payload_at = CalleeIfcCL(
+            method=lambda tid, idx: s._chkpt_payload_at(tid, idx),
             rdy=lambda: True,
             Type=None,
         )
@@ -1953,6 +1970,32 @@ class GshareV2CL(Component):
         return s.chkpt_alloc_sm(
             s._cfg_tid_implicit, (True, ghr & s._cfg_ghr_mask)
         )
+
+    def _do_chkpt_write(s, idx, data):
+        """Complete an allocated checkpoint entry (TAGE terminal/path map).
+
+        The entry keeps `(valid, ghr, map)` so `_chkpt_ghr_at` — and every
+        gshare/bimodal consumer — reads exactly the value the alloc stored.
+        """
+        assert s.chkpt_write_sm.rdy(), (
+            "GshareV2CL: the checkpoint write buffer refused a finalize field "
+            "update; the store's cfg_max_write_entries is under-sized"
+        )
+        return s.chkpt_write_sm(idx, data)
+
+    def _chkpt_payload_at(s, tid, idx):
+        """The TAGE map stored at `idx`, or None (gshare/bimodal entry).
+
+        Only the TAGE finalize appends a map; every other entry is the
+        `(valid, ghr)` pair, so the reader is total over both shapes.
+        """
+        if s._cfg_chkpt_reader is not None:
+            return s._cfg_chkpt_reader(tid, idx)
+        if 0 <= idx < s.chkpt_depth():
+            entry = s.chkpt_get_by_index(idx)
+            if entry is not None and entry[0] and len(entry) >= 3:
+                return entry[2]
+        return None
 
     def _chkpt_ghr_at(s, tid, idx):
         """Stored H0 image at `idx`, or None when the slot is not live.

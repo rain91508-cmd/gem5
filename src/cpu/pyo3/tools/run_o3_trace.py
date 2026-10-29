@@ -221,6 +221,20 @@ def main(argv=None):
     )
 
     parser.add_argument(
+        "--cpred-l2-type",
+        default="gshare",
+        choices=("gshare", "bimodal", "TAGE"),
+        help="cPred-L2 engine for the composed core.  TAGE implies "
+        "cfg_l2_enable + predict_latency 4 (BPU 1.6.2a).",
+    )
+    parser.add_argument(
+        "--l2",
+        type=int,
+        default=None,
+        help="Arm the L2 transport at this predict latency (omit for the "
+        "one-cycle configuration, unless --cpred-l2-type TAGE).",
+    )
+    parser.add_argument(
         "--mem-latency",
         type=int,
         default=0,
@@ -295,6 +309,13 @@ def main(argv=None):
     print(f"line_trace={args.line_trace} commit_trace={args.commit_trace}")
     print(f"max_len={args.max_len} seed={args.seed}")
 
+    l2_over = {"cfg_cpred_l2_type": args.cpred_l2_type}
+    if args.l2 is not None:
+        l2_over["cfg_l2_enable"] = True
+        l2_over["cfg_predict_latency"] = args.l2
+    if args.cpred_l2_type == "TAGE" and args.l2 is None:
+        l2_over["cfg_l2_enable"] = True
+        l2_over["cfg_predict_latency"] = 4
     dut = O3CoreBareMetalTbCL(
         exit_addr=0x80001000,
         max_threads=1,
@@ -302,6 +323,7 @@ def main(argv=None):
         tlb_latency=args.tlb_latency,
         max_cycles=args.max_cycles,
         cfg_initial_pc=elf_entry,
+        **l2_over,
     )
 
     ifc_file = None

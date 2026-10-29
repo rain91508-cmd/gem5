@@ -88,6 +88,7 @@ class FrontendV2(Component):
         cfg_cpred_type="gshare",
         cfg_l2_enable=False,
         cfg_predict_latency=2,
+        cfg_cpred_l2_type="gshare",
     ):
         s._cfg_max_threads = cfg_max_threads
         s._cfg_ftq_entries = cfg_ftq_entries
@@ -142,6 +143,7 @@ class FrontendV2(Component):
                     cfg_cpred_type=cfg_cpred_type,
                     cfg_l2_enable=cfg_l2_enable,
                     cfg_predict_latency=cfg_predict_latency,
+                    cfg_cpred_l2_type=cfg_cpred_l2_type,
                 ),
             )
             # cl_check: allow=R30

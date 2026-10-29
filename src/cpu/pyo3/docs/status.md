@@ -6,6 +6,91 @@
 
 ***
 
+Last updated: 2026-10-29 (**TAGE-6c.2b LANDED — the BPU accept/result transport runs.**
+The TAGE accept is buffered at `predict_ft` and issued from the BPU's `up_process` **after**
+`_do_finalize`, where the due window's stage-3 result has just been released; the TAGE
+`U(up_process)` runs after the BPU's (`U(up_process) < U(cpred_l2.up_process)` for every L2
+engine), which is load-bearing and was measured failing without it (the accept slipped one
+cycle and the latency-4 result missed its finalize, `window_result()` None inside
+`_vet_l2_members`). Finalize consumes exactly one `window_result()` per window — including
+the L2-miss abstention and branch-less windows — and pushes the FT's final resident keys via
+`finalize_path`; §3.9 retry calls `retry_path`; the TAGE train is skipped until 6c.3 supplies
+the checkpoint reader. **Squash/retry kill:** the BPU ring and the TAGE pipeline shadow each
+other, so a squash or retry now flushes the TAGE stages (`flush_pipeline`) at all three sites —
+BAC's in-tick void, the between-tick void applied by `up_commit` (which cannot call a child
+port, so it publishes `_state_tage_flush_owed` for `up_process` to pay), and `_do_retry`;
+`window_at.rdy()` treats a pending flush as a free pipeline so the post-kill accept in the same
+pass survives. A retry additionally drops the younger window BAC generated before the retry was
+known (`_pending_tage_req[tid] = None`); without it the TAGE held a result for a window the ring
+had killed. The kill pins are a two-window squash witness (A finalizes, B is stranded, C must
+read its own seeded path image) and a shape-retry witness with a same-pass younger accept; each
+was falsified by disabling its rule. A
+squash's *path* restore and the 576-bit checkpoint payload remain 6c.3. **Single-thread
+boundary:** the TAGE path/retry state is one copy, so TAGE + `cfg_num_threads != 1` is refused
+until 6c.3 makes it per-thread. Gates: TAGE **109 passed + 1 xfail** (the due-gate pin stays
+xfail until the composed 6c.4 order), BPredUnitV2 **681 passed + 2 xfailed**, `cl_checker
+--fv-strict` TAGE clean (9 waivers) and BPU **39 errors / 3 warnings / 27 waivers** = the
+canonical verdict (R20 on the new pending accept slot and R24 on an `append` were fixed in
+place; R33 waived for the one construct-level string decode). **6c.3a landed the same day:**
+the L1 checkpoint entry stays `(valid, ghr)` at allocation and the TAGE's finalize completes
+it as `(valid, ghr, map)` — the pre-window raw `P` from `checkpoint_image()` (read before the
+front advances), its `H_i` (asserted equal to the consumed result's carried image), the
+accept-time GHR, and the stage-3 terminal map; a continuing window does not rewrite the row's
+entry, and `chkpt_ghr_at` reads the same ghr for every engine. New `chkpt_write` on the L1
+owner engines, `cpred_chkpt_write`/`cpred_l2_checkpoint_image` on the BPU, and
+`_vet_l2_members` now returns the consumed `window_result`. Two pins in
+`test_tage_v2_ckpt_transport.py`; BPU **683 passed + 2 xfailed**, checker clean at baseline.
+**6c.3b landed:** the TAGE `train_req` is the spec shape
+`{key, taken, ckpt_idx, d6_sat}` — it reads the row's map through the injected
+`cfg_chkpt_reader` (the L1's `chkpt_payload_at`), trains at the map's `H_i` (I1), derives
+its own `predicted_taken`, and recomputes provider/alternate (S16). The BPU passes the row's
+D6 bit as `d6_sat`: the L1 leg filters as before, while the TAGE withholds only the provider
+counter and still runs useful/allocations/base; the pair-skew census is gshare-only. A
+bank-buffer refusal is **held** and re-offered before the next resolve (D5), with a second
+refusal while held the should-never-fire `cpred_l2_train_skid_full`. Pins: the component
+checkpoint-image train, the BPU resolve-at-checkpoint-image (falsified by disabling the TAGE
+leg), and the hold/re-offer (falsified by disabling the hold). BPU **686 passed + 2
+xfailed**, checker at baseline. **6c.3c landed:** a type-1 squash reads the anchor row's map,
+collects its resident keys below Z in program order, and calls the TAGE's `squash_path`;
+the ff restores raw `P` + the leading keys + Z, the path analogue of `g'`. A type-0 bulk
+squash has no Z and keeps the pipeline flush with an accuracy-only path staleness (recorded
+as an open spec question if §6's "a squash's path repair" is meant to include type 0).
+Pin: `test_a_corrective_restores_the_tage_path_from_the_anchor_map` (two-member window,
+Z = the interior; the path becomes `push(0, z_key)`, not the post-finalize pair), falsified
+by disabling the call. BPU **687 passed + 2 xfailed**, checker at baseline.
+**Per-thread TAGE is deferred, not forgotten:** the path/retry/squash state is replicable,
+but the TAGE is ONE shared engine (one 16-slot window read per cycle, `predict_latency = 4`),
+so two threads predicting in one cycle need a shared admission/serialization policy the spec
+does not define. The single-thread guard from 6c.2b stands as the recorded phase-2B limit.
+**6c.4 composed TAGE-L2 is underway:** `cfg_cpred_l2_type` now threads TB → `O3CoreCL` →
+`FrontendV2` → `BACV2` → `BPU`; the worker has `--cpred-l2-type`, the runner `PYO3_L2_TYPE`
+(with `PYO3_L2=4`), and `run_o3_trace.py` `--cpred-l2-type`/`--l2` (TAGE implies L2 + latency
+4). The first composed runs found a real admission defect: the due gate admitted the 4th
+accept when the eldest was due, but a due finalize can stall (FTQ full / no coverage) and the
+held TAGE result keeps the pipe full — `window_at.rdy()` then asserted inside
+`_issue_tage_accepts`. `_tage_accept_admissible` now also requires that the pass's finalize is
+not stalled (pinned by `test_the_accept_gate_refuses_when_a_full_pipe_cannot_be_drained`).
+Composed streams (normalized: `seq=`, the `(reg=Ppid)` suffix and the final `# HALTED cyc=`
+dropped) are architecturally identical: `add` 2463→2523 (dark pair), `rvc` 1720→1605 (dark),
+`memcpy` 37,870→**37,619** and `median` 49,789→**55,067** (armed pair, 42,859 / 18,289 lines
+identical). A real path bug was found and fixed on the way: the TAGE advanced raw `P` with
+EVERY window record, but the FT is truncated at its terminal — both the accept-time member
+keys and the finalize keys now stop at the terminal (the branch-less early-return arm still
+captures its empty-path TAGE request). Pinned at the lookahead and the front, each half
+falsified; it cut median's retry fills 3,770 → **3,284**. Accuracy on `median` (armed pair)
+is still worse for TAGE: mispredict squashes 2,780 → **2,986**, retry fills 0 → 3,284, D6
+withheld 2,011 → 1,507; the retry storm is the open S17/accuracy investigation (no reset
+added speculatively). The first 204 TAGE set died on the trap tests at the `folds(P) ==
+carried H_i` assertion: a type-0 squash leaves the lookahead stale (the recorded 6c.3c open
+item), so the map now stores the CARRIED `H_i` (the image the read used) and keeps `P` for
+the corrective; `scall`/`dirty`/`lrsc` then pass (1,507/2,404/17,056 cycles). **The full
+204 `-p-` armed TAGE set is 204/204 PASS** (`PYO3_L2=4 PYO3_L2_TYPE=TAGE`, every row names
+`l2=4 l2type=TAGE`). **Final gates on the frozen tree: dark 204/204, gshare-armed 204/204,
+TAGE-armed 204/204**, each run with the venv on PATH; all TAGE changes are gated by
+`_cfg_cpred_l2_is_tage` and the gshare checkpoint prefix is unchanged. Remaining accuracy
+follow-up: the S17 `uroom` starvation measurement on `median` (no reset added speculatively)
+and the type-0 bulk-squash path repair, which is an open spec question.)
+
 Last updated: 2026-10-29 (**L2 TAGE spec review answered; BPU §1.6.2a amended.** The
 2026-10-28 review's T-01/T-03 were already ruled (S16/S17, ADR-0049 §10/§11), so they became
 spec text; T-02 corrected (the review's `front ← lookahead` is wrong: `front` advances at
@@ -17,8 +102,28 @@ so the checkpoint stores raw `P` + `H_i` (568 b + valid, 576 b with spare, ≈18
 event held/never dropped, resolve read budget = 8 tagged + base, active-bank port rule); T-05
 budget recorded (stage 3 ≈8–13 NAND2; latency stays 4); T-06/T-07/T-08/T-09 fixes applied;
 BAC §9 TAGE row and the `params.py` `BPULatency` comment fixed. Response:
-`docs/reviews/bpu-l2-tage-spec-review-response-2026-10-29.md`. `spec_law_scan` clean; docs-only,
-no model change. Next: the phase-2B implementation plan under #138.)
+`docs/reviews/bpu-l2-tage-spec-review-response-2026-10-29.md`. `spec_law_scan` clean for the
+spec edits. **Implementation started the same day:** TAGE-1…5, the stage-2/stage-3 read/select split,
+the `TageV2CL` CL component (103 unit tests), **TAGE-6c.1 BPU selection** and **TAGE-6c.2a TAGE
+path ownership** landed; the component is `cl_checker --fv-strict` clean with 8 documented
+waivers. TAGE now constructs only with `L2Enable = true` + `predict_latency = 4`; the two phase-2B
+rejection pins are restated as selection pins; the full BPredUnitV2 suite is **674 passed +
+1 xfail**. The TAGE owns the pre-advance stage-1 image, lookahead/front path, finalize/retry/
+squash motion and `checkpoint_image`, and every `WindowResult` carries the checkpoint `h_i`. The
+TAGE is selectable but not yet runnable end-to-end — the BPU's accept/result wiring and the
+L1-owned 576-bit checkpoint payload are TAGE-6c.2b. **6c.2b.1 landed 2026-10-29:** the TAGE
+exposes `up_process`/`up_tage` and the BPU's parent→child ordering edge is unconditional for
+TAGE; full BPredUnitV2 is 674 passed + 1 xfail. **Plan check found the next blocker:** the BPU's
+`predict_ft` callee (BAC `up_tick`) precedes the BPU `up_process` finalize, so the TAGE's
+`window_at.rdy` sees the stage-3 result of the window being finalized as still valid; with three
+stages + bound 4 the 4th accept is refused and the steady state can lose a cycle. Recommended fix:
+call the TAGE `window_at` from the BPU `up_process` after `_do_finalize` (accept data buffered at
+`predict_ft`) — then the accept/finalize path/retry edits. **Follow-up from the same check:** the
+TAGE's stage-3 result is held one cycle before the age-4 finalize consumes it, so the BPU's
+`predict_ft.rdy` for TAGE needs a due gate (`occ < 3 or (occ == 3 and the oldest is due)`) and the
+finalize-stall path must refuse the accept; the in-flight bound stays 4, but the effective accept
+capacity is three stages plus the finalize cycle. The L1 checkpoint payload and the train adapter
+remain 6c.3. Staging plan: `docs/superpowers/plans/2026-10-29-plan-tage-2b-tdd.md`.)
 
 Last updated: 2026-10-28 (**L2 TAGE phase 2B spec written — BPU §1.6.2a.** 8 tagged
 tables × 1024 (32 banks × 32, direct-mapped, 17-bit entry, 1RW + 2-entry read-first
