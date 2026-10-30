@@ -54,7 +54,7 @@ field's **meaning** changes.
 
 | Field | Width | New/changed | Description |
 |---|---|---|---|
-| `window_base` | AddrWidth | **NEW** | `align_down(start_pc, FT_SIZE)`. Carried so Fetch needs no `FT_SIZE` and Decode can compute slot indices. |
+| `window_base` | AddrWidth | **NEW** | `align_down(start_pc, FT_SIZE)`. Carried so Fetch and Decode can compute slot indices from the stated base. It does **not** remove Fetch's need for `FT_SIZE`: Fetch still aligns to, requests, and sizes by `FT_SIZE` windows (§2.1a; CL `_cfg_fetch_window = FT_SIZE_BYTES`, window-aligned request in `_align_to_buffer`). |
 | `slots_valid` | 16 bits | **NEW** | Member bitmap at 2B granularity of the window, indexed **absolutely**: bit *i* = a BTB-resident member's **last-2-byte** granule is at offset `2i` from `window_base` (BAC §0.2(1)), so the member's START is `2i` for a 16-bit branch and `2i − 2` for a 32-bit one. A member can therefore be marked in a window that fetched only its trailing half — BAC §0.2(6) rules which FT owns such an instruction, and §2.1 states Fetch's side of it. **Bit-for-bit identical to the BPU row's `ft_bitmap` (BPU v2 §2.1)** — chosen deliberately so the whole v2 frontend has **one member-set representation and no conversion at any boundary**. Member `i` sets bit `records[i].offset`, which is **absolute**, not the FT-relative index `i`. |
 | ~~`slot_size`~~ | — | ~~NEW~~ **DELETED (ADR-0051 OQ-2).** **DELETED by ADR-0051's OQ-2 ruling (2026-10-09).** The field existed because `inst_size` cannot be implied by a presence bit, and it died for the reason §0.2 gives: after §0.2(2) no range endpoint reads a size, after §0.2(1) no key does, and Fetch's attach takes the length from its own pre-decode of the instruction (delta §2.1). The audit that settled it is blunt — the payload was carried by four files and read by none.
 | `is_branch` | 1 | **MEANING CHANGED** | v1: "the exit instruction is a branch". v2: **"this FT ends the BB"** (BAC §1.1 R1) — at least one BTB record was hit in the window. It is NOT terminal-ness: `is_branch=1` with `term_kind=NO_TERMINAL` is **legal and common**, an all-not-taken member set that ends the BB at the window edge with no taken branch at all. |
@@ -105,78 +105,54 @@ propagation. Consequences:
      already lists it as removed as v1-dead); nothing in v2 may key an FTQ
      lookup on `bb_idx`.
 
-### 1.3 `clear_head_history` (delta on FTQ §4.5) — **behaviour change, load-bearing**
+### 1.3 `clear_head_history` (delta on FTQ §4.5) — **DELETED (ADR-0052 D13)**
 
-**v1:** clears `bb_idx` **and** `bpu_history_valid` on the head entry.
+**This section is no longer normative.** `clear_head_history` and the
+`bpu_history_valid` bit it cleared are deleted outright (FTQ §4.5,
+ADR-0052 D13 ruling 5). There is no `clear_head_history` method, port,
+or caller in the CL, and no `bpu_history_valid` field on the FTQ entry.
 
-**v2:** clears **only `bpu_history_valid`**. `bb_idx` **must not be cleared.**
+**What this section used to say, and why it is gone.** v1 cleared
+`bb_idx` **and** `bpu_history_valid` on the head entry; an earlier v2
+form cleared only `bpu_history_valid`, on the grounds that Fetch
+stamped every instruction from the head's `bb_idx` and clearing it
+would stamp row 0. That whole mechanism is now moot: the pop is
+unconditional, and its only failure case was `bpu_history_valid` —
+a bit whose only clearing event was `clear_head_history`, itself
+defined as same-cycle with the pop, so a refusal was unreachable by
+construction. The surviving law is in FTQ §1.1/§3.1: an entry's
+`bb_idx` is **never cleared while it lives**, and (see §1.5 below)
+no entry field is mutated post-insert at all.
 
-*Why this is not cosmetic:* in v1, clearing the head's `bb_idx` was benign
-because a non-branch FT re-derived its index by inheritance and nothing
-downstream re-read the head's field. In v2, **Fetch reads `head.ft_bb_idx` on
-every FT to stamp every instruction** (§2.1 below). Clearing it would stamp
-`bb_idx = 0` on that FT's instructions, and commit-walk training would then
-target row 0 — a silent, systemic wrong-row train. The field is still *carried*
-after the clear (it is needed for attach); only its "is this a fresh checkpoint"
-role retires, which is what `bpu_history_valid` alone already expresses.
+### 1.4 Head re-push — **DELETED (ADR-0052 D13)**
 
-### 1.4 Head re-push — the FTQ re-supplies its head every cycle it is valid
+**This section is no longer normative.** There is no head push protocol
+in the implementation: no FTQ head register, no `_head_reg` /
+`_head_valid` / `_sram_read_pending`, no `_pending_push_to_fetch`, and
+no Fetch head cache or `ftq_from_method` to re-supply. All of those
+appear in the CL only in deletion comments (FTQ §1.2, FTQ §4.2).
 
-**This is the delta's one behavioural addition to the v1 push protocol, and it
-closes a permanent-stall hole.**
+**What this section used to say, and why it is gone.** v1 pushed the
+FTQ head to Fetch on five head-change events (squash, `reset_state`,
+`clear_head_history`, `pop_head`, insert-into-empty-queue); this delta
+added a re-push "whenever it has a valid head to offer" to close a
+hole in which Fetch, having dropped its cached head, parked in
+`FtqWait` forever because no further push arrived. That hole is moot
+under D13: Fetch holds no cached head copy to drop, `FtqWait` is
+itself deleted (D9.4 ruling 1), and the D11 in-flight-delivery race
+was a rule about a copy arriving after the original was destroyed —
+with no copy, there is no such race.
 
-**v1's rule (retained for the head-change events):** the FTQ pushes its head to
-Fetch on the five **head-change** events — squash, `reset_state`,
-`clear_head_history`, `pop_head`, and insert-into-empty-queue.
-
-**The hole.** Those are all *events*. A consumer that drops its cached copy
-**after** the one push is never re-supplied: the FTQ holds a perfectly good head
-while Fetch's cache is empty, and Fetch parks in `FtqWait` forever (the state is **DELETED**, D9.4 ruling 1; the name is
-the v1 bug's). Measured on
-the composed frontend: a decode-squash redirect makes Fetch drop the head via its
-own (required) pop + `clear_head_history` pair, whereupon
-
-```
-cyc | ftq_count ftq_head_valid ftq_head | fetch_cached | Fetch status
-  6 |     4        True          0x1004   | 0x1004       | Squashing
-  7 |     5        True          0x1004   | None         | FtqWait (DELETED) <- dropped
-  8 |     6        True          0x1004   | None         | FtqWait (DELETED) <- stuck
-  9 |     7        True          0x1004   | None         | FtqWait (DELETED) <- stuck forever
-```
-
-The FTQ is ready and its count is *climbing* (BAC keeps inserting); only the
-re-supply is missing.
-
-**The rule (normative).** The FTQ pushes its head whenever it has a valid head to
-offer, not only on the head-change events:
-
-```
-push if  _pending_push_to_fetch[tid]                 # the five v1 events
-      or (_next_head_valid[tid] and _next_ftq_count[tid] > 0)
-```
-
-**The push is idempotent**, which is what makes the unconditional form safe:
-Fetch caches the entry, and its `ftq_from_method` already **discards**
-invalid-head pushes (`head_valid=False` or `head_entry=None`), so a repeat push
-of an unchanged head causes no state change on the consumer side.
-
-**Idempotence is also what lets the consumer drop a delivery it races (ADR 0052
-D11).** A push and a redirect can be armed in the same cycle — this block's
-push runs before Fetch dispatches the squash — and then the delivered head IS
-the head the redirect destroys. Fetch's clear of its cached head therefore
-consumes the in-flight delivery as well; nothing is lost, because the rule
-above re-delivers the surviving head on the next cycle. Applying the delivery
-after the clear instead leaves Fetch assembling, and releasing, a fetch target
-the queue no longer holds.
-
-**The `_next_ftq_count > 0` guard** keeps the push off a genuinely empty FTQ.
-**`_next_head_valid`** keeps it off a cleared cache — but note it is legitimately
-`False` for one cycle after a **pop**, while `_next_sram_read_pending` refills
-the head from the SRAM (the v1 read bubble). A re-push therefore does not fire
-during that bubble, and consumers must not treat a single-cycle `False` as an
-empty queue. With the guard, the frontend resumes: Fetch leaves `FtqWait` (DELETED) the
-cycle the refilled head is available and PC advances (the head is available on the refill cycle, at
-c=7 → `Running` at c=8 → PC `0x1008 → 0x1014 → 0x101c`).
+**What replaced it (the law today).** The FTQ's one head view is the
+StorageManager chain head, presented through the peek cursor
+(`ftq_peek_peek` / `ftq_peek_advance` / `ftq_peek_reset`, FTQ §1.2).
+Fetch's only head view is the stamp latched into the assembly stage
+at fill (Fetch §3.10 / §4.2, ADR-0052 D9.1): the stamp created when
+the target was requested travels into the stage with the entry's
+bytes. A squash or reset re-seats the peek cursor (never-seated, so
+it names the head) rather than re-pushing a head, and the requester
+— not a head read — is what raises the next I-cache request for the
+presented target (Fetch §3.10, ADR-0052 D15).
 
 ### 1.5 Insert-path additions
 
@@ -187,8 +163,10 @@ c=7 → `Running` at c=8 → PC `0x1008 → 0x1014 → 0x101c`).
 - The single pending insert slot (`_pending_bac_insert`) is unchanged: BAC v2
   emits ≤1 FT/cycle structurally (`maxFTPerCycle = 1`).
 - `slots[]` is **immutable** after insert (write-once, like the rest of the
-  entry). No field of the entry is mutated post-insert except the two
-  `clear_head_history` targets — and per §1.3 that is now one.
+  entry). No field of the entry is mutated post-insert. The
+  `clear_head_history` exception that used to follow this sentence is
+  deleted with §1.3 (ADR-0052 D13): that clear was the only post-insert
+  mutation, and it no longer exists.
 
 ### 1.5 What is NOT changed
 
@@ -543,7 +521,7 @@ see §5.4).
 | Cycle | FTQ | Fetch | Decode |
 |---|---|---|---|
 | N | BAC drives `bac_to_ftq` (≤1 FT) | — | — |
-| N+1 | entry inserted; head register updated | read head; begin I-cache | — |
+| N+1 | entry inserted; presented via the peek cursor (no head register) | requester presents the target: allocate a ledger entry, raise the I-cache request, and consume the presentation in one cycle (Fetch §3.10, ADR-0052 D15) — no head read | — |
 | N+2 | — | per inst: `slot=(pc+inst_size−2−window_base)>>1` (key slot, §2.1); attach `{bb_idx, is_member}`; mark ① on `is_exit ∧ is_branch`; the exit carries the target's stated terminal (`term_kind`/`term_slot`) and **nothing else happens at the edge** — no jump, because assembly steers with no address (§2.2, ADR-0052 D16) | receives insts next cycle |
 
 Unchanged from v1 §4 of each spec except the two new entry fields riding the
@@ -555,42 +533,60 @@ existing path.
 
 Each item: what was checked, against what, and the verdict.
 
-### 5.2 Terminal-less FT ending instruction (ruled)
+### 5.2 `is_exit` — positional (ruled G3)
 
-**Ruling (user):** *for a terminal-less FT, the ending instruction is
-the one that ends at the last byte of the FT's aligned address, **or crosses** the
-FT aligned end boundary.*
-
-**Attribution superseded 2026-10-09 by BAC §0.2(6); the `>=` form below stands.** The crossing
-instruction is still *identified* by this test, but where the crossing instruction is a branch its
-**owner** is the FT holding its last-2-byte granule — the next FT, which is the one whose window
-read contains the member's bit and whose prediction covers it. What this ruling decided (which
-instruction ends an FT, so the BB row is always released) is unchanged; what it also implied — that
-the crossing instruction *belongs to* the FT it crosses — is retired. The two readings were
-indistinguishable while records were placed by start, which is exactly why the conflict appeared
-only when the placement changed.
-
-**The row-release guarantee now rests on a different argument, and it is worth stating which.**
-Under §0.2(5) a branch that crosses is never emitted by the FT holding its head, so the crossing
-case no longer reaches this test at all: the FT that ends a BB always *completes* its own terminal
-member, and for that instruction `pc + inst_size == end_pc` because BAC forms the end as
-`key + 2` (§0.2(2)). So the `>=` stays — it is the same predicate, and it is still what a
-terminal-less FT with members satisfies — but its original justification ("the crossing
-instruction must count as this FT's last") is gone, and a **member-free** FT whose last slot
-begins a 32-bit instruction now legitimately selects **no** ending instruction (§2.1). A reader
-who keeps the old justification will look for a crossing instruction that no longer exists.
-
-**Normative form.** `is_exit` becomes a **`>=` test, not an equality**:
+**Normative form (G3, DECIDED 2026-10-29).** `is_exit` is a **position**
+test against the producer-stated terminal, not an address test against
+`end_pc` — the same definition delta §2.1 already states:
 
 ```
-is_exit   = (pc + inst_size >= end_pc)          # the FT's last instruction (§2.1)
+key_slot  = (pc + inst_size - 2 - window_base) >> 1   # slot of the
+                                                      # instruction's LAST-2-BYTE
+                                                      # key (§2.1, BAC §0.2(1))
+is_exit   = (key_slot >= term_slot)                   # this is the FT's last
+                                                      # instruction
 ```
 
-This is semantically **"this is the last instruction of this FT"** rather than
-"this instruction ends exactly on the FT boundary", and it covers all three
-shapes: the instruction ending exactly at the edge, the instruction crossing it,
-and (below) the mid-window terminal case.
+`is_exit` is evaluated only for instructions the FT **completes** (§2.1).
+`term_slot` is the FT's stated last granule in absolute window slots: a
+taken exit's key slot (BAC forms the end as `key + 2`, §0.2(2)), or the
+window's last granule for a terminal-less FT.
 
-**Why `>=`.** BAC ends a terminal-less FT at the window edge, an address no
-instruction is guaranteed to end exactly on; the equality form would then select
-**no** instruction at all, so the BB row would never be released.
+**Why `>=`, not `==`.** BAC ends a terminal-less FT at the window edge,
+a position the instruction stream need not tile exactly; the equality
+form would then select **no** instruction at all, so the BB row would
+never be released. `>=` and `==` select the same instruction whenever
+the FT has a taken terminal; they differ only for terminal-less FTs —
+the intended scope. One shape still legitimately selects nothing: a
+**member-free** FT whose last slot begins a 32-bit instruction has no
+completed instruction satisfying `>=`, because under §0.2(5)/(6) the
+crossing instruction belongs to (and is completed by) the next FT, not
+this one. That is the correct reading of §0.2(5)/(6), not a hole — no
+BB ends there.
+
+**Gate (G1 consequence).** The CL today writes the guard as
+`is_exit = stamp_term_slot >= 0 and slot >= stamp_term_slot`
+(`per_thread_fetch_cl.py:2434`, `build_inst`). Under G1 (delete the
+`-1` sentinel, keep `term_slot` at 4 bits) that `>= 0` guard is
+retired: a DynInst with no FT boundary in view carries
+`term_kind=NO_TERMINAL` with an **inert** `term_slot`, and that
+pairing — not a `-1` value — is what suppresses `is_exit`; the
+comparison is not run against an inert slot. Note the pairing, not
+`term_kind` alone, is the gate: a genuine terminal-less FT also
+carries `term_kind=NO_TERMINAL`, but with a real `term_slot` (the
+window's last granule), and it **does** select an exit at
+`key_slot >= term_slot`. The G1 sentinel-deletion edit itself (spec
+tables, CL defaults/guards) is a separate step and has not been made
+here; this section states the gate in `term_kind` terms so that edit
+has a stated target.
+
+**Superseded — not normative.** §5.2's former normative form,
+`is_exit = (pc + inst_size >= end_pc)`, is **rejected under G3** and
+must not be used as a live definition. It selects the crossing
+instruction as this FT's exit, contradicting §0.2(6) ownership (the
+crossing instruction belongs to the FT holding its last-2-byte
+granule — the next FT) and §2.1's positional definition. Its one
+surviving intent — that a terminal-less FT must still release its BB
+row — is carried by the `>=` positional form above, not by the
+address form. The earlier F-29 ruling's `>=` (not equality) survives
+in that positional restatement; its address phrasing does not.

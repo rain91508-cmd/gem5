@@ -28,7 +28,13 @@ by task #109: wired and never called), not as anything Fetch stores.
   the walk has: the attribution and the terminal the walk stops at both read it (Fetch §3.1).
   `term_kind`/`term_slot` are the terminal as BAC stated it (ADR-0052 D16) — the assembly consumes the **position**
   instead of deriving one from `end_pc`, and it derives no address from it either: where execution continues is
-  the queue's decision, not one the stage makes.
+  the queue's decision, not one the stage makes. **Encoding (G1):** `term_slot` is a 4-bit spec field holding
+  0–15; the spec encoding has **no `-1` sentinel** as a live value. A stamp with no boundary in view carries
+  `term_kind=NO_TERMINAL` with an **inert slot** that no exit test reads as a position — exit-ness is gated on
+  `term_kind`, never on a slot comparison against a sentinel. (The CL's out-of-band `-1` defaults and `>= 0`
+  guards are not part of the spec encoding and are retired with the sentinel; this is a spec-encoding statement,
+  not a claim that the CL already uses a 4-bit field.) A terminal-less FT is a different case: its boundary is
+  the window edge, and its `term_slot` is the window's last granule (§3.3).
 
 **Why, not what.** The cached head was a copy of a target the queue could destroy. The FTQ's push ran earlier in
 the cycle than Fetch dispatched a squash, so a delivery could name the very head the redirect was killing;
@@ -83,15 +89,15 @@ Per-instruction field bundle. Fields marked with (D) are populated by Decode, no
 
 | Signal                               | Width                  | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Set by |
 | ------------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
-| `fd_inst_seqnum`                     | SeqNumWidth (≥48)      | Global instruction sequence number                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Fetch  |
+| `fd_inst_seqnum`                     | SeqNumWidth (≥48)      | Global instruction sequence number — assigned at drain to Decode (§3.6), counter starting at 1; `buildInst` carries 0 as a placeholder (G10b)                                                                                                                                                                                                                                                                                                                                                                                                                                            | Fetch  |
 | `fd_inst_tid`                        | ThreadIdWidth          | Thread ID                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Fetch  |
 | `fd_inst_pc`                         | AddrWidth              | Instruction PC address — **a description of the assembly pointer's position** (the staged window's base plus the granule the pointer names, ADR-0052 D16), never stored state and never a decision: nothing in the assembly reads an address to choose where to assemble                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Fetch  |
 | `fd_inst_pred_pc`                    | AddrWidth              | Predicted next PC — the **pair** that steered fetch, written together with `fd_inst_pred_taken` from the staged target's stated terminal: the target's predicted target where that terminal is `TAKEN` on this instruction, the sequential fall-through everywhere else (§3.5, ADR-0052 D16)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Fetch  |
 | `fd_inst_pred_taken`                 | 1                      | Branch predicted taken. **Exit-scoped**: true only on the instruction the target's terminal lands on (key slot `>= term_slot`), so a non-exit instruction inside a taken target never inherits the prediction (§3.5, delta §2.1)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Fetch  |
 | `fd_inst_fault`                      | FaultWidth (8–16)      | Fault encountered during fetch/translation (`NoFault` for normal)                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Fetch  |
-| `fd_inst_bb_idx`                     | log2(ftq_entries) bits | The BB row the instruction is attributed to — carried on every DynInst so Decode can forward the anchor to BAC (`dec_bpu_bb_idx`) and the ROB can carry it to Commit for the `bc_commit_bb_idx` BTB-training walk. **Populated by `build_inst` from the assemble stage's FT stamp**, i.e. the row of the generation that was *requested* (ADR-0052 D13 ruling 4), not from a copy of the queue's head (deleted, §1.1) and not inherited from an earlier branch (deleted, delta §1.2: every FT carries the index the BPU returned for it). One consequence is accepted rather than discovered: when BAC re-forms the same range under a fresh row, Fetch assembles it with the row of the generation that got requested and does not notice. For the straddle the row comes from the **successor's** stage stamp, which is sound because a target cannot be re-formed before its predecessor is released (§3.3, FTQ §1.2). **2026-08-16 (rv64vv arc):** this field was previously undocumented (a spec gap — Decode §3.3 used `inst.bb_idx` but the Fetch carrier was missing). | Fetch  |
+| `fd_inst_bb_idx`                     | BasicBlockIdxWidth (8 bits) | The BB row the instruction is attributed to — carried on every DynInst so Decode can forward the anchor to BAC (`dec_bpu_bb_idx`) and the ROB can carry it to Commit for the `bc_commit_bb_idx` BTB-training walk. **Populated by `build_inst` from the assemble stage's FT stamp**, i.e. the row of the generation that was *requested* (ADR-0052 D13 ruling 4), not from a copy of the queue's head (deleted, §1.1) and not inherited from an earlier branch (deleted, delta §1.2: every FT carries the index the BPU returned for it). One consequence is accepted rather than discovered: when BAC re-forms the same range under a fresh row, Fetch assembles it with the row of the generation that got requested and does not notice. For the straddle the row comes from the **successor's** stage stamp, which is sound because a target cannot be re-formed before its predecessor is released (§3.3, FTQ §1.2). **2026-08-16 (rv64vv arc):** this field was previously undocumented (a spec gap — Decode §3.3 used `inst.bb_idx` but the Fetch carrier was missing). | Fetch  |
 | `fd_inst_size`                       | InstSizeWidth (8)      | Instruction byte size                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Fetch  |
-| `fd_inst_fetch_tick`                 | TickWidth              | Cycle timestamp when fetched                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Fetch  |
+| `fd_inst_fetch_tick`                 | TickWidth              | Carried at 0 / unpopulated (G10b): built as 0 by Fetch, assigned nowhere, and forwarded unchanged by Decode — it is NOT a cycle timestamp in the CL                                                                                                                                                                                                                                                                                                                                                                                                                           | Fetch  |
 | `fd_inst_is_macroop`                 | 1                      | Part of a macro-op sequence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Fetch  |
 | `fd_inst_static_opcode`              | OpcodeWidth (16–32)    | Decoded static instruction / opcode                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | (D)    |
 | `fd_inst_op_class`                   | 4                      | Operation class for FU selection                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | (D)    |
@@ -107,9 +113,10 @@ Per-instruction field bundle. Fields marked with (D) are populated by Decode, no
 
 ### 1.5 Fetch ↔ I-Cache
 
-Fetch issues requests at a **fetch-target window** granularity, not a cache-line one, and receives that many
-bytes back. The line is not a front-end concept (ADR-0052 D7): Fetch aligns to and asks for `FT_SIZE`, and the
-memory system's line width never enters a Fetch decision.
+Fetch issues requests at a **fetch-target window** granularity, not a cache-line one. The I-cache response
+wire stays line-wide: Fetch's usable value is the **window extracted from the full-line payload by
+shift-and-mask** (ADR-0052 D2), not `FT_SIZE` bytes back. The line is not a front-end concept (ADR-0052 D7):
+Fetch aligns to and asks for `FT_SIZE`, and the memory system's line width never enters a Fetch decision.
 
 **Fetch → I-Cache (request):**
 
@@ -220,7 +227,7 @@ Same-cycle signals (no pipeline register):
 
 | Signal                 | Source | Description                                                           |
 | ---------------------- | ------ | --------------------------------------------------------------------- |
-| `stalls_drain[tid]`    | CPU    | Sets `stalls[tid].drain` immediately (asserted; deasserted on resume) |
+| ~~`stalls_drain[tid]`~~ | — | **DELETED (G5/U1).** The drain-stall signal and the `stalls[tid].drain` flag are gone (removed 2026-10-01); `StallFlags` carries only `decode` |
 | `wakeFromQuiesce(tid)` | CPU    | Sets `fetchStatus[tid] = Running`                                     |
 
 IEW→Fetch (SMT policy only):
@@ -270,7 +277,7 @@ Internal Frontend signals for early mispredict from Decode. These are NOT on the
 | `fault_pending_valid[tid]`  | 1                        | Deferred translation fault waiting                                                                                                                            |
 | `fault_pending_data[tid]`   | FaultDataWidth           | Fault and request data for deferred injection                                                                                                                 |
 | `stalls[tid].decode`        | 1                        | Decode backpressure active                                                                                                                                    |
-| `stalls[tid].drain`         | 1                        | Drain stall active                                                                                                                                            |
+| ~~`stalls[tid].drain`~~      | —                        | **DELETED (G5/U1).** No drain-stall flag exists; `StallFlags` carries only `decode` |
 | `issuePipelinedIfetch[tid]` | 1                        | Pipelined I-cache prefetch requested this cycle                                                                                                               |
 | ~~`_bac_resteer_ack_buf[tid]`~~ | —                    | **DELETED (ADR-0052 D16 #116)** with the port of §1.8: a buffer for an acknowledgment that no longer has a request to answer |
 
@@ -289,7 +296,6 @@ a copy of the bytes' own provenance, not a copy of the queue.
 | `globalStatus`      | 1                 | Active/Inactive (§6.4)                                                                                                                                                                        |
 | `fetchQueue`        | StorageManager    | Shared DynInst FIFO pool with per-thread linked lists (see Section 2.3)                                                                                                                       |
 | `icacheLinkedBuf`   | LinkedBuffer      | The **prefetch data buffer** — the ledger (§2.6). Shared pool with per-thread linked lists                                                                                                    |
-| `nextTxnId`         | TxnIdWidth        | Global transaction ID counter (globally unique across all threads) — multi-thread generalization; the single-thread CL model encodes txn_id as the allocated transaction-buffer index instead (ADR-0052 D9.1/D14 (b): the index IS the `txn_id`, so freeing a slot whose transaction is still outstanding lets a late response write the old target's bytes into the new target's entry) |
 
 ### 2.3 Fetch Queue (Shared StorageManager)
 
@@ -305,11 +311,17 @@ Shared DynInst FIFO pool with per-thread linked lists (same StorageManager desig
 
 ### 2.4 SMT Priority Arbiter
 
+**RoundRobin-only as implemented (G10p).** Only `RoundRobin` exists in the CL. Its order is the fixed
+list order (`[0, 1, …, MaxThreads-1]`), one turn per thread per cycle, with **no cross-cycle rotation**:
+the priority index resets to 0 on every selection, so "rotating" describes neither the list nor the pointer.
+`IQCount` and `LSQCount` are **future policies, not current ones** — the CL implements neither, and their
+`iewInfo` inputs below are carried for that future use, not consumed by any live selection.
+
 | Policy                 | Arbiter Type              | Backward Bus Dependency   |
 | ---------------------- | ------------------------- | ------------------------- |
-| `RoundRobin` (default) | Rotating priority pointer | None                      |
-| `IQCount`              | Min-value comparator      | `iewInfo[tid].iqCount`    |
-| `LSQCount`             | Min-value comparator      | `iewInfo[tid].ldstqCount` |
+| `RoundRobin` (default, only implemented policy) | Fixed list order, one turn per thread per cycle, no cross-cycle rotation | None                      |
+| `IQCount` (future, not implemented) | Min-value comparator      | `iewInfo[tid].iqCount` (future use only)    |
+| `LSQCount` (future, not implemented) | Min-value comparator      | `iewInfo[tid].ldstqCount` (future use only) |
 
 ### 2.5 Decoder Interface
 
@@ -317,9 +329,9 @@ Pre-decoder for instruction size and type extraction. For RISC-V, supports both 
 
 | Signal            | Direction | Width                | Description                                            |
 | ----------------- | --------- | -------------------- | ------------------------------------------------------ |
-| `dec_bytes_in`    | Input     | `CacheLineWidth × 8` | Raw cache line bytes from fetch buffer                 |
+| `dec_bytes_in`    | Input     | `FT_SIZE` window bytes | Window bytes from the AB stages: the **Assembly pointer** / granule selection names the granule, and no address is a decision input (ADR-0052 D16) |
 | `dec_bytes_valid` | Input     | 1                    | Input bytes are valid                                  |
-| `dec_pc`          | Input     | AddrWidth            | Current PC (determines byte offset into cache line)    |
+| ~~`dec_pc`~~      | —         | **DELETED (G10h).** The decoder takes window bytes with pointer/granule selection; there is no PC input, and no address is ever a decision input (ADR-0052 D16) |
 | `dec_inst_ready`  | Output    | 1                    | Complete instruction decoded                           |
 | `dec_inst_size`   | Output    | 2                    | Instruction byte size (2 or 4 for RISC-V)              |
 | `dec_is_branch`   | Output    | 1                    | Instruction is a branch (conditional or unconditional) |
@@ -402,7 +414,7 @@ discard support, and per-thread linked lists over a shared SRAM pool.
 | `head[tid]`  | Index of oldest entry for thread `tid` (`INVALID` if empty) — the entry a fill takes                                                                                                 |
 | `tail[tid]`  | Index of newest entry for thread `tid` (`INVALID` if empty)                                                                                                                        |
 | `count[tid]` | Number of entries on the live chain. It must mean the live chain: discarded entries' increments were left in it once, and that phantom occupancy starved the requester (ADR-0052 D14 ruling (c)) |
-| `nextTxnId`  | Global transaction ID counter (globally unique, shared across threads) — multi-thread generalization; single-thread CL model uses the allocated transaction-buffer index as txn_id |
+
 
 **Entry state encoding:**
 
@@ -444,7 +456,10 @@ writeResponse(txn_id, resp):
     if state[entry] == Discarded: free it; return  // drains, delivers nothing
     data[entry] = resp.data; fault[entry] = resp.fault
     state[entry] = DataValid                       // and NOTHING else: no stage is written here
-    if entry == head: status = IcacheAccessComplete  // it is the head's arrival that wakes a walk
+    if entry == head and resp.fault == 0: status = IcacheAccessComplete  // it is the head's arrival
+                                                   // that wakes a walk; a FAULTED head response
+                                                   // records the fault but does NOT set
+                                                   // IcacheAccessComplete (G10q)
 ```
 
 **The fill — the only writer of a stage, and the front end's only pop:**
@@ -457,6 +472,12 @@ serviceStages():
     fillAB0  = (AB0 == E) or (AB0 == C and (AB1 == E or C))
     fillAB1  = (AB0 != E) and ((AB0 == C and AB1 == V and not C)     // refill after the shift
                                or (AB0 not C and AB1 == E))         // the straddle's pre-fill
+    if fillAB0: shift = False                      // G10j: the E|V row is FILL ONLY. The row is
+                                                   // reachable only from AB0=C, AB1=V, where the
+                                                   // shift fires in that same cycle — so the fill
+                                                   // takes the slot rather than one cycle writing
+                                                   // it twice (shift-then-fill would drop AB1's
+                                                   // already-popped target)
     assert not (fillAB0 and fillAB1)               // exclusivity is a property of the case table
     if shift:   copy AB1 → AB0 and EMPTY AB1       // a MOVE: one target in two slots would put
                                                   // a live claim where its pop has already been paid
@@ -491,8 +512,10 @@ fill is a stage's only writer.
 
 **Squash (O(1) with background cleanup):**
 
-> **Squash is the ONLY path that destroys these entries** (amended 2026-10-14,  
-> ADR-0052 D10).  ADR 0011 used to run the same invalidation on **every retired  
+> **Squash is the ONLY path that destroys a whole chain of these entries** (amended 2026-10-14,
+> ADR-0052 D10; G10q wording correction: "destroys" here means whole-chain invalidation only —
+> individual entries also free by the fill's pair pop (§2.6) and by a Discarded entry draining
+> on its own response).  ADR 0011 used to run the same invalidation on **every retired
 > store** as well as firing an I-Cache flush request; the store trigger was  
 > over-specification — without `fence.i` the ISA promises only eventual  
 > visibility (Ziccid) — and the flush request was never live, because the  
@@ -567,9 +590,10 @@ onSquash(tid):                            // was `onSquashOrResteer`; a resteer 
   the straddle spending a look-ahead's whole target, and a retired fault are all `C`, nothing more. That is why an
   entry that can never be filled can never be freed either — D13's `memcpy` freeze — and why D14 rule 2 counts
   abandonment as *used*.
-- A thread has "enough data" when its `AB0` is `V`, carries a stamp, is unsealed, and leaves at least `minInstSize`
-  bytes of the window from the granule the pointer names (`minInstSize = 2` if `misa.C` else 4, §2.5). Whether the
-  *successor's* bytes are in hand is a question the straddle asks, not the walk (§3.3).
+- A thread has a usable stage when its `AB0` is `V`, carries a stamp, and is unsealed (§3.1). There is no
+  separate "enough data" remaining-bytes test (G10a): data sufficiency is enforced by the walk's own
+  self-guards — the §3.1 usable-stage predicate and the §3.3 straddle wait. Whether the *successor's* bytes are
+  in hand is a question the straddle asks, not the walk (§3.3).
 
 **Buffer sizing:**
 
@@ -689,8 +713,11 @@ processIcacheResponses():
     entryFault[idx] = resp.fault                  // with fault_addr = the window's VA, so a fetch
                                                   // page fault reports mtval for THE window requested
     entryState[idx] = DataValid
-    if head == idx: status = IcacheAccessComplete // it is the HEAD's arrival that can wake a walk;
-                                                  // a non-head response claims nothing
+    if head == idx and resp.fault == 0: status = IcacheAccessComplete // it is the HEAD's arrival
+                                                  // that can wake a walk; a non-head response
+                                                  // claims nothing, and a faulted head response
+                                                  // records the fault but does NOT set
+                                                  // IcacheAccessComplete (G10q)
     // NO stage is written here. `serviceStages()` (§2.6) is a stage's only writer.
 ```
 
@@ -716,20 +743,14 @@ the loop) **and** `AB0` is `V` with a stamp, under no **fault seal** (§3.1). No
 **Output data:** DynInst entries pushed to `fetchQueue`, each carrying an address that is a *description* of the
 position it was assembled at.
 
-**"Enough data" check (per thread), restated for the pointer law:**
-
-```
-hasEnoughData(tid):
-    if !AB0 valid: return False                     // `E` — a STALL, not a partial-line condition
-    if AB0.stamp == None: return False              // cannot be produced by the machine
-    if the thread is under a fault seal: return False   // §3.1, ADR-0052 D17
-    remaining = FT_SIZE - (granule the pointer names * granule width)
-    if remaining >= minInstSize: return True
-    return False                                    // the merge register is DELETED; no fallback:
-                                                   // the instruction the old code would have
-                                                   // stitched is the STRADDLE, and it is the
-                                                   // SUCCESSOR's instruction (§3.3 below)
-```
+**"Enough data" gate — DROPPED (G10a).** There is no `hasEnoughData` gate: the CL selects a thread on
+status alone, and data sufficiency is enforced by the walk's self-guards — the §3.1 usable-stage predicate
+(a valid, stamped, unsealed `AB0`, else the cycle writes no status) and the §3.3 straddle wait (a straddle
+whose successor granule is not in `AB1` waits, never guesses). §3.11 states **tick eligibility** (which
+threads get ticked); §3.3 states **walk selection** (which ticked thread's stage the walk assembles from,
+per §3.1). The remaining-bytes test the old gate carried (`remaining >= minInstSize`) has no counterpart in
+the CL and is dropped with the gate; the instruction the old code would have stitched is the STRADDLE, and
+it is the SUCCESSOR's instruction (§3.3 below).
 
 **The two boundary mechanisms the v1/v2 text described here are DELETED.** ADR-0052 C1 and D9.4 removed them
 rather than proving them unreachable:
@@ -780,13 +801,20 @@ if inst_size == 4 and granule == AB0.stamp.term_slot:
     break
 ```
 
+> **Mid-window straddle — unreachable (VQ-01).** An FT ends only at a taken terminal or at the window edge,
+> so a mid-window straddle successor cannot be presented. At a taken terminal the successor is the target, not
+> a straddle partner: the walk steps over the terminal's key granule and never starts an instruction there —
+> which also closes the degenerate `pred_target == end_pc` case. At the window edge the successor starts at a
+> window boundary, so its stage base equals the key. And the straddle fires only at `granule == term_slot`
+> with size 4. The `_complete_straddle` base check (successor stage base must equal the key) therefore stays
+> as a **defensive guard** against hand-made overruns, not as a path the composed machine takes.
+
 **Loop termination conditions:**
 
 | Condition                                                              | HW Stall Signal                         |
 | ---------------------------------------------------------------------- | --------------------------------------- |
 | `numInst >= fetchWidth`                                                | `bw_stall`                              |
 | `fetchQueue[tid].size >= fetchQueueSize`                               | `fq_full_stall`                         |
-| `predictedBranch`                                                      | `branch_stall`                          |
 | `quiesce`                                                              | `quiesce_stall`                         |
 | The pointer has walked off the assembled stage, or past its stated terminal | `buf_exhausted` / `target_done` — the slot is marked **used**, never empty (§2.6). This is one test in the code, not two: leaving the stage the pointer named *is* the window edge, and passing the producer's `term_slot` *is* the target's end |
 | `AB0` is `E` (no valid information in the slot)                          | `buf_miss` — the cycle writes **no status** (§3.1); there is no `FtqWait` to enter. The stall ends at the cycle's **fill**, never by a walk-side bypass (D14 rule 1) |
@@ -830,11 +858,11 @@ if inst_size == 4 and granule == AB0.stamp.term_slot:
 **Thread selection (SMT):**
 
 ```
-selectThread():
+selectThread():                            // walk selection (G10a), distinct from §3.11 tick eligibility
     for tid in round_robin(active_threads, rotating_start):
-        if fetchStatus[tid] == Running && hasEnoughData(tid):
+        if fetchStatus[tid] == Running && AB0 usable per §3.1 (valid, stamped, unsealed):
             return tid
-    return INVALID    // no thread has enough data
+    return INVALID    // no thread has a usable stage (§3.1: a stall, not a wait state)
 ```
 
 **Pseudo code (inner extraction loop):**
@@ -951,12 +979,12 @@ Decode's BTB-miss detection reads; it is not terminal-ness (CONTEXT.md **Termina
 > **Key design principle, unchanged and now complete:** Fetch never directly manipulates BPU state (`bb_idx`,
 > `hist_buf`) and never did manipulate a per-entry history permit — `bpu_history_valid` is deleted (FTQ §3.1, §4.5).
 > All BPU state management is internal to BAC, and all *initiation* of a correction is now internal to Decode or
-> Commit. There is no Fetch→BAC request left to name a row (§1.7); BAC's input for one still exists and waits for its
-> own deletion (task #116).
+> Commit.
 
 ### 3.5 DynInst Creation (`buildInst`)
 
-**Description:** Allocate sequence number, create DynInst, push to fetchQueue.
+**Description:** Create DynInst, push to fetchQueue. The sequence number is NOT allocated here: it is
+assigned at drain to Decode (§3.6), from a counter starting at 1 (G10b).
 
 **Trigger:** Decoder produces `dec_inst_ready` in F4 stage.
 
@@ -970,7 +998,10 @@ size, and the staged target's stamp (terminal kind and slot, `is_branch`, `bb_id
 **Which instruction carries the prediction (ADR-0052 D16).** The instruction's key slot and the target's stated
 terminal slot are positions in the same absolute window frame, so exit-ness is one positional comparison — key slot
 `>=` `term_slot` — and the target's taken terminal attaches to the exit instruction alone (§1.4, delta §2.1's
-`>=`-not-`==` ruling). `{pred_taken, pred_pc}` is written as ONE pair, the pair that steered fetch: a
+`>=`-not-`==` ruling). The comparison never reads an inert slot: a stamp with no boundary in view
+(`term_kind=NO_TERMINAL` with an inert slot, G1 §1.1) selects no exit by slot comparison — the gate is the
+`term_kind`, not a sentinel slot value. (A terminal-less FT is not this case: its boundary is the window edge
+and its `term_slot` is the window's last granule.) `{pred_taken, pred_pc}` is written as ONE pair, the pair that steered fetch: a
 predicted-taken exit carries the target's predicted target, anything else carries the sequential fall-through. A
 taken terminal with no target is not a prediction and is demoted at the **producer**, never repaired here; the
 counter that licenses that is `ftq_term_taken_no_target`, want-0 on every program (D16 step 1). The address
@@ -981,9 +1012,10 @@ what to assemble.
 
 ```
 buildInst(tid, staticInst, this_pc, next_pc):
-    seq = instSeqNum++
+    // G10b: no sequence number is allocated here. buildInst carries seqNum = 0 as a
+    // placeholder; the drain to Decode (§3.6) assigns it from instSeqNum, counting from 1.
     inst = fetchQueue[tid].push_tail()    // StorageManager alloc
-    inst.seqNum = seq
+    inst.seqNum = 0                       // placeholder; assigned at drain
     inst.tid = tid
     inst.pc = this_pc
     inst.predPC = next_pc
@@ -993,7 +1025,8 @@ buildInst(tid, staticInst, this_pc, next_pc):
     inst.isReturn = decoder.isReturn
     inst.isUncond = decoder.isUncond
     inst.branchType = decoder.branchType
-    inst.fetchTick = currentTick
+    inst.fetchTick = 0                    // G10b: carried at 0 / unpopulated — built as 0,
+                                          // nothing assigns it, and Decode forwards the 0
     delayedCommit[tid] = staticInst.isDelayedCommit()
 ```
 
@@ -1067,7 +1100,7 @@ cannot proceed writes no status at all and there is no state to arrive at or rec
 | 3        | `bc_trap_pending`                                               | `fetchStatus[tid] = TrapPending`                                                                                            |
 | 3a       | `TrapPending` && `trap_pending` cleared && not `Squashing`-with-`delayedCommit` (R1/R1-EXT) | `fetchStatus[tid] = Running` — requires the thread to be fetch-eligible (§3.11) so it is ticked. There is no "or `FtqWait` if the FTQ is empty" alternative: whether the queue has a target is not a status, it is whether a fill can land (§2.6) |
 | 4        | `dec_squash_valid` (if not already squashing)                   | `squashFromDecode()` → `doSquash()` + `removeInstsUntil` (dispatched at FetchCL level) |
-| 5        | drain stall                                                   | `fetchStatus[tid] = Idle` (`Blocked` was removed from the FSM: a drain stall goes to `Idle`) |
+| ~~5~~    | ~~drain stall~~                                               | **DELETED (G5, §3.13).** The drain-stall mechanism is gone: no drain field exists on the tick request and `StallFlags` carries only `decode`. Live priorities are therefore 1, 2, 3, 3a, 4, 6, 8 — 5 and 7 are struck, not resequenced, so the numbers match the CL chain (G10q) |
 | 6        | `Squashing` → `Running`                                        | Transition on the next cycle, and clear `delayedCommit`. Gated on the **committed** status so the `Squashing` transient survives one edge; it yields to a same-cycle commit squash (R1) and defers `TrapPending` while the transient is live (R1-EXT) |
 | 8        | `Idle` → `Running`                                             | When the **request cursor presents an entry** (`pt_ftq_peek_valid`) — ADR-0052 D13: that presentation is the only target-availability signal Fetch can see, replacing the `ftq_head_ready` / non-empty-FTQ gate |
 | ~~7~~    | ~~`FtqWait` && FTQ non-empty → `Running`~~                      | **DELETED (ADR-0052 D9.4 ruling (1)).** There is no state to leave. The refusal that needed it lives at the request port (§3.10), keyed per presentation, not per thread |
@@ -1143,9 +1176,13 @@ reached by the walk at the position the pointer names; or a held fault whose def
 
 **Input data:** Fault and faulting address (the address is the window's, so `mtval` maps the right page).
 
-**Output data:** a fault DynInst with `fd_inst_fault = fault`, attributed to the stage that surfaced it. A deferred
-fault DynInst carries **no terminal-ness** (`term_kind` inert, `term_slot` naming no position): a fault is a trap, not
-a redirect, and the taken/target pair it must not invent is the pair the prediction-record law forbids.
+**Output data:** a fault DynInst with `fd_inst_fault = fault`. A **surfaced** fault DynInst takes the **full
+latched stage stamp** of the stage that surfaced it (G10d). A **parked (deferred)** fault DynInst takes the
+**delivery-time `AB0`'s stamp** — the stage holding at delivery, which need not be the stage that parked it —
+with terminal-ness **forced inert** (`term_kind=NO_TERMINAL`, inert slot, G1): a fault is a trap, not a
+redirect, and the taken/target pair it must not invent is the pair the prediction-record law forbids. (Whether
+Decode exempts fault DynInsts from its control-miss check is undecided and out of scope here; this section
+states no such exemption.)
 
 **Fault mechanism:**
 
@@ -1160,18 +1197,21 @@ if the staged window has a fault:
         stop this cycle's walk                     // the seal belongs to SURFACING or DELIVERING a
                                                    // fault DynInst; parking the fault is neither
     else:
-        buildInst(fault DynInst, attribution = this stage's stamp)
+        buildInst(fault DynInst, attribution = the full latched stage stamp)   // G10d: surfaced
         status = TrapPending
         SEAL the assembly                          // ADR-0052 D17
         stop this cycle's walk
 
 // each cycle, before the walk, ahead of it in priority:
 if a fault is parked and the queue has room and not delayedCommit[tid]:
-    buildInst(fault DynInst, attribution = AB0's own stamp)
+    buildInst(fault DynInst, attribution = the delivery-time AB0's stamp, terminal-ness forced inert)
+                                                   // G10d: parked fault, delivery-time stamp
     clear the parked fault
-    status = TrapPending
     SEAL the assembly                              // delivery is an exit too, and this arm is the
-                                                   // one that runs while the seal holds
+                                                   // one that runs while the seal holds. Delivery
+                                                   // sets NO TrapPending status (G10q): the seal
+                                                   // alone blocks assembly
+    // (no status = TrapPending here — the surfaced arm above is the one that sets it)
 ```
 
 ### 3.10 The Fetch-Target Requester — the Presentation Handshake
@@ -1214,9 +1254,10 @@ thing that un-seats the cursor is a clear" was false):
 | SEATED | the node it sits on | a grant moved it forward onto a node |
 | PARKED | **nothing** | an advance from the tail landed on the free-list pointer. It is re-seated by the next append that lands past it, and it is NOT the same as "queue empty": reading the head from a parked position would re-name a target the ledger already backs, and because the fill is the only pop, that re-claim is a **second pop for one queue entry** (measured: `ziccid` 32 pops against 29 inserts, asserting on an empty queue) |
 
-**Pre-conditions for the request (all must hold):** the cursor names an entry; no squash re-arm is pending or
-unapplied; the thread is not in `QuiescePending`/`TrapPending`; the cycle's single request
-port is still free; (the outstanding-resteer veto that used to sit in this list is deleted — a veto that cannot fire
+**Pre-conditions for the request (all must hold, veto order per the pseudo-code below):** the held-request
+port is not blocked (`pt_icache_req_blocked` is false — this veto comes first, G10k, and a blocked cycle changes
+no state); the cursor names an entry; no squash re-arm is pending or
+unapplied; the thread is not in `QuiescePending`/`TrapPending`; (the outstanding-resteer veto that used to sit in this list is deleted — a veto that cannot fire
 is not a safeguard but a claim about a protocol that no longer exists, §1.7/§1.8, #116); **a free ledger slot exists**. There is deliberately **no address test** — two fetch targets
 naming one window each get their own request and their own entry (ADR-0052 D8) — and **no outstanding-transaction
 test**: a request is never blocked by an outstanding or completed transaction, because `IcacheAccessComplete` is
@@ -1232,6 +1273,14 @@ for next cycle, not skipped.
 
 ```
 requestNextFetchTarget(tid, presentation):
+    if pt_icache_req_blocked: return                     // G10k: THE BLOCKED-PORT VETO COMES FIRST
+                                                        // (#129). A blocked cycle changes NO state
+                                                        // at all — no allocation, no cursor advance,
+                                                        // no request — so the same presentation is
+                                                        // asked for once the held request slot frees.
+                                                        // It sits before every other arm, including
+                                                        // the squash/rearm logic, which loses nothing
+                                                        // by waiting a cycle
     if same-cycle squash raised the re-arm: return      // the queue this presentation came from
                                                         // is about to be destroyed; asking now
                                                         // would append an orphan AHEAD of the
@@ -1242,7 +1291,6 @@ requestNextFetchTarget(tid, presentation):
         return
     if !presentation.namesAnEntry: return               // empty queue, or cursor PARKED
     if fetchStatus in {QuiescePending, TrapPending}: return
-    if icache_req_valid_this_cycle: return              // #129: one held request (blocked)
     if freeListEmpty: return                            // the ONLY capacity bound (D14 (c))
     window = alignToFetchWindow(presentation.start_pc)  // the START's window, not end_pc - 1
     txn_id = allocate(window, stamp(presentation))      // the entry names its target (D9.1)
@@ -1278,11 +1326,17 @@ reading of the case table (§2.6), not something the counters settle.
 
 **Trigger:** Start of `tick()`, phase 2.
 
-**Input data:** Per-thread `fetchStatus`, `iewInfo[tid].iqCount`/`ldstqCount` (for IQCount/LSQCount).
+**Input data:** Per-thread `fetchStatus` (the implemented RoundRobin selection reads status alone, §2.4).
+`iewInfo[tid].iqCount`/`ldstqCount` are inputs of the future `IQCount`/`LSQCount` policies only and are not
+consumed by any live selection (G10p).
 
 **Output data:** Selected `tid` for fetch.
 
 **Eligibility:** Thread must be in `Running`, `IcacheAccessComplete`, `Idle`, `Squashing`, or `TrapPending`. (`FtqWait` is deleted, §6.1 — it is gone from this list, and the reason it was on the list is served by `Idle` being eligible instead.)
+
+> **Tick eligibility vs walk selection (G10a).** This list is **tick eligibility**: which threads get
+> ticked. It is not walk selection: a ticked thread assembles only if §3.1's usable-stage predicate holds
+> (valid, stamped, unsealed `AB0`), and there is no `hasEnoughData` gate between the two (§3.3).
 
 > **Eligibility notes (10aeb168, restated 2026-10-19):** `Squashing` is eligible so the thread is ticked and can take its transient exit (Squashing→Running, Priority 6) — excluding it causes permanent deadlock. `TrapPending` is eligible so the per-thread fetch is ticked and can take the Priority-3a `TrapPending → Running` transition once the trap clears (see §3.8 and §6.3); otherwise `rv64ui-p-sd` deadlocks with the thread stuck in `TrapPending`. `FtqWait`'s old eligibility existed for the same reason — a parked thread has to be ticked to notice the queue is non-empty — and that job is now `Idle`'s: an `Idle` thread is ticked and moves to `Running` when the request cursor presents an entry (§6.3).
 
@@ -1296,17 +1350,19 @@ reading of the case table (§2.6), not something the counters settle.
 
 **Action:** Fetch stalls. Interrupt is handled by Commit; Fetch sees `bc_clear_interrupt[tid]` to resume.
 
-### 3.13 Drain Stall
+### 3.13 Drain Stall — DELETED (G5)
 
-**Description:** Stop fetching from a thread at a safe drain point.
+**What was removed.** The drain-stall mechanism: the `stalls_drain` trigger, the `stalls[tid].drain` flag, the
+`fetchStatus = Idle` action, and the release. `StallFlags` carries only `decode` (the drain flag was removed
+2026-10-01); the tick request has no drain field, and no bus writer of a drain stall ever existed. Restoring
+the mechanism in the CL was rejected; this section records the deletion, it does not specify the mechanism.
+(The §3.8 Priority 5 row is struck with it. Other historical mentions of a drain stall elsewhere in this
+file — §1.10, §2.1, §4.2, §6.1–§6.3 — are stale pointers to this deleted section, not live behaviour.)
 
-**Trigger:** `stalls_drain[tid]` from CPU (same-cycle, no pipeline register).
-
-**Action:** `stalls[tid].drain = true`, `fetchStatus[tid] = Idle`. (`Blocked` was removed from the FSM — a drain stall goes to `Idle` and Priority 8 returns it to `Running` on a presentation, §3.8, §6.2.)
-
-**Release:** `stalls_drain[tid]` deasserted by CPU.
-
-**Drain sanity:** `isDrained()` checks: all fetchQueue per-thread lists empty, all threads `Idle` (or in a drain stall with drain set), no `fault_pending_valid[tid]`, no `interruptPending`, `icacheLinkedBuf` all entries Free.
+**What `isDrained()` actually checks (narrowed to the CL, G5).** Only what the CL implements: all
+fetchQueue per-thread lists empty, and no `fault_pending_valid[tid]`. The old checklist's other items are
+removed: there is no all-threads-`Idle` (or drain-set) condition, no `interruptPending` condition, and no
+`icacheLinkedBuf`-all-Free condition in the CL's `is_drained()`.
 
 ---
 
@@ -1316,7 +1372,7 @@ reading of the case table (§2.6), not something the counters settle.
 
 | Stage                                  | Cycles | Function                                                                                                                                                                                                                                                                                       |
 | -------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **F0: Thread Select + Stage Check**       | 1      | Select thread with `hasEnoughData(tid)` (SMT policy). Ask the single question the stage law allows: is there a valid, stamped, **unsealed** `AB0` for the pointer to stand on (§3.1). No address is compared to anything, and the byte position read by the walk is the description the pointer yields. If the slot is empty, the cycle writes no status; requesting is §3.10's act, never this one |
+| **F0: Thread Select + Stage Check**       | 1      | Select thread per §3.11 tick eligibility (SMT policy); the walk then applies §3.1's stage check — there is no `hasEnoughData` gate (G10a). Ask the single question the stage law allows: is there a valid, stamped, **unsealed** `AB0` for the pointer to stand on (§3.1). No address is compared to anything, and the byte position read by the walk is the description the pointer yields. If the slot is empty, the cycle writes no status; requesting is §3.10's act, never this one |
 | **F1: Pre-Decode + Build + Pointer Advance** | 1      | Extract instruction bytes from the granule the **Assembly pointer** names in `AB0` (continuing into `AB1` when the instruction's key is the target's stated terminal slot — the straddle), pre-decode (size/type), create DynInst whose address is the pointer's *description*, push to `fetchQueue`, advance the pointer by the assembled width. **No comparison of the pre-decode against the staged target's prediction happens here** (§3.4, ADR-0052 D16) and no address is written. No buffer swap and no merge: slot motion is the end-of-cycle protocol's (§2.6) |
 | **F2: Slot motion (end of tick)** | 1 (same cycle) | The two-slot assembly protocol: shift `AB1→AB0` (**translating** the pointer when the assembly had entered `AB1`, **re-seating** it when it had not), **fill** `AB0` or `AB1` (at most one, the fill is the only pop, and a fill of `AB0` seats the pointer), then `V and C → E`. Runs whether or not F1 did anything, and it is **not** blocked by a **fault seal** — what the seal stops is the *assembly* (F1), which is the only consumer of a seat (§2.6, §4.2) |
 
@@ -1327,7 +1383,7 @@ Cycle N (tick):
   Phase 1: Signal Processing (checkSignalsAndUpdate)
     - Read backward bus signals
     - Update fetchStatus[tid]
-    - Process drain stall (same-cycle from Commit)
+    - ~~Process drain stall~~ — **DELETED (G5/U1):** no drain-stall step exists in Phase 1
   Phase 2: I-Cache Response Processing
     - Process arrived responses; each marks the entry its txn_id names and nothing else
     - IcacheAccessComplete → Running transition
@@ -1368,7 +1424,7 @@ left to reorder around.
 | ------------------------ | -------- | --------------------------------------------------------------------- |
 | Commit → Fetch           | 1 cycle  | `commitToFetchDelay`                                                  |
 | Decode → Fetch           | 1 cycle  | `decodeToFetchDelay` (via internal Frontend `decode_squash_to_fetch`) |
-| ~~Fetch → BAC~~            | —       | **No traffic since ADR-0052 D16** (§1.7). The latency below is retained only because BAC's input port still exists: N: request → N+1: consumed after the auto-transition, squash + ack pulse → N+2: Running. Nothing in the composed machine issues the request, and removing the port is open (task #116) |
+| ~~Fetch → BAC~~            | —       | **No traffic since ADR-0052 D16** (§1.7), and no latency timeline is retained: BAC's resteer input port was deleted by #116, so the N/N+1/N+2 request→ack timeline this row used to retain is deleted with it (G10o) |
 | Commit → Fetch (drain)   | 0 cycles | Same-cycle wire, bypasses pipeline register                           |
 | IEW → Fetch (SMT policy) | 1 cycle  | `iewToFetchDelay`                                                     |
 
@@ -1406,6 +1462,32 @@ that expressed it is deleted (D16), and the front end's wait behind a fetch faul
 waits for a squash and was never a resteer (§3.9, D17).
 
 **Squash-to-resume latency:** 2 cycles minimum (1 cycle squash processing + 1 cycle state transition to `Running`).
+
+### 4.6 HW Staging and Budgets (G9)
+
+**Staging (VF-13).** The request path as specified — cursor read → stamp build → allocate → raise the
+I-cache request in one cycle (D15), with the end-of-cycle fill simultaneously reading the ledger, freeing
+its head, and raising the FTQ pop — is a long combinational path with no staging plan in the CL, which
+reads its peek combinationally from committed storage-manager state. The HW staging this spec states is a
+**registered peek / storage-manager head-register staging with a one-cycle handshake credit**: the peek
+presentation is registered (or the head register is replicated in the storage manager) so the chain is
+broken by a register and the handshake absorbs the extra cycle. It is **not** a cached Fetch head view —
+that copy was deleted by ADR-0052 D13 (§1.1), and reintroducing it would reintroduce the staleness D13
+removed. Accepting the unregistered frequency cost instead was rejected.
+
+**Budgets (VF-14, stated qualitatively except where the review/spec already give a number).** No numeric
+frequency budget and no numeric cycle budget for the walks exist in the review or the CL, and none is
+invented here — what is bounded, and in what units, is:
+
+- **FIFO-head-only fill (throughput: fills/cycle).** Bytes reach a stage by one route only, the fill of
+  the ledger's FIFO head, at most **one fill per cycle** (§2.6). One slow head therefore stalls stage
+  fills once `AB0`/`AB1` are exhausted — bounded in units of fills per cycle against miss latency
+  (10–40+ cycles, §4.3). This is a stall, not a deadlock: the head's response eventually arrives, or a
+  squash discards the chain.
+- **Anchor walks (latency: cycles, or area: comparators).** Walks over the queue/ledger depth (e.g. the
+  `bb_idx`-covering walk, the squash-flush walk) loop over up to the queue depth — budgeted either as a
+  **multi-cycle walk** or as **one comparator per entry in parallel** (area). Neither is on the
+  per-cycle throughput path: no walk gates a fill or a request in the same cycle it runs.
 
 ---
 
@@ -1448,8 +1530,9 @@ the walk finds no stage it may run on (`AB0` is `E`, or the thread is sealed by 
       a free ledger slot — never by an outstanding transaction (§3.10, ADR-0052 D14 (c))
     → another thread may be selected this cycle (§3.11)
     → the response arrives (out-of-order, matched by txn_id = the entry index)
-    → it marks its own entry; if that entry is the ledger head, its arrival sets
-      IcacheAccessComplete, and the end-of-cycle FILL moves bytes+stamp into a slot
+    → it marks its own entry; if that entry is the ledger head and the response carries no
+      fault, its arrival sets IcacheAccessComplete (a faulted head response records the fault
+      but does not set it, G10q), and the end-of-cycle FILL moves bytes+stamp into a slot
       and pops the pair (§2.6)
     → next cycle the walk settles the stage and extracts
 ```
@@ -1498,7 +1581,8 @@ a staged window carries a fault, and the walk reaches it
     → fetchQueue full or delayedCommit: park {fault, addr}, mark the stage used, stop the walk
       (the seal belongs to surfacing or delivering, not to parking)
     → each cycle, ahead of the walk: a parked fault whose conditions cleared is delivered
-      → TrapPending → SEAL. This arm runs WHILE sealed, or the held fault never leaves.
+      → SEAL (delivery sets no TrapPending status — G10q; the seal alone blocks assembly, and the
+      surfaced arm above is the one that sets TrapPending). This arm runs WHILE sealed, or the held fault never leaves.
     → sealed cycles do not assemble; they are counted `fetch_fault_seal_cycles` (not want-0)
     → the fault DynInst flows: Fetch → Decode → Rename → IEW → Commit (handles fault)
     → the trap Commit takes from it is the squash that un-seals and un-seats the thread
@@ -1514,7 +1598,7 @@ a staged window carries a fault, and the walk reaches it
     +---------------------+
     | Initial             |
     +---------------------+
-         | clearStates(tid)
+         | activation (a separate transition, G10e)
          v
     +---------+   buffer miss / no staged target   +------------------+
     | Running |----------------------------------->| (no transition:  |
@@ -1522,28 +1606,30 @@ a staged window carries a fault, and the walk reaches it
       ^   |                                        |  NO status at all |
       |   | commit/decode squash                   +------------------+
       |   v                                              ^  |
-      | +-----------+                                    |  | wake / clearStates
+      | +-----------+                                    |  | wake / activation
       | |Squashing  |---next cycle---+                   |  |
       | +-----------+                |                   |  v
       |     ^                        v               +-------+
       |     +---- Running <------- Idle ------------| Idle  |
       |         ^                    ^   presentation at the +-------+
       |         |                    |   request cursor (§3.11)  ^
-      |         | no drain stall     |                           |
-      |         |                    +--- drain stall ------------+
-      |         |                                                (Idle)
+      |         | (drain-stall arm DELETED, G5/U1 — no such transition) |
       |    IcacheAccessComplete (transient, resolves to Running
       |    at the next edge; the walk falls through and extracts)
       |
       +--- QuiescePending / TrapPending exit on their own clear
 ```
 
+> **Diagram note (G10e).** `reset_stage` gives `Idle`, not `Running` (§6.5): the Initial→Running arrow above
+> is the activation transition, a separate act from reset. `clearStates` is a partial reset that leaves
+> status untouched — it appears nowhere as an arrow into `Running`.
+
 > **States removed, and why (ADR-0052 D9.4 ruling (1), deleted again by D13/D14):**
 >
 > | Removed | What it did | What replaced it |
 > |---|---|---|
 > | `FtqWait` (11) | Parked the thread when it could not proceed against the FTQ head, so the request port could not re-ask the target whose pair pop was still in flight | **Nothing — no state was ever needed.** A cycle that cannot assemble simply does not assemble and **writes no status**; the refusal lives at the request port (§3.10), keyed by the presentation, not by a thread-wide veto. A thread-wide veto was actively costly: it closed the port on the one cycle the prefetch had, at one FT consumed and one request slot per cycle. The in-flight window it guarded disappeared when the pop moved **to** the fill (D13 ruling 3): there is no cycle in which Fetch names a target it has already freed |
-> | `Blocked` (3) | Drain stall | `Idle` (a drain stall now parks the thread in `Idle`, and Priority 8 wakes it on a presentation) |
+> | `Blocked` (3) | Drain stall (mechanism DELETED, G5/U1) | Nothing: `Idle` is reached by presentation, quiesce, or wake — there is no drain-stall transition that parks a thread |
 > | `ItlbWait` (7), `IcacheWaitResponse` (8), `IcacheWaitRetry` (9) | ITLB / I-cache miss waits | Nothing: translation and miss handling are outside this block (§1.5). A missing response is an `Allocated` ledger entry and a stalled cycle, not a state (§2.6) |
 
 > **Note:** `IcacheAccessComplete` is the only I-cache-related state — a transient meaning *a fetch target's bytes were
@@ -1556,14 +1642,14 @@ a staged window carries a fault, and the walk reaches it
 | State                  | Encoding | Description                                                                                                                      |
 | ---------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `Running`              | 0        | Normal fetch. Instructions extracted from `AB0` (continuing into `AB1` for a straddle), pushed to fetchQueue. Issues no request of its own (§3.10 is the only requester) |
-| `Idle`                 | 1        | No work. Transitions to `Running` when the **request cursor presents an entry** (§3.11) or on activation. Also where a drain stall leaves a thread (replaces the deleted `Blocked`) |
+| `Idle`                 | 1        | No work. Transitions to `Running` when the **request cursor presents an entry** (§3.11) or on activation |
 | `Squashing`            | 2        | Being squashed/redirected. FetchQueue flushed, decoder reset, **both slots forced to `E`**, ledger discarded, cursor re-armed (§3.8). Transitions to `Running` next cycle |
 | `TrapPending`          | 5        | Fault pending. Stalls until Commit handles it or a squash redirects. **Not the fault seal**: this status is released by Priority 3a the next cycle (§3.8), whereas a seal holds until the squash the fault provokes arrives — the two are different state by design (ADR-0052 D17, §3.9) |
 | `QuiescePending`       | 6        | Quiesce instruction detected. Woken by `wakeFromQuiesce(tid)`                                                                    |
 | `IcacheAccessComplete` | 10       | Transient: a fetch target's bytes were DELIVERED — its entry was at the head of the ledger and could be moved into a stage (ADR-0052 D9.1). A response that only marks a non-head entry does not reach this state. Resolves to `Running` at the next cycle boundary |
-| `NoGoodAddr`           | 12       | Translated address outside physical memory. Stalls until squash                                                                   |
+| ~~`NoGoodAddr`~~       | — (12)   | **DELETED (G10c).** Retired like `FtqWait`: no section ever stated an entry condition and no writer exists in the CL (the enum value and the `_is_valid_paddr` hook are a separate code cleanup, not spec behaviour) |
 | ~~`FtqWait`~~          | — (11)   | **DELETED (ADR-0052 D9.4 ruling (1), final at D13/D14).** See §6.1's table: a cycle that cannot proceed writes no status, and the refusal it existed to express moved to the request port, where it is keyed per presentation and not per thread |
-| ~~`Blocked`~~          | — (3)    | **Removed earlier:** a drain stall goes to `Idle`                                                                                  |
+| ~~`Blocked`~~          | — (3)    | **Removed earlier (G5/U1):** the drain-stall mechanism is deleted; there is no drain-stall transition |
 
 ### 6.3 State Transition Table
 
@@ -1573,9 +1659,9 @@ a staged window carries a fault, and the walk reaches it
 | `Running`              | The thread is under a **fault seal**          | `Running` (unchanged)   | **Nothing assembled**, and `fetch_fault_seal_cycles` increments (§3.9, ADR-0052 D17). The two-slot protocol still runs, so the seal is not a state: it is a refusal to consume a seat, and only a squash clears it |
 | `Running`              | Requester granted a presentation                             | `Running`              | One I-cache request raised by §3.10 — never by the walk, and never blocked by a seal either (a sealed thread still prefetches; what it must not do is assemble) |
 | `Running`              | Ledger head's response arrives                              | `IcacheAccessComplete` | Marks its own entry; the head's arrival is what can wake the walk                          |
-| `Running`              | Response with fault, or a fault reached by the walk | `TrapPending`          | Create a fault-carrying DynInst (deferred if the queue is full, §3.9) **and seal the assembly** — the fault is an exit (ADR-0052 D17) |
+| `Running`              | Response with fault, or a fault reached by the walk | `TrapPending` (surfaced only) | Create a fault-carrying DynInst **and seal the assembly** — the fault is an exit (ADR-0052 D17). `TrapPending` is set only when the fault DynInst is **surfaced**; a **parked** (deferred) fault seals but sets no `TrapPending` status (G10q, §3.9) |
 | `Running`              | Commit / decode squash                                       | `Squashing`            | `doSquash()`                                                                               |
-| `Running`              | Drain stall                                                 | `Idle`                 | (deleted `Blocked` arm)                                                                    |
+| ~~`Running`~~          | ~~Drain stall~~                                             | ~~`Idle`~~             | **DELETED (G5/U1)** — no drain-stall arm exists |
 | `Running`              | Quiesce instruction                                         | `QuiescePending`       | Halt fetch; §3.10 also refuses to request while quiescing/trap-pending                      |
 | `IcacheAccessComplete` | Next cycle boundary                                         | `Running`              | Single-phase FSM: registered transition; falls through to extraction                        |
 | `Squashing`            | Next cycle, no new squash                                   | `Running`              | Priority 6, read against the **committed** status so the transient survives one edge; clears `delayedCommit`. The v1 alternative "`FtqWait` if FTQ empty" is deleted (§6.1) |
@@ -1583,8 +1669,8 @@ a staged window carries a fault, and the walk reaches it
 | `TrapPending`          | Commit squash                                               | `Squashing`            | New squash overrides (R1)                                                                  |
 | `TrapPending`          | `trap_pending` cleared && not a live `Squashing` transient (Priority 3a) | `Running` | Requires the thread to be fetch-eligible (§3.11) so it is ticked. **No "`FtqWait` if FTQ empty" alternative.** This transition does **not** clear the **fault seal** — a status that resolves next cycle cannot hold the assembly across a wait, which is exactly why the seal is separate state (ADR-0052 D17, §3.9) |
 | `QuiescePending`       | `wakeFromQuiesce(tid)`                                      | `Running`              | Per-thread wake                                                                            |
-| `NoGoodAddr`           | Squash arrives                                              | `Squashing`            | New PC redirect                                                                            |
-| `Idle`                 | `clearStates(tid)`                                          | `Running`              | Thread activation                                                                          |
+| ~~`NoGoodAddr`~~       | ~~Squash arrives~~                                          | —                      | **DELETED (G10c)** — the state is retired, so it has no transition                                                        |
+| `Idle`                 | `clearStates(tid)`                                          | `Idle` (unchanged)     | **G10e:** partial reset only — stages and ledger cleared, status untouched. `Running` is reached by the presentation arm above, not by `clearStates` |
 | Any                    | `bc_trap_pending[tid]`                                      | `TrapPending`          | Deferred while a `Squashing`+`delayedCommit` transient is live (R1-EXT)                     |
 
 ### 6.4 Global Status
@@ -1592,7 +1678,7 @@ a staged window carries a fault, and the walk reaches it
 | Status     | Condition                                                                                 |
 | ---------- | ----------------------------------------------------------------------------------------- |
 | `Active`   | Any thread in `Running`, `Squashing`, `IcacheAccessComplete` or `TrapPending`              |
-| `Inactive` | All threads in `Idle`, `NoGoodAddr` or `QuiescePending`                                    |
+| `Inactive` | All threads in `Idle` or `QuiescePending` (`NoGoodAddr` deleted, G10c)                     |
 
 > **10aeb168:** `TrapPending` was added to the `Active` list (and removed from `Inactive`) so a thread in it is
 > ticked and can take its exit transition — mirroring the eligibility change in §3.11. A thread parked in
@@ -1606,8 +1692,9 @@ a staged window carries a fault, and the walk reaches it
 
 | State                      | Reset Value              |
 | -------------------------- | ------------------------ |
-| `fetchStatus[tid]`         | `Idle`                   |
-| **Assembly pointer**         | **un-seated** — no position until the first fill of `AB0` seats it on that target's own first granule (ADR-0052 D16). There is no stored start PC: `clearStates` hands BAC the address, and the target that arrives names the position |
+| `fetchStatus[tid]` on `reset_stage` | `Idle`            |
+| `fetchStatus[tid]` on `clear_states` | **Untouched (G10e)** — `clear_states` is a partial reset (stages + ledger only); it does not set `Running` or any other status |
+| **Assembly pointer**         | **un-seated on `reset_stage`** — no position until the first fill of `AB0` seats it on that target's own first granule (ADR-0052 D16). There is no stored start PC: `clearStates` hands BAC the address, and the target that arrives names the position. `clear_states` itself does **not** un-seat the pointer (see the split row below, U2) |
 | ~~`pc[tid]`~~                | — **deleted field** (ADR-0052 D16); no reset value, because there is no stored PC to reset |
 | ~~`fetchOffset[tid]`~~       | — **deleted field** (ADR-0052 D16), read off the pointer instead |
 | **Fault seal**               | false (unsealed) — only reset and a squash clear it (ADR-0052 D17) |
@@ -1616,7 +1703,8 @@ a staged window carries a fault, and the walk reaches it
 | `abUsed[0..1]`               | false — `C` is combinational and is cleared at the top of every tick (§2.1) |
 | ~~`fetchBufActive[tid]`~~    | — **deleted field** (ADR-0052 D14 rule 1); there is no index to reset |
 | ~~`fetchBufMergeValid[tid]`~~, ~~`fetchBufMergeLen[tid]`~~ | — **deleted fields** (ADR-0052 C1/D9.4) |
-| pointer on `doSquash` / `clearStates` | **un-seated**, both times — the squash and the activation carry a PC for BAC, never one for the assembly (ADR-0052 D16, §3.8) |
+| pointer on `doSquash` | **un-seated** — the squash carries a PC for BAC, never one for the assembly (ADR-0052 D16, §3.8) |
+| pointer on `clearStates` | **Untouched (U2)** — `clear_states` is a partial reset that does not un-seat the pointer; the next fill re-seats it on the new target's first granule |
 | `macroop[tid]`             | NULL                     |
 | `delayedCommit[tid]`       | false                    |
 | `stalls[tid].decode`       | false                    |
@@ -1625,11 +1713,13 @@ a staged window carries a fault, and the walk reaches it
 | `fault_pending_valid[tid]` | false                    |
 | `fetchQueue`               | empty (all entries Free) |
 | `icacheLinkedBuf`          | empty (all entries Free) |
-| `nextTxnId`                | 0                        |
-| `instSeqNum`               | 0                        |
+| `instSeqNum`               | 1 (G10b — counter starts at 1, assigned at drain) |
 | `interruptPending`         | false                    |
 
-Thread activation: `clearStates(tid)` resets per-thread state, sets `fetchStatus[tid] = Running`, adds thread to SMT priority arbiter.
+Thread activation: `clearStates(tid)` is a **partial reset** — it clears the per-thread stages and ledger and
+leaves `fetchStatus[tid]` untouched (G10e). `Running` is reached by a **separate transition** (the §3.8
+Priority 8 presentation arm, or a wake), not by `clearStates`; `reset_stage` is the act that gives `Idle`.
+(`nextTxnId` has no row here: deleted, G10i.)
 
 ---
 

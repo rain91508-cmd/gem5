@@ -439,6 +439,14 @@ class FTQCL(Component):
         # State-update interfaces (CalleeIfcCL, buffered for @update_ff)
         # ------------------------------------------------------------------
 
+        # TEST-ONLY (G8, ruled 2026-10-30): the plain `insert` port is
+        # not a second composed producer. Its only callers are tests
+        # (133 call sites across the FTQ and BPU suites, verified
+        # 2026-10-30); the composed live path is `bac_to_ftq`, wired
+        # in bac_v2_cl.py:355. Do not wire a second producer to this
+        # port in composition: the spec's test-only documentation
+        # (arbiter priority when both ports fire, refused-insert
+        # behaviour) is the contract for it.
         def insert_method(tid, ftq_req):
             """Buffer an insert request for @update_ff processing.
 
