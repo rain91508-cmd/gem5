@@ -4744,6 +4744,30 @@ not architectural-stream changes.
 **Open.** The existing #55/#90 items and the G7 multi-thread TODO are unchanged. F-06/F-07/F-08
 remain spec/code decisions already aligned by the 2026-10-30 apply pass.
 
+**Audit validation (2026-10-31).** Both 2026-10-30 audits were read against this tree and
+re-checked item by item. **C-09 is refuted:** the `hist_is_reachable` hardware-form freeze is in
+BAC §1.6's `ftq_bb_idx_covering` row (covering query = 8-entry range compare; `hist_is_reachable`
+= assertion-only in RTL, ordered-ring head/tail form if applicable), added by `82f99a86e1`; the
+audit's diff scan missed the long table row, so C-09 is closed, not partial. **O-1 was valid and
+is fixed:** Fetch §3.9 now names the IALIGN=32 arm as a surfaced fault for seal purposes
+(`TrapPending` + seal + advance 4 bytes; only the squash un-seals), and the Trigger list includes
+it. **O-5 is fixed as a comment:** the four seal-related "un-seat" sentences now say
+"un-seal"/"lift the seal", and `pt_new_predicted_branch` is annotated as a retired constant with
+no consumer. O-2/O-3/O-4 are confirmed as written (committed-only `size`, global `rdy`, doomed
+inserts count); no change — the first is a documentation wart, the second is the G7 TODO.
+
+**TAGE audit corrections.** T-04's claimed-owed drain and held-event tests exist and pass
+(`test_a_refused_train_changes_nothing_and_succeeds_after_a_drain`,
+`test_a_refused_tage_train_is_held_and_reoffered`); the broader read/write-alternation stress is
+not separately named. T-08's "no accuracy comparison in range" is refuted for `median`: the
+2026-10-29 entry above already reports 2,780→2,986 mispredict squashes, 0→3,284 retry fills and
+2,011→1,507 D6 withheld, i.e. TAGE worse; a multi-program comparison remains open. T-01's
+behaviour pin (`test_an_interior_member_trains_the_current_longest_match`) passes, so the
+audit's "result not reported" is a method limit, not an open item; T-03's `uroom` measurement
+remains open. The audits' unre-run gate caveat is closed by this tree's recorded runs; targeted
+re-runs after these doc/comment fixes: the IALIGN seal pin, eight FTQ pins, `spec_law_scan`
+clean, `cl_checker --fv-strict` clean on the two changed model files.
+
 ## Test Status
 
 **M1 — StoreSet 依赖释放门控修复,已合入 canonical(STAGED,2026-09-01)。**

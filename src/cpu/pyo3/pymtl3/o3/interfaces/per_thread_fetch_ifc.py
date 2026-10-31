@@ -174,6 +174,8 @@ class PerThreadFetchTickResp:
     pt_new_stalls_decode: bool = False
     pt_new_fault_pending_valid: bool = False
     pt_new_fault_pending_data: int = 0
+    # RETIRED (F-12, 2026-10-31): constant False, and no model consumer reads
+    # it. Kept so the response dataclass's serialized shape does not change.
     pt_new_predicted_branch: bool = False
     pt_new_num_inst: int = 0
     pt_new_fetch_queue_size: int = 0

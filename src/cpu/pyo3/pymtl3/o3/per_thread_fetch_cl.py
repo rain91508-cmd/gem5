@@ -1308,7 +1308,7 @@ class PerThreadFetchCL(Component):
         `_AB0` with that target SEATS the pointer at the target's own first granule — which
         is why the pointer goes to `-1` here instead of to `new_pc`.
         ADR-0052 D17: a squash is also the ONLY thing outside the reset that clears the
-        assembly seal — the trap a synchronous fetch fault provokes is what un-seats it.
+        assembly seal — the trap a synchronous fetch fault provokes is what un-seals it.
         Writes to _pending_* variables (_pending_ptr, _pending_assembly_sealed,
         _pending_status, _pending_delayed_commit,
         _pending_fetch_buf_*, _pending_fault_pending_*) plus
@@ -1533,7 +1533,7 @@ class PerThreadFetchCL(Component):
                 # an EXIT.  A 2-mod-4 PC advances by 4 to another 2-mod-4 PC,
                 # so without the seal this arm emits one fault DynInst per
                 # cycle until the FT's range runs out.  Only the squash the
-                # trap provokes may un-seat the assembly.
+                # trap provokes may un-seal the assembly.
                 s._pending_status = FetchStatus.TrapPending
                 s._pending_assembly_sealed = True
                 # The fault DynInst is the instruction at this position and the walk
@@ -1564,10 +1564,11 @@ class PerThreadFetchCL(Component):
                     # ADR-0052 D17: a synchronous fault DynInst is an EXIT.  The cycle
                     # that surfaces one seals the thread, so no later cycle can seat the
                     # pointer on the stale, also-faulted successor window; only the
-                    # squash the trap provokes un-seats it.  This replaces the address
-                    # comparison (`_pending_pc < ft.start_pc`) that used to be the only
-                    # thing stopping that assembly, and it is why the seal is its own
-                    # flag: Priority 3a releases `TrapPending -> Running` next cycle.
+                    # squash the trap provokes un-seals the assembly.  This
+                    # replaces the address comparison (`_pending_pc <
+                    # ft.start_pc`) that used to be the only thing stopping that
+                    # assembly, and it is why the seal is its own flag: Priority
+                    # 3a releases `TrapPending -> Running` next cycle.
                     s._pending_assembly_sealed = True
                 break
 
@@ -1802,7 +1803,7 @@ class PerThreadFetchCL(Component):
 
         # ADR-0052 D17: a synchronous fetch fault sealed the thread.  No act of the
         # assembly may seat or move the pointer past this point in the cycle; only the
-        # squash the trap provokes un-seats it.
+        # squash the trap provokes lifts the seal.
         if s._pending_assembly_sealed:
             s._pending_perf_fetch_fault_seal += 1
             return False

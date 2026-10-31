@@ -1155,6 +1155,15 @@ walk would emit a fresh fault DynInst per window per cycle — wrong-path except
 which is what a synchronous exception must not permit. Decode's continuity check is not the catcher, because its
 correct redirect would land inside the faulted window.
 
+**The IALIGN=32 fetch check is one of these faults (F-01).** When `misa.C == 0`, a fetch at a 2-mod-4
+position is the instruction-address-misaligned fault (§3.3, GRILL DECISION 3). The arm that builds that
+fault DynInst is a **surfaced** synchronous fault for seal purposes, exactly like a fault carried by the
+staged window: it emits one fault DynInst at the misaligned position, sets `TrapPending`, **seals the
+assembly**, and moves the position past the fault by 4 bytes. Without the seal the position would advance
+from one 2-mod-4 address to another and emit a fresh fault DynInst per cycle until the target's range ran
+out; with it, only the squash the trap provokes un-seals. With `misa.C == 1` a 2-mod-4 position is a legal
+compressed instruction, so this arm fires only in the IALIGN=32 configuration.
+
 **Seal, and what it is not.** It is **not** the `TrapPending` status: the priority chain that releases `TrapPending`
 to `Running` does so the very next cycle (§3.8, Priority 3a), so a status could not hold the assembly still across a
 wait that ends only when a trap reaches the front end. It is its own per-thread state. And **the delivery of a held
@@ -1172,7 +1181,8 @@ tests that then pass is a separate, filed defect — the fault DynInst's path to
 end promptly (ADR-0052 D17's stated still-open consequence).
 
 **Trigger:** a fault carried by the staged window (`icache_resp_fault != 0`, attributed to the entry it landed in),
-reached by the walk at the position the pointer names; or a held fault whose deferral conditions have cleared.
+reached by the walk at the position the pointer names; **the IALIGN=32 arm above** (a 2-mod-4 position with
+`misa.C == 0`, §3.3), which is a surfaced fault by the same law; or a held fault whose deferral conditions have cleared.
 
 **Input data:** Fault and faulting address (the address is the window's, so `mtval` maps the right page).
 
