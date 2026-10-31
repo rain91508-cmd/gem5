@@ -1116,10 +1116,13 @@ expected backpressure rather than evidence of a release defect. The release
 rule above is unchanged and remains commit/squash-only; no per-row holder
 count or discard notification is part of this design.
 
-- **Assertion A is ENFORCED, not assumed** (should-never-fire): every commit
-  for a row carries that row's own `bb_idx` — a violation means the rule can
-  free a row that is still live, so it must fail the run. **Every ROB commit carrying a valid `bb_idx` is a
-  hard requirement** (BAC v2 §0.1 req 4).
+- **Assertion A is a producer obligation plus a liveness check, not an identity
+  check (C-06, 2026-10-31)** (should-never-fire): the producer must make every
+  commit carry its row's own `bb_idx` (BAC v2 §0.1 req 4), and the consumer
+  enforces non-`None` plus reachability. The reachability predicate is a
+  **liveness** check; a live-but-wrong row passes it. No identity token is
+  added in this package — the strong form remains the producer's duty and a
+  stated residual risk.
   **Predicate — list position, not index:**
 
       violation  ⇔  the commit names a row NOT reachable from the hist head
@@ -1191,7 +1194,8 @@ taken→NT), anchor row R = Z's stamped row:
      # Former rationale, now void: this was the ONLY reachable counter writer,
      # which is why "squash mode" needed no mode gate and why a correct
      # prediction could never strengthen a counter.
-2  derive:   ft_off = (Z.pc - R.ft_wbase) >> 1     # guard: align_down(Z.pc) !=
+2  derive:   ft_off = (key(Z) - R.ft_wbase) >> 1   # key(Z)=_last2byte_key(Z.pc,Z.inst_size);
+                                                  # guard: align_down(Z.pc) !=
                                                   #   R.ft_wbase  ⇒  ft_off = 0
             k_cnt  = popcount(R.ft_bitmap[0 : ft_off])       # 5 bits
             g' = (R.ckpt.ghr << (k_cnt + 1)) | Z.taken
@@ -1338,7 +1342,7 @@ included. Both directions are pinned (`test_an_agreeing_reinstall_leaves_replace
 ```
 window = pc - (pc % cfg_ft_size)
 window != R.ft_wbase                ->  not in the ending FT -> was a BTB miss -> INSTALL
-((R.ft_bitmap >> ((pc - R.ft_wbase) >> 1)) & 1) == 0  ->  miss                  -> INSTALL
+((R.ft_bitmap >> ((key(pc, inst_size) - R.ft_wbase) >> 1)) & 1) == 0 -> miss -> INSTALL
 otherwise -> resident (row-level; governs TRAINING only):
     the install is EMITTED, and the array decides:
         cell.target != actual_target  or  cell.class != resolved class

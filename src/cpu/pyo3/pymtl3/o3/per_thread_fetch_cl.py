@@ -213,7 +213,8 @@ class FetchStatus(IntEnum):
     # it has already freed.  What is left is that no state was ever needed: a cycle
     # that cannot assemble simply does not assemble.
 
-    NoGoodAddr = 12
+    # 12 retired (NoGoodAddr, F-11 2026-10-31): no producer, no caller,
+    # no consumer.  Leave the hole rather than silently renumber a wire.
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +430,6 @@ class PerThreadFetchCL(Component):
         ] * s._cfg_num_icache_buf_slots
         for _i in range(1, s._cfg_num_icache_entries):
             s._pending_next_icache_free_list_next[_i] = _i + 1
-        s._pending_next_next_txn_id = 0  # Global txn_id counter
         # Registered state for the I-cache linked buffer (plan-set
         # 2026-09-03): written ONLY in @update_ff (reset + commit); the
         # persistence anchor for the _pending_next_* working copy above.
@@ -454,7 +454,6 @@ class PerThreadFetchCL(Component):
         s._state_icache_free_list_next = [0] * s._cfg_num_icache_buf_slots
         for _i in range(1, s._cfg_num_icache_entries):
             s._state_icache_free_list_next[_i] = _i + 1
-        s._state_next_txn_id = 0  # Registered txn_id counter
 
         # ----------------------------------------------------------------
         # Internal state --- Section 5.4
@@ -510,7 +509,6 @@ class PerThreadFetchCL(Component):
         # DELIVERY arm stays outside the seal, because it is the arm that emits the held
         # fault and sealing it would deadlock.
         s._state_assembly_sealed = False
-        s._state_predicted_branch = False
         # Interrupt/trap pending: next-state wires for CL discipline
         s._pending_interrupt_pending = False
         s._pending_trap_pending = False
@@ -609,7 +607,6 @@ class PerThreadFetchCL(Component):
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
         s._pending_fault_pending_data_addr = 0
-        s._pending_predicted_branch = False
         # ADR-0052 D16 deletes the per-cycle `_pending_redirected` flag with the four
         # PC-valued assignments it existed to protect: the walk now mutates the pointer in
         # place, so there is no post-loop commit that could clobber a deliberate jump.
@@ -699,7 +696,6 @@ class PerThreadFetchCL(Component):
                 s._state_fault_pending_valid = False
                 s._state_fault_pending_data = 0
                 s._state_fault_pending_data_addr = 0
-                s._state_predicted_branch = False
                 # Reset fetch queue ring buffer. R17: match construct init
                 # (whole-array assignment with [val] * cfg_N).
                 s._state_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
@@ -735,7 +731,6 @@ class PerThreadFetchCL(Component):
                 s._pending_fault_pending_valid = False
                 s._pending_fault_pending_data = 0
                 s._pending_fault_pending_data_addr = 0
-                s._pending_predicted_branch = False
                 # R17: match construct init (whole-array assignment).
                 s._pending_fetch_queue_entries = [
                     None
@@ -786,7 +781,6 @@ class PerThreadFetchCL(Component):
                 ] * s._cfg_num_icache_buf_slots
                 for _i in range(1, s._cfg_num_icache_entries):
                     s._pending_next_icache_free_list_next[_i] = _i + 1
-                s._pending_next_next_txn_id = 0
 
                 # Reset the registered I-cache linked-buffer state to the
                 # same initial values (@update_ff owns the registered
@@ -811,7 +805,6 @@ class PerThreadFetchCL(Component):
                 ] * s._cfg_num_icache_buf_slots
                 for _i in range(1, s._cfg_num_icache_entries):
                     s._state_icache_free_list_next[_i] = _i + 1
-                s._state_next_txn_id = 0
 
                 # Reset pending buffers (R17: every state var needs a reset).
                 s._pending_resp = None
@@ -909,7 +902,6 @@ class PerThreadFetchCL(Component):
                 s._state_fault_pending_data_addr = (
                     s._pending_fault_pending_data_addr
                 )
-                s._state_predicted_branch = s._pending_predicted_branch
                 s._state_interrupt_pending = s._pending_interrupt_pending
                 s._state_trap_pending = s._pending_trap_pending
 
@@ -958,7 +950,6 @@ class PerThreadFetchCL(Component):
                 s._state_icache_free_list_next = list(
                     s._pending_next_icache_free_list_next
                 )
-                s._state_next_txn_id = s._pending_next_next_txn_id
 
         s.up_per_thread_fetch = up_per_thread_fetch
 
@@ -1083,10 +1074,10 @@ class PerThreadFetchCL(Component):
             pt_new_stalls_decode=tick_req.pt_stalls_decode,
             pt_new_fault_pending_valid=s._pending_fault_pending_valid,
             pt_new_fault_pending_data=s._pending_fault_pending_data,
-            pt_new_predicted_branch=s._pending_predicted_branch,
             pt_new_num_inst=0,
             pt_new_fetch_queue_size=s._pending_fetch_queue_count,
             pt_icache_req_valid=False,
+            pt_new_predicted_branch=False,
             pt_icache_req_vaddr=0,
             pt_icache_req_txn_id=0,
             pt_ftq_pop_req=False,
@@ -1134,7 +1125,6 @@ class PerThreadFetchCL(Component):
         )
         resp.pt_new_fault_pending_valid = s._pending_fault_pending_valid
         resp.pt_new_fault_pending_data = s._pending_fault_pending_data
-        resp.pt_new_predicted_branch = s._pending_predicted_branch
         resp.pt_new_fetch_queue_size = s._pending_fetch_queue_count
 
         if s._state_status != s._pending_status:
@@ -1539,6 +1529,13 @@ class PerThreadFetchCL(Component):
                 )
                 insts_fetched += 1
                 s._pending_resp.pt_activity = True
+                # ADR-0052 D17 applies to this arm too: a synchronous fault is
+                # an EXIT.  A 2-mod-4 PC advances by 4 to another 2-mod-4 PC,
+                # so without the seal this arm emits one fault DynInst per
+                # cycle until the FT's range runs out.  Only the squash the
+                # trap provokes may un-seat the assembly.
+                s._pending_status = FetchStatus.TrapPending
+                s._pending_assembly_sealed = True
                 # The fault DynInst is the instruction at this position and the walk
                 # stops here; the position still moves past it, as the old post-loop
                 # commit of `current_pc + 4` did.
@@ -1667,9 +1664,6 @@ class PerThreadFetchCL(Component):
             #
             # Check predicted branch --- stop fetching after predicted taken
             # Spec reference: Section 2.4 Branch Prediction
-            if s._pending_predicted_branch:
-                s._pending_predicted_branch = False
-                break
 
             # ADR-0052 D16: the walk ADVANCES THE POINTER.  There is no post-loop
             # commitment of a local PC any more, so there is no `_pending_redirected`
@@ -2240,8 +2234,10 @@ class PerThreadFetchCL(Component):
         # fire is not a safeguard; it is a claim about a protocol that no longer
         # exists, and the reader it misleads is the next one who assumes the port
         # whose ack it waited for is still there.
-        if s._pending_resp.pt_icache_req_valid:
-            return
+        # F-12: the `_pending_resp.pt_icache_req_valid` self-veto is deleted.
+        # `_pending_resp` is rebuilt every tick with the flag False, so the veto
+        # could only ever read False; the real guards are the blocked-port veto
+        # and FetchCL's ledger-slot assert.
 
         # ADR-0052 D1/D8: the request is the aligned WINDOW the target starts in -- the
         # target's range is Fetch's entire claim -- and two targets naming one window
@@ -2500,7 +2496,7 @@ class PerThreadFetchCL(Component):
             fd_inst_branch_type=int(branch_type),
             fd_inst_fault=fault if fault is not None else 0,
             fd_inst_fault_addr=fault_addr,
-            fd_inst_fetch_tick=0,  # Set by FetchCL
+            fd_inst_fetch_tick=0,  # carried at 0; no producer (G10b)
             fd_inst_size=inst_size,
         )
 
@@ -2956,7 +2952,10 @@ class PerThreadFetchCL(Component):
         next full reset.  The state guard keeps this to the two states an
         unsent request can leave behind.
         """
-        if idx <= 0 or idx >= s._cfg_num_icache_entries:
+        # Valid ledger indices are 1.._cfg_num_icache_entries (free list
+        # `1 -> ... -> entries -> 0`).  The top slot is a valid entry, not a
+        # sentinel; excluding it leaked the slot on a squash-before-send.
+        if idx <= 0 or idx > s._cfg_num_icache_entries:
             return
         if s._pending_next_icache_buf_state[idx] in (
             _ICacheBufState.Discarded,
@@ -2974,8 +2973,7 @@ class PerThreadFetchCL(Component):
         (out-of-order) I-cache response via _icache_buf_write_response's
         Discarded branch (never delivers data).  New allocations start a
         FRESH chain (new independent head) and are never blocked on the
-        old drain.  Do NOT reset _pending_next_next_txn_id (unused; txn_id =
-        idx now).
+        old drain.  txn_id = idx now; there is no monotonic counter.
 
         DataValid entries are FREED immediately: their I-cache response
         has already been consumed (that is what made them DataValid), so
@@ -3013,7 +3011,7 @@ class PerThreadFetchCL(Component):
         s._pending_next_icache_buf_head = 0
         s._pending_next_icache_buf_tail = 0
         s._pending_next_icache_buf_count = 0
-        # Do NOT reset _pending_next_next_txn_id (unused; txn_id = idx now).
+        # txn_id = idx now; there is no monotonic counter to reset.
 
     # ==================================================================
     # Getter methods --- called by FetchCL._build_per_thread_tick_req
@@ -3139,9 +3137,6 @@ class PerThreadFetchCL(Component):
     def get_fault_pending_data(s):
         return s._pending_fault_pending_data
 
-    def get_predicted_branch(s):
-        return s._pending_predicted_branch
-
     def get_fetch_queue_size(s):
         return s._pending_fetch_queue_count
 
@@ -3172,14 +3167,6 @@ class PerThreadFetchCL(Component):
         (current-cycle callee write).
         """
         s._pending_trap_pending = val
-
-    def set_predicted_branch(s, val):
-        """Set the predicted branch flag.
-
-        Spec reference: Section 2.8 predictedBranch.
-        Called by BAC when a predicted-taken branch is detected.
-        """
-        s._pending_predicted_branch = val
 
     def set_status(s, status):
         """Set the fetch FSM status.
@@ -3261,7 +3248,6 @@ class PerThreadFetchCL(Component):
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
         s._pending_fault_pending_data_addr = 0
-        s._pending_predicted_branch = False
 
         # Reset fetch queue ring buffer
         _fq_next_clear(s)
@@ -3284,7 +3270,6 @@ class PerThreadFetchCL(Component):
         s._pending_next_icache_free_list_next = (
             [0] + list(range(2, s._cfg_num_icache_entries + 1)) + [0]
         )
-        s._pending_next_next_txn_id = 0
 
         # Also reset non-double-buffered state (CL discipline: callee
         # method writes pending_, @update_ff commits to _state_).
@@ -3385,22 +3370,6 @@ class PerThreadFetchCL(Component):
         return (
             s._pending_fetch_buf[active] >> (buffer_offset * 8)
         ) & 0xFFFFFFFF
-
-    def _is_valid_paddr(s, paddr):
-        """Check if physical address is within valid memory range.
-
-        Spec reference: Section 5.2 NoGoodAddr.
-        Returns True if the address is valid.
-        Default implementation always returns True; override for
-        architecture-specific checks.
-        """
-        return True
-
-
-
-
-
-
 
 def _fq_clear(s):
     """Clear current-cycle fetch queue ring buffer."""

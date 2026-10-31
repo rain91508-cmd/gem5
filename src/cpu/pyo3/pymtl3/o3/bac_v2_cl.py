@@ -38,9 +38,6 @@ from .bpred_unit_v2_cl import (
 from .ftq_cl import (
     FTQCL,
 )
-from .interfaces.bac_ctrl_ifc import (
-    BACTickResp,
-)
 from .interfaces.bpu_btb_ifc_v2 import (
     BTBFlushReq,
     BTBWindowReq,
@@ -84,6 +81,12 @@ NO_PRED_TARGET = 0
 SQUASH_TYPE_BULK = 0
 SQUASH_TYPE_CORRECTIVE = 1
 
+# C-02: the origin of a squash event.  Commit-origin events are architecturally
+# older than any decoded instruction, so they supersede a pending decode event
+# of the same cycle/age class; same-origin events keep oldest-wins.
+_SQ_SRC_COMMIT = 0
+_SQ_SRC_DECODE = 1
+
 
 class BACStatusV2(IntEnum):
     """Per-thread BAC status (BAC v2 §2.1, 2 bits — exactly four states).
@@ -110,7 +113,7 @@ def _size_bytes_to_enum(nbytes):
     return 1 if nbytes == 4 else 0
 
 
-def _slots_bitmap(recs, n, min_inst_size):
+def _slots_bitmap(recs, n):
     """§1.1 `slots_valid`: bit *i* = a member's LAST 2 BYTES are at byte offset
     `2i` from `window_base` (BAC §0.2(1), ADR-0051).
 
@@ -248,6 +251,9 @@ class BACV2(Component):
         # --- Buffered inbound requests (written by CalleeIfcCL only) -------
         s._pending_tick_req = [None] * s._cfg_num_threads
         s._pending_deactivate = [False] * s._cfg_num_threads
+        # C-03: set by a reset/deactivate when it runs before up_tick's seed;
+        # without it the seed resurrects the event the reset cleared.
+        s._pending_squash_clear = [False] * s._cfg_num_threads
         # R9: the OUTSTANDING squash is REGISTER STATE, not a local.
         # A squash whose `rdy()` was False must survive into the next cycle to
         # be retried, so it cannot live in a `pending_*` buffer (those are the
@@ -270,6 +276,10 @@ class BACV2(Component):
         # succeeds, so occupancy alone would let a later chain source issue a
         # SECOND squash in the same cycle.
         issued_tick = [False] * s._cfg_num_threads
+        # C-02: which origin issued this tid's one squash.  Needed when a
+        # commit event arrives after a decode event already used the tick's
+        # issue: the commit must be held, not dropped.
+        issued_source = [None] * s._cfg_num_threads
         # The tick_req's serialize-after squash level, per thread, re-seeded at
         # the top of every tick exactly like `issued_tick`.  It is what lets
         # `_squash` pulse the BTB flush at the redirect it is applying: the
@@ -302,10 +312,6 @@ class BACV2(Component):
 
         s._next_consumed_record = [None] * s._cfg_num_threads
         s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
-
-        # --- Per-thread tick response (BACTickResp, §1.7) -----------------
-        s._next_status_change = [False] * s._cfg_num_threads
-        s._next_activity = [False] * s._cfg_num_threads
 
         # --- CallerIfcCL (outbound, BAC v2 §1.1/§1.2/§1.6) -----------------
         s.btb_window_req = CallerIfcCL(Type=None)
@@ -385,22 +391,30 @@ class BACV2(Component):
         def deactivate_thread(tid):
             """§1.7: buffer a deactivate request for the tick."""
             s._pending_deactivate[tid] = True
+            # An idempotent level, not a buffer: setting an already-true flag
+            # loses nothing, so the deactivate slot's rdy need not include it.
+            s._pending_squash_clear[tid] = True
 
         # --- CalleeIfcCL (inbound) — declared after the defs above -------------
         s.tick_req_ifc = CalleeIfcCL(
             method=_receive_tick_req, rdy=_tick_req_rdy, Type=None
         )
-        s.deactivate_thread_ifc = CalleeIfcCL(
+        s.deactivate_thread_ifc = CalleeIfcCL(  # cl_check: allow=R20
             method=deactivate_thread, rdy=_deactivate_slot_rdy, Type=None
         )
 
-        def _issue_squash(tid, anchor, squash_type, payload=None):
+        def _issue_squash(
+            tid, anchor, squash_type, payload=None, source=_SQ_SRC_COMMIT
+        ):
             """Issue one `squash_req`; False (and NO state change) when `rdy()`
             is False, so the caller retries next cycle instead of dropping it.
+            `source` is recorded so a later commit event can tell whether a
+            decode event already occupied this cycle's one issue.
             """
             if not s.squash_req.rdy():
                 return False
             issued_tick[tid] = True  # this tid's one squash for this cycle
+            issued_source[tid] = source
             if payload is None:
                 s.squash_req(
                     BPUSquashReq(
@@ -497,8 +511,6 @@ class BACV2(Component):
                  set in decode_cl.py from `fd_inst_bb_idx` — the row of the
                  FT that fetched the branch) when it is a VALID row;
               2. else the FTQ entry covering the branch PC (`pc`) — its
-                 `bb_idx`;
-              2. else the FTQ entry covering the branch PC (`pc`) — its
                  `bb_idx`; this is still "the FT that contains the branch",
                  read from the FT rather than from a BAC register.
 
@@ -539,30 +551,38 @@ class BACV2(Component):
                 s._next_pending_squash[tid] is not None
             )
 
-        def _buffer_retry(tid, anchor, squash_type, payload, rc_pc):
+        def _buffer_retry(
+            tid, anchor, squash_type, payload, rc_pc, source=_SQ_SRC_COMMIT
+        ):
             """Buffer a squash whose `squash_req` was back-pressured (§1.4 R9).
 
-            **Oldest wins (§3.2 "Squash merge").** If the slot is already
-            occupied, a younger event is DROPPED, not queued.  (The pre-PART-2
-            rationale — "every v2 squash anchors at `BPU.cur_bb_idx` (R14),
-            so a younger anchor frees a strict subset" — is stale: with the
-            2026-09-23 sourcing each path anchors at its own flush point.
-            The DROP rule itself is §3.2's, unchanged here.)  A dropped
-            younger *corrective* is harmless for training — its branch is
-            wrong-path, so it never retires and re-trains on the correct path.
+            **Oldest wins among the same origin (§3.2 "Squash merge").** If
+            the slot is already occupied by an event of the same source, a
+            younger event is dropped, not queued.  C-02 (2026-10-31) adds the
+            cross-origin rule: a **commit** event replaces a pending
+            **decode** event because its causing instruction is older.  The
+            caller clears that slot before reaching here; this function only
+            stores the winning event.
 
-            **The redirect is applied IMMEDIATELY, and the status does NOT
-            hold.** `ftq_squash`, `bacPC <- rc_pc` and `status <- Squashing`
-            are all unbuffered (a CalleeIfcCL pending bit and register writes,
-            no `rdy`), so §3.2's "the squash cancels this cycle's prediction"
-            holds from the first cycle the event is seen — including while the
-            BPU-side request retries.  Holding `Squashing` for the retry would
-            stall the redirect for cycles that do not need it.
+            **The redirect is applied IMMEDIATELY.** `ftq_squash`,
+            `bacPC <- rc_pc` and `status <- Squashing` are unbuffered, so
+            §3.2's "the squash cancels this cycle's prediction" holds from the
+            first cycle the event is seen — including while the BPU-side
+            request retries.  The `Squashing` status itself **does hold**
+            until the pending slot is empty and P8 runs; that hold is what
+            keeps generation from re-issuing the discarded path.
             """
             if s._next_pending_squash[tid] is not None:
-                # Younger squash: redundant, drop it (oldest wins).
+                # A same-origin younger event is redundant.  Cross-origin
+                # replacement is decided by P1, which clears the slot first.
                 return
-            s._next_pending_squash[tid] = (anchor, squash_type, payload, rc_pc)
+            s._next_pending_squash[tid] = (
+                anchor,
+                squash_type,
+                payload,
+                rc_pc,
+                source,
+            )
             if rc_pc is not None:
                 _squash(tid, rc_pc)
             s._next_bacStatus[tid] = BACStatusV2.Squashing
@@ -571,7 +591,9 @@ class BACV2(Component):
             """Re-issue a squash that was blocked by `rdy() = False`."""
             pending = s._next_pending_squash[tid]
             s._next_pending_squash[tid] = None
-            if not _issue_squash(tid, pending[0], pending[1], pending[2]):
+            if not _issue_squash(
+                tid, pending[0], pending[1], pending[2], pending[4]
+            ):
                 # Still backpressured: keep it buffered.  Never dropped.
                 s._next_pending_squash[tid] = pending
                 return False
@@ -776,6 +798,14 @@ class BACV2(Component):
             term_slot = (rec.end_pc - rec.window_base) // MIN_INST_SIZE - 1
 
             # --- INSERT (predicted program order), THEN re-check fullness.
+            # C-05: the unchecked call was saved only by an invariant nobody
+            # stated.  A refused insert is a lost FT, so make the violation
+            # loud instead of letting the SM drop it silently.
+            assert s.ftq_insert.rdy(), (
+                "BACV2 §3.3: ftq_insert is not rdy on the finalize-consume "
+                "leg; the one-insert-per-tick / FTQ-drained-every-cycle "
+                "invariant is broken"
+            )
             s.ftq_insert(
                 FTQInsertReq(
                     ftq_tid=rec.tid,
@@ -874,6 +904,15 @@ class BACV2(Component):
             # that does commit always carries a real row index.  A commit with
             # no row can no longer reach `update_req` at all.
             if tick_req.bc_commit_bb_idx[tid] is not None:
+                # C-04: the commit-update port is depth-1 per tid and its rdy
+                # is an any-tid reduction; the validated scope is
+                # MaxThreads = 1.  A refused update is a lost release (the
+                # commit event is one cycle), so it must be loud.
+                assert s.update_req.rdy(), (
+                    "BACV2 P2: update_req is not rdy (tid=%d); the "
+                    "one-update-per-tick / drained-per-tick invariant is "
+                    "broken" % tid
+                )
                 s.update_req(
                     BPUUpdateReq(
                         bpu_update_valid=True,
@@ -917,8 +956,6 @@ class BACV2(Component):
                     if ci.mispredictInst is not None
                     else _type0_anchor(tid, tick_req.bc_bb_idx[tid])
                 )
-                if _squash_this_cycle(tid):
-                    return s._next_bacStatus[tid] != old_status
                 squash_type = (
                     SQUASH_TYPE_CORRECTIVE
                     if ci.mispredictInst is not None
@@ -976,8 +1013,40 @@ class BACV2(Component):
                     # `_convert_to_decode_rename` — so the argument was
                     # never passed here and the field read False.
                 )
+                pending = s._next_pending_squash[tid]
+                if issued_tick[tid]:
+                    if (
+                        issued_source[tid] == _SQ_SRC_DECODE
+                        and pending is None
+                    ):
+                        # C-02: the decode event already took this tick's one
+                        # issue.  The commit is older but cannot unsend it;
+                        # hold the commit for next cycle rather than dropping
+                        # the only event that frees the commit's rows.
+                        _buffer_retry(
+                            tid,
+                            payload.bpu_squash_bb_idx,
+                            squash_type,
+                            payload,
+                            ci.pc,
+                            _SQ_SRC_COMMIT,
+                        )
+                    return s._next_bacStatus[tid] != old_status
+                if pending is not None:
+                    if pending[4] != _SQ_SRC_DECODE:
+                        # A commit is already pending: same-origin oldest wins.
+                        return s._next_bacStatus[tid] != old_status
+                    # C-02: commit supersedes the UN-ISSUED decode event.  The
+                    # decode never reached the BPU, so no retraction is needed;
+                    # the commit's anchor is older and frees a superset.
+                    assert pending[4] == _SQ_SRC_DECODE
+                    s._next_pending_squash[tid] = None
                 if not _issue_squash(
-                    tid, payload.bpu_squash_bb_idx, squash_type, payload
+                    tid,
+                    payload.bpu_squash_bb_idx,
+                    squash_type,
+                    payload,
+                    _SQ_SRC_COMMIT,
                 ):
                     _buffer_retry(
                         tid,
@@ -985,6 +1054,7 @@ class BACV2(Component):
                         squash_type,
                         payload,
                         ci.pc,
+                        _SQ_SRC_COMMIT,
                     )
                     return s._next_bacStatus[tid] != old_status
                 # (the buffered path applied the redirect itself — §1.4/§3.2
@@ -1049,13 +1119,16 @@ class BACV2(Component):
                     # BTB-miss signal dead), so this plumbed a constant
                     # False into a constant-no-op consumer.
                 )
-                if not _issue_squash(tid, anchor, squash_type, payload):
+                if not _issue_squash(
+                    tid, anchor, squash_type, payload, _SQ_SRC_DECODE
+                ):
                     _buffer_retry(
                         tid,
                         anchor,
                         squash_type,
                         payload,
                         tick_req.dec_bpu_next_pc,
+                        _SQ_SRC_DECODE,
                     )
                     return s._next_bacStatus[tid] != old_status
                 _squash(tid, tick_req.dec_bpu_next_pc)
@@ -1303,6 +1376,11 @@ class BACV2(Component):
             # --- FINALIZE (predicted program order), THEN re-check fullness.
             #     The finalized record is the only thing that carries `bb_idx`
             #     and the only thing allowed to touch the FTQ or `bacPC`.
+            # C-05: same checked-insert law as the consume leg.
+            assert s.ftq_insert.rdy(), (
+                "BACV2 §3.3: ftq_insert is not rdy on the generation leg; "
+                "a refused insert would silently lose the FT"
+            )
             s.ftq_insert(
                 FTQInsertReq(
                     ftq_tid=tid,
@@ -1314,7 +1392,7 @@ class BACV2(Component):
                     ftq_term_slot=term_slot,
                     ftq_bb_idx=presp.bb_idx,
                     ftq_window_base=wbase,
-                    ftq_slots_valid=_slots_bitmap(recs, n, MIN_INST_SIZE),
+                    ftq_slots_valid=_slots_bitmap(recs, n),
                 )
             )
             s._next_bacPC[tid] = next_pc
@@ -1340,6 +1418,11 @@ class BACV2(Component):
         def set_pc(tid, pc):
             s._next_bacPC[tid] = pc
             s._next_lookaheadPC[tid] = pc
+            # C-03: the reset supersedes any un-issued squash for the old
+            # front.  The flag protects the same-tick seed; the `_next_` clear
+            # makes the reset visible to this tick's later readers.
+            s._pending_squash_clear[tid] = True
+            s._next_pending_squash[tid] = None
             # 2A.4' T2: a committed-front reset under the transport discards
             # the speculation younger than it, same law as `_squash`.
             if s._cfg_l2_enable:
@@ -1364,6 +1447,9 @@ class BACV2(Component):
             s._next_bacStatus[tid] = BACStatusV2.Running
             s._next_bacPC[tid] = committed_pc
             s._next_lookaheadPC[tid] = committed_pc
+            # C-03: the cleared front supersedes the old pending squash.
+            s._pending_squash_clear[tid] = True
+            s._next_pending_squash[tid] = None
             s.ftq_reset_state(tid)
             # 2A.4' T2: §3.5's reset is a committed-front reset too.
             if s._cfg_l2_enable:
@@ -1387,6 +1473,7 @@ class BACV2(Component):
             only while Running)."""
             for _t in range(s._cfg_num_threads):
                 issued_tick[_t] = False
+                issued_source[_t] = None
                 serialize_after_tick[_t] = False
 
             # §2.1: `_num_taken` is a PER-TICK budget (1 bit), not a register.
@@ -1395,8 +1482,6 @@ class BACV2(Component):
             # v1 kept `num_taken` a local (bac_cl.py:723).
             num_taken = 0
             for tid in range(s._cfg_num_threads):
-                s._next_status_change[tid] = False
-                s._next_activity[tid] = False
                 # 2A.6 T7b B2b: same-tick mark for "this thread took a committed-PC
                 # reset this pass" (`_void_transport` sets it). The retry leg below
                 # reads it, and like every other per-tick local it is seeded here
@@ -1410,7 +1495,13 @@ class BACV2(Component):
                 # this seed a second tick would start from `None` and the
                 # latched squash would never be retried — losing it, which is
                 # exactly the R9 violation the register exists to prevent.
-                s._next_pending_squash[tid] = s._state_pending_squash[tid]
+                # C-03: a reset/deactivate clears it instead; the check is
+                # here, BEFORE P0a, so the old squash is never retried.
+                if s._pending_squash_clear[tid] or s._pending_deactivate[tid]:
+                    s._next_pending_squash[tid] = None
+                else:
+                    s._next_pending_squash[tid] = s._state_pending_squash[tid]
+                s._pending_squash_clear[tid] = False
 
                 # Seed this tick's serialize-after level from the bus beat this
                 # thread is about to process.  It gates the BTB flush in
@@ -1557,9 +1648,7 @@ class BACV2(Component):
                 if s._next_bacStatus[tid] == BACStatusV2.Running:
                     sc = _generate_fetch_target(tid)
                     status_change = status_change or sc
-                    s._next_activity[tid] = True
 
-                s._next_status_change[tid] = status_change
 
         # ===================================================================
         # Layer 5 — @update_ff: the ONLY writer of `state_*` (R14/R15)
@@ -1595,8 +1684,7 @@ class BACV2(Component):
                 s._next_pending_squash = [None] * s._cfg_num_threads
                 s._pending_tick_req = [None] * s._cfg_num_threads
                 s._pending_deactivate = [False] * s._cfg_num_threads
-                s._next_status_change = [False] * s._cfg_num_threads
-                s._next_activity = [False] * s._cfg_num_threads
+                s._pending_squash_clear = [False] * s._cfg_num_threads
             else:
                 for tid in range(s._cfg_num_threads):
                     s._state_bacPC[tid] = s._next_bacPC[tid]

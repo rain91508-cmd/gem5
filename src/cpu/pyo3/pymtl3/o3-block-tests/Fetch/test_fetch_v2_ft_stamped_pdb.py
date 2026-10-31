@@ -43,6 +43,7 @@ from o3.per_thread_fetch_cl import (
     _AB1,
     FetchStatus,
     FetchTargetStamp,
+    _ICacheBufState,
 )
 
 # A 32-byte window of `addi x0,x0,x0` (0x00000013) — the fetch unit since D1.
@@ -629,3 +630,47 @@ class TestLedgerIsAWorkingCopy:
             pt._state_icache_buf_state[head_idx] == _FREE
         ), "the released entry's slot is back on the free list"
         assert pt._state_icache_buf_head == tail_idx
+
+
+class TestAbandonUnsentTopSlot:
+    """F-02: the abandon hook's bound is inclusive of the top ledger slot.
+
+    Valid ledger indices are `1.._cfg_num_icache_entries`; the free list is
+    ``1 -> 2 -> ... -> entries -> 0``.  The old guard used ``>=`` and therefore
+    treated the TOP slot as out of range: a request held at slot 8 and squashed
+    before it was sent never returned to the free list, quietly shrinking the
+    ledger to seven entries until a full reset.
+    """
+
+    def test_abandoning_the_top_slot_returns_it_to_the_free_list(self):
+        pt = _pt()
+        n = pt._cfg_num_icache_entries
+        last = 0
+        for i in range(n):
+            last = pt._icache_buf_allocate(
+                0x2000 + 0x40 * i,
+                FetchTargetStamp(
+                    start_pc=0x2000 + 0x40 * i,
+                    end_pc=0x2020 + 0x40 * i,
+                    bb_idx=i,
+                ),
+            )
+            assert last != 0
+        assert last == n, "the free list did not hand out the top slot last"
+        assert (
+            pt._pending_next_icache_buf_state[last]
+            == _ICacheBufState.Allocated
+        )
+        assert pt._pending_next_icache_free_list_head == 0
+
+        pt.abandon_unsent_icache_entry(last)
+
+        assert pt._pending_next_icache_free_list_head == last, (
+            "the top slot was not returned: the abandon guard excluded a valid "
+            "ledger index"
+        )
+        again = pt._icache_buf_allocate(
+            0x3000,
+            FetchTargetStamp(start_pc=0x3000, end_pc=0x3020, bb_idx=99),
+        )
+        assert again == last, "the freed top slot was not reclaimable"

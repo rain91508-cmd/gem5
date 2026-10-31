@@ -137,27 +137,3 @@ class BACBackwardCtrlBus:
             dec_bpu_is_uncond=d.get("dec_bpu_is_uncond", False),
             bc_committed_pc=d.get("bc_committed_pc", [0] * P.MaxThreads),
         )
-
-
-@dataclass
-class BACTickResp:
-    """BAC tick response — status change and activity flags.
-
-    Spec reference: Section 2.1 tick().
-    """
-
-    status_change: bool = False  # Any BAC thread status transition occurred
-    activity: bool = False  # BAC was active this cycle (Running state)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "status_change": bool(self.status_change),
-            "activity": bool(self.activity),
-        }
-
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "BACTickResp":
-        return cls(
-            status_change=d.get("status_change", False),
-            activity=d.get("activity", False),
-        )

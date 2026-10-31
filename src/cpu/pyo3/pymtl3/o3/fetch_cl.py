@@ -773,7 +773,8 @@ class FetchCL(Component):
                     s._pending_ftq_peek_reset[tid] = False
 
             # Dispatch FTQ pop_head requests (Fetch Block Spec Section 3.2)
-            # Pop FTQ head entry after consuming its fetch target range
+            # Dispatch the pair pop raised by a stage fill (D13 ruling 3);
+            # the pop is no longer raised at consumption.
             for tid in range(s._cfg_max_threads):
                 if s._pending_ftq_pop_req[tid] and s.ftq_pop_head.rdy():
                     s._do_ftq_pop_head(

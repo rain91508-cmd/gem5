@@ -164,8 +164,8 @@ class TestGetFetchingThread:
         """F-32: Returns InvalidThreadID when no thread eligible."""
         fetch = make_fetch(cfg_max_threads=1)
         # Squashing is now an eligible state (must be ticked to transition out).
-        # Use NoGoodAddr — a truly ineligible state.
-        fetch._cfg_per_thread[0]._pending_status = FetchStatus.NoGoodAddr
+        # Use QuiescePending — a truly ineligible state.
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.QuiescePending
         fetch._next_thread_skip[0] = False
         tid = fetch.get_fetching_thread()
         assert tid == InvalidThreadID
@@ -235,7 +235,7 @@ class TestGetFetchingThread:
             # REMOVED: FetchStatus.IcacheWaitRetry — I-cache retry now external
             # FtqWait removed from the enum outright (ADR-0052 D9.4 ruling (1)):
             #   there is no parked state to be eligible or ineligible for
-            FetchStatus.NoGoodAddr,
+            FetchStatus.QuiescePending,
         ]:
             fetch._cfg_per_thread[0]._pending_status = status
             fetch._next_thread_skip[0] = False  # Reset skip flag
@@ -402,8 +402,8 @@ class TestCountFetchingThreads:
         (Squashing counts as fetching; FtqWait is deleted, ADR-0052 D9.4)."""
         fetch = make_fetch()
         # Squashing is now an eligible/fetching state (must be ticked).
-        # Use NoGoodAddr for a truly inactive state.
-        fetch._cfg_per_thread[0]._pending_status = FetchStatus.NoGoodAddr
+        # Use QuiescePending for a truly inactive state.
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.QuiescePending
         assert fetch._count_fetching_threads() == 0
 
     def test_f81_one_when_running(self):

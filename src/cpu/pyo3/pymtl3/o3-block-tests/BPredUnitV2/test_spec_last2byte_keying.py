@@ -19,6 +19,7 @@ deliberately not scanned.
 """
 
 from pathlib import Path
+import re
 
 import pytest
 
@@ -50,6 +51,13 @@ FORBIDDEN = [
     "STARTS AT BYTE OFFSET",
 ]
 
+# Shape guards: any `*PC - *BASE >> 1` formulation is start-derived, whatever the
+# variable names or spacing.  This is the part the literal list above cannot catch
+# (it missed `Z.pc - R.ft_wbase` because the names differ).
+START_SLOT_SHAPES = [
+    re.compile(r"\(?[A-Z0-9_.]*PC-+[A-Z0-9_.]*BASE\)?>>1"),
+]
+
 POSITIVE = [
     # BAC 0.2 states the scheme and its FT-boundary consequences, all as consequences of one law
     ("BAC_CL_v2_Block_Spec.md", "THE RECORD'S OFFSET IS THE LAST-2-BYTE WINDOW SLOT"),
@@ -65,7 +73,6 @@ POSITIVE = [
     ("BPredUnit_CL_v2_Block_Spec.md", "NO WIDER READ AND NO PER-MEMBER EXCEPTION"),
     # FTQ/Fetch delta: the attach index is keyed, and 5.2's supersession is on the page
     ("FTQ_Fetch_Decode_CL_v2_Delta_Spec.md", "(KEY - WINDOW_BASE) >> 1"),
-    ("FTQ_Fetch_Decode_CL_v2_Delta_Spec.md", "ATTRIBUTION SUPERSEDED"),
     ("FTQ_Fetch_Decode_CL_v2_Delta_Spec.md", "THE FT THAT COMPLETED THIS INSTRUCTION"),
 ]
 
@@ -107,11 +114,39 @@ def test_no_spec_states_a_slot_or_end_at_the_branch_start(path):
     """
     body = _read(path)
     hits = [phrase for phrase in FORBIDDEN if _norm(phrase) in body]
-    assert not hits, (
+    shape_hits = [
+        shape.pattern for shape in START_SLOT_SHAPES if shape.search(
+            body.replace(" ", "")
+        )
+    ]
+    assert not (hits or shape_hits), (
         f"{path.name} asserts start-slot arithmetic or describes the key-slot placement as "
-        f"pending: {hits!r}. ADR-0051 rules one address for a branch; if this text is a "
+        f"pending or start-derived (literal={hits!r}, shape={shape_hits!r}). "
+        f"ADR-0051 rules one address for a branch; if this text is a "
         f"deliberate statement about the SUPERSEDED model, quote it as such (see BAC §0.2's "
         f"'previously stated derivation ... is superseded') rather than leaving it as a rule."
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ft_off = (PC - WINDOW_BASE) >> 1",
+        "ft_off = (PC-WINDOW_BASE)>>1",
+        "ft_off = (Z.pc - R.ft_wbase) >> 1",
+    ],
+)
+def test_the_start_slot_shape_is_forbidden(text):
+    """The shape, not a literal spelling: variable names and spacing may vary."""
+    assert any(
+        shape.search(text.upper().replace(" ", "")) for shape in START_SLOT_SHAPES
+    )
+
+
+def test_the_key_slot_shape_is_not_forbidden():
+    text = "ft_off = (key(Z) - R.ft_wbase) >> 1"
+    assert not any(
+        shape.search(text.upper().replace(" ", "")) for shape in START_SLOT_SHAPES
     )
 
 

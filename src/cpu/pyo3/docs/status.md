@@ -4708,6 +4708,42 @@ Direction A (ranges absorb the IQ NOP job, SRE deleted) is **feasible** (`sre_id
 
 The FIXC / ADR-0042 "resolved post-squash GHR" hand-off: after a corrective squash, the next prediction should checkpoint its own row with the RESOLVED GHR rather than the truncated anchor-row value. Three independent measurements agree it is **behaviorally inert** on the measured corpus: 9-run A/B `last`/`first`/`off` identical on v-lb (27660); `fixc == predictsite_writes` 17/17 (the predict site already writes the same slot with the same value 11 lines earlier); fuzzer byte-identical with the mechanism stripped. It was **restructured** (not waived) to clear the last R_VAR error — arm `_next_vfx_pend` → ff commits `_state_vfx_pend` → callee raises `_pending_vfx_clr` → `up_bpu_comb` fold applies it (last consumer; an `@update_ff` clear would pre-empt the fold, since ff runs before once) — and **kept** as defensive in case a config separates arm from consume (`bpu_latency=2`, multi-thread, OOO/TAGE). The analyzer's **M1 (delete the mechanism)** is a separate, user-owned ADR-0042 decision; the remote regression (no cycle delta) is evidence either way. Two new BPredUnit tests pin it: own-row/ADR-0042 regression net + same-tick liveness (fails on the dead variant).
 
+## Review fixes — BAC/BPU/FTQ/Fetch (2026-10-31)
+
+Plan: `docs/superpowers/plans/2026-10-31-plan-review-fixes-bac-bpu-ftq-fetch.md`.
+Decision record: ADR 0056. Sources: the BAC v2 and FTQ/Fetch consolidated review files.
+
+**Landed.** F-01 IALIGN seal + `TrapPending`, F-02 top-slot ledger guard; C-01 pending-insert
+fullness, C-05 checked inserts, F-03 refusal counters; C-02 commit-over-decode precedence with
+the held-commit path, C-03 reset clears, C-04 single-thread update assert; F-09 `get_sq_flush`
+getter, F-10 oldest-anchor deletion, F-11 `NoGoodAddr` retirement, F-12 dead controls, F-13 dead
+txn counters, C-10 unused bitmap parameter, C-11 hygiene; C-06 Assertion-A spec downgrade,
+C-07 corrective-payload wording, C-08 variable-agnostic key-form guard, C-09 query hardware-form
+note. F-04/F-05 remain deferred under G7; F-06/F-07/F-08 were no-code.
+
+**C-01 correction measured during implementation.** The SM applies `push_back` before
+`pop_front`, so a buffered pop cannot free a slot for a same-pass insert. Fullness therefore
+counts buffered INSERT slots only (the blocker is the pending insert); it does not subtract a
+pending pop, and `rdy` stays `not sm_is_full()`. The one-cycle full-release bubble is retained
+and pinned; ADR 0056 records it.
+
+**Gates.** Fetch **268 passed**, FTQ **159**, BACV2 **110**, BPredUnitV2 **693 passed +
+2 xfailed**, FrontEnd **21**, ICache **63**, Decode **122**, Commit **74**, O3Control **45**,
+Testbench **134 passed + 1 xfailed**. `-p-` **204/204 dark**, **204/204 armed** and **204/204
+TAGE-armed** on the frozen tree (`PYO3_BASE_SEED=20261031`, 60,000-cycle cap; TAGE uses
+`PYO3_L2=4 PYO3_L2_TYPE=TAGE`). `cl_checker --fv-strict` clean on the non-BPU changed files;
+BPU **39 errors / 3 warnings** (the recorded baseline); `spec_law_scan.py` clean. C-01's
+no-tick-request pin was falsified by reverting only the pending-insert count (the 9th insert
+then hits the C-05 assert); the commit/decode pins were falsified by the pre-fix merge.
+
+**Committed streams (final vs HEAD worktree, `--seed 1`, 120k cap).** All five byte-identical:
+`add` 2466, `rvc` 1723, `ziccid` 13287, `memcpy` 37826 (42,860 lines), `median` 49605 (18,290
+lines); both sides PASS, equal cycles. The tree changes are therefore structure/test changes,
+not architectural-stream changes.
+
+**Open.** The existing #55/#90 items and the G7 multi-thread TODO are unchanged. F-06/F-07/F-08
+remain spec/code decisions already aligned by the 2026-10-30 apply pass.
+
 ## Test Status
 
 **M1 — StoreSet 依赖释放门控修复,已合入 canonical(STAGED,2026-09-01)。**

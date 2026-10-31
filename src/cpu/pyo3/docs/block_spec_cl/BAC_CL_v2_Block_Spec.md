@@ -81,10 +81,14 @@ These four are one coordinated change; 1–3 are worthless without 4.
    that row's own `bb_idx` — **assertion A**, the strong form "a commit carries
    its row's own `bb_idx`", enforced as a should-never-fire property.
 
-**Assertion A must be ENFORCED, not assumed.** With the release keyed on
-`commit_bb_idx != head`, a violated A frees a row that is still live. A is
-therefore a should-never-fire assertion in the model; requirement 4 is what
-makes it pass.
+**Assertion A is a producer obligation plus a liveness check, not an identity
+check (C-06, 2026-10-31).** With the release keyed on `commit_bb_idx != head`,
+a violated A frees a row that is still live. The model enforces the producer's
+requirement 4 (every commit event carries a non-`None` `bb_idx`) and the
+consumer's liveness predicate (`is_reachable`), and treats a violation as a
+should-never-fire count. It does **not** prove that the named row belongs to the
+committing instruction: a live-but-wrong row passes. No identity token is added;
+the strong form is the producer's obligation.
 
 **Assertion A.** The normative predicate is
 `not is_reachable(tid, ev.bb_idx)` — *the commit names a row no longer reachable
@@ -98,8 +102,10 @@ alone is only a **pool slot**, and a pool that reuses slots means **slot
 magnitude is never an age test**: list reachability is.
 
 The predicate tests the **weak** form ("the named row is still live").
-Requirement 4 is the **strong** form — *a commit carries its row's own `bb_idx`* —
-so a weak-form pass alone does not satisfy requirement 4; both must hold.
+Requirement 4 is the **strong** form — *a commit carries its row's own `bb_idx`*.
+A weak-form pass therefore does not certify the strong form; it certifies that
+the release cannot free a non-live row. Identity remains a producer obligation
+and a named residual risk.
 
 **Assertion B (the commit `bb_idx` is at the head) holds except on the release
 cycle itself** — the cycle where the disagreement is observed and the head is
@@ -272,7 +278,7 @@ as a squash anchor (§1.3).
 
 ### 1.2 BAC_v2 → FTQ: control (callee-comb; names/semantics as v1 §1.2)
 
-`ftq_squash(tid)` flush ≥ `squash_pc`'s FT; `ftq_reset_state(tid)`.
+`ftq_squash(tid)` clears **every** queued FT of the thread (the interface carries no PC; the full clear is correct for a redirect); `ftq_reset_state(tid)`.
 **`ftq_read_head` DELETED (task #109, 2026-10-26):** it was wired and never called; the port
 also mixed the live chain (`sm_peek_front`) with a committed count, so it disagreed with itself
 in the cycle a pop or insert applied. The head is read by the FTQ pop and the request cursor.
@@ -385,7 +391,7 @@ immediately on the winner — only the `squash_req` *issue* waits for `rdy()`.
 | `bc_mispredict_inst[tid]`                                                                     | 1             | Non-null → corrective (type=1); null → trap/simple (type=0)                                                                              |
 | `bc_bb_idx[tid]`                                                                              | BBRowIdxWidth | Row of the squashing / correcting instruction, latched at squash-set — **anchors both squash types** (§3.2 P1). Distinct from the commit head's row below.                                                                             |
 | `bc_commit_bb_idx[tid]`                                                                       | BBRowIdxWidth | Retiring instruction's **BB row** idx — walks/updates (§3.6) **only**. **Not a squash anchor.** It is the commit head's row, which can sit at the list tail while the causing instruction's row is older; anchoring a corrective at it freed almost nothing and stranded every flushed row (measured defect F-73, 2026-09-23 ruling). Never use it for `squash_req.bb_idx`. |
-| `bc_branch_taken / bc_target / bc_pc / bc_br_type / bc_inst_size / bc_is_call / bc_is_uncond` | —             | Corrective payload forwarded verbatim to `squash_req`. **`bc_k_cnt` is deleted** — the BPU derives `k_cnt` from the BB row's bitmap (§0) |
+| `bc_branch_taken / bc_target / bc_pc / bc_br_type / bc_inst_size / bc_is_uncond` | —             | Corrective payload forwarded to `squash_req`. `bc_inst_size` is a **raw byte count** on the bundle and the **0/1 enum** on `squash_req`; the conversion is at the one boundary. **There is no `bc_is_call` field**: call-ness is recovered from `branch_type` (if the producer populates `CallDirect`/`CallIndirect`). A future consumer must not treat the commit leg's hardcoded `False` as a real call bit. **`bc_k_cnt` is deleted** — the BPU derives `k_cnt` from the BB row's bitmap (§0) |
 | `bc_serialize_after_squash[tid]`                                                             | 1             | **Level**, copied from `BackwardCtrlBus`. High while Commit sits in `SquashAfterPending`, i.e. on the cycle it fires the redirect. Does not itself redirect anything; it gates BAC's BTB flush pulse in §3.4. It rides the same beat as `bc_commit_squash` — it is not a separate event and must not be queued. |
 
 **Decode → BAC:** `dec_bpu_squash{tid, next_pc, branch_mispredict, bb_idx, …}`
@@ -438,7 +444,7 @@ are the measured cause of the `rv64ua-p-lrsc` strand.
 | (2026-09-25 anchor law; the former "cur_bb_idx for both types" was the defect                                               |                           |                  |                                                                                                                                                                                                                      |
 | that stranded one row per replay). No `k_cnt` field                                                                         |                           |                  |                                                                                                                                                                                                                      |
 | `resolve_req(BranchResolve) → ()`                                                                                       | BAC→BPU                   | resolve leg, before the §3.2 chain legs | One per resolved branch per cycle (ADR-0048). Payload carries the mandatory anchor `bc_resolve_bb_idx` plus the actual direction/target/type (BPU v2 §1.4, `backward_ctrl_ifc.BranchResolve`). `rdy` is checked: a full resolve slot **fails the run**, it is never silently dropped — a dropped resolve is lost training no correctness test can see. |
-| `ftq_bb_idx_covering(tid, pc) → bb_idx \| None`                                                                           | BAC→FTQ                   | same-tick callee | The §1.3 covering rung as a port, not an internal read: the `bb_idx` of the queued FT entry covering `pc` (`start_pc <= pc < end_pc`), or `None` when no entry covers it, the queue is empty, or the covering entry's own `bb_idx` is absent. Walks at most `cfg_ftq_entries` entries from the FTQ's committed head, so the covering row and the flush set cannot disagree. Used by the decode type-0 anchor (§3.2) as rung 2. When it returns `None`, the anchor **fails** in `_anchor_or_fail` — there is no oldest fallback: the former rung 3 to `get_oldest_bpu_anchor` was removed, and that method has no BAC caller. Hardware form: 8-entry range compare (see §1.3). |
+| `ftq_bb_idx_covering(tid, pc) → bb_idx \| None`                                                                           | BAC→FTQ                   | same-tick callee | The §1.3 covering rung as a port, not an internal read: the `bb_idx` of the queued FT entry covering `pc` (`start_pc <= pc < end_pc`), or `None` when no entry covers it, the queue is empty, or the covering entry's own `bb_idx` is absent. Walks at most `cfg_ftq_entries` entries from the FTQ's committed head, so the covering row and the flush set cannot disagree. Used by the decode type-0 anchor (§3.2) as rung 2. When it returns `None`, the anchor **fails** in `_anchor_or_fail` — there is no oldest fallback: the former rung 3 to `get_oldest_bpu_anchor` was removed, and that method has no BAC caller. Hardware form: 8-entry range compare (see §1.3). **C-09 (2026-10-31):** the two associative queries are frozen as follows — this covering query is a small 8-entry range compare (fine as hardware), while `hist_is_reachable` is **assertion-only** in RTL, with the ordered-ring head/tail form if the arena is an age-ordered ring; the CL list walk must not be copied into RTL as a functional unit. |
 | `bpu_void_inflight(tid) → ()`                                                                                             | BAC→BPU                   | transport void step, multi-cycle only | Called when BAC discards an in-flight window record (the §4.6 void/retry path): the BPU drops that window's in-flight slot. Crosses a connected port pair (BAC caller rung → BPU `void_inflight` callee); it is not a direct child call. |
 | `bpu_notify_ftq_full(tid, ftq_is_full) → ()`                                                                              | BAC→BPU                   | top of tick, multi-cycle only | Level notification, driven every tick while `L2Enable` is set (gated on the transport: with L2 dark this call does not happen). Carries the current FTQ-full value for the thread; the BPU uses it to gate finalize-side progress. |
 | `bpu_retry_pending(tid) → {in_flight_id, window_base} \| None`                                                            | BPU→BAC, **pulled**       | top of tick, before generation, multi-cycle only | BAC reads it — it is not pushed. The composition edge `U(bac.up_tick) < U(bpu.up_process)` is what makes the pull timely: a level the BPU raises during its own pass is readable by BAC ahead of generation in the next cycle, where §4.6's rewind belongs; a push would land after BAC's tick and could not rewind the front before that cycle's window was issued. One-cycle lifecycle: a committed-PC reset in the same tick **supersedes** it (the squash's restore reaches strictly further), counted under the census law `retry_total == retry_consumed + retry_superseded` (BPU v2 §1.8). |
@@ -467,10 +473,10 @@ path and must not be described as one. `deactivate_thread_ifc`;
 | `bacStatus[tid]`            | 2b enum        | `Idle / Running / Squashing / FTQFull` — same 4 states as v1 §6 (reject-stall is NOT a state; see §3.3)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `stalls_drain[tid]`         | 1              | Drain request latch                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ~~`_next_resteer_ack[tid]`~~ | — | **DELETED** (ADR-0052 D16 #116, 2026-10-22; §1.4) — was the registered ack pulse of the removed Fetch→BAC resteer leg; no pulse, no getter, no consumer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `pending_squash[tid]`       | struct or None | **REGISTER state** (`_state_`/`_next_`, committed by `@update_ff`), holding the oldest **un-issued** squash `{anchor, squash_type, payload, rc_pc}`. While occupied it is the cycle's single squash winner; younger events merge into it (§3.2). It **must be a register**: it has to survive an arbitrary number of back-pressured ticks, and `pending_*` buffers are a same-cycle hand-off (they do not cross cycles) while a per-tick local has no defined lifetime — either would silently **drop** the squash, which §1.4/R9 forbids. Cleared when it issues. `up_tick` seeds `_next_` from `_state_` each tick, like every other shadow (§2.2). |
+| `pending_squash[tid]`       | struct or None | **REGISTER state** (`_state_`/`_next_`, committed by `@update_ff`), holding the oldest **un-issued** squash `{anchor, squash_type, payload, rc_pc, source}` where `source ∈ {commit, decode}` (C-02). While occupied it is the cycle's single same-origin squash winner; a commit event may replace an un-issued decode event (§3.2), and a decode may never replace a commit. It **must be a register**: it has to survive an arbitrary number of back-pressured ticks, and `pending_*` buffers are a same-cycle hand-off (they do not cross cycles) while a per-tick local has no defined lifetime — either would silently **drop** the squash, which §1.4/R9 forbids. Cleared when it issues, and by `set_pc`/`clearStates`/deactivate (§3.5). `up_tick` seeds `_next_` from `_state_` each tick unless the reset clear flag is set (§2.2). |
 | `issued_tick[tid]`          | 1              | **Per-tick issue budget** (§1.4), a plain per-tick local (v1 keeps the analogous `num_taken` a local: set when this tid's one `squash_req` issues, cleared at the top of every tick. Must be an explicit budget — deriving "already issued?" from the register's occupancy fails, because the retry clears it before the priority chain runs and a later chain source would then issue a second squash.                                                                                                                                                                                                                                               |
 | ~~`_pending_bac_resteer[tid]`~~ | — | **DELETED** (ADR-0052 D16 #116, 2026-10-22; §1.4) — the interface, this buffer and the tick's consume leg are gone end to end. The buffering law it carried (buffer in any state, merge oldest-wins into `pending_squash`, R9 retry-never-drop) is unchanged and now has exactly two sources: Commit's `bc_bb_idx` and Decode's `dec_bpu_bb_idx`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `_num_taken` (per tick)     | 1b             | `max_taken_pred_per_cycle = 1` budget                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `_num_taken` (per tick)     | 1b local wire  | `max_taken_pred_per_cycle = 1` budget. **Not a register**: it is re-seeded to 0 at the top of every tick and is structurally 0..1 (one FT/cycle implies at most one taken terminal). The stale spec row that listed it as state is deleted in favour of the code comment. |
 | `lookaheadPC[tid]`          | AddrWidth      | **Multi-cycle only (§4.6).** The speculative FT PC: advanced by provisional responses, restored to `bacPC` on retry. In the one-cycle configuration it is asserted equal to `bacPC` at the generation gate; with the transport armed, divergence from `bacPC` is legal **only** while `windows_in_flight > 0` — a split with nothing in flight is a run failure (lost consume / PC skew). Committed `bacPC` advances only on finalized records — no provisional value ever enters it. |
 | `windows_in_flight[tid]`    | count          | **Multi-cycle only (§4.6).** Windows accepted and not yet inserted: incremented when a provisional response is accepted, decremented when a finalized record is consumed, zeroed (not decremented) on retry/void — a residue would strand the parity assert above. Bounded by the in-flight bound; exceeding it is a run failure, not a stall. |
 | `consumed_record[tid]`      | record or None | **Multi-cycle only (§4.6).** The finalized record BAC has already consumed: used to recognise a record the BPU's skid still holds as already-consumed, so the consume leg does not re-insert it. Overwritten when a new finalized record is taken. |
@@ -625,18 +631,27 @@ sets `status ← Squashing`, so **generation's `if bacStatus == Running`
 first post-redirect FT forms on the next cycle at the corrected PC (§4.4). No
 separate "cancel" mechanism exists or is needed.
 
-**Squash merge (normative — one issue per cycle, oldest wins; R9/§1.4).**
+**Squash merge (normative — one issue per cycle; same-origin oldest wins,
+commit supersedes an un-issued decode; R9/§1.4).**
 
-Per tid, **exactly one `squash_req` issues per cycle**, and it is the **oldest**
-outstanding squash. The cycle's squash is therefore:
+Per tid, **exactly one `squash_req` issues per cycle**. The winner is:
 
-- the **pending** one, if the pending slot is occupied (it is un-issued and
-  older than anything the chain can see this cycle); else
+- a **commit** event over any pending **decode** event: commit's causing
+  instruction is older, and the decode event has not issued, so the decode
+  event is replaced (the superset-freeing premise below);
+- otherwise the **pending** event, if the slot is occupied (it is un-issued and
+  older than anything of the same origin the chain can see this cycle); else
 - the **oldest event** the priority chain selects this cycle.
 
-**Every other squash in that cycle merges into it** — same-cycle multiple
-sources, and a chain event arriving while a retry is pending. Nothing is queued
-and nothing is lost: they fuse into the single older squash.
+**C-02 held-commit case (2026-10-31).** A commit event can arrive in the cycle
+a decode event already used the tick's one issue (P0a retried it). The commit
+cannot unsend that BPU event, so it is **held in the pending slot** with its
+redirect applied immediately and issues next cycle. It is never dropped.
+
+**Every other squash in that cycle merges into the winner** — same-cycle
+multiple sources, and a chain event arriving while a retry is pending. Nothing
+is lost: same-origin events fuse into the older squash; a cross-origin commit
+replaces the un-issued decode event.
 
 - **Same-cycle ordering** (when the slot is empty and several sources fire):
   commit (P1) > decode (P3a). Resteer (P4) is deleted (ADR-0052 D16 #116, §1.4) and
@@ -649,7 +664,12 @@ and nothing is lost: they fuse into the single older squash.
   §1.4 allows only one squash per `tid` per cycle; the higher-priority (older)
   source wins and its event is retained. The retained event's anchor must free a
   **superset** of what the discarded event's anchor would free — otherwise
-  dropping the younger event would strand the rows it was going to free.
+  dropping the younger event would strand the rows it was going to free. **Why
+  commit-over-decode satisfies it:** a commit event names an instruction that
+  retired, so it is architecturally older than every decoded instruction on the
+  wrong path; its anchor is at-or-before the decode anchor, hence its
+  `hist_squash_to` set contains the decode event's. This is a stated premise,
+  not a history-list comparison in the merge path.
 - **The per-cycle budget must be an explicit flag, NOT slot occupancy.** The
   retry empties the pending slot when it succeeds, and the retry runs *before*
   the priority chain; if "already squashed this cycle?" were derived from slot
@@ -712,18 +732,23 @@ else:
     end_pc = wbase + FT_SIZE                # edge, all-NT, or branch-less (A-2)
     next_pc = end_pc
     is_branch = (len(recs) > 0); term_kind = NO_TERMINAL; pred_target = 0
+assert ftq_insert.rdy()                    # C-05: a refusal is a LOST FT
 ftq_insert(§1.1 bundle with slots(recs))   # INSERT (predicted program order)
 bacPC = next_pc
-if ftq_full[tid]: status ← FTQFull          # AFTER the insert
+if ftq_full[tid]: status ← FTQFull          # AFTER the insert; pending-inclusive
 ```
 
 **Order is normative: entry test → window read → predict → INSERT → advance
 `bacPC` → FTQFull check.** The insert MUST precede the fullness check: the
 fullness observed is post-insert, and an FT produced by an accepted prediction
-is always inserted. Dropping it instead would break the §4.5/§3.3 invariant
-that a rejected predict is never followed by a fall-through FT, and would
-desynchronize `bacPC` from the emitted FT stream. Insert order across cycles is
-predicted program order per thread.
+is always inserted. **C-01 (2026-10-31):** the FTQ's `ftq_full` answer includes
+the insert buffered in the same pass, so the cycle that fills the queue latches
+`FTQFull` in that cycle. **C-05:** the call is guarded by
+`assert ftq_insert.rdy()`; the FTQ refuses an insert only when the SM has no
+slot, and that is a lost FT, not a condition to absorb. Dropping an insert
+instead would break the §4.5/§3.3 invariant that a rejected predict is never
+followed by a fall-through FT, and would desynchronize `bacPC` from the emitted
+FT stream. Insert order across cycles is predicted program order per thread.
 
 Invariant: exactly one BTB read + one predict call per FT; `bacPC` advances
 over `[start, end_pc)` only; FT never crosses a window; an FT is emitted **iff**
@@ -758,13 +783,21 @@ must not be restored.
 
 `bacStatus ← Running; bacPC ← committed_pc; ack/pending cleared` (+
 `ftq_reset_state`); BPU resets separately (BPU v2 §3.7/§6.3: ANB←1,
-`cur_bb_idx ← invalid`, `_ghr ← 0`).
+`cur_bb_idx ← invalid`, `_ghr ← 0`). **C-03 (2026-10-31):** `clearStates`,
+`set_pc` and deactivate also clear the **pending squash slot** before P0a can
+retry it. The clear is a same-tick flag consumed by `up_tick`'s seed, because a
+reset can run before the seed; the old squash must never be re-issued against
+the new front. The v1 state references in this sentence (`_next_resteer_ack`,
+`_pending_bac_resteer`) are deleted.
 
 ### 3.6 Commit update trigger
 
 On chain leg P2 (§3.2), BAC fires `update_req{bb_idx}` — a *per-retiring-event* trigger; the
 release decision and any train-mode event handling live in BPU v2 §3.3. BAC
-keeps no walk state of its own.
+keeps no walk state of its own. **C-04 (2026-10-31):** the port is
+**single-thread scoped** (`MaxThreads = 1` is the validated configuration), and
+BAC checks `rdy()` before the call. A refused update is a lost release (the
+commit event is one cycle), so it raises rather than being absorbed.
 
 `bc_commit_bb_idx` is the retiring instruction's BB row. In commit mode the same
 event carries the per-member train fields (BPU v2 §1.3).
@@ -792,7 +825,7 @@ multi-cycle (L1/L2) configuration is specified in BPU v2 §1.8/§3.9/§6.1
 | ----- | ------------------------------ | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | N     | produce FT, drive `bac_to_ftq` | —            | —                                                                                                                                                   |
 | N+1   | —                              | insert entry | read head; begin I-cache access                                                                                                                     |
-| N+2   | —                              | —            | per inst: `slot = (pc−window_base)>>1` (absolute window index); branch insts get `{pred, size, bb_idx}`; the exit carries the stated terminal (`term_kind`/`term_slot`); no jump — assembly steers with no address (ADR-0052 D16) |
+| N+2   | —                              | —            | per inst: `slot = (key(pc, inst_size) − window_base)>>1` (absolute window index, key = last-2-byte); branch insts get `{pred, size, bb_idx}`; the exit carries the stated terminal (`term_kind`/`term_slot`); no jump — assembly steers with no address (ADR-0052 D16) |
 
 ### 4.3 BB-Boundary Walk (BAC view; BPU-internal detail in BPU v2 §4.1–4.2)
 
@@ -839,7 +872,7 @@ when `L2Enable` is set (message shapes in BPU v2 §1.8, finalize law in §3.9):
 | FTQ insert            | post-`predict_ft`, at the latch step of the same tick | the finalized record's `FTQInsertReq` shape, inserted verbatim                                                                                                                                                                                   |
 | Row identity `bb_idx` | returned by the callee                                | present **only** on finalized records; a provisional response carries none                                                                                                                                                                       |
 | Pools short           | `hist_full` reject: emit nothing, hold `bacPC` (§4.5) | **finalize stall** deasserting `ready`. The reject protocol does not apply: a window that cannot finalize never touches committed state, so the hazard "never emit a fall-through FT through a rejected predict" existed to prevent cannot arise |
-| FTQ full              | checked **after** the insert (§3.3's post-insert rule) | checked at **finalize**; a full FTQ stalls finalize and transitively `ready`                                                                                                                                                                     |
+| FTQ full              | checked **after** the insert, and the answer includes the buffered insert (§3.3's post-insert rule; C-01) | checked at **finalize**; a full FTQ stalls finalize and transitively `ready`                                                                                                                                                                     |
 | Retry                 | n/a                                                   | BAC restores `lookaheadPC` and discards its younger in-flight window records. `bacPC`, the FTQ and committed history are untouched — nothing younger than the retry point had finalized. The restore TARGET is `bacPC`, not the signal's `window_base`: rule 1 plus "retries target the oldest in-flight window only" is what makes them the same window, so `window_base` is validated against the committed front rather than acted on, and a same-tick squash or committed-PC reset SUPERSEDES the signal (its own restore is strictly further-reaching) — counted, never dropped |
 | Squash              | §3.2 P1 / P3a                                         | law unchanged; the anchor names a **finalize-created** row                                                                                                                                                                                       |
 | `ready`               | always True (backpressure was `hist_full`)            | **the** stall signal; `generateFetchTarget` is gated by it                                                                                                                                                                                       |

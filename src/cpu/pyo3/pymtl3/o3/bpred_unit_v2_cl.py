@@ -3694,13 +3694,16 @@ class BPredUnitV2CL(Component):
             # Why this closes T3a's loss instead of papering over it: the BPU
             # emits at cycle X only when BAC's level for cycle X says
             # "not full"; BAC can fail to take that record at X+1 only when its
-            # level at X+1 says "full" (`is_full` reads the FTQ's committed
-            # count, which first includes X's insert at X+1); and at X+1 the
-            # same level stalls this function, so the undelivered record is
-            # never overwritten.  The record cannot be LOST; it can only be
-            # HELD.  A depth-`bound` delivery FIFO would instead let stage 1
-            # keep finalizing into a stalled front end, which is the direction
-            # §3.9/§4.6 explicitly rule out, so none is built.
+            # level at X+1 says "full".  C-01 makes that level pending-inclusive
+            # (the FTQ count includes the insert buffered in the same pass), so
+            # the cycle that fills the queue latches FTQFull and the record
+            # stays in the skid; at X+1 the same level stalls this function.
+            # C-05 makes BAC's insert `rdy`-checked, so a level/guard
+            # disagreement is a loud failure rather than a silent drop.  The
+            # record cannot be LOST; it can only be HELD.  A depth-`bound`
+            # delivery FIFO would instead let stage 1 keep finalizing into a
+            # stalled front end, which is the direction §3.9/§4.6 explicitly
+            # rule out, so none is built.
             #
             # `ready` is transitive, not a second port (§1.8): the stall stops
             # the head from draining, the ring therefore fills, and
@@ -4035,7 +4038,17 @@ class BPredUnitV2CL(Component):
             The event carries the row idx, the BB-end mark and (commit mode
             only) the member identification fields.  Membership is DERIVED
             from the row's bitmap, never signalled (plan D5).
+
+            C-04: the one-slot-per-tid buffer plus `_update_rdy`'s any-tid
+            reduction is the **single-thread** contract.  At MaxThreads > 1
+            one tid's pending update closes the port for every tid; that is a
+            scope statement, not a per-tid port.
             """
+            assert s.cfg_num_threads == 1, (
+                "BPredUnitV2CL §1.3: update_req is single-thread scoped; "
+                "cfg_num_threads=%d has no defined per-tid update port"
+                % s.cfg_num_threads
+            )
             s._pending_update[req.bpu_update_tid] = req
 
         def _buffer_squash(req):
@@ -4691,6 +4704,11 @@ class BPredUnitV2CL(Component):
             v2's release needs no event-side mark at all.  ADR-0016 is
             SUPERSEDED.
             """
+            # C-06 (2026-10-31): this function enforces VALIDITY (non-None)
+            # and LIVENESS (reachable from the hist head).  It does NOT check
+            # IDENTITY -- that the row belongs to the committing instruction.
+            # Identity is the producer's obligation (BAC §0.1 req 4); a
+            # live-but-wrong row would pass, and no identity token exists.
             # PRECONDITION, LOAD-BEARING (ruling 5 of the 2026-09-25 grill;
             # BAC v2 §0.1 req 4 and the strong form of §3.3): EVERY commit
             # carries a valid `bb_idx`.  The former `is None -> return`
@@ -5106,7 +5124,9 @@ class BPredUnitV2CL(Component):
                 return
             for tid in range(s.cfg_num_threads):
                 pseq = s._state_sq_pair_seq[tid]
-                fseq = ftq._state_sq_flush_seq[tid]
+                # F-09/G6: the FTQ's committed flush record is read through
+                # its getter, never by reaching into `_state_sq_flush_*`.
+                flush_bits, fseq = ftq.get_sq_flush(tid)
                 if (
                     pseq == s._state_sq_pair_checked[tid]
                     or fseq == s._state_sq_flush_checked[tid]
@@ -5114,7 +5134,6 @@ class BPredUnitV2CL(Component):
                     # This tid has no NEW pair, no NEW flush, or one half is
                     # still waiting for its partner (retry path) — wait.
                     continue
-                flush_bits = ftq._state_sq_flush_bits[tid]
                 excluded = s._state_sq_pair_bits[tid]
                 anchor = s._state_sq_pair_anchor[tid]
                 if anchor >= 0:

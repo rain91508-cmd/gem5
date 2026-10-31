@@ -148,11 +148,6 @@ class TestConstruction:
         pt = make_per_thread_fetch()
         assert pt.get_fetch_queue_size() == 0
 
-    def test_pt13_initial_not_predicted_branch(self):
-        """PT-13: Initial predictedBranch is False."""
-        pt = make_per_thread_fetch()
-        assert pt.get_predicted_branch() is False
-
     def test_pt14_custom_tid(self):
         """PT-14: Construction with custom tid."""
         pt = make_per_thread_fetch(cfg_tid=3)
@@ -198,7 +193,6 @@ class TestResetClearStates:
         assert pt.get_stage_valid(_AB0) is False
         assert pt.get_stage_valid(_AB1) is False
         assert pt.get_fetch_queue_size() == 0
-        assert pt.get_predicted_branch() is False
 
     def test_pt21_clear_states(self):
         """PT-21: clear_states() resets per-thread state (Section 5.4).
@@ -328,9 +322,10 @@ class TestFetchStatus:
             "reuse the deleted encoding"
         )
 
-    def test_pt41_no_good_addr_value(self):
-        """PT-41: NoGoodAddr has value 12 (Section 5.1)."""
-        assert FetchStatus.NoGoodAddr == 12
+    def test_pt41_no_good_addr_is_retired(self):
+        """PT-41: NoGoodAddr is deleted; value 12 stays a deliberate hole."""
+        assert not hasattr(FetchStatus, "NoGoodAddr")
+        assert 12 not in [v.value for v in FetchStatus]
 
     def test_pt42_no_fetching_state(self):
         """PT-42: Fetching (value 4) is NOT in the enum (dead code)."""
@@ -1093,22 +1088,12 @@ class TestSquashHandling:
 
 
 # ======================================================================
-# PT-280: NoGoodAddr and QuiescePending states
+# PT-280: QuiescePending state (NoGoodAddr retired, F-11)
 # ======================================================================
 
 
-class TestNoGoodAddrAndQuiesce:
-    """PT-280 through PT-285: NoGoodAddr and QuiescePending state tests."""
-
-    def test_pt280_no_good_addr_no_fetch(self):
-        """PT-280: tick() in NoGoodAddr does not fetch."""
-        pt = make_per_thread_fetch()
-        pt._state_status = FetchStatus.NoGoodAddr
-        pt._pending_status = FetchStatus.NoGoodAddr
-        pt._pending_ptr = 8  # D16: a seated assembly position
-        req = make_per_thread_tick_req()
-        resp = pt.tick(req)
-        assert resp.pt_new_num_inst == 0
+class TestQuiescePending:
+    """PT-280 through PT-285: QuiescePending state tests."""
 
     def test_pt281_quiesce_pending_no_fetch(self):
         """PT-281: tick() in QuiescePending does not fetch."""
@@ -1120,54 +1105,13 @@ class TestNoGoodAddrAndQuiesce:
         resp = pt.tick(req)
         assert resp.pt_new_num_inst == 0
 
-    def test_pt282_no_good_addr_exits_on_squash(self):
-        """PT-282: NoGoodAddr can only exit via squash (do_squash transitions to Squashing)."""
+    def test_pt282_quiesce_pending_exits_on_squash(self):
+        """PT-282: QuiescePending can only exit via squash."""
         pt = make_per_thread_fetch()
-        pt._state_status = FetchStatus.NoGoodAddr
+        pt._state_status = FetchStatus.QuiescePending
         pt._pending_ptr = 8  # D16: a seated assembly position
         pt.do_squash(0x2000)
         assert pt.get_status() == FetchStatus.Squashing
-
-
-# ======================================================================
-# PT-290: predictedBranch
-# ======================================================================
-
-
-class TestPredictedBranch:
-    """PT-290 through PT-295: predictedBranch tests (Section 2.4)."""
-
-    def test_pt290_predicted_branch_stops_fetch(self):
-        """PT-290: When _predicted_branch is True, fetch loop stops after current instruction.
-
-        Restated for ADR-0052 D13 ruling 1: the walk needs the target it is
-        assembling to come from `_AB0`'s stamp, not from the tick request's head
-        fields, so the fixture fills the slot (`_park`) and sends a request with
-        no cursor.  The stop-and-jump is untouched: `pred_target` is 0 in the
-        stamp, so the single instruction here stops on `predictedBranch`, not on
-        the terminal.
-        """
-        pt = make_per_thread_fetch(cfg_fetch_width=8)
-        pt._pending_status = FetchStatus.Running
-        # D16: the assembly stands on the staged window's first granule.
-        pt._pending_ptr = 0
-        _park(pt, 0x1000, 0x1020)
-        pt._pending_predicted_branch = True
-        resp = pt.tick(make_per_thread_tick_req())
-        # Should fetch exactly 1 instruction then stop
-        assert resp.pt_new_fetch_status == FetchStatus.Running
-        assert resp.pt_new_num_inst == 1
-
-    def test_pt291_predicted_branch_cleared_after(self):
-        """PT-291: After predicted branch stops fetch, _pending_predicted_branch is False."""
-        pt = make_per_thread_fetch(cfg_fetch_width=8)
-        pt._pending_status = FetchStatus.Running
-        # D16: the assembly stands on the staged window's first granule.
-        pt._pending_ptr = 0
-        _park(pt, 0x1000, 0x1020)
-        pt._pending_predicted_branch = True
-        pt.tick(make_per_thread_tick_req())
-        assert pt._pending_predicted_branch is False
 
 
 # ======================================================================

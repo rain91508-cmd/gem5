@@ -137,7 +137,7 @@ FTQ head to Fetch on five head-change events (squash, `reset_state`,
 `clear_head_history`, `pop_head`, insert-into-empty-queue); this delta
 added a re-push "whenever it has a valid head to offer" to close a
 hole in which Fetch, having dropped its cached head, parked in
-`FtqWait` forever because no further push arrived. That hole is moot
+the now-deleted `FtqWait` state forever because no further push arrived. That hole is moot
 under D13: Fetch holds no cached head copy to drop, `FtqWait` is
 itself deleted (D9.4 ruling 1), and the D11 in-flight-delivery race
 was a rule about a copy arriving after the original was destroyed —

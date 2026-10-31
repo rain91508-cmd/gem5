@@ -43,7 +43,6 @@ from .fetch_cl import (
 )
 from .interfaces.bac_ctrl_ifc import (
     BACBackwardCtrlBus,
-    BACTickResp,
 )
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.decode_rename_ifc import DecodeToRenameReq

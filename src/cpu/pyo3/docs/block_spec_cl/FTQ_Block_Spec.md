@@ -386,16 +386,18 @@ test-only: no live composed producer may be wired to it.** In composition only `
 both are consumed in a single `up_ftq_sm` pass, plain `insert` first and `bac_to_ftq` second.
 
 **Arbiter / backpressure.** Each port's `rdy` is false while *either* pending slot is occupied and while the
-shared SM is full (`sm_is_full`, i.e. the global free list is exhausted — not the per-thread `count >= FTQSize`
-test of `ftq_full`). A caller that respects `rdy` therefore never has both ports pending at once, and never
-overwrites a pending request. Each pending request is then independently gated at apply time on
-`ftqStatus != Invalid` and on no same-cycle squash/reset for its tid.
+shared SM is full (`sm_is_full`, i.e. the global free list is exhausted). A caller that respects `rdy`
+therefore never has both ports pending at once, and never overwrites a pending request. **A buffered pop is
+not room for a same-pass insert:** the SM commits `push_back` before `pop_front`, so `rdy` stays false until
+the pop applies. Each pending request is then independently gated at apply time on `ftqStatus != Invalid` and
+on no same-cycle squash/reset for its tid.
 
-**Refused-insert behaviour — stated plainly, as the CL shows it.** The CL has no refused-insert counter,
-error, or retry: `rdy` is the only backpressure signal. A request presented while `rdy` is false and buffered
-anyway is consumed by `up_ftq_sm` and then dropped silently if its tid is `Invalid`, if a same-cycle
-squash/reset cleared its tid, or if `sm_push_back` returns `INVALID` (the SM filled after the first of the
-two ports was applied). Callers must therefore respect `rdy`; the queue does not repair a refused insert.
+**Refused-insert visibility (C-01/F-03).** The queue counts both ways a consumed insert can fail to become an
+entry: `ftq_inserts_refused` increments when `sm_push_back` returns `INVALID` (capacity lost at apply), and
+`ftq_inserts_dropped_control` increments when the request is consumed under `Invalid` status or a same-cycle
+squash/reset (G8's test-only contract). A caller that respects `rdy` should never produce a capacity refusal;
+the counter is the witness if one does. The queue still does not repair a refused insert; C-05 makes BAC's
+call `rdy`-checked and loud instead.
 
 ### 4.2 ReadHead — DELETED (task #109, 2026-10-26)
 
@@ -511,12 +513,11 @@ discards, so the BPU can pair the flush with its history truncation and find row
 - **Consumer:** BPU v2, which pairs the flush set against its own squash-pair set to compute stranded
   (orphan) history rows. The record is overwritten on each squash, not accumulated.
 - **Skip rule:** an entry whose `bb_idx` is `None` (no known row) is **not** a row and sets no bit.
-- **Getter interface (contract, not yet the CL).** The contract is a getter, e.g. `get_sq_flush(tid)` returning
-  `(flush_bits, flush_seq)` from committed state. This getter does **not** exist in the CL today: BPU v2
-  currently reads the FTQ's `_state_sq_flush_bits` / `_state_sq_flush_seq` state directly
-  (`bpred_unit_v2_cl.py`), and that direct access is **not** the interface — the getter above replaces it
-  when the CL edit is made. Until then, the statement in this section is the contract and the direct read is
-  the (non-contract) current mechanism.
+- **Getter interface (landed, F-09/G6 2026-10-31).** `get_sq_flush(tid)` returns
+  `(flush_bits, flush_seq)` from committed state. It is the **only** supported view: BPU v2's
+  squash-orphan evaluator calls it and no longer reads `_state_sq_flush_bits` /
+  `_state_sq_flush_seq` directly. The returned values are exactly the record the trigger above
+  wrote; `reset_state` records nothing and leaves the previous pair unchanged.
 
 ### 4.5 Clear Head History — DELETED (ADR-0052 D13 ruling 5)
 
@@ -556,19 +557,29 @@ walks (§4.4a) — so the covering row and the flush set cannot disagree, and it
 
 | Operation | Output | Logic |
 |-----------|--------|-------|
-| `isFull(tid)` | `ftq_full[tid]` | `count[tid] >= FTQSize` |
+| `isFull(tid)` | `ftq_full[tid]` | `count_eff[tid] >= FTQSize` |
 | `isEmpty(tid)` | `ftq_empty[tid]` | `count[tid] == 0` |
 | `isReady(tid)` | `ftq_ready[tid]` | `ftqStatus[tid] != Invalid` |
 | `isHeadReady(tid)` | `ftq_head_ready[tid]` | `ftqStatus[tid] != Invalid && count[tid] > 0` — the v1 "Fetch's primary gating signal". **It gates nothing any more:** Fetch holds no head, so a head-ready read would tell it about an entry it cannot see (§1.2). The query is kept as the block's contract; the front end's wait today is the assemble stage's, not the queue's |
-| `numFreeEntries(tid)` | — | `FTQSize - count[tid]` |
+| `numFreeEntries(tid)` | — | `FTQSize - count_eff[tid]` |
 | `size(tid)` | `ftq_entry_count` | `count[tid]` |
 
-All combinational (0-cycle latency) **reads of committed state**: each query reads `_state_ftq_count[tid]`
-or `_state_ftq_status[tid]` as of the last clock edge, not this cycle's pending work. Inserts, pops, squashes
-and resets buffered in `_pending_*` and computed into `_next_*` by `up_ftq_sm` become visible to these queries
-only when `up_ftq` commits them — so a query issued in the cycle an insert, pop, squash or reset applies still
-sees the previous cycle's committed count/status, one cycle behind pending updates. (Contrast §4.8a: the
-covering query likewise walks the SM's committed chain.)
+`count_eff[tid] = _state_ftq_count[tid] + pending inserts for tid` (both the plain
+`insert` slot and the composed `bac_to_ftq` slot). **`isFull` and `numFreeEntries`
+are the two pending-inclusive queries (C-01, 2026-10-31):** the cycle whose
+buffered insert reaches `FTQSize` must latch `FTQFull`, or the next consume leg
+hands the SM an entry it cannot take. A buffered **pop is deliberately not
+subtracted**: the SM's apply pass commits `push_back` (its Step 1b) before
+`pop_front` (Step 5), so a pop buffered for this pass cannot make room for an
+insert in the same pass. The pop's capacity appears after it applies; a caller
+that respects `rdy` waits that one cycle.
+
+The remaining count/status queries (`isEmpty`, `isHeadReady`, `size`) read
+committed state only: `_state_ftq_count[tid]` or `_state_ftq_status[tid]` as of
+the last clock edge. Inserts, pops, squashes and resets buffered in `_pending_*`
+and computed into `_next_*` by `up_ftq_sm` become visible to them only when
+`up_ftq` commits them. (Contrast §4.8a: the covering query likewise walks the
+SM's committed chain.)
 
 > **`get_by_bb_idx_ifc` raises on call.** The v1 by-row lookup is deleted (delta §1.2): a BB's FTs share one
 > `bb_idx`, so the dict collapsed them and no FTQ lookup may be keyed on a row. The callee exists only to make
@@ -731,6 +742,13 @@ that takes its bytes. Consumption, release, abandonment and a terminal stop are 
 (ADR-0052 D14 rule 3). The pairing is a counted number, not an inference:
 `fill_pop_residual = ab_fills − (ftq_pops + ftq_pops_suppressed + ftq_pops_dropped)` and the
 inserts/pops/cleared/live residual must both read 0 (ADR-0052 D15's pairing law).
+
+**Insert-drop counters.** `get_perf()` reports `ftq_inserts_refused` (an apply-pass
+`sm_push_back` refusal; **want 0** on the composed path, where C-05 makes the
+caller check `rdy`) and `ftq_inserts_dropped_control` (the G8 test-only
+contract: `Invalid` or a same-cycle squash/reset consumed the request). A
+non-zero control drop must be attributable to the plain test-only port; a
+non-zero refusal is an FT lost by the capacity rule, not by policy.
 
 ---
 
