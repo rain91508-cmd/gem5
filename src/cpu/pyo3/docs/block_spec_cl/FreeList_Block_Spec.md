@@ -3,7 +3,7 @@
 > **Parent spec:** [O3_Control_Spec.md](O3_Control_Spec.md)
 > **Top spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md)
 > **Sibling specs:** [RenameMap_Block_Spec.md](RenameMap_Block_Spec.md), [Rename_Block_Spec.md](Rename_Block_Spec.md), [Commit_Block_Spec.md](Commit_Block_Spec.md)
-> **ADRs:** [0002](../changes/o3_control/adr/0002-fip-buffer-sizing-and-walk-backpressure.md), [0003](../changes/o3_control/adr/0003-checkpoint-save-atomicity-via-rename-stall.md)
+> **ADRs:** [0002](../superpowers/o3_control/adr/0002-fip-buffer-sizing-and-walk-backpressure.md), [0003](../superpowers/o3_control/adr/0003-checkpoint-save-atomicity-via-rename-stall.md)
 
 ---
 
@@ -81,7 +81,7 @@ No response channel exists. Reclamation is fire-and-forget.
 
 ### 2.4 Checkpoint Interface (Removed per ADR 0006)
 
-> **FreeList checkpoints removed (ADR 0006):** The FreeList no longer has checkpoint save/restore signals. The FreeList state is correctly reconstructed by Phase 3 of squash recovery (freeing squashed registers via `addReg` / `cmt_fl_free_req_*`), not by checkpoint restore. See [ADR 0006](../changes/o3_control/adr/0006-remove-freelist-checkpoints.md) for the rationale.
+> **FreeList checkpoints removed (ADR 0006):** The FreeList no longer has checkpoint save/restore signals. The FreeList state is correctly reconstructed by Phase 3 of squash recovery (freeing squashed registers via `addReg` / `cmt_fl_free_req_*`), not by checkpoint restore. See [ADR 0006](../superpowers/o3_control/adr/0006-remove-freelist-checkpoints.md) for the rationale.
 
 ---
 
@@ -103,7 +103,7 @@ No response channel exists. Reclamation is fire-and-forget.
 
 ### 3.2 Checkpoint Storage (Removed per ADR 0006)
 
-> **FreeList checkpoint storage removed (ADR 0006).** The FreeList no longer stores `ckpt_head`/`ckpt_tail`/`ckpt_count`/`ckpt_valid`. See [ADR 0006](../changes/o3_control/adr/0006-remove-freelist-checkpoints.md).
+> **FreeList checkpoint storage removed (ADR 0006).** The FreeList no longer stores `ckpt_head`/`ckpt_tail`/`ckpt_count`/`ckpt_valid`. See [ADR 0006](../superpowers/o3_control/adr/0006-remove-freelist-checkpoints.md).
 
 ---
 

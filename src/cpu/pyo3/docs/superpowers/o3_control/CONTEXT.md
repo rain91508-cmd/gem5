@@ -23,7 +23,7 @@
 
 - **WB → commit eligibility latency**: 1 cycle (not 0-cycle same-cycle as ROB spec Section 4.1 suggests). The ROB applies WB updates in `@update_ff`, so `can_commit` is visible to Commit reads in the next cycle. This matches Commit_Block_Spec 4.2 "1 cycle default" and is a conscious simplification from two-phase SRAM timing.
 
-- **Commit throughput**: 1 instruction per cycle (not `commitWidth`). The `commitInsts()` loop processes a single instruction per thread per cycle. This is a performance simplification; the spec describes up to `commitWidth=8` instructions retired per cycle.
+- **Commit throughput**: N-wide batch per cycle per thread (plan-set 2026-09-26 Rev 3, HD-1…HD-8). Up to `commitWidth=8` contiguous same-BB head entries retire per cycle; head-time actions (trap/MCE/interrupt/non-spec) remain 1 per cycle. ~~The `commitInsts()` loop processes a single instruction per thread per cycle.~~ **[SUPERSEDED 2026-09-28 by the multi-normal-commit ruling.]**
 
 - **squashAfter SerializeAfter proxy**: The `head.robhi_is_store` flag is used as a proxy for `serialize_after` in squashAfter Phase 1 detection (Commit_Block_Spec Section 3.8). A full implementation would use a dedicated `serialize_after` field in the ROB entry.
 
@@ -128,8 +128,8 @@ Resolved during the O3 Control CL spec round-2 review (5 block specs: Commit, Fr
 
 ### Commit Arbitration Policies
 
-- **RoundRobin**: Rotating priority list; selected thread moved to back. Handles idle threads gracefully by skipping threads with no valid head.
-- **OldestReady**: Select thread with smallest head seqNum among ready heads. Falls back to RoundRobin behavior when no threads have valid heads.
+- **RoundRobin + inline backfill** (ADR 0008, ruling D2 2026-09-25): rotating priority; while commit slots remain and the selected thread's head is not ready (or absent), advance the RR pointer to the next Running thread inline and keep filling. No age comparison, no seqnum read.
+- ~~**OldestReady**~~: **REMOVED** (superseded by the 2026-09-25 user ruling; it read the 48-bit seqnum functionally).
 
 ### Register Classes Managed
 
@@ -214,16 +214,16 @@ Resolved during the O3 Control CL spec round-2 review (5 block specs: Commit, Fr
 
 ### Commit Block
 
-2. **Interrupt handling** (Spec 3.11): No propagateInterrupt/processInterrupt. bc_interrupt_pending/bc_clear_interrupt never driven. State variables exist but idle.
-3. **Drain handling** (Spec 3.12): drainPending/drainImminent state exists but undriven. No cpu_drain_req/cpu_drain_resume interface.
+2. **Interrupt handling** (Spec 3.11): ~~No propagateInterrupt/processInterrupt. bc_interrupt_pending/bc_clear_interrupt never driven.~~ **[SUPERSEDED 2026-08-25 plan-set P-A/G-A: core-owned interrupt capture/take is implemented (interrupt_in + csr_read eligibility + head-time dict via trap_write). Residual gap: the interrupted head's dest-register accounting (review O-1).]**
+3. **Drain handling** (Spec 3.12): drainPending/drainImminent state exists but undriven. No cpu_drain_req/cpu_drain_resume interface. (Still open.)
 4. **tcSquash trigger** (Spec 3.7): No TC-write interface exists; _state_tc_squash never set True. Branch is unreachable.
-5. **Multi-instruction commit** (Spec 3.2): commitInsts() loop processes 1 instruction/cycle, not commitWidth=8.
-6. **MiscReg/CSR update on commit** (Spec 3.4 step 2): Not implemented (requires CPU CSR interface). Flagged with comment.
+5. **Multi-instruction commit** (Spec 3.2): ~~commitInsts() loop processes 1 instruction/cycle, not commitWidth=8.~~ **[SUPERSEDED 2026-09-28: N-wide batch commit implemented per plan-set 2026-09-26 Rev 3 HD-1…HD-8.]**
+6. **MiscReg/CSR update on commit** (Spec 3.4 step 2): Not implemented — by design (HD-6 / WB-G4): CSR writes happen at WriteBack; all fflags/fcsr/frm access is mapped read/write (ADR 0050).
 7. **canHandleInterrupts** (Spec 3.4 step 7): Hardcoded True; does not check isDelayedCommit().
-8. **PC advance** (Spec 3.4 step 8): Hardcoded +4 instead of real advancePC().
+8. **PC advance** (Spec 3.4 step 8): ~~Hardcoded +4~~ **[FIXED: `head.pc + head.inst_size` (RVC-correct; batch tail).]**
 9. **syscallRetryLatency** (Spec 3.6): Not used; single trapLatency only.
 10. **bc_serialize_after_active** (Spec 3.2 step 5): Never asserted (commented as simplified).
-11. **FIP min reservation** (Spec 3.10): No MaxDestRegs minimum reservation when budget is zero. **[RESOLVED 2026-06-25]**: Strict priority adopted (no reservation needed). Commit §3.10 to be updated to remove the imperative reservation (downgrade to advisory). See ADR 0002.
+11. **FIP min reservation** (Spec 3.10): **[RESOLVED 2026-06-25, spec edit landed 2026-10-30]**: Strict priority adopted (no reservation); Commit §3.10 now states it. See ADR 0002.
 12. **startupStage() broadcast** (Spec 8): Initial ROB state broadcast not performed.
 
 ### Rename Block

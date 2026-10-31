@@ -1,323 +1,220 @@
 # Independent Consolidated Review — Dispatch / Rename / IQ (spec + CL)
 
-> **Date:** 2026-10-28
-> **Scope:** Dispatch, Rename (+ RenameMap, FreeList), IQ block specs and their CL implementations.
-> **Independence:** This review was performed fresh from the specs, ADRs, and CL code only. No other
-> reviewer's report in `docs/reviews/` was read. No tests were run (review-only task).
+> **v2 (2026-10-30):** Round-2 update after the spec-rebuild pass. Every Round-1 finding is now
+> annotated `RESOLVED` (with the ruling that settled it and the spec change applied) or `OPEN`
+> (no ruling exists — needs a grill decision or a CL fix). §0–§2 are the current status; §3 is the
+> four review questions **re-answered against the updated specs**; §4 preserves the Round-1
+> (2026-10-28) finding text for the record.
 >
-> **Sources reviewed:**
-> Specs: `block_spec_cl/Dispatch_Block_Spec.md`, `Rename_Block_Spec.md`, `RenameMap_Block_Spec.md`,
-> `IQ_Block_Spec.md`, `FreeList_Block_Spec.md`.
-> ADRs (status headers + cited sections): o3_execute 0020/0027/0028/0033/0034/0042/0043,
-> o3_control 0002/0003/0005/0006/0009.
-> CL: `dispatch_cl.py`, `rename_cl.py`, `rename_map_cl.py`, `free_list_cl.py`, `iq_cl.py`,
-> `int_iq_cl.py`, `mem_iq_cl.py` (plus targeted greps of `scoreboard_cl.py`, `commit_cl.py`,
-> `backward_ctrl_ifc.py`, `float_iq_cl.py`/`branch_iq_cl.py` = thin subclasses).
+> **Round-1 provenance:** performed fresh from the specs, ADRs, and CL code only; no other
+> reviewer's report in `docs/reviews/` was read. No tests were run (review-only).
+> **Round-2 actions taken:** `IQ_Block_Spec.md` rebuilt (normative = ADR 0027/0033+P3r4/0034+P7/0042
+> model; superseded model → Appendix A); `Dispatch_Block_Spec.md` rebuilt (Round-9 FIFO+rdy+4-FSM
+> ruling); `Rename_Block_Spec.md` and `RenameMap_Block_Spec.md` updated (confidence signal,
+> checkpoint interface/CAM ownership, trap path, capture timing, position keys, SC can_commit);
+> `FreeList_Block_Spec.md` links fixed.
 
 ---
 
-## 0. Executive summary
+## 0. Round-2 resolution ledger
 
-| Question | Verdict |
-|----------|---------|
-| Spec consistent / clear / self-contained / coherent? | **No, not as a set.** Each spec is individually detailed, but the IQ spec's normative body implements a *superseded* architecture, the Dispatch spec contradicts both the IQ spec and the CL on the insert contract and the flow-control architecture, and the Rename/RenameMap pair carries stale seqnum/FreeList-checkpoint text that its own update notes contradict. A reader cannot derive "the design" from the specs without reconstructing it from ADR 0027/0033/0034/0041/0042/0043 §20. |
-| Hardware friendly? | **Mixed.** The *live* (CL/ADR) design is largely HW-sane: bitvector consumer-mask wakeup (no dep-graph CAM), 5-cluster partitioning, batched insert, position-keyed checkpoints with bounded tag window. But: (a) the specs still advertise non-synthesizable structures as normative (variable-length consumer lists, seqnum CAM), (b) the CL select path is an O(N²)-ish full-table scan where the spec's ready-queue shape is the HW-cheaper one, (c) the stale-wakeup workaround (`producer_seqnums` per entry) is an expensive per-entry CAM born from an acknowledged ADR 0033 spec gap, (d) logic-level balance is acceptable but the Dispatch CL white-box capacity probe is not an RTL-convertible pattern. |
-| Functionally correct? | **Mostly, with hardening evidence** (single-fire asserts, stale-wakeup filters, phys-reg conservation invariant, lost-wakeup fixes), **but one leak-prone abort path in Rename (C1) and one spec/CL contradiction on checkpoint capture timing (C4) need resolution.** Not test-verified in this review. |
-| CL matches spec / spec missing function statements? | **CL does NOT match the specs' normative text for any of the three blocks.** The CL implements ADR 0027/0033/0034/0040/0041/0042/P1/P7/P8 designs that the specs never state (11 missing-function-statement groups, §4 M1–M11); conversely the specs state functions the CL does not implement (M8–M10). The specs are missing the *current* design; the CL is the de-facto spec. |
+Rulings used: `o3_execute/CONTEXT.md` **Dispatch Round-9 grilling (2026-07-09)** and **IQ Round-8
+grilling (2026-07-09)** · **ADR 0027** (STA/STD) · **ADR 0033** + P3 round-4 amendment (wakeup
+engine, drain invariant) · **ADR 0034** + P7 amendment (SRE) · **ADR 0041** (fence/aq/rl) ·
+**ADR 0042** (position keys, `dispatch_slot`) · **ADR 0043 §20 G-5/G-39** (echo edge, returning
+`iq_dispatch`) · **ADR 0005** (+ its 2026-07-05 review amendment) · **ADR 0006** · **ADR 0009** ·
+**ADR 0010** · plans **2026-08-05 Fix A** (checkpoint save after dispatch; phys-reg-leak handling),
+**2026-08-05 trap-handler**, **2026-09-05** (P1/P2/P7), **2026-09-25** (P8 D7/#80), **2026-09-26**
+(Design C).
 
-Severity counts: **HIGH ×6** (S1, S2, S3, M1, M2, C1), **MEDIUM ×12**, **LOW ×5**.
+| ID | Round-1 finding | Status | Ruling / action |
+|----|-----------------|--------|-----------------|
+| S1 | IQ spec normative body = superseded model | **RESOLVED** | ADR 0033+P3r4 / 0034+P7 / 0027. IQ spec rebuilt; live model normative; old model → Appendix A. |
+| S2 | Insert contract contradiction (batched vs per-slot ack; `recordProducer` caller) | **RESOLVED (contract)** / sub-item OPEN | ADR 0033 §2 rules batched `iq_dispatch`, rdy ≥ `len(reqs)` counting pending, all-or-nothing retry — now stated in both specs; `recordProducer` caller resolved as Dispatch (ADR 0007 owns the gem5 `iew.cc:1058` path). **OPEN sub-item:** the NOP-bypass-vs-normal-insert mechanism itself is unruled (IQ §3.1 `OPEN`). |
+| S3 | Dispatch spec (skid+5-FSM) vs CL (FIFO+rdy+4-FSM) | **RESOLVED** | Round-9 grilling rules FIFO + rdy() backpressure + 4-state FSM; skid/5-FSM/`sortInsts`/`Unblocking` explicitly rejected (gem5 C++ artifact). Spec rebuilt. `ic_drain` removal ruled (dead-interface sweep, LSQ §1.3). `bc_dispatched*` demoted to shadow-counter mode (LOW open: unpopulated in CL baseline). |
+| S4 | `fe_branch_confidence_high[tid]` stale in normative text | **RESOLVED** | ADR 0005 2026-07-05 review amendment: per-instruction `dr_inst_branch_confidence_high`. Text fixed in Rename §3.9 + RenameMap §2.4. |
+| S5 | RenameMap seqnum/FreeList-checkpoint text vs ADR 0006/0009 | **RESOLVED** | Normative text purged: Phase 1 is RenameMap-only; seqnum diagnostic; §8 constraints 5/7 re-keyed (ext-distance). |
+| S6 | Checkpoint signal names / "optional" vs ADR 0005 mandate | **RESOLVED** | Names unified (`rmap_ckpt_save_done_id`, `rmap_ckpt_id`, `rmap_ckpt_restore_tid`); "optional" removed (mandatory, ADR 0005). |
+| S7 | Checkpoint CAM ownership ambiguous (Rename vs RenameMap) | **RESOLVED** | P8 D7 / #80: RenameMap owns the tag store + CAM; `rmap_ckpt_restore_id` is a hint; Rename consumes the returned slot. Stated in Rename §1.3 + RenameMap §4.6. |
+| S8 | Dead `../changes/` ADR links | **RESOLVED** | All in-scope specs re-pointed to `../superpowers/`; rebuilt specs carry working links. |
+| S9 | Naming/production mismatches (`ri_size`, `readySrcIdx`, `iew_block`) | **RESOLVED** | Unified in the rebuilt specs (`bc_iew_block`/`bc_iew_unblock` single spelling; `src_ready`; `ri_size` documented derivable). |
+| S10 | Dead IQ subsystems spec'd as normative | **RESOLVED** | Moved to IQ Appendix A (supersession map with ADR pointers). |
+| S11 | `canRename(inst)` undefined / capacity-check mismatch | **RESOLVED** | Grounded contract: `can_rename()` pre-check (RenameMap §4.5) + per-slot `rename_resp_valid` authoritative; undefined per-instruction call removed (Rename §3.2). Residual policy question folds into C2. |
+| S12 | Specs seqnum-keyed vs model position-keyed | **RESOLVED** | P7 / ADR 0009/0010/0034-P7/0042: all walk-range / drain / squash predicates re-keyed to alloc positions in Rename/RenameMap/IQ/Dispatch; seqnum labeled diagnostic. |
+| M1 | ADR 0033 wakeup engine unstated | **RESOLVED** | IQ §3.2/§4.1/§5.2–§5.4 now state consumer_mask/pending_src_count/producer_mask/producer_seqnums/acked masks, dedup, single-fire, NACK pinning (incl. the P3 round-4 backstop the CL implemented). |
+| M2 | ADR 0034 SRE squash unstated | **RESOLVED** | IQ §2.5/§3.6/§4.4/§5.6 state the SRE model + P7 position predicate + `was_squashed` sticky flag. |
+| M3 | ADR 0027 STA/STD unstated | **RESOLVED** | IQ §2.6/§3.3/§5.8 state the split, paired_idx, RS2→STD routing, AMO/SC dual-register + paired-atomic slot ownership (ADR 0033 §9 addendum). |
+| M4 | ADR 0041 fence/aq/rl anchors unstated | **RESOLVED** | Dispatch §2.5 states the anchor allocation rules. |
+| M5 | P1/P2/P7/ADR 0042 position keys unstated | **RESOLVED** | `rob_idx`/`alloc_no`/`sre_id`/`dispatch_slot` threaded through Rename §1.2, Dispatch §2.1/§2.4, IQ §3.1/§3.5. |
+| M6 | Trap squash path unstated | **RESOLVED** | Rename §3.8 states `bc_trap_squash` → `arch_map_restore`, forced-checkpoint re-arm, boot re-seed (plan-set 2026-08-05). |
+| M7 | Producer-tracking interfaces unstated | **RESOLVED** | Dispatch §2.3/§2.7 + IQ §3.1/§4.2 state `sb_set_producer`/`sb_get_producer`/`iq_set_dependency` (ADR 0033 §2/§11). |
+| M8 | Bulk commit / bundle call shapes | **RESOLVED** | Already spec'd (RenameMap §2.2/§4.3); noted vs CL `rename_bundle` shape (benign). |
+| M9 | W1 echo fields + `VectorLsIqSize` spec'd but absent in CL | **OPEN** | Ruled present (ADR 0043 §20 G-5/G-39) — spec keeps the contract (IQ §3.9, explicit `OPEN` marker). CL has zero occurrences; LSQv2 admission sizing depends on it. Needs: implement in CL **or** re-rule/strike. |
+| M10 | `bc_serialize_after_active` gate absent in CL | **OPEN** | Known gap #10 (never asserted); no ruling removes or implements it. CL uses undocumented BranchIQ CondBranch serialization. Needs grill. |
+| M11 | CL re-decodes machInst vs "object reference" statement | **RESOLVED** | Documented as CL artifact + RTL note (Rename §1.2, Dispatch §2.1). |
+| M12 | SC `set_can_commit` row vs revision 6c | **RESOLVED** | Revision 6c (user-approved) folded: SC can_commit only via SQ ack (Rename §3.7). |
+| C1 | rename_cl FreeList-empty abort missing undo (leak) | **OPEN — bug** | The mechanism is ruled (plan-set 2026-08-05 Fix A "phys reg leak handling"): `clear_bypass()`+`clear_alloc()` on abort. The `not all_valid` path (rename_cl.py ~L2069) skips it while the other two abort paths apply it. Needs: CL fix + regression test. |
+| C2 | Partial-rename policy contradiction (no-rollback vs bundle-undo) | **OPEN** | No ADR/plan rules it. Spec retains the gem5-faithful statement with an `OPEN` marker (Rename §3.2); CL is bundle-atomic-with-undo. Needs grill (recommend adopting the CL contract + fixing C1). |
+| C3 | `iq_dispatch` rdy/partial-accept mismatch | **SPEC RESOLVED / CL OPEN** | Spec states the ADR 0033 all-or-nothing contract (Dispatch §2.3, IQ §3.1); CL partial-fulfillment deviation marked `OPEN`. |
+| C4 | Checkpoint capture timing (before vs after trigger rename) | **RESOLVED** | plan-set 2026-08-05 Fix A (grill-approved "move checkpoint_save after dispatch") rules the CL convention: capture **incl.** the trigger's rename; Phase-2 bound = trigger alloc position (exclusive). ADR 0005 §8's pre-rename pairing noted as the equivalent older convention — never mix the pairings (Rename §3.9). |
+| C5 | Stale-wakeup drop is silent (flag only) | **RESOLVED (as ruled)** | ADR 0033 P3 round-4: `producer_mask` + seqnum compare **are** the correctness mechanism; flag is diagnostic. Spec records it (IQ §4.1/§5.4). Optional hardening (fatal under test) remains a recommendation. |
+| C6 | R→IEW pipeline register absent in CL | **RESOLVED** | Round-9 contract: method call + rdy backpressure, same-cycle consume in CL, RTL may register (Rename §1.2/§4.2, Dispatch §2.1). |
+| C7 | `handleMiscRegWaW` unimpl. + serializeAfter hold unimpl. | **PART OPEN** | Misc-WAW stays a declared known gap (Rename §3.5) — low. serializeAfter = M10, OPEN. |
+| H-a | Specs advertise non-synthesizable normative structures | **RESOLVED** | S1 fix; superseded shapes confined to Appendix A. |
+| H-b | CL select full-scan vs ready-queue shape | **SPEC RESOLVED / CL note** | Round-8 grilling rules per-cluster N×N age-matrix selection (cross-queue arbiter eliminated — now in IQ §2.2); ready-queue enqueue stated (ADR 0033 §5.6). CL full-scan noted as unrepresentative-of-RTL simplification (low). |
+| H-c | `producer_seqnums` per-entry cost | **RESOLVED (as ruled)** | P3 round-4 documents the filter as design (HW-translatable backstop); cost note retained in IQ §4.1 with the cheaper-encoding option flagged. |
+| H-d | Dispatch white-box `_free_count()` probe | **RESOLVED (spec) / CL under C3** | Spec states the interface-level batched rdy contract; the probe folds into the C3 CL-divergence item. |
+| H-e | Rename critical path / bypass CAM cost | **RESOLVED** | Retained with existing mitigations (Rename §4.3); no ruling needed. |
+| H-f | 1 load + 1 store/cycle LSQ bound | **OPEN (perf)** | Known M1 limitation; widening is a future LSQ change (documented in Dispatch §2.4). |
+| H-g | `iq_dispatch` pending-scan cost | **RESOLVED** | HW collapse noted (free bitmap accounts for reserved slots). |
 
----
-
-## 1. Spec quality — consistency, clarity, self-containment, coherence
-
-### S1 (HIGH) — IQ spec normative body describes a superseded architecture
-`IQ_Block_Spec.md` §3.1–§3.8, §4.1–§4.8, §5.2–§5.9 normative text and pseudo-code implement the
-**pre-ADR-0020/0028/0033** model: per-slot `insert`/`insertNonSpec`/`insertBarrier` with `insert_ack`,
-`wb_wake_seqnum` + shared seqnum CAM (§4.8), phys-reg-indexed `dependGraph` with consumer-chain walk
-(§4.1, §5.3–§5.4), MemDepUnit child (§3.3, §4.10, §5.2 pseudo-code calls `memDepUnit[...].insert`),
-unified `instList` + `fu_or_lsq_done_idx` release (§3.7, §5.9), `state_nonSpecInsts` dict (§4.5),
-memory-replay lists (§4.7, §5.8). Every one of these is struck only by "Update (ADR …): …superseded"
-callouts; the *live* design (ADR 0033 consumer-mask + counter wakeup, ADR 0034 SRE squash) has **no
-consolidated normative statements** — it exists only in scattered notes (§2.3/§4.6/§6.1a and the
-ADR 0033 citations). §6.1a's NACK-gated ReadOperand references `pending_src_count` restore,
-`acked_mask`, and re-issue rules "ADR 0033 §12–14" that **no section of the spec defines**.
-Consequences: not self-contained; a new implementer following the pseudo-code would build the dead
-model; internal coherence is only recoverable by reading the ADR chain in order.
-
-### S2 (HIGH) — Insert-path contract contradiction: Dispatch spec vs IQ spec
-- Dispatch spec §1.2 (ruling note): `iq_dispatch(reqs: List[IQDispatchReq]) -> List[int]`, **batched,
-  one call per non-empty cluster**, `rdy()` true iff the cluster has ≥ `len(reqs)` free slots counting
-  pending inserts, **all-or-nothing** ("Dispatch blocks and retries the same batch next cycle").
-- IQ spec §3.1: per-slot `insert`/`insertNonSpec`/`insertBarrier` CalleeIfcCLs with **per-slot
-  `insert_ack` and partial accept** ("A cycle may accept a subset of MaxWidth slots…replayed next
-  cycle"). The batched `iq_dispatch` appears only inside the §4.6 callout.
-Both are presented as current. They cannot both be the interface. (The CL implements the batched
-shape with *partial* fulfillment — a third variant, see C3.)
-Also: `recordProducer` caller is contradictory — Dispatch spec §3.1 says "called by Dispatch on the
-NOP/bypass path"; IQ spec §3.1 says "invoked by IEW…**not by Dispatch**". Dispatch spec's own note
-flags this as an unresolved consistency item.
-
-### S3 (HIGH) — Dispatch spec vs Dispatch CL: two different flow-control architectures
-The Dispatch spec (§2.2, §3.2, §3.3, §5.2–§5.3, §6.1) specifies the gem5-faithful design: per-thread
-**skid buffer** `(renameToIEWDelay+1)×renameWidth`, **5-state FSM** (Running/Blocked/Unblocking/
-Squashing/Idle), peek-then-pop `dispatchOne` status enum, `block(tid)` with M4/H2 guards, M2
-multi-cycle squash walk at `SquashWidth` entries/cycle with per-entry `bc_dispatched*` counting,
-M3 `emptyRenameInsts`. The CL (`dispatch_cl.py`) has **no skid buffer** ("No skid buffer — Rename
-backpressure via rdy()"), a **4-state FSM** (no Unblocking), a per-thread FIFO of `2×renameWidth`,
-rdy()-level backpressure, and a P7-D4 position-keyed FIFO drain on squash. `ic_drain` was removed in
-the CL (dead-interface sweep, 2026-10-01) while spec §1.4/§3.4 still specifies drain behavior.
-`bc_dispatched`/`bc_dispatched_to_lq`/`bc_dispatched_to_sq` (spec §1.5, Rename §1.9 accounting) are
-produced by nobody live (the Dispatch CL's `up_bc_contribute` emits only block/unblock).
-One of the two documents must be rewritten; the spec's M1–M4/H1–H3/C1–C2 ruling labels currently
-describe behavior the model does not have.
-
-### S4 (MEDIUM) — Rename spec self-contradiction left in normative text (confidence signal)
-§3.9 trigger 1 and §4.8 still gate the conditional-branch checkpoint on
-`fe_branch_confidence_high[tid]`, while the in-place update note admits this contradicts §1.10
-(per-instruction `dr_inst_branch_confidence_high` — "internal contradiction"). The normative text was
-never corrected. Same stale table in RenameMap §2.4.
-
-### S5 (MEDIUM) — RenameMap spec: seqnum and FreeList checkpoints still functional in normative text
-ADR 0009 (**Status: Accepted — implemented 2026-09-25**) re-keys checkpoints to `(rob_idx, 2-bit gen)`
-extended distance with "seqnum diagnostic only", and ADR 0006 removes FreeList checkpoints. Yet:
-§2.3 `rmap_ckpt_seqnum` is "for CAM drive and verification"; §4.6 Phase 1 headline still reads
-"Checkpoint restore (1 cycle, **atomic with FreeList**)" with step 2 "Restore FreeList state…
-atomically" struck only by a note; §6.3 diagram keys the CAM on `ckpt_seqNum <= SQ`; §8 constraints 5
-(checkpoint atomicity "of the speculative map **and FreeList state**") and 7 (invalidation keyed on
-`ckpt_seqNum[m] > N.ckpt_seqNum`) remain seqnum/FreeList-keyed — while §4.6 step 4 says "The seqnum is
-not used". A reader of §8 alone implements the wrong recovery.
-
-### S6 (MEDIUM) — Checkpoint interface naming/optionality mismatches (Rename vs RenameMap)
-Rename §1.3 lists `rmap_ckpt_save_id`; RenameMap §2.3 declares `rmap_ckpt_save_done_id`. Rename §1.3
-marks the whole checkpoint group "(optional)" although ADR 0005 makes checkpoints **mandatory for
-all ROB sizes** and Rename §3.9 says so. Rename §1.3 omits `rmap_ckpt_id`, `rmap_ckpt_restore_tid`,
-and the per-slot `rmap_ckpt_seqnum/tid/valid` outputs that RenameMap §2.3 declares.
-
-### S7 (MEDIUM) — Checkpoint-CAM ownership ambiguous
-Rename §3.8 pseudo-code performs `ckpt_slot = CAM_lookup(tid, squash_seq_num)` **in Rename**; §3.9
-says the CAM is inside RenameMap ("Rename calls `checkpoint_restore` and consumes the returned slot,
-so the CAM and the map can never disagree") — yet the interface has Rename supplying
-`rmap_ckpt_restore_id`. The CL resolves it (restore_id is a hint; RenameMap selects —
-`rename_cl.py` P8 comment "the id is a hint only; RenameMap selects"), but the spec must state one
-ownership model.
-
-### S8 (LOW-MEDIUM) — Broken ADR links throughout
-All spec links use `../changes/o3_execute/adr/…` / `../changes/o3_control/adr/…`; `docs/changes/` no
-longer exists (renamed to `docs/superpowers/`). Every ADR link in the Dispatch and IQ spec headers
-and inline citations is dead. (Cited `superpowers/…` paths verified: ADR 0028 Accepted, ADR 0033
-Draft-but-integrated, ADR 0034, 0042 Accepted/implemented, 0043 Accepted.)
-
-### S9 (LOW) — Signal-naming/production inconsistencies
-- `ri_size` (Dispatch §1.1) is not produced by Rename §1.2 (`rename_to_iew` has only
-  `ri_valid`/`ri_insts`; the CL bundles `ri_size` anyway).
-- `inst.readySrcIdx[]` (Dispatch §3.1 pseudo-code) vs `ri_inst_src_ready` (Rename §1.2) naming.
-- Dispatch §1.5 names `iew_block`/`iew_unblock`; Rename §1.9 (and the CL) use
-  `bc_iew_block`/`bc_iew_unblock`. Dispatch M4 (assert only on Running/Idle→Blocked transition) vs
-  CL level-assert of `bc_iew_block = fifo_full` every cycle — semantics differ.
-
-### S10 (MEDIUM) — IQ spec keeps entire dead subsystems as normative structures
-`state_nonSpecInsts` dict (§4.5), `state_instList`/replay lists (§4.7), seqnum CAM (§4.8), MemDepUnit
-sub-components (§4.10), memory-replay §5.8 — all eliminated by ADR 0020/0028/0033 but still spec'd
-as data structures with reset values (§8.4) and drain conditions (§8.3 references MDU
-`isDrained()`). The drain-detection section is unusable against the live model.
-
-### S11 (MEDIUM) — Rename capacity-check statements ungrounded
-Rename §1.3 defines `rmap_can_rename_result` as "sufficient free registers exist for the **first
-instruction**"; RenameMap §2.1/§4.5 define it as "every renameable class has ≥1 free register".
-The per-instruction `renameMap.canRename(inst)` invoked in Rename §3.2's loop is **not defined
-anywhere** in the RenameMap spec's interface or functionality sections. (The CL has `can_rename()`
-in RenameMapCL but RenameCL never calls it — it renames optimistically and aborts on failure.)
-
-### S12 (MEDIUM) — Specs are seqnum-keyed; the model is position-keyed
-Rename §3.8 classifies Phase-2/Phase-3 walk ranges by `seqNum` (`ckpt_seqNum < seqNum <= SQ`);
-Dispatch §3.3 drains by seqnum watermark; IQ §5.10 compares `inst.seqNum > squash_boundary[tid]`.
-The CL (P7/P8/ADR 0042/ADR 0034) keys everything by ROB position/`alloc_no`/SRE position-domain
-checks and explicitly **removed** the seqnum fallbacks by directive. ADR 0009 admits a "dual-key
-transition until P7" — P7 has since landed in the CL; the specs were not migrated.
+**Tally after Round 2: RESOLVED ×27 · OPEN ×7** (C1, C2, C3-CL, M9, M10, H-f, and the S2
+NOP-bypass sub-item) **+ 2 low known-gaps** (misc-WAW impl, CL select scan).
 
 ---
 
-## 2. Hardware friendliness
+## 1. Open items — what each needs
 
-### 2.1 What is good (live design)
-- **Wakeup without CAM:** per-entry 64-bit `consumer_mask` producer→consumers wake bus +
-  counter-based `pending_src_count` (ADR 0033) replaces both the phys-reg-indexed variable-length
-  consumer lists (spec §4.1 — correctly denounced as "not synthesizable" in the ADR 0033 note) and
-  the shared seqnum CAM (§4.8). Direct global-ID routing `cluster_base + local_idx` avoids
-  associative lookup entirely.
-- **Cluster partitioning:** 5 independent IQs with per-cluster issue width; no global `claimed[]`
-  mask; cross-cluster traffic is a mask broadcast (5 × 64-bit + seqnum) — modest fanout.
-- **Batched insert:** one `iq_dispatch` call per cluster per cycle; combinational free-slot scan maps
-  to a free-bitmap + priority encoder. Store STA/STD decomposition (ADR 0027) keeps per-FU issue
-  simple at the cost of 2 IQ slots per store (documented in CL; missing from spec, M3).
-- **RenameMap:** per-class SRAM + bounded bypass buffer (depth formula given), bulk commit protocol
-  with intra-call forwarding (O(commitWidth) mux chain), checkpoint tag window sized by construction
-  assert (`NumCheckpoints × Interval < 4×M`). The extended-distance CAM is ~47 slots of
-  subtract/compare + min-subject-to-constraint — moderate and bounded.
-- **FreeList:** single-write net-count update (C1 fix), FIFO per class, G1 guard for zero regs.
-- **Latency:** insert→select 1 cycle, wakeup→select-eligible 1 cycle (registered-select) —
-  consistent between spec §6.3 and CL pending/commit layering. Back-to-back dependent issue ≈2
-  cycles/hop both in spec and CL.
-
-### 2.2 Concerns
-- **H-a (MEDIUM, spec hazard):** the IQ spec's normative structures advertise non-synthesizable
-  shapes (§4.1 variable-length consumer pool with `next` pointers; §4.8 associative seqnum CAM;
-  §5.4 "walk the consumer chain" loops with `IQ_MAX_WAKEUP_FANOUT` deferral). If RTL derivation
-  starts from §4/§5 normative text it inherits the wrong micro-architecture. The HW-friendly shape
-  lives in the ADRs/CL, not the spec.
-- **H-b (MEDIUM):** CL select (`int_iq_cl.up_process`) is a full-table scan: per issue round an
-  O(N) candidate scan plus an O(N) `is_oldest` age-matrix check, plus an O(N) branch-serialization
-  scan — O(IssueWidth × N) to O(IssueWidth × N²) comparisons per cycle per cluster. The spec's
-  per-op-class **ready queues + oldest-head peek** (§4.3/§4.4) is the priority-encoder shape an RTL
-  wants. The divergence (no ready queues in CL) makes the CL's timing profile unrepresentative of
-  the intended RTL.
-- **H-c (MEDIUM):** `producer_seqnums = {producer_gid: seqnum}` per IQ entry (stale-wakeup fix for
-  the acknowledged "ADR 0033 §1 spec gap: consumer gid recycling leaves stale bits") is up to 64 ×
-  48-bit associative per-entry storage — the most expensive structure in the live IQ and *not* in
-  any spec or ADR. Cheaper alternatives (per-slot generation bits in the wake mask, or clearing a
-  consumer's bit in all producer masks at consumer dealloc via the same 64-bit broadcast) should be
-  grilled; at minimum the cost belongs in the spec.
-- **H-d (LOW-MEDIUM):** Dispatch CL probes IQ internals
-  (`_iq_parent_ref` → `_target_iq._free_count()`) to budget batch slots. This white-box coupling has
-  no RTL analogue (it would be the `iq_free_entries`/rdy interface) and breaks the block boundary the
-  specs (and ADR 0007's control/datapath split) draw.
-- **H-e (LOW):** Rename critical path (lookup → SB query → `src_ready`, plus intra-bundle
-  "latest-match-wins" bypass compare over up-to-16 entries per class per lookup, 32 lookups/bundle)
-  is flagged in spec §4.3 with a two-cycle-pipeline option — good — but the bypass priority mux cost
-  is unquantified. The RenameMap restore path (47-slot extended-distance CAM) is acceptable.
-- **H-f (LOW, throughput):** LSQ accepts 1 load + 1 store per cycle (spec Dispatch §1.3 M1) —
-  serializes memory bursts; spec documents the fix direction (widen LSQ pending slots) and the
-  `dispatch_slot` age-key generalization. Acceptable interim, but it caps sustained IPC for
-  mem-heavy code and should stay visible on the perf list.
-- **H-g (LOW):** `iq_dispatch` free-slot scan additionally scans `pending_inserts` per candidate
-  slot (O(reqs × N × pending)) in CL — fine as CL, in HW collapses to the free-bitmap already
-  accounting for reserved slots.
-
-**Logic-level balance:** the spec's registered-select split (wakeup committed at edge, select
-combinational next cycle) is the right shape and is what the CL does. The combinational select round
-(age-matrix AND-reduction + serialize scan + issue_req call) is the deepest CL round; spec §3.5's
-`IQ_FU_ALLOC_PIPELINED` escape exists but the CL's "FU allocation deferred" (fu_idx=0 at issue)
-makes it shallower than spec §5.5 (which includes `getUnit`+`freeUnitNextCycle` in the same cycle) —
-the spec should reconcile this with ADR 0030/0033's actual FU-allocation ownership.
+| ID | Needs | Suggested route |
+|----|-------|-----------------|
+| C1 | CL fix: add `clear_bypass()`/`clear_alloc()` undo to the `not all_valid` abort path in `rename_cl.py` (~L2069), matching the other two abort paths; regression test with mid-bundle FreeList exhaustion | Trivial-to-small implementation fix (mechanism already ruled by plan-set 2026-08-05 Fix A) — dispatch a fix through the standard flow |
+| C2 | Choose the partial-rename contract: gem5-faithful prefix-commit (spec) vs bundle-atomic abort+undo (CL) | Grill (recommend bundle-atomic + C1 fix — simpler invariant: no partial batches in flight) |
+| C3-CL | Align CL `iq_dispatch` with the ADR 0033 all-or-nothing rdy (or amend ADR 0033 to bless partial fulfillment + un-pop) | Grill-lite: pick one contract; then CL or spec edit |
+| M9 | Implement the W1 dispatch-echo family (`entry_id`/`mb_index`/`dest_vec_reg` + `{cluster_id, iq_local_id}` on LSQ inserts + `VectorLsIqSize`) **or** re-rule/strike ADR 0043 §20 G-5's IQ-side half | Grill before LSQv2 admission sizing |
+| M10 | Decide the SerializeAfter hold: implement `bc_serialize_after_active` per spec, or rule BranchIQ's local CondBranch serialization (plus a dead-field cleanup) as the mechanism | Grill (BranchIQ rule is the tested behavior) |
+| H-f | LSQ pending-slot widening to recover multi-mem-op dispatch bandwidth | Future perf work (documented) |
+| S2 sub-item | NOP handling: normal IQ insert (CL) vs gem5 `recordProducer` bypass | Grill when touching NOP efficiency |
+| H-b (low) | CL select full-scan → ready-queue shape if RTL timing conclusions are needed from CL | Optional fidelity improvement |
 
 ---
 
-## 3. Functional correctness
+## 2. Round-1 executive summary (2026-10-28, superseded by §0/§3)
 
-Evidence of serious hardening in the CL (single-fire assert on `fu_real_complete`,
-`state_seqnum_mismatch_error` diagnostics, producer_mask + seqnum stale-wakeup filtering,
-lost-wakeup scoreboard re-check at insert, squashed-entry dependency-honoring drain (Trap #5),
-FreeList conservation invariant, `check_phys_reg_invariant`, P8 construction assert, CAM-miss hard
-errors). Findings below are the residual concerns.
-
-### C1 (HIGH) — Rename abort path can leak physical registers / pollute spec_map
-`rename_cl.py` has three abort-after-rename paths:
-1. `rename_to_iew` not rdy → calls `clear_bypass()` (which cascades to FreeList `clear_alloc`) ✔
-2. `rob_insert` rejects all → calls `clear_bypass()` ✔
-3. **`not all_valid` (FreeList empty mid-bundle, ~line 2069) → sets Blocked and `continue` with NO
-   `clear_bypass()`/`clear_alloc()` call** ✘
-`rename_bundle` has already allocated FreeList entries and staged bypass writes
-(`_pending_bypass_apply = tid`), which `@update_ff` then commits. The batch is retried next cycle
-with fresh allocations, orphaning the first set (never referenced by any ROB entry → permanent phys
-reg loss) and briefly clobbering `spec_map`. The other two paths' comments describe the intended
-undo ("undo the FreeList allocation (clear_alloc so head/count are NOT advanced)") — path 3 is
-inconsistent with them. **Recommend: add the same `clear_bypass()` undo to the `not all_valid` path
-and a regression test for mid-bundle FreeList exhaustion.**
-
-### C2 (MEDIUM) — Partial-rename policy contradicts spec
-Spec Rename §3.2: "Partial rename/insert is retained (no rollback)… the failing instruction is
-pushed back… earlier instructions already renamed are **committed**." CL: whole-batch abort + undo +
-retry (`continue` without popping). Both can be made correct, but they are different contracts —
-and C1 shows the CL's rollback variant is not airtight. Pick one and align.
-
-### C3 (MEDIUM) — iq_dispatch rdy/partial-accept semantics differ from spec on both sides
-CL `_dispatch_rdy` = "≥1 free slot anywhere" (parent: any cluster) and the method **partially
-fulfills** (returns fewer indices, `-1` per unallocated req). Dispatch handles `-1` by un-popping
-the FIFO entry and blocking. Spec (Dispatch §1.2) says the guard is per-batch
-(≥ `len(reqs)` free **counting pending inserts**) with all-or-nothing retry of "the same batch".
-The CL's per-cluster `_free_count()` probe + `batch_cluster_slots` shadow partially compensates but
-is the white-box mechanism of H-d. Net behavior is probably safe, but the contract as documented is
-neither of the two spec statements.
-
-### C4 (MEDIUM) — Checkpoint capture timing: spec and CL capture opposite sides of the trigger
-Spec §3.9/§4.8: "state captured **BEFORE** the trigger's dest regs renamed… Phase 2 walk range is
-`(ckpt_seqNum, SQ]` (**includes** the trigger's rename)." CL (`rename_cl.py` C5 comment): collect
-the trigger in the same cycle, "so the checkpoint captures the spec_map **AFTER** the trigger's dest
-regs are renamed… stop collecting younger instructions." Each is internally consistent (replay
-ranges differ correspondingly) but they are not the same design; the ROB walk bound is threaded via
-`rob_ckpt_save(alloc_no=…)` in the CL. Functional risk is in the boundary instruction's mapping on
-nested squash. Spec must state the chosen capture point and matching walk-range convention.
-
-### C5 (LOW-MEDIUM) — Lost/stale wakeup residual risk is mitigated but asymmetric
-`fu_real_complete` broadcasts `consumer_mask & ~acked_mask`; consumers filter by `producer_mask`
-and check `producer_seqnums`. On seqnum mismatch the wakeup is **dropped** and only a diagnostic
-flag is set (R_FV08 forbids the assert). If the "consumer_mask cleared at dealloc" invariant is ever
-broken (it is the spec gap the code comments cite), a legitimate wakeup is silently lost → hang.
-The single-fire assert covers double-fire; consider making `state_seqnum_mismatch_error` fatal in
-test runs.
-
-### C6 (LOW-MEDIUM) — R→IEW pipeline register absent in CL
-Spec §1.1/§4.1: `rename_to_iew` is registered (`renameToIEWDelay`), skid sizing derives from it.
-CL: Rename calls `rename_to_iew` in its `@update_once`; Dispatch consumes the request in the **same**
-tick (`M(rename_to_iew) < U(up_process)`; "rename push is immediate — same-cycle visibility is
-required"). The pipeline stage and its latency/skid-sizing consequences do not exist in the model.
-This also explains the vestigial `bc_dispatched*` accounting (S3). Timing/throughput conclusions
-drawn from the CL will not match a `renameToIEWDelay=1` RTL.
-
-### C7 (LOW) — Misc-reg WAW and SerializeAfter hold behaviors are spec/CL-divergent
-`handleMiscRegWaW` (Rename §3.5) unimplemented (known CONTEXT item 13 — the spec's own note is
-fine, keep it). But `bc_serialize_after_active` (Rename §3.6 / IQ §3.9 / §5.5 gate on younger
-issue) is produced by Commit, forwarded on the backward bus — and marked a "dead field" in
-`backward_ctrl_ifc.py`; the IQ CL implements a different, local CondBranch serialization
-(`cfg_serialize_branches`, with a documented wrong-path-redirect rationale). The spec'd
-Commit→IQ hold is therefore unimplemented and the implemented mechanism is unspecified.
+| Question | Round-1 verdict |
+|----------|-----------------|
+| Spec consistent / clear / self-contained / coherent? | **No, not as a set** (S1–S12) — IQ spec normative body was a superseded architecture; Dispatch contradicted IQ and the CL on insert + flow control; Rename/RenameMap carried stale seqnum/FreeList text. |
+| Hardware friendly? | **Mixed** — live design HW-sane; specs advertised non-synthesizable shapes (H-a); CL select scan + `producer_seqnums` cost concerns (H-b/H-c). |
+| Functionally correct? | **Mostly, with hardening evidence**; C1 leak path + C4 capture contradiction flagged. |
+| CL matches spec / missing function statements? | **No** — 12 missing-statement groups (M1–M12), 3 blocks diverged from normative text. |
 
 ---
 
-## 4. CL vs spec — missing function statements (spec gap inventory)
+## 3. The four review questions — RE-ANSWERED (2026-10-30, against the updated specs)
 
-Specs missing statements for functions the CL **implements** (via ADRs not yet folded in):
+### Q1. Is the spec consistent, clear, self-contained, and logically coherent?
+**Yes, at the design level — with the residual OPEN items explicitly marked in-line.** The three
+specifications now describe one architecture: Dispatch's Round-9 FIFO+rdy flow control feeding the
+batched `iq_dispatch` (ADR 0033) whose return value and dependency-setup duties are stated
+identically on both the Dispatch (producer) and IQ (consumer) sides; the IQ spec's normative body is
+the live wakeup/squash model (consumer-mask counters + SRE lazy squash) rather than an archaeological
+dig; Rename/RenameMap speak the position-keyed (P7/P8) recovery language everywhere, with the
+checkpoint CAM's single ownership and the trap-vs-mispredict split stated once. Cross-spec
+naming is unified (`bc_iew_block`, `src_ready`, checkpoint signals). What keeps this from an
+unqualified "yes": the OPEN items are *marked* rather than *resolved* — C2's two recovery contracts
+and S2's NOP path still leave a reader two choices, and M9/M10 describe contracts with no live
+implementation. Self-containment is now good: a reader needs the ADR set for rationale, but the
+normative statements no longer contradict it.
 
-| # | Missing in spec | Implemented in CL (source of truth) |
-|---|-----------------|-------------------------------------|
-| M1 (HIGH) | ADR 0033 wakeup engine: `consumer_mask`, `pending_src_count`, `increment_src_count`, `add_consumer`, per-source `iq_set_dependency` with ADR 0027 RS1→primary/RS2→STD routing, `producer_mask` + `producer_seqnums` stale-wakeup filtering, early-ack (`fu_early_complete`) / `fu_nack` with `acked_mask`/`last_ack_mask`, single-fire rule, consumer-GID recycling rules | `iq_cl.py`, `int_iq_cl.py` §Layer-1/§3b–3g |
-| M2 (HIGH) | ADR 0034 SRE squash: SRE id assigned at ROB insert and threaded (rename→dispatch→IQ), ROB-owned SRE state machine, `rob_sre_query` shadow distribution, issue-time position-domain wrong-path check, `was_squashed` sticky flag (SRE-recycle race fix) | `iq_cl.py` `up_distribute_sre_shadow`, `int_iq_cl.py` `_sre_wrong_path` |
-| M3 (MEDIUM) | ADR 0027/0028 STA/STD decomposition: store = 2 MemIQ slots (STA+STD, `paired_idx`), `iq_dispatch` returns STA index, AMO/SC dual-register, NACK propagation STA→STD, STA/STD dealloc-at-issue | `mem_iq_cl.py`, `iq_cl.py` `_iq_set_dependency_method` |
-| M4 (MEDIUM) | ADR 0041 fence/aq/rl barrier: FENCE family allocates one SQ barrier placeholder (`is_fence_store`+`barrier`), aq plain-load placeholder + sq_idx handoff, AMO rl barrier anchoring | `dispatch_cl.py` Phase A |
-| M5 (MEDIUM) | P1/P7/ADR 0042 position keys: `rob_idx`, `alloc_no`, `dispatch_slot`, `sre_id` threaded on rename bundle → IQ/LSQ payloads; P7 position-keyed dispatch drain (`_p7_fifo_keep`) | `dispatch_cl.py`, `rename_cl.py` |
-| M6 (MEDIUM) | Trap squash path: `bc_trap_squash`, `arch_map_restore` (spec_map ← arch_map), forced-checkpoint re-arm (`ckpt_forced`), boot-slot-0 re-seed, stale-save-pending discard | `rename_cl.py` Phase 2, `rename_map_cl.py` `arch_map_restore` |
-| M7 (MEDIUM) | Dispatch→Scoreboard producer tracking (`sb_set_producer`/`sb_get_producer`, `state_producer_id`) and Dispatch→IQ `iq_set_dependency` — interfaces appear in NO spec signal table | `dispatch_cl.py` Phase B, `scoreboard_cl.py` |
-| M8 (LOW) | Batched `commit_set_req` bulk protocol with intra-call forwarding is spec'd (RenameMap §2.2/§4.3 — good); the CL's `rename_bundle` single-call bundle (lookup+rename combined) is a different but benign shape — note in spec | `rename_map_cl.py` |
+### Q2. Is the spec hardware friendly (CAM minimized, logic levels balanced, throughput/latency optimized)?
+**Yes for the ruled design; the remaining costs are documented and bounded.** The normative
+structures map directly to HW: fixed-width `consumer_mask`/`acked_mask` bitvectors (no dependency
+CAM, no linked lists), counter-based readiness, O(1) SRE wrong-path checks, free-bitmap allocation,
+per-cluster N×N age matrices with ready-queue/priority-encode selection (the Round-8 grilling
+eliminated the wide cross-queue compare along with the superseded global arbiter), 1R1W skid-free
+flow control, bounded checkpoint tag window with construction asserts. Latency is explicit and
+tight (`ISS_LAT=2`, `WAKE_LEAD=3` with the NACK-guard cycle; insert→select 1 cycle). Known costs,
+all documented: the `producer_seqnums` stale-wakeup backstop (per-entry seqnum store — flagged in
+IQ §4.1 with a cheaper-encoding option), the Rename lookup→SB critical path (mitigation noted), the
+1-load-1-store LSQ dispatch bound (H-f, open perf item), and the pending-but-unimplemented W1 echo
+family (M9) whose `VectorLsIqSize` sizing question is still live. The select path is the deepest
+combinational round; FU allocation has been moved out of it (FUPool owns Phase B), which keeps the
+budget sane.
 
-Specs stating functions the CL **does not implement** (reverse gaps):
+### Q3. Is the design functionally correct?
+**The ruled mechanisms are coherent and the CL exhibits strong hardening, but one concrete defect
+and two contract ambiguities remain (not test-verified in this review).** Correctness-supporting
+structure now visible in the specs: the P3 round-4 drain invariant (a slot frees only after issue,
+preventing stale-mask delivery to recycled GIDs), single-fire completion asserts, the producer_mask
++ seqnum backstop, NACK pinning and the drop-at-ReadOperand re-issue machine, SRE cascading-squash
+handling, the checkpoint coverage re-arm after every restore (trap and mispredict), and
+allocation-conservation invariants. Remaining: **C1** — the FreeList-empty abort path in
+`rename_cl.py` omits the ruled allocation-undo and can leak physical registers (HIGH, fixable
+now); **C2/C3-CL** — the rename partial-rename policy and the `iq_dispatch` accept semantics each
+have two live contracts, and the current pairings were never stress-proven against each other;
+**M10** — the spec'd SerializeAfter hold is unimplemented (mitigated in practice by the tested
+BranchIQ serialization, but the wrong-path window is spec-open).
 
-| # | Spec'd | Status in CL |
-|---|--------|--------------|
-| M9 (MEDIUM) | IQ §4.6 `entry_id`/`mb_index`/`dest_vec_reg` W1 dispatch-echo write edge + §9 `VectorLsIqSize` (LSQ admission `LsInstEntries = ceil((VectorLsIqSize+NSQSize)/2)` depends on it) | **Zero occurrences in the CL tree** (grep-verified). The ADR 0043 §20 G-5/G-39 contract (Dispatch computes the pair from `iq_dispatch` return and puts it on `lsq_insert_*`) is also not realized: the CL's `lsq_insert_load/store` payloads carry seqnum/rob_idx/alloc_no but **not** `{cluster_id, iq_local_id}` (the pair is stamped on the inst object after the LSQ calls). Either implement the echo edge or strike/defer the whole family — right now the LSQv2 admission formula has no live source. |
-| M10 (MEDIUM) | IQ §3.9/§5.5 `bc_serialize_after_active` issue gate | Dead field (see C7); replaced by unspecified local branch serialization. |
-| M11 (LOW) | IQ §2.5 "dispatch bundle carries ONLY the Instruction object reference (Python reference in CL)" | CL serializes DynInstRename to `dict` at Rename and **re-decodes the machInst word at Dispatch** to recover a runnable pyisa Instruction (`dispatch_cl.py` header + `_build_iq_req`). Modeling artifact with an RTL consequence (the machInst word or full micro-op bits must ride to Dispatch). |
-| M12 (LOW) | Rename §1.6 `rob_insert_ack` per-slot retry semantics / `rob_insert_set_can_commit` incl. `is_store_conditional` | CL drops `is_store_conditional` from can_commit at insert (revision 6c comment: SC can_commit only via SQ writeback ack). In-spec per the CL's citation, but the Rename spec table still says SC ⇒ set_can_commit. |
+### Q4. Does the CL implementation match the spec, and is the spec missing function statements?
+**After the rebuild, the spec and CL describe the same design — the Round-1 gap has largely
+inverted from "spec missing statements" to "a short, named list of CL deviations and unimplemented
+contracts."** All 12 missing-function-statement groups are now stated in the specs (M1–M8, M11,
+M12 resolved; M5/M6/M7 written in). The remaining CL-vs-spec deltas are exactly the OPEN list:
+C1 (bug), C2/C3-CL (contract alignment), M9 (echo family unimplemented despite being spec'd and
+LSQ-load-bearing), M10 (serializeAfter), the S2 NOP-bypass sub-item, plus two low-fidelity notes
+(CL select full-scan vs ready queues; white-box scoreboard read at insert). One structural caveat:
+because the specs were rebuilt from the *ruled* design (which the CL implements), future CL changes
+must now track spec changes — the previous drift direction (CL ahead of spec) has been closed, and
+the `OPEN:` markers in the specs are the single place to watch.
 
 ---
 
-## 5. Consolidated findings & recommended actions
+## 4. Round-1 findings archive (2026-10-28 — text preserved; see §0 for statuses)
 
-| ID | Sev | Area | Action |
-|----|-----|------|--------|
-| S1 | HIGH | IQ spec | Rewrite: one normative current-model section (ADR 0027/0033/0034 folded in); move pre-0028 text to a "historical" appendix or delete. Include M1–M3 statements. |
-| S2 | HIGH | IQ/Dispatch spec | Decide the insert contract (batched `iq_dispatch`; all-or-nothing vs partial) and the `recordProducer` caller; make both specs say the same thing. |
-| S3 | HIGH | Dispatch spec/CL | Grill: skid+5-FSM (spec) vs FIFO+rdy+4-FSM (CL). One architecture must be documented; likely rewrite spec to the CL shape + record ADR, or implement the spec. Reconcile `ic_drain`, `bc_dispatched*`, `iew_block` semantics. |
-| C1 | HIGH | rename_cl | Add `clear_bypass()`/`clear_alloc()` undo to the `not all_valid` abort path; regression test for mid-bundle FreeList exhaustion. |
-| M1,M2 | HIGH | IQ spec | As S1 — the live wakeup + squash engines are entirely unspecified. |
-| S4–S7 | MED | Rename/RenameMap spec | Purge stale `fe_branch_confidence_high[tid]`, FreeList-atomicity, seqnum-keyed text; fix §8 constraints 5/7; unify `*_save_id`/`*_save_done_id`; state CAM ownership (RenameMap selects). |
-| S10,S11,S12 | MED | IQ/Rename spec | Delete dead subsystems from normative sections; define or remove `canRename(inst)`; migrate spec keying from seqnum to positions (P7/P8). |
-| C2,C3,C4 | MED | spec+CL | Align partial-rename policy, rdy/partial-accept contract, and checkpoint capture point (before vs after trigger rename) with the walk-range convention. |
-| M4–M7,M9,M10 | MED | specs | Fold ADR 0041/0042/0034/trap-path/producer-tracking statements into Dispatch/Rename/IQ specs; resolve M9 (implement W1 echo + `VectorLsIqSize` or strike — LSQv2 admission currently cites a value with no home). |
-| H-b,H-c | MED | IQ CL/spec | Spec the ready-queue select shape (or justify full-scan); grill cheaper stale-wakeup filtering than per-entry `producer_seqnums`. |
-| S8,S9,C5–C7,M8,M11,M12 | LOW | all | Fix `../changes/` links; naming sync; make `state_seqnum_mismatch_error` fatal under test; document R→IEW register presence/absence; note re-decode modeling; update SC `set_can_commit` table row. |
+*(The detailed finding descriptions below are the original review body. Per-finding status is in
+the §0 ledger; where a finding was resolved by the spec rebuild, the current normative text lives in
+the rebuilt `IQ_Block_Spec.md` / `Dispatch_Block_Spec.md` and the updated `Rename_Block_Spec.md` /
+`RenameMap_Block_Spec.md`.)*
 
-**Bottom line:** the CL model is the living design and is generally careful and HW-conscious, but the
-spec layer — the project's declared source of truth per IMPORTANT.md — is currently a superseded
-snapshot with layered corrections. Until S1–S3 and M1–M2 are resolved, "spec-first" debugging on
-these three blocks will keep rediscovering the divergence this review documents.
+### 4.1 Spec quality findings (S1–S12)
+S1 — IQ spec normative body described the pre-ADR-0020/0028/0033 model (seqnum CAM, dependGraph
+chain-walk, MDU, instList, `fu_or_lsq_done_idx`, `wb_wake_seqnum`) with supersession notes layered
+on top; the live design had no consolidated normative statements. S2 — Dispatch §1.2 (batched
+all-or-nothing `iq_dispatch`) vs IQ §3.1 (per-slot insert + partial ack) both presented as current;
+`recordProducer` caller contradiction (Dispatch vs "IEW, not Dispatch"). S3 — Dispatch spec's
+gem5-faithful skid buffer + 5-state FSM + M2 squash walk + `bc_dispatched*` accounting vs the CL's
+per-thread FIFO + rdy backpressure + 4-state FSM + P7-D4 drain; `ic_drain` spec'd but removed in
+CL. S4 — `fe_branch_confidence_high[tid]` left in normative trigger text despite its own
+supersession note. S5 — RenameMap §2.3/§4.6/§6.3/§8 kept seqnum CAM keys and FreeList-atomic
+checkpoint restore as normative text. S6 — checkpoint signal name/optionality mismatches. S7 —
+checkpoint CAM ownership (Rename pseudo-code vs RenameMap single-source). S8 — all `../changes/`
+ADR links dead. S9 — `ri_size`/`readySrcIdx`/`iew_block` naming drift. S10 — dead IQ subsystems
+(nonSpecInsts dict, instList, seqnum CAM, MDU, replay lists) spec'd with reset values and drain
+conditions. S11 — `canRename(inst)` undefined; `rmap_can_rename_result` semantics differed between
+specs. S12 — specs seqnum-keyed while the model is position-keyed (P7/P8).
+
+### 4.2 Missing function statements (M1–M12)
+M1 ADR 0033 wakeup engine (consumer_mask, pending_src_count, producer dedup, stale-wakeup filters,
+early-ack/NACK, single-fire). M2 ADR 0034 SRE lazy squash (sre_id threading, shadow, position
+check, was_squashed). M3 ADR 0027 STA/STD split (2 slots, paired_idx, RS2→STD, dual-register).
+M4 ADR 0041 fence/aq/rl SQ barrier placeholders. M5 P1/P2/P7/ADR 0042 keys (rob_idx, alloc_no,
+dispatch_slot, sre_id). M6 trap squash (bc_trap_squash, arch_map_restore, forced re-arm). M7
+producer tracking (sb_set_producer/sb_get_producer/iq_set_dependency). M8 bulk commit/bundle shapes.
+M9 W1 echo fields + VectorLsIqSize (spec'd, zero CL occurrences — OPEN). M10
+bc_serialize_after_active (spec'd, never asserted — OPEN). M11 dict+re-decode vs object-reference
+statement. M12 SC set_can_commit vs revision 6c.
+
+### 4.3 Correctness findings (C1–C7)
+C1 (HIGH) — `rename_cl.py` `not all_valid` abort path (~L2069) skips the `clear_bypass()`/
+`clear_alloc()` undo applied by the other two abort paths; pending bypass writes + FreeList pops
+commit while the batch is retried → phys-reg leak/spec_map pollution (OPEN — bug). C2 — spec's
+"partial rename retained (no rollback)" vs CL whole-batch abort+retry (OPEN). C3 — `iq_dispatch`
+rdy/partial-accept: spec both sides disagreed; CL was a third variant (spec resolved per ADR 0033;
+CL divergence OPEN). C4 — checkpoint capture point (spec pre-rename vs CL post-trigger) — RESOLVED
+by plan-set 2026-08-05 Fix A in the CL's favor. C5 — stale-wakeup drop + diagnostic flag (RESOLVED
+per P3 round-4). C6 — R→IEW register absent in CL (RESOLVED per Round-9 contract). C7 —
+handleMiscRegWaW unimplemented (declared gap) + serializeAfter hold unimplemented (= M10, OPEN).
+
+### 4.4 Hardware findings (H-a–H-g)
+H-a — specs advertised non-synthesizable normative structures (RESOLVED via rebuild). H-b — CL
+select full-table scan vs ready-queue shape (spec resolved per Round-8; CL note). H-c —
+`producer_seqnums` per-entry seqnum store cost (RESOLVED as ruled design; cost documented). H-d —
+Dispatch white-box `_free_count()` probe (spec resolved; folds into C3-CL). H-e — Rename critical
+path + intra-bundle bypass CAM (documented, mitigations kept). H-f — 1 load + 1 store/cycle LSQ
+bound (OPEN perf). H-g — `iq_dispatch` pending scan (HW collapse noted).
+
+### 4.5 Positive observations (Round-1, still valid)
+Extensive CL hardening (single-fire asserts, stale-wakeup filters, lost-wakeup guards, phys-reg
+conservation invariant, P8 construction asserts, CAM-miss hard errors, fail-loud P7 directives);
+good latency budgeting (registered-select split, deferred FU allocation); sensible SMT/parameter
+surface; FreeList single-write count discipline; checkpoint tag window sizing with construction
+asserts.

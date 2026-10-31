@@ -19,7 +19,65 @@
 
 ---
 
-## 0. Executive summary
+# Revision 2 (2026-10-30) — Post-update re-review
+
+The Decode spec has been rewritten in place as **Revision 2** of
+`Decode_Block_Spec.md`, with every behavioral statement aligned to a ruling
+source (ADR-0012, ADR-0015 + 2026-08-26 addendum, ADR-0048 + resolve-training
+plan-set 2026-09-26 R1–R12, ADR-0052 D16/D17 #101/#112/#114, prediction-record
+law plan-set 2026-09-24 ruling 3, plan-sets 2026-08-10 / 2026-08-12 EXTENSION 2 /
+2026-08-13 / 2026-08-23 / 2026-09-22, Rename §1.1, v2 delta §3.1, gem5 parity).
+Findings of this review that could be ruled are **resolved in the spec**;
+findings without a ruling basis (or requiring implementation work) are **marked
+still open** in the new spec §9 (items O-1…O-5).
+
+## Re-visiting the four review questions (post-update)
+
+| Question | Verdict at review (2026-10-28) | Verdict after spec Revision 2 |
+|---|---|---|
+| Spec consistent? | **No** — ≥5 internal contradictions | **Yes.** §1.2 rewritten to the Rename §1.1 flat bundle; §3.3 pseudo-code reconciled with §1.5 signal semantics; §4.1 phase ordering de-circularized; §3.1 vs §2.1 selection condition unified; quota text/widths reconciled (§2.1/§7). Residual uncertainties are explicitly parked as open items (O-1…O-5), not left as contradictions. |
+| Spec clear / self-contained? | **No** — undefined names; 2 functional blocks only in ADRs/code | **Yes, for all ruled behavior.** §1.3 is now the complete field contract ((F)/(D)/(R) provenance); §3.5 carries the normative serialization-set table; §3.6 states the stream-continuity check in full (rules 1–7); §3.7/§3.8 state operand-population and true-NOP rules; pseudo-code uses only defined names. ADR citations are rationale, not the only definition. The one deliberately un-claimed field (`branch_confidence_high`) is marked open instead of asserted. |
+| Spec hardware friendly + functionally correct? | **Mixed / not as written** | **Yes on both, per §8.** HW: no CAM anywhere; circular-FIFO multi-pop replaces pointer-chase as the normative form; O(1) flush + background reclamation; registered staging normative at width >2 (logic-depth balance); the adder trade-off stated honestly. Functional: the two destructive pseudo-code bugs (DR flush on mispredict, dropped branch) are corrected to gem5/CL parity; DR-full handling now has an order-preservation invariant; §4.3 costs (incl. the resolve-time second compare) are stated. |
+| CL matches spec / spec missing function statements? | **CL sound but ≥12 divergences; ≥10 spec-missing statements** | **Spec now states every behavior the CL performs** (continuity check, injection rules, x0/fflags, mem flags, force_virt, serialization set, true-NOP, DR-full rule, uncond-flush rule, commit-squash mechanism, fault path). Remaining gaps are one-directional: CL conformance work (O-3) and un-ruled design items (O-1, O-2, O-4, O-5). |
+
+## Findings disposition (all 22 findings)
+
+| # | Finding (as reviewed) | Disposition |
+|---|---|---|
+| A-D1 | §3.3/§5.2 flushed DR buffer on decode mispredict | **Resolved** — spec Rev-2 §3.3/§5.2: preload-only flush (gem5 `decode.cc:354–362` parity) |
+| A-D2 | §3.2 dropped the mispredicted branch | **Resolved** — §3.2/§3.3: causing instruction forwarded to Rename before batch stop (gem5 `:696–700`) |
+| A-D3 | ≥10 missing function statements | **Resolved** — §3.5 table (serialization set), §3.6 (continuity, rules 1–7), §3.7 (x0, D9 fflags, mem flags, force_virt, can-issue ordering), §3.8 (true-NOP), §3.2 (DR-full rule, fault/illegal path), §3.3 (`uncond_flush_ft` rule), §3.4 (priority mechanism) |
+| A-D4 | §1.3 provenance wrong / fields missing | **Resolved** — §1.3 rewritten: (F)/(D)/(R) truth table; `bb_idx`/`fault_addr`/`force_virt` added; `static_opcode` redefined as raw encoding; RegId class namespace stated. `branch_confidence_high` → **open (O-1)** |
+| C-2 | 4 fields never cross the D→R boundary | **Split** — `serialize_before`/`is_barrier`: **resolved** as reserved-0 (verified: no pyisa RV64 producer); `is_non_speculative`: **ruled** in §3.5 but CL population **open (O-3)**; `branch_confidence_high`: **open (O-1)** |
+| C-1 | CL DR-full push-back reorders/drops | **Ruled, CL fix open (O-3)** — §3.2 invariant: capacity pre-check + head-restore; the CL tail re-push must change |
+| B-1 | linked-list 8-wide pop; 16/cycle synchronous flush | **Resolved in spec** — §8.1/§8.2: circular-FIFO multi-pop + O(1) flush with background reclamation are normative |
+| B-2 | single-cycle bypass mega-stage | **Resolved in spec** — §8.3: registered staging normative at `decodeWidth > 2` |
+| B-3 | "1–2 active adders" unrealizable | **Resolved in spec** — §3.3/§8.4: parallel adders default; serialization is an explicit latency trade-off → **open (O-4)** only as a frequency decision |
+| B-4 | dual availability mechanisms; optimistic latency table | **Resolved in spec** — §1.1 transport note (one normative availability fact), §4.2 corrected (pull round-trip ≥1 cycle) |
+| A-D5 | dec_bpu semantics vs §1.5 descriptions | **Resolved** — §1.5: `branch_mispredict` = corrective-vs-simple; `branch_taken = pred_taken ∨ is_uncond` (ADR-0015 Part 1), valid only when corrective |
+| A-D6 | isNop 3-way divergence | **Resolved** — §1.3 `is_nop` reserved-0; §3.8 `dr_valid=False` is the only NOP channel (ADR-0012) |
+| A-D7 | §4.1 circular phases; §3.1 vs §2.1 selection | **Resolved** — §4.1 reordered (delivery→select→decode→drain); §3.1 eligibility `fetch ∨ preload`, ¬Squashing; drain selection split from decode selection |
+| A-D8 | soft-quota text vs widths vs CL hard caps | **Resolved in spec** — §2.1/§7 widths fixed (`log2(pool+1)`); CL MT hard-cap → **open-optional (O-5)** |
+| A-D9 | FSM 3-state / transition contradictions | **Resolved** — §6: 2 functional states, stats-only Idle, unconditional un-squash |
+| A-D10 | undefined pseudo-code names | **Resolved** — §1.3 contract names; §3.7 decode functions defined |
+| A-D11 | stale §1.2 hybrid, deleted rows, naming drift | **Resolved** — §1.2 rewritten (Rename §1.1 authoritative); `bc_rename_block` naming unified |
+| A-D12 | dead/optional signals normative | **Resolved** — §1.1 marks `fd_tid_count`/`fd_tid_not_full` optional |
+| C-3 | second resolve-time mispredict on recovered branches | **Partially resolved** — §3.3 resolver note makes the consequence + pair-law rationale normative; suppression decision **open (O-2)** (plan-set 2026-09-24 ruling 3 requires `pred_pc` stay stale until ruled) |
+| C-4 | branch_taken=1 on control miss | **Resolved** — §1.5 redefinition (ADR-0015 Part 1; informational for simple squashes) |
+| C-5 | serialize set ≠ pyisa flags | **Resolved** — §3.5 normative table + documented deviations (EXTENSION 2 funct3=0 exclusion; plan-set 2026-08-23 sfence.vma) |
+| C-6 | dead CL helpers, unused param, unreachable suppression | **CL cleanup open (O-3)** (spec unaffected) |
+
+## Still-open items (carried into spec §9)
+
+- **O-1** `branch_confidence_high`: produce at attach vs. delete from Rename §1.10 — no ruling exists.
+- **O-2** Suppress the redundant resolve-time squash on decode-recovered branches — perf decision, un-ruled.
+- **O-3** CL conformance: DR-full order preservation (C-1), `is_non_speculative` population (C-2), dead-helper cleanup (C-6).
+- **O-4** Adder serialization for very-high-frequency targets — PPA decision.
+- **O-5** Soft-quota sharing in the CL beyond `MaxThreads=1`.
+
+---
+
+## 0. Executive summary (as of the 2026-10-28 review; superseded in part by Revision 2 above)
 
 **Verdicts against the four review questions:**
 
@@ -464,6 +522,10 @@ DR-full push-back path (C-1) or the dead-field contract (C-2).
 
 ## Findings summary (severity-ordered)
 
+> Historical record of the 2026-10-28 review. Per-finding disposition
+> (resolved / ruled-but-open / still-open) is in **Revision 2** at the top of
+> this document.
+
 | # | Severity | Kind | Finding |
 |---|---|---|---|
 | A-D1 | **High** | Spec functional bug | §3.3/§5.2 flush DR buffer on decode mispredict drops correct-path instructions |
@@ -493,9 +555,12 @@ DR-full push-back path (C-1) or the dead-field contract (C-2).
 
 ## Recommendations (ordered)
 
+> Status: items 1 and 4–7 are **done in spec Revision 2** (2026-10-30); items
+> 2, 3, 8, 9 map to still-open items O-1…O-5 / CL conformance (O-3).
+
 1. **Fix the two spec pseudo-code bugs now** (A-D1, A-D2): `initiateDecodeSquash` must
    flush *only* the preload buffer; `decodeInsts` must push the offending branch, then
-   break. Both align the spec with CL + gem5; no code change needed.
+   break. Both align the spec with CL + gem5; no code change needed. **DONE (Rev-2 §3.2/§3.3).**
 2. **Fix C-1 in the CL and specify DR-full handling**: preserve order (head re-insert /
    bounded re-queue) and include pending pops in the push-back capacity test; add a block
    test for "DR fills mid-batch".

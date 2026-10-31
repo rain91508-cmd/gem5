@@ -1,134 +1,115 @@
-# Commit / ROB — Spec + CL Implementation Consolidated Review (2026-10-28)
+# Commit / ROB — Spec + CL Implementation Consolidated Review (2026-10-28, **updated 2026-10-30**)
 
 **Scope:** `block_spec_cl/Commit_Block_Spec.md`, `block_spec_cl/ROB_Block_Spec.md`,
 `pymtl3/o3/commit_cl.py`, `pymtl3/o3/rob_cl.py`, adjudicated against
 `superpowers/o3_control/adr/0001–0010`, `superpowers/o3_control/CONTEXT.md`, and the
-cross-area ADRs the specs cite (0034/0040/0042/0043/0046, ADR-0048 as referenced).
+cross-area ADRs/plans the specs cite (0034/0040/0042/0043/0046, ADR-0048, and the plan-sets
+2026-08-24/25, 2026-09-05, 2026-09-25/26/28/29).
 
-**Method:** one independent reviewer (main agent), full read of both specs and both CL
-files (rob_cl.py 3181 lines, commit_cl.py 3926 lines). No other review report in
-`docs/reviews/` was read. Four axes: (A) spec consistency/clarity/self-containment/
-coherence, (B) hardware friendliness, (C) functional correctness, (D) spec↔CL match and
-missing function statements.
+**Method:** one independent reviewer (main agent), full read of both specs and both CL files
+(rob_cl.py 3181 lines, commit_cl.py 3926 lines). No other review report in `docs/reviews/`
+was read. Four axes: (1) spec consistency/clarity/self-containment/coherence, (2) hardware
+friendliness, (3) functional correctness, (4) spec↔CL match and missing function statements.
 
-**Verdict in one line:** the *mechanisms* are largely sound and well-argued (SRE cancel
-test, FIP conservation, free-on-complete reclaim, position keys), but the two block specs
-have drifted badly from the implementation and from each other: two sections contain
-self-contradicting pseudocode, the entire multi-commit batch algorithm and the entire
-G-38 `vsq_snap`/`lq_snap` emission are described nowhere / implemented nowhere
-respectively, and there is at least one real resource-leak path (trap/interrupt head
-retire). The specs are not currently a safe single source of truth.
+**Update 2026-10-30:** the two block specs were revised with the existing ADRs/plans as the
+ruling record (multi-commit plan-set 2026-09-26 Rev 3 HD-1…HD-8; P6/P7/P8 rulings D1–D7;
+P1/P2 rob_idx identity; plan-set 2026-08-24/25 interrupt/MCE + head-time trap generator;
+ADR 0040 §4; ADR 0043 §20 G-38/G-49; m3 trap-latency convention; ADR 0002/0008). Review
+findings that a ruling settles are marked **RESOLVED (spec updated)**; everything a ruling
+does not settle is **OPEN** below and re-assessed against the four questions.
+
+**Verdict after the update:** the spec set is now internally consistent and describes the live
+mechanisms (batch commit, position keys, SRE cancel, fault slot, head-time trap generator,
+core-owned interrupts). The remaining truth gaps are all on the CL side of the ledger — the
+largest being the spec'd-but-unimplemented G-38 `vsq_snap`/`lq_snap` emission — plus one
+unruled design question (trap/interrupt head register accounting) and the known unruled
+SMT/hygiene items.
 
 Severity: **H** = correctness or spec-truth hazard, **M** = real gap, **L** = hygiene.
 
 ---
 
-## 1. Spec quality — consistency, clarity, self-containment, coherence
+## 0. Disposition of the 2026-10-28 findings
 
-### 1.1 Internal contradictions (H)
+### RESOLVED by ruling + spec update (2026-10-30)
 
-| # | Finding | Evidence |
-|---|---------|----------|
-| A1 | **ROB §3.6.1 Phase-2 pseudocode contradicts its own P7 amendment.** The pseudocode starts at `replay_walk_ptr[tid] = ckpt_slot_index[tid]` over `ckpt_seqNum < seqNum <= SQ`; the P7 (ADR 0010) amendment bullet in the *same section* says replay starts at the **oldest live entry (ROB head)** and explicitly forbids bounding the start by `_state_ckpt_alloc_no` (defect B2 — zero Phase-2 beats → `PHYS_REG_INVARIANT DOUBLE-ALLOC`). The CL implements the head start (`rob_cl.py:1273`). A reader following the pseudocode re-introduces B2. | ROB spec §3.6.1 vs its P7 bullet; `rob_cl.py:1252-1278` |
-| A2 | **ROB §3.6.2 Phase-3 pseudocode contradicts the narrative and the CL.** The retained pseudocode stops at `entry.seqnum <= SQ` and marks every entry; the narrative (ADR 0046 SRE union + R5 + free-on-complete) and the CL (`rob_cl.py:1315-1509`, `1622-1713`) use a `reclaimed`-gated scan and *explicitly reject* the `<= SQ` stop test (CL comment: it "can spuriously report done … ring wrap, which strands the squashed entries"). Two mutually exclusive algorithms sit in one section. | ROB spec §3.6.2 bottom block |
-| A3 | **Commit §3.10 FIP drain mandate contradicts ADR 0002 and the CL.** Spec: "A minimum reservation of `MaxDestRegs` ports per cycle is guaranteed for FIP drain when `fip_fifo[tid]` is non-empty." ADR 0002 decided strict priority with **no** reservation (CONTEXT.md says the imperative was "downgraded to advisory"), and the CL implements strict priority only (`commit_cl.py:2998-3065`). The spec text was never edited per ADR 0002's "Spec Changes Required". | Commit §3.10 vs ADR 0002 / `commit_cl.py:2998` |
-| A4 | **Commit §2.4 "model limitation" is stale.** Spec says "the current CL model retires one entry per cycle (`commitWidth` is structurally 1)". The N-wide batch commit (plan-set 2026-09-26 Rev 3, HD-1…HD-8) is implemented (`commit_cl.py:2450-2866`; ROB head-batch export `rob_cl.py:859-875`). The note is now false and misleading. | Commit §2.4, §7; CONTEXT Known Gap #5 |
-| A5 | **Commit §3.5 "clear canCommit on ROB head" is stale.** The CL deliberately removed the clear (`rob_clear_can_commit` unused in the live non-spec path; `commit_cl.py:2183-2189` "Fix 11": clearing prevents the WB re-assert and deadlocks). The spec pseudocode still mandates the clear. | Commit §3.5 vs `commit_cl.py:2183` |
-| A6 | **Commit §3.11 interrupt semantics diverge with no ADR.** Spec gate = `all_threads_rob_empty_guard` (ROB+IQ+LSQ+skid empty; deviation alternative offered) and the pseudocode never retires anything. CL gate = only `rob_retire_count==0 && !iew_has_stores && !committed_stores` on the selected thread (`commit_cl.py:1964-1970`) and the CL **retires the interrupted head** (`commit_cl.py:2029-2037`) — a mechanism absent from the spec. | Commit §3.11 |
-| A7 | **Commit §1.9 interrupt interface is a dead design.** Spec shows `int_controller_pending/get/clear` + `int_process` (FaultWidth objects). The impl redesigned this (plan-set 2026-08-25 G-A): `interrupt_in` carries a bare per-thread request bit and eligibility/cause-pick is computed core-side via `csr_read` (`commit_cl.py:506-537`, `3302-3353`). Spec not updated. | Commit §1.9 |
-| A8 | **Commit §3.4 step 2 (`updateMiscRegs` at commit) vs impl policy.** CL comment (`commit_cl.py:2775-2782`) states CSR writes happen at writeback, not commit ("NOT needed at commit time in the CL architecture"). The spec still makes commit-time MiscReg update a functional step; CONTEXT Known Gap #6 calls it merely "not implemented". Either way spec and code disagree on *ownership*. | Commit §3.4 |
-| A9 | **Trap-latency bookkeeping off-by-one vs §4.2's "authoritative" table.** Spec: cycle N+`trapLatency` sets `trapSquash`, N+`trapLatency`+1 drives the bus. CL: with `trapLatency>1` the countdown fires `trapSquash` at N+`trapLatency`+1 and the bus at N+`trapLatency`+2 (`commit_cl.py:981-989`); with the live default `trapLatency=1` (`params.py:296`) the fast path drives the bus at N+1. The spec never defines the decrement-boundary convention. | Commit §3.6/§4.2 |
+| # | Finding | Ruling applied | Spec change |
+|---|---------|----------------|-------------|
+| A1 | ROB §3.6.1 pseudocode contradicted its P7 amendment (head-start vs `ckpt_slot_index`) | ADR 0010 (defect B2) | §3.6.1 rewritten: start = `head_ptr`, stop = `alloc_no > SQ_pos`, B2 warning, skip-already-squashed |
+| A2 | ROB §3.6.2 Phase-3 pseudocode (`seqnum <= SQ` stop) contradicted the narrative/CL | Revisions 6i/6j + ADR 0046 | Old pseudocode retired; the free-on-complete algorithm (`in_range ∧ can_commit ∧ ¬reclaimed`, `reclaimed` bit, scan-based `free_done`) is now normative |
+| A3 | Commit §3.10 FIP `MaxDestRegs` reservation contradicted ADR 0002 | ADR 0002 (strict priority, no reservation) | §3.10 rewritten |
+| A4 | Commit §2.4 "commitWidth is structurally 1" stale | plan-set 2026-09-26 Rev 3 HD-1…HD-8 | §2.4 "Commit bandwidth" paragraph; §3.2 batch-mode note; §3.3 batch stop conditions; §3.4 batch actions (bulk rmap, batch-tail aggregates, HD-8 LSQ pops); §4.2 latency row |
+| A5 | Commit §3.5 `clear canCommit` stale (deadlock if applied) | Fix 11 (release path) | §3.5 pseudocode corrected + rationale |
+| A6 | Interrupt guard/head-retire diverged with no ruling | plan-set 2026-08-25 P-A + 2026-08-14 Decision 2 (take at ROB head; head retire is part of the ruled flow) | §3.11 rewritten to the ruled capture→take flow; gem5 empty-guard superseded. **Dest accounting stays OPEN** (see O-1) |
+| A7 | Commit §1.9 `int_controller_*` interface dead | plan-set 2026-08-25 G-A | §1.9 rewritten: `interrupt_in` + core-owned `csr_read`/`trap_write`; old rows struck |
+| A8 | Commit §3.4 step 2 commit-time MiscReg update vs impl | HD-6 / WB-G4 / ADR 0050 | §3.4 step 2 states the no-commit-time-CSR-write convention |
+| A9 | Trap-latency counting off vs §4.2 | m3 ruling (`trapCount = trapLatency`; bus at N+trapLatency+1) | §3.6 step 4 states the convention; §4.2 marks the CL cycle-accounting deviation **OPEN (O-5)** |
+| D-1 | Multi-commit batch algorithm absent from spec | HD-1…HD-8 | Now specified across §2.4/§3.2/§3.3/§3.4 (stop conditions, bulk RenameMap call, batch-tail aggregation, HD-8 LSQ call) |
+| D-3 | SRE-exhaustion `ack=False` un-spec'd | ADR 0034 §2 / ADR 0046 §3 | ROB §1.1 (3-condition ack) + §3.1 insert pseudocode |
+| D-4 | Interface/transport fields missing | P1/P7/P8, ADR 0034, HD-1 | ROB §1.2/§1.3/§1.5/§1.6/§1.7 (sre_id, rob_idx, alloc_no, `(slot, prev)` boundary transport, head-batch export, P7/P8 window exports) |
+| D-5 | Shared per-thread fault slot un-spec'd | ADR 0040 §4 M2 | ROB §2.2 note + §3.5 walk release + §3.2 retire release |
+| D-6 | Head-time trap dict generator, csr_read/trap_write, trap_pc etc. un-spec'd | plan-set 2026-08-24/25 (G-B…G-E), ADR 0040 | Commit §3.6 generator note; §1.9 ports; §2.1 state rows |
+| D-7 | Resolve-join / P7/P8 bc-bus extensions missing from §1.6 | ADR-0048 §5/§6 + 2026-09-29 amendment; P2/P7/P8 | Commit §1.6 rows added (`bc_bb_idx`, `bc_commit_bb_idx`, `bc_trap_squash`, `bc_resolve`, `(slot, prev)` pair, pos/tail_pos, window exports); ROB `rob_peek` port |
+| D-8 | `reclaimed` gate (6j), skip-squashed, `(slot, prev)` on ROBSquashReq, `bc_thread_exiting` transport | 6i/6j, ADR 0010 | ROB §1.6/§3.2/§3.5/§3.6.1 |
+| D-13 | rob_idx re-key of find/WB/nonSpecInstReady un-reflected | P1/P2 | ROB §3.3/§3.7, Commit §1.2/§1.6/§3.5 |
+| D-14 | `bc_squash_inst` payload shape | bpred arc / I6 | Commit §3.7 pseudocode (thin payload + `bb_idx` recovery) |
+| B4 | Spec said CAM where HW is direct-index | P1 identity property | ROB §3.3/§3.7 now state the direct-index contract |
 
-### 1.2 Clarity / self-containment (M/L)
+### OPEN (no ruling settles these — 2026-10-30)
 
-| # | Finding |
-|---|---------|
-| A10 (**M**) | **Not self-contained.** Load-bearing semantics live in cross-area records: the SRE cancel-test soundness argument ("zero margin, asserted") is deferred to ADR 0042; the squash emission contract to ADR 0043 §20 G-38/G-44/G-59/G-63; the resolve join to ADR-0048 §5/§6 + its 2026-09-29 amendment; SRE lifecycle to ADR 0034/0046. A reader with only the two block specs cannot verify §3.7 or the recovery walk. The specs should at least *summarize* the invariants they depend on. |
-| A11 (**M**) | **Historical layers baked into live text.** ROB §3.6.2 keeps the entire deleted ledger record (R1–R7 disposition table, ~50 lines) and Commit keeps struck/superseded rows with *nested* SUPERSEDED annotations (§1.6 `nc_head_auth`, §2.1 notes). Traceable, but a fresh implementer must mentally delete half of §3.6.2 and parts of §1.6. Recommend moving superseded material to the ADRs and leaving one-line tombstones. |
-| A12 (**L**) | **Stale code cross-refs.** Commit §3.2 cites `rob_cl.py:602, 1715` for the `squashed_only` guard (live: 998 / 2746); §1.2 cites `commit_rob_ifc.py:43, 237` (live: 44, 304). |
-| A13 (**L**) | **CONTEXT.md staleness** (feeds the same drift): "Commit throughput: 1 instruction per cycle"; Known Gaps #2 (interrupt "idle"), #5 (multi-commit), #8 (PC hardcoded +4 — now `pc+inst_size`) all contradicted by the code; "Commit Arbitration Policies" still lists `OldestReady` (deleted per ADR 0008); the squash-priority list still contains `tcSquash`. |
-| A14 (**L**) | Minor terminology drift: `noSquashFromTC` is "not a TC-squash suppressor" (spec §2.1) but the CL comment says "prevent TC squash during trap critical section" (`commit_cl.py:2285`); harmless since TC squash is out of scope, but it muddies the field's stated purpose. |
-
----
-
-## 2. Hardware friendliness
-
-| # | Severity | Finding |
-|---|----------|---------|
-| B1 | **M** | **`free_done` is a full-ROB combinational reduction on the recovery path.** Every walk cycle computes "no in-range ∧ ¬reclaimed entry anywhere" by scanning the whole live window (`rob_cl.py:1475-1509`, `1689-1713`), with per-entry `_alloc_no_of` (wrap-aware position derive) and `_in_sre_union` (up to `cfg_num_sres=4` position compares). In RTL that is `ROBSize × SREs` comparators + `ROBSize` modular subtracts in one cycle. The CL abandoned the cheap pointer-stop test because of ring-wrap spuriousness (see A2), but the spec never discusses the HW cost or offers alternatives (population counter of unreclaimed in-range entries, incremental walk with watermark, multi-cycle scan FSM). |
-| B2 | **M** | **Bulk RenameMap commit = 16-deep intra-call forwarding ripple in one cycle.** Spec §1.3 documents "entry `i`'s `old_phys` includes intra-call forwarding across entries `0..i-1`" over `N_commit = commitWidth × MaxDestRegs = 16` slots — a 16-step read-modify-write chain inside `up_commit`'s single combinational phase, then its outputs feed the FreeList frees in the same cycle. This is the deepest logic cone in the commit stage; nothing in §4 discusses balancing it (staged old_phys return, narrower `commitWidth`, or registering the free list). |
-| B3 | **M** | **Throughput caps are real but undocumented.** (a) The batch never spans a fetch-BB boundary (HD-4, `commit_cl.py:2543-2553`) so commit bandwidth ≤ BB length per cycle; (b) all head-time actions (fault trap, MCE, interrupt, non-spec release, squashed drain) serialize to one per cycle; (c) trap entry costs ≥2 cycles. These are sensible trade-offs but §4 gives no throughput model and §2.4's only "analysis" is the now-false 1-commit/cycle claim (A4). |
-| B4 | **L→M** | **CAM story is better than the spec says, but the spec says the wrong thing.** `rob_find`, WB-update matching and reclaim-stamp application are all keyed on `rob_idx` in the CL (P1) — and `rob_idx` **is** the slot index, so each is a direct-index decode in HW, not a CAM. But ROB §3.3/§3.7 still specify seqnum CAMs ("0-cycle CAM latency", "direct index computation or CAM lookup"), and the identity-key property (why wrap-recycled slots read NOT-FOUND) is nowhere in the spec. The wide structures that *do* cost are B1's scans and the per-thread head_ready/valid OR reductions (small). Fixing the spec to state the direct-index contract would let RTL avoid CAMs entirely. |
-| B5 | **OK** | Good HW instincts elsewhere: WB→commit = 1 cycle consciously chosen (ADR 0004); FIP is a small `2×SquashWidth×MaxDestRegs` ring + back-pressure (ADR 0002) instead of a `ROBSize×MaxDestRegs` buffer; `commit_stores`/`commit_loads` fire once per cycle with the batch tail's position (`commit_cl.py:2789-2818`); RR arbitration is O(MaxThreads); the seqnum-range compares were replaced by narrow `(gen, idx)` positions (P7/P8) with explicit half-range asserts (F1/F2). |
-| B6 | **L** | Logic-level note for RTL derivation: `up_commit` chains head read → batch stop classification → bulk rmap call → FL frees → bc bus in one CL cycle ("Combinational cascade within cycle", §4.1). At `commitWidth=8` a realistic RTL needs a pipeline stage between head export and the rmap/FL write; the spec asserts simultaneity without a staging contract. |
-
----
-
-## 3. Functional correctness
-
-| # | Severity | Finding |
-|---|----------|---------|
-| C1 | **H** | **Trap/interrupt head retire leaks destination physical registers (and can orphan a store SQ entry).** The faulting head (`commit_cl.py:2416-2435`), the MCE head (`2143-2151`) and the interrupted head (`2029-2037`) are retired with `count=1` and **no** RenameMap update and **no** FreeList push. The trap squash boundary excludes the head (`sq_seqnum = head_sn − 1`, `prev=True` ⇒ `boundary_pos = pos(head)`), so the Phase-3 free walk never reclaims its `newPhysReg` either. One Int/FP phys reg is lost per taken trap whose head has a destination (e.g. faulting loads in rv64mi `ma_*`) — free-list depletion on trap-heavy runs. Additionally, retiring an **un-executed** store at the interrupt-take leaves its SQ entry alive but never committed and never squashed. Neither behavior is spec'd (Commit §3.6 says only "Mark head completed … return false"). |
-| C2 | **H/M** | **ADR 0043 §20 G-49 trap-entry destination commit is not implemented.** Commit §3.6 carries the ruling (faulting dest commits its partial via the RenameMap arch update before the trap squash, so resume's `old_vd` reads it). The CL retires the faulting head with no `commit_set_req` at all (`commit_cl.py:2416-2435`). As spec'd, the vector-resume guarantee cannot hold. (C1's leak is the same root: the head's dest accounting is simply absent.) |
-| C3 | **M** | **SMT>1: only one `rob_squash` request is dispatched per cycle.** The squash dispatch loop `break`s after the first squash-active thread (`commit_cl.py:1730-1799`); `ROBSquashReq` is single-`tid`. Two threads squashing the same cycle ⇒ the second's request is silently dropped while its `bc_*` are still driven ⇒ its ROB never walks ⇒ permanent `ROBSquashing`. Masked by `MaxThreads=1` (`params.py:30`), like the unimplemented Dynamic-policy insert arbitration (CONTEXT item 1). The spec's per-thread interface tables imply per-thread squash capability; the single-request serialization is nowhere stated. |
-| C4 | **M/L** | **`up_rob` mirror-loop indentation bug** (`rob_cl.py:1882-1908`): the per-thread `_next_*` mirrors (`done_squashing`, `squash_it`, walk ptrs/in-progress, `ckpt_*`, `ckpt_gen`, `entries_changed`) are inside `for _cs in range(P.MaxCheckpoints)` and write `[_tid]` with the *leaked* loop variable (last thread), `MaxCheckpoints` times. Threads `0..N-2` never get their mirrors. Benign today (ROBCL is Pure Pending-Process — `up_rob_ff` mutates `_state_*` directly and reads none of these `_next_*`), but it violates the R17 mirror discipline and is a landmine for any Next-State refactor or SMT enablement. |
-| C5 | **L** | **`_pending_free_walk` tuple-shape drift** (`rob_cl.py:1757-1766`): the idle path writes 8 elements while every other path writes 9 (index 8 = `SQ_pos`); the early-out path (`1175-1176`) writes 5. `up_rob_ff` reads only `[0..2]` of the free walk today, so nothing breaks — fragile. |
-| C6 | **L** | **Batch debug arrays rebuilt per iteration** (`commit_cl.py:2580-2582`): `_rmap_seq/_rmap_pc` are re-allocated inside the batch loop, so only the last entry's seq/pc survive to the env-gated free prints (`2654-2655`). Diagnostic-only. |
-| C7 | **L** | **Preview/actual retire duplication.** `_rob_retire_method` computes `count_actual` combinationally on pre-update state; `up_rob_ff` step 7 re-runs the same loop after steps 1.5 (reclaim stamps) and 5 (WB updates). The two can diverge in-edge cases (e.g. a stamp applied at 1.5 lets the ff drain an entry the preview counted as blocked). Harmless for the squashed-only drain (no accounting) but two copies of a load-bearing loop is a maintenance hazard; and per A9 the multi-cycle trap path is lightly tested (`trapLatency=1` is the shipped default). |
-| C8 | **OK** | **SRE cancel test is exactly as spec'd** (`commit_cl.py:1325-1412`): `sre_id` mandatory (hard error, no seqnum fallback), single indexed 4:1 lookup, `state==SQUASHING ∧ req_pos > boundary_pos` reject, and the retired seqnum verdict kept as an always-on raising checker that `RuntimeError`s on disagreement. Matches Commit §3.7 and ADR 0042. |
-| C9 | **OK** | **Squashed-head bulk drain guard** (never consume a non-squashed entry; intra-`@update_ff` WB race called out) implemented in both the preview and the ff (`rob_cl.py:994-1011`, `2740-2757`) — matches §3.2 step 6. The `reclaimed` gate (6j) layered on top is correct (see D-8 for the spec gap). |
-| C10 | **OK** | **FIP conservation** asserted exactly at the two real discard sites (write-port cap `commit_cl.py:3017-3025`, drain cap `3041-3056`, push overflow `3104-3121`) and the ring is carried (never cleared) across superseding squashes — matches §3.10 M-C. |
-| C11 | **OK** | RR + inline backfill matches ADR 0008 (no age compare, no seqnum read; pointer advances past every examined Running thread; fallback keeps head-time actions alive). IEW-batch truncation via `iew_batch_stop_seqnum` prevents committing past a same-cycle squash boundary (`commit_cl.py:2483-2514`) — a real hazard, correctly handled (but spec-missing, D-1). |
+| # | Severity | Issue | Status |
+|---|----------|-------|--------|
+| **O-1** | **H** | **Trap/interrupt head destination-register accounting (old C1/C2).** The faulting/MCE/interrupted head retires with no RenameMap/FreeList effect; the trap boundary (`head − 1`) excludes the head, so its `newPhysReg` is neither committed nor reclaimed → one leaked phys reg per taken trap with a dest-bearing head; an un-executed store retired at interrupt-take orphans its SQ entry. G-49 rules the fault variant's fix (dest commits its partial via §3.4 step 1) but the CL does not implement it (O-2); the **interrupt** variant is unruled (reclaim-squash-like vs commit-per-G-49). Annotated OPEN in Commit §3.6/§3.11 | Needs grill ruling + CL fix |
+| **O-2** | **H** | **G-38 squash emission not implemented (old D-2/D-9).** `vsq_snap`/`lq_snap` entry fields + `rob_read_entry_*` + the emission are ruled LIVE (ADR 0043 §20 G-38, kept in both specs) but **absent from the entire CL** (zero matches in `pymtl3/o3/`) — the LSQ fan-out range contract cannot be satisfied through the current interfaces | CL implementation gap |
+| **O-3** | **H/M** | **G-49 trap-entry destination commit not implemented** — the faulting head retires without the ruled RenameMap partial-commit (Commit §3.6 marks it OPEN) | CL implementation gap |
+| **O-4** | **M** | **SMT>1 squash serialization (old C3):** only one `rob_squash` request dispatched per cycle; a second same-cycle thread squash is dropped → permanent `ROBSquashing`. Masked by `MaxThreads=1`. No ruling | Unruled; masked |
+| **O-5** | **M** | **Trap-latency cycle accounting (old A9):** the CL countdown boundary deviates from the ruled N+trapLatency / N+trapLatency+1 table (`trapLatency > 1` path is 1–2 cycles late; the shipped `trapLatency=1` fast path fires at N+1). Spec convention now fixed; CL needs alignment or a ratified amendment | CL alignment |
+| **O-6** | **M** | **Dead/unpopulated Commit signals (old D-10/11/12):** `bc_serialize_after_active` never asserted (live carrier: `bc_serialize_after_squash`); `bc_strictly_ordered_load` unpopulated; `canHandleInterrupts` hardcoded True; `avoidQuiesceLiveLock` logic absent; `syscallRetryLatency` unused; drain interface unwired; startup broadcast absent. Now annotated in the spec (§1.6/§3.4/§3.11/§3.12) | CL gaps (known) |
+| **O-7** | **M** | **HW cost of `free_done` (old B1):** the walk-completion test is a full live-window scan with per-entry `_alloc_no_of` + up-to-4 SRE compares every walk cycle (ROBSize×SREs comparators in one cycle). Spec defines the semantics but offers no cost-reduced alternative (counter / incremental watermark / multi-cycle scan) | Design guidance open |
+| **O-8** | **M** | **Bulk RenameMap forwarding chain (old B2):** one cycle carries up to `N_commit = 16` entries with intra-call forwarding `0..i-1` (a 16-deep ripple into the FreeList frees). Ruled as-is (HD-5), but no staging/level-balancing guidance for RTL | Design guidance open |
+| **O-9** | **L/M** | **Throughput caps undocumented as trade-offs (old B3):** one fetch-BB per batch (HD-4), head-time actions 1/cycle, trap entry ≥2 cycles. Spec now states the batch rules; an explicit throughput model is still absent | Doc open |
+| **O-10** | **L** | **Code hygiene (old C4–C7):** `up_rob` mirror-loop indentation leak (rob_cl.py:1882-1908, masked by MaxThreads=1); `_pending_free_walk` tuple-shape drift; per-iteration `_rmap_seq` reset (debug-only); duplicate retire preview/ff loops | CL cleanup |
+| **O-11** | **L** | **CONTEXT.md staleness (old A13):** "Commit throughput 1/cycle", Known Gaps #2/#5/#8, `OldestReady` in the policy list, `tcSquash` in the priority list | Doc cleanup (out of the two block specs) |
+| **O-12** | **L** | **Historical tombstones in live specs (old A11):** superseded ledger record (ROB §3.6.3) and struck §1.6 rows remain inline. Deliberately kept for traceability but they are reading hazards | Optional compaction |
 
 ---
 
-## 4. Spec ↔ CL match — missing function statements
+## 1. Spec quality — consistency, clarity, self-containment, coherence (re-assessed)
 
-### 4.1 Implemented in CL, missing from spec (spec must gain text)
+- **Internal consistency: FIXED.** The two self-contradicting pseudocode blocks (A1/A2) are gone; §3.6.1/§3.6.2 now describe exactly the mechanism the CL implements (head-start replay; SRE-union + R5 + free-on-complete + `reclaimed` + scan `free_done`). The FIP reservation contradiction (A3) and the `clear canCommit`/`commitWidth=1` staleness (A4/A5) are gone. Remaining contradictions: none known.
+- **Clarity: improved.** Batch semantics have one authoritative home (§3.2 batch note + §3.3 stop table + §3.4 actions); the interrupt flow is a single ruled sequence (§3.11); the trap path gains the head-time generator note (§3.6). The `rob_retire_ack` vs `count_actual` and the `(slot, prev)` boundary transport are now stated at the interfaces.
+- **Self-containment: improved, not complete.** Ruling digests are now inline (HD-1…HD-8, P-A/G-A…G-E, G-38/G-49 effects, m3 convention), so the block specs no longer *require* the plan-sets to follow the logic. They still *cite* ADR 0042/0043/0048 for soundness proofs — acceptable practice, but a reader cannot verify §3.7's zero-margin argument without ADR 0042 (unchanged, low).
+- **Coherence:** OPEN-O-12 (tombstones) is the only readability complaint left.
 
-| # | Severity | What |
-|---|----------|------|
-| D-1 | **H** | **The entire multi-normal-commit batch algorithm.** ROB N-wide head export (`head_batch_insts/valid`, `rob_cl.py:859-875`), batch walk with stop conditions HD-1…HD-8 (squashed / faulted / MCE / un-executed / ¬can_commit / no-BB-span / SerializeAfter-as-tail / IEW-squash truncation — `commit_cl.py:2450-2627`), one bulk `cmt_map_set_req` per cycle, batch-tail aggregation of `bc_done_seqnum`/PC/`committedStores`/`commit_stores`/`commit_loads`, the "every commit carries a `bb_idx`" precondition. None of this is in Commit §3.2/§3.4 or ROB §1.7. This is the single biggest spec hole. |
-| D-2 | **H** | **`vsq_snap`/`lq_snap` + `rob_read_entry_*` are spec'd but NOT implemented.** Commit §1.2/§1.6/§2.1/§3.7 and ROB §1.6/§1.7/§2.2 make the G-38 squash-range emission (boundary entry's dispatch-time VSQ/LQ frontiers, `≥`/`>` selection via `ic_include_squash_inst`) load-bearing for the LSQ fan-out. Grep of `pymtl3/o3/`: zero occurrences of `vsq_snap`, `lq_snap`, `rob_read_entry`. Either the specs describe a mechanism the CL lacks (and the LSQ contract is unimplementable through the current interfaces), or the emission was routed elsewhere — nothing in the Commit/ROB CL says so. **Needs design clarification (grill).** |
-| D-3 | **M** | **SRE-exhaustion insert stall** (`ack=False` when no IDLE SRE — `rob_cl.py:722-748`, ADR 0034). ROB §1.1 states only "de-asserted if the slot is not requested or the ROB is full". |
-| D-4 | **M** | **Response/transport fields absent from ROB §1.2/§1.5/§1.7:** insert resp `sre_id`, `rob_idx`, `rob_alloc_no`; head resp `alloc_ptr/gen/alloc_count/max_entries/last_retired_alloc_no`, `done_squashing_per_thread`, `head_batch_*`; ckpt save req `rob_idx`/`alloc_no`/`ckpt_id`; ckpt restore req `rob_idx`/`rob_idx_prev`/`restore_ckpt_id` (ADR 0010 `(slot, prev)` boundary transport). Also the restore-time recompute of `ckpt_slot_index` (`rob_cl.py:2213-2257`) vs §2.1's "Set at checkpoint save time". |
-| D-5 | **M** | **Shared per-thread fault slot (ADR 0040 §4 Mechanism 2)** — `_state_fault_info` (`rob_cl.py:384-434`, release at retire/squash `2463-2475`/`2763-2778`, head-read substitution `3039-3045`) changes `rob_head_inst.fault` semantics (head's fault = the oldest non-squashed faulted entry's when matched) and implements "younger fault never overwrites older". ROB §2/§3 know only a per-entry `fault` field. |
-| D-6 | **M** | **Commit-side machinery with no spec text:** head-time trap dict generator `_build_head_trap_dict` (mcause/mepc/mtval/mtval2/mtinst, mstatus MPP/MPIE/MIE RMW, medeleg/mideleg delegation, vectored mtvec/stvec `_redirect`) and `_compute_eligible_interrupt` (mip&mie&delegation gating, cause priority); ports `csr_read`, `trap_write`, `nonSpecInstReady`, `commit_stores`, `commit_loads`, `violation_ack`, `rob_peek`, `rob_sre_query`; state `trap_pc`, `cmt_simple_bb_idx`, `trap_retire_sent`, `rr_ptr`/`selected_thread`. Commit §3.6 says only "`cpu_trap(tid, fault)` to update ISA state" and §2.1 has no `trap_pc` row. |
-| D-7 | **M/L** | **Resolve-join / stale-drop (ADR-0048 §5/§6 + amendment):** §3.7.1 narrates the classification, but the `rob_peek` port (ROB §1.6/§1.7 absent), the `bc_resolve` output slot, `bc_bb_idx`/`bc_commit_bb_idx`, `bc_trap_squash`, `bc_rename_squash_rob_idx/instr_rob_idx/boundary_prev/pos/tail_pos`, `bc_rob_alloc_count/max_entries/alloc_ptr/gen/last_retired` (P7/P8 window exports) are all missing from Commit §1.6's bus tables. |
-| D-8 | **L/M** | Smaller un-spec'd mechanisms: the `reclaimed` gate on the squashed-only drain (6j, `rob_cl.py:1006-1011`); Phase-2 skip of already-squashed entries (`rob_cl.py:1341-1349`); `bc_thread_exiting` riding `ROBSquashReq` instead of the standalone ROB §1.6 input row; `rob_squash_rob_idx`/`boundary_prev` on `ROBSquashReq` (spec §1.6 lists only `rob_squash_seqnum`); perf counters (`perf_loads/lr/stores/sc`, `perf_squashes`). |
+## 2. Hardware friendliness (re-assessed)
 
-### 4.2 Spec'd but not implemented / stale in CL direction
+- **CAM minimization: GOOD now.** The specs state the direct-index property (`rob_idx` = slot ⇒ WB/find/peek/reclaim are decodes, not CAMs) (B4 resolved). The genuinely wide structures remain O-7 (`free_done` reduction) and, at the commit stage, O-8 (16-deep rmap forwarding).
+- **Logic-level balance: OPEN (O-7/O-8).** `up_commit`'s head-read → batch-stop → bulk-rmap → FL-free chain and the ROB's window-scan `free_done` are the two deepest cones; both are documented semantics without staging contracts. CommitWidth is configurable (G-57) which is the natural throttle.
+- **Throughput/latency: ruled and documented.** Full-width batch (HD-1), one LSQ call per cycle (HD-8), single bulk rmap call (user ruling 2026-09-28), 1-cycle WB→commit (ADR 0004), small FIP + back-pressure (ADR 0002). The remaining caps (one BB/batch; head-time actions 1/cycle; trap ≥ 2 cycles) are inherent to the ruled design — O-9 only asks for an explicit throughput statement.
 
-| # | Severity | What |
-|---|----------|------|
-| D-9 | **H** | The G-38 emission (D-2 above) — spec's biggest "implemented" claim with no code. |
-| D-10 | **M** | `bc_serialize_after_active` — spec §3.2 step 5 says assert it; CL never drives it (`_next_bc_serialize_after_active` stays False; the live signal is the undocumented `bc_serialize_after_squash` level). CONTEXT Known Gap #10 records this, but the spec still reads as functional. |
-| D-11 | **M** | `bc_strictly_ordered_load[MaxThreads]` (spec §1.6) — not populated anywhere in the CL (CONTEXT Known Gap #26). `bc_strictly_ordered` is driven, the load-replay payload is not. |
-| D-12 | **M** | §3.4 step 7 `canHandleInterrupts = !isDelayedCommit()` — CL hardcodes `True` (`commit_cl.py:2773`). Step 8 `advancePC` — CL uses `pc + inst_size` (better than the old +4, still not a spec'd `advancePC`). `avoidQuiesceLiveLock` logic (§3.4 step 9 bullet 3) — state exists, never set, no logic (and it's not even in CONTEXT's gap list). `syscallRetryLatency` (§3.6) — single `trapLatency` only. Drain (§3.12) — `cpu_drain_req/resume` interface absent (CONTEXT #3). `startupStage()` broadcast (§8) — CL relies on per-cycle safe defaults instead (`bc_used_rob=0` vs spec's startup `=1`). |
-| D-13 | **L** | Lookup keys: ROB §3.3/§3.7 specify seqnum-keyed WB-update matching and find; CL matches `(tid, rob_idx)` (P1). Commit §1.6 `bc_non_spec_seqnum` says "IQ uses it to look up `nonSpecInsts[seqnum]"`; CL puts `rob_idx` in the field (`commit_cl.py:2220-2236`, accessor note at 3897). Spec text needs the P1/P2 re-key. |
-| D-14 | **L** | `bc_squash_inst` payload: spec §3.7 " `= rob_find_inst(tid, squashed_inst)` — set for every IEW squash" (a full `SquashInfoWidth` instruction); CL builds a thin `{seqnum, tid}` object and calls `rob_find` only for the bb_idx recovery on mispredict/violation paths (`commit_cl.py:1481-1484`). Payload shape differs. |
+## 3. Functional correctness (re-assessed)
 
----
+- **GOOD (unchanged):** SRE cancel test + raising checker (matches §3.7 exactly); squashed-only drain guards (incl. 6j); FIP conservation asserts at the true discard sites; RR+inline backfill; P7/P8 position keys with F1/F2 asserts; batch truncation at a same-cycle IEW-squash boundary (double-alloc hazard correctly handled); fault-slot oldest-fault immunity (now spec'd, ROB §2.2).
+- **OPEN — register accounting at trap/interrupt head retire (O-1, was C1/C2):** the one real resource-leak class left. Fault variant: implement G-49 (O-3). Interrupt variant: needs a ruling (recommended: treat the retired interrupted head as squash-like — free its `newPhysReg` via FIP; committing it per G-49 would publish a never-executed dest to the handler).
+- **OPEN — SMT>1 (O-4, was C3)** and **trap-latency cycle accounting (O-5)**.
+- **OPEN — hygiene (O-10, was C4–C7):** latent, all masked at `MaxThreads=1` / env-gated.
 
-## 5. What is in good shape (for balance)
+## 4. Spec ↔ CL match (re-assessed)
 
-- **SRE cancel test** (Commit §3.7 ↔ `commit_cl.py:1325-1412`) — spec and code agree precisely, including the hard error on missing `sre_id` and the raising seqnum checker. The soundness argument is at least *cited* (ADR 0042).
-- **Position-key migration (P7/P8/ADR 0010)** is coherently implemented across ROB (alloc counter, `_alloc_no_of`, boundary `(slot, prev)` derive, F1/F2 asserts) and Commit (`_p7_boundary_pos`, bc window exports), with the B2 defect documented in-code at the exact site.
-- **FIP lifecycle** (small ring, strict priority, carry-across-squash, conservation asserts at the true discard sites) — matches §3.10's M-C revision and ADR 0002 (modulo A3's stale reservation sentence).
-- **Squashed-head bulk drain** with the non-squashed-entry guard and the 6j `reclaimed` gate.
-- **RR + inline backfill** arbitration per ADR 0008.
-- **Empty-ROB fast path, walk abort/re-init, `cmt_fip_full` back-pressure** all present and consistent with ROB §3.6.
+- **Spec-side gaps: CLOSED.** Everything the CL implements is now spec'd: the batch algorithm, SRE assignment/exhaustion, P1/P7/P8 transports and window exports, the shared fault slot, the head-time trap dict generator + delegation, the core-owned interrupt flow, `rob_peek`/resolve-join carriers, `reclaimed`/6j, `(slot, prev)` boundaries, perf fields, `trap_pc`/`cmt_simple_bb_idx` state. The find/WB/nonSpec keys are re-keyed to `rob_idx` in text as in code.
+- **CL-side gaps (spec'd, not implemented):** O-2 (G-38 emission — the biggest), O-3 (G-49 dest commit), O-6 (dead/unpopulated signals), plus O-5's cycle accounting. Each is now marked OPEN at the exact spec site, so the specs are truthful about the divergence instead of silently disagreeing.
+- **Verdict:** the spec set is now a safe source of truth *about the design*; the residual mismatches are one-sided (CL lags the ruled spec) and enumerated.
 
 ---
 
-## 6. Recommended actions (priority order)
+## 5. Recommended next actions (priority order)
 
-1. **Grill (design):** D-2 — is the G-38 `vsq_snap`/`lq_snap` emission still required (implement the ROB fields + `rob_read_entry_*` + Commit emission), or was it superseded outside these specs? Until answered, the Commit/ROB ↔ LSQ squash contract is unimplementable as written. Also C1/C2 — define the trap/interrupt head's register accounting (free the `newPhysReg` in the trap squash range, or commit the partial per G-49) and re-derive the interrupt-take guard (A6).
-2. **Spec rewrite of §3.6.1/§3.6.2 pseudocode** to match the surviving narrative (head-start Phase 2; SRE-union + R5 + `reclaimed`-gated free-on-complete with the scan-based `free_done`) — A1/A2 are re-introduce-B2/stranding traps for the next implementer.
-3. **Spec update for multi-commit** (D-1): add the batch algorithm to Commit §3.2/§3.4 and the head-batch export to ROB §1.7; delete the §2.4 "commitWidth is structurally 1" note (A4) and fix CONTEXT Known Gap #5.
-4. **Edit pass for ADR-0002/0008 alignment:** FIP reservation sentence (A3), `clear canCommit` (A5), §1.9 interrupt interface (A7), §3.4 CSR ownership (A8), trap-latency convention (A9).
-5. **Interface-table refresh** (D-4, D-7, D-13, D-14): add the P1/P7/P8/ADR-0034/0048 transport fields to ROB §1.2/§1.5/§1.6/§1.7 and Commit §1.6; add the fault slot (D-5) to ROB §2/§3.
-6. **Code hygiene:** fix the `up_rob` mirror-loop indentation (C4), the `_pending_free_walk` tuple shapes (C5), the per-iteration `_rmap_seq` reset (C6); consider unifying the retire preview/ff loops (C7).
-7. **HW notes for RTL derivation:** document the `free_done` reduction cost and options (B1), the bulk-rmap forwarding chain (B2), the one-BB-per-batch commit cap (B3), and state the `rob_idx`-is-slot direct-index contract to eliminate CAMs from the spec (B4).
+1. **Grill O-1** (interrupt-head dest accounting) — the only unruled design question; recommended mechanism: squash-like reclaim of the retired head's `newPhysReg` (interrupt), G-49 commit (fault).
+2. **Implement O-2 (G-38 emission)** — `vsq_snap`/`lq_snap` entry fields, `rob_read_entry_*`, Commit emission alongside `ic_squash_rob_idx`; then re-verify the LSQ fan-out contract.
+3. **Implement O-3 (G-49)** together with O-1's fault side; add a trap-with-dest regression (free-list conservation assert should catch recurrence).
+4. **Align O-5** (trap-latency cycle accounting) with a cycle-exact test at `trapLatency` ∈ {1, 2, 4}.
+5. **O-4/O-6:** either implement (SMT squash dispatch; `bc_strictly_ordered_load`; `canHandleInterrupts`) or strike the signals from the spec — do not leave them silently dead.
+6. **O-7/O-8/O-9:** record RTL-derivation guidance (incremental `free_done` or a reclaimed counter; staged old_phys return; throughput statement) as a short "RTL notes" subsection.
+7. **O-10/O-11/O-12:** code hygiene pass + CONTEXT.md refresh + optional tombstone compaction.
 
-*End of review.*
+*End of review (updated 2026-10-30).*
