@@ -94,6 +94,7 @@ class O3CoreBareMetalTbCL(Component):
         cfg_initial_pc=0,
         cfg_l2_enable=False,
         cfg_predict_latency=2,
+        cfg_cpred_l2_type="gshare",
     ):
         s._cfg_exit_addr = exit_addr
         s._cfg_max_threads = max_threads
@@ -110,6 +111,7 @@ class O3CoreBareMetalTbCL(Component):
             cfg_initial_pc=cfg_initial_pc,
             cfg_l2_enable=cfg_l2_enable,
             cfg_predict_latency=cfg_predict_latency,
+            cfg_cpred_l2_type=cfg_cpred_l2_type,
         )  # cl_check: allow=R30
         # Batch 5: DTLB response port width (multi-port DTLBProbeCL)
         s._cfg_dtlb_ports = s.core.iew.lsq.dtlb_probe.cfg_DTLBPorts
@@ -514,7 +516,7 @@ class O3CoreBareMetalTbCL(Component):
             # Process loads AFTER stores — reads see same-cycle store writes.
             held = []
             for req in s._dcache_load_pending:
-                pa = s._norm_addr(req.phys_addr)
+                pa = s._norm_addr(req.paddr)
                 data = s.mem_read(pa, size=req.size)
                 if os.environ.get("BGE_DEBUG"):
                     print(
@@ -527,6 +529,7 @@ class O3CoreBareMetalTbCL(Component):
                     is_frag1=req.is_frag1,
                     data=data,
                     fault=0,
+                    cflow_hint=req.cflow_hint,
                 )
                 # VALIDATION-FIX (fp-ldst) / Batch 6: the LQ's dcache_resp
                 # is a FIFO channel gated by rdy() (occupancy vs

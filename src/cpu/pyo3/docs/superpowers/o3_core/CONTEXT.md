@@ -207,6 +207,19 @@ of the bytes" (D13 deleted that, and an entry that can never be filled then coul
 entry by name and pop that" (the name is a report, not the mechanism), "the look-ahead pops nothing" (both
 stages' fills pop)
 
+**Pending-inclusive fullness**:
+The FTQ's `isFull`/`numFreeEntries` answer includes the insert requests buffered for the current pass, so the cycle
+whose insert reaches capacity latches `FTQFull` in that cycle. A buffered pop is **not** subtracted: the storage
+manager applies `push_back` before `pop_front`, so a pop cannot make room for a same-pass insert; its slot appears
+after it applies. _See_: ADR 0056, **FTQ full**. _Avoid_: "count committed entries only" (that is the C-01 bug),
+"a pending pop is free capacity" (the SM cannot use it until the next pass).
+
+**Squash source precedence**:
+A commit-origin squash supersedes an un-issued decode-origin squash, because the committing instruction is
+architecturally older and its anchor frees a superset. Same-origin events keep oldest-wins. A commit arriving
+after the decode already issued this cycle is **held**, not dropped, and issues next cycle. _See_: ADR 0056,
+**Squash**. _Avoid_: "oldest arrival wins across origins", "drop the younger commit" (the held case retries it).
+
 **Head view** _(retired by ADR 0052 D13, ruling 1, 2026-10-18)_:
 The copy of the queue's current fetch target that Fetch used to assemble against — not the queue's own head, and
 not a read of it. Retired because of what it was: a name the queue could no longer honour. The queue hands its

@@ -4858,14 +4858,20 @@ class TestEndToEndIntegration:
         )
         # Re-issue uses EXISTING PA (no DTLB re-trigger)
         re_req = pa_req_calls[1]
-        assert re_req.phys_addr == PA, (
+        assert re_req.paddr == PA, (
             f"Re-issued dcache_load_pa_req should use existing PA={PA:#x} "
-            f"(got {re_req.phys_addr:#x})"
+            f"(got {re_req.paddr:#x})"
         )
 
         # D-Cache response completes the load
         dut.dcache_load_resp(
-            LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xCAFE, fault=0)
+            LoadDCacheResp(
+                idx=lq_idx,
+                is_frag1=False,
+                data=0xCAFE,
+                fault=0,
+                cflow_hint=re_req.cflow_hint,
+            )
         )
         dut.sim_tick()  # dcache_resp processed → completed=True
 
@@ -4898,7 +4904,13 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # set_phys_addr buffered
         dut.sim_tick()  # up_once_load_translated → dcache_load_pa_req
         dut.dcache_load_resp(
-            LoadDCacheResp(idx=lq1, is_frag1=False, data=0xBEEF, fault=0)
+            LoadDCacheResp(
+                idx=lq1,
+                is_frag1=False,
+                data=0xBEEF,
+                fault=0,
+                cflow_hint=pa_req_calls[0].cflow_hint,
+            )
         )
         dut.sim_tick()  # dcache_resp pushed to FIFO
         dut.sim_tick()  # FIFO drained → completed=True, set_reservation fires
@@ -5273,9 +5285,9 @@ class TestEndToEndIntegration:
             f"TSO force-squash should re-issue BOTH loads "
             f"(got {len(pa_req_calls)} reqs: {pa_req_calls})"
         )
-        # dcache_load_pa_req signature: LoadToDCacheReq(phys_addr, size, idx, is_frag1)
+        # dcache_load_pa_req signature: LoadToDCacheReq(paddr, size, idx, is_frag1)
         reissue_pas = sorted(
-            [pa_req_calls[0].phys_addr, pa_req_calls[1].phys_addr]
+            [pa_req_calls[0].paddr, pa_req_calls[1].paddr]
         )
         assert reissue_pas == [PA_A, PA_B], (
             f"Both PAs should be re-issued with existing addrs "
@@ -5351,9 +5363,9 @@ class TestEndToEndIntegration:
             f"Split load should issue 2 D-Cache requests "
             f"(got {len(pa_req_calls)}): {pa_req_calls}"
         )
-        # dcache_load_pa_req signature: LoadToDCacheReq(phys_addr, size, idx, is_frag1)
+        # dcache_load_pa_req signature: LoadToDCacheReq(paddr, size, idx, is_frag1)
         req_pas = sorted(
-            [pa_req_calls[0].phys_addr, pa_req_calls[1].phys_addr]
+            [pa_req_calls[0].paddr, pa_req_calls[1].paddr]
         )
         assert req_pas == [FRAG0_PA, FRAG1_PA], (
             f"D-Cache request PAs should be [{FRAG0_PA}, {FRAG1_PA}] "
@@ -5372,13 +5384,23 @@ class TestEndToEndIntegration:
         EXPECTED_MERGED = FRAG0_DATA | (FRAG1_DATA << (FRAG0_SIZE * 8))
         dut.dcache_load_resp(
             LoadDCacheResp(
-                idx=lq_idx, is_frag1=False, data=FRAG0_DATA, fault=0
+                idx=lq_idx,
+                is_frag1=False,
+                data=FRAG0_DATA,
+                fault=0,
+                cflow_hint=pa_req_calls[0].cflow_hint,
             )
         )
         dut.sim_tick()  # frag0 resp pushed to FIFO
         dut.sim_tick()  # frag0 resp drained → frag0_received=True
         dut.dcache_load_resp(
-            LoadDCacheResp(idx=lq_idx, is_frag1=True, data=FRAG1_DATA, fault=0)
+            LoadDCacheResp(
+                idx=lq_idx,
+                is_frag1=True,
+                data=FRAG1_DATA,
+                fault=0,
+                cflow_hint=pa_req_calls[1].cflow_hint,
+            )
         )
         dut.sim_tick()  # frag1 resp pushed to FIFO
         dut.sim_tick()  # frag1 resp drained → merge → completed=True
@@ -5581,12 +5603,18 @@ class TestEndToEndIntegration:
             f"(got {len(pa_req_calls)})"
         )
         assert (
-            pa_req_calls[0].phys_addr == PA
-        ), f"dcache_load_pa_req PA mismatch: got {pa_req_calls[0].phys_addr}"
+            pa_req_calls[0].paddr == PA
+        ), f"dcache_load_pa_req PA mismatch: got {pa_req_calls[0].paddr}"
 
         # Complete the load via dcache_resp
         dut.dcache_load_resp(
-            LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xCAFE, fault=0)
+            LoadDCacheResp(
+                idx=lq_idx,
+                is_frag1=False,
+                data=0xCAFE,
+                fault=0,
+                cflow_hint=pa_req_calls[0].cflow_hint,
+            )
         )
         dut.sim_tick()
         dut.sim_tick()
@@ -5670,9 +5698,9 @@ class TestEndToEndIntegration:
             f"Load should go to D-Cache (split store non-forwardable) — "
             f"dcache_load_pa_req should fire (got {len(pa_req_calls)})"
         )
-        assert pa_req_calls[0].phys_addr == LOAD_PA, (
+        assert pa_req_calls[0].paddr == LOAD_PA, (
             f"dcache_load_pa_req PA should be {LOAD_PA} "
-            f"(got {pa_req_calls[0].phys_addr})"
+            f"(got {pa_req_calls[0].paddr})"
         )
 
     # ==================================================================

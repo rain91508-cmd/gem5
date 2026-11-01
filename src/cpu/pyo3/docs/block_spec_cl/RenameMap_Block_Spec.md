@@ -127,19 +127,15 @@ These signals mirror `renamemap_checkpoint_ifc.py`. Checkpoint-based squash reco
 | `rmap_ckpt_restore_done` | 1 | RenameMap → Rename | Registered | Restore complete (one-cycle pulse) |
 | `rmap_ckpt_restore_done_id` | `ceil(log2(NumCheckpoints))` | RenameMap → Rename | Registered | Slot ID that was restored |
 | `rmap_ckpt_overflow` | 1 | RenameMap → Rename | Registered | One-cycle pulse when a checkpoint save overwrites the oldest occupied slot |
-| `rmap_ckpt_seqnum[NumCheckpoints]` | `SeqNumWidth × NumCheckpoints` | RenameMap → Rename | Combinational | Per-slot sequence number; for CAM drive and verification |
-| `rmap_ckpt_tid[NumCheckpoints]` | `ThreadIdWidth × NumCheckpoints` | RenameMap → Rename | Combinational | Per-slot thread ID; for CAM drive and verification |
-| `rmap_ckpt_valid[NumCheckpoints]` | `NumCheckpoints` | RenameMap → Rename | Combinational | Per-slot valid bit; for CAM drive and verification |
+| `rmap_ckpt_seqnum[NumCheckpoints]` | `SeqNumWidth × NumCheckpoints` | RenameMap → Rename | Combinational | Per-slot sequence number — **diagnostic payload only** (ADR 0009: the functional tag is `(rob_idx, 2-bit gen)`; nothing restore/ranking/invalidation-related reads the seqnum) |
+| `rmap_ckpt_tid[NumCheckpoints]` | `ThreadIdWidth × NumCheckpoints` | RenameMap → Rename | Combinational | Per-slot thread ID; SMT CAM filter (essential) |
+| `rmap_ckpt_valid[NumCheckpoints]` | `NumCheckpoints` | RenameMap → Rename | Combinational | Per-slot valid bit |
 
 ### 2.4 Frontend → Rename: Branch Confidence
 
 > **Note:** This signal is on the **Rename interface**, NOT the RenameMap interface. RenameMap does NOT directly consume it. It is documented here for cross-reference because §4.8's checkpoint save trigger logic consumes it at the Rename stage.
 
-> **Update (ADR o3_control 0005 review 2026-07-05, 2026-07-23):** The per-thread `fe_branch_confidence_high[MaxThreads]` signal in the table below is stale. Per Rename_Block_Spec.md §1.10 (review 2026-07-05), the per-thread signal was replaced by a per-instruction field `dr_inst_branch_confidence_high` carried in the `decode_to_rename` bundle, because the per-thread signal was ambiguous when a bundle contained multiple conditional branches. The checkpoint-save decision (skip when high-confidence) is now made per-branch.
-
-| Signal | Width | Direction | Timing | Description |
-|--------|-------|-----------|--------|-------------|
-| `fe_branch_confidence_high[MaxThreads]` | `MaxThreads` | Frontend → Rename | Combinational | Per-thread 1-bit branch-confidence hint. Asserted when the current bundle's conditional branch is high-confidence (skip checkpoint save). Rename consumes this; RenameMap does NOT directly consume it. |
+> **Update (ADR o3_control 0005 review 2026-07-05, 2026-07-23):** the per-thread `fe_branch_confidence_high[MaxThreads]` signal is superseded by the per-instruction field `dr_inst_branch_confidence_high` carried in the `decode_to_rename` bundle (per-thread was ambiguous with multiple conditional branches per bundle). The checkpoint-save decision (skip when high-confidence) is made per-branch at Rename; RenameMap does not consume either signal. The stale table is removed — see Rename_Block_Spec.md §1.10.
 
 ---
 
@@ -337,18 +333,16 @@ When Commit initiates a squash at sequence number `SQ`, RenameMap is restored us
 
 **Primary path — Checkpoint-based forward replay (per ADR 0005, MANDATORY for ALL ROB sizes):**
 
-**Phase 1 — Checkpoint restore (1 cycle, atomic with FreeList):**
+**Phase 1 — Checkpoint restore (1 cycle; RenameMap only — FreeList checkpoints removed per ADR 0006; FreeList state is reconstructed by Phase 3 `addReg`):**
 
-> **Update (ADR o3_control 0006, 2026-07-23):** FreeList no longer has checkpoints. ADR 0003's atomicity applies to RenameMap ONLY. The "atomic with FreeList" header text and "Restore FreeList state (head/tail/count) atomically" in step 2 below are superseded — Phase 1 restores RenameMap only; FreeList state is reconstructed by Phase 3 `addReg` (see FreeList_Block_Spec.md §3.2 which says "Removed per ADR 0006").
-
-1. CAM lookup (P8 D7 / #80): the functional key is the per-slot tag `(rob_idx, 2-bit gen)`; select the valid slot of the tid with the minimum extended distance `ext(m) = ((cur_gen − tag.gen) mod 4) × M + (A − tag.rob_idx)` subject to `ext(m) ≥ ext(B)`, where `B` is the squash boundary's ROB position (a boundary before slot 0 is clamped to 0 and selects the boot checkpoint) and `M` is the per-thread ROB partition. **The seqnum is diagnostic only.** The pool is sized to the tag window (`NumCheckpoints × SquashCheckpointInterval < 4 × M`, asserted at construction), every restore re-arms interval coverage, and a CAM miss asserts (construction/protocol error).
-2. Restore `spec_map` from `ckpt_map[slot]`. Restore FreeList state (head/tail/count) atomically.
+1. CAM lookup (P8 D7 / #80): the functional key is the per-slot tag `(rob_idx, 2-bit gen)`; select the valid slot of the tid with the minimum extended distance `ext(m) = ((cur_gen − tag.gen) mod 4) × M + (A − tag.rob_idx)` subject to `ext(m) ≥ ext(B)`, where `B` is the squash boundary's ROB position (a boundary before slot 0 is clamped to 0 and selects the boot checkpoint) and `M` is the per-thread ROB partition. **The seqnum is diagnostic only.** The pool is sized to the tag window (`NumCheckpoints × SquashCheckpointInterval < 4 × M`, asserted at construction), every restore re-arms interval coverage, and a CAM miss asserts (construction/protocol error). **Ownership (P8 D7):** the CAM is inside `checkpoint_restore`; Rename supplies `rmap_ckpt_restore_id` as a hint only and consumes the returned slot.
+2. Restore `spec_map` from `ckpt_map[slot]`.
 3. Invalidate bypass write buffer.
 4. Invalidate younger checkpoints: for all valid slots `m` of the tid with `ext(m) < ext(restored)`, set `ckpt_valid[m] = 0` (strictly younger by extended distance; LIFO for nested mispredict recovery). The seqnum is not used.
 5. Record the restored tag for Phase 2; the restored seqnum is diagnostic payload only.
 
 **Phase 2 — Forward replay of surviving entries (OLDEST → YOUNGEST):**
-1. Walk ROB entries `e` where `ckpt_seqNum < e.seqNum <= SQ`, in program order (oldest → youngest).
+1. Walk ROB entries `e` whose **alloc position** is in `(ckpt_alloc_no, boundary_pos]` (P7 — position key; the `ckpt_seqNum < e.seqNum <= SQ` spelling is diagnostic), in program order (oldest → youngest).
 2. For each surviving entry, for each destination where `allocated_new == 1`: `setEntry(arch, newPhysReg)` to spec_map.
 3. Direction matters: oldest → youngest ensures the youngest surviving rename wins per arch register.
 4. Squashed instructions (`seqNum > SQ`) are SKIPPED in Phase 2.
@@ -464,9 +458,9 @@ Commit reads ROB head
 Commit broadcasts squash at SQ
             │
             ▼
-    Phase 1: Checkpoint restore (1 cycle, atomic with FreeList)
-            │   CAM lookup (ckpt_tid == tid, ckpt_seqNum <= SQ)
-            │   restore spec_map + FreeList; invalidate bypass + younger ckpts
+    Phase 1: Checkpoint restore (1 cycle, RenameMap only)
+            │   CAM lookup (P8 D7 tag: (rob_idx, gen) extended distance; seqnum diagnostic)
+            │   restore spec_map; invalidate bypass + younger ckpts
             │
             ▼
     Phase 2 (OLDEST→YOUNGEST, surviving)  +  Phase 3 (any dir, squashed)  [SIMULTANEOUS]
@@ -513,9 +507,9 @@ Commit broadcasts squash at SQ
 2. **Commit/squash mutual exclusion:** `rmap_set_*` (squash) and `cmt_map_*` (commit) cannot be active in the same cycle. **Implementation note (CONTEXT.md item 25):** in the current PyMTL3 CL model this mutual exclusion is not enforced at the interface — both `rmap_set_*` and `cmt_map_*` can be called in the same cycle without error. The CL model relies on the caller (Commit/Rename) to honor the exclusion. The RTL implementation should add an assertion or arbiter.
 3. **Same-cycle read-after-write:** A `lookup()` for an architectural register renamed or committed in the same cycle must observe the new mapping via the bypass path.
 4. **Architectural map shadowing:** The architectural map must only be written when `cmt_map_is_commit` is asserted.
-5. **Checkpoint atomicity:** A checkpoint must capture a consistent snapshot of the speculative map and FreeList state, including same-cycle renames via the bypass buffer.
+5. **Checkpoint atomicity:** A checkpoint must capture a consistent snapshot of the speculative map (RenameMap only — FreeList checkpoints removed per ADR 0006), including same-cycle renames via the bypass buffer.
 6. **Reset ordering:** FreeList initialization must complete before the RenameMap consumes initial architectural mappings.
-7. **Checkpoint invalidation after restore:** After restoring checkpoint N, all slots `m` with `ckpt_valid[m] == 1 AND ckpt_tid[m] == tid AND ckpt_seqNum[m] > N.ckpt_seqNum` must be invalidated (`ckpt_valid[m] = 0`).
+7. **Checkpoint invalidation after restore:** After restoring checkpoint N, all valid slots `m` of the tid with `ext(m) < ext(N)` (strictly younger by extended distance) must be invalidated (`ckpt_valid[m] = 0`). The seqnum is not a key (ADR 0009).
 8. **Forward-replay direction:** Phase 2 walks OLDEST → YOUNGEST to ensure the youngest surviving rename wins per arch register. Phase 3 direction is irrelevant (each entry is independent).
 
 > **Update (ADR o3_control 0006, 2026-07-23):** FreeList no longer has checkpoints. ADR 0003's atomicity applies to RenameMap ONLY. The "speculative map and FreeList state" claim in Constraint 5 above is superseded — a checkpoint now captures a consistent snapshot of the speculative map ONLY; FreeList state is reconstructed by Phase 3 `addReg` (see FreeList_Block_Spec.md §3.2 which says "Removed per ADR 0006").

@@ -767,7 +767,7 @@ class TestADR0019Ports:
         dut.sim_tick()  # fsm -> translated
         dut.sim_tick()  # continuation fires dcache_load_pa_req
         assert len(fired) == 1
-        assert fired[0].phys_addr == 0x1000
+        assert fired[0].paddr == 0x1000
         assert fired[0].size == 4
         # seqnum no longer carried in LoadToDCacheReq
 
@@ -911,7 +911,7 @@ class TestSnoopReExec:
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()  # snoop ReExec fires
         assert len(fired) == 1
-        assert fired[0].phys_addr == 0x1000  # existing phys_addr
+        assert fired[0].paddr == 0x1000  # existing phys_addr
         assert fired[0].size == 4
         # seqnum no longer carried in LoadToDCacheReq
         assert dut.state_lq[0]["possible_load_violation"] is True
@@ -941,7 +941,7 @@ class TestSnoopReExec:
         dut.sim_tick()  # snoop ReExec
         # ReExec fired dcache_load_pa_req with the EXISTING PA
         assert len(fired) == 1
-        assert fired[0].phys_addr == 0x1000  # unchanged phys_addr
+        assert fired[0].paddr == 0x1000  # unchanged phys_addr
         # NO DTLB re-trigger: phys_addr unchanged, eff_addr_valid still True
         assert dut.state_lq[0]["phys_addr"] == 0x1000
         assert dut.state_lq[0]["eff_addr_valid"] is True

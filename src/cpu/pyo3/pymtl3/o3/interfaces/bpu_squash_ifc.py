@@ -27,13 +27,25 @@ from .types import (
 class BPUSquashReq:
     """BPU squash request (merged corrective/simple + history squash).
 
-    bb_idx semantics:
+    bb_idx semantics (the squash's FLUSH POINT — never the live
+    in-flight row; BAC validates it in `_anchor_or_fail` before the
+    request reaches this port, and an absent, negative, or unreachable
+    value FAILS the run):
       - type=1 (corrective): bb_idx = mispredicted branch's bb_idx.
         BPU does squash_to(bb_idx) on all sub-predictor SRAMs, which
         restores state to the mispredicted branch's checkpoint (subsuming
         the bulk history squash), then corrects the entry at bb_idx.
-      - type=0 (simple): bb_idx = ftq_anchor_idx (oldest FTQ anchor).
-        BPU does squash_to(bb_idx) to restore to pre-FTQ state.
+      - type=0 (simple/bulk): bb_idx = the row of the FT that contains
+        the correcting branch / resume PC. Commit origin: the `bc_bb_idx`
+        latch, latch-only. Decode origin: the stamped `dec_bpu_bb_idx`
+        when it names a live row, else the FTQ entry covering the branch
+        PC via `ftq_bb_idx_covering`, else FAIL. BPU does
+        squash_to(bb_idx), freeing rows strictly younger than the anchor
+        (the anchor's own row survives).
+        NEVER `BPU.cur_bb_idx` (the list tail), NEVER an FTQ head/oldest
+        row (`ftq_anchor_idx` / `get_oldest_bpu_anchor` — that anchor role
+        is retired and has no BAC caller), and NEVER `bc_commit_bb_idx`
+        (the commit walk signal, not a squash anchor).
     NOTE: the former `type=2` (placeholder) squash is DELETED — only
     `type=0` (simple/bulk) and `type=1` (corrective) exist
     (`bpred_unit_v2_cl.py` SQUASH_TYPE_BULK/SQUASH_TYPE_CORRECTIVE).  A
@@ -44,7 +56,8 @@ class BPUSquashReq:
     bpu_squash_valid: bool = False  # squash valid
     bpu_squash_type: int = 0  # 0=simple/bulk, 1=corrective (type=2 deleted)
     bpu_squash_bb_idx: int = (
-        0  # For type=0: oldest FTQ anchor. For type=1: mispredicted branch bb_idx
+        0  # For type=0: flush-point row (commit latch, or decode stamp else
+        # covering row). For type=1: mispredicted branch bb_idx
     )
     bpu_squash_tid: int = 0  # thread ID
     bpu_squash_pc: int = (

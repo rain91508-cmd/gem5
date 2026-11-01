@@ -35,6 +35,10 @@ from .interfaces.fetch_icache_ifc import (
     FetchToICacheReq,
     ICacheToFetchResp,
 )
+from .interfaces.icache_flush_ifc import (
+    FLUSH_INVALIDATE_ALL,
+    ICacheFlushReq,
+)
 
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
@@ -306,6 +310,16 @@ class FetchCL(Component):
         # carries `pt_icache_req_blocked=True` so no requester allocates.
         s._pending_caller_icache_req = None
         s._pending_caller_icache_req_valid = False
+        # Q12 (plan-set 2026-10-31; ICache_Block_Spec §3.8/§5.6): the fence.i
+        # flush raise.  Buffered when a backward-bus beat carries
+        # CommitInfo.icacheFlush (the fence.i squash's one-beat event),
+        # dispatched on `icache_flush` as ONE FLUSH_INVALIDATE_ALL request.
+        # Fire-and-forget: no ack-wait, no stall, and a squash must NOT
+        # clear it — it is the squash's own payload.  Same hold discipline
+        # as #129: cleared only by the send (or reset), so a refused port
+        # delays the raise instead of losing it.
+        s._pending_caller_icache_flush = None
+        s._pending_caller_icache_flush_valid = False
         s._next_caller_fetch_to_decode_req = None
         s._next_caller_fetch_to_decode_valid = False
 
@@ -455,6 +469,13 @@ class FetchCL(Component):
         s.fetch_to_decode = CallerIfcCL(Type=FetchToDecodeReq)
         # Fetch -> I-Cache (Fetch Block Spec Section 3.3.17)
         s.icache_req = CallerIfcCL(Type=FetchToICacheReq)
+        # Fetch -> I-Cache flush (ICache_Block_Spec Section 3.8, plan-set Q12).
+        # Raised once per fence.i squash (CommitInfo.icacheFlush) so the
+        # I-Cache invalidates all lines before the front end refetches
+        # through it (§5.6).  The composed core aliases this to
+        # `core.icache_flush`; an unconnected port (the bare-metal
+        # testbench) is a guarded no-op — the raise costs zero cycles there.
+        s.icache_flush = CallerIfcCL(Type=ICacheFlushReq)
         # Fetch -> BAC resteer: DELETED by ADR-0052 D16's ownership transfer.  A
         # control miss is Decode's Case 1 alone; the whole leg (`pt_bac_resteer_req_*`
         # on the per-thread response, this caller, the unpack in
@@ -498,6 +519,8 @@ class FetchCL(Component):
         def _do_icache_req_send(req):
             s.icache_req(req)
 
+        def _do_icache_flush_send(req):
+            s.icache_flush(req)
 
         def _do_fetch_to_decode_send(req):
             s.fetch_to_decode(req)
@@ -521,6 +544,7 @@ class FetchCL(Component):
             return StallFlags(decode=decode_val)
 
         s._do_icache_req_send = _do_icache_req_send
+        s._do_icache_flush_send = _do_icache_flush_send
         s._do_fetch_to_decode_send = _do_fetch_to_decode_send
         s._do_ftq_pop_head = _do_ftq_pop_head
         s._do_ftq_peek_advance = _do_ftq_peek_advance
@@ -621,6 +645,22 @@ class FetchCL(Component):
                     # #129: the squash voided this thread's ledger; a request held
                     # for it must go too (a request for another thread stays).
                     s._clear_held_icache_req(tid)
+
+                # Q12 (ICache_Block_Spec §3.8/§5.6): the fence.i flush raise.
+                # One beat per fence.i squash carries CommitInfo.icacheFlush;
+                # forward it as a single FLUSH_INVALIDATE_ALL request toward
+                # the I-Cache.  Keyed on the flag, NOT on ci.squash, so
+                # repeated squash signals for the same fence cannot re-raise
+                # it.  Guarded: an unconnected `icache_flush` port (the
+                # bare-metal testbench) makes the raise a silent no-op.
+                if ci.icacheFlush and not s._pending_caller_icache_flush_valid:
+                    if s.icache_flush.rdy.method is not None:
+                        s._pending_caller_icache_flush = ICacheFlushReq(  # cl_check: allow=R32  ICacheFlushReq is an external @dataclass msg constructor (ICache_Block_Spec §3.8)
+                            flush_req_valid=True,
+                            flush_req_type=FLUSH_INVALIDATE_ALL,
+                            flush_req_tid=tid,
+                        )
+                        s._pending_caller_icache_flush_valid = True
             # GAP-02: Decode squash (Priority 4)
             # Spec reference: Fetch Block Spec Section 2.11 Priority 4:
             #   "dec_squash_valid (if not already squashing)".
@@ -741,6 +781,15 @@ class FetchCL(Component):
                 s._pending_caller_icache_req_valid = False
                 s._pending_caller_icache_req = None
 
+            # Q12: dispatch the buffered I-Cache flush request (ICache_Block_Spec
+            # Section 3.8).  Fire-and-forget: cleared by the send alone — a
+            # refused request is re-presented next cycle (the #129 hold
+            # discipline) and nothing anywhere waits for flush_ack.
+            if s._pending_caller_icache_flush_valid and s.icache_flush.rdy():
+                s._do_icache_flush_send(s._pending_caller_icache_flush)
+                s._pending_caller_icache_flush_valid = False
+                s._pending_caller_icache_flush = None
+
             if (
                 s._next_caller_fetch_to_decode_valid
                 and s.fetch_to_decode.rdy()
@@ -773,7 +822,8 @@ class FetchCL(Component):
                     s._pending_ftq_peek_reset[tid] = False
 
             # Dispatch FTQ pop_head requests (Fetch Block Spec Section 3.2)
-            # Pop FTQ head entry after consuming its fetch target range
+            # Dispatch the pair pop raised by a stage fill (D13 ruling 3);
+            # the pop is no longer raised at consumption.
             for tid in range(s._cfg_max_threads):
                 if s._pending_ftq_pop_req[tid] and s.ftq_pop_head.rdy():
                     s._do_ftq_pop_head(
@@ -1515,6 +1565,10 @@ class FetchCL(Component):
                 # the Step 7 send are the others).
                 s._pending_caller_icache_req_valid = False
                 s._pending_caller_icache_req = None
+                # Q12: same hold discipline for the I-cache flush request
+                # (reset and the Step 7 send are its only clear sites).
+                s._pending_caller_icache_flush_valid = False
+                s._pending_caller_icache_flush = None
                 s._next_caller_fetch_to_decode_valid = False
                 s._next_caller_fetch_to_decode_req = None
 

@@ -780,7 +780,7 @@ class LQCoreCL(Component):
         )  # @export  (tid, seqnum, pc, rob_idx, sre_id)
         s.dcache_load_pa_req = (
             CallerIfcCL()
-        )  # @export  LoadToDCacheReq(phys_addr, size, idx, is_frag1)
+        )  # @export  LoadToDCacheReq(paddr, size, data, bank_map, idx, is_frag1, memory_type, cflow_hint)
         # ADR 0033 §9 Q13 + §10: fu_real_complete — fires (cluster_id,
         # iq_local_id) at every LDA completion site owned by LQCoreCL:
         #   - D-Cache response (non-split, split frag0 merge, split frag1 merge)
@@ -2182,18 +2182,20 @@ class LQCoreCL(Component):
                         sp = sn_entry["split"]
                         s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                             LoadToDCacheReq(
-                                phys_addr=sp["frag0_paddr"],
+                                paddr=sp["frag0_paddr"],
                                 size=sp["frag0_size"],
                                 idx=sn_idx,
                                 is_frag1=False,
+                                cflow_hint=sn_idx,
                             )
                         )
                         s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                             LoadToDCacheReq(
-                                phys_addr=sp["frag1_paddr"],
+                                paddr=sp["frag1_paddr"],
                                 size=sp["frag1_size"],
                                 idx=sn_idx,
                                 is_frag1=True,
+                                cflow_hint=sn_idx,
                             )
                         )
                         sn_entry["frag0_received"] = False
@@ -2203,10 +2205,11 @@ class LQCoreCL(Component):
                     else:
                         s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                             LoadToDCacheReq(
-                                phys_addr=sn_entry["phys_addr"],
+                                paddr=sn_entry["phys_addr"],
                                 size=sn_entry["size"],
                                 idx=sn_idx,
                                 is_frag1=False,
+                                cflow_hint=sn_idx,
                             )
                         )
                         sn_entry["fsm"] = "waiting_resp"
@@ -2824,18 +2827,20 @@ class LQCoreCL(Component):
                     frag1_sz = split_info["frag1_size"]
                     s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                         LoadToDCacheReq(
-                            phys_addr=frag0_pa,
+                            paddr=frag0_pa,
                             size=frag0_sz,
                             idx=idx,
                             is_frag1=False,
+                            cflow_hint=idx,
                         )
                     )
                     s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                         LoadToDCacheReq(
-                            phys_addr=frag1_pa,
+                            paddr=frag1_pa,
                             size=frag1_sz,
                             idx=idx,
                             is_frag1=True,
+                            cflow_hint=idx,
                         )
                     )
                     _dc_left -= 2
@@ -2982,10 +2987,11 @@ class LQCoreCL(Component):
                     s.pending_dc_fired += 1
                     s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                         LoadToDCacheReq(
-                            phys_addr=phys_addr,
+                            paddr=phys_addr,
                             size=size,
                             idx=idx,
                             is_frag1=False,
+                            cflow_hint=idx,
                         )
                     )
                     entry["fsm"] = "waiting_resp"

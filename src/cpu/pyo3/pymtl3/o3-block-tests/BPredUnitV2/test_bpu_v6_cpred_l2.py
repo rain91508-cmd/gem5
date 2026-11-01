@@ -282,28 +282,68 @@ def census(dut, *names):
 
 
 class TestCpredL2TypeSelection:
+
     def test_default_is_gshare(self):
         b = build()
         assert b.cfg_cpred_l2_type == "gshare"
 
-    def test_age_that_raises_and_never_falls_back(self):
-        """T6 point 1: `TAGE` must RAISE "implemented in phase 2B".  A silent
-        fallback to a larger gshare table would make a run read TAGE numbers off
-        a table that is not TAGE, and no census could tell."""
+    def test_tage_is_selected_with_the_four_stage_transport(self):
+        """TAGE is a real L2 selection now: it requires the armed transport and
+        `predict_latency = 4`, and the BPU instantiates `TageV2CL`, not a
+        larger gshare table."""
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+        from o3.tage_v2_cl import TageV2CL
+
+        dut = BPredUnitV2CL(
+            cfg_l2_enable=True,
+            cfg_cpred_l2_type="TAGE",
+            cfg_predict_latency=4,
+        )
+        dut.apply(DefaultPassGroup())
+        assert isinstance(dut.cpred_l2, TageV2CL)
+        assert hasattr(dut, "cpred_l2_window_at")
+        assert hasattr(dut, "cpred_l2_window_result")
+        assert hasattr(dut, "cpred_l2_train_req")
+        assert hasattr(dut, "cpred_l2_counter_at")
+
+    def test_tage_requires_the_transport_armed(self):
         from o3.bpred_unit_v2_cl import BPredUnitV2CL
 
-        with pytest.raises(ValueError, match="implemented in phase 2B"):
-            dut = BPredUnitV2CL(cfg_cpred_l2_type="TAGE")
+        with pytest.raises(ValueError, match="L2Enable"):
+            dut = BPredUnitV2CL(
+                cfg_l2_enable=False,
+                cfg_cpred_l2_type="TAGE",
+                cfg_predict_latency=4,
+            )
             dut.apply(DefaultPassGroup())
 
-    def test_tage_raises_even_with_the_transport_dark(self):
-        """The knob is validated unconditionally, like `cfg_cpred_type`: a guard
-        that only fires when something else is enabled is a guard no composed
-        run has ever exercised."""
+    def test_tage_requires_latency_four(self):
         from o3.bpred_unit_v2_cl import BPredUnitV2CL
 
-        with pytest.raises(ValueError, match="implemented in phase 2B"):
-            dut = BPredUnitV2CL(cfg_l2_enable=False, cfg_cpred_l2_type="TAGE")
+        with pytest.raises(ValueError, match="predict_latency = 4"):
+            dut = BPredUnitV2CL(
+                cfg_l2_enable=True,
+                cfg_cpred_l2_type="TAGE",
+                cfg_predict_latency=2,
+            )
+            dut.apply(DefaultPassGroup())
+
+    def test_tage_refuses_multiple_threads_until_its_path_is_per_thread(self):
+        """The TAGE's `front`/`lookahead` path registers and its retry/squash
+        command slots are thread state (§7.1), but phase 2B builds one copy.
+        A two-thread configuration would interleave two FT streams through one
+        path with nothing to detect it, so it is refused rather than silently
+        mispredicting; TAGE-6c.3 owns the per-thread split.
+        """
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+
+        with pytest.raises(ValueError, match="single-thread"):
+            dut = BPredUnitV2CL(
+                cfg_l2_enable=True,
+                cfg_cpred_l2_type="TAGE",
+                cfg_predict_latency=4,
+                cfg_num_threads=2,
+            )
             dut.apply(DefaultPassGroup())
 
     def test_an_unknown_type_raises_naming_the_legal_set(self):

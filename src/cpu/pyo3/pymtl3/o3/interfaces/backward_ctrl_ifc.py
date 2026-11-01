@@ -32,6 +32,15 @@ class CommitInfo:
     interruptPending: bool = False
     clearInterrupt: bool = False
     trapPending: bool = False
+    # Q12 (plan-set 2026-10-31; ICache_Block_Spec §3.8/§5.6): the fence.i
+    # flush raise.  Set by Commit for exactly one beat when the fence.i
+    # (serialize-after) squash fires — the squashAfter Phase-2 redirect —
+    # and consumed by Fetch, which forwards one FLUSH_INVALIDATE_ALL
+    # request on `icache_flush`.  Fire-and-forget: no ack, no stall.
+    # Replaces the ADR-0052 D10 deleted store-gated raise: a retiring
+    # store sets nothing here (D10 Ruling 2 — the store-gated driver is
+    # over-specification and must not return).
+    icacheFlush: bool = False
     # ADR-0048 §1.7: the branch RESOLVE event — one per resolved branch, correct
     # included, and the ONLY predictor-training trigger in v2.  Born in Commit
     # (which joins the ROB by direct rob_idx index), consumed by BAC's resolve
@@ -54,6 +63,7 @@ class CommitInfo:
             "interruptPending": bool(self.interruptPending),
             "clearInterrupt": bool(self.clearInterrupt),
             "trapPending": bool(self.trapPending),
+            "icacheFlush": bool(self.icacheFlush),
             "resolve": (
                 self.resolve.to_dict() if self.resolve is not None else None
             ),
@@ -74,6 +84,7 @@ class CommitInfo:
             interruptPending=d.get("interruptPending", False),
             clearInterrupt=d.get("clearInterrupt", False),
             trapPending=d.get("trapPending", False),
+            icacheFlush=d.get("icacheFlush", False),
             resolve=(
                 BranchResolve.from_dict(rv) if rv is not None else None
             ),

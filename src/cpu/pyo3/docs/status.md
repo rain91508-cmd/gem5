@@ -6,6 +6,202 @@
 
 ***
 
+Last updated: 2026-10-31 (**Read-only L1D + private PL2 specs & CL impl LANDED (dcache_pl2_cl round).**
+Specs `docs/block_spec_cl/L1DCache_Block_Spec.md` (818 ln) + `PL2_Block_Spec.md` (777 ln) encode the
+grilled decisions: write-through never-dirty L1D (update-on-hit, allocate only via pushed refill),
+PL2 owns ALL D-side miss tracking (16 MSHRs, coalescing, per-waiter `cflow_hint` echo) and pushes
+post-fill/post-merge lines; write-back PL2 (512 KiB/8-way/PLRU) with the dual-trigger cbo reaction
+table (store-channel `cbo_type` + future CacheCtrl `cache_ctrl_cmd`), NC/IO one-shot uncached
+(never enters L1D), VIPT no-alias construct check (`num_sets × 64B ≤ 4 KiB`, I2). Upstream shape =
+the LSQv2 §3.1 census, recorded in **ADR 0044**
+(`docs/superpowers/o3_execute/adr/0044-adopt-lsqv2-31-dcache-request-census.md`): `lsq_dcache_ifc.py`
+gained `paddr` rename + `bank_map`/`memory_type`/`cflow_hint` (probes carry `memory_type`);
+**v1 tie-offs landed** (`memory_type=0`, `bank_map=[]`, `cflow_hint=idx`; `cflow_hint` echo in TB/test
+responders) across `lq_core_cl.py`, TB, and 5 test suites. Plan:
+`docs/superpowers/dcache_pl2_cl/2026-10-31-dcache-pl2-cl.md`. **Gates:** `o3/l1dcache_cl.py` (1239 ln)
+L1DCache suite **48 passed**; `o3/pl2_cache_cl.py` (1895 ln) PL2 suite **46 passed**; both
+`cl_checker` **0 errors** (16/24 R32 ctor warnings; 76 documented R23/R24 bounded-staging waivers on
+PL2, fetch_cl-style); tie-in canaries IEW 110 / LQCore 127 / LSQParent 261 / LSQv2 6 / SQStore 119 /
+Testbench 134 + 1 pre-existing xfail. **Open follow-ups (spec §10 of both blocks):** non-empty
+`bank_map` vector beats (L1D banked routing), TB wiring L1D→PL2→memory (replaces TB D-responder),
+CacheCtrl implementation (release/cbo fan-out + LSQ `release` producer), Sbuffer + fence
+buffer-empty gate, PL2 ifetch serving (paired icache round), legacy `pl2_cache.py` importer migration
+(`gem5_bridge.py`/`pyo3_cpu_cl.py`/`o3_core_cl.py`), early-store-completion optimization, PMA as the
+`memory_type` producer. No Diverge-from-Spec entries.
+***
+Also landed 2026-10-31 (**ICache VIPT effort ruled — plan-set written, no code yet.** Goal: a
+new TB integrating the real I-cache (the existing bare-metal TB is untouched and stays default),
+with the cache reworked VIVT → VIPT and aligned to the current `fetch_icache_ifc` field set.
+Grill ruled 13 decisions (plan-set
+[`2026-10-31-plan-set-icache-vipt.md`](superpowers/plans/2026-10-31-plan-set-icache-vipt.md)):
+parallel TLB+set lookup (hit latency 2 kept), per-`txn_id` translate req/resp with out-of-order
+late responses and the Sv39 walker hidden inside a new `ITLBCL` (16-entry FA+LRU, PTE reads via
+TB memory callback), park+re-lookup on TLB miss, elaboration-enforced
+`NumSets × CacheLineWidth ≤ 4 KB`, MSHR coalescing keyed physical-line+equal-width, slim tag
+`{ptag,valid}` (perm from fresh translation, dirty dropped), flush keeps 3 types with VA types
+translated via ITLB, Commit drives `FLUSH_INVALIDATE_ALL` on the fence.i squash (serves #55's
+wiring later), spec restated in place + new `ICacheV2CL` (old `ICacheCL` kept until gate),
+gates = full 204 `-p-` + fence_i + ziccid vs Spike gold traces with fresh cycle rows and
+byte-identical old-TB default rows. SMT stays `MaxThreads = 1` scope per G7. **Progress:**
+spec restated in place (VIPT, `spec_law_scan` clean) and **`ITLBCL` landed** — `o3/itlb_cl.py` +
+`o3/interfaces/itlb_ifc.py` + `o3-block-tests/ITLB/` (16-entry FA true-LRU, serialized Sv39
+walker via injected `mem_read`, TB-identical PTE parsing minus the X check, out-of-order
+txn-matched responses; ITLB 12/12, ICache 63/63, FrontEnd 21 on canonical; staged). **`ICacheV2CL`
+landed too** — `o3/icache_v2_cl.py` + `o3-block-tests/ICacheV2/` (19 pins + 1 flush-context pin;
+VIPT lookup with fresh set-read on every resolution, TWB park+re-lookup, paddr-line+width MSHR
+coalescing, `{ptag,valid}` tags, geometry refusal at construct, 3-type flush with ITLB
+translation, reserved flush `txn_id` = all-ones noted in spec §3.8) and `ICacheFlushReq` gained
+the 10 defaulted VM-context fields the spec §1.7 table already mandated. Spec §2.4/§3.8/§3.9
+clarified (accepted-request retry — a request is never lost after accept; backpressure applies
+only pre-accept). Gates: ICacheV2 20, ICache 63, ITLB 12, FrontEnd 21 on canonical; staged;
+`spec_law_scan` clean. **Commit flush driver landed:** the D10-deleted driver chain is restored in
+its deleted shape but **re-keyed** (user-ruled Q14 = serialize-after family, matching #55's
+BTB-flush trigger): `CommitInfo.icacheFlush` + serializer, commit's `_next_bc_icache_flush` raised
+at the squashAfter Phase-2 fire (fence.i / sfence.vma / CSR squashes; NOT trap/IEW squashes or
+stores — pinned), O3Control bus write, Fetch `icache_flush` caller with the #129 hold discipline
+(fire-and-forget, zero cycles in the old TB), Frontend/O3Core aliases. Gates: Commit 78, Fetch 272,
+FrontEnd 21, ICache 63, ICacheV2 20, ITLB 12, O3Control 45, Testbench 134+1xf on canonical;
+staged. **TB class landed — the icache VIPT effort is complete.** Three late grill rulings:
+**Q14** flush-raise key = serialize-after family (fence.i/sfence.vma/CSR squashes, #55's trigger;
+fence.i-only would need the deferred ROB bit); **Q15 no Ziccid claim** — ziccid.S line 38 is
+deliberately fence-less (the "Ziccid eventuality property"), and per the user base RISC-V stale
+fetch without fence.i is CORRECT, so ziccid is xfail(NOTRUN) on the new TB (still green on the old
+live-memory TB); **Q16** sfence.vma ITLB invalidation IS architectural — flush type 0 now covers
+"all cache lines AND all ITLB entries", `ITLBCL` gained an all-entries `itlb_invalidate` port
+(in-flight walks complete, fills land fresh — pinned), the new TB fans the type-0 flush to both
+cache and ITLB. `O3CoreCachehierTbCL(O3CoreBareMetalTbCL)` (renamed 2026-11-01 from
+`O3CoreIcacheTbCL`/`o3_core_icache_tb_cl.py` — cache-hierarchy TB, dcache support follow-on) +
+`PYO3_TB=cachehier` dispatch in the worker/
+runner (default path untouched; `tb=` header tag only on the non-default TB). New-TB gates: rv64ui-p-
+54/54 (rows byte-match recorded baseline), extended `-p-` coverage 149/149 incl.
+`rv64si-p-icache-alias` (Q16 pin), commit streams identical to the old TB; old-TB six rows +
+dark subset byte-identical. ICacheV2 also gained two same-pass MSHR fixes found only at TB
+integration (coalesce-into-freeing waiter, free-before-alloc stack corruption). Suites canonical:
+ICacheV2 20 / ITLB 14 / ICache 63 / FrontEnd 21 / Commit 78 / Fetch 272 / O3Control 45 /
+Testbench 135+1xf. Residuals: golds regenerated with `--isa=rv64gc_Smrnmi` (pre-existing rv64gc
+golds trap on `csrwi mnstatus`; backups in `spike-traces/.rv64gc-prev/`, both TBs affected
+identically); `release_accounting_mismatch=1` measure-only counter on icache-alias; old `ICacheCL`
+deletion now unblocked per Q11 (its 63 tests + v2 re-homing).
+***
+Previous focus — 2026-10-29 (**TAGE-6c.2b LANDED — the BPU accept/result transport runs.**
+The TAGE accept is buffered at `predict_ft` and issued from the BPU's `up_process` **after**
+`_do_finalize`, where the due window's stage-3 result has just been released; the TAGE
+`U(up_process)` runs after the BPU's (`U(up_process) < U(cpred_l2.up_process)` for every L2
+engine), which is load-bearing and was measured failing without it (the accept slipped one
+cycle and the latency-4 result missed its finalize, `window_result()` None inside
+`_vet_l2_members`). Finalize consumes exactly one `window_result()` per window — including
+the L2-miss abstention and branch-less windows — and pushes the FT's final resident keys via
+`finalize_path`; §3.9 retry calls `retry_path`; the TAGE train is skipped until 6c.3 supplies
+the checkpoint reader. **Squash/retry kill:** the BPU ring and the TAGE pipeline shadow each
+other, so a squash or retry now flushes the TAGE stages (`flush_pipeline`) at all three sites —
+BAC's in-tick void, the between-tick void applied by `up_commit` (which cannot call a child
+port, so it publishes `_state_tage_flush_owed` for `up_process` to pay), and `_do_retry`;
+`window_at.rdy()` treats a pending flush as a free pipeline so the post-kill accept in the same
+pass survives. A retry additionally drops the younger window BAC generated before the retry was
+known (`_pending_tage_req[tid] = None`); without it the TAGE held a result for a window the ring
+had killed. The kill pins are a two-window squash witness (A finalizes, B is stranded, C must
+read its own seeded path image) and a shape-retry witness with a same-pass younger accept; each
+was falsified by disabling its rule. A
+squash's *path* restore and the 576-bit checkpoint payload remain 6c.3. **Single-thread
+boundary:** the TAGE path/retry state is one copy, so TAGE + `cfg_num_threads != 1` is refused
+until 6c.3 makes it per-thread. Gates: TAGE **109 passed + 1 xfail** (the due-gate pin stays
+xfail until the composed 6c.4 order), BPredUnitV2 **681 passed + 2 xfailed**, `cl_checker
+--fv-strict` TAGE clean (9 waivers) and BPU **39 errors / 3 warnings / 27 waivers** = the
+canonical verdict (R20 on the new pending accept slot and R24 on an `append` were fixed in
+place; R33 waived for the one construct-level string decode). **6c.3a landed the same day:**
+the L1 checkpoint entry stays `(valid, ghr)` at allocation and the TAGE's finalize completes
+it as `(valid, ghr, map)` — the pre-window raw `P` from `checkpoint_image()` (read before the
+front advances), its `H_i` (asserted equal to the consumed result's carried image), the
+accept-time GHR, and the stage-3 terminal map; a continuing window does not rewrite the row's
+entry, and `chkpt_ghr_at` reads the same ghr for every engine. New `chkpt_write` on the L1
+owner engines, `cpred_chkpt_write`/`cpred_l2_checkpoint_image` on the BPU, and
+`_vet_l2_members` now returns the consumed `window_result`. Two pins in
+`test_tage_v2_ckpt_transport.py`; BPU **683 passed + 2 xfailed**, checker clean at baseline.
+**6c.3b landed:** the TAGE `train_req` is the spec shape
+`{key, taken, ckpt_idx, d6_sat}` — it reads the row's map through the injected
+`cfg_chkpt_reader` (the L1's `chkpt_payload_at`), trains at the map's `H_i` (I1), derives
+its own `predicted_taken`, and recomputes provider/alternate (S16). The BPU passes the row's
+D6 bit as `d6_sat`: the L1 leg filters as before, while the TAGE withholds only the provider
+counter and still runs useful/allocations/base; the pair-skew census is gshare-only. A
+bank-buffer refusal is **held** and re-offered before the next resolve (D5), with a second
+refusal while held the should-never-fire `cpred_l2_train_skid_full`. Pins: the component
+checkpoint-image train, the BPU resolve-at-checkpoint-image (falsified by disabling the TAGE
+leg), and the hold/re-offer (falsified by disabling the hold). BPU **686 passed + 2
+xfailed**, checker at baseline. **6c.3c landed:** a type-1 squash reads the anchor row's map,
+collects its resident keys below Z in program order, and calls the TAGE's `squash_path`;
+the ff restores raw `P` + the leading keys + Z, the path analogue of `g'`. A type-0 bulk
+squash has no Z and keeps the pipeline flush with an accuracy-only path staleness (recorded
+as an open spec question if §6's "a squash's path repair" is meant to include type 0).
+Pin: `test_a_corrective_restores_the_tage_path_from_the_anchor_map` (two-member window,
+Z = the interior; the path becomes `push(0, z_key)`, not the post-finalize pair), falsified
+by disabling the call. BPU **687 passed + 2 xfailed**, checker at baseline.
+**Per-thread TAGE is deferred, not forgotten:** the path/retry/squash state is replicable,
+but the TAGE is ONE shared engine (one 16-slot window read per cycle, `predict_latency = 4`),
+so two threads predicting in one cycle need a shared admission/serialization policy the spec
+does not define. The single-thread guard from 6c.2b stands as the recorded phase-2B limit.
+**6c.4 composed TAGE-L2 is underway:** `cfg_cpred_l2_type` now threads TB → `O3CoreCL` →
+`FrontendV2` → `BACV2` → `BPU`; the worker has `--cpred-l2-type`, the runner `PYO3_L2_TYPE`
+(with `PYO3_L2=4`), and `run_o3_trace.py` `--cpred-l2-type`/`--l2` (TAGE implies L2 + latency
+4). The first composed runs found a real admission defect: the due gate admitted the 4th
+accept when the eldest was due, but a due finalize can stall (FTQ full / no coverage) and the
+held TAGE result keeps the pipe full — `window_at.rdy()` then asserted inside
+`_issue_tage_accepts`. `_tage_accept_admissible` now also requires that the pass's finalize is
+not stalled (pinned by `test_the_accept_gate_refuses_when_a_full_pipe_cannot_be_drained`).
+Composed streams (normalized: `seq=`, the `(reg=Ppid)` suffix and the final `# HALTED cyc=`
+dropped) are architecturally identical: `add` 2463→2523 (dark pair), `rvc` 1720→1605 (dark),
+`memcpy` 37,870→**37,619** and `median` 49,789→**55,067** (armed pair, 42,859 / 18,289 lines
+identical). A real path bug was found and fixed on the way: the TAGE advanced raw `P` with
+EVERY window record, but the FT is truncated at its terminal — both the accept-time member
+keys and the finalize keys now stop at the terminal (the branch-less early-return arm still
+captures its empty-path TAGE request). Pinned at the lookahead and the front, each half
+falsified; it cut median's retry fills 3,770 → **3,284**. Accuracy on `median` (armed pair)
+is still worse for TAGE: mispredict squashes 2,780 → **2,986**, retry fills 0 → 3,284, D6
+withheld 2,011 → 1,507; the retry storm is the open S17/accuracy investigation (no reset
+added speculatively). The first 204 TAGE set died on the trap tests at the `folds(P) ==
+carried H_i` assertion: a type-0 squash leaves the lookahead stale (the recorded 6c.3c open
+item), so the map now stores the CARRIED `H_i` (the image the read used) and keeps `P` for
+the corrective; `scall`/`dirty`/`lrsc` then pass (1,507/2,404/17,056 cycles). **The full
+204 `-p-` armed TAGE set is 204/204 PASS** (`PYO3_L2=4 PYO3_L2_TYPE=TAGE`, every row names
+`l2=4 l2type=TAGE`). **Final gates on the frozen tree: dark 204/204, gshare-armed 204/204,
+TAGE-armed 204/204**, each run with the venv on PATH; all TAGE changes are gated by
+`_cfg_cpred_l2_is_tage` and the gshare checkpoint prefix is unchanged. Remaining accuracy
+follow-up: the S17 `uroom` starvation measurement on `median` (no reset added speculatively)
+and the type-0 bulk-squash path repair, which is an open spec question.)
+
+Last updated: 2026-10-29 (**L2 TAGE spec review answered; BPU §1.6.2a amended.** The
+2026-10-28 review's T-01/T-03 were already ruled (S16/S17, ADR-0049 §10/§11), so they became
+spec text; T-02 corrected (the review's `front ← lookahead` is wrong: `front` advances at
+finalize with the FT's final branch keys; the checkpoint path is the pre-window image; the
+resolve mutates no history; a corrective restores raw `P` and re-applies the leading members +
+`Z`); **R-1 found and ruled**: the 80-bit `H_i` image cannot restore/advance the 400-bit `P`,
+so the checkpoint stores raw `P` + `H_i` (568 b + valid, 576 b with spare, ≈18 Kib per thread at
+32 rows); T-04 accepted and expanded (per-bank buffer depth **4** per ADR-0050 D5, a refused
+event held/never dropped, resolve read budget = 8 tagged + base, active-bank port rule); T-05
+budget recorded (stage 3 ≈8–13 NAND2; latency stays 4); T-06/T-07/T-08/T-09 fixes applied;
+BAC §9 TAGE row and the `params.py` `BPULatency` comment fixed. Response:
+`docs/reviews/bpu-l2-tage-spec-review-response-2026-10-29.md`. `spec_law_scan` clean for the
+spec edits. **Implementation started the same day:** TAGE-1…5, the stage-2/stage-3 read/select split,
+the `TageV2CL` CL component (103 unit tests), **TAGE-6c.1 BPU selection** and **TAGE-6c.2a TAGE
+path ownership** landed; the component is `cl_checker --fv-strict` clean with 8 documented
+waivers. TAGE now constructs only with `L2Enable = true` + `predict_latency = 4`; the two phase-2B
+rejection pins are restated as selection pins; the full BPredUnitV2 suite is **674 passed +
+1 xfail**. The TAGE owns the pre-advance stage-1 image, lookahead/front path, finalize/retry/
+squash motion and `checkpoint_image`, and every `WindowResult` carries the checkpoint `h_i`. The
+TAGE is selectable but not yet runnable end-to-end — the BPU's accept/result wiring and the
+L1-owned 576-bit checkpoint payload are TAGE-6c.2b. **6c.2b.1 landed 2026-10-29:** the TAGE
+exposes `up_process`/`up_tage` and the BPU's parent→child ordering edge is unconditional for
+TAGE; full BPredUnitV2 is 674 passed + 1 xfail. **Plan check found the next blocker:** the BPU's
+`predict_ft` callee (BAC `up_tick`) precedes the BPU `up_process` finalize, so the TAGE's
+`window_at.rdy` sees the stage-3 result of the window being finalized as still valid; with three
+stages + bound 4 the 4th accept is refused and the steady state can lose a cycle. Recommended fix:
+call the TAGE `window_at` from the BPU `up_process` after `_do_finalize` (accept data buffered at
+`predict_ft`) — then the accept/finalize path/retry edits. **Follow-up from the same check:** the
+TAGE's stage-3 result is held one cycle before the age-4 finalize consumes it, so the BPU's
+`predict_ft.rdy` for TAGE needs a due gate (`occ < 3 or (occ == 3 and the oldest is due)`) and the
+finalize-stall path must refuse the accept; the in-flight bound stays 4, but the effective accept
+capacity is three stages plus the finalize cycle. The L1 checkpoint payload and the train adapter
+remain 6c.3. Staging plan: `docs/superpowers/plans/2026-10-29-plan-tage-2b-tdd.md`.)
+
 Last updated: 2026-10-28 (**L2 TAGE phase 2B spec written — BPU §1.6.2a.** 8 tagged
 tables × 1024 (32 banks × 32, direct-mapped, 17-bit entry, 1RW + 2-entry read-first
 buffer/write-to-read bypass) plus a separate 1024 × 2b base; history ladder
@@ -4589,6 +4785,66 @@ Direction A (ranges absorb the IQ NOP job, SRE deleted) is **feasible** (`sre_id
 
 The FIXC / ADR-0042 "resolved post-squash GHR" hand-off: after a corrective squash, the next prediction should checkpoint its own row with the RESOLVED GHR rather than the truncated anchor-row value. Three independent measurements agree it is **behaviorally inert** on the measured corpus: 9-run A/B `last`/`first`/`off` identical on v-lb (27660); `fixc == predictsite_writes` 17/17 (the predict site already writes the same slot with the same value 11 lines earlier); fuzzer byte-identical with the mechanism stripped. It was **restructured** (not waived) to clear the last R_VAR error — arm `_next_vfx_pend` → ff commits `_state_vfx_pend` → callee raises `_pending_vfx_clr` → `up_bpu_comb` fold applies it (last consumer; an `@update_ff` clear would pre-empt the fold, since ff runs before once) — and **kept** as defensive in case a config separates arm from consume (`bpu_latency=2`, multi-thread, OOO/TAGE). The analyzer's **M1 (delete the mechanism)** is a separate, user-owned ADR-0042 decision; the remote regression (no cycle delta) is evidence either way. Two new BPredUnit tests pin it: own-row/ADR-0042 regression net + same-tick liveness (fails on the dead variant).
 
+## Review fixes — BAC/BPU/FTQ/Fetch (2026-10-31)
+
+Plan: `docs/superpowers/plans/2026-10-31-plan-review-fixes-bac-bpu-ftq-fetch.md`.
+Decision record: ADR 0056. Sources: the BAC v2 and FTQ/Fetch consolidated review files.
+
+**Landed.** F-01 IALIGN seal + `TrapPending`, F-02 top-slot ledger guard; C-01 pending-insert
+fullness, C-05 checked inserts, F-03 refusal counters; C-02 commit-over-decode precedence with
+the held-commit path, C-03 reset clears, C-04 single-thread update assert; F-09 `get_sq_flush`
+getter, F-10 oldest-anchor deletion, F-11 `NoGoodAddr` retirement, F-12 dead controls, F-13 dead
+txn counters, C-10 unused bitmap parameter, C-11 hygiene; C-06 Assertion-A spec downgrade,
+C-07 corrective-payload wording, C-08 variable-agnostic key-form guard, C-09 query hardware-form
+note. F-04/F-05 remain deferred under G7; F-06/F-07/F-08 were no-code.
+
+**C-01 correction measured during implementation.** The SM applies `push_back` before
+`pop_front`, so a buffered pop cannot free a slot for a same-pass insert. Fullness therefore
+counts buffered INSERT slots only (the blocker is the pending insert); it does not subtract a
+pending pop, and `rdy` stays `not sm_is_full()`. The one-cycle full-release bubble is retained
+and pinned; ADR 0056 records it.
+
+**Gates.** Fetch **268 passed**, FTQ **159**, BACV2 **110**, BPredUnitV2 **693 passed +
+2 xfailed**, FrontEnd **21**, ICache **63**, Decode **122**, Commit **74**, O3Control **45**,
+Testbench **134 passed + 1 xfailed**. `-p-` **204/204 dark**, **204/204 armed** and **204/204
+TAGE-armed** on the frozen tree (`PYO3_BASE_SEED=20261031`, 60,000-cycle cap; TAGE uses
+`PYO3_L2=4 PYO3_L2_TYPE=TAGE`). `cl_checker --fv-strict` clean on the non-BPU changed files;
+BPU **39 errors / 3 warnings** (the recorded baseline); `spec_law_scan.py` clean. C-01's
+no-tick-request pin was falsified by reverting only the pending-insert count (the 9th insert
+then hits the C-05 assert); the commit/decode pins were falsified by the pre-fix merge.
+
+**Committed streams (final vs HEAD worktree, `--seed 1`, 120k cap).** All five byte-identical:
+`add` 2466, `rvc` 1723, `ziccid` 13287, `memcpy` 37826 (42,860 lines), `median` 49605 (18,290
+lines); both sides PASS, equal cycles. The tree changes are therefore structure/test changes,
+not architectural-stream changes.
+
+**Open.** The existing #55/#90 items and the G7 multi-thread TODO are unchanged. F-06/F-07/F-08
+remain spec/code decisions already aligned by the 2026-10-30 apply pass.
+
+**Audit validation (2026-10-31).** Both 2026-10-30 audits were read against this tree and
+re-checked item by item. **C-09 is refuted:** the `hist_is_reachable` hardware-form freeze is in
+BAC §1.6's `ftq_bb_idx_covering` row (covering query = 8-entry range compare; `hist_is_reachable`
+= assertion-only in RTL, ordered-ring head/tail form if applicable), added by `82f99a86e1`; the
+audit's diff scan missed the long table row, so C-09 is closed, not partial. **O-1 was valid and
+is fixed:** Fetch §3.9 now names the IALIGN=32 arm as a surfaced fault for seal purposes
+(`TrapPending` + seal + advance 4 bytes; only the squash un-seals), and the Trigger list includes
+it. **O-5 is fixed as a comment:** the four seal-related "un-seat" sentences now say
+"un-seal"/"lift the seal", and `pt_new_predicted_branch` is annotated as a retired constant with
+no consumer. O-2/O-3/O-4 are confirmed as written (committed-only `size`, global `rdy`, doomed
+inserts count); no change — the first is a documentation wart, the second is the G7 TODO.
+
+**TAGE audit corrections.** T-04's claimed-owed drain and held-event tests exist and pass
+(`test_a_refused_train_changes_nothing_and_succeeds_after_a_drain`,
+`test_a_refused_tage_train_is_held_and_reoffered`); the broader read/write-alternation stress is
+not separately named. T-08's "no accuracy comparison in range" is refuted for `median`: the
+2026-10-29 entry above already reports 2,780→2,986 mispredict squashes, 0→3,284 retry fills and
+2,011→1,507 D6 withheld, i.e. TAGE worse; a multi-program comparison remains open. T-01's
+behaviour pin (`test_an_interior_member_trains_the_current_longest_match`) passes, so the
+audit's "result not reported" is a method limit, not an open item; T-03's `uroom` measurement
+remains open. The audits' unre-run gate caveat is closed by this tree's recorded runs; targeted
+re-runs after these doc/comment fixes: the IALIGN seal pin, eight FTQ pins, `spec_law_scan`
+clean, `cl_checker --fv-strict` clean on the two changed model files.
+
 ## Test Status
 
 **M1 — StoreSet 依赖释放门控修复,已合入 canonical(STAGED,2026-09-01)。**
@@ -4783,6 +5039,7 @@ by the main agent after a verified merge. Copies are deleted after a problem's
 fix is verified+merged.
 
 ## Open Issues / TODOs
+- **[OPEN, 2026-10-29 — FTQ/Fetch SMT scope (G7, VF-11/VF-12)]** **Validated scope is single-thread only (`MaxThreads = 1`).** The FTQ/Fetch specs themselves **stay multithread** — no single-thread rewrite of the specs on this point; this entry is the scope declaration, not a spec change. **TODO — multi-thread support:** the three SMT hazards latent in the CL (all statically read, not run-proven, and invisible at `MaxThreads = 1`) must be fixed and covered at `MaxThreads > 1` before any multi-thread claim is validated: (1) I-cache responses broadcast by per-thread index, so a response can be picked up by the wrong thread's assembly; (2) the single-slot FTQ pop buffer shared across threads, so one thread's pop can lose another thread's popped entry; (3) the global FTQ-full gate in the CL versus the spec's per-thread gate. (Related thread: VF-19 `txn_id`.)
 - **[RESOLVED 2026-10-18 — G-63] [g-breaker-kind]** The `violation_signal` kind vocabulary is `{raw_nuke, rar_flush_after, breaker}` — breaker kind ruled (ADR §20 G-63). StoreSet trains only on raw_nuke/rar_flush_after (breaker explicitly non-training); the arbiter treats breaker as its own class, exempt from violation class-pending. Landed at Parent §3.5, LRQ §3.9, StoreSetCL §3.2, Commit §3.7.
 - **[RESOLVED 2026-10-18 — G-62] [g-headgate-carrier]** The LRQ entry carries the whole 3-bit `memory_type` (Block §5), latched at translation on the extended `write_resolved_addr` edge; head-gate/breaker extract `side_effect = bit2 ∨ bit1` at consumption. Landed at LRQ §1.1/§2/§3.3/§3.9, LoadUnit §2.
 - **[RESOLVED 2026-10-18 — G-61] [g-nack-gap]** The load-NACK gap closes at the ADR 0033 :367 form — consumer ReadOperand at `early + ISS_LAT + 1`, NACK gates the read combinationally in that cycle; `WAKE_LEAD = ISS_LAT + 1 = 3` (+1 = NACK-guard). Landed at IQ §6.1a, LoadUnit §3.8, LQCoreCL §3.13.

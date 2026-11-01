@@ -399,6 +399,9 @@ class O3ControlCL(Component):
                 ci.interruptPending = s.commit._next_bc_interrupt_pending[tid]
                 ci.clearInterrupt = s.commit._next_bc_clear_interrupt[tid]
                 ci.trapPending = s.commit._next_bc_trap_pending[tid]
+                # Q12 (ICache_Block_Spec §3.8): the fence.i flush raise —
+                # one beat per fence.i (serialize-after) squash fire.
+                ci.icacheFlush = s.commit._next_bc_icache_flush[tid]
                 ci.mispredictInst = s.commit._next_bc_mispredict_inst[tid]
                 # ADR-0048 P2.4: Commit assembled the resolve (outcome half
                 # from IEW, static half from its ROB peek); BAC validates its

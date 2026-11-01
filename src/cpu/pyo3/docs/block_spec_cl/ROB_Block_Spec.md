@@ -26,13 +26,20 @@ Combinational request. Rename asserts the request and the ROB returns an acknowl
 
 **`prev_phys_reg` not passed to ROB (ADR 0005).** `prev_phys_reg` is NOT passed to the ROB. Rename computes `allocated_new` and discards `prev_phys_reg`. Commit derives `prevPhysReg` from `arch_map[arch]` at commit time (per ADR 0005).
 
+**Ack semantics (3 conditions).** `rob_insert_ack[i]` is de-asserted when (1) the slot is not requested, (2) the ROB is full (§2.1 Full conditions), or (3) **SRE exhaustion** (ADR 0034 §2): no IDLE SRE remains in the thread's SRE pool (all `SQUASHING`) and no DISPATCHING SRE is active — insert-side back-pressure that blocks dispatch until an SRE drains. Condition (3) is the sole insert-side SRE stall (the ADR-0045 ledger R6 gate is deleted per ADR 0046 §3).
+
+**P1 identity + P7 position response.** The ROB assigns each ack'd slot its identity key and allocation position combinationally at the request: `rob_insert_rob_idx[i] = tail_ptr % max_entries` (the slot index the entry will occupy — P1, plan-set 2026-09-05) and `rob_insert_alloc_no[i] = alloc_count + i` (the entry's allocation position — P7, ADR 0010; captured by Rename for the checkpoint save request). `rob_insert_sre_id[i]` returns the slot's assigned SRE (ADR 0034 §2). All three are combinational and equal the values `@update_ff` commits.
+
 ### 1.2 ROB → Rename: Insert Response (`rob_to_rename`)
 
 Combinational response, valid in the same cycle as the request.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `rob_insert_ack[InsertWidth]` | InsertWidth | Per-slot acknowledge. De-asserted if the slot is not requested or the ROB is full |
+| `rob_insert_ack[InsertWidth]` | InsertWidth | Per-slot acknowledge. De-asserted if the slot is not requested, the ROB is full, or SRE exhaustion (§1.1) |
+| `rob_insert_sre_id[InsertWidth]` | `log2(NumSREs)` × InsertWidth | SRE assigned to each ack'd slot (ADR 0034 §2) — threaded Rename → Dispatch → IQ for the issue-time squash shadow |
+| `rob_insert_rob_idx[InsertWidth]` | ROBIdxWidth × InsertWidth | Slot index the entry will occupy (P1 identity key) |
+| `rob_insert_alloc_no[InsertWidth]` | PositionWidth × InsertWidth | Allocation position of the entry (P7, ADR 0010) |
 | `rob_free_entries_req` | 1 | Free-entry query request (may be tied to `rob_insert_req_valid` OR reduction) |
 | `rob_free_entries` | log2(ROBSize+1) | Free entries for `rob_insert_thread` (per SMT policy, Section 2.3) |
 | `rob_is_full[MaxThreads]` | MaxThreads | Per-thread ROB full flag; returned bit is `rob_is_full[rob_insert_thread]` |
@@ -48,8 +55,10 @@ One-cycle pulse. Initiated when Rename begins restoring the rename map after a s
 |--------|-------|-------------|
 | `rob_squash_walk_req` | 1 | Walk request pulse |
 | `rob_squash_walk_thread` | ThreadIdWidth | Thread to walk |
-| `rob_squash_walk_start_seqnum` | SeqNumWidth | Squash-point sequence number (SQ). Phase 2 (forward replay) walks `ckpt_seqNum < seqNum <= SQ` oldest→youngest. Phase 3 (free collection) walks `seqNum > SQ` any direction |
-| `rob_squash_walk_ckpt_seqnum` | SeqNumWidth | Checkpoint seqNum bounding Phase 2's lower end. Driven by Rename |
+| `rob_squash_walk_start_seqnum` | SeqNumWidth | Squash-point sequence number (SQ) — **diagnostic payload** since P7; the functional bound is `rob_squash_walk_start_rob_idx` |
+| `rob_squash_walk_ckpt_seqnum` | SeqNumWidth | Checkpoint seqNum — **diagnostic payload** since P7/B2. The caller leaves it 0; Phase 2's start is canonical (oldest live entry, §3.6.1) |
+| `rob_squash_walk_start_rob_idx` | ROBIdxWidth | P7 boundary transport (ADR 0010 `(slot, prev)` form): the unoffset instruction slot of the squash boundary; `-1` = empty-ROB fallback (last-retired position). The ROB derives `SQ_pos = alloc_no_of(slot) − prev` |
+| `rob_squash_walk_boundary_prev` | 1 | P7: the "boundary = instruction − 1" flag (`ic_include_squash_inst` semantics at the IEW origin; `True` for trap squashAll) |
 
 **Synchronization (per gem5 ref §2.7.5).** Rename issues `rob_squash_walk_req` in the same cycle Commit asserts `rob_squash_req`. The ROB accepts the walk request while in `ROBSquashing` state.
 
@@ -76,9 +85,17 @@ Rename signals checkpoint save/restore events as metadata updates. The ROB consu
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `rob_ckpt_save_valid` | 1 | Rename signals a checkpoint save occurred |
-| `rob_ckpt_save_seqnum` | SeqNumWidth | The trigger instruction's seqNum (checkpoint captures pre-rename state) |
+| `rob_ckpt_save_seqnum` | SeqNumWidth | The trigger instruction's seqNum (diagnostic since P8) |
+| `rob_ckpt_save_rob_idx` | ROBIdxWidth | The trigger's slot index (P8 tag half) |
+| `rob_ckpt_save_alloc_no` | PositionWidth | The trigger's allocation position (P7) — maintained as the **diagnostic mirror** `_state_ckpt_alloc_no`; the Phase-2 walk must NOT read it (defect B2, ADR 0010) |
+| `rob_ckpt_save_ckpt_id` | `ceil(log2(NumCheckpoints))` | Global rename-map slot id being saved (P8) |
 | `rob_ckpt_restore_valid` | 1 | Rename signals a checkpoint restore occurred (on squash) |
-| `rob_ckpt_restore_seqnum` | SeqNumWidth | The restored checkpoint's seqNum |
+| `rob_ckpt_restore_seqnum` | SeqNumWidth | The restored checkpoint's seqNum (diagnostic since P8) |
+| `rob_ckpt_restore_rob_idx` | ROBIdxWidth | P7 boundary transport: unoffset instruction slot of the restore boundary (`-1` = fallback) |
+| `rob_ckpt_restore_rob_idx_prev` | 1 | P7: "boundary = instruction − 1" flag |
+| `rob_ckpt_restore_ckpt_id` | `ceil(log2(NumCheckpoints))` | Selected checkpoint slot; `≥ 0` selects that slot's stored trigger position as the functional restore bound (P8) |
+
+**Restore-bound derivation (P7/P8).** `restore_pos` = the selected slot's stored `alloc_no` when `restore_ckpt_id ≥ 0`; else `alloc_no_of(rob_idx) − rob_idx_prev`; else the last-retired position (empty-ROB fallback). `ckpt_slot_index` is then recomputed as the **diagnostic mirror**: the first surviving entry strictly younger than `restore_pos` (the position-domain image of "first entry with `seqnum > restore`").
 
 **Note.** The ROB does not initiate saves/restores; it consumes them as metadata updates to bound the forward replay range.
 
@@ -97,20 +114,24 @@ Commit issues read/retire/clear as combinational operations; squash is a one-cyc
 | `rob_retire_thread` | ThreadIdWidth | Thread to retire |
 | `rob_retire_count` | log2(commitWidth+1) | Maximum instructions Commit intends to retire this cycle |
 | `rob_squash_req` | 1 | Squash request pulse |
-| `rob_squash_seqnum` | SeqNumWidth | Squash all entries younger than this. Commit drives the appropriate seqnum value depending on the source (see Section 3.5.1) |
+| `rob_squash_seqnum` | SeqNumWidth | Squash boundary seqNum — **diagnostic payload** since P7; the functional boundary is `(rob_squash_rob_idx, rob_squash_boundary_prev)`. Commit drives the appropriate value depending on the source (see Section 3.5.1) |
 | `rob_squash_thread` | ThreadIdWidth | Thread to squash |
-| `rob_find_req` | 1 | Find instruction by sequence number |
+| `rob_squash_rob_idx` | ROBIdxWidth | P7 boundary transport (ADR 0010): unoffset instruction slot of the squash boundary; `-1` = empty-ROB fallback |
+| `rob_squash_boundary_prev` | 1 | P7: "boundary = instruction − 1" flag (Commit §3.7 `ic_include_squash_inst` at the IEW origin; `True` for trap squashAll) |
+| `bc_thread_exiting` | MaxThreads | Commit-driven per-thread "thread is exiting" flag. When asserted, the squash invalidation walk overrides its per-cycle count to `count[tid]` (Section 3.5). *Transport note:* the CL carries this as a field of the squash request (`ROBSquashReq.bc_thread_exiting`) rather than a standalone wire — same semantics, one request message |
+| `rob_find_req` | 1 | Find instruction by slot identity |
 | `rob_find_thread` | ThreadIdWidth | Thread to search |
-| `rob_find_seqnum` | SeqNumWidth | Target sequence number |
+| `rob_find_rob_idx` | ROBIdxWidth | Target slot index — the **P1 identity key** (match on `entry.rob_idx`) |
+| `rob_find_seqnum` | SeqNumWidth | Target sequence number — **diagnostic payload** since P1 |
+| `rob_peek_req` / `rob_peek_rob_idx` | ROBIdxWidth | **ADR-0048 P2.1:** O(1) slot read for the branch-resolve join (Commit §3.7.1). Direct slot addressing (`rob_idx` IS the logical pointer) + identity/window/squashed self-check — NOT a window scan; a wrap-recycled slot reads NOT-FOUND. Combinational, always ready |
 | `rob_clear_can_commit_req` | 1 | Clear `can_commit` on the head entry (non-speculative scheduling) |
 | `rob_clear_can_commit_thread` | ThreadIdWidth | Thread whose head entry is targeted |
 | `rob_clear_can_commit_seqnum` | SeqNumWidth | Sequence number of the head entry being cleared; used for debug / consistency checks |
 | `rob_sre_query()` | — | Combinational CalleeIfcCL read of the per-thread SRE list: per-thread `{sres: [{state, boundary, boundary_pos}], alloc_count, tail_ptr, max_entries}`, always ready. **Two consumers:** the IQ's issue-time squash shadow (ADR 0034 §6) and, since the IEW-squash guard was re-keyed onto the SRE cancel test, **Commit** (§3.7 of the Commit spec). Commit indexes one SRE by `sre_id` (direct 4:1 lookup, not a scan) to reject a stale squash whose instruction sits above that SRE's `boundary_pos`. Asserts F2 (a SQUASHING SRE's `youngest_pos` is within `2·max_entries` of `alloc_count`). |
-| `bc_thread_exiting[MaxThreads]` | MaxThreads | Commit-driven per-thread "thread is exiting" flag. When asserted, the squash invalidation walk overrides per-cycle walk count to `count[tid]` (Section 3.5) |
 
-**Squash-source agnostic.** All squash types (branch mispredict, memory violation, fault/trap, TC-write, `SquashAfter`) arrive via the same `rob_squash_req` interface. The ROB does not distinguish between squash sources — it only processes `rob_squash_seqnum` and `rob_squash_thread`. Commit drives the appropriate seqnum value depending on the source.
+**Squash-source agnostic.** All squash types (branch mispredict, memory violation, fault/trap, TC-write, `SquashAfter`, LRQ-full IO/device breaker) arrive via the same `rob_squash_req` interface. The ROB does not distinguish between squash sources — it only processes the boundary (`rob_squash_rob_idx` + `rob_squash_boundary_prev`, P7) and `rob_squash_thread`. Commit drives the appropriate boundary for each source (Commit §3.7).
 
-**Why the anchor read is its own port (and not an existing one).** `rob_read_entry_*` exists for exactly one consumer: the §20 G-38 squash emission's read of `rob_entry(anchor).vsq_snap`/`.lq_snap` (Commit §3.7; the entry fields are §2.2's). It is **not** routed through the head read (that returns `head_ptr[tid]`'s entry, §3.2) or through `rob_find_*` (a seqnum CAM, §3.7): the boundary seqNum is a **diagnostic mirror** of the slot (Commit §1.1's `ic_squash_seqnum` row — it never decides the squash), and §20 G-38 anchors the range on the **slot**, so the frontier read is indexed by `rob_idx`, never by seqnum. No other Commit access needs an arbitrary-index read.
+**Why the anchor read is its own port (and not an existing one).** `rob_read_entry_*` exists for exactly one consumer: the §20 G-38 squash emission's read of `rob_entry(anchor).vsq_snap`/`.lq_snap` (Commit §3.7; the entry fields are §2.2's). It is **not** routed through the head read (that returns `head_ptr[tid]`'s entry, §3.2) or through `rob_find_*` (which walks the window from the head): the boundary seqNum is a **diagnostic mirror** of the slot (Commit §1.1's `ic_squash_seqnum` row — it never decides the squash), and §20 G-38 anchors the range on the **slot**, so the frontier read is indexed by `rob_idx`, never by seqnum. No other Commit access needs an arbitrary-index read.
 
 ### 1.7 ROB → Commit: Response
 
@@ -134,8 +155,14 @@ Head read and find responses are combinational. Retire and squash acknowledgemen
 | `rob_is_empty[MaxThreads]` | MaxThreads | Per-thread structural empty |
 | `rob_entries_changed[MaxThreads]` | MaxThreads | One-cycle pulse when `count[tid]` changes (insert or retire); drives `bc_used_rob` |
 | `rob_youngest_seqnum[MaxThreads]` | SeqNumWidth × MaxThreads | Per-thread sequence number of the most recently inserted (or squash-updated) instruction; replaces Commit's internal `youngestSeqNum`. Updated on insert (Section 3.1) and on `rob_squash_req` (Section 3.5.1). ROB owns this state (ADR 0001). **Checker/diagnostic only** since the SRE cancel test became the functional age guard: Commit reads it solely to raise on disagreement with the SRE verdict (Commit §3.7, ADR 0042). |
+| `rob_head_batch_insts[commitWidth]` / `rob_head_batch_valid[commitWidth]` | DynInstWidth × commitWidth / commitWidth | **Multi-normal-commit export (plan-set 2026-09-26 HD-1):** up to `commitWidth` CONTIGUOUS head entries in program order, each with the full `ROBHeadInst` payload (incl. `robhi_bb_idx` for the HD-4 no-BB-span stop). Combinational read of committed state; the batch stop conditions (fault/squash/MCE/non-spec/can_commit/BB) live in Commit (§3.2/§3.3), the ROB export stays raw |
+| `rob_alloc_ptr_per_thread[MaxThreads]` | log2(ROBSize) × MaxThreads | P8 (ruling D7): per-thread alloc pointer (`tail_ptr`) — checkpoint-tag `(rob_idx, gen)` window state |
+| `rob_gen_per_thread[MaxThreads]` | 2 × MaxThreads | P8: per-thread window generation (alloc-wrap counter) |
+| `rob_alloc_count_per_thread[MaxThreads]` | PositionWidth × MaxThreads | P7: per-thread allocation counter (position key base) |
+| `rob_max_entries_per_thread[MaxThreads]` | log2(ROBSize+1) × MaxThreads | P7: per-thread capacity cap (position modulus) |
+| `rob_last_retired_alloc_no_per_thread[MaxThreads]` | PositionWidth × MaxThreads | P7: position of the most recent retire (−1 = none) — the SRE drain marker and empty-ROB boundary fallback |
 
-**`rob_is_empty` vs `bc_rob_empty`.** `rob_is_empty[tid]` (structural, `count[tid] == 0`) is distinct from `bc_rob_empty` (Commit's four-way conjunction including store-WB completion and `committedStores` — see Commit_Block_Spec.md §3.6). The ROB only exposes the structural signal; the store-aware empty is a Commit derivation.
+**`rob_is_empty` vs `bc_rob_empty`.** `rob_is_empty[tid]` (structural, `count[tid] == 0`) is distinct from `bc_rob_empty` (Commit's four-way conjunction including store-WB completion and `committedStores` — see Commit_Block_Spec.md §3.9). The ROB only exposes the structural signal; the store-aware empty is a Commit derivation.
 
 **`bc_rob_squashing` derivation.** Commit translates `rob_status[tid] == ROBSquashing` (or `!rob_squash_done[tid]`) into the backward-bus `bc_rename_rob_squashing[tid]` and `bc_iew_rob_squashing[tid]` signals (see O3_Control_Spec.md §1.6 and Commit_Block_Spec.md §1.6). The ROB does not drive `bc_*` signals directly.
 
@@ -181,10 +208,16 @@ Each thread owns a logical ring buffer in the shared ROB SRAM. Pointers and coun
 | `squash_it[tid]` | log2(ROBSize) | Squash invalidation iterator; initialized to `(tail_ptr - 1) mod ROBSize` |
 | `replay_walk_in_progress[tid]` | 1 | Phase 2 (forward replay) walk active. Set on Phase 2 start, cleared on `rob_replay_walk_done` or abort |
 | `free_walk_in_progress[tid]` | 1 | Phase 3 (free collection) walk active. Set on Phase 3 start, cleared on `rob_free_walk_done` or abort |
-| `replay_walk_ptr[tid]` | log2(ROBSize) | Phase 2 iterator; initialized to `ckpt_slot_index[tid]` (oldest surviving entry) |
+| `replay_walk_ptr[tid]` | log2(ROBSize) | Phase 2 iterator; initialized to `head_ptr[tid]` — the **oldest live entry** (B2 fix, ADR 0010: the walk must NOT read `ckpt_alloc_no`/`ckpt_slot_index`) |
 | `free_walk_ptr[tid]` | log2(ROBSize) | Phase 3 iterator; initialized to `(tail_ptr[tid] - 1) mod ROBSize` (youngest squashed entry) |
-| `ckpt_seqNum[tid]` | SeqNumWidth | SeqNum of the active checkpoint bounding Phase 2's lower end. Updated on `rob_ckpt_save_valid`/`rob_ckpt_restore_valid` |
-| `ckpt_slot_index[tid]` | log2(ROBSize) | SRAM slot index of the entry at `ckpt_seqNum + 1` (oldest surviving entry). Set at checkpoint save time |
+| `ckpt_seqNum[tid]` | SeqNumWidth | SeqNum of the active checkpoint — **diagnostic** since P8. Updated on `rob_ckpt_save_valid`/`rob_ckpt_restore_valid` |
+| `ckpt_slot_index[tid]` | log2(ROBSize) | SRAM slot index of the oldest surviving entry. Set at checkpoint save; recomputed at restore (§1.5's restore-bound derivation) as a diagnostic mirror |
+| `alloc_count[tid]` | PositionWidth | P7: running allocation counter — how many entries this thread has ever inserted. A live slot's position is `alloc_count − age(slot)`, `age(slot) = (tail_ptr − slot) mod max_entries` (HW: `(gen, idx)` pair, ADR 0010) |
+| `last_retired_alloc_no[tid]` | PositionWidth | P7: position of the most recent retire (−1 = none) — SRE drain marker (`last_retired ≥ youngest_pos` ⇒ IDLE) and empty-ROB boundary fallback |
+| `squashed_pos[tid]` | PositionWidth | P7: position-domain squash-boundary walk-stop memory (replaces the functional use of `squashed_seqnum`) |
+| `walk_sq_pos[tid]` | PositionWidth | P7: continue-path memory of `SQ_pos` (mirrors `walk_sq`'s seqnum mirror) |
+| `ckpt_gen[tid]` | 2 | P8 (D7): window generation — incremented on alloc-pointer wrap; exported for the `(rob_idx, gen)` checkpoint tags |
+| `ckpt_alloc_no[tid]` / `ckpt_alloc_no_slots[NumCheckpoints]` | PositionWidth | P7/P8: save/restore-maintained **diagnostic mirrors** of trigger positions; the Phase-2 walk must NOT read them (defect B2) |
 
 **SMT addressing.** Each thread stores its entries in a logically contiguous ring. The physical SRAM index for a thread pointer `ptr` is:
 
@@ -216,9 +249,12 @@ A single physical entry layout. Fields written by Rename are stable from allocat
 
 | Field | Width | Written by | Purpose |
 |-------|-------|------------|---------|
-| `seqnum` | SeqNumWidth | Rename | Instruction identifier; lookup key for WB/find/clear |
+| `seqnum` | SeqNumWidth | Rename | Instruction identifier — **diagnostic payload** since P1 |
+| `rob_idx` | ROBIdxWidth | Rename (ROB assigns) | **P1 identity key**: the slot index this entry occupies (`tail_ptr % max_entries` at allocation). Lookup key for WB update / find / peek / reclaim; equal to the logical pointer so a wrap-recycled slot reads NOT-FOUND |
 | `tid` | ThreadIdWidth | Rename | Thread ownership |
 | `pc` | AddrWidth | Rename | Instruction PC |
+| `bb_idx` | BBIdxWidth | Rename | Fetch-BB row identity (I6: `None` = no known row, never coerced to 0) — carried to Commit's `bc_bb_idx`/`bc_commit_bb_idx` (BPU training, HD-4) |
+| `inst_size` | 3–4 | Rename | Instruction size in bytes (RVC: 2 or 4) — PC advance and corrective BTB training |
 | `is_squashed` | 1 | Rename / Squash | Mirrors top-level `isSquashed`. Set by squash invalidation walk |
 | `is_executed` | 1 | Rename / WB | Mirrors top-level `isExecuted`. Execution complete. Consumed by Commit for non-speculative scheduling and commit eligibility (see Commit_Block_Spec) |
 | `can_commit` | 1 | Rename / WB / Commit clear | Mirrors top-level `canCommit`. Commit-eligibility gate |
@@ -229,14 +265,22 @@ A single physical entry layout. Fields written by Rename are stable from allocat
 | `phys_dest_reg[MaxDestRegs]` | PhysRegIdWidth | Rename | Speculative physical destination registers |
 | `allocated_new[MaxDestRegs]` | 1 × MaxDestRegs | Rename | Per-destination flag: 1 if a new physical register was allocated, 0 if pinned reuse. Set at rename: `allocated_new[d] = (phys_dest_reg[d] != prev_phys_reg[d]) ? 1 : 0`. Used during Phase 2 (skip setEntry if 0) and Phase 3 (skip FIP push if 0) |
 | `is_store` | 1 | Rename | Store flag for commit store writeback |
-| `serialize_after` | 1 | Rename | Set if instruction has `SerializeAfter` semantics; Commit uses this for `bc_serialize_after_active`. CL addition; extracted from DynInst |
+| `reclaimed` | 1 | Phase-3 walk | **Revision 6i (load-bearing):** set when the continuous free-on-complete walk frees this entry's dest phys regs (via FIP); cleared at insert. Guarantees free-once across overlapping/subsumed squash ranges; gates the squashed-only retire (6j) |
+| `strictly_ordered` | 1 | Rename | COMMIT-S1: dedicated flag (not `is_store` proxy) for strictly-ordered load release |
+| `is_load` / `is_atomic` / `is_lr` / `is_store_conditional` / `inst_word` | 1 / 1 / 1 / 1 / 32 | Rename | Perf-counter classification (plan-set 2026-09-02): carried so Commit counts architecturally-executed loads/LR/stores/SC without re-decoding; `is_lr` derived from the raw word when absent (LR = opcode 0x2F, funct5=2) |
+| `serialize_after` | 1 | Rename | Set if instruction has `SerializeAfter` semantics; Commit uses this for squashAfter Phase 1 (batch-tail stop, HD). CL addition; extracted from DynInst |
 | `num_misc_dests` | log2(MaxMiscRegs+1) | Rename | Number of misc-destination registers |
 | `dest_misc_reg_idx[MaxMiscRegs]` | MiscRegIdxWidth | Rename | Misc-register destination indices |
 | `dest_misc_reg_val[MaxMiscRegs]` | DataWidth | WB | Misc-register destination values |
+| `dest_fflags_val` | 8 | WB | D9: renamed fflags dest value (8-bit fcsr composite). Retire-time record; the committed value is read via the arch-map mapped read (ADR 0050 — no CSRFile commit write) |
+| `trap_updates` | dict | WB | ADR 0040 §4 Mechanism 1: the per-CSR trap/return update dict `{csr_num: value}` computed by the FUPool and carried via `wb_rob_update`. For returns (mret/sret/mnret, fault_code==0) Commit applies it unchanged at the trap-take |
+| `branch_type` / `is_uncond` | 8 / 1 | Rename | Branch classification for the resolve-join (ADR-0048 P2.4): `bc_resolve_branch_type`/`is_uncond`/`is_call` derivation |
 | `vsq_snap` | `VSQIdW` = `IdxW(VSQSize) + 2` (VSQ-id age-key space) | Rename | Dispatch-time **VSQ allocation frontier** at this instruction's dispatch position, sampled **before the instruction's own SQ half reserves** — the per-instruction store of the quantity the execute ports carry per-uop as `sq_snap` (LSQv2 Block §0; ADR 0043 §20 G-38). Read off the boundary entry by the squash emission (note below) |
 | `lq_snap` | `LQIdW` = `IdxW(VLQSize) + 2` (LQ-position age-key space) | Rename | Dispatch-time **VLQ allocation frontier** at this instruction's dispatch position, sampled **before its LQ half reserves** — the load-side counterpart of `vsq_snap` (ADR 0043 §20 G-38). Same squash-emission read (note below) |
 
 > **`vsq_snap`/`lq_snap` — write edge and read edge (ADR 0043 §20 G-38).** The squash boundary is instruction-granular — a **ROB slot** — so these are **two per-entry fields, not a per-uop array** (§20 G-38 rejected the per-uop id array and the ~~`(rob_idx, uop_idx)`~~ pair; the family-wide fan-out contract is LSQParentCL §3.2, the emission Commit §2/§3.7). **Write edge:** both fields ride the `rob_insert_inst` payload (§1.1) and are latched at Rename→ROB insertion (§3.1's payload copy), from the dispatch router's **combinational `enq_alloc` returns** — the VSQ and VLQ both return combinationally (ADR 0024 D1), which is why the pre-own-reserve frontier is available on the allocation cycle (the sample is taken at the instruction's dispatch position, before its own SQ/LQ halves reserve — ADR 0043 §12 R1). **Read edge:** the squash emission reads them off the **boundary** entry — the ROB slot `ic_squash_rob_idx` names (`rob_entry(anchor).vsq_snap` / `.lq_snap`, Commit §3.7) — and drives them out alongside it; `ic_include_squash_inst` selects the range comparison **`≥` (boundary instruction dies) vs `>` (it survives)** (Commit §1.1/§3.7), and the VSQ/VLQ apply that range against their own indexed pointers — no CAM over `rob_idx`, no `uop_idx` anywhere. Like every Rename-written field the values are stable from allocation; the squash walk (§3.5) modifies only `is_squashed`/`can_commit`, so they survive to the emission.
+
+> **Shared per-thread fault slot (ADR 0040 §4 Mechanism 2).** In addition to the per-entry `fault`/`trap_updates`, the ROB keeps ONE shared per-thread slot holding the **oldest non-squashed faulted** entry's `{seqnum, rob_idx, fault, trap_updates}` (empty ⇔ `!fault_valid`). A younger fault never overwrites an older one; a squashed or retired holder releases the slot (the next-oldest non-squashed fault re-populates it when its WB lands). **Head-read semantics:** when the head IS the slot's entry (matched on `rob_idx`), `rob_head_inst.robhi_fault`/`robhi_trap_updates` are forwarded from the **slot** so Commit takes the correct oldest fault with its update dict; a head that is a different (older, benign) instruction keeps its own entry values. This is what makes the TAKE decision immune to wrong-path younger faults.
 
 ### 2.3 SMT Sharing Policies
 
@@ -268,24 +312,34 @@ for i where rob_insert_req_valid[i]:
     if full:
         rob_insert_ack[i] = 0
     else:
+        // ADR 0034 §2: SRE assignment BEFORE ack — exhaustion blocks without
+        // inflating the count. Share the DISPATCHING SRE across the bundle;
+        // allocate an IDLE one for the first slot; none IDLE ⇒ ack=False.
+        sre_id = dispatching_sre_id[tid] or allocate_idle_sre()
+        if sre_id < 0: rob_insert_ack[i] = 0; continue
         slot = tail_ptr[tid]
         rob_entry[slot] = rob_insert_inst[i]
+        rob_entry[slot].rob_idx      = slot                   // P1 identity
         rob_entry[slot].is_squashed  = 0
         rob_entry[slot].is_executed  = rob_insert_set_executed[i]
         rob_entry[slot].can_commit   = rob_insert_set_can_commit[i]
+        rob_entry[slot].reclaimed    = 0                      // 6i: slot-reuse safety
         for d in 0 .. MaxDestRegs-1:
             rob_entry[slot].allocated_new[d] = rob_insert_allocated_new[i][d]
-        youngest_seqnum[tid] = rob_insert_inst[i].seqnum   // insert-time update (Scenario 1, §3.5.1)
+        youngest_seqnum[tid] = rob_insert_inst[i].seqnum   // insert-time update (Scenario 1, §3.5.1); diagnostic since ADR 0042
+        alloc_count[tid] += 1                              // P7 position
+        if tail_ptr+1 == maxEntries: ckpt_gen[tid] = (ckpt_gen[tid]+1) mod 4   // P8 wrap
         tail_ptr[tid] = (tail_ptr[tid] + 1) mod ROBSize
         count[tid]   = count[tid] + 1
         rob_insert_ack[i] = 1
+        resp.sre_id[i] = sre_id; resp.rob_idx[i] = slot; resp.rob_alloc_no[i] = alloc_count-1
         inserted_any = 1
         full = (count[tid] == maxEntries[tid]) or
                (robPolicy == Dynamic and sum(count[tid']) == ROBSize)
 rob_entries_changed[tid] = inserted_any
 ```
 
-State updates are registered (Pure Pending-Process Pattern: 1-cycle latency). The acknowledge is combinational based on the pre-update count. The `youngest_seqnum[tid]` insert-time update is overridden by the Commit-driven squash update of Section 3.5.1 when both fire in the same cycle.
+State updates are registered (Pure Pending-Process Pattern: 1-cycle latency). The acknowledge is combinational based on the pre-update count. The `youngest_seqnum[tid]` insert-time update is overridden by the Commit-driven squash update of Section 3.5.1 when both fire in the same cycle. SRE `youngest_pos` advances to each inserted slot's position (the DISPATCHING SRE's epoch).
 
 ### 3.2 Head Read and Retire (Commit)
 
@@ -304,10 +358,16 @@ rob_head_ready  = entry.can_commit
 retired = 0
 limit   = min(rob_retire_count, commitWidth)
 while retired < limit and count[tid] > 0 and rob_entry[head_ptr[tid]].can_commit:
+    if rob_retire_squashed_only and not entry.is_squashed:
+        break        // bulk drain never consumes a non-squashed entry
+    if rob_retire_squashed_only and entry.is_squashed and not entry.reclaimed:
+        break        // 6j: squashed entries drain only AFTER the free walk
+                     // reclaimed their dests (else the dests leak)
     if rob_entry[head_ptr[tid]].is_squashed:
         // drain without architectural effect
     else:
         // normal commit: Commit updates RenameMap/FreeList using head fields
+    last_retired_alloc_no[tid] = alloc_no_of(entry)   // P7 SRE-drain marker
     head_ptr[tid] = (head_ptr[tid] + 1) mod ROBSize
     count[tid]   = count[tid] - 1
     retired      = retired + 1
@@ -316,9 +376,11 @@ rob_retire_ack          = 1
 rob_entries_changed[tid] = (retired > 0)
 ```
 
+`rob_retire_ack` means "request processed" (always 1 when `rob_retire_req` is asserted), not "at least one retired" — use `rob_retire_count_actual` (Commit §3.2 note m2).
+
 ### 3.3 WB Update
 
-For each valid update `i` (where `i < wb_rob_update_size`), locate the entry by `wb_rob_update_seqnum[i]` (direct index computation or CAM lookup; `WB_ROB_LOOKUP_LATENCY` is 0 here) and write:
+For each valid update `i` (where `i < wb_rob_update_size`), locate the entry by **`(wb_rob_update_tid[i], wb_rob_update_rob_idx[i])`** — the P1 identity key: `rob_idx` IS the logical pointer, so this is a **direct index computation** (decode `(tid, rob_idx)` → physical slot), not a CAM; `wb_rob_update_seqnum[i]` is a diagnostic payload (`WB_ROB_LOOKUP_LATENCY` is 0 here) — and write:
 
 ```
 if wb_rob_update_set_completed[i]:
@@ -355,22 +417,28 @@ if count[tid] == 0:
 else:
     rob_status[tid]      = ROBSquashing
     done_squashing[tid]  = 0
-    squashed_seqnum[tid] = rob_squash_seqnum
+    squashed_seqnum[tid] = rob_squash_seqnum                  // diagnostic
+    squashed_pos[tid]    = alloc_no_of(rob_squash_rob_idx)
+                           - rob_squash_boundary_prev         // P7 functional bound
+                           // empty-ROB fallback: last_retired_alloc_no
     squash_it[tid]       = (tail_ptr[tid] - 1) mod ROBSize
 ```
 
-**Per-cycle invalidation walk:**
+**Per-cycle invalidation walk (P7 position-domain stop):**
 
 ```
 num_insts_to_squash = SquashWidth
 if bc_thread_exiting[tid]:                      // thread-exiting override
     num_insts_to_squash = count[tid]             // squash all remaining in one cycle
 for i in 0 .. num_insts_to_squash-1:
-    if rob_entry[squash_it[tid]].seqnum <= squashed_seqnum[tid]:
+    entry = rob_entry[squash_it[tid]]
+    if alloc_no_of(entry) <= squashed_pos[tid]:   // at-or-older than boundary
         done_squashing[tid] = 1
         break
-    rob_entry[squash_it[tid]].is_squashed = 1
-    rob_entry[squash_it[tid]].can_commit  = 1
+    entry.is_squashed = 1
+    entry.can_commit  = 1                         // drain-able (ADR 0034 §2)
+    if shared_fault_slot[tid].rob_idx == entry.rob_idx:
+        release_fault_slot(tid)                   // ADR 0040 §4 M2
     if squash_it[tid] == head_ptr[tid]:
         done_squashing[tid] = 1
         break
@@ -415,24 +483,30 @@ Per ADR 0005, forward replay is the ONLY recovery path (no backward-undo fallbac
 
 #### 3.6.1 Phase 2 — Forward Replay (oldest→youngest, surviving entries)
 
-- **Range:** `ckpt_seqNum < seqNum <= SQ` (where `SQ = rob_squash_walk_start_seqnum`).
-- **Start:** `replay_walk_ptr[tid] = ckpt_slot_index[tid]` (oldest surviving entry, i.e. the entry at `ckpt_seqNum + 1`).
-  - **P7 amendment (ADR 0010):** this START is **P8 scope and stays canonical** — replay begins at the **oldest live entry** (the ROB head) and runs to the existing position stop `alloc_no > SQ_pos`. The caller leaves `rob_squash_walk_ckpt_seqnum` at 0, so canonical is replay-all-from-oldest-live. Do **not** bound this start by `_state_ckpt_alloc_no` (that register is a save/restore diagnostic mirror only): on a mispredict the ckpt-restore and the walk issue in the same cycle, and a tail-side save position > `SQ_pos` would yield **zero** Phase-2 beats (defect B2). The walk tags each beat's phase itself (`rob_squash_walk_phase`: 0 = Phase-2, 1 = Phase-3, −1 = none); Rename consumes the bit.
+- **Functional range (P7):** allocation positions `alloc_no ≤ SQ_pos`, where `SQ_pos = alloc_no_of(rob_squash_walk_start_rob_idx) − rob_squash_walk_boundary_prev` (empty-ROB fallback: `last_retired_alloc_no`). The seqnum form `ckpt_seqNum < seqNum <= SQ` is the **diagnostic image** only.
+- **Start (canonical, B2 fix — ADR 0010):** `replay_walk_ptr[tid] = head_ptr[tid]` — replay begins at the **oldest live entry** and runs to the position stop `alloc_no > SQ_pos`. Do **not** bound the start by `ckpt_alloc_no`/`ckpt_slot_index` (save/restore diagnostic mirrors only): on a mispredict the ckpt-restore and the walk issue in the same cycle, and a tail-side save position > `SQ_pos` would yield **zero** Phase-2 beats (defect B2 → `PHYS_REG_INVARIANT DOUBLE-ALLOC`). A non-empty ROB must always have a start (assert).
 - **Direction:** oldest→youngest (REQUIRED — the youngest surviving rename of any arch reg must win).
-- **Per-cycle streaming:** for each entry, stream `(arch_reg, newPhysReg, seqNum, num_dests, allocated_new)` to Rename. Rename applies `setEntry(arch, newPhysReg)` for each destination where `allocated_new == 1`.
-- **Completion:** `rob_replay_walk_done` when `seqnum > SQ` is reached (the entry with `seqnum == SQ` is the last streamed beat).
+- **Skip:** entries already `is_squashed` (killed by a previous superseding squash) are skipped — their mappings were already reverted and their dests already freed; re-processing would double-free.
+- **Per-cycle streaming:** for each entry, stream `(arch_reg, newPhysReg, seqNum, num_dests, allocated_new)` to Rename, tagged `rob_squash_walk_phase = 0` (Rename consumes the phase bit instead of classifying by range). Rename applies `setEntry(arch, newPhysReg)` for each destination where `allocated_new == 1`.
+- **Completion:** `rob_replay_walk_done` when `alloc_no > SQ_pos` is reached (or the saved tail / current tail is reached).
 - **Back-pressure:** Phase 2 is NOT FIP-limited (it streams to Rename, not FIP). Rename is stalled during recovery and must accept every beat.
 
 ```
 replay_walk_in_progress[tid] = 1
-replay_walk_ptr[tid]         = ckpt_slot_index[tid]
+replay_walk_ptr[tid]         = head_ptr[tid]        // B2 fix: oldest live entry
 for i in 0 .. SquashWidth-1:
+    if replay_ptr == walk_tail:                     // all entries at squash time done
+        rob_replay_walk_done = 1; replay_walk_in_progress[tid] = 0; break
     entry = rob_entry[replay_walk_ptr[tid]]
-    if entry.seqnum > SQ:                 // past the surviving range
+    if alloc_no_of(entry) > SQ_pos:                 // past the surviving range
         rob_replay_walk_done          = 1
         replay_walk_in_progress[tid]  = 0
         break
+    if entry.is_squashed:                           // already reverted by an older squash
+        replay_walk_ptr[tid] = (replay_walk_ptr[tid] + 1) mod ROBSize
+        continue
     rob_squash_walk_valid[i]         = 1
+    rob_squash_walk_phase[i]         = 0
     rob_squash_walk_seqnum[i]        = entry.seqnum
     rob_squash_walk_num_dests[i]     = entry.num_dests
     rob_squash_walk_arch_reg[i]      = entry.flat_dest_reg
@@ -547,45 +621,59 @@ ADR-0045 §4 and unclaimed by ADR-0046, was **deleted by P7 (ADR 0010)** along w
 SRE seqnum fields; the SRE dict is now `{state, youngest_pos, boundary_pos}`.
 
 ```
+// The operative Phase-3 algorithm (revisions 6i/6j; the pre-6i seqnum-stop
+// pseudocode is RETIRED — it spuriously reports done on ring wrap and strands
+// squashed dests).
 free_walk_in_progress[tid] = 1
-free_walk_ptr[tid]         = (tail_ptr[tid] - 1) mod ROBSize
-for i in 0 .. SquashWidth-1:
-    entry = rob_entry[free_walk_ptr[tid]]
-    if entry.seqnum <= SQ:                 // entered surviving range
-        rob_free_walk_done             = 1
-        free_walk_in_progress[tid]     = 0
-        break
-    rob_squash_walk_valid[i]         = 1
-    rob_squash_walk_seqnum[i]        = entry.seqnum
-    rob_squash_walk_num_dests[i]     = entry.num_dests
-    rob_squash_walk_arch_reg[i]      = entry.flat_dest_reg
-    rob_squash_walk_allocated_new[i] = entry.allocated_new
-    rob_squash_walk_new_phys_reg[i]  = entry.phys_dest_reg
-    rob_entry[free_walk_ptr[tid]].is_squashed = 1
-    free_walk_ptr[tid] = (free_walk_ptr[tid] - 1) mod ROBSize
+free_walk_ptr[tid]         = (tail_ptr[tid] - 1) mod ROBSize   // youngest squashed
+fip_stall                  = cmt_fip_full                       // ADR 0002: Phase-3 only
+if not fip_stall:
+    for i in 0 .. SquashWidth-1:
+        entry = rob_entry[free_walk_ptr[tid]]
+        in_range = (rob_squash_walk_req and alloc_no_of(entry) > SQ_pos)   // R5
+                   or in_sre_union(tid, alloc_no_of(entry))                // §3.6.2
+        if in_range and entry.can_commit and not entry.reclaimed:          // free-on-complete
+            rob_squash_walk_valid[i]         = 1
+            rob_squash_walk_phase[i]         = 1
+            rob_squash_walk_seqnum[i]        = entry.seqnum
+            rob_squash_walk_num_dests[i]     = entry.num_dests
+            rob_squash_walk_arch_reg[i]      = entry.flat_dest_reg
+            rob_squash_walk_allocated_new[i] = entry.allocated_new
+            rob_squash_walk_new_phys_reg[i]  = entry.phys_dest_reg
+            entry.reclaimed = 1                       // free-once (R7)
+        if free_walk_ptr[tid] == head_ptr[tid]:
+            break
+        free_walk_ptr[tid] = (free_walk_ptr[tid] - 1) mod ROBSize
+// Completion test (6j): True iff NO in-range ∧ ¬reclaimed entry remains
+// anywhere in the ROB — a full live-window scan; the retire gate
+// (§3.2 squashed_only ∧ reclaimed) makes the scan retirement-proof.
+rob_free_walk_done = not any(in_sre_union(tid, alloc_no_of(e)) and not e.reclaimed
+                             for e in live_window(tid))
+if rob_free_walk_done:
+    free_walk_in_progress[tid] = 0
 ```
 
 **Simultaneous walks.** Phase 2 and Phase 3 proceed SIMULTANEOUSLY at CL (disjoint entry regions; Pure Pending-Process Pattern — no port constraint at CL). RTL derivation may choose sequential if port budget requires.
 
 **Empty-ROB fast path (M3).** When `count[tid] == 0` and `rob_squash_walk_req` is asserted, combinatorially assert `rob_replay_walk_done = 1` and `rob_free_walk_done = 1`.
 
-**Abort generation.** Assert `rob_squash_walk_abort` when `rob_squash_req && (replay_walk_in_progress[tid] || free_walk_in_progress[tid])`. In the abort cycle: both walk-done signals → 0; `rob_squash_walk_valid[]` → 0; both walk pointers re-initialized using the new `tail_ptr` and `ckpt_seqNum`.
+**Abort generation.** Assert `rob_squash_walk_abort` when `rob_squash_req && (replay_walk_in_progress[tid] || free_walk_in_progress[tid])`. In the abort cycle: both walk-done signals → 0; `rob_squash_walk_valid[]` → 0; both walk pointers re-initialized from the NEW squash (Phase 2 → `head_ptr`, Phase 3 → new `tail_ptr − 1`; bounds = the new `SQ_pos`/walk tail — never `ckpt_*`, B2).
 
 The new walk begins in the cycle following the abort. Rename must discard any partially-processed walk data upon observing `rob_squash_walk_abort`.
 
-**Seqnum monotonicity precondition.** Both walks' termination tests rely on sequence numbers being strictly monotonic within each thread's live ROB range. This holds because seqnums are assigned at fetch in program order and the ROB preserves program order per thread. After a squash, the surviving range `[head_ptr .. tail_ptr-1]` remains monotonic because the squash removes a suffix (youngest entries) and preserves the prefix.
+**Position monotonicity precondition (P7).** Both walks' termination tests rely on allocation positions being strictly monotonic within each thread's live ROB range (`alloc_no_of` is a FIFO rank). This holds because allocation is count-based and program-ordered per thread. After a squash, the surviving range `[head_ptr .. tail_ptr-1]` remains monotonic because the squash removes a suffix and preserves the prefix. The seqnum form of the precondition is the diagnostic image only.
 
-### 3.7 Find by Sequence Number
+### 3.7 Find by Slot Identity (P1)
 
 ```
 for slot in head_ptr[tid] .. tail_ptr[tid]-1 (modular):
-    if rob_entry[slot].seqnum == rob_find_seqnum:
+    if rob_entry[slot].rob_idx == rob_find_rob_idx:
         rob_find_inst = rob_entry[slot]
         return
 rob_find_inst = invalid
 ```
 
-Use the same seqnum-to-slot lookup hardware as WB updates. `rob_find_inst` is combinational (0-cycle CAM latency).
+The P1 identity match is on `rob_idx` (`rob_find_seqnum` is a diagnostic payload). Because `rob_idx` IS the slot's logical pointer, the indexed variant (`rob_peek`, §1.6) addresses the slot directly and checks the identity + live-window + ¬squashed conditions — that is the branch-rate form; the window scan above is the corrective-lookup form. Both are combinational (0-cycle).
 
 ### 3.8 Free-Entry Query
 
@@ -606,7 +694,7 @@ Use the same seqnum-to-slot lookup hardware as WB updates. `rob_find_inst` is co
 | WB update → commit eligibility | 1 cycle (Pure Pending-Process Pattern) | Per ADR 0004: WB updates applied in `@update_ff` are visible to Commit reads in the next cycle. Conscious simplification from the gem5 block spec's two-phase SRAM (0-cycle) design; see CONTEXT.md "State Update Patterns" |
 | Squash invalidation | `ceil(num_squashed / SquashWidth)` cycles | Rename and Fetch are stalled while `rob_status == ROBSquashing`. Override: `count[tid]` cycles when `bc_thread_exiting[tid]` (Section 3.5) |
 | Recovery walk | `ceil(num_squashed / SquashWidth)` + stall cycles when `cmt_fip_full` asserted | Streaming response, done asserted with last beat (ADR 0002: back-pressure when FIP FIFO full) |
-| Find by seqnum | 0 cycles (direct index/CAM) or 1 cycle (SRAM index array) | Share lookup with WB update |
+| Find / peek by `rob_idx` | 0 cycles (direct index) | P1 identity; `rob_peek` addresses the slot directly |
 
 ### 4.2 SRAM Port Schedule
 
@@ -626,7 +714,7 @@ Per ADR 0004, the WB→commit latency is 1 cycle (the half-cycle write/read spli
 
 A minimum 2R/3W configuration supports all agents without time-multiplexing. With the half-cycle schedule, 2R/2W is sufficient by sharing write port 2 between WB update and squash invalidation across half-cycle phases. The three-stream worst case (insert + WB + squash) is conservative because Rename is stalled during active squash (`bc_rob_squashing`), so `InsertWidth = 0` after the squash-initiation cycle.
 
-**Write priority on conflicting entries:** squash invalidation > WB update > clear canCommit > insert.
+**Write priority on conflicting entries (CL `@update_ff` order):** walk-state commit → reclaim stamps → checkpoint metadata → squash initiation → squash invalidation > WB update > insert > retire > clear canCommit. The ordering guarantees: a WB update targeting a just-squashed entry is discarded (§3.3); a same-cycle squash beats the insert-time `youngest_seqnum` update (§3.5.1). `clear canCommit` runs last because it always targets the head while insert targets the tail (they cannot conflict on one slot in a live ring).
 
 ---
 
@@ -713,6 +801,11 @@ Commit retries retirement
 | `done_squashing[tid]` | 1 |
 | `squashed_seqnum[tid]` | 0 |
 | `youngest_seqnum[tid]` | 0 (checker/diagnostic only — §3.5.1) |
+| `alloc_count[tid]` | 0 (P7 position counter) |
+| `last_retired_alloc_no[tid]` | −1 (P7: none retired yet) |
+| `squashed_pos[tid]` / `walk_sq_pos[tid]` | 0 (P7; don't-care while `rob_status == Idle`) |
+| `ckpt_gen[tid]` | 0 (P8 window generation) |
+| `ckpt_alloc_no[tid]` | −1 (P7 diagnostic mirror: before-all) |
 | `_state_sre_list[tid][sid]` | All SREs `IDLE` (`{state: IDLE, youngest_pos: 0, boundary_pos: 0}`); `_state_dispatching_sre_id[tid] = -1`. Reset because the SRE list is now read by **both** the IQ and Commit (`rob_sre_query`, §1.6). |
 | `replay_walk_in_progress[tid]` | 0 |
 | `free_walk_in_progress[tid]` | 0 |

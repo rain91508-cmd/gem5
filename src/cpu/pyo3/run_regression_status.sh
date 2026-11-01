@@ -56,6 +56,9 @@ export PYTHONHASHSEED=0
 # read as a gate on code that never ran; the `l2=` token on each RESULT line is the
 # fix for that, and this header is the second half of it.
 L2FLAG="${PYO3_L2:-}"
+# TAGE-6c.4: the composed cPred-L2 engine.  UNSET means the shipped gshare;
+# TAGE implies `--l2 4` (BPU 1.6.2a), so run it with PYO3_L2=4.
+L2TYPEFLAG="${PYO3_L2_TYPE:-}"
 
 # Per-run base seed for the schedule-permutation seed: CI injects
 # PYO3_BASE_SEED=${{ github.run_id }}; local runs vary by wall-clock so
@@ -131,7 +134,7 @@ run_one() {
   # RESULT line last, preceded by a machine-readable `PERF <k=v,...>` group
   # line on a halted (PASS/FAIL) run. We reduce it to ONE atomic line per test
   # below, appending the perf keys as a `perf=` tail token.
-  out=$(env "${permargs[@]}" SCHED_ORDER_RECORD=1 timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" ${L2FLAG:+--l2 "$L2FLAG"} 2>&1)
+  out=$(env "${permargs[@]}" SCHED_ORDER_RECORD=1 timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" ${L2FLAG:+--l2 "$L2FLAG"} ${L2TYPEFLAG:+--cpred-l2-type "$L2TYPEFLAG"} 2>&1)
   rc=$?
   t1=$(date +%s); el=$((t1-t0))
   # Schedule identity folded into the same token (see run_cosim_all.sh): a PASS
@@ -174,11 +177,11 @@ run_one() {
 export -f run_one
 export -f perm_seed
 export WORKER ISA_DIR MAX_CYCLES TIMEOUT FENCE_I_CYCLES MA_DATA_CYCLES \
-       LRSC_CYCLES VV_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY L2FLAG \
+       LRSC_CYCLES VV_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY L2FLAG L2TYPEFLAG \
        BASE_SEED PYO3_SCHED_PERM PYO3_SCHED_MODE
 
 echo "=== FULL STATUS.MD REGRESSION (canonical, PYMTL3_SEED=0 PYTHONHASHSEED=0, PYO3_PYMTL3_COPY=${PYO3_PYMTL3_COPY:-<unset/canonical>}) ==="
-echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} perm_base=${BASE_SEED} det=1 l2=${L2FLAG:-<off: one-cycle config>} ic_rand=${PYO3_IC_RAND:-0} ic_rand_seed=${PYO3_IC_RAND_SEED:-1} ic_cap=${PYO3_IC_MAX_OUTSTANDING:-0}"
+echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} perm_base=${BASE_SEED} det=1 l2=${L2FLAG:-<off: one-cycle config>} l2type=${L2TYPEFLAG:-gshare} ic_rand=${PYO3_IC_RAND:-0} ic_rand_seed=${PYO3_IC_RAND_SEED:-1} ic_cap=${PYO3_IC_MAX_OUTSTANDING:-0}"
 echo ""
 
 TMP_RESULTS="$(mktemp "$PYO3/.regression_results.XXXXXX")"

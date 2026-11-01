@@ -401,6 +401,13 @@ class CommitCL(Component):
         # for the unrelated dead field).  A LEVEL: refreshed every cycle from the
         # committed FSM state, high while this thread sits in SquashAfterPending.
         s._next_bc_serialize_after_squash = [False] * s._cfg_max_threads
+        # Q12 (plan-set 2026-10-31; ICache_Block_Spec §3.8/§5.6): the fence.i
+        # flush raise — an EVENT (one beat per fence.i squash fire, raised in
+        # squashAfter Phase 2), carried on CommitInfo.icacheFlush and consumed
+        # by Fetch (`icache_flush`, one FLUSH_INVALIDATE_ALL request).
+        # Fire-and-forget: no ack-wait, no stall.  NOT the deleted ADR-0052
+        # D10 store-gated raise — a retiring store never sets this.
+        s._next_bc_icache_flush = [False] * s._cfg_max_threads
         s._next_bc_decode_squash = [False] * s._cfg_max_threads
 
         # ------------------------------------------------------------------
@@ -782,6 +789,9 @@ class CommitCL(Component):
                 s._next_bc_non_spec_seqnum[tid] = 0
                 s._next_bc_strictly_ordered[tid] = False
                 s._next_bc_serialize_after_active[tid] = False
+                # Q12: the fence.i flush raise is a one-cycle EVENT — the
+                # squashAfter Phase-2 arm sets it for the fire cycle only.
+                s._next_bc_icache_flush[tid] = False
                 # The serialize-after squash is the one this thread's FSM is
                 # ABOUT TO FIRE: Phase 2 (:1088) runs in the cycle the committed
                 # state is SquashAfterPending and raises `_next_bc_squash` in
@@ -1128,6 +1138,15 @@ class CommitCL(Component):
                         s._next_bc_rob_alloc_count[tid] - 1
                     )
                     commit_new_status[tid] = CommitStatus.ROBSquashing
+                    # Q12 (ICache_Block_Spec §3.8/§5.6): THIS squash is the
+                    # fence.i flush event — raise FLUSH_INVALIDATE_ALL toward
+                    # the I-Cache on `icache_flush` (via CommitInfo.icacheFlush
+                    # → Fetch).  Fire-and-forget: no ack-wait, no stall.
+                    # Phase 2 fires once per fence (the FSM leaves
+                    # SquashAfterPending in this same cycle), so the raise is
+                    # one beat per fence.i squash — never a storm, even when
+                    # the squash signal repeats on later beats.
+                    s._next_bc_icache_flush[tid] = True
                     # M-C fix (plan-set 2026-09-07 §Problem M-C): FIP ring
                     # carried across superseding squashes — no clear (see the
                     # trapSquash site above for the full rationale and the
@@ -3608,6 +3627,7 @@ class CommitCL(Component):
                 s._next_bc_serialize_after_squash = [
                     False
                 ] * s._cfg_max_threads
+                s._next_bc_icache_flush = [False] * s._cfg_max_threads
                 s._next_bc_decode_squash = [False] * s._cfg_max_threads
             else:
                 for tid in range(s._cfg_max_threads):
@@ -3916,6 +3936,11 @@ class CommitCL(Component):
             return s._next_bc_serialize_after_squash[tid]
 
         s.get_bc_serialize_after_squash = get_bc_serialize_after_squash
+
+        def get_bc_icache_flush(tid):
+            return s._next_bc_icache_flush[tid]
+
+        s.get_bc_icache_flush = get_bc_icache_flush
 
         def get_bc_decode_squash(tid):
             return s._next_bc_decode_squash[tid]

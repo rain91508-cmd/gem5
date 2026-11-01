@@ -174,9 +174,9 @@ be constructed, which is why no test ever noticed.
 |---|---|---|
 | `valid`, `tid` | 1, Tw | |
 | `type` | 1 | `0` = bulk (Commit's trap/simple), `1` = corrective. (v1 type=2 placeholder: **deleted**; the bulk resteer and drain arms are deleted — BAC §1.4, §3.2 P5) |
-| `bb_idx` | BBRowIdxWidth | **The squash's FLUSH POINT — never the live in-flight row.** The law is a **naming** rule: the anchor is the row stamped by the **instruction that caused the squash**, supplied by that instruction's own producer and validated by BAC's `_anchor_or_fail` before the request reaches this port (BAC §1.3/§1.4). Absent (`None`), negative, or not `is_reachable` is a **hard error**; there is no fallback. |
-| | | - **type 1 (mispredict):** the mispredicting branch's own row, from `bc_commit_bb_idx` — the ROB head's row latched when the squash was set. |
-| | | - **type 0 (bulk: trap / front correction):** the row of the FT that **contains** the correcting branch or resume PC, from its producer (`bc_bb_idx` / `dec_bpu_bb_idx`). Senders **can** and must supply a row of their own; the drain leg is deleted (BAC §3.2 P5) and so is Fetch's third name in this list, `bac_resteer_req_bb_idx` (ADR-0052 D16 #116, BAC §1.4) — the law is unchanged with two sources. |
+| `bb_idx` | BBRowIdxWidth | **The squash's FLUSH POINT — never the live in-flight row.** The law is a **naming** rule: the anchor is the row stamped by the **instruction that caused the squash**, supplied by that instruction's own producer and validated by BAC's `_anchor_or_fail` before the request reaches this port (BAC §1.3/§1.4). Absent (`None`), negative, or not `is_reachable` is a **hard error**; there is no fallback to a different row. |
+| | | - **type 1 (mispredict):** the mispredicting branch's own row — commit origin from the `bc_bb_idx` latch (the row latched at squash-set), decode origin from the stamped `dec_bpu_bb_idx`. **Never `bc_commit_bb_idx`:** that is the commit walk signal (BAC §3.6), the retiring instruction's row, which can sit at the list tail while the causing instruction's row is older; anchoring at it freed almost nothing and stranded every flushed row (F-73). The earlier statement naming `bc_commit_bb_idx` here is superseded. |
+| | | - **type 0 (bulk: trap / front correction):** the row of the FT that **contains** the correcting branch or resume PC. Commit origin: the `bc_bb_idx` latch only — a bad latch fails outright, with no covering rung. Decode origin, in order: the stamped `dec_bpu_bb_idx` when it names a live row, else the FTQ entry covering the branch PC via `ftq_bb_idx_covering(dec_bpu_pc)` (BAC §1.3/§1.6: an 8-entry range compare, first match from the FTQ's committed head) when it names a live row, else FAIL. The covering rung is not a fallback to a different row — the covering row *is* the containing FT's row, so it satisfies this naming rule rather than excepting it — and it is the sole FTQ-read exception: never the FTQ head/oldest row (`get_oldest_bpu_anchor` has no BAC caller), never `BPU.cur_bb_idx`, never `bc_commit_bb_idx`. Senders **can** and must supply a row of their own; the drain leg is deleted (BAC §3.2 P5) and so is Fetch's third name in this list, `bac_resteer_req_bb_idx` (ADR-0052 D16 #116, BAC §1.4) — the law is unchanged with two sources (Commit and Decode only). |
 | `pc, target, taken` | Addr, Addr, 1 | Corrective payload (type 1) / redirect pc (type 0 informational) |
 | `br_type, is_call, is_uncond, inst_size` | 3,1,1,1b | Corrected branch class (`inst_size` 0/1 per §1.2) |
 | ~~`k_cnt`~~ | — | **DELETED** — derived at use from the row bitmap (§0). No `k_cnt` field on this or any other port |
@@ -420,8 +420,9 @@ requires the multi-cycle transport (`L2Enable = true`) and
 `predict_latency = 4`; no single-cycle TAGE configuration exists (GK-2). The
 design record is ADR-0049 §10/§11, ADR-0050, and the plan-set
 `2026-09-26-plan-set-l1-l2-tage.md` S2/S3/S13–S17/S20/S21b. This section is
-normative for phase 2B; the current model rejects `TAGE` until the phase-2B
-implementation lands.
+normative for phase 2B; the model selects `TAGE` only with `L2Enable = true`
+and `predict_latency = 4`. The transport's finalize/checkpoint wiring is the
+remaining phase-2B increment.
 
 **1. Geometry.**
 
@@ -429,11 +430,11 @@ implementation lands.
 |---|---|
 | Tagged tables | 8 tables, each 1024 entries = **32 banks × 32 entries**; direct-mapped; 1RW per bank |
 | Entry | `{valid, tag[12], counter[2], useful[2]}` = 17 b |
-| Write buffer | 2 entries per bank; read-first; **write-to-read bypass**; one atomic event |
-| Base | 1024 × 2 b = 32 banks × 32; 1RW; 2-entry buffer; PC-indexed; separate array |
-| Path | 400-bit branch-PC path, 10 b per branch; 8 × 10-bit `H_i`; 80-bit checkpoint image; `G_i = rotl10(H_i, i)` |
+| Write buffer | **4 entries per bank**; read-first; **write-to-read bypass**; one atomic event (ADR-0050 D5's L2 depth) |
+| Base | 1024 × 2 b = 32 banks × 32; 1RW; 4-entry buffer; PC-indexed; separate array |
+| Path | **Raw 400-bit branch-PC path `P`**, 10 b per branch, held in the `front`/`lookahead` registers; 8 × 10-bit `H_i` folds derived from `P`; `G_i = rotl10(H_i, i)`; the checkpoint carries raw `P` **and** `H_i` |
 | History lengths | `L = [4, 8, 16, 32, 64, 128, 256, 400]` |
-| Window read | 16 slot keys × 9 arrays = **144 reads**; 16 active banks/table, 16 idle for writes |
+| Window read | 16 slot keys × 9 arrays = **144 reads**; 16 active banks/table, 16 idle (available to writes; a member's own bank is active — §5's port rule) |
 | Pipeline | 4 stages; `predict_latency = 4` |
 
 The path is the only TAGE history. On every branch:
@@ -445,8 +446,15 @@ H_i = xor-fold of the 10-bit slices of the most recent L_i bits of P
 G_i = rotl10(H_i, i)          # i = table index 0..7
 ```
 
-`H_i` and `G_i` are 10 bits each; the checkpoint stores the eight `H_i`
-(8 × 10 = 80 bits) and derives `G_i` from the rotation.
+`H_i` and `G_i` are 10 bits each. **`P` is the state and `H_i` is a derived
+image, not a substitute for it.** A fold is not closed under the 10-bit shift:
+updating `H_i` after a branch needs the slices leaving each `L_i` window, and
+`H_i` does not retain them. The checkpoint therefore stores both raw `P` (the
+restore base, 400 b) and the eight `H_i` (the resolve's index/tag image,
+80 b); `G_i` is derived. The `front` and `lookahead` registers are raw `P`.
+The four- and eight-bit lengths are deliberately shorter than one 10-bit
+branch key: tables 0 and 1 are near-PC-indexed tables that overlap the base by
+construction, not an error in the ladder.
 
 **2. Index and tag.**
 
@@ -468,14 +476,16 @@ is 1024 two-bit counters.
 
 **3. State, snapshot and checkpoint.**
 
-- The TAGE owns the 8 tagged tables, the base, the per-bank 2-entry buffers
-  and bypasses, and the `front`/`lookahead` path registers.
+- The TAGE owns the 8 tagged tables, the base, the per-bank 4-entry buffers
+  and bypasses, and the `front`/`lookahead` raw-`P` path registers.
 - The **snapshot** is produced by the stage-3 select: per window slot, the
   provider and alternate `{tagged, table, index, tag, useful}`, the D6 sat bit,
   and the base `{pred, index}`. `tagged = 0` means that side is the base; the
   tagged `index/tag/useful` fields are then don't-care and the base fields are
   authoritative. The terminal slot's snapshot is the one that reaches the
-  checkpoint.
+  checkpoint; the other slots' final counters are the L1 fill values and ride
+  the stage-3 → stage-4 pipeline registers. Their provider/alternate snapshots
+  are not carried, because only the terminal's is stored.
 - The **checkpoint payload** is the compact terminal map below. The L1 cPred
   owns the checkpoint list; the TAGE is a reader/writer through the generalized
   checkpoint interface; the gshare and bimodal engines use only the `ghr` field
@@ -483,7 +493,8 @@ is 1024 two-bit counters.
 
 | Field | Width | Notes |
 |---|---|---|
-| `path` | 80 (8 × 10 `H_i`) | the folded path; `G_i` derived |
+| `path` (raw `P`) | 400 | the pre-window branch-PC path; the corrective's restore base |
+| `H_i` | 80 (8 × 10) | folds of raw `P`; the resolve's index/tag image; `G_i` derived |
 | `ghr` | 20 | the L1 H0 image |
 | `provider` | tagged 1 + table 3 + index 10 + tag 12 + useful 2 | terminal; `tagged=0` selects the base fields |
 | `alternate` | tagged 1 + table 3 + index 10 + tag 12 + useful 2 | terminal; `tagged=0` selects the base fields |
@@ -492,27 +503,46 @@ is 1024 two-bit counters.
 | `valid` / spare | remainder | |
 
 The checkpoint index is the row's `ckpt_idx`. The payload is written in two
-parts: the path and GHR at allocation (or the in-flight commit), and the
-terminal provider/alternate/useful/sat/base at stage 4. Interior members are
-not stored; their provider/alternate is recomputed at resolve from the
-checkpoint path and the member key (S16). Provider/alternate counters, current
-useful bits, allocation candidates and the base counter are read from the
-tables at resolve, never from the checkpoint.
+parts: **raw `P`, the `H_i` image and the GHR at allocation** (from the
+pre-window image; `P` is the committed `front` before that finalize's advance,
+and `H_i` is the carried in-flight image), and the terminal
+provider/alternate/useful/sat/base at stage 4. Stage 4 never rewrites the
+path. Interior members are not stored; their provider/alternate is recomputed
+at resolve from the checkpoint `H_i` and the member key (S16). The ruled S16
+policy and its accepted risk are explicit: an older resolve's allocation can
+replace the entry that would have been an interior member's provider; the
+recompute then selects the table that currently matches (or the base) and the
+training applies there. The damage is bounded to that one training event and
+never changes a prediction or architectural state. Per-member provider
+identity is not carried to resolve: it would have to persist from finalize to
+commit, i.e. be a per-row structure (16 members × 28 b × 32 rows ≈ 14 Kib per
+thread for the provider alone, ≈ 28 Kib with the alternate), not a four-stage
+skid register. Provider/alternate counters, current useful bits, allocation
+candidates and the base counter are read from the tables at resolve, never
+from the checkpoint.
 
 **4. Prediction — the four stages.**
 
 | Stage | Work |
 |---|---|
-| **1 — accept + index** | BPU accept; L1 batch read; BTB window read; path lookahead; index formation (`bank`, `within`, `H_i`); the `window_at` request; the in-flight image (`ghr` + 80-bit path) |
-| **2 — TAGE read** | The 9 arrays' 1RW read (32 banks/table; 16 active; 144 reads); the 2-entry buffer compare and write-to-read bypass; register the 144 `{tag,data}` outputs |
-| **3 — select** | Compute the 12-bit tag (`G_i`) and compare 144 tags; 16 × 9 longest-match priority; provider/alternate/base; the 16 final counters; the terminal snapshot; the BPU snapshot query |
-| **4 — finalize** | BPU per-member vetting; L2 triple; retry; L1 fill; D6 sat; checkpoint write; emit/FTQ |
+| **1 — accept + index** | BPU accept; L1 batch read; BTB window read; path lookahead; index formation (`bank`, `within`, `H_i`); the `window_at` request; the in-flight image (`ghr` + 80-bit `H_i`) |
+| **2 — TAGE read** | The 9 arrays' 1RW read (32 banks/table; 16 active; 144 reads); the 4-entry buffer compare and write-to-read bypass; register the 144 `{tag,data}` outputs |
+| **3 — select** | Compute the 12-bit tag (`G_i`) and compare 144 tags; 16 × 9 longest-match priority; provider/alternate/base; the 16 final counters; the terminal snapshot; the BPU snapshot query; register the 16 final counters + the terminal snapshot into the stage-4 slot |
+| **4 — finalize** | BPU per-member vetting; L2 triple; retry; L1 fill (from the stage-3 registers); D6 sat; checkpoint write (terminal fields only); emit/FTQ |
 
 `window_at` is issued at stage 1; the final counters and the terminal snapshot
 are available at stage 3; the BPU finalize and checkpoint write are stage 4.
 The one-cycle slack between stage 3 and stage 4 is the transport's
 `predict_latency = 4`. The in-flight bound and skid depth are 4; `ready`
 deasserts at the bound as §1.8/§3.9.
+
+**Stage budget (NAND2-equivalent, design estimate).** Stage 1 ≈ 10-12,
+stage 2 ≈ 10-14 (the SRAM read is modeled at 4-6), stage 3 ≈ 8-13, stage 4
+≈ 6-9. Stage 3's 144 12-bit compares are shallow and its 9-way priority is
+≈ 4 levels, so the estimated imbalance is within one stage of the others. If
+a stage does not close at implementation, the only allowed remedy is to split
+select and raise `predict_latency` to 5, updating the transport bound and
+BAC §9 together; silently re-staging is not a legal change.
 
 The **provider** is the longest matching tagged table; the **alternate** is the
 next matching tagged table, or the base when no next match exists. If no tagged
@@ -556,41 +586,85 @@ the table state; it does not widen the train message.
 - **D6.** The row's `sat_bitmap` term is the conjunction of the L1 accept read
   and the provider's counter read in the row's direction (the tagged
   provider's counter, or the base counter when the base is the provider). A
-  set bit withholds **only the provider counter RMW**; the useful update (when
-  the provider is tagged), both allocations and the base counter always
-  execute.
+  set bit withholds **only the provider counter write**; the provider entry's
+  tag and useful bit are read anyway (provider selection and the useful
+  update), so on the TAGE path the filter saves a write-buffer slot, not a
+  read. If an interior member's recompute selects a different provider, the
+  sat bit is the predict-time provider's sample; withholding on it is part of
+  the same accepted S16 risk (at most one training event), not a second rule.
+  The useful update (when the provider is tagged), both allocations and the
+  base counter always execute.
 - **Atomic event.** The four writes — provider counter + useful (one entry),
   the two allocation entries, and the base — target the member's bank in four
-  arrays. `train_req.rdy()` is true iff all four target banks' 2-entry buffers
-  have room; acceptance enqueues all four writes atomically. The event is
-  counted once in `cpred_l2_train_writes`; `cpred_l2_train_law_skipped` and
-  `cpred_l2_train_skid_full` retain their §7.1 meanings, with "event" in place
-  of "write". A table read at resolve returns the merged value (buffer
-  bypass); the write completes when its bank's port is free (read-first).
-- **Path update.** The resolve also shifts the actual branch into the path
-  (`P = ((P << 10) | (key & 0x3FF)) & mask`). This is the front-path update;
-  the next stage-1 lookahead starts from it unless a squash/retry restores an
-  older checkpoint.
+  arrays. `train_req.rdy()` is true iff all four target banks' **4-entry**
+  buffers have room; acceptance enqueues all four writes atomically. The event
+  is counted once in `cpred_l2_train_writes`; a refused event is held by the
+  caller in §3.8's single pending slot and re-offered — it is **never
+  dropped** (D5), so `cpred_l2_train_skid_full` remains a should-never-fire
+  and a non-zero value is a sizing or liveness defect.
+  `cpred_l2_train_law_skipped` keeps its §3.8 meaning. A table read at resolve
+  returns the merged value (buffer bypass); the write completes when its
+  bank's port is free (read-first).
+- **Resolve port budget.** A training event reads the entries it must inspect
+  — worst case the eight tagged tables' entries at the branch's indices plus
+  the base — because an interior member's provider identity is recomputed; the
+  provider counter is one of those entries, so the RMW's read is not an
+  additional access. The four writes are the atomic event. All accesses are
+  per-bank 1RW and share the window read's arbitration. The 16 banks a window
+  leaves idle are available to writes, but **a member's own bank is one of the
+  window's 16 active banks**, so a repeated window can present a read every
+  cycle. The arbiter therefore lets a buffered write take its bank after at
+  most one read-first deferral; the affected window read is deferred one cycle
+  (the D3 bypass serves a same-cell read, and a different-cell read is
+  re-issued), so a bank serving a repeated window alternates read/write and the
+  pipeline takes a bubble. If the arrival rate still exceeds that drain, the
+  event is refused and held (§5), so the outcome is a stall, never a lost
+  update.
+- **History mutation.** A resolve mutates no history (A4). The front path's
+  advance happens at finalize (§6); the resolve reads the checkpoint's `H_i`
+  image to index the tables and does not shift `P`. A corrective's path
+  repair is §6's restore-and-re-apply rule, the path analogue of §3.4's
+  `g' = (ckpt.ghr << (k_cnt + 1)) | Z.taken`.
+- **Useful aging.** There is no global useful-bit reset (S17, ruled). The
+  accepted risk is that an always-right provider keeps the long tables'
+  useful bits set, drives `uroom` to 0, and starves new allocations. The 2B
+  plan counts `uroom = 0` on mispredicts and runs a long-run saturation test;
+  an adaptive reset returns only if that measurement shows starvation.
 
 **6. Path lifecycle.**
 
-- **Stage 1 (accept):** the `lookahead` path advances with the predicted
-  branches of the accepted FT. The in-flight record carries the 80-bit path
-  and the 20-bit GHR (`tag_image`), so the window read hashes the same path
-  that the prediction used.
-- **Stage 4 (finalize):** `front ← lookahead`; the checkpoint payload receives
-  the 80-bit path (the eight `H_i`) and the GHR.
-- **Resolve:** the actual branch is shifted into the front path; a corrective
-  that follows restores the front from the checkpoint it names, exactly as
-  §3.4's checkpoint restore does for the GHR.
-- **Squash/retry:** `lookahead ← front` (or the named checkpoint), so the next
-  stage-1 read cannot use a path from a discarded branch stream.
+- **State.** `front` and `lookahead` are raw 400-bit `P` registers. `H_i` is
+  derived at stage 1 for the window read and carried as the window's 80-bit
+  history image; it is never the state.
+- **Stage 1 (accept):** the `lookahead` `P` advances with the accepted FT's
+  predicted branch keys. The in-flight record carries the 80-bit `H_i` and
+  the 20-bit GHR (`tag_image`), so the window read hashes the same path that
+  the prediction used. Raw `P` is not carried: the checkpoint's `P` is the
+  committed `front` at that window's finalize, before the finalize advance,
+  and in-order finalize makes that equal the window's pre-image for every
+  window that reaches finalize (a retry kills the younger windows instead).
+- **Stage 4 (finalize):** the checkpoint allocated this cycle receives the
+  **pre-window raw `P`** (`front` before the advance), the carried `H_i` and
+  GHR, and — as the terminal fields — the stage-3 terminal snapshot. Then
+  `front` advances: `P` with the FT's final branch keys (10 b each, program
+  order) and the GHR with the final direction bits. Stage 4 does not rewrite
+  the checkpoint's path from the post-advance value.
+- **Resolve:** no history mutation (A4). The training reads `payload.H_i` to
+  index the member's tables; it never shifts `P`.
+- **Corrective (`§3.4` type 1):** restore `front.P` from the anchor
+  checkpoint's raw `P`, then re-apply the row's leading members' keys and
+  `Z`'s own key in program order (`P = (P << 10) | key`, repeated
+  `k_cnt + 1` times). This is the path analogue of `g'`; the GHR's `g'`
+  carries `Z.taken`, the path carries only PCs.
+- **Squash/retry:** a retry does `lookahead ← front`; a squash's path repair
+  is the corrective rule above. A retry cannot use `P` from a discarded
+  branch stream, and the raw `P` makes both restores exact.
 - The L1 gshare/bimodal engines ignore the path fields; the generalized
   `advance_front`, `update_hist`, `set_ghr`, `squash_to` and `retry_restore`
   surfaces carry the path for the TAGE and the GHR for all engines. The
-  history image is the pair `{ghr, path}`; a surface that changes one changes
-  the other for the TAGE, while the GHR-only engines see their previous
-  behavior.
+  history image is the triple `{ghr, P, H_i}`; a surface that changes one
+  changes the others for the TAGE, while the GHR-only engines see their
+  previous behavior.
 
 **7. Checkpoint interface.**
 
@@ -600,22 +674,32 @@ read the GHR through `cfg_chkpt_reader`; the L2 TAGE reads the same payload
 through the generalized reader. The TAGE does not own a second checkpoint
 list.
 
-- **Allocation:** the ANB entry allocation carries the GHR and the current
-  80-bit path into the checkpoint payload; the index is the row's `ckpt_idx`.
+- **Allocation:** the ANB entry allocation carries the GHR, raw `P` and the
+  `H_i` image into the checkpoint payload; the index is the row's `ckpt_idx`.
+  Raw `P` is the committed `front` at this finalize, before its advance; `H_i`
+  is the carried in-flight image.
 - **Terminal write:** stage 4 writes the terminal `{provider, alternate,
   useful, sat, base}` into the payload. Interior members are not written.
 - **Read:** the resolve reads the payload at `ckpt_idx`; the gshare/bimodal
-  read `payload.ghr`; the TAGE reads `payload.ghr` and `payload.path`, and the
-  terminal fields when the resolving branch is the terminal.
+  read `payload.ghr`; the TAGE reads `payload.H_i` for the member's index/tag
+  and the terminal fields when the resolving branch is the terminal. Raw
+  `payload.P` is read only by §3.4's path restore.
 - **Squash/release:** the owner truncates/releases the list; the TAGE's fields
   travel with the entry. The TAGE never removes an entry from the list.
-- **In-flight image:** the same payload's `{ghr, path}` (and the 16-slot
-  snapshot) is the `tag_image` the stage-1 `window_at` is issued with.
+- **In-flight image:** the window's `{ghr, H_i}` (carried by the in-flight
+  record) is the `tag_image` the stage-1 `window_at` is issued with. The
+  16-slot snapshot is stage-3 internal; only its terminal slot reaches the
+  checkpoint.
 
-The exact store is a fixed-width payload of the compact map plus a valid bit;
-the L1's existing `ghr` store is the `ghr` field of that payload. The TAGE's
-path fields are zeros for a gshare/bimodal instance and are not read by those
-engines.
+The exact store is a fixed-width payload of the compact map plus a valid bit:
+**568 b + valid** (raw `P` 400 + `H_i` 80 + `ghr` 20 + terminal provider 28 +
+alternate 28 + `sat` 1 + base 11), rounded to 576 b with spare; one entry per
+row, per thread (`CkDepth = BBRowDepth`, default 32), so ≈ 18 Kib (≈ 2.25 KiB)
+per thread when TAGE is configured. The L1's existing `ghr` store is widened to
+this payload whenever the configured L2 engine is TAGE; for gshare/bimodal the
+path and `H_i` fields are zeros and are not read. The width is part of the L1
+checkpoint store's contract, not a TAGE-local detail: an implementer sizing the
+store from the L1 alone must see that it widens.
 
 **8. Composition and configuration.**
 
@@ -628,23 +712,61 @@ engines.
 - **Selection:** `cfg_cpred_l2_type = {gshare, bimodal, TAGE}`; TAGE requires
   `L2Enable = true` and `predict_latency = 4`, and the construct rejects any
   other latency for TAGE. There is no one-cycle TAGE path.
-- **Model:** `TageV2CL` (`o3/tage_v2_cl.py`) implements the L2 direction
-  engine's `window_at`, `train_req` and `counter_at` ports, plus the snapshot
-  query and the path/checkpoint readers. The BPU owns the L2 transport and the
-  checkpoint; the TAGE is a child selected by `cfg_cpred_l2_type`.
-- **Bank/port:** 32 banks/table, 1RW, 2-entry buffer, write-to-read bypass,
+- **Model (phase 2B):** `TageV2CL` (`o3/tage_v2_cl.py`) implements the L2
+  direction engine's `window_at`, `train_req` and `counter_at` ports, the
+  stage-3 `window_result`, the path writers and the snapshot/checkpoint
+  readers. The BPU owns the L2 transport and the checkpoint; the TAGE is a
+  child selected by `cfg_cpred_l2_type`. Phase 2B builds one thread's path
+  state, so the construct refuses `cfg_num_threads != 1` until the
+  per-thread split lands. The construct selects TAGE only with
+  `L2Enable = true` and `predict_latency = 4`, so no configuration can
+  silently run a larger gshare in its place.
+- **Ports.** The shared `train_req` shape is §1.6.2's; the TAGE-specific
+  fields and purposes are:
+
+  | Port | Shape | Purpose |
+  |---|---|---|
+  | `window_at` | `{keys[16], count, tag_image {ghr[20], H_i[8][10]}}, path_mode` | the stage-1 window read; path mode advances the lookahead by the FT's resident keys; each `value` is the final 2-bit counter, available at stage 3 |
+  | `window_result` | `{} → {in_flight_id, slots[16], h_i}` | the stage-3 answer, consumed exactly once by stage 4; `h_i` is the pre-advance image the checkpoint stores |
+  | `finalize_path` | `{keys[k]}` | stage 4 advances the raw-`P` front with the FT's final resident keys (program order) |
+  | `retry_path` | `{}` | §3.9 retry: `lookahead ← front` |
+  | `squash_path` | `{ckpt, leading_keys, z_key}` | §3.4's corrective raw-`P` restore; wired with 6c.3 |
+  | `flush_pipeline` | `{}` | a squash/retry voids every accepted-but-unfinalized window; clear stages 1-3 and a pending accept |
+  | `train_req` | `{key, taken, ckpt_idx}`, with `rdy()` | the sole training event (§3.8); atomic four-write; a false `rdy()` is held and re-offered, never dropped |
+  | `counter_at` | `{key} → value` | debug/fv single-cell read; **not** the fill or triple source (those use the stage-3 values) |
+  | snapshot query | `{ckpt_idx, slot} → {provider, alternate, sat, base}` | the terminal snapshot and the BPU's stage-3 query |
+  | checkpoint readers | `chkpt_ghr_at(idx)`, `chkpt_path_at(idx) → {P, H_i}` | §3.4's restore and diagnostics |
+
+  **Ordering.** The BPU's accept is captured at `predict_ft` and its `window_at`
+  is issued from the BPU's own pass **after** that pass's finalize, with the
+  parent edge `U(up_process) < U(TAGE.up_process)` making the stage-1 register
+  enter in the accepted cycle. The shared pipeline admits a window only if a
+  stage is free **now**, or that pass's finalize will consume the held result
+  — the eldest in-flight window is due and the finalize is not stalled on the
+  FTQ-full / entry-coverage terms. A due-but-stalled finalize therefore refuses
+  the accept (a refused `window_at.rdy()` is a construction bug, not
+  backpressure). A squash flushes the pipeline at the kill; a §3.9 retry both
+  flushes it and drops the younger window's accept, because BAC generates
+  before the retry is known.
+- **Bank/port:** 32 banks/table, 1RW, 4-entry buffer, write-to-read bypass,
   16 active/16 idle banks, 144 reads/window, four stages. The base is the same
   geometry at 1024 × 2 b.
 
 **9. Tests and acceptance.**
 
 Unit: index/tag and bank (16-slot conflict-freeness, `H_i/G_i`, within/tag);
-path (10-bit shift, folds, front/lookahead, checkpoint, squash/retry);
-tables (17-bit entry, direct-mapped, 2-entry buffer, read-first, write-to-read
-bypass); provider/alternate/base; useful and counters; allocation and
-`uroom`; D6 provider-only; snapshot and checkpoint map; atomic four-write
-train; the four-stage timing; `window_at` at accept, values at select, finalize
-at stage 4. Composed: the TAGE-L2 with the L1 gshare/bimodal; the L2 triple,
+path (10-bit shift, folds, raw-`P` checkpoint and corrective restore with the
+leading members + `Z` re-applied, `H_i` derived not advanced, front/lookahead,
+no resolve shift); tables (17-bit entry, direct-mapped, 4-entry buffer,
+read-first, write-to-read bypass); provider/alternate/base; useful and
+counters; allocation and `uroom` (including the long-run useful-saturation
+case and the `uroom = 0` counter); D6 provider-only (the TAGE case saves the
+write, not the entry read); the interior-member provider-overwrite behavior
+pin (S16's accepted risk); snapshot and checkpoint map (568 b + valid,
+per-thread, terminal-only); atomic four-write train with refusal held and the
+hot-window drain; the stage-3 values → stage-4 carriage; the four-stage
+timing; `window_at` at accept, values at select, finalize at stage 4.
+Composed: the TAGE-L2 with the L1 gshare/bimodal; the L2 triple,
 retry, fill, abstention, `L1 ⊆ L2`; the RISC-V ELF streams; the
 `-p-` 204 dark and armed sets; `cl_checker --fv-strict`; the spec-law scan.
 The detailed phase-2B increments and gates are the plan under task #138; this
@@ -994,10 +1116,13 @@ expected backpressure rather than evidence of a release defect. The release
 rule above is unchanged and remains commit/squash-only; no per-row holder
 count or discard notification is part of this design.
 
-- **Assertion A is ENFORCED, not assumed** (should-never-fire): every commit
-  for a row carries that row's own `bb_idx` — a violation means the rule can
-  free a row that is still live, so it must fail the run. **Every ROB commit carrying a valid `bb_idx` is a
-  hard requirement** (BAC v2 §0.1 req 4).
+- **Assertion A is a producer obligation plus a liveness check, not an identity
+  check (C-06, 2026-10-31)** (should-never-fire): the producer must make every
+  commit carry its row's own `bb_idx` (BAC v2 §0.1 req 4), and the consumer
+  enforces non-`None` plus reachability. The reachability predicate is a
+  **liveness** check; a live-but-wrong row passes it. No identity token is
+  added in this package — the strong form remains the producer's duty and a
+  stated residual risk.
   **Predicate — list position, not index:**
 
       violation  ⇔  the commit names a row NOT reachable from the hist head
@@ -1069,7 +1194,8 @@ taken→NT), anchor row R = Z's stamped row:
      # Former rationale, now void: this was the ONLY reachable counter writer,
      # which is why "squash mode" needed no mode gate and why a correct
      # prediction could never strengthen a counter.
-2  derive:   ft_off = (Z.pc - R.ft_wbase) >> 1     # guard: align_down(Z.pc) !=
+2  derive:   ft_off = (key(Z) - R.ft_wbase) >> 1   # key(Z)=_last2byte_key(Z.pc,Z.inst_size);
+                                                  # guard: align_down(Z.pc) !=
                                                   #   R.ft_wbase  ⇒  ft_off = 0
             k_cnt  = popcount(R.ft_bitmap[0 : ft_off])       # 5 bits
             g' = (R.ckpt.ghr << (k_cnt + 1)) | Z.taken
@@ -1216,7 +1342,7 @@ included. Both directions are pinned (`test_an_agreeing_reinstall_leaves_replace
 ```
 window = pc - (pc % cfg_ft_size)
 window != R.ft_wbase                ->  not in the ending FT -> was a BTB miss -> INSTALL
-((R.ft_bitmap >> ((pc - R.ft_wbase) >> 1)) & 1) == 0  ->  miss                  -> INSTALL
+((R.ft_bitmap >> ((key(pc, inst_size) - R.ft_wbase) >> 1)) & 1) == 0 -> miss -> INSTALL
 otherwise -> resident (row-level; governs TRAINING only):
     the install is EMITTED, and the array decides:
         cell.target != actual_target  or  cell.class != resolved class
@@ -1456,12 +1582,15 @@ finalize(w):                       # w = oldest in-flight window
                 re-form w from the L2 results already computed  # no 2nd lookup
         return                     # w re-enters stage 1 at the L2 shape
   allocate  BB row + per-predictor checkpoints FROM w.tag_image
+            # TAGE checkpoint: also takes raw P from the pre-advance front
+            # (the H_i/GHR come from w.tag_image); see §1.6.2a §7
             # the row is created at the BB's FIRST finalize (ANB set by the previous
             # BB's member-bearing FT), and a later window of the same BB — which is
             # branch-less, so it reads no counters — reuses front_cur_bb_idx
             # unchanged. Its carried image equals this one, because a branch-less
             # window pushes zero bits (§0 I1's multi-cycle clause)
-  advance   front GHR / path history with the FINAL direction bits, program order
+  advance   front GHR with the FINAL direction bits and the TAGE path with
+            the FT's final branch keys, program order
   absorb    the terminal's RAS operations into front RAS
   emit      the FTQInsertReq-shaped finalized record (§1.8)
   drop      w's in-flight record
@@ -1873,7 +2002,7 @@ So the compose is NOT construction-only at the shipped bank count — ten occurr
 | `cpred_train_buf_depth` | **2 (L1) / 4 (L2)**, per bank, both levels | Training writes, one counter cell per entry (ADR-0050 R3). **The deferral law is the WRITER and the PORT CLASS, not the bank count alone (2A.6 T7d ruling 2, amending D3 ruling 1).** A `1RW` bank cannot read and write in one cycle and a train is a read-modify-write (R9), so a train whose bank is predicting is retained here and served later, costing that bank two consecutive port-cycles — the read cycle composes the value, the next served cycle writes it. A `2R1W` bank has a write port of its own and two read ports, so **it cannot be starved by a prediction** and its buffer reads empty in any run without a retry repair (`train_buf_peak == 0` is reported, not assumed) — but it has **one** write port, and §3.9's fill is a second writer of that port, so **a `2R1W` bank does defer: to a fill, never to a predict.** Measured on the direction bed (`median --l2 2 --cpred-banks 1 --cpred-l2-banks 1`, L1 = 1 bank, 2R1W): 3 occurrences parked, `peak` 0 → 1, all three drained, and because the read port is free the deferral costs ONE cycle there, not two. **Buffered updates COMPOSE, they do not overwrite**: N occurrences on one cell apply to the base in arrival order, and the merged value is what §1.6.2's reads return (§1.6.2's merge clause; ADR-0050 R1). **A fill that lands on a cell with an occurrence already queued re-bases that occurrence** (T7d): a queued phase-1 entry holds a value its own read composed from the cell as it was THEN, and letting it write would undo the repair with an event queued before it — the one case where "later statement wins" breaks the law it is supposed to express. A full buffer REFUSES, it never drops — D5 makes a lost counter update unrecoverable, so the model declines the access pattern instead of silently losing training. The refusal names the rate law: a bank needs two idle cycles per arrival, which `num_banks = 2 × window_slots` supplies as idle BANKS and only an advancing window base supplies as idle cycles for a PARTICULAR bank, so a stationary window starves at any bank count |
 | `cpred_num_banks` (L1) / `cpred_l2_num_banks` (L2) | **16 / 32** | The bank field is the fold `(group ^ (slot_parity << (b-1))) & (N-1)` from the counter key (§1.6.2, ADR-0050 R10, superseding R6's Grey field) — a function of the key alone, so **no path history, slot fold or checkpoint image can move a member between banks**, which is what makes both columns of a bank sweep mean one thing. Two effects share the word "bank", and only one of them is throughput: the bank field is also the low bits of the counter index, so raising `N` spends `log2(N) − b` index bits and **re-aliasing changes predictions and therefore cycles**; the port effect changes no answer until a request can be refused — and since ADR-0050 D3 a `1RW` bank does refuse, so at L2 the port effect is a latency on counter updates (and, through §1.6.2's buffer merge, potentially an answer), while at L1's `2R1W` it remains strictly throughput-neutral. Measured consequence: at a fixed intra-cycle schedule the L2 bank sweep runs 1 → 16 banks with a cycle count flat to the unit, while the collision column falls 16280 → 44 (ADR-0050 D2/R9). The counts are sized against a WINDOW-WIDE read, not a k-member one: with the fold field a 16-slot window peaks at 2 banks' worth at 16 banks (exactly L1's two read ports) and at 1 at 32 banks, which is why L2 is 2 × the window's slots. **Read-first is now implemented as a refusal (D3), so the counts do carry a latency consequence at L2** — measured on `median` at 32 banks `1RW`: 1,174 refused port-cycles resolve to 70 occurrences retained, a queue one deep, every update landed and nothing stranded (§7.1's `cpred_train_buf_depth` row). **Repair legality (ADR-0050 R12): a §3.9 repair issues one request per member and writes ONE cell each, so N members naming the same bank in one cycle are N writes on that bank's single write port.** Whether that can happen is not a bank COUNT — it is whether the fold above is **injective over the slots the repair names**: at 32 banks no two slots of a 16-slot window alias at any alignment, at 16 banks an aligned window is injective and a straddling one (9 groups) can alias. `fill_burst_peak` is the column that says which happened (measured 1 at shipped L1, 3 at 1 bank), and no arbitration is ruled for it — coalescing per bank was rejected because this array's same-bank members are different ROWS, so a merged write would model two rows on one port |
 | `maxFTPerCycle` | **1** | Asserted by BAC; the §6.1 bound is `predict_latency × 1` |
-| TAGE: `TAGENumTables` / `TAGEHistLengths` / `TAGETaggedTableSize` / `TAGEBanks` / `TAGEPathBits` | **8 / [4, 8, 16, 32, 64, 128, 256, 400] / 1024 (32 banks × 32) / 32 / 400 (10 b/branch, 8×10 folded)** | Tagged tables are direct-mapped, 1RW per bank, with a 2-entry per-bank write buffer and write-to-read bypass; the base is 1024 × 2 b on the same 32-bank geometry. The bank bit is the PC's 2-byte slot field; the folded path is applied above it (§1.6.2a, ADR-0049 §10/§11). `TAGETagBits = 12`, `TAGEUsefulBits = 2`, counter 2 b |
+| TAGE: `TAGENumTables` / `TAGEHistLengths` / `TAGETaggedTableSize` / `TAGEBanks` / `TAGEPathBits` | **8 / [4, 8, 16, 32, 64, 128, 256, 400] / 1024 (32 banks × 32) / 32 / 400 (10 b/branch, 8×10 folded)** | Tagged tables are direct-mapped, 1RW per bank, with a 4-entry per-bank write buffer and write-to-read bypass; the base is 1024 × 2 b on the same 32-bank geometry. The checkpoint payload is 576 b (raw P 400 + H_i 80 + GHR 20 + terminal 68 + valid/spare). The bank bit is the PC's 2-byte slot field; the folded path is applied above it (§1.6.2a, ADR-0049 §10/§11). `TAGETagBits = 12`, `TAGEUsefulBits = 2`, counter 2 b |
 
 **Arity of the guard.** `predict_ft.rdy()` takes no thread id, so it is the
 *any-tid* reduction of the bound: with more than one thread, one thread filling its

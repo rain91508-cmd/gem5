@@ -187,6 +187,10 @@ class BimodalV2CL(Component):
         # the §1.6.2 port surface owns that name ({ghr} -> idx, ANB path).
         s.chkpt_alloc_sm = CallerIfcCL()
         s.chkpt_alloc_sm //= s.chkpt.alloc
+        # TAGE-6c.3a: the finalize completes an allocated entry with the TAGE
+        # map (the bimodal payload stays the `(valid, ghr)` prefix).
+        s.chkpt_write_sm = CallerIfcCL()
+        s.chkpt_write_sm //= s.chkpt.write_entry
         s.chkpt_release_head = CallerIfcCL()
         s.chkpt_release_head //= s.chkpt.release_head
         s.chkpt_squash_to = CallerIfcCL()
@@ -569,6 +573,12 @@ class BimodalV2CL(Component):
             rdy=lambda: not s._chkpt_full(),
             Type=CPredChkptAllocReq,
         )
+        # The finalize's field update into the entry it just allocated.
+        s.chkpt_write = CalleeIfcCL(
+            method=lambda idx, data: s._do_chkpt_write(idx, data),
+            rdy=lambda: s.chkpt_write_sm.rdy(),
+            Type=None,
+        )
 
         # Query set (debug / fv / drain; untyped, as v1).
         s.curr_ghr = CalleeIfcCL(
@@ -576,6 +586,12 @@ class BimodalV2CL(Component):
         )
         s.chkpt_ghr_at = CalleeIfcCL(
             method=lambda tid, idx: s._chkpt_ghr_at(tid, idx),
+            rdy=lambda: True,
+            Type=None,
+        )
+        # TAGE-6c.3b: the stored map at `idx` (None for a bimodal entry).
+        s.chkpt_payload_at = CalleeIfcCL(
+            method=lambda tid, idx: s._chkpt_payload_at(tid, idx),
             rdy=lambda: True,
             Type=None,
         )
@@ -1057,6 +1073,18 @@ class BimodalV2CL(Component):
         """
         return s.chkpt_alloc_sm(s._cfg_tid_implicit, (True, ghr))
 
+    def _do_chkpt_write(s, idx, data):
+        """Complete an allocated checkpoint entry (TAGE terminal/path map).
+
+        The entry keeps `(valid, ghr, map)` so `_chkpt_ghr_at` reads exactly
+        the value the alloc stored.
+        """
+        assert s.chkpt_write_sm.rdy(), (
+            "BimodalV2CL: the checkpoint write buffer refused a finalize field "
+            "update; the store's cfg_max_write_entries is under-sized"
+        )
+        return s.chkpt_write_sm(idx, data)
+
     # ------------------------------------------------------------------
     # ADR-0050 D3: the per-bank train buffer. One structure with `GshareV2CL`,
     # deliberately not shared code: these two engines are the two implementations
@@ -1473,6 +1501,14 @@ class BimodalV2CL(Component):
             entry = s.chkpt_get_by_index(idx)
             if entry is not None and entry[0]:
                 return entry[1]
+        return None
+
+    def _chkpt_payload_at(s, tid, idx):
+        """The TAGE map stored at `idx`, or None (bimodal carries the prefix)."""
+        if 0 <= idx < s.chkpt_depth():
+            entry = s.chkpt_get_by_index(idx)
+            if entry is not None and entry[0] and len(entry) >= 3:
+                return entry[2]
         return None
 
     def _counter_index(s, key):

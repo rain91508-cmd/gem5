@@ -749,6 +749,128 @@ class TestSquashAfter:
         assert c.get_bc_serialize_after_squash(0) is False
 
 
+# ======================================================================
+# Q12: the fence.i flush raise (ICache_Block_Spec §3.8/§5.6)
+# ======================================================================
+
+
+class TestFenceIFlushRaise:
+    """Commit drives ONE FLUSH_INVALIDATE_ALL raise per fence.i squash.
+
+    The raise is `CommitInfo.icacheFlush` (consumed by Fetch's
+    `icache_flush`), set only in squashAfter Phase 2 — the point where the
+    retiring fence.i reaches the front end as a squash.  It is an EVENT,
+    one beat per fence: not on Phase 1, not again while the FSM dwells in
+    ROBSquashing, and never for the other squash origins (trap, IEW) or
+    for a retiring store (the ADR-0052 D10 deleted store-gated driver
+    must stay dead).
+    """
+
+    def test_fence_i_squash_raises_exactly_one_flush(self):
+        h, c, _, _, _, _ = make_commit()
+        head = make_head_inst(
+            seqnum=10,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            serialize_after=True,
+        )
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head,
+            youngest_seqnum=[10],
+        )
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        # Phase 1: the fence retires; the squash has not reached the front
+        # end yet, so no flush is raised here.
+        assert c.get_commit_status(0) == CommitStatus.SquashAfterPending
+        assert c.get_bc_icache_flush(0) is False
+
+        # Phase 2: the squash fire — the raise rides the squash beat.
+        c.rob_resp(make_rob_resp(head_valid=False, head_ready=False,
+                                is_empty=[True]))
+        h.sim_tick()
+        assert c.get_bc_squash(0) is True
+        assert c.get_bc_icache_flush(0) is True
+
+        # Exactly one: the ROBSquashing dwell (repeated squash signals for
+        # the same fence) must NOT re-raise.
+        for _ in range(3):
+            c.rob_resp(
+                make_rob_resp(head_valid=False, head_ready=False,
+                              is_empty=[True])
+            )
+            h.sim_tick()
+            assert c.get_bc_icache_flush(0) is False, (
+                "re-raise storm: icacheFlush pulsed again after the "
+                "fence.i squash fire"
+            )
+
+    def test_trap_squash_raises_no_flush(self):
+        """A non-fence.i squash (the trap path) raises nothing."""
+        h, c, _, _, _, _ = make_commit()
+        fault = make_fault(fault_valid=True, fault_code=1)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            fault=fault,
+            num_dests=0,
+        )
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert c.get_commit_status(0) == CommitStatus.TrapPending
+        for _ in range(4):
+            c.rob_resp(
+                make_rob_resp(head_valid=False, head_ready=False,
+                              is_empty=[True])
+            )
+            h.sim_tick()
+            assert c.get_bc_icache_flush(0) is False, (
+                "the trap squash raised a flush — only the fence.i squash may"
+            )
+
+    def test_iew_squash_raises_no_flush(self):
+        """A non-fence.i squash (the IEW mispredict/violation path) raises nothing."""
+        h, c, _, _, _, _ = make_commit()
+        c.rob_resp(make_rob_resp(youngest_seqnum=[100]))
+        iew = make_iew_req(squash=True, tid=0, seqnum=50, next_pc=0x200)
+        c.iew_from(iew)
+        h.sim_tick()
+        assert c.get_bc_squash(0) is True  # the squash really fired
+        assert c.get_bc_icache_flush(0) is False
+
+    def test_regular_store_retire_raises_no_flush(self):
+        """The deleted store-gated driver must stay dead: a retiring store
+        raises nothing (D10 Ruling 2 — without fence.i the ISA promises
+        only Ziccid eventuality)."""
+        h, c, rob, _, _, _ = make_commit()
+        head = make_head_inst(
+            seqnum=10,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            is_store=True,
+        )
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert len(rob.captured_reqs) > 0  # the store retired
+        assert c.get_bc_icache_flush(0) is False
+
+
 class TestEmptyROB:
     """Spec Section 3.9: emptyROB four-way conjunction."""
 

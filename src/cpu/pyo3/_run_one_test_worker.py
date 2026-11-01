@@ -37,10 +37,19 @@ sys.path.insert(0, os.path.join(PYMTL3_DIR, "pyisa", "out"))
 # ISA test ELF directory (read-only shared inputs)
 ISA_DIR = os.path.join(_HERE, "riscv-tests", "isa")
 
-from o3_testbench.o3_core_bare_metal_tb_cl import (  # noqa: E402
-    O3CoreBareMetalTbCL,
-    read_elf_entry,
-)
+# PYO3_TB=cachehier selects the cache-hierarchy testbench (plan-set
+# 2026-10-31 section 5.3); unset/anything else keeps the bare-metal TB.
+_TB_NAME = os.environ.get("PYO3_TB", "")
+if _TB_NAME == "cachehier":
+    from o3_testbench.o3_core_cachehier_tb_cl import (  # noqa: E402
+        O3CoreCachehierTbCL as _TbCL,
+        read_elf_entry,
+    )
+else:
+    from o3_testbench.o3_core_bare_metal_tb_cl import (  # noqa: E402
+        O3CoreBareMetalTbCL as _TbCL,
+        read_elf_entry,
+    )
 from pymtl3 import DefaultPassGroup  # noqa: E402
 
 
@@ -48,6 +57,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("test")
     ap.add_argument("--max-cycles", type=int, default=20000)
+    ap.add_argument(
+        "--cpred-l2-type",
+        default="gshare",
+        choices=("gshare", "bimodal", "TAGE"),
+        help="cPred-L2 engine for the composed run.  TAGE implies "
+        "cfg_l2_enable + predict_latency 4 (BPU 1.6.2a), so --l2 is "
+        "unnecessary and a non-4 --l2 is refused by the construct.",
+    )
     ap.add_argument(
         "--l2",
         type=int,
@@ -60,12 +77,23 @@ def main():
     )
     args = ap.parse_args()
 
-    l2_over = {}
+    l2_over = {"cfg_cpred_l2_type": args.cpred_l2_type}
     if args.l2 is not None:
         if args.l2 < 1:
             print(f"RESULT {args.test} status=ERROR bad --l2={args.l2}")
             return
-        l2_over = {"cfg_l2_enable": True, "cfg_predict_latency": args.l2}
+        l2_over["cfg_l2_enable"] = True
+        l2_over["cfg_predict_latency"] = args.l2
+    if args.cpred_l2_type == "TAGE":
+        if args.l2 is None:
+            l2_over["cfg_l2_enable"] = True
+            l2_over["cfg_predict_latency"] = 4
+        elif args.l2 != 4:
+            print(
+                f"RESULT {args.test} status=ERROR TAGE needs --l2 4 "
+                f"(got {args.l2})"
+            )
+            return
 
     seed = os.environ.get("PYMTL3_SEED", "42")
     hashseed = os.environ.get("PYTHONHASHSEED", "<unset>")
@@ -87,7 +115,7 @@ def main():
     perf_vals = None
     try:
         entry = read_elf_entry(elf)
-        dut = O3CoreBareMetalTbCL(
+        dut = _TbCL(
             exit_addr=0x80001000,
             max_threads=1,
             mem_latency=0,
@@ -148,7 +176,11 @@ def main():
         # PASS says nothing about §3.9's retry leg, the L1<-L2 fills or the T7d write
         # law, because the dark configuration cannot reach any of them -- and nothing
         # downstream could tell the two apart.
-        f"l2={args.l2 if args.l2 is not None else 0}"
+        f"l2={args.l2 if args.l2 is not None else 0} "
+        f"l2type={args.cpred_l2_type}"
+        # A row must name the TB it ran on.  Only emitted for the non-default
+        # TB so the default rows stay byte-identical.
+        + (f" tb={_TB_NAME}" if _TB_NAME else "")
     )
 
     # Machine-readable perf-counter group line, emitted only on a halted

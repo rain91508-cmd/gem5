@@ -37,7 +37,7 @@ cfg_support_squash_at_idx : bool
     If True (BPU mode): insert_after() and squash_to() are available.
     count[] is NOT maintained and NOT readable (assertion guards reads).
     If False (FTQ mode): count[] is maintained and readable.
-    push_back(), pop_front(), peek_front(), clear(), find_oldest_bpu_anchor()
+    push_back(), pop_front(), peek_front(), clear()
     are available.
 cfg_max_allocs_per_cycle : int
     Maximum number of alloc/push_back calls per cycle (fixed buffer size).
@@ -74,7 +74,6 @@ Read (combinational):
   - depth() -> int
   - count(tid) -> int (FTQ mode only; assertion if cfg_support_squash_at_idx=True)
   - peek_front(tid) -> entry or None (FTQ mode)
-  - find_oldest_bpu_anchor(tid) -> int (FTQ mode)
   - count_entries(tid) -> int (debug/trace: O(N) walk)
 
 Write (buffered for @update_ff — all operations go through pending buffers):
@@ -1605,24 +1604,6 @@ class StorageManagerCL(Component):
             return s._pending_pc_count < len(s._pending_pc_tid)
 
         s.clear = CalleeIfcCL(method=clear_method, rdy=clear_rdy)
-
-        def find_oldest_bpu_anchor_method(tid):
-            """Return head entry's bb_idx (O(1) lookup).
-
-            Non-branch entries inherit the most recent branch entry's bb_idx,
-            so head entry's bb_idx is always the oldest anchor.
-            Returns INVALID (-1) if FTQ is empty.
-            """
-            if s._next_head[tid] == s.INVALID:
-                return s.INVALID
-            idx = s._next_head[tid]
-            data = s._find_in_next_data_upd(idx)
-            entry = data if data is not None else s._state_data[idx]
-            return entry.bb_idx
-
-        s.find_oldest_bpu_anchor = CalleeIfcCL(
-            method=find_oldest_bpu_anchor_method, rdy=lambda: True
-        )
 
         # ------------------------------------------------------------------
         # @update_once — compute _next_* from _state_* + pending_*

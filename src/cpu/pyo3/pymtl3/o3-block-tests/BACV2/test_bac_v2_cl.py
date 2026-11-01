@@ -226,6 +226,7 @@ def make_bac_v2(
     bpu_script=None,
     ftq_script=None,
     real_predict=False,
+    real_ftq_status=False,
     **kwargs,
 ):
     """Construct a BACV2 (which OWNS its real BPU/FTQ children), install the
@@ -355,11 +356,16 @@ def make_bac_v2(
     dut.resolve_req.method.method = _script_resolve
     dut.resolve_req.rdy.method = lambda: bpu.resolve_rdy
 
-    # FTQ status reads + drain: scripted, never forwarded (the real children
-    # would answer from their own state, which the old stubs never did).
-    dut.ftq_is_full.method.method = lambda tid: ftq.full
-    dut.ftq_is_ready.method.method = lambda tid: ftq.ready
-    dut.ftq_bb_idx_covering.method.method = lambda tid, pc: ftq.covering_bb_idx
+    # FTQ status reads + drain: scripted by default, never forwarded (the old
+    # stubs never did).  `real_ftq_status=True` leaves the three FTQ queries on
+    # the real child so a test can exercise the pending-inclusive fullness and
+    # insert-rdy laws against the actual storage manager.
+    if not real_ftq_status:
+        dut.ftq_is_full.method.method = lambda tid: ftq.full
+        dut.ftq_is_ready.method.method = lambda tid: ftq.ready
+        dut.ftq_bb_idx_covering.method.method = (
+            lambda tid, pc: ftq.covering_bb_idx
+        )
     dut.bpu_drain_complete.method.method = lambda tid: bpu.drain
 
     # BAC reads reachability on the child as a PLAIN attribute call

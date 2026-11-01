@@ -73,6 +73,11 @@ from .bimodal_v2_cl import BimodalV2CL
 from .btb_v2_cl import BTBv2CL
 from .gshare_v2_cl import GshareV2CL
 from .indirect_pred_cl import SimpleIndirectPredictorCL
+from .tage_v2_cl import (
+    TageCheckpoint,
+    TageV2CL,
+    checkpoint_terminal,
+)
 from .interfaces.bpu_btb_ifc_v2 import (
     BTBUpdateReqV2,
     BTBWindowReq,
@@ -140,11 +145,10 @@ SUPPORTED_CPRED_TYPES = ("gshare", "bimodal")
 
 #: 2A.4' T6 / §7.1: the selectable cPred-L2 engines — the SAME frozen port
 #: surface at a larger, banked geometry, selected by `cfg_cpred_l2_type`.
-#: `TAGE` is deliberately NOT in this tuple: ADR-0049 §11 assigns it to phase
-#: 2B, and a `TAGE` configuration that silently built a bigger gshare table
-#: would make a run read a gshare for a tagged predictor.  It raises instead.
-SUPPORTED_CPRED_L2_TYPES = ("gshare", "bimodal")
-CPRED_L2_TYPES_NOT_IMPLEMENTED = ("TAGE",)
+#: TAGE is phase 2B's engine: it requires the armed transport and
+#: `predict_latency = 4` (§1.6.2a), and a TAGE configuration never silently
+#: builds a larger gshare table.
+SUPPORTED_CPRED_L2_TYPES = ("gshare", "bimodal", "TAGE")
 
 #: §2.4: the row's sentinel for "no allocation since" (RAS/iPred `-1`).
 NO_CKPT = -1
@@ -236,27 +240,33 @@ class BPredUnitV2CL(Component):
                 f"{cfg_cpred_type!r}; must be one of {SUPPORTED_CPRED_TYPES}"
             )
         # 2A.4' T6 / §7.1 `cPred_L2_type`: checked UNCONDITIONALLY, whether or
-        # not the transport is armed, for the same reason `cfg_cpred_type` is —
-        # a knob that raises only when something else is enabled is a knob whose
-        # failure mode nobody has ever seen.  `TAGE` gets its own message
-        # because "not in the tuple" and "not implemented yet" are different
-        # facts a user must be able to tell apart.
-        if cfg_cpred_l2_type in CPRED_L2_TYPES_NOT_IMPLEMENTED:
-            raise ValueError(
-                f"BPredUnitV2CL §7.1/ADR-0049 11: cfg_cpred_l2_type="
-                f"{cfg_cpred_l2_type!r} is implemented in phase 2B; the L2 "
-                "direction stage is configurable as "
-                f"{SUPPORTED_CPRED_L2_TYPES} and does NOT silently fall back "
-                "to a larger gshare table"
-            )
+        # not the transport is armed.  TAGE is a real selection in phase 2B,
+        # but it exists only with the armed four-stage transport; the two
+        # requirements are checked here so a bad TAGE configuration fails at
+        # construction rather than at its first finalize.
         if cfg_cpred_l2_type not in SUPPORTED_CPRED_L2_TYPES:
             raise ValueError(
                 f"BPredUnitV2CL: unsupported cfg_cpred_l2_type="
                 f"{cfg_cpred_l2_type!r}; must be one of "
-                f"{SUPPORTED_CPRED_L2_TYPES} (TAGE is phase 2B)"
+                f"{SUPPORTED_CPRED_L2_TYPES}"
             )
+        if cfg_cpred_l2_type == "TAGE":
+            if not cfg_l2_enable:
+                raise ValueError(
+                    "BPredUnitV2CL §1.6.2a: TAGE requires L2Enable = true"
+                )
+            if cfg_predict_latency != 4:
+                raise ValueError(
+                    "BPredUnitV2CL §1.6.2a: TAGE requires predict_latency = 4 "
+                    f"(got {cfg_predict_latency})"
+                )
         s.cfg_cpred_type = cfg_cpred_type
         s.cfg_cpred_l2_type = cfg_cpred_l2_type
+        # One decoded selector for the blocks/methods that branch on the L2
+        # engine (R33: string comparisons live in construct only).  The config
+        # surface is a string by design (§7.1's knob), so no Enum conversion.
+        # cl_check: allow=R33
+        s._cfg_cpred_l2_is_tage = cfg_cpred_l2_type == "TAGE"
         s._cfg_cpred_l2_num_counters = cfg_cpred_l2_num_counters
         s._cfg_cpred_l2_ghr_width = cfg_cpred_l2_ghr_width
         s._cfg_cpred_l2_num_banks = cfg_cpred_l2_num_banks
@@ -747,6 +757,9 @@ class BPredUnitV2CL(Component):
             def _shared_chkpt_ghr(tid, idx):
                 return s.cpred.chkpt_ghr_at(tid, idx)
 
+            def _shared_chkpt_payload(tid, idx):
+                return s.cpred_chkpt_payload(tid, idx)
+
             def _shared_curr_ghr(tid):
                 return s.cpred.curr_ghr(tid)
 
@@ -763,11 +776,27 @@ class BPredUnitV2CL(Component):
                     cfg_chkpt_reader=_shared_chkpt_ghr,
                     cfg_ghr_reader=_shared_curr_ghr,
                 )
+            elif cfg_cpred_l2_type == "TAGE":
+                if cfg_num_threads != 1:
+                    raise ValueError(
+                        "BPredUnitV2CL §1.6.2a: TAGE is single-thread in "
+                        "phase 2B.  Its front/lookahead path registers and "
+                        "retry/squash command slots are thread state (§7.1) "
+                        "but are not yet replicated; a second thread would "
+                        f"interleave two FT streams through one path.  Got "
+                        f"cfg_num_threads={cfg_num_threads}; the checkpoint "
+                        "payload is already per-thread, the path split is "
+                        "TAGE-6c.3."
+                    )
+                s.cpred_l2 = TageV2CL(
+                    cfg_train_buf_depth=cfg_cpred_l2_train_buf_depth,
+                    cfg_chkpt_reader=_shared_chkpt_payload,
+                )
             else:
-                # §7.1 keeps {gshare, TAGE} for the L2 stage and §7 keeps
-                # bimodal as an engine; the bimodal branch exists so the knob
-                # is total over `SUPPORTED_CPRED_L2_TYPES` rather than
-                # accidentally single-valued.
+                # §7.1's L2 stage selects {gshare, TAGE}; §7 keeps bimodal as
+                # an engine, and this branch exists so the knob is total over
+                # `SUPPORTED_CPRED_L2_TYPES` rather than accidentally
+                # single-valued.
                 #
                 # D3 Phase A threads the geometry here too. The comment in this
                 # branch used to reason that a bimodal table is unbanked because
@@ -803,6 +832,27 @@ class BPredUnitV2CL(Component):
             s.cpred_l2_window_at //= s.cpred_l2.window_at
             s.cpred_l2_train_req = CallerIfcCL(Type=None)
             s.cpred_l2_train_req //= s.cpred_l2.train_req
+            if cfg_cpred_l2_type == "TAGE":
+                # The TAGE's stage-3 result is a pipelined answer, not a
+                # combinational return; the BPU reads it at finalize (6c.2).
+                s.cpred_l2_window_result = CallerIfcCL(Type=None)
+                s.cpred_l2_window_result //= s.cpred_l2.window_result
+                s.cpred_l2_finalize_path = CallerIfcCL(Type=None)
+                s.cpred_l2_finalize_path //= s.cpred_l2.finalize_path
+                s.cpred_l2_retry_path = CallerIfcCL(Type=None)
+                s.cpred_l2_retry_path //= s.cpred_l2.retry_path
+                # The checkpoint's pre-window raw P + H_i image (6c.3a).
+                s.cpred_l2_checkpoint_image = CallerIfcCL(Type=None)
+                s.cpred_l2_checkpoint_image //= s.cpred_l2.checkpoint_image
+                # §3.4/§6: the corrective's raw-P restore (6c.3c).
+                s.cpred_l2_squash_path = CallerIfcCL(Type=None)
+                s.cpred_l2_squash_path //= s.cpred_l2.squash_path
+                # The transport's kill path: a squash (`void_inflight`) or a
+                # retry voids every accepted-but-unfinalized window, and the
+                # TAGE's stages hold exactly those windows' results.  Without
+                # the flush the next finalize reads a dead window's counters.
+                s.cpred_l2_flush = CallerIfcCL(Type=None)
+                s.cpred_l2_flush //= s.cpred_l2.flush_pipeline
         s.ras = RASCL(
             cfg_depth=cfg_ras_depth,
             cfg_checkpoint_with_addr=True,
@@ -1024,6 +1074,11 @@ class BPredUnitV2CL(Component):
         # `up_process` (the pending buffer's last consumer) applies it — a
         # CalleeIfcCL may write `_pending_*`, never `_next_*` (R19/R_FV05).
         s._pending_void_inflight = [False] * cfg_num_threads
+        # A void raised BETWEEN ticks (BAC's clear_states/set_pc cadence) is
+        # applied by `up_commit`, which may not call a child port.  It owes the
+        # TAGE pipeline kill to the next `up_process` instead.
+        s._state_tage_flush_owed = False
+        s._next_tage_flush_owed = False
         # 2A.4' T3b RULING 2: the third transport census, `voided_count`.
         # §3.9's kill set voids EVERY in-flight window on a squash or a resteer,
         # so a window that was accepted and never finalized is not a lost window
@@ -1427,6 +1482,11 @@ class BPredUnitV2CL(Component):
         # return value (`up_process` applies both through
         # `_apply_predict_effects`), so no `@update_once` block writes here.
         s._pending_predict = [None] * cfg_num_threads
+        s._pending_tage_req = [None] * cfg_num_threads
+        # 6c.3b.2 (D5): a TAGE train the bank buffers refused is HELD here and
+        # re-offered before the next resolve; it is never dropped.
+        s._state_pending_tage_train = [None] * cfg_num_threads
+        s._next_pending_tage_train = [None] * cfg_num_threads
         s._pending_update = [None] * cfg_num_threads
         s._pending_squash = [None] * cfg_num_threads
         # ADR-0048 §1.7: the resolve event, buffered SEPARATELY from
@@ -1590,6 +1650,12 @@ class BPredUnitV2CL(Component):
         s.cpred_squash_to_req //= s.cpred.squash_to_req
         s.cpred_chkpt_alloc = CallerIfcCL(Type=None)
         s.cpred_chkpt_alloc //= s.cpred.chkpt_alloc
+        # TAGE-6c.3a: finalize completes the TAGE checkpoint entry it allocated.
+        s.cpred_chkpt_write = CallerIfcCL(Type=None)
+        s.cpred_chkpt_write //= s.cpred.chkpt_write
+        # The map reader shared by the TAGE's train/squash and its ports.
+        s.cpred_chkpt_payload = CallerIfcCL(Type=None)
+        s.cpred_chkpt_payload //= s.cpred.chkpt_payload_at
         s.cpred_train_release_head = CallerIfcCL(Type=None)
         s.cpred_train_release_head //= s.cpred.chkpt_release_head
         s.cpred_curr_ghr = CallerIfcCL(Type=None)
@@ -2053,6 +2119,29 @@ class BPredUnitV2CL(Component):
             """
             return (not s.hist_is_full()) and s.cpred_chkpt_alloc.rdy()
 
+        def _tage_accept_admissible(tid):
+            """TAGE-6c.4: can this pass's accept enter the shared pipeline?
+
+            The accept is issued after the finalize, so a full pipe is still
+            admissible when that finalize will consume the held result: the
+            eldest window must be due (`age + 1 >= bound`) and the finalize
+            must not stall on the terms it will test this pass (`ftq_full` and
+            entry coverage).  Otherwise the accept would find
+            `window_at.rdy()` low and the ring would hold a window whose
+            result the pipeline cannot deliver at its own finalize.
+            """
+            if s.cpred_l2_window_at.rdy():
+                return True
+            if s._state_inflight_occupancy[tid] == 0:
+                return False
+            head = s._state_inflight_head[tid]
+            due = (
+                s._state_inflight_age[tid][head] + 1
+                >= s._cfg_inflight_bound
+            )
+            stall = s._pending_ftq_full[tid] or (not _can_cover_entry())
+            return due and not stall
+
         def _inflight_at_bound(tid):
             """2A.4' T1/§8, widened by T3a: is the in-flight bound reached?
 
@@ -2071,11 +2160,26 @@ class BPredUnitV2CL(Component):
             cannot over-accept: the (bound+1)-th call sees `bound` and refuses
             side-effect free, whatever the ordering of the promotion.
             """
-            return (
+            occ = (
                 s._state_inflight_occupancy[tid]
                 + s._pending_inflight_count[tid]
-                >= s._cfg_inflight_bound
             )
+            if occ < s._cfg_inflight_bound:
+                return False
+            if s._cfg_cpred_l2_is_tage and occ == s._cfg_inflight_bound:
+                # 6c.2b: the TAGE's stage-3 result is held one cycle before
+                # the age-bound finalize consumes it, so the last window is
+                # admissible only on the cycle the eldest is due.  Three
+                # stages plus the finalize cycle is the effective capacity;
+                # the bound itself stays `predict_latency`.
+                head = s._state_inflight_head[tid]
+                if s._state_inflight_occupancy[tid] == 0:
+                    return False
+                return (
+                    s._state_inflight_age[tid][head] + 1
+                    < s._cfg_inflight_bound
+                )
+            return True
 
         def _push_inflight(tid, record):
             """2A.4' T3a: the callee's half of the ring — park the accepted
@@ -2497,6 +2601,7 @@ class BPredUnitV2CL(Component):
             if l2:
                 l2_resp = _l2_probe(req)
 
+
             # 2A.6 #33: in the ONE-CYCLE configuration this is the single site
             # that marks an accepted predict, and it sits exactly where the L2
             # probe sits for the armed one — after every refusal early-out, before
@@ -2518,6 +2623,14 @@ class BPredUnitV2CL(Component):
             if count == 0:
                 # §3.1 note: a branch-less FT returns `cur_bb_idx`, writes no
                 # bitmap and arms no ANB (the BB continues).
+                if l2 and s._cfg_cpred_l2_is_tage:
+                    # 6c.4: a branch-less window is still a WINDOW and still
+                    # owes the TAGE a read; its path advance is empty (no
+                    # records), so the truncation law has nothing to cut.
+                    wkeys = [0] * s._cfg_ft_max_branches
+                    for i in range(s._cfg_ft_max_branches):
+                        wkeys[i] = req.window_base + MIN_INST_SIZE * i
+                    s._pending_tage_req[tid] = (wkeys, [])
                 if l2:
                     # 2A.4' T1: a branch-less window is still a WINDOW — it is
                     # accepted, and what it owes finalize is whatever §3.1's entry
@@ -2640,6 +2753,23 @@ class BPredUnitV2CL(Component):
 
             # --- I-B FORMATION CHECK (D7, §2.1 I-B) ----------------------
             _check_ib(classes, taken_mask, terminal_idx, count)
+
+            # 6c.2b/6c.4: capture the TAGE accept only after the terminal is
+            # known.  The FT is truncated at its terminal (§3.1 step 5's GHR
+            # law), so records after it are dead and must not enter the raw-P
+            # path or the checkpoint's H_i.  One accept per cycle.
+            if l2 and s._cfg_cpred_l2_is_tage:
+                wkeys = [0] * s._cfg_ft_max_branches
+                member_keys = [0] * s._cfg_ft_max_branches
+                n_keys = count if terminal_idx < 0 else terminal_idx + 1
+                for i in range(s._cfg_ft_max_branches):
+                    wkeys[i] = req.window_base + MIN_INST_SIZE * i
+                    if i < n_keys:
+                        member_keys[i] = (
+                            req.window_base
+                            + MIN_INST_SIZE * int(req.records[i].offset)
+                        )
+                s._pending_tage_req[tid] = (wkeys, member_keys[:n_keys])
 
             # --- step 4: terminal target mux (RAS > iPred > BTB) ---------
             pred_target = NO_PRED_TARGET
@@ -3109,6 +3239,17 @@ class BPredUnitV2CL(Component):
             emit, no retry, no `front` restore.  T7a compares and counts; the
             compare-driven law is T7b's package.
             """
+            tage_result = None
+            if s._cfg_cpred_l2_is_tage:
+                # 6c.2b: every finalized window consumes exactly one TAGE
+                # result, including the L2-miss abstention below — otherwise
+                # the stage-3 result would hold the pipeline for a window the
+                # L2 BTB did not cover.
+                tage_result = s.cpred_l2_window_result()
+                assert tage_result is not None, (
+                    "BPredUnitV2CL §1.6.2a: the TAGE result for a due window "
+                    "was not ready at finalize"
+                )
             l2w = w["l2_resp"]
             wbase = w["window_base"]
             # Declared BEFORE the L2-miss early-out because every return of this
@@ -3136,6 +3277,7 @@ class BPredUnitV2CL(Component):
                     inst_keys,
                     inst_vals,
                     0,
+                    tage_result,
                 )
             tag_image = w["tag_image"]
             bmap = w["bmap"]
@@ -3181,7 +3323,12 @@ class BPredUnitV2CL(Component):
             wkeys = [0] * s._cfg_ft_max_branches
             for i in range(s._cfg_ft_max_branches):
                 wkeys[i] = wbase + MIN_INST_SIZE * i
-            l2vals = s.cpred_l2_window_at(wkeys, s._cfg_slot_count, tag_image)
+            if tage_result is not None:
+                l2vals = [slot.value for slot in tage_result.slots]
+            else:
+                l2vals = s.cpred_l2_window_at(
+                    wkeys, s._cfg_slot_count, tag_image
+                )
             for k in range(s._cfg_ft_max_branches):
                 if k >= l2w.count:
                     continue
@@ -3276,6 +3423,7 @@ class BPredUnitV2CL(Component):
                     inst_keys,
                     inst_vals,
                     inst_n,
+                    tage_result,
                 )
             # §0.2(2): the terminal's exclusive end is `key + 2` for both sizes, and
             # it is the SAME expression `_end_pc_of` forms at accept — which is what
@@ -3302,6 +3450,7 @@ class BPredUnitV2CL(Component):
                     inst_keys,
                     inst_vals,
                     inst_n,
+                    tage_result,
                 )
             if bt == int(BranchType.Return) or (
                 bool(term_rec.is_indirect) and s._cfg_ipred_enabled
@@ -3322,6 +3471,7 @@ class BPredUnitV2CL(Component):
                     inst_keys,
                     inst_vals,
                     inst_n,
+                    tage_result,
                 )
             d_shape = _demote_if_targetless(
                 term_slot,
@@ -3339,6 +3489,7 @@ class BPredUnitV2CL(Component):
                 inst_keys,
                 inst_vals,
                 inst_n,
+                tage_result,
             )
 
         def _do_retry(tid, w, occ, inst_keys, inst_vals, inst_n):
@@ -3391,6 +3542,22 @@ class BPredUnitV2CL(Component):
             `cur_bb_idx` all stay untouched — §3.9's "no allocation rollback exists"
             holds because nothing was allocated to roll back.
             """
+            if s._cfg_cpred_l2_is_tage:
+                # A retry kills w's younger windows and re-forms w, so the
+                # TAGE paths rewind (`lookahead <- front`) and every accepted-
+                # but-unfinalized result dies with the killed windows.  w's own
+                # result was consumed by the vetting read above; the flush is
+                # what keeps a younger window's held result from being handed
+                # to the re-formed w.
+                assert s.cpred_l2_retry_path.rdy()
+                s.cpred_l2_retry_path()
+                assert s.cpred_l2_flush.rdy()
+                s.cpred_l2_flush()
+                # BAC generates before this block decides the retry, so the
+                # younger window's accept is already buffered.  It is one of
+                # the killed set: issuing it after the flush would leave a
+                # result for a window the ring no longer holds.
+                s._pending_tage_req[tid] = None
             # 1. REPAIR.
             l2w = w["l2_resp"]
             # §3.9's `L1 ⊆ L2` sample moves onto BOTH finalize exits. It is a property
@@ -3527,13 +3694,16 @@ class BPredUnitV2CL(Component):
             # Why this closes T3a's loss instead of papering over it: the BPU
             # emits at cycle X only when BAC's level for cycle X says
             # "not full"; BAC can fail to take that record at X+1 only when its
-            # level at X+1 says "full" (`is_full` reads the FTQ's committed
-            # count, which first includes X's insert at X+1); and at X+1 the
-            # same level stalls this function, so the undelivered record is
-            # never overwritten.  The record cannot be LOST; it can only be
-            # HELD.  A depth-`bound` delivery FIFO would instead let stage 1
-            # keep finalizing into a stalled front end, which is the direction
-            # §3.9/§4.6 explicitly rule out, so none is built.
+            # level at X+1 says "full".  C-01 makes that level pending-inclusive
+            # (the FTQ count includes the insert buffered in the same pass), so
+            # the cycle that fills the queue latches FTQFull and the record
+            # stays in the skid; at X+1 the same level stalls this function.
+            # C-05 makes BAC's insert `rdy`-checked, so a level/guard
+            # disagreement is a loud failure rather than a silent drop.  The
+            # record cannot be LOST; it can only be HELD.  A depth-`bound`
+            # delivery FIFO would instead let stage 1 keep finalizing into a
+            # stalled front end, which is the direction §3.9/§4.6 explicitly
+            # rule out, so none is built.
             #
             # `ready` is transitive, not a second port (§1.8): the stall stops
             # the head from draining, the ring therefore fills, and
@@ -3569,6 +3739,7 @@ class BPredUnitV2CL(Component):
                 l2_inst_keys,
                 l2_inst_vals,
                 l2_inst_n,
+                tage_result,
             ) = _vet_l2_members(tid, w)
             # --- 2A.6 T7a: §3.9's triple compare, and 2A.6 T7b B2b: its CONSEQUENCE --
             # Compared in SLOT space (`w['terminal_slot']`), never by list index:
@@ -3650,6 +3821,29 @@ class BPredUnitV2CL(Component):
                 alloc_row = _row_at(row_idx)
                 alloc_row["ckpt_idx"] = ckpt_idx
                 allocated = 1
+                if s._cfg_cpred_l2_is_tage:
+                    # TAGE-6c.3a: the L1 store owns the entry; the TAGE's
+                    # stage 4 completes it with the PRE-window raw P, the
+                    # window's CARRIED H_i and the stage-3 terminal map.  The
+                    # carried image is the one the read used (I1); it equals
+                    # folds(P) in the steady state, but a type-0 bulk squash
+                    # leaves the lookahead stale (the recorded open item), so
+                    # the resolve must name the carried image, not re-derive it
+                    # from P.  P is the committed front read before
+                    # `finalize_path` advances it (in-order finalize).
+                    p_path, _h_img = s.cpred_l2_checkpoint_image()
+                    ckpt = TageCheckpoint(
+                        p_path, tuple(tage_result.h_i), w["tag_image"]
+                    )
+                    if w["terminal_slot"] >= 0:
+                        ckpt = checkpoint_terminal(
+                            ckpt, tage_result.slots[w["terminal_slot"]]
+                        )
+                    assert s.cpred_chkpt_write.rdy(), (
+                        "BPredUnitV2CL §1.6.2a §7: the checkpoint store's "
+                        "write_entry buffer refused the finalize map"
+                    )
+                    s.cpred_chkpt_write(ckpt_idx, (True, ckpt.ghr, ckpt))
             # --- 2A.6 T7b B2a/B2b: `advance front GHR with the FINAL direction bits` --
             # B2a put this walk above the RETRY decision because no retry could cross
             # it; B2b moves it to §3.9's own order — allocate, ADVANCE, absorb, emit,
@@ -3707,6 +3901,24 @@ class BPredUnitV2CL(Component):
             # ONLY `state_*` writer; BAC reads the committed view, so this
             # register is exactly the "+1" of the window's cost (T3a point 5).
             # With L2 off this register is never written and never non-None.
+            # 6c.2b: the TAGE front path advances with the FT's FINAL member
+            # keys, once per non-retried finalize.  The checkpoint payload
+            # (6c.3) reads the PRE-advance front, which is why this is a
+            # buffered command and not a state write here.
+            if s._cfg_cpred_l2_is_tage:
+                fkeys = [0] * s._cfg_ft_max_branches
+                fcount = 0
+                term_slot = int(w["terminal_slot"])
+                for slot in range(s._cfg_ft_max_branches):
+                    if (int(w["bmap"]) >> slot) & 1 and (
+                        term_slot < 0 or slot <= term_slot
+                    ):
+                        fkeys[fcount] = (
+                            int(w["window_base"]) + MIN_INST_SIZE * slot
+                        )
+                        fcount += 1
+                assert s.cpred_l2_finalize_path.rdy()
+                s.cpred_l2_finalize_path(fkeys[:fcount])
             s._next_finalized[tid] = BPUFinalizedRecord(
                 valid=True,
                 tid=tid,
@@ -3826,7 +4038,17 @@ class BPredUnitV2CL(Component):
             The event carries the row idx, the BB-end mark and (commit mode
             only) the member identification fields.  Membership is DERIVED
             from the row's bitmap, never signalled (plan D5).
+
+            C-04: the one-slot-per-tid buffer plus `_update_rdy`'s any-tid
+            reduction is the **single-thread** contract.  At MaxThreads > 1
+            one tid's pending update closes the port for every tid; that is a
+            scope statement, not a per-tid port.
             """
+            assert s.cfg_num_threads == 1, (
+                "BPredUnitV2CL §1.3: update_req is single-thread scoped; "
+                "cfg_num_threads=%d has no defined per-tid update port"
+                % s.cfg_num_threads
+            )
             s._pending_update[req.bpu_update_tid] = req
 
         def _buffer_squash(req):
@@ -3949,6 +4171,11 @@ class BPredUnitV2CL(Component):
             for tid in range(s.cfg_num_threads):
                 if s._pending_predict[tid] is not None:
                     return False
+                # 6c.2b: the TAGE accept request is the second slot this callee
+                # fills; a second predict before the pass that issues it would
+                # overwrite the first, so the guard covers it too.
+                if s._pending_tage_req[tid] is not None:
+                    return False
                 # 2A.4' T1 / R20: with the transport armed the request the
                 # callee buffers is the accept ring (up to
                 # `_cfg_inflight_bound` records per tid, which IS the bound's
@@ -3959,6 +4186,10 @@ class BPredUnitV2CL(Component):
                 # predicate; `rdy()` is its ANY-tid reduction of it.  Gated on the
                 # configuration, so the one-cycle answer cannot change.
                 if not _ready_now(tid):
+                    return False
+                if s._cfg_cpred_l2_is_tage and not _tage_accept_admissible(
+                    tid
+                ):
                     return False
             return True
 
@@ -4124,7 +4355,7 @@ class BPredUnitV2CL(Component):
             method=_drain_complete, rdy=lambda: True, Type=None
         )
 
-        def _train_both_tables(key, taken, ckpt_idx, skip=False):
+        def _train_both_tables(key, taken, ckpt_idx, skip=False, tid=0):
             """2A.4' T6 point 5 / RULING 2026-09-30: the resolve trains BOTH
             counter tables, and a collision follows §3.9's port priority with a
             COUNTED DROP.
@@ -4191,10 +4422,18 @@ class BPredUnitV2CL(Component):
             a no-op (`min(3+1,3)`, `max(0-1,0)`).  A single event therefore pays back
             the whole debt in both tables at once.
             """
+            tage = s._cfg_cpred_l2_is_tage
             if skip:
                 s._next_cpred_train_filtered = s._next_cpred_train_filtered + 1
-                return
-            if (not s._cpred_l1_train_claim) and s.cpred_train_req.rdy():
+                if not tage:
+                    return
+                # TAGE §5: the row's bit is the PROVIDER-only D6 sample.  The
+                # event still executes the useful update, both allocations and
+                # the base, so it is issued with `d6_sat`; the L1 leg keeps the
+                # pair-level filter (its write is withheld).
+            if skip:
+                placed_l1 = 0
+            elif (not s._cpred_l1_train_claim) and s.cpred_train_req.rdy():
                 s.cpred_train_req(_make_train_req(key, taken, ckpt_idx))
                 s._cpred_l1_train_claim = True
                 placed_l1 = 1
@@ -4224,6 +4463,60 @@ class BPredUnitV2CL(Component):
                 # The one-cycle configuration has ONE counter table, so there is
                 # no pair to skew and no second table to train; the censuses above
                 # are the whole statement.
+                return
+            if tage:
+                # 6c.3b: the spec-shaped port.  The TAGE reads the row's
+                # checkpoint map for the event's H_i and recomputes provider/
+                # alternate from the tables (S16); `skip` is its provider-only
+                # D6 sample.  A false return is the bank-buffer refusal (D5:
+                # held, never dropped) — counted as the should-never-fire skid
+                # until the hold lands in 6c.3b.2.
+                placed_l2 = 0
+                if (not s._cpred_l2_train_claim) and s.cpred_l2_train_req.rdy():
+                    accepted = s.cpred_l2_train_req(key, taken, ckpt_idx, skip)
+                    if accepted:
+                        s._cpred_l2_train_claim = True
+                        placed_l2 = 1
+                        s._next_cpred_l2_train_writes = (
+                            s._next_cpred_l2_train_writes + 1
+                        )
+                    elif s._next_pending_tage_train[tid] is None:
+                        # D5: the bank buffers refused; HOLD the whole event.
+                        s._next_pending_tage_train[tid] = (
+                            key,
+                            taken,
+                            ckpt_idx,
+                            skip,
+                        )
+                    else:
+                        s._next_cpred_l2_train_skid_full = (
+                            s._next_cpred_l2_train_skid_full + 1
+                        )
+                else:
+                    placed_l2 = 0
+                    if s._cpred_l2_train_claim:
+                        s._next_cpred_l2_train_law_skipped = (
+                            s._next_cpred_l2_train_law_skipped + 1
+                        )
+                    elif s._next_pending_tage_train[tid] is None:
+                        s._next_pending_tage_train[tid] = (
+                            key,
+                            taken,
+                            ckpt_idx,
+                            skip,
+                        )
+                    else:
+                        s._next_cpred_l2_train_skid_full = (
+                            s._next_cpred_l2_train_skid_full + 1
+                        )
+                # The pair-skew census is the gshare pair's.  With the TAGE the
+                # L1 is filtered by the pair rule while the TAGE event still
+                # executes its non-provider writes, so that combination is the
+                # DESIGNED D6 behaviour, not a skew.
+                if (not skip) and placed_l1 != placed_l2:
+                    s._next_cpred_train_pair_skew = (
+                        s._next_cpred_train_pair_skew + 1
+                    )
                 return
             if (not s._cpred_l2_train_claim) and s.cpred_l2_train_req.rdy():
                 s.cpred_l2_train_req(_make_train_req(key, taken, ckpt_idx))
@@ -4354,6 +4647,7 @@ class BPredUnitV2CL(Component):
                     taken,
                     row["ckpt_idx"],
                     skip,
+                    tid,
                 )
             if arms and s._cfg_update_btb_at_resolve:
                 # §3.5's payload is the REQUEST's decode-known classification,
@@ -4410,6 +4704,11 @@ class BPredUnitV2CL(Component):
             v2's release needs no event-side mark at all.  ADR-0016 is
             SUPERSEDED.
             """
+            # C-06 (2026-10-31): this function enforces VALIDITY (non-None)
+            # and LIVENESS (reachable from the hist head).  It does NOT check
+            # IDENTITY -- that the row belongs to the committing instruction.
+            # Identity is the producer's obligation (BAC §0.1 req 4); a
+            # live-but-wrong row would pass, and no identity token exists.
             # PRECONDITION, LOAD-BEARING (ruling 5 of the 2026-09-25 grill;
             # BAC v2 §0.1 req 4 and the strong form of §3.3): EVERY commit
             # carries a valid `bb_idx`.  The former `is None -> return`
@@ -4646,6 +4945,36 @@ class BPredUnitV2CL(Component):
                 #     truncation because `squash_to` writes no register) ----
                 s.cpred_set_ghr_req(_make_set_ghr_req(g_new))
 
+                # 6c.3c: the TAGE path's corrective (§6): restore raw P from
+                # the anchor's map, then re-apply the row's leading resident
+                # keys and Z's own key in program order — the path analogue of
+                # `g'`.  A bulk squash (type 0) has no Z and leaves the path to
+                # the pipeline flush.
+                if s._cfg_cpred_l2_is_tage:
+                    payload = s.cpred_chkpt_payload(tid, row["ckpt_idx"])
+                    if payload is not None:
+                        leading = [0] * s._cfg_ft_max_branches
+                        lead_n = 0
+                        ft_off = _member_ft_off(row, z_pc, z_size)
+                        ft_wbase = int(row["ft_wbase"])
+                        for slot in range(s._cfg_ft_max_branches):
+                            if slot < ft_off and (
+                                (int(row["ft_bitmap"]) >> slot) & 1
+                            ):
+                                leading[lead_n] = (
+                                    ft_wbase + MIN_INST_SIZE * slot
+                                )
+                                lead_n += 1
+                        assert s.cpred_l2_squash_path.rdy(), (
+                            "BPredUnitV2CL §6: the TAGE path port refused the "
+                            "corrective; one squash per cycle is the budget"
+                        )
+                        s.cpred_l2_squash_path(
+                            payload,
+                            leading[:lead_n],
+                            last2byte_key(z_pc, z_size),
+                        )
+
             # --- step 4: re-arm ANB (both types) ------------------------
             s._next_ANB[tid] = 1
 
@@ -4795,7 +5124,9 @@ class BPredUnitV2CL(Component):
                 return
             for tid in range(s.cfg_num_threads):
                 pseq = s._state_sq_pair_seq[tid]
-                fseq = ftq._state_sq_flush_seq[tid]
+                # F-09/G6: the FTQ's committed flush record is read through
+                # its getter, never by reaching into `_state_sq_flush_*`.
+                flush_bits, fseq = ftq.get_sq_flush(tid)
                 if (
                     pseq == s._state_sq_pair_checked[tid]
                     or fseq == s._state_sq_flush_checked[tid]
@@ -4803,7 +5134,6 @@ class BPredUnitV2CL(Component):
                     # This tid has no NEW pair, no NEW flush, or one half is
                     # still waiting for its partner (retry path) — wait.
                     continue
-                flush_bits = ftq._state_sq_flush_bits[tid]
                 excluded = s._state_sq_pair_bits[tid]
                 anchor = s._state_sq_pair_anchor[tid]
                 if anchor >= 0:
@@ -5057,6 +5387,47 @@ class BPredUnitV2CL(Component):
         # Layers 2-4 — @update_once (reads `state_*`, writes `next_*`)
         # ==================================================================
 
+        def _flush_tage_pipeline():
+            assert s.cpred_l2_flush.rdy()
+            s.cpred_l2_flush()
+
+        def _pay_owed_tage_flush():
+            # A between-tick void is applied by `up_commit`, which cannot call
+            # the TAGE port; the edge publishes the obligation and this helper
+            # pays it in the next pass, before any accept.  Nested for the same
+            # reason `_issue_tage_accepts` is: the L2-dark configuration must
+            # never resolve `cpred_l2_*` at elaboration.
+            if s._state_tage_flush_owed:
+                _flush_tage_pipeline()
+            s._next_tage_flush_owed = False
+
+        def _reoffer_tage_train():
+            # 6c.3b.2 (D5): a refused TAGE train is held and re-offered ahead of
+            # this pass's resolve, so a newer event can never displace it.
+            for tid in range(s.cfg_num_threads):
+                held = s._next_pending_tage_train[tid]
+                if held is not None:
+                    if s.cpred_l2_train_req.rdy() and s.cpred_l2_train_req(
+                        held[0], held[1], held[2], held[3]
+                    ):
+                        s._next_pending_tage_train[tid] = None
+                        s._next_cpred_l2_train_writes = (
+                            s._next_cpred_l2_train_writes + 1
+                        )
+
+        def _issue_tage_accepts():
+            for tid in range(s.cfg_num_threads):
+                treq = s._pending_tage_req[tid]
+                if treq is not None:
+                    assert s.cpred_l2_window_at.rdy(), (
+                        "BPredUnitV2CL §1.6.2a: the TAGE window port refused "
+                        "an accepted window after finalize"
+                    )
+                    s.cpred_l2_window_at(
+                        treq[0], s._cfg_slot_count, treq[1], True
+                    )
+                    s._pending_tage_req[tid] = None
+
         @update_once
         def up_process():
             """Load the shadows from committed state, then drain this pass's
@@ -5070,6 +5441,9 @@ class BPredUnitV2CL(Component):
             for tid in range(s.cfg_num_threads):
                 s._next_ANB[tid] = s._state_ANB[tid]
                 s._next_cur_bb_idx[tid] = s._state_cur_bb_idx[tid]
+                s._next_pending_tage_train[tid] = s._state_pending_tage_train[
+                    tid
+                ]
                 s._next_sq_pair_bits[tid] = s._state_sq_pair_bits[tid]
                 s._next_sq_pair_anchor[tid] = s._state_sq_pair_anchor[tid]
                 s._next_sq_pair_seq[tid] = s._state_sq_pair_seq[tid]
@@ -5308,9 +5682,29 @@ class BPredUnitV2CL(Component):
                         s._next_inflight_occupancy[tid] = 0
                         s._next_inflight_head[tid] = 0
                         s._next_finalized[tid] = None
+                        # The ring is what the TAGE's accepted windows shadow;
+                        # clearing one without the other hands the next
+                        # finalize a dead window's stage-3 result.  Issued
+                        # here (before `_issue_tage_accepts`, after the kill),
+                        # so the post-squash accept still enters stage 1.
+                        if s._cfg_cpred_l2_is_tage:
+                            _flush_tage_pipeline()
                     else:
                         _advance_inflight(tid)
                         l2_effects[tid] = _do_finalize(tid)
+
+            # 6c.2b: the TAGE accept runs AFTER finalize in this same pass.  The
+            # finalize just consumed the oldest window's stage-3 result, so the
+            # TAGE's accept condition (the due-gated `_inflight_at_bound`) and its
+            # `window_at.rdy()` are both true here; issuing it at the callee would
+            # have seen the held result as unreleased.  It lives in a nested
+            # helper so the L2-dark configuration never resolves `cpred_l2_*`.
+            if s._cfg_cpred_l2_is_tage:
+                # A void applied at the edge (BAC's between-tick cadence) could
+                # not call this port itself; pay the kill before the accept so
+                # the two land in the TAGE's same pass, flush-first.
+                _pay_owed_tage_flush()
+                _issue_tage_accepts()
 
             # --- predict_ft register effects (§3.1 entry / step 6) -------
             # TWO producers, ONE applier.  The dark-mode callee buffers its
@@ -5395,6 +5789,11 @@ class BPredUnitV2CL(Component):
             for tid in range(s.cfg_num_threads):
                 _catchup_release(tid)
 
+            # 6c.3b.2: a held TAGE train goes first, so the one pending slot
+            # is empty by the time this pass's resolve event arrives.
+            if s._cfg_cpred_l2_is_tage:
+                _reoffer_tage_train()
+
             # --- resolve (§3.8) -- BEFORE the corrective ----------------
             # Ordering law, ADR-0048 R5: a branch's own train must be visible
             # before its corrective truncates the row that supplied the image.
@@ -5448,6 +5847,10 @@ class BPredUnitV2CL(Component):
         # non-finalize stage is how the T1 pins show `_state_provisional_alloc`
         # has teeth.
         s.alloc_entry_pair = _alloc_pair
+        # TAGE-6c.4: the shared-pipeline admission rule, exposed for the same
+        # reason — the finalize-stall term is a DECISION, and the composed
+        # benchmarks are too coarse to pin its three cases.
+        s.tage_accept_admissible = _tage_accept_admissible
         # 2A.4' T6: the dual counter write, exposed for the same reason — the
         # RULING ("both tables, a collision is a counted drop") and the §7
         # per-table write-port claim are DECISIONS, and a pin has to be able to
@@ -5510,6 +5913,13 @@ class BPredUnitV2CL(Component):
         # request — Traps #14, and the exact failure the L1 edge above was
         # measured into existence for (rv64ui-v-beq: 239 stale trains without
         # it).  Conditional because the table only exists with the transport.
+        # TAGE-6c.2b: TAGE needs this edge for the SAME reason on its accept
+        # leg.  `window_at` is buffered by `_issue_tage_accepts` at the END of
+        # `up_process` (after the due window's finalize), and its stage-1
+        # register must enter at that cycle for the latency-4 result to be
+        # ready when the same window finalizes.  Without the edge the TAGE's
+        # `up_process` is free to run first, the accept slips a cycle, and the
+        # finalize finds no stage-3 result (measured: transport pin failed).
         if s._cfg_l2_enable:
             s.add_constraints(U(up_process) < U(s.cpred_l2.up_process))
 
@@ -5603,12 +6013,18 @@ class BPredUnitV2CL(Component):
                 s._next_btb_window_hit = 0
                 s._next_release_accounting_mismatch = 0
                 s._pending_predict = [None] * cfg_num_threads
+                s._pending_tage_req = [None] * cfg_num_threads
+                s._state_pending_tage_train = [None] * cfg_num_threads
+                s._next_pending_tage_train = [None] * cfg_num_threads
                 s._pending_update = [None] * cfg_num_threads
                 s._pending_squash = [None] * cfg_num_threads
                 s._pending_resolve = [None] * cfg_num_threads
                 s._pending_btb_window_hit = 0
                 # 2A.4' T2: R17 mirror for the kill-set mark.
                 s._pending_void_inflight = [False] * cfg_num_threads
+                # 6c.2b: R17 mirror for the TAGE pipeline-kill obligation.
+                s._state_tage_flush_owed = False
+                s._next_tage_flush_owed = False
                 # 2A.4' T1: the finalize skid.  R17 — mirrored exactly with the
                 # construct initializers; `_next_finalized` is loaded from here
                 # every pass, so the register can never hold a value the edge
@@ -5716,9 +6132,13 @@ class BPredUnitV2CL(Component):
                 # two sites consume the same one-shot mark and only one of them
                 # ever sees it set.
                 voided_at_edge = 0
+                void_seen_at_edge = False
                 for tid in range(s.cfg_num_threads):
                     s._state_ANB[tid] = s._next_ANB[tid]
                     s._state_cur_bb_idx[tid] = s._next_cur_bb_idx[tid]
+                    s._state_pending_tage_train[tid] = (
+                        s._next_pending_tage_train[tid]
+                    )
                     # 2A.4' T2: the clock edge is the LAST consumer of the
                     # kill-set mark when the void was raised BETWEEN ticks (BAC
                     # drives `clear_states`/`set_pc` that way).  Honoring it here
@@ -5743,6 +6163,7 @@ class BPredUnitV2CL(Component):
                     # this same tick's `up_process` builds.
                     if s._pending_void_inflight[tid]:
                         s._pending_void_inflight[tid] = False
+                        void_seen_at_edge = True
                         s._state_finalized[tid] = None
                         # 2A.4' T3b RULING 2: this is the kill set's OTHER apply
                         # site (a void raised between ticks), so it counts what it
@@ -5813,6 +6234,13 @@ class BPredUnitV2CL(Component):
                 # consume the same one-shot mark and only one of them ever sees it
                 # set, so a window is counted once and once only.
                 s._state_voided_count = s._next_voided_count + voided_at_edge
+                # 6c.2b: a between-tick void is applied HERE, but the TAGE
+                # pipeline kill is a child-port call that only `up_process` may
+                # make.  Publish the obligation through the edge; the pass that
+                # reads it flushes before it issues any accept.
+                s._state_tage_flush_owed = (
+                    s._next_tage_flush_owed or void_seen_at_edge
+                )
                 # 2A.6 T7b B2b: the two causes, and the law that keeps the sum honest —
                 # `voided_count == void_squash + void_retry` at every halt, because both
                 # kill sites pay one and only one of them.

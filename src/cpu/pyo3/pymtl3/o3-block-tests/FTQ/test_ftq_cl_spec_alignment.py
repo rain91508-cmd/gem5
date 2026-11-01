@@ -270,62 +270,18 @@ class TestPerThreadStorageManager:
 
 
 # =====================================================================
-# Difference 4: get_oldest_bpu_anchor() method
+# Difference 4: get_oldest_bpu_anchor is DELETED (G10f)
 # =====================================================================
 
 
-class TestGetOldestBpuAnchor:
-    """Difference 4: get_oldest_bpu_anchor() method.
+class TestGetOldestBpuAnchorDeleted:
+    """The oldest-row query is retired; BAC fails rather than falling back."""
 
-    The spec requires a get_oldest_bpu_anchor(tid) method that returns
-    the bb_idx of the oldest queued entry.
-
-    Spec reference: Section 2.11 - get_oldest_bpu_anchor returns the bb_idx
-    of the oldest anchor.
-    """
-
-    def test_get_oldest_bpu_anchor_is_callable(self):
-        """FTQCL should have get_oldest_bpu_anchor as a callable method.
-
-        Spec reference: Section 2.11 - get_oldest_bpu_anchor(tid) method.
-        """
+    def test_the_getter_does_not_exist(self):
         ftq = make_ftq()
-        assert callable(getattr(ftq, "get_oldest_bpu_anchor", None)), (
-            "FTQCL should have callable get_oldest_bpu_anchor method"
-        )
-
-    def test_get_oldest_bpu_anchor_returns_head_bb_idx(self):
-        """After inserting an entry, get_oldest_bpu_anchor(0) should return the
-        head entry's bb_idx.
-
-        Spec reference: Section 2.11 - returns bb_idx of oldest valid anchor.
-        """
-        ftq = make_ftq()
-        ftq.insert(
-            0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=10)
-        )
-        tick_commit(ftq)
-
-        result = ftq.get_oldest_bpu_anchor(0)
-        assert result == 10, (
-            "get_oldest_bpu_anchor(0) should return head entry's bb_idx (10)"
-        )
-
-    def test_get_oldest_bpu_anchor_returns_invalid_when_none(self):
-        """get_oldest_bpu_anchor(0) should return -1 (INVALID) when the queue
-        holds no row.
-
-        Spec reference: Section 2.11 - returns INVALID (-1) when no
-        anchor found.  I6 (plan-set 2026-09-22, Fix 3) leaves this getter
-        alone: the `None` guard applies to INTERFACE fields, where `-1` is
-        not expressible (`_u8(-1) & 0xFF == 255` is a legal index).
-        """
-        ftq = make_ftq()
-        # No entries inserted, so there is no anchor row to name.
-        result = ftq.get_oldest_bpu_anchor(0)
-        assert result == -1, (
-            "get_oldest_bpu_anchor(0) should return -1 (INVALID) "
-            "when the queue holds no row"
+        assert not hasattr(ftq, "get_oldest_bpu_anchor"), (
+            "G10f deleted the oldest-anchor getter; a reappearing port would "
+            "let a caller anchor a squash at a near-tail row"
         )
 
 
@@ -337,23 +293,20 @@ class TestGetOldestBpuAnchor:
 class TestForAllBackwardRemoved:
     """Difference 5: for_all_backward removed.
 
-    The spec says for_all_backward should not exist (replaced by
-    get_oldest_bpu_anchor + squash_to).
+    The spec says for_all_backward should not exist.
 
-    Spec reference: Section 2.11 - for_all_backward replaced by
-    get_oldest_bpu_anchor + squash_to.
+    Spec reference: Section 2.11 - for_all_backward removed; the squash
+    walk is `bb_idx_covering_pc` plus the BPU's own truncation.
     """
 
     def test_for_all_backward_does_not_exist(self):
         """FTQCL should NOT have for_all_backward method.
 
-        Spec reference: Section 2.11 - for_all_backward removed,
-        replaced by get_oldest_bpu_anchor + squash_to.
+        Spec reference: Section 2.11 - for_all_backward removed.
         """
         ftq = make_ftq()
         assert not hasattr(ftq, "for_all_backward"), (
-            "FTQCL should not have for_all_backward "
-            "(replaced by get_oldest_bpu_anchor + squash_to per spec)"
+            "FTQCL should not have for_all_backward"
         )
 
 

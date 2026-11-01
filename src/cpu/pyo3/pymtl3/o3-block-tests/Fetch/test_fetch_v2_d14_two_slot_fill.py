@@ -49,6 +49,7 @@ from o3.per_thread_fetch_cl import (
     _AB0,
     _AB1,
 )
+from pyisa.riscv.riscv_isa import RiscvISA
 
 # Every halfword of these windows is `0x???3`, i.e. bits[1:0] == 0b11, so the walk
 # computes a 4-byte instruction at EVERY 2-byte offset (a halfword-uniform payload:
@@ -819,3 +820,48 @@ class TestTheFetchFaultSeal:
         )
         # The pointer moved every cycle: the assembly is open.
         assert pt._pending_ptr > 0
+
+    def test_an_ialign_fault_seals_at_the_first_misaligned_position(self):
+        """F-01 / ADR-0052 D17: the IALIGN arm is a surfaced fault too.
+
+        A 2-mod-4 PC with `misa.C=0` is a fetch fault.  The arm used to build the
+        fault DynInst and break without setting `TrapPending` or the assembly seal,
+        so the next cycle advanced 4 bytes to ANOTHER 2-mod-4 PC and emitted a
+        second fault.  The seal is what makes the first fault an exit: the staged
+        target stays put (and stays faulted) until the trap's squash un-seats it.
+        """
+        pt = _pt()
+        _stage(pt, _AB0, 0x1000, 0x1020, data=_WIN_A)
+        _empty(pt, _AB1)
+        pt._pending_status = FetchStatus.Running
+        pt._pending_ab_used = [False, False]
+        _seat(pt, 0x1002)
+
+        resp = pt.tick(make_per_thread_tick_req(pt_misa_c=0))
+        insts = [i for i in pt.drain_fetch_queue(16)]
+        assert len(insts) == 1, (
+            f"expected exactly one IALIGN fault, got "
+            f"{[hex(int(i.fd_inst_pc)) for i in insts]}"
+        )
+        assert int(insts[0].fd_inst_pc) == 0x1002
+        assert int(insts[0].fd_inst_fault) == (
+            RiscvISA.FAULT_TYPE_MISALIGNED_FETCH
+        )
+        assert resp.pt_new_num_inst == 1
+        assert pt._pending_status == FetchStatus.TrapPending
+        assert pt._pending_assembly_sealed is True
+
+        # Priority 3a releases TrapPending -> Running the next cycle; the seal
+        # must still hold, or the walk would emit one fault per misaligned PC.
+        for _ in range(3):
+            pt._pending_status = FetchStatus.Running
+            r = pt.tick(make_per_thread_tick_req(pt_misa_c=0))
+            assert r.pt_new_num_inst == 0, (
+                "the unsealed IALIGN arm emitted another fault"
+            )
+            assert pt.drain_fetch_queue(16) == []
+        assert pt._pending_perf_fetch_fault_seal == 3
+
+        pt.do_squash(0x2000)
+        assert pt._pending_assembly_sealed is False
+        assert pt._pending_ptr == -1

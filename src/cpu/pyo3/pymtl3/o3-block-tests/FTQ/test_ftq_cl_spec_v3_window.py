@@ -688,7 +688,7 @@ class TestAllNotTakenEdgeFt:
 
 
 # =====================================================================
-# 8 — get_oldest_bpu_anchor: mechanism intact, role retired
+# 8 — get_oldest_bpu_anchor: DELETED (G10f); the taken-terminal guard
 # =====================================================================
 
 
@@ -742,70 +742,6 @@ class TestTakenTerminalNeedsATarget:
         assert self._insert(ftq, 0x8300, TermKind.TAKEN, 0) == 2
 
 
-class TestGetOldestBpuAnchorMechanism:
-    """Delta §1.2 / §1.5: the *mechanism* is unchanged (head entry's `bb_idx`),
-    but it is **no longer a unique-row anchor** — a BB's FTs share one
-    `bb_idx` — so it must not be used as a squash anchor.  BAC v2 §1.3
-    sources type-0 squash from `BPU.cur_bb_idx` instead.
-
-    I6 (plan-set 2026-09-22, Fix 3) does not change this getter; `None` is
-    the guard for INTERFACE fields, where `-1` is not expressible.
-    """
-
-    def test_returns_the_head_entrys_bb_idx(self):
-        ftq = make_ftq()
-        ftq.insert(
-            0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=10)
-        )
-        tick_commit(ftq)
-        assert ftq.get_oldest_bpu_anchor(0) == 10
-
-    def test_returns_invalid_when_empty(self):
-        """`get_oldest_bpu_anchor(0)` returns `-1` (INVALID) when empty.
-
-        I6 (plan-set 2026-09-22, Fix 3) does NOT change this getter: `-1` is
-        the frontend's only correct sentinel and the accessor has no v2
-        caller.  What I6 changes is that a `-1` cannot be carried ACROSS an
-        interface — `_u8(-1) & 0xFF == 255` is also a legal allocated index —
-        so interfaces use the out-of-band `None` guard instead (matching
-        `bc_commit_bb_idx`, `bac_ctrl_ifc.py:45`).
-        """
-        ftq = make_ftq()
-        assert ftq.get_oldest_bpu_anchor(0) == -1
-
-    def test_two_fts_of_one_bb_yield_the_same_anchor(self):
-        """The anchor is per-BB, not per-FT: it cannot identify a unique row."""
-        ftq = make_ftq()
-        ftq.insert(
-            0,
-            make_ftq_insert_req(
-                ftq_tid=0,
-                ftq_start_pc=0x1000,
-                ftq_end_pc=0x1008,
-                ftq_is_branch=False,
-                ftq_bb_idx=7,
-            ),
-        )
-        tick_commit(ftq)
-        first = ftq.get_oldest_bpu_anchor(0)
-
-        ftq.pop_head(make_pop_head_req(tid=0))
-        tick_commit(ftq)
-        ftq.insert(
-            0,
-            make_ftq_insert_req(
-                ftq_tid=0,
-                ftq_start_pc=0x1008,
-                ftq_end_pc=0x1010,
-                ftq_is_branch=True,
-                ftq_bb_idx=7,
-            ),
-        )
-        tick_commit(ftq)
-
-        assert first == ftq.get_oldest_bpu_anchor(0) == 7
-
-
 # =====================================================================
 # 9 — bb_idx_covering_pc: type-0 decode anchor, rung 2
 # =====================================================================
@@ -816,7 +752,7 @@ class TestBbIdxCoveringPc:
     anchor is the `bb_idx` of the FT that CONTAINS the resteer branch.  When
     the decode bundle's stamped row (`dec_bpu_bb_idx`) is absent or stale, BAC
     resolves it here — the `bb_idx` of the queued entry covering the branch
-    PC — falling back to `get_oldest_bpu_anchor` when no entry covers it.
+    PC.  There is no fallback: when no entry covers it, BAC fails the run.
 
     Absence convention (Fix 3): `None`, never `-1`/`0` — `_u8(-1)` is not
     expressible and `0` is a legal row.

@@ -32,7 +32,6 @@ State Invariants:
 Interface Contract:
   - CalleeIfcCL (read): is_full, is_ready,
     is_head_ready, size, num_free_entries, is_empty,
-    get_oldest_bpu_anchor (mechanism kept, squash-anchor role retired — §1.2),
     get_by_bb_idx_ifc (v1-dead; raises — §1.2)
   - CalleeIfcCL (write): insert, pop_head, squash, reset_state,
     invalidate_ifc
@@ -118,7 +117,7 @@ class FTQCL(Component):
     """
 
     # FTQ status enum per thread (Section 5.3)
-    # HW encoding: Invalid=0, Valid=1, Locked=2
+    # HW encoding: Invalid=0, Valid=1 (two states; Locked is deleted)
     INVALID = 0  # Prevents Fetch consumption; entries not cleared
     VALID = 1  # Normal operation
 
@@ -249,6 +248,13 @@ class FTQCL(Component):
         s._pending_perf_ftq_pops_suppressed = 0
         s._pending_perf_ftq_pops_dropped = 0
         s._pending_perf_ftq_cleared = 0
+        # C-01/F-03: an insert consumed by the apply pass that the SM refuses
+        # (no free slot) is a lost FT unless it is counted.  A control drop is
+        # the F-07 contract for the plain test-only port (status Invalid or a
+        # same-cycle squash/reset); it is counted separately so a refusal due
+        # to capacity cannot hide among the deliberate drops.
+        s._pending_perf_ftq_inserts_refused = 0
+        s._pending_perf_ftq_inserts_dropped_control = 0
         # ADR-0052 D16: the witness that no entry states a taken terminal with no
         # target.  The producer demotes such a terminal before publishing the
         # triple (BPU v2 §1.8 step 4b, counted as `demote_no_target`), so the
@@ -260,6 +266,8 @@ class FTQCL(Component):
         s._state_perf_ftq_pops_suppressed = 0
         s._state_perf_ftq_pops_dropped = 0
         s._state_perf_ftq_cleared = 0
+        s._state_perf_ftq_inserts_refused = 0
+        s._state_perf_ftq_inserts_dropped_control = 0
         s._state_perf_ftq_term_no_target = 0
         s._pending_squash = [False] * cfg_max_threads
         s._pending_reset_state = [False] * cfg_max_threads
@@ -269,14 +277,14 @@ class FTQCL(Component):
         # `_state_entries_by_bb_idx` / `_next_entries_by_bb_idx` are gone.  In
         # v2 a BB's FTs share one `bb_idx`, so such a dict collides across
         # them (last insert wins) and nothing in v2 may key an FTQ lookup on
-        # `bb_idx`.  The head read is served by the head register.
+        # `bb_idx`.  The queue has no head register; `sm_peek_front` is the head.
 
         # ------------------------------------------------------------------
         # Internal helpers
         # ------------------------------------------------------------------
 
         def _entry_to_head_entry(entry):
-            """Convert an FTQEntry to an FTQHeadEntry for the head register.
+            """Convert an FTQEntry to the FTQHeadEntry BAC's read port exposes.
 
             Spec reference: Section 2.1.
             bb_idx is wired to ft_bb_idx (Section 9.2).
@@ -335,9 +343,20 @@ class FTQCL(Component):
             # D13-ANALYZER DIAGNOSTIC (env-gated, read-only): the push side.
             return True
 
+        def _has_insert_capacity():
+            """Can this apply pass take one insert?
+
+            The SM applies ``push_back`` before ``pop_front`` (its Step 1b
+            precedes Step 5), so a pop buffered for this pass does NOT free a
+            slot the insert could use in the same pass.  Reporting room from a
+            pending pop would make ``rdy`` true while the apply still refuses
+            the entry; the pop's capacity appears one cycle later.
+            """
+            return not s.sm_is_full()
+
         def bac_to_ftq_rdy():
             return (
-                not s.sm_is_full()
+                _has_insert_capacity()
                 and s._pending_bac_insert is None
                 and s._pending_insert is None
             )
@@ -371,13 +390,39 @@ class FTQCL(Component):
         # The queue's ONE head view is `sm_peek_front(tid)`; the peek port below
         # converts that same entry to `FTQHeadEntry`.
 
+        def _count_with_pending(tid):
+            """Committed count plus this pass's buffered INSERT slots (C-01).
+
+            This is the half that closes the blocker: the cycle whose buffered
+            insert reaches capacity must latch FTQFull, or the next consume
+            leg hands the SM an entry it cannot take.  The pop half is
+            deliberately NOT subtracted: the SM applies ``push_back`` before
+            ``pop_front``, so a buffered pop cannot make room for an insert in
+            the same pass.  The pop's effect is visible one cycle later; that
+            is the one-cycle full-release bubble the review already accepts.
+            """
+            n = s._state_ftq_count[tid]
+            if (
+                s._pending_insert is not None
+                and s._pending_insert.ftq_tid == tid
+            ):
+                n += 1
+            if (
+                s._pending_bac_insert is not None
+                and s._pending_bac_insert.ftq_tid == tid
+            ):
+                n += 1
+            return n
+
         def is_full_method(tid):
             """Check if FTQ is full for a given thread (back-pressure).
 
-            Per-thread fullness based on _sm.count[tid].
-            Spec reference: Section 2.8, Section 3.6.
+            C-01: the answer is pending-inclusive.  The cycle whose buffered
+            insert reaches the queue's capacity must latch FTQFull, or the
+            next consume leg hands the SM an entry it cannot take.
+            Spec reference: Section 2.8, Section 3.6, Section 4.9.
             """
-            return s._state_ftq_count[tid] >= s._cfg_ftq_entries
+            return _count_with_pending(tid) >= s._cfg_ftq_entries
 
         s.is_full = CalleeIfcCL(method=is_full_method, rdy=lambda: True)
 
@@ -417,10 +462,13 @@ class FTQCL(Component):
         def num_free_entries_method(tid):
             """Number of free entries for a given thread.
 
-            Per-thread based on _ftq_count[tid].
-            Spec reference: Section 2.8.
+            The complement of the pending-inclusive ``is_full`` (C-01): a
+            buffered insert consumes a slot.  A buffered pop is counted only
+            after it applies, because the SM cannot let an insert use its slot
+            in the same pass.
+            Spec reference: Section 2.8, Section 4.9.
             """
-            return s._cfg_ftq_entries - s._state_ftq_count[tid]
+            return s._cfg_ftq_entries - _count_with_pending(tid)
 
         s.num_free_entries = CalleeIfcCL(
             method=num_free_entries_method, rdy=lambda: True
@@ -435,10 +483,34 @@ class FTQCL(Component):
 
         s.is_empty = CalleeIfcCL(method=is_empty_method, rdy=lambda: True)
 
+        def get_sq_flush_method(tid):
+            """The committed squash-flush record: `(distinct bb_idx bits, seq)`.
+
+            F-09/G6 contract (FTQ §4.4a).  The BPU pairs this record with its
+            own squash-pair set; it is the only supported view of the record,
+            so the BPU never reaches into `_state_sq_flush_*`.
+            """
+            return (
+                s._state_sq_flush_bits[tid],
+                s._state_sq_flush_seq[tid],
+            )
+
+        s.get_sq_flush = CalleeIfcCL(
+            method=get_sq_flush_method, rdy=lambda: True, Type=None
+        )
+
         # ------------------------------------------------------------------
         # State-update interfaces (CalleeIfcCL, buffered for @update_ff)
         # ------------------------------------------------------------------
 
+        # TEST-ONLY (G8, ruled 2026-10-30): the plain `insert` port is
+        # not a second composed producer. Its only callers are tests
+        # (133 call sites across the FTQ and BPU suites, verified
+        # 2026-10-30); the composed live path is `bac_to_ftq`, wired
+        # in bac_v2_cl.py:355. Do not wire a second producer to this
+        # port in composition: the spec's test-only documentation
+        # (arbiter priority when both ports fire, refused-insert
+        # behaviour) is the contract for it.
         def insert_method(tid, ftq_req):
             """Buffer an insert request for @update_ff processing.
 
@@ -451,7 +523,7 @@ class FTQCL(Component):
 
         def insert_rdy():
             return (
-                not s.sm_is_full()
+                _has_insert_capacity()
                 and s._pending_insert is None
                 and s._pending_bac_insert is None
             )
@@ -540,64 +612,6 @@ class FTQCL(Component):
         # D13: `clear_head_history` is deleted with the bit it cleared.
 
 
-        def get_oldest_bpu_anchor_method(tid):
-            """Return the OLDEST queued entry's `bb_idx` (oldest BB row).
-
-            **v2 delta §1.2 (role note, kept):** every FT carries the index
-            the BPU returned for it, so a BB's branch-less FTs and its ending
-            FT all share one `bb_idx` — the returned index identifies a *BB*,
-            not a unique FTQ row.
-
-            **2026-09-23 (user ruling / F-73): this IS the type-0 resteer's
-            squash anchor.**  `hist_squash_to` frees rows STRICTLY YOUNGER than
-            its anchor while `ftq_squash` discards EVERY FT of the thread, so
-            the anchor must be the oldest row that flush discards — exactly
-            what this getter returns — or every flushed row is stranded (the
-            `rv64ui-p-sw` `hist_full` deadlock; F-73's orphans counter).
-            BAC §1.4 / BPU §1.4 R14's "anchor = BPU.cur_bb_idx" (the list
-            TAIL — frees nothing) is FLAGGED DEFECTIVE; the spec edit is a
-            separate step (dispatch report).
-
-            Implementation (CHANGED 2026-09-23): reads the SM's committed
-            head — the SAME source Phase 2's F-72.1 flush recorder walks
-            (`sm_head` + entry `bb_idx`), so the anchor and the flush set
-            cannot disagree.  The former `_state_head_reg` read is wrong for
-            this caller: after a `pop_head` the head register is invalid for
-            the whole SRAM-read-bubble cycle (F-40) while the SM still holds
-            entries, and a -1 read there would strand the flush.  Walks at
-            most `sm_count` entries, skipping `bb_idx is None` (I6 absent),
-            mirroring the flush walk bit-for-bit.
-
-            Returns INVALID (-1) if the queue holds no row.
-
-            I6 note (plan-set 2026-09-22, Fix 3): this `-1` is the only
-            correct sentinel in the frontend, but it is NOT expressible on
-            the wire — `_u8(-1) & 0xFF == 255` is also a legal allocated
-            index.  Consumers that need "absent" across an interface must
-            use the `None` guard, not this value.
-            Spec reference: FTQ §2.11 (mechanism) + delta §1.2 (BB, not FT,
-            identity) + the 2026-09-23 user ruling (resteer anchor).
-            """
-            _n = s.sm_count(tid)
-            if _n <= 0:
-                return -1
-            _idx = s.sm_head(tid)
-            # Same walk shape as Phase 2's flush recorder (cfg_ bound for
-            # cl_checker --fv-strict R_FV02; per-entry countdown via _n).
-            for _fi in range(cfg_ftq_entries):
-                if _idx == StorageManagerCL.INVALID or _n <= 0:
-                    break
-                _e = s.sm_get_by_index(_idx)
-                if _e is not None and _e.bb_idx is not None:
-                    return int(_e.bb_idx)
-                _idx = s.sm_next_ptr(_idx)
-                _n = _n - 1
-            return -1
-
-        s.get_oldest_bpu_anchor = CalleeIfcCL(
-            method=get_oldest_bpu_anchor_method, rdy=lambda: True
-        )
-
         def bb_idx_covering_pc_method(tid, pc):
             """Return the `bb_idx` of the QUEUED entry covering `pc`.
 
@@ -605,8 +619,10 @@ class FTQCL(Component):
             DECODE squash anchor — "the `bb_idx` of the FT that contains the
             resteer branch" when the decode bundle's stamped row is absent or
             stale (BPU v2 §1.4 flush-point rule).  BAC calls this with the
-            resteer branch's PC (`dec_bpu_pc`) and falls back to
-            `get_oldest_bpu_anchor` when no queued entry covers it.
+            resteer branch's PC (`dec_bpu_pc`); when no queued entry covers
+            it, this returns `None` and BAC FAILS the run in
+            `_anchor_or_fail` — there is no oldest-row fallback (that rung
+            was removed with the getter, and it has no BAC caller).
 
             `end_pc` is EXCLUSIVE (`start_pc <= pc < end_pc` — the FT spans
             `[start, end)`, `end = start + FT_SIZE` at BAC §3.3).
@@ -618,8 +634,8 @@ class FTQCL(Component):
             (`_u8(-1) == 255` is also a legal row) and `0` is a legal row.
 
             Walks at most `cfg_ftq_entries` entries from the SM's committed
-            head (same source as `get_oldest_bpu_anchor`, so the covering
-            row and the flush set cannot disagree).
+            head, the same source as the squash-flush record, so the covering
+            row and the flush set cannot disagree.
             """
             _n = s.sm_count(tid)
             if _n <= 0:
@@ -645,7 +661,7 @@ class FTQCL(Component):
         # ------------------------------------------------------------------
         # FTQ peek read interface (plan-set 2026-08-28 round 4)
         # Routed to the SM's 2nd (peek) read port — 0-cycle from committed
-        # SM state, peek on the SM RAW head (NOT the registered _head_reg,
+        # SM state, peek on the SM RAW head (there is no registered head,
         # which has 1-cycle SRAM bubbles).  The fetch engine uses the peek
         # to issue the I-cache request for the NEXT FT's start_pc line.
         # ------------------------------------------------------------------
@@ -776,12 +792,16 @@ class FTQCL(Component):
                 s._pending_perf_ftq_pops_suppressed = 0
                 s._pending_perf_ftq_pops_dropped = 0
                 s._pending_perf_ftq_cleared = 0
+                s._pending_perf_ftq_inserts_refused = 0
+                s._pending_perf_ftq_inserts_dropped_control = 0
                 s._pending_perf_ftq_term_no_target = 0
                 s._state_perf_ftq_inserts = 0
                 s._state_perf_ftq_pops = 0
                 s._state_perf_ftq_pops_suppressed = 0
                 s._state_perf_ftq_pops_dropped = 0
                 s._state_perf_ftq_cleared = 0
+                s._state_perf_ftq_inserts_refused = 0
+                s._state_perf_ftq_inserts_dropped_control = 0
             else:
                 # Commit shadow registers to state (CL discipline)
                 # _next_* was updated by up_ftq_sm (@update_once) in previous cycle
@@ -799,6 +819,12 @@ class FTQCL(Component):
                     s._pending_perf_ftq_pops_dropped
                 )
                 s._state_perf_ftq_cleared += s._pending_perf_ftq_cleared
+                s._state_perf_ftq_inserts_refused += (
+                    s._pending_perf_ftq_inserts_refused
+                )
+                s._state_perf_ftq_inserts_dropped_control += (
+                    s._pending_perf_ftq_inserts_dropped_control
+                )
                 s._state_perf_ftq_term_no_target += (
                     s._pending_perf_ftq_term_no_target
                 )
@@ -811,6 +837,8 @@ class FTQCL(Component):
                 s._pending_perf_ftq_pops_suppressed = 0
                 s._pending_perf_ftq_pops_dropped = 0
                 s._pending_perf_ftq_cleared = 0
+                s._pending_perf_ftq_inserts_refused = 0
+                s._pending_perf_ftq_inserts_dropped_control = 0
                 s._pending_perf_ftq_term_no_target = 0
                 s._process_update_ff()
 
@@ -998,6 +1026,16 @@ class FTQCL(Component):
                         # v2 delta §1.2: no inheritance — the entry carries
                         # exactly the bb_idx the BPU returned for this FT.
                         s.sm_write_entry(idx, entry)
+                    else:
+                        # C-01/F-03: the SM had no slot.  This is the silent
+                        # FT loss the review found on the full transition.
+                        s._pending_perf_ftq_inserts_refused += 1
+                else:
+                    # F-07's stated test-only contract: Invalid status or a
+                    # same-cycle squash/reset consumes the request without
+                    # applying it.  Counted so it cannot be mistaken for a
+                    # capacity refusal.
+                    s._pending_perf_ftq_inserts_dropped_control += 1
             # Process bac_to_ftq insert (after regular insert)
             # bac_to_ftq inserts are gated by the squash/reset bitmask to prevent
             # stale entries from being re-inserted after a squash.  When a
@@ -1025,6 +1063,10 @@ class FTQCL(Component):
                         entry = _make_ftq_entry(req)
                         # v2 delta §1.2: no propagation (see regular insert).
                         s.sm_write_entry(idx, entry)
+                    else:
+                        s._pending_perf_ftq_inserts_refused += 1
+                else:
+                    s._pending_perf_ftq_inserts_dropped_control += 1
             # Process pending invalidate status changes
             for tid in range(s._cfg_max_threads):
                 if s._pending_invalidate[tid] and not (
@@ -1137,6 +1179,10 @@ class FTQCL(Component):
             "ftq_pops_suppressed": s._state_perf_ftq_pops_suppressed,
             "ftq_pops_dropped": s._state_perf_ftq_pops_dropped,
             "ftq_cleared": s._state_perf_ftq_cleared,
+            "ftq_inserts_refused": s._state_perf_ftq_inserts_refused,
+            "ftq_inserts_dropped_control": (
+                s._state_perf_ftq_inserts_dropped_control
+            ),
             "ftq_live": live,
             "ftq_pairing_residual": (
                 s._state_perf_ftq_inserts
