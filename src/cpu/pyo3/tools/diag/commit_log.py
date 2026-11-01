@@ -51,10 +51,18 @@ RISCV_TESTS_DIR = os.path.abspath(
     os.path.join(_HERE, "..", "..", "riscv-tests", "isa")
 )
 
-from o3_testbench.o3_core_bare_metal_tb_cl import (
-    O3CoreBareMetalTbCL,
-    read_elf_entry,
-)
+# PYO3_TB=cachehier selects the cache-hierarchy testbench (plan-set
+# 2026-10-31 section 5.3); unset/anything else keeps the bare-metal TB.
+if os.environ.get("PYO3_TB", "") == "cachehier":
+    from o3_testbench.o3_core_cachehier_tb_cl import (
+        O3CoreCachehierTbCL as _TbCL,
+        read_elf_entry,
+    )
+else:
+    from o3_testbench.o3_core_bare_metal_tb_cl import (
+        O3CoreBareMetalTbCL as _TbCL,
+        read_elf_entry,
+    )
 from pymtl3 import DefaultPassGroup
 
 # IntRegClass arch-reg index -> RISC-V name (for readability)
@@ -158,7 +166,7 @@ def main():
     )
 
     elf_entry = read_elf_entry(elf_path)
-    dut = O3CoreBareMetalTbCL(
+    dut = _TbCL(
         exit_addr=args.exit_addr,
         max_threads=1,
         max_cycles=args.max_cycles,

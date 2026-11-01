@@ -223,6 +223,10 @@ class O3CoreCL(Component):
         # (CallerIfcCL/CalleeIfcCL respectively). Expose at top level.
         s.icache_req = s.frontend.icache_req
         s.icache_resp = s.frontend.icache_resp
+        # Plan-set Q12 (ICache_Block_Spec Section 3.8): I-Cache flush request.
+        # Expose at top level; the real ICacheV2CL wires its flush_req here,
+        # the bare-metal testbench leaves it unwired (fetch guards the call).
+        s.icache_flush = s.frontend.icache_flush
 
         # ------------------------------------------------------------------
         # External interfaces — D-TLB (aliased from IEW.LSQ)

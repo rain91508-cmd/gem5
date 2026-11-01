@@ -6,6 +6,60 @@
 
 ***
 
+Last updated: 2026-10-31 (**ICache VIPT effort ruled — plan-set written, no code yet.** Goal: a
+new TB integrating the real I-cache (the existing bare-metal TB is untouched and stays default),
+with the cache reworked VIVT → VIPT and aligned to the current `fetch_icache_ifc` field set.
+Grill ruled 13 decisions (plan-set
+[`2026-10-31-plan-set-icache-vipt.md`](superpowers/plans/2026-10-31-plan-set-icache-vipt.md)):
+parallel TLB+set lookup (hit latency 2 kept), per-`txn_id` translate req/resp with out-of-order
+late responses and the Sv39 walker hidden inside a new `ITLBCL` (16-entry FA+LRU, PTE reads via
+TB memory callback), park+re-lookup on TLB miss, elaboration-enforced
+`NumSets × CacheLineWidth ≤ 4 KB`, MSHR coalescing keyed physical-line+equal-width, slim tag
+`{ptag,valid}` (perm from fresh translation, dirty dropped), flush keeps 3 types with VA types
+translated via ITLB, Commit drives `FLUSH_INVALIDATE_ALL` on the fence.i squash (serves #55's
+wiring later), spec restated in place + new `ICacheV2CL` (old `ICacheCL` kept until gate),
+gates = full 204 `-p-` + fence_i + ziccid vs Spike gold traces with fresh cycle rows and
+byte-identical old-TB default rows. SMT stays `MaxThreads = 1` scope per G7. **Progress:**
+spec restated in place (VIPT, `spec_law_scan` clean) and **`ITLBCL` landed** — `o3/itlb_cl.py` +
+`o3/interfaces/itlb_ifc.py` + `o3-block-tests/ITLB/` (16-entry FA true-LRU, serialized Sv39
+walker via injected `mem_read`, TB-identical PTE parsing minus the X check, out-of-order
+txn-matched responses; ITLB 12/12, ICache 63/63, FrontEnd 21 on canonical; staged). **`ICacheV2CL`
+landed too** — `o3/icache_v2_cl.py` + `o3-block-tests/ICacheV2/` (19 pins + 1 flush-context pin;
+VIPT lookup with fresh set-read on every resolution, TWB park+re-lookup, paddr-line+width MSHR
+coalescing, `{ptag,valid}` tags, geometry refusal at construct, 3-type flush with ITLB
+translation, reserved flush `txn_id` = all-ones noted in spec §3.8) and `ICacheFlushReq` gained
+the 10 defaulted VM-context fields the spec §1.7 table already mandated. Spec §2.4/§3.8/§3.9
+clarified (accepted-request retry — a request is never lost after accept; backpressure applies
+only pre-accept). Gates: ICacheV2 20, ICache 63, ITLB 12, FrontEnd 21 on canonical; staged;
+`spec_law_scan` clean. **Commit flush driver landed:** the D10-deleted driver chain is restored in
+its deleted shape but **re-keyed** (user-ruled Q14 = serialize-after family, matching #55's
+BTB-flush trigger): `CommitInfo.icacheFlush` + serializer, commit's `_next_bc_icache_flush` raised
+at the squashAfter Phase-2 fire (fence.i / sfence.vma / CSR squashes; NOT trap/IEW squashes or
+stores — pinned), O3Control bus write, Fetch `icache_flush` caller with the #129 hold discipline
+(fire-and-forget, zero cycles in the old TB), Frontend/O3Core aliases. Gates: Commit 78, Fetch 272,
+FrontEnd 21, ICache 63, ICacheV2 20, ITLB 12, O3Control 45, Testbench 134+1xf on canonical;
+staged. **TB class landed — the icache VIPT effort is complete.** Three late grill rulings:
+**Q14** flush-raise key = serialize-after family (fence.i/sfence.vma/CSR squashes, #55's trigger;
+fence.i-only would need the deferred ROB bit); **Q15 no Ziccid claim** — ziccid.S line 38 is
+deliberately fence-less (the "Ziccid eventuality property"), and per the user base RISC-V stale
+fetch without fence.i is CORRECT, so ziccid is xfail(NOTRUN) on the new TB (still green on the old
+live-memory TB); **Q16** sfence.vma ITLB invalidation IS architectural — flush type 0 now covers
+"all cache lines AND all ITLB entries", `ITLBCL` gained an all-entries `itlb_invalidate` port
+(in-flight walks complete, fills land fresh — pinned), the new TB fans the type-0 flush to both
+cache and ITLB. `O3CoreCachehierTbCL(O3CoreBareMetalTbCL)` (renamed 2026-11-01 from
+`O3CoreIcacheTbCL`/`o3_core_icache_tb_cl.py` — cache-hierarchy TB, dcache support follow-on) +
+`PYO3_TB=cachehier` dispatch in the worker/
+runner (default path untouched; `tb=` header tag only on the non-default TB). New-TB gates: rv64ui-p-
+54/54 (rows byte-match recorded baseline), extended `-p-` coverage 149/149 incl.
+`rv64si-p-icache-alias` (Q16 pin), commit streams identical to the old TB; old-TB six rows +
+dark subset byte-identical. ICacheV2 also gained two same-pass MSHR fixes found only at TB
+integration (coalesce-into-freeing waiter, free-before-alloc stack corruption). Suites canonical:
+ICacheV2 20 / ITLB 14 / ICache 63 / FrontEnd 21 / Commit 78 / Fetch 272 / O3Control 45 /
+Testbench 135+1xf. Residuals: golds regenerated with `--isa=rv64gc_Smrnmi` (pre-existing rv64gc
+golds trap on `csrwi mnstatus`; backups in `spike-traces/.rv64gc-prev/`, both TBs affected
+identically); `release_accounting_mismatch=1` measure-only counter on icache-alias; old `ICacheCL`
+deletion now unblocked per Q11 (its 63 tests + v2 re-homing).
+
 Last updated: 2026-10-29 (**TAGE-6c.2b LANDED — the BPU accept/result transport runs.**
 The TAGE accept is buffered at `predict_ft` and issued from the BPU's `up_process` **after**
 `_do_finalize`, where the due window's stage-3 result has just been released; the TAGE

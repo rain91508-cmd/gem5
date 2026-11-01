@@ -42,7 +42,14 @@ import pytest
 # Ensure conftest is loaded for real pymtl3 setup.
 sys.path.insert(0, os.path.dirname(__file__))
 
-from o3_testbench.o3_core_bare_metal_tb_cl import run_elf
+# PYO3_TB=cachehier selects the cache-hierarchy testbench (plan-set
+# 2026-10-31 section 5.3); unset/anything else keeps the bare-metal TB, whose
+# rows are byte-identical (gate row).
+_TB_CACHEHIER = os.environ.get("PYO3_TB", "") == "cachehier"
+if _TB_CACHEHIER:
+    from o3_testbench.o3_core_cachehier_tb_cl import run_elf
+else:
+    from o3_testbench.o3_core_bare_metal_tb_cl import run_elf
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +89,11 @@ DEFAULT_MAX_CYCLES = 200_000
 # well above every passing test's runtime (the whole v1 suite finishes in
 # ~2450 cycles per ELF) so it cannot mask a real regression.
 F42_STALL_PROBE_CYCLES = 12_000
+
+# The cache-hierarchy TB serves fetches through the real cache (line-fill
+# latency + ITLB walks), so the same programs spend more cycles on real work;
+# give PYO3_TB=cachehier a larger cap.  The default TB's budget is untouched.
+RUN_MAX_CYCLES = 60_000 if _TB_CACHEHIER else F42_STALL_PROBE_CYCLES
 
 
 def _elf_path(name):
@@ -207,7 +219,7 @@ def test_riscv_tests_smoke_add(riscv_tests_elf_dir):
     elf = _skip_if_no_elf("rv64ui-p-add")
     try:
         exit_code = run_elf(
-            elf, exit_addr=EXIT_ADDR, max_cycles=F42_STALL_PROBE_CYCLES
+            elf, exit_addr=EXIT_ADDR, max_cycles=RUN_MAX_CYCLES
         )
     except TimeoutError as e:
         pytest.fail(
@@ -234,7 +246,7 @@ def test_rv64ui_p(riscv_tests_elf_dir, elf_name):
     elf = _skip_if_no_elf(elf_name)
     try:
         exit_code = run_elf(
-            elf, exit_addr=EXIT_ADDR, max_cycles=F42_STALL_PROBE_CYCLES
+            elf, exit_addr=EXIT_ADDR, max_cycles=RUN_MAX_CYCLES
         )
     except TimeoutError as e:
         pytest.fail(
@@ -243,6 +255,41 @@ def test_rv64ui_p(riscv_tests_elf_dir, elf_name):
         )
     assert exit_code == TOHOST_PASS, (
         f"{elf_name}: FAILED tohost={exit_code} "
+        f"(expected {TOHOST_PASS} for pass; >1 = failing TESTNUM)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cache-maintenance: rv64uziccid-p-ziccid
+# ---------------------------------------------------------------------------
+# Q15 ruling (2026-11-01): NO Ziccid claim. rv64uziccid-p-ziccid demands the
+# "Ziccid eventuality property" (store -> fetch visibility without fence.i);
+# base RISC-V permits staleness there, so stale fetch is the CORRECT behavior
+# for the real-cache TB. xfailed under PYO3_TB=cachehier only; the default TB
+# serves fetches from live memory and keeps passing it.
+ZICCID_MAX_CYCLES = 30_000  # measured 13,284 on the default TB
+
+
+@pytest.mark.riscv_tests
+@pytest.mark.xfail(
+    condition=_TB_CACHEHIER,
+    run=False,
+    reason="no Ziccid claim — fence-less store→fetch visibility not provided; "
+    "stale fetch is correct",
+)
+def test_rv64uziccid_p_ziccid(riscv_tests_elf_dir):
+    """Run rv64uziccid-p-ziccid (cache-maintenance set)."""
+    elf = _skip_if_no_elf("rv64uziccid-p-ziccid")
+    try:
+        exit_code = run_elf(
+            elf, exit_addr=EXIT_ADDR, max_cycles=ZICCID_MAX_CYCLES
+        )
+    except TimeoutError as e:
+        pytest.fail(
+            f"rv64uziccid-p-ziccid: timeout after {ZICCID_MAX_CYCLES} cycles. {e}"
+        )
+    assert exit_code == TOHOST_PASS, (
+        f"rv64uziccid-p-ziccid: FAILED tohost={exit_code} "
         f"(expected {TOHOST_PASS} for pass; >1 = failing TESTNUM)"
     )
 

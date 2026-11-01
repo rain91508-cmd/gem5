@@ -16,6 +16,7 @@ from o3.interfaces.backward_ctrl_ifc import (
     CommitInfo,
 )
 from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+from o3.interfaces.icache_flush_ifc import FLUSH_INVALIDATE_ALL
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
 from o3.interfaces.types import TermKind
 from o3.per_thread_fetch_cl import FetchStatus, _AB0
@@ -1592,4 +1593,125 @@ class TestHeldIcacheRequestClear:
         assert pt._pending_next_icache_free_list_head == txn, (
             "the freed entry is not back on the free list"
         )
+
+
+# ======================================================================
+# Q12: the fence.i flush raise — the Fetch leg
+# (ICache_Block_Spec §3.8/§5.6; plan-set 2026-10-31)
+# ======================================================================
+
+
+class TestFenceIFlushRaiseAtFetch:
+    """The Fetch leg of the Q12 flush wiring.
+
+    A backward-bus beat carrying `CommitInfo.icacheFlush` (the one-beat
+    event Commit raises on a fence.i squash fire) must produce exactly ONE
+    `ICacheFlushReq` with type `FLUSH_INVALIDATE_ALL` on `icache_flush`.
+    The raise is keyed on the FLAG, not on `commit_info.squash`, so
+    repeated squash signals for the same fence cannot re-raise it, and a
+    non-fence.i squash / a retiring store produce no request at all.
+    """
+
+    @staticmethod
+    def _fetch_with_flush_recorder(ready=None):
+        fetch = make_fetch()
+        calls = []
+
+        def _rec(req):
+            calls.append(req)
+
+        # A bare FetchCL leaves `icache_flush` unwired and the dispatch
+        # guard (`rdy.method is not None`) makes the raise a silent no-op;
+        # bind a recorder + a rdy to observe it at the boundary.
+        fetch.icache_flush.method.method = _rec
+        if ready is None:
+            fetch.icache_flush.rdy.method = lambda: True
+        else:
+            fetch.icache_flush.rdy.method = lambda: ready["v"]
+        return fetch, calls
+
+    def test_fence_i_beat_forwards_exactly_one_flush_req(self):
+        fetch, calls = self._fetch_with_flush_recorder()
+        bc = make_backward_ctrl_bus()
+        bc.commit_info[0].squash = True
+        bc.commit_info[0].pc = 0x2004  # the fence.i squash-after redirect PC
+        bc.commit_info[0].icacheFlush = True
+        fetch.backward_ctrl(bc)
+        fetch.sim_tick()
+        assert len(calls) == 1, (
+            "the fence.i squash must forward exactly one flush request, "
+            f"got {len(calls)}"
+        )
+        req = calls[0]
+        assert req.flush_req_valid is True
+        assert req.flush_req_type == FLUSH_INVALIDATE_ALL
+        assert req.flush_req_tid == 0
+        # Fire-and-forget: the send clears the hold — nothing is retried
+        # and nothing waits for flush_ack.
+        assert fetch._pending_caller_icache_flush_valid is False
+        assert fetch._pending_caller_icache_flush is None
+        fetch.sim_tick()
+        fetch.sim_tick()
+        assert len(calls) == 1, "the raise re-fired on later cycles"
+
+    def test_repeated_squash_signals_do_not_re_raise(self):
+        """One raise per fence.i squash even when the squash signal repeats.
+
+        The one-beat `icacheFlush` event rides the fire cycle; the squash
+        signal itself may appear on later beats (the ROBSquashing dwell /
+        bus re-presentations) and must not re-raise.
+        """
+        fetch, calls = self._fetch_with_flush_recorder()
+        for i in range(4):
+            bc = make_backward_ctrl_bus()
+            bc.commit_info[0].squash = True
+            bc.commit_info[0].pc = 0x2004
+            bc.commit_info[0].icacheFlush = i == 0  # only the fire beat
+            fetch.backward_ctrl(bc)
+            fetch.sim_tick()
+        assert len(calls) == 1, (
+            f"re-raise storm: {len(calls)} flush requests for one fence.i squash"
+        )
+
+    def test_non_fence_i_squash_and_plain_beats_raise_nothing(self):
+        """No raise for a non-fence.i squash, and none without a squash."""
+        fetch, calls = self._fetch_with_flush_recorder()
+        for with_squash in (True, False):
+            bc = make_backward_ctrl_bus()
+            bc.commit_info[0].squash = with_squash
+            bc.commit_info[0].pc = 0x2000
+            fetch.backward_ctrl(bc)
+            fetch.sim_tick()
+        assert calls == [], (
+            "a squash beat without CommitInfo.icacheFlush must not raise a "
+            "flush (the raise is keyed on the flag, not on ci.squash)"
+        )
+
+    def test_refused_flush_port_holds_the_raise_and_delivers_once(self):
+        """Fire-and-forget ≠ drop-on-refusal: a refused `icache_flush` port
+        delays the request (the #129 hold discipline) instead of losing it,
+        and the delivered request is still exactly one.
+        """
+        ready = {"v": False}
+        fetch, calls = self._fetch_with_flush_recorder(ready=ready)
+        bc = make_backward_ctrl_bus()
+        bc.commit_info[0].squash = True
+        bc.commit_info[0].pc = 0x2004
+        bc.commit_info[0].icacheFlush = True
+        fetch.backward_ctrl(bc)
+        fetch.sim_tick()
+        assert calls == []
+        assert fetch._pending_caller_icache_flush_valid is True, (
+            "a refused flush request was dropped instead of held"
+        )
+        for _ in range(2):
+            fetch.sim_tick()
+        assert calls == []
+        ready["v"] = True
+        fetch.sim_tick()
+        assert len(calls) == 1
+        assert calls[0].flush_req_type == FLUSH_INVALIDATE_ALL
+        assert fetch._pending_caller_icache_flush_valid is False
+        fetch.sim_tick()
+        assert len(calls) == 1
 

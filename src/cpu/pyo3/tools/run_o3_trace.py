@@ -293,10 +293,19 @@ def main(argv=None):
     os.chdir(_pymtl3_dir())
 
     import pymtl3  # noqa: F401
-    from o3_testbench.o3_core_bare_metal_tb_cl import (
-        O3CoreBareMetalTbCL,
-        read_elf_entry,
-    )
+
+    # PYO3_TB=cachehier selects the cache-hierarchy testbench (plan-set
+    # 2026-10-31 section 5.3); unset/anything else keeps the bare-metal TB.
+    if os.environ.get("PYO3_TB", "") == "cachehier":
+        from o3_testbench.o3_core_cachehier_tb_cl import (
+            O3CoreCachehierTbCL as _TbCL,
+            read_elf_entry,
+        )
+    else:
+        from o3_testbench.o3_core_bare_metal_tb_cl import (
+            O3CoreBareMetalTbCL as _TbCL,
+            read_elf_entry,
+        )
     from pymtl3 import DefaultPassGroup
     from pymtl3.passes.tracing.CLLineTracePass import CLLineTracePass
 
@@ -316,7 +325,7 @@ def main(argv=None):
     if args.cpred_l2_type == "TAGE" and args.l2 is None:
         l2_over["cfg_l2_enable"] = True
         l2_over["cfg_predict_latency"] = 4
-    dut = O3CoreBareMetalTbCL(
+    dut = _TbCL(
         exit_addr=0x80001000,
         max_threads=1,
         mem_latency=args.mem_latency,
