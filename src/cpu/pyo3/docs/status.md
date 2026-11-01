@@ -6,7 +6,30 @@
 
 ***
 
-Last updated: 2026-10-29 (**TAGE-6c.2b LANDED — the BPU accept/result transport runs.**
+Last updated: 2026-10-31 (**Read-only L1D + private PL2 specs & CL impl LANDED (dcache_pl2_cl round).**
+Specs `docs/block_spec_cl/L1DCache_Block_Spec.md` (818 ln) + `PL2_Block_Spec.md` (777 ln) encode the
+grilled decisions: write-through never-dirty L1D (update-on-hit, allocate only via pushed refill),
+PL2 owns ALL D-side miss tracking (16 MSHRs, coalescing, per-waiter `cflow_hint` echo) and pushes
+post-fill/post-merge lines; write-back PL2 (512 KiB/8-way/PLRU) with the dual-trigger cbo reaction
+table (store-channel `cbo_type` + future CacheCtrl `cache_ctrl_cmd`), NC/IO one-shot uncached
+(never enters L1D), VIPT no-alias construct check (`num_sets × 64B ≤ 4 KiB`, I2). Upstream shape =
+the LSQv2 §3.1 census, recorded in **ADR 0044**
+(`docs/superpowers/o3_execute/adr/0044-adopt-lsqv2-31-dcache-request-census.md`): `lsq_dcache_ifc.py`
+gained `paddr` rename + `bank_map`/`memory_type`/`cflow_hint` (probes carry `memory_type`);
+**v1 tie-offs landed** (`memory_type=0`, `bank_map=[]`, `cflow_hint=idx`; `cflow_hint` echo in TB/test
+responders) across `lq_core_cl.py`, TB, and 5 test suites. Plan:
+`docs/superpowers/dcache_pl2_cl/2026-10-31-dcache-pl2-cl.md`. **Gates:** `o3/l1dcache_cl.py` (1239 ln)
+L1DCache suite **48 passed**; `o3/pl2_cache_cl.py` (1895 ln) PL2 suite **46 passed**; both
+`cl_checker` **0 errors** (16/24 R32 ctor warnings; 76 documented R23/R24 bounded-staging waivers on
+PL2, fetch_cl-style); tie-in canaries IEW 110 / LQCore 127 / LSQParent 261 / LSQv2 6 / SQStore 119 /
+Testbench 134 + 1 pre-existing xfail. **Open follow-ups (spec §10 of both blocks):** non-empty
+`bank_map` vector beats (L1D banked routing), TB wiring L1D→PL2→memory (replaces TB D-responder),
+CacheCtrl implementation (release/cbo fan-out + LSQ `release` producer), Sbuffer + fence
+buffer-empty gate, PL2 ifetch serving (paired icache round), legacy `pl2_cache.py` importer migration
+(`gem5_bridge.py`/`pyo3_cpu_cl.py`/`o3_core_cl.py`), early-store-completion optimization, PMA as the
+`memory_type` producer. No Diverge-from-Spec entries.
+***
+Previous focus — 2026-10-29 (**TAGE-6c.2b LANDED — the BPU accept/result transport runs.**
 The TAGE accept is buffered at `predict_ft` and issued from the BPU's `up_process` **after**
 `_do_finalize`, where the due window's stage-3 result has just been released; the TAGE
 `U(up_process)` runs after the BPU's (`U(up_process) < U(cpred_l2.up_process)` for every L2

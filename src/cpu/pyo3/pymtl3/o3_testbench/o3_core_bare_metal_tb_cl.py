@@ -516,7 +516,7 @@ class O3CoreBareMetalTbCL(Component):
             # Process loads AFTER stores — reads see same-cycle store writes.
             held = []
             for req in s._dcache_load_pending:
-                pa = s._norm_addr(req.phys_addr)
+                pa = s._norm_addr(req.paddr)
                 data = s.mem_read(pa, size=req.size)
                 if os.environ.get("BGE_DEBUG"):
                     print(
@@ -529,6 +529,7 @@ class O3CoreBareMetalTbCL(Component):
                     is_frag1=req.is_frag1,
                     data=data,
                     fault=0,
+                    cflow_hint=req.cflow_hint,
                 )
                 # VALIDATION-FIX (fp-ldst) / Batch 6: the LQ's dcache_resp
                 # is a FIFO channel gated by rdy() (occupancy vs

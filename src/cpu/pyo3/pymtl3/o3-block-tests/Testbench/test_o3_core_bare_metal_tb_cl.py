@@ -294,7 +294,9 @@ class TestConfigurableLatency:
             _orig(resp)
 
         dut.core.lsq_dcache_load_resp.method = _cap
-        req = LoadToDCacheReq(phys_addr=0x3000, size=8, idx=0, is_frag1=False)
+        req = LoadToDCacheReq(
+            paddr=0x3000, size=8, idx=0, is_frag1=False, cflow_hint=0
+        )
         dut.core.lsq_dcache_load_pa_req(req)
         dut.sim_tick()  # tick 1: no response
         assert len(responses) == 0
@@ -512,7 +514,9 @@ class TestDCacheLoadResponder:
 
         dut.core.lsq_dcache_load_resp.method = _cap
         # Drive a load request
-        req = LoadToDCacheReq(phys_addr=0x2000, size=8, idx=3, is_frag1=False)
+        req = LoadToDCacheReq(
+            paddr=0x2000, size=8, idx=3, is_frag1=False, cflow_hint=3
+        )
         dut.core.lsq_dcache_load_pa_req(req)
         dut.sim_tick()
         # Verify the response
@@ -543,7 +547,9 @@ class TestDCacheLoadResponder:
             _orig(resp)
 
         dut.core.lsq_dcache_load_resp.method = _cap
-        req = LoadToDCacheReq(phys_addr=0x3000, size=4, idx=5, is_frag1=False)
+        req = LoadToDCacheReq(
+            paddr=0x3000, size=4, idx=5, is_frag1=False, cflow_hint=5
+        )
         dut.core.lsq_dcache_load_pa_req(req)
         dut.sim_tick()
         assert len(responses) == 1
