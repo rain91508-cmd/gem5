@@ -37,10 +37,19 @@ sys.path.insert(0, os.path.join(PYMTL3_DIR, "pyisa", "out"))
 # ISA test ELF directory (read-only shared inputs)
 ISA_DIR = os.path.join(_HERE, "riscv-tests", "isa")
 
-from o3_testbench.o3_core_bare_metal_tb_cl import (  # noqa: E402
-    O3CoreBareMetalTbCL,
-    read_elf_entry,
-)
+# PYO3_TB=cachehier selects the cache-hierarchy testbench (plan-set
+# 2026-10-31 section 5.3); unset/anything else keeps the bare-metal TB.
+_TB_NAME = os.environ.get("PYO3_TB", "")
+if _TB_NAME == "cachehier":
+    from o3_testbench.o3_core_cachehier_tb_cl import (  # noqa: E402
+        O3CoreCachehierTbCL as _TbCL,
+        read_elf_entry,
+    )
+else:
+    from o3_testbench.o3_core_bare_metal_tb_cl import (  # noqa: E402
+        O3CoreBareMetalTbCL as _TbCL,
+        read_elf_entry,
+    )
 from pymtl3 import DefaultPassGroup  # noqa: E402
 
 
@@ -106,7 +115,7 @@ def main():
     perf_vals = None
     try:
         entry = read_elf_entry(elf)
-        dut = O3CoreBareMetalTbCL(
+        dut = _TbCL(
             exit_addr=0x80001000,
             max_threads=1,
             mem_latency=0,
@@ -169,6 +178,9 @@ def main():
         # downstream could tell the two apart.
         f"l2={args.l2 if args.l2 is not None else 0} "
         f"l2type={args.cpred_l2_type}"
+        # A row must name the TB it ran on.  Only emitted for the non-default
+        # TB so the default rows stay byte-identical.
+        + (f" tb={_TB_NAME}" if _TB_NAME else "")
     )
 
     # Machine-readable perf-counter group line, emitted only on a halted

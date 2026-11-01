@@ -354,6 +354,7 @@ class FrontendV2(Component):
         # External outgoing interfaces — ADR 0002 alias pattern
         # ------------------------------------------------------------------
         s.icache_req = s.fetch.icache_req
+        s.icache_flush = s.fetch.icache_flush
         s.decode_to_rename = s.decode.decode_to_rename
 
         # ------------------------------------------------------------------
