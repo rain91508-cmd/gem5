@@ -76,6 +76,10 @@ class O3CoreCL(Component):
         cfg_l2_enable=False,
         cfg_predict_latency=2,
         cfg_cpred_l2_type="gshare",
+        # R12 (plan-set 2026-11-02 P5): forwarded to IEWCL -> LSQParentCL ->
+        # LQCoreCL; -1 keeps the derived L*_HIT_LAT - ISS_LAT wake-chain depth.
+        cfg_l1_shift_depth_override=-1,
+        cfg_l2_shift_depth_override=-1,
     ):
         # ------------------------------------------------------------------
         # Sub-components (ADR 0001)
@@ -120,6 +124,8 @@ class O3CoreCL(Component):
         s.iew = IEWCL(
             cfg_max_threads=cfg_max_threads,
             cfg_dispatch_width=cfg_dispatch_width,
+            cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
+            cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
         )
 
         # ADR 0010: ScoreboardCL lives inside IEWCL (peer of PhysRegFile).

@@ -19,6 +19,17 @@ Pinned behaviors (plan-set §4.1 block tests):
       entries drop; the next lookup re-walks and refills.  In-flight walks
       are NOT cancelled — they complete and their fills land as fresh
       entries (the ruled in-flight policy).
+
+Additional pins (plan-set 2026-11-02 P2):
+  - superpage leaves at level 1 (2 MiB) and level 2 (1 GiB): the PA is
+    composed from the PTE's PPN high bits and the VA's vpn low bits, and the
+    walk terminates at the leaf's level;
+  - walkq-full hold (a full bounded walk queue holds the miss, never drops it)
+    and respq-full park (a walk that terminates with no response room parks in
+    ``_state_walk.done`` and is emitted when the sink drains);
+  - back-to-back invalidate pulses (same cycle and consecutive cycles) and the
+    post-reset state assertion;
+  - the ``cfg_resp_queue_size >= 2`` construct precondition.
 """
 
 import pytest
@@ -56,17 +67,30 @@ def _sv39_req(**kwargs):
 
 class TestITLBConstruction:
     def test_reset_state(self):
-        """All entries invalid, LRU clock zero, queues empty (Spec 6.6)."""
+        """All entries invalid, recency clock zero, queues empty (Spec 6.6)."""
         h, mem = make_itlb_harness()
         dut = h.dut
         assert dut._cfg_itlb_size == 16
         assert dut._cfg_asid_width == 16  # Spec Section 7
         assert all(not e.valid for e in dut._state_entries)
-        assert dut._state_lru_clock == 0
-        assert dut._state_walkq == []
-        assert dut._state_respq == []
+        assert dut._state_recency_clock == 0
+        assert dut._state_walkq_count == 0
+        assert dut._state_walkq_head == 0
+        assert dut._state_walkq_tail == 0
+        assert dut._state_respq_count == 0
+        assert dut._state_respq_head == 0
+        assert dut._state_respq_tail == 0
         assert not dut._state_walk.active
         assert not dut._state_walk.done
+
+    def test_resp_queue_size_precondition(self):
+        """cfg_resp_queue_size < 2 is a construct precondition: two slots are
+        reserved for the same-cycle response producers, so a smaller queue has
+        no usable slot and no request could ever be accepted (deadlock)."""
+        from o3.itlb_cl import ITLBCL
+
+        with pytest.raises(AssertionError):
+            ITLBCL(cfg_resp_queue_size=1).elaborate()
 
 
 # ======================================================================
@@ -149,7 +173,7 @@ class TestITLBHit:
             h,
             [dict(index=2, vpage=0x123, ppage=0x456, asid=0, perm=0x5, lru_ts=3)],
         )
-        clock_before = h.dut._state_lru_clock  # == 3
+        clock_before = h.dut._state_recency_clock  # == 3
         vaddr = (0x123 << 12) | 0x321
         resp = translate(h, _sv39_req(itlb_req_txn_id=7, itlb_req_vaddr=vaddr))
 
@@ -161,10 +185,10 @@ class TestITLBHit:
         assert mem.read_count == 0  # hit: no walk
 
         # LRU update: entry 2 becomes the most-recently used entry.
-        assert h.dut._state_lru_counter[2] == clock_before + 1
+        assert h.dut._state_recency_counter[2] == clock_before + 1
         for i in range(h.dut._cfg_itlb_size):
             if i != 2:
-                assert h.dut._state_lru_counter[i] < h.dut._state_lru_counter[2]
+                assert h.dut._state_recency_counter[i] < h.dut._state_recency_counter[2]
 
 
 # ======================================================================
@@ -491,7 +515,7 @@ class TestITLBInvalidate:
         h.dut.itlb_invalidate()
         h.sim_tick()
         assert all(not e.valid for e in h.dut._state_entries)
-        assert h.dut._state_lru_clock == 0
+        assert h.dut._state_recency_clock == 0
 
         # Next lookup misses, re-walks (walk-count callback), and refills.
         resp2 = translate(h, _sv39_req(itlb_req_txn_id=2, itlb_req_vaddr=vaddr,
@@ -527,7 +551,7 @@ class TestITLBInvalidate:
         h.sim_tick()
         h.sim_tick()
         # The miss is in flight (queued or being walked)...
-        assert h.dut._state_walkq or h.dut._state_walk.active
+        assert h.dut._state_walkq_count or h.dut._state_walk.active
 
         # ...when the all-entries invalidate lands.
         h.dut.itlb_invalidate()
@@ -550,3 +574,300 @@ class TestITLBInvalidate:
                  if e.valid and e.vpage == vpage]
         assert len(fresh) == 1  # fill landed as a fresh entry
         assert fresh[0].ppage == 0x800
+
+
+# ======================================================================
+# Superpage leaves: the PA composition (ptshift) on both leaf levels
+# ======================================================================
+
+
+class TestITLBSuperpage:
+    def test_superpage_level1_leaf(self):
+        """A level-1 (2 MiB) leaf composes the PA from the PTE's PPN high bits
+        plus the VA's vpn0, and the walk stops at level 1 (2 PTE reads)."""
+        h, mem = make_itlb_harness()
+        root = mem.alloc_page()
+        satp = mk_satp(mode=8, asid=0, ppn=root >> 12)
+        # vpn2 = 0, vpn1 = 5, vpn0 = 7, page offset = 0x123
+        vaddr = (5 << 21) | (7 << 12) | 0x123
+        map_page(mem, root, vaddr, leaf_ppn=0x800, level=1, r=1, x=1, a=1)
+
+        resp = translate(
+            h, _sv39_req(itlb_req_txn_id=1, itlb_req_vaddr=vaddr,
+                         itlb_req_satp=satp)
+        )
+        # ptshift = 9: PA page = (0x800 & ~0x1FF) | vpn0(7) = 0x807.
+        assert resp.itlb_resp_paddr == (0x807 << 12) | 0x123
+        assert resp.itlb_resp_perm == 0x5
+        assert resp.itlb_resp_fault == 0
+        assert mem.read_count == 2  # level 2 table PTE, then the level 1 leaf
+
+        filled = [e for e in h.dut._state_entries if e.valid]
+        assert len(filled) == 1
+        assert filled[0].ppage == 0x807
+        assert filled[0].vpage == vaddr >> 12
+
+        # The entry is keyed by the 4 KiB vpage, so the superpage's NEXT 4 KiB
+        # page misses and re-walks, composing a different PA page (vpn0 = 9).
+        vaddr2 = (5 << 21) | (9 << 12) | 0x0AA
+        resp2 = translate(
+            h, _sv39_req(itlb_req_txn_id=2, itlb_req_vaddr=vaddr2,
+                         itlb_req_satp=satp)
+        )
+        assert resp2.itlb_resp_paddr == (0x809 << 12) | 0x0AA
+        assert resp2.itlb_resp_perm == 0x5
+        assert mem.read_count == 4  # a second 2-level walk
+
+    def test_superpage_level2_leaf(self):
+        """A level-2 (1 GiB) leaf terminates the walk at the root PTE (1 read)
+        and replaces the PPN's low 18 bits with the VA's vpn[1:0]."""
+        h, mem = make_itlb_harness()
+        root = mem.alloc_page()
+        satp = mk_satp(mode=8, asid=0, ppn=root >> 12)
+        # vpn2 = 1, vpn1 = 0x23, vpn0 = 0x123, page offset = 0x456
+        vaddr = (1 << 30) | (0x123 << 12) | 0x456
+        map_page(mem, root, vaddr, leaf_ppn=0x80000, level=2, r=1, x=1, a=1)
+
+        resp = translate(
+            h, _sv39_req(itlb_req_txn_id=1, itlb_req_vaddr=vaddr,
+                         itlb_req_satp=satp)
+        )
+        # ptshift = 18: PA page = (0x80000 & ~0x3FFFF) | vpn[1:0](0x123).
+        assert resp.itlb_resp_paddr == (0x80123 << 12) | 0x456
+        assert resp.itlb_resp_paddr != vaddr  # not an identity mapping
+        assert resp.itlb_resp_perm == 0x5
+        assert resp.itlb_resp_fault == 0
+        assert mem.read_count == 1  # the root PTE alone is the leaf
+
+        filled = [e for e in h.dut._state_entries if e.valid]
+        assert len(filled) == 1
+        assert filled[0].ppage == 0x80123
+
+
+# ======================================================================
+# Walk-queue and response-queue backpressure (fixed-ring queues)
+# ======================================================================
+
+
+class TestITLBWalkQueueFull:
+    def test_walkq_full_holds_request(self):
+        """A full walk queue holds the next miss in _pending_req (itlb_req.rdy
+        goes low) instead of dropping it; every request is answered once the
+        engine drains."""
+        h, mem = make_itlb_harness(cfg_walk_queue_size=2, cfg_walk_latency=8)
+        root = mem.alloc_page()
+        satp = mk_satp(mode=8, asid=0, ppn=root >> 12)
+        vaddrs = [
+            (0x40000 << 12) | 0x000,
+            (0x80000 << 12) | 0x000,
+            (0xC0000 << 12) | 0x000,
+            (0x100000 << 12) | 0x000,
+        ]
+        for i, va in enumerate(vaddrs):
+            map_page(mem, root, va, leaf_ppn=0x800 + i, r=1, x=1, a=1)
+
+        got = []
+
+        def tick_until(pred, limit=300):
+            for _ in range(limit):
+                h.sim_tick()
+                got.extend(collect(h))
+                if pred():
+                    return True
+            return False
+
+        # The first miss starts the engine; the next two fill the 2-entry ring.
+        drive(h, _sv39_req(itlb_req_txn_id=1, itlb_req_vaddr=vaddrs[0],
+                           itlb_req_satp=satp))
+        assert tick_until(lambda: h.dut._state_walk.active)
+        for txn, queued in ((2, 1), (3, 2)):
+            drive(h, _sv39_req(itlb_req_txn_id=txn,
+                               itlb_req_vaddr=vaddrs[txn - 1],
+                               itlb_req_satp=satp))
+            assert tick_until(
+                lambda: h.dut._state_walkq_count == queued
+            ), f"request {txn} did not queue"
+        assert h.dut._state_walkq_count == 2
+
+        # The fourth miss is refused by the accept path: the queue is full, so
+        # the request is held in _pending_req and rdy() goes low.  Nothing is
+        # dropped.
+        drive(h, _sv39_req(itlb_req_txn_id=4, itlb_req_vaddr=vaddrs[3],
+                           itlb_req_satp=satp))
+        assert tick_until(lambda: h.dut._pending_req is not None, limit=6)
+        assert h.dut._pending_req.itlb_req_txn_id == 4
+        assert not h.dut.itlb_req.rdy()
+        assert h.dut._state_walkq_count == 2
+
+        # Drain: the held request is accepted and every txn is answered.
+        assert tick_until(lambda: len(got) >= 4)
+        assert [r.itlb_resp_txn_id for r in got] == [1, 2, 3, 4]
+        assert got[3].itlb_resp_paddr == (0x803 << 12) | 0x000
+        assert mem.read_count == 12  # four full 3-level walks
+        assert h.dut._state_walkq_count == 0
+        assert h.dut._pending_req is None
+
+
+class TestITLBRespQueueFull:
+    def test_respq_full_parks_walk_result(self):
+        """A blocked itlb_resp fills the bounded response FIFO; a walk that
+        terminates with no room parks its result in _state_walk.done and emits
+        it as soon as the sink drains — no response is lost."""
+        h, mem = make_itlb_harness(cfg_resp_queue_size=4, cfg_walk_latency=8)
+        h.resp_sink.blocked = True
+
+        root = mem.alloc_page()
+        satp = mk_satp(mode=8, asid=0, ppn=root >> 12)
+        miss_vaddr = (0x40000 << 12) | 0xABC
+        map_page(mem, root, miss_vaddr, leaf_ppn=0x800, r=1, x=1, a=1)
+
+        # Three preloaded hits fill the response FIFO while the sink refuses.
+        preload_entries(
+            h,
+            [
+                dict(index=i, vpage=0x50000 + i, ppage=0x900 + i, asid=0,
+                     perm=0x3, lru_ts=i + 1)
+                for i in range(3)
+            ],
+        )
+
+        def tick_until(pred, limit=300):
+            for _ in range(limit):
+                h.sim_tick()
+                if pred():
+                    return True
+            return False
+
+        # The miss is accepted first, so its walk runs while the hits queue.
+        drive(h, _sv39_req(itlb_req_txn_id=100, itlb_req_vaddr=miss_vaddr,
+                           itlb_req_satp=satp))
+        assert tick_until(lambda: h.dut._state_walk.active)
+
+        for i, txn in enumerate((101, 102, 103)):
+            drive(h, _sv39_req(itlb_req_txn_id=txn,
+                               itlb_req_vaddr=((0x50000 + i) << 12) | 0x010,
+                               itlb_req_satp=satp))
+            assert tick_until(
+                lambda: h.dut._state_respq_count == i + 1
+            ), f"hit {txn} did not queue a response"
+
+        # The FIFO is at its usable depth (the two reserved slots are not
+        # usable while the sink refuses), so the walk's result must park.
+        assert h.dut._state_respq_count == 3
+        assert tick_until(lambda: h.dut._state_walk.done)
+        assert h.dut._state_walk.result.itlb_resp_txn_id == 100
+        assert h.resp_sink.count() == 0  # nothing delivered while blocked
+
+        # Drain: the three hits, then the parked walk result.
+        h.resp_sink.blocked = False
+        got = []
+        for _ in range(120):
+            h.sim_tick()
+            got.extend(collect(h))
+            if len(got) == 4:
+                break
+        assert [r.itlb_resp_txn_id for r in got] == [101, 102, 103, 100]
+        assert got[3].itlb_resp_paddr == (0x800 << 12) | 0xABC
+        assert not h.dut._state_walk.done
+        # The pop of the last delivered response commits one cycle later.
+        h.sim_tick()
+        assert h.dut._state_respq_count == 0
+        assert h.resp_sink.count() == 0
+
+
+# ======================================================================
+# Invalidate pulses and post-reset state
+# ======================================================================
+
+
+class TestITLBInvalidatePulses:
+    def test_back_to_back_invalidate_pulses(self):
+        """Two pulses in the same cycle collapse into one invalidate (the port
+        is always ready, the pulse is an idempotent OR); consecutive-cycle
+        pulses behave the same and leave the DUT fully usable."""
+        h, mem = make_itlb_harness()
+        root = mem.alloc_page()
+        satp = mk_satp(mode=8, asid=0, ppn=root >> 12)
+        vaddr = (0x40000 << 12) | 0xABC
+        map_page(mem, root, vaddr, leaf_ppn=0x800, r=1, x=1, a=1)
+
+        resp = translate(h, _sv39_req(itlb_req_txn_id=1,
+                                      itlb_req_vaddr=vaddr,
+                                      itlb_req_satp=satp))
+        assert resp.itlb_resp_paddr == (0x800 << 12) | 0xABC
+        assert any(e.valid for e in h.dut._state_entries)
+
+        # Same cycle: both pulses accepted, one invalidate applied.
+        assert h.dut.itlb_invalidate.rdy()
+        h.dut.itlb_invalidate()
+        assert h.dut.itlb_invalidate.rdy()  # still ready: idempotent pulse
+        h.dut.itlb_invalidate()
+        h.sim_tick()
+        assert all(not e.valid for e in h.dut._state_entries)
+        assert h.dut._state_recency_clock == 0
+        assert not h.dut._pending_invalidate
+
+        # Consecutive cycles: same effect, no state left behind.
+        h.dut.itlb_invalidate()
+        h.sim_tick()
+        h.dut.itlb_invalidate()
+        h.sim_tick()
+        assert all(not e.valid for e in h.dut._state_entries)
+        assert h.dut._state_recency_clock == 0
+
+        # The TLB still translates (and refills) after the pulses.
+        resp2 = translate(h, _sv39_req(itlb_req_txn_id=2,
+                                       itlb_req_vaddr=vaddr,
+                                       itlb_req_satp=satp))
+        assert resp2.itlb_resp_txn_id == 2
+        assert resp2.itlb_resp_paddr == (0x800 << 12) | 0xABC
+        assert any(e.valid for e in h.dut._state_entries)
+
+
+class TestITLBPostReset:
+    def test_post_reset_state_is_clean(self):
+        """A re-applied reset after traffic restores every piece of state
+        (entries, recency counter/clock, both ring queues, walk engine, pending
+        slots) and the DUT translates correctly from the clean state."""
+        h, mem = make_itlb_harness(cfg_walk_latency=2)
+        root = mem.alloc_page()
+        satp = mk_satp(mode=8, asid=0, ppn=root >> 12)
+        vaddr = (0x40000 << 12) | 0xABC
+        map_page(mem, root, vaddr, leaf_ppn=0x800, r=1, x=1, a=1)
+
+        resp = translate(h, _sv39_req(itlb_req_txn_id=1,
+                                      itlb_req_vaddr=vaddr,
+                                      itlb_req_satp=satp))
+        assert resp.itlb_resp_fault == 0
+        assert any(e.valid for e in h.dut._state_entries)
+        assert h.dut._state_recency_clock > 0
+        collect(h)
+
+        h.sim_reset()
+        # sim_reset's first combinational phase runs with the PRE-reset state,
+        # so a response still sitting in the FIFO is delivered once more before
+        # the reset commits; drop it.
+        collect(h)
+        dut = h.dut
+        assert all(not e.valid for e in dut._state_entries)
+        assert dut._state_recency_counter == [0] * dut._cfg_itlb_size
+        assert dut._state_recency_clock == 0
+        assert dut._state_walkq_count == 0
+        assert dut._state_walkq_head == 0
+        assert dut._state_walkq_tail == 0
+        assert dut._state_respq_count == 0
+        assert dut._state_respq_head == 0
+        assert dut._state_respq_tail == 0
+        assert not dut._state_walk.active
+        assert not dut._state_walk.done
+        assert dut._pending_req is None
+        assert not dut._pending_invalidate
+
+        # ...and the DUT works from the clean state: the mapping re-walks.
+        reads_before = mem.read_count
+        resp2 = translate(h, _sv39_req(itlb_req_txn_id=2,
+                                       itlb_req_vaddr=vaddr,
+                                       itlb_req_satp=satp))
+        assert resp2.itlb_resp_txn_id == 2
+        assert resp2.itlb_resp_paddr == (0x800 << 12) | 0xABC
+        assert mem.read_count == reads_before + 3

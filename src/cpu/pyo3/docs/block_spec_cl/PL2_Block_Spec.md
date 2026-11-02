@@ -411,6 +411,12 @@ else:
 1. **Enqueue:** upsert by `line_addr` (§2.3); content is the post-fill / post-merge line (I3).
 2. **Send:** one push per cycle from `@update_once` when L1D's `pl2_refill_push.rdy()` is asserted. The consuming flow (store completion, MSHR retirement) marks `push_done` on ACCEPT.
 3. **Backpressure:** when `rdy()` is deasserted, the queue holds; when the queue is full, new pushes stall their producers (MSHR stays in `PUSH_PENDING`; store completion stalls) — never dropped, except:
+   *Implementation note (plan-set 2026-11-02 R2).* This clause is normative and is now what the model does: an
+   upsert is emitted only when the push queue has a free entry or the line is already queued; otherwise the
+   producer keeps its `PUSH_PENDING` state and retries on the next cycle. The earlier model dropped the upsert
+   silently on a full queue (the producer then never left `PUSH_PENDING` and its MSHR leaked), which violated
+   this clause; `o3-block-tests/PL2/test_pl2_push_full.py` pins the corrected behaviour (queue full ⇒ no drop,
+   every line pushed exactly once after the queue drains).
 4. **Suppression on invalidation (P8):** when a cbo `INVAL`/`FLUSH` (either dual trigger — §3.7) invalidates `line_addr` L, every queued push with `line_addr == L` sets `suppress` and is dropped instead of sent. An already-sent stale push is corrected by the L1D-side rule that a later push refreshes (P4) — assumption recorded (§11.2). A fill that completes AFTER the cbo command re-installs the line and may push normally (the command discards the pre-command copy; §11.2 assumed decision).
 
 ### 3.7 cbo Commands — Reactions (store-channel `cbo_type` and `cache_ctrl_cmd`)

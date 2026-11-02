@@ -84,6 +84,10 @@ class LSQParentCL(Component):
         # could not forward it and tests patched a nonexistent name).
         cfg_ResponseBufferDepth=P.ResponseBufferDepth,
         cfg_DcacheReadPorts=P.DcacheReadPorts,  # Batch 6: Stage C read-port budget
+        # R12 (plan-set 2026-11-02 P5): forwarded verbatim to LQCoreCL; -1
+        # keeps the derived L*_HIT_LAT - ISS_LAT wake-chain depth.
+        cfg_l1_shift_depth_override=-1,
+        cfg_l2_shift_depth_override=-1,
     ):  # ADR 0033 §12 Q15
         s.cfg_lq_size = cfg_lq_size
         s.cfg_sq_size = cfg_sq_size
@@ -144,6 +148,8 @@ class LSQParentCL(Component):
             cfg_L2_HIT_LAT=cfg_L2_HIT_LAT,
             cfg_ResponseBufferDepth=cfg_ResponseBufferDepth,
             cfg_DcacheReadPorts=cfg_DcacheReadPorts,  # Batch 6
+            cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
+            cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
         )
         # ADR 0024 Decision 2 (C2): StoreSetCL — 4th LSQ sub-block.
         # LSQ-private predictor (SSIT/LFST/storeList/clear-counter).

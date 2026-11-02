@@ -29,6 +29,14 @@ Design (ruled mechanism):
     range; the VA types translate the flush VA(s) over the ITLB ports and
     invalidate ways whose physical tag matches (set index derived from the VA,
     legal by the geometry constraint).
+  - Flush WINS over an in-flight fill (plan-set 2026-11-02 R1): a monotonic
+    `_state_flush_epoch` is bumped when a flush leaves `FLUSH_IDLE`, every
+    MSHR records the epoch it was allocated in, and a fill whose recorded
+    epoch is stale answers its (pre-fence) waiters but never installs
+    tag/valid/data -- pre-fence code is not served after `fence.i`.
+  - The all-ones flush `txn_id` is reserved for the flush path: the fetch port
+    never accepts a request that carries it (`icache_req_ready` stays low), so
+    nothing can be routed into the flush branch and leak a TWB slot.
   - Fault codes are mcause values: 0 none, 12 instruction page fault (from
     translation), 1 instruction access fault (execute-permission denial or
     uncorrectable memory error).  `icache_resp_fault_addr` = faulting VA.
@@ -100,6 +108,9 @@ class _MSHREntry:
     waiters: List = None
     num_waiters: int = 0
     issued: bool = False
+    # Flush epoch this MSHR was allocated in (Spec Section 3.8).  A fill whose
+    # epoch is stale predates a flush and must not install its line.
+    epoch: int = 0
 
 
 @dataclass
@@ -149,6 +160,7 @@ class ICacheV2CL(Component):
         cfg_txn_id_width=16,
         cfg_max_threads=P.MaxThreads,
         cfg_thread_id_width=P.ThreadIdWidth,
+        cfg_resp_depth=None,
     ):
         # ------------------------------------------------------------------
         # Class-level constants (checker compliance, mirroring ICacheCL)
@@ -191,6 +203,21 @@ class ICacheV2CL(Component):
         s._cfg_max_threads = cfg_max_threads
         s._cfg_thread_id_width = cfg_thread_id_width
         s._cfg_flush_txn_id = (1 << cfg_txn_id_width) - 1
+        # Response ring depth (Spec Section 2.5).  Every response belongs to an
+        # already-accepted request, and an outstanding request either holds a
+        # coalescing waiter slot (<= num_mshrs * max_waiters) or a TWB slot
+        # (<= twb_size) -- so that is the most responses the ring can ever
+        # hold.  Sizing it to that bound keeps a fill able to answer every
+        # waiter it has: a memory response is already consumed and cannot be
+        # backpressured.
+        s._cfg_outstanding_capacity = (
+            cfg_num_mshrs * cfg_max_waiters + cfg_twb_size
+        )
+        s._cfg_resp_depth = (
+            s._cfg_outstanding_capacity
+            if cfg_resp_depth is None
+            else cfg_resp_depth
+        )
 
         # -- Refuse impossible configurations at construct ------------------
         # VIPT geometry (Spec Section 2.1 / Q3): the set index must lie inside
@@ -215,6 +242,13 @@ class ICacheV2CL(Component):
             raise ValueError(
                 f"ICacheV2CL: cache line {cfg_cache_line_width} narrower than "
                 f"the fetch window FT_SIZE={P.FtSize} (ADR-0052 D14)"
+            )
+        if s._cfg_resp_depth < s._cfg_outstanding_capacity:
+            raise ValueError(
+                f"ICacheV2CL: ResponseDepth({s._cfg_resp_depth}) < "
+                f"outstanding request capacity "
+                f"{s._cfg_outstanding_capacity} (NumMSHRs x MaxWaiters + "
+                "TWBSize); a fill could then not answer every waiter it has"
             )
 
         # ------------------------------------------------------------------
@@ -260,6 +294,35 @@ class ICacheV2CL(Component):
         def _make_twb_entries():
             return [_TWBEntry() for _ in range(s._cfg_twb_size)]
 
+        # cl_check: const_func
+        def _make_twb_entry(valid=False, txn_id=0, vaddr=0, tid=0, size=0):
+            """Blank or freshly accepted TWB slot (R32: no raw constructor
+            calls inside update blocks)."""
+            return _TWBEntry(
+                valid=valid, txn_id=txn_id, vaddr=vaddr, tid=tid, size=size
+            )
+
+        # cl_check: const_func
+        def _make_flush_ack():
+            return ICacheFlushAck(flush_ack=True)
+
+        # cl_check: const_func
+        def _make_resp_q():
+            return [None] * s._cfg_resp_depth
+
+        # cl_check: const_func
+        def _make_resp_push():
+            # One coalesced fill answers every waiter it has, plus at most one
+            # translation-resolution answer per cycle: that is the whole
+            # per-cycle push bound (Spec Section 4.5).
+            return [None] * (s._cfg_max_waiters + 1)
+
+        # cl_check: const_func
+        def _make_flush_inv_q():
+            # A type-2 flush announces one page, scanned across every set and
+            # way; that is the most ways one flush step can invalidate.
+            return [(0, 0)] * (s._cfg_num_sets * s._cfg_assoc)
+
         # ------------------------------------------------------------------
         # State: VIPT tag/data arrays + PLRU (Spec Section 2.1)
         # ------------------------------------------------------------------
@@ -281,15 +344,17 @@ class ICacheV2CL(Component):
         s._state_twb = _make_twb_entries()
 
         # ------------------------------------------------------------------
-        # State: response queue (fill responses + backpressure)
+        # State: response ring (fill responses + backpressure)
         # ------------------------------------------------------------------
-        s._state_resp_queue = []
+        s._state_resp_q = _make_resp_q()
+        s._state_resp_head = 0
+        s._state_resp_count = 0
 
         # ------------------------------------------------------------------
         # State: flush FSM (Spec Section 2.6 / 3.8) and backpressure flag
         # ------------------------------------------------------------------
-        s._state_flush_stage = FLUSH_IDLE
-        s._state_flush_type = FLUSH_INVALIDATE_ALL
+        s._state_flush_stage = s._cfg_FLUSH_IDLE
+        s._state_flush_type = s._cfg_FLUSH_INVALIDATE_ALL
         s._state_flush_vaddr = 0
         s._state_flush_vaddr_end = 0
         s._state_flush_tid = 0
@@ -298,6 +363,9 @@ class ICacheV2CL(Component):
         s._state_flush_ptag = 0
         s._state_flush_req_sent = False
         s._state_stall_coalesce_full = False
+        # Monotonic flush epoch (Spec Section 3.8, R1): bumped when a flush
+        # leaves FLUSH_IDLE, recorded by every MSHR at allocation.
+        s._state_flush_epoch = 0
 
         # ------------------------------------------------------------------
         # Pending buffers (Layer 1 -> Layer 2, cleared by the consumer)
@@ -310,30 +378,26 @@ class ICacheV2CL(Component):
         # ------------------------------------------------------------------
         # Next-state outputs produced by @update_once, consumed by @update_ff
         # ------------------------------------------------------------------
-        s._next_fetch_consumed = False
-        s._next_mem_resp_consumed = False
-        s._next_itlb_resp_consumed = False
-        s._next_flush_consumed = False
-
         s._next_twb_push = None
         s._next_twb_translated = None  # (txn_id, paddr)
         s._next_twb_remove = -1  # txn_id to free from the TWB
         s._next_mshr_alloc = None
         s._next_mshr_coalesce = None
-        s._next_mshr_free_id = INVALID_MSHR_ID
+        s._next_mshr_free_id = s._cfg_INVALID_MSHR_ID
         s._next_mshr_fill = None
-        s._next_mshr_issue_id = INVALID_MSHR_ID
+        s._next_mshr_issue_id = s._cfg_INVALID_MSHR_ID
         s._next_repl_update = None
 
-        s._next_resp_push = []
+        s._next_resp_push = _make_resp_push()
+        s._next_resp_push_count = 0
         s._next_resp_pop = False
         s._next_resp_forwarded = 0
 
         s._next_mem_req = None
         s._next_mem_req_sent = False
 
-        s._next_flush_stage = FLUSH_IDLE
-        s._next_flush_type = FLUSH_INVALIDATE_ALL
+        s._next_flush_stage = s._cfg_FLUSH_IDLE
+        s._next_flush_type = s._cfg_FLUSH_INVALIDATE_ALL
         s._next_flush_vaddr = 0
         s._next_flush_vaddr_end = 0
         s._next_flush_tid = 0
@@ -342,7 +406,9 @@ class ICacheV2CL(Component):
         s._next_flush_ptag = 0
         s._next_flush_req_sent = False
         s._next_flush_apply_all = False
-        s._next_flush_inv = []
+        s._next_flush_inv = _make_flush_inv_q()
+        s._next_flush_inv_count = 0
+        s._next_flush_epoch = 0
         s._next_stall_coalesce_full = False
 
         # ==================================================================
@@ -410,15 +476,24 @@ class ICacheV2CL(Component):
                 way = way * 2 + 1 + bit
 
         def _enqueue_response(txn_id: int, data: int, fault: int, fault_addr: int):
-            s._next_resp_push.append(
-                ICacheToFetchResp(
-                    icache_resp_valid=True,
-                    icache_resp_data=data,
-                    icache_resp_txn_id=txn_id,
-                    icache_resp_fault=fault,
-                    icache_resp_fault_addr=fault_addr,
-                )
+            """Stage one response for up_forward this cycle.
+
+            Bounded by `_cfg_max_waiters + 1` pushes per cycle (a coalesced
+            fill answers every waiter it has, plus one translation-resolution
+            answer) -- the staging array's size (Spec Section 4.5).  Pushes are
+            never dropped: up_commit folds the ones that could not be
+            forwarded into the response ring, which is sized to hold every
+            undelivered response (see `_cfg_resp_depth`).
+            """
+            i = s._next_resp_push_count
+            s._next_resp_push[i] = ICacheToFetchResp(
+                icache_resp_valid=True,
+                icache_resp_data=data,
+                icache_resp_txn_id=txn_id,
+                icache_resp_fault=fault,
+                icache_resp_fault_addr=fault_addr,
             )
+            s._next_resp_push_count = i + 1
 
         def _make_itlb_req(txn_id: int, vaddr: int, tid: int, req) -> ITLBReq:
             """Translation request carrying the I-side VM context (Spec 1.5/1.7).
@@ -473,7 +548,8 @@ class ICacheV2CL(Component):
             return sum(1 for e in s._state_twb if not e.valid)
 
         def _twb_find(txn_id: int):
-            for e in s._state_twb:
+            for i in range(s._cfg_twb_size):
+                e = s._state_twb[i]
                 if e.valid and e.txn_id == txn_id:
                     return e
             return None
@@ -514,7 +590,7 @@ class ICacheV2CL(Component):
                 _enqueue_response(
                     entry.txn_id,
                     _extract_window(data, entry.vaddr, entry.size),
-                    FAULT_NONE,
+                    s._cfg_FAULT_NONE,
                     0,
                 )
                 s._next_repl_update = (index, hit_way)
@@ -560,6 +636,7 @@ class ICacheV2CL(Component):
                     index,
                     ptag,
                     t_paddr,
+                    s._state_flush_epoch,
                 )
                 s._next_twb_remove = entry.txn_id
                 return
@@ -572,14 +649,14 @@ class ICacheV2CL(Component):
             page = s._state_flush_page
             next_page = page + (1 << s._cfg_page_offset_width)
             if (
-                s._state_flush_type == FLUSH_INVALIDATE_BY_RANGE
+                s._state_flush_type == s._cfg_FLUSH_INVALIDATE_BY_RANGE
                 and next_page < s._state_flush_vaddr_end
             ):
                 s._next_flush_page = next_page
                 s._next_flush_req_sent = False
-                s._next_flush_stage = FLUSH_TRANSLATE
+                s._next_flush_stage = s._cfg_FLUSH_TRANSLATE
             else:
-                s._next_flush_stage = FLUSH_DONE
+                s._next_flush_stage = s._cfg_FLUSH_DONE
 
         s._resolve_translated = _resolve_translated
 
@@ -593,13 +670,20 @@ class ICacheV2CL(Component):
         def _icache_req_rdy():
             # Spec Section 3.9: deassert when the TWB is full, no MSHR can be
             # allocated (all in use), a coalescing target's waiter list is
-            # full (stuck entry), or a flush owns the ITLB port.
+            # full (stuck entry), or a flush owns the ITLB port.  The slot is
+            # FREE unless it holds a live request: a valid=0 presentation is
+            # not a fetch request (Spec Section 1.1), so it never blocks the
+            # port, and a live request carrying the reserved all-ones flush
+            # txn_id (Spec Section 3.8) is never accepted -- ready stays low
+            # for it, which is how the fetch path rejects it.
+            pending = s._pending_fetch_req
+            if pending is not None and pending.icache_req_valid:
+                return False
             return (
-                s._pending_fetch_req is None
-                and s._twb_free_count() > 0
+                s._twb_free_count() > 0
                 and s._state_mshr_free_count > 0
                 and not s._state_stall_coalesce_full
-                and s._state_flush_stage == FLUSH_IDLE
+                and s._state_flush_stage == s._cfg_FLUSH_IDLE
             )
 
         def _mem_resp_method(resp: ICacheMemResp):
@@ -618,7 +702,11 @@ class ICacheV2CL(Component):
             s._pending_flush_req = req
 
         def _flush_req_rdy():
-            return s._pending_flush_req is None
+            # A valid=0 presentation is not a flush request (Spec Section 1.7):
+            # it leaves the slot free, so it can neither start the flush FSM
+            # nor lock the port up (the next real request overwrites it).
+            pending = s._pending_flush_req
+            return pending is None or not pending.flush_req_valid
 
         s.icache_from_fetch = CalleeIfcCL(
             method=_icache_req_method,
@@ -653,21 +741,23 @@ class ICacheV2CL(Component):
             translation response has priority over a parked retry), so an
             allocation and a coalescing match can never race in the same
             cycle.
+
+            A consumed `_pending_*` slot is cleared HERE, in the cycle that
+            consumes it (R5): the only `_pending_*` value that survives a
+            clock edge is one this block deliberately keeps for retry (a live
+            fetch/flush request whose capacity is not there yet) or a valid=0
+            presentation, which is not a request at all.
             """
             # Carry the flush FSM fields; branches below override.
-            s._next_fetch_consumed = False
-            s._next_mem_resp_consumed = False
-            s._next_itlb_resp_consumed = False
-            s._next_flush_consumed = False
             s._next_twb_push = None
             s._next_twb_translated = None
             s._next_twb_remove = -1
             s._next_mshr_alloc = None
             s._next_mshr_coalesce = None
-            s._next_mshr_free_id = INVALID_MSHR_ID
+            s._next_mshr_free_id = s._cfg_INVALID_MSHR_ID
             s._next_mshr_fill = None
             s._next_repl_update = None
-            s._next_resp_push = []
+            s._next_resp_push_count = 0
             s._next_flush_stage = s._state_flush_stage
             s._next_flush_type = s._state_flush_type
             s._next_flush_vaddr = s._state_flush_vaddr
@@ -678,7 +768,8 @@ class ICacheV2CL(Component):
             s._next_flush_ptag = s._state_flush_ptag
             s._next_flush_req_sent = s._state_flush_req_sent
             s._next_flush_apply_all = False
-            s._next_flush_inv = []
+            s._next_flush_inv_count = 0
+            s._next_flush_epoch = s._state_flush_epoch
             s._next_stall_coalesce_full = False
 
             # ------------------------------------------------------------
@@ -686,61 +777,82 @@ class ICacheV2CL(Component):
             # ------------------------------------------------------------
             if s._pending_mem_resp is not None:
                 resp = s._pending_mem_resp
-                s._next_mem_resp_consumed = True
+                s._pending_mem_resp = None
                 if resp.mem_resp_valid:
                     mshr_id = resp.mem_resp_mshr_id
                     if 0 <= mshr_id < s._cfg_num_mshrs:
                         m = s._state_mshr[mshr_id]
                         if m.valid:
+                            # Flush epoch (Spec 3.8, R1): a fill whose
+                            # mem_req predates a flush still answers its
+                            # PRE-FENCE waiters (they were accepted before the
+                            # fence) but must never install tag/valid/data --
+                            # pre-fence code is not served after `fence.i`.
+                            stale = m.epoch != s._state_flush_epoch
                             if resp.mem_resp_error:
                                 # Uncorrectable memory error: instruction
                                 # access fault to ALL waiters (Spec 3.6).
-                                for w in range(m.num_waiters):
-                                    w_txn, w_vaddr = m.waiters[w]
-                                    _enqueue_response(
-                                        w_txn,
-                                        0,
-                                        FAULT_INSTR_ACCESS,
-                                        w_vaddr,
-                                    )
+                                for w in range(s._cfg_max_waiters):
+                                    if w < m.num_waiters:
+                                        w_txn, w_vaddr = m.waiters[w]
+                                        _enqueue_response(
+                                            w_txn,
+                                            0,
+                                            s._cfg_FAULT_INSTR_ACCESS,
+                                            w_vaddr,
+                                        )
                                 s._next_mshr_free_id = mshr_id
                             else:
                                 # Fill {ptag, valid} + data (victim way
                                 # chosen in up_commit), answer each waiter
                                 # with the window its own vaddr names.
-                                for w in range(m.num_waiters):
-                                    w_txn, w_vaddr = m.waiters[w]
-                                    _enqueue_response(
-                                        w_txn,
-                                        _extract_window(
-                                            resp.mem_resp_data,
-                                            w_vaddr,
-                                            m.size,
-                                        ),
-                                        FAULT_NONE,
-                                        0,
+                                for w in range(s._cfg_max_waiters):
+                                    if w < m.num_waiters:
+                                        w_txn, w_vaddr = m.waiters[w]
+                                        _enqueue_response(
+                                            w_txn,
+                                            _extract_window(
+                                                resp.mem_resp_data,
+                                                w_vaddr,
+                                                m.size,
+                                            ),
+                                            s._cfg_FAULT_NONE,
+                                            0,
+                                        )
+                                if not stale:
+                                    s._next_mshr_fill = (
+                                        mshr_id,
+                                        resp.mem_resp_data,
                                     )
-                                s._next_mshr_fill = (
-                                    mshr_id,
-                                    resp.mem_resp_data,
-                                )
                                 s._next_mshr_free_id = mshr_id
 
             # ------------------------------------------------------------
             # (b) Fetch accept: issue the translation and park (Spec 3.1
             # step 1 / 3.4).  The set read happens on translation arrival,
-            # never here.
+            # never here.  A valid=0 presentation is not a request (Spec 1.1)
+            # and a request carrying the reserved all-ones flush txn_id
+            # (Spec 3.8) is rejected -- `icache_req_ready` is low for both, so
+            # neither is ever accepted (no accept-without-rdy).
             # ------------------------------------------------------------
             just_accepted = None
             if (
                 s._pending_fetch_req is not None
-                and s._state_flush_stage == FLUSH_IDLE
+                and s._pending_fetch_req.icache_req_valid
+                and s._pending_fetch_req.icache_req_txn_id
+                != s._cfg_flush_txn_id
+                and s._state_flush_stage == s._cfg_FLUSH_IDLE
                 and s._twb_free_count() > 0
                 and s.itlb_req.rdy()
             ):
                 req = s._pending_fetch_req
-                s._next_fetch_consumed = True
-                entry = _TWBEntry(
+                # The reserved id belongs to the flush path; `_icache_req_rdy`
+                # keeps Fetch from ever getting here with it.
+                assert req.icache_req_txn_id != s._cfg_flush_txn_id, (
+                    "ICacheV2CL: fetch request carried the reserved flush "
+                    "txn_id (Spec 3.8 / 1.1)"
+                )
+                s._pending_fetch_req = None
+                entry = _make_twb_entry(
                     valid=True,
                     txn_id=req.icache_req_txn_id,
                     vaddr=req.icache_req_vaddr,
@@ -766,23 +878,23 @@ class ICacheV2CL(Component):
             resolved = False
             if s._pending_itlb_resp is not None:
                 t = s._pending_itlb_resp
-                s._next_itlb_resp_consumed = True
+                s._pending_itlb_resp = None
                 if t.itlb_resp_valid:
                     if t.itlb_resp_txn_id == s._cfg_flush_txn_id:
                         # Flush-path translation result (flush FSM below).
                         resolved = True
-                        if t.itlb_resp_fault != FAULT_NONE:
+                        if t.itlb_resp_fault != s._cfg_FAULT_NONE:
                             # Translation fault: nothing to invalidate.
                             # Type 1 is done; type 2 skips the page.
                             if (
                                 s._state_flush_type
-                                == FLUSH_INVALIDATE_BY_RANGE
+                                == s._cfg_FLUSH_INVALIDATE_BY_RANGE
                             ):
                                 _flush_advance_page()
                             else:
-                                s._next_flush_stage = FLUSH_DONE
+                                s._next_flush_stage = s._cfg_FLUSH_DONE
                         else:
-                            s._next_flush_stage = FLUSH_APPLY
+                            s._next_flush_stage = s._cfg_FLUSH_APPLY
                             s._next_flush_ptag = _extract_ptag(
                                 t.itlb_resp_paddr
                             )
@@ -796,7 +908,7 @@ class ICacheV2CL(Component):
                             entry = just_accepted
                         if entry is not None:
                             resolved = True
-                            if t.itlb_resp_fault != FAULT_NONE:
+                            if t.itlb_resp_fault != s._cfg_FAULT_NONE:
                                 # Translation fault (mcause 12 / guest):
                                 # fault_addr = the faulting VA (Spec 3.1).
                                 _enqueue_response(
@@ -812,7 +924,7 @@ class ICacheV2CL(Component):
                                 _enqueue_response(
                                     entry.txn_id,
                                     0,
-                                    FAULT_INSTR_ACCESS,
+                                    s._cfg_FAULT_INSTR_ACCESS,
                                     entry.vaddr,
                                 )
                                 s._next_twb_remove = entry.txn_id
@@ -827,7 +939,8 @@ class ICacheV2CL(Component):
             # read -- Spec 3.4 / Q4).
             # ------------------------------------------------------------
             if not resolved:
-                for e in s._state_twb:
+                for i in range(s._cfg_twb_size):
+                    e = s._state_twb[i]
                     if e.valid and e.translated:
                         _resolve_translated(e, e.paddr)
                         break
@@ -837,40 +950,47 @@ class ICacheV2CL(Component):
             # ------------------------------------------------------------
             stage = s._state_flush_stage
 
-            if stage == FLUSH_DONE:
+            if stage == s._cfg_FLUSH_DONE:
                 if s.flush_ack.rdy():
-                    s.flush_ack(ICacheFlushAck(flush_ack=True))
-                    s._next_flush_stage = FLUSH_IDLE
+                    s.flush_ack(_make_flush_ack())
+                    s._next_flush_stage = s._cfg_FLUSH_IDLE
                     s._next_flush_req_sent = False
 
             elif (
-                stage == FLUSH_IDLE
+                stage == s._cfg_FLUSH_IDLE
                 and s._pending_flush_req is not None
                 and s._pending_flush_req.flush_req_valid
             ):
                 freq = s._pending_flush_req
-                s._next_flush_consumed = True
+                s._pending_flush_req = None
                 ftype = freq.flush_req_type
+                # This is the flush leaving FLUSH_IDLE: bump the epoch so
+                # every MSHR allocated before it is recognisable as pre-fence
+                # at fill time (Spec 3.8, R1).
+                s._next_flush_epoch = s._state_flush_epoch + 1
                 s._next_flush_type = ftype
                 s._next_flush_vaddr = freq.flush_req_vaddr
                 s._next_flush_vaddr_end = freq.flush_req_vaddr_end
                 s._next_flush_tid = freq.flush_req_tid
                 s._next_flush_ctx = freq
                 s._next_flush_req_sent = False
-                if ftype == FLUSH_INVALIDATE_ALL:
+                if ftype == s._cfg_FLUSH_INVALIDATE_ALL:
                     # No translation needed.
                     s._next_flush_apply_all = True
-                    s._next_flush_stage = FLUSH_DONE
-                elif ftype == FLUSH_INVALIDATE_BY_VA:
+                    s._next_flush_stage = s._cfg_FLUSH_DONE
+                elif ftype == s._cfg_FLUSH_INVALIDATE_BY_VA:
                     s._next_flush_page = freq.flush_req_vaddr
-                    s._next_flush_stage = FLUSH_TRANSLATE
+                    s._next_flush_stage = s._cfg_FLUSH_TRANSLATE
                 else:  # FLUSH_INVALIDATE_BY_RANGE
                     s._next_flush_page = freq.flush_req_vaddr & ~(
                         (1 << s._cfg_page_offset_width) - 1
                     )
-                    s._next_flush_stage = FLUSH_TRANSLATE
+                    s._next_flush_stage = s._cfg_FLUSH_TRANSLATE
 
-            elif stage == FLUSH_TRANSLATE and not s._state_flush_req_sent:
+            elif (
+                stage == s._cfg_FLUSH_TRANSLATE
+                and not s._state_flush_req_sent
+            ):
                 # Translate the current page VA through the ITLB sibling
                 # (walk if needed -- the ITLB owns the walker), carrying the
                 # flush request's I-side VM context (Spec 1.7).
@@ -885,16 +1005,22 @@ class ICacheV2CL(Component):
                     )
                     s._next_flush_req_sent = True
 
-            elif stage == FLUSH_APPLY:
+            elif stage == s._cfg_FLUSH_APPLY:
                 ptag = s._state_flush_ptag
-                if s._state_flush_type == FLUSH_INVALIDATE_BY_VA:
+                if s._state_flush_type == s._cfg_FLUSH_INVALIDATE_BY_VA:
                     index = _extract_index(s._state_flush_vaddr)
                     for way in range(s._cfg_assoc):
                         if (
                             s._state_tag_valid[index][way]
                             and s._state_tag_ptag[index][way] == ptag
                         ):
-                            s._next_flush_inv.append((index, way))
+                            s._next_flush_inv[s._next_flush_inv_count] = (
+                                index,
+                                way,
+                            )
+                            s._next_flush_inv_count = (
+                                s._next_flush_inv_count + 1
+                            )
                 else:
                     # Range: one page's ptag scanned across every set (Spec
                     # 3.8).  All lines of a 4KB page share one physical tag
@@ -906,14 +1032,19 @@ class ICacheV2CL(Component):
                                 s._state_tag_valid[st][way]
                                 and s._state_tag_ptag[st][way] == ptag
                             ):
-                                s._next_flush_inv.append((st, way))
+                                s._next_flush_inv[
+                                    s._next_flush_inv_count
+                                ] = (st, way)
+                                s._next_flush_inv_count = (
+                                    s._next_flush_inv_count + 1
+                                )
                 _flush_advance_page()
 
         @update_once
         def up_issue():
             """Issue the memory fetch for one unissued MSHR (Spec 3.5)."""
             s._next_mem_req = None
-            s._next_mshr_issue_id = INVALID_MSHR_ID
+            s._next_mshr_issue_id = s._cfg_INVALID_MSHR_ID
             for i in range(s._cfg_num_mshrs):
                 m = s._state_mshr[i]
                 if m.valid and not m.issued:
@@ -931,18 +1062,20 @@ class ICacheV2CL(Component):
             s._next_resp_forwarded = 0
             s._next_mem_req_sent = False
 
-            # Responses: drain the queue first; if it is empty, bypass this
+            # Responses: drain the ring first; if it is empty, bypass this
             # cycle's fresh responses directly (keeps hit latency at 2).
-            if s._state_resp_queue:
+            if s._state_resp_count > 0:
                 if s.icache_to_fetch.rdy():
-                    s.icache_to_fetch(s._state_resp_queue[0])
+                    s.icache_to_fetch(s._state_resp_q[s._state_resp_head])
                     s._next_resp_pop = True
             else:
                 forwarded = 0
-                for r in s._next_resp_push:
+                for i in range(s._cfg_max_waiters + 1):
+                    if i >= s._next_resp_push_count:
+                        break
                     if s.icache_to_fetch.rdy():
-                        s.icache_to_fetch(r)
-                        forwarded += 1
+                        s.icache_to_fetch(s._next_resp_push[i])
+                        forwarded = forwarded + 1
                     else:
                         break
                 s._next_resp_forwarded = forwarded
@@ -972,9 +1105,11 @@ class ICacheV2CL(Component):
                 s._state_mshr_free_list = _make_mshr_free_list()
                 s._state_mshr_free_count = cfg_num_mshrs
                 s._state_twb = _make_twb_entries()
-                s._state_resp_queue = []
-                s._state_flush_stage = FLUSH_IDLE
-                s._state_flush_type = FLUSH_INVALIDATE_ALL
+                s._state_resp_q = _make_resp_q()
+                s._state_resp_head = 0
+                s._state_resp_count = 0
+                s._state_flush_stage = s._cfg_FLUSH_IDLE
+                s._state_flush_type = s._cfg_FLUSH_INVALIDATE_ALL
                 s._state_flush_vaddr = 0
                 s._state_flush_vaddr_end = 0
                 s._state_flush_tid = 0
@@ -983,11 +1118,42 @@ class ICacheV2CL(Component):
                 s._state_flush_ptag = 0
                 s._state_flush_req_sent = False
                 s._state_stall_coalesce_full = False
+                s._state_flush_epoch = 0
 
                 s._pending_fetch_req = None
                 s._pending_mem_resp = None
                 s._pending_itlb_resp = None
                 s._pending_flush_req = None
+
+                s._next_twb_push = None
+                s._next_twb_translated = None
+                s._next_twb_remove = -1
+                s._next_mshr_alloc = None
+                s._next_mshr_coalesce = None
+                s._next_mshr_free_id = s._cfg_INVALID_MSHR_ID
+                s._next_mshr_fill = None
+                s._next_mshr_issue_id = s._cfg_INVALID_MSHR_ID
+                s._next_repl_update = None
+                s._next_resp_push = _make_resp_push()
+                s._next_resp_push_count = 0
+                s._next_resp_pop = False
+                s._next_resp_forwarded = 0
+                s._next_mem_req = None
+                s._next_mem_req_sent = False
+                s._next_flush_stage = s._cfg_FLUSH_IDLE
+                s._next_flush_type = s._cfg_FLUSH_INVALIDATE_ALL
+                s._next_flush_vaddr = 0
+                s._next_flush_vaddr_end = 0
+                s._next_flush_tid = 0
+                s._next_flush_ctx = None
+                s._next_flush_page = 0
+                s._next_flush_ptag = 0
+                s._next_flush_req_sent = False
+                s._next_flush_apply_all = False
+                s._next_flush_inv = _make_flush_inv_q()
+                s._next_flush_inv_count = 0
+                s._next_flush_epoch = 0
+                s._next_stall_coalesce_full = False
             else:
                 # ---- TWB: push, then translation flag, then remove ----
                 if s._next_twb_push is not None:
@@ -1006,7 +1172,7 @@ class ICacheV2CL(Component):
                     for i in range(s._cfg_twb_size):
                         e = s._state_twb[i]
                         if e.valid and e.txn_id == s._next_twb_remove:
-                            s._state_twb[i] = _TWBEntry()
+                            s._state_twb[i] = _make_twb_entry()
 
                 # ---- PLRU touch on hit ------------------------------
                 if s._next_repl_update is not None:
@@ -1044,6 +1210,7 @@ class ICacheV2CL(Component):
                         index,
                         ptag,
                         paddr,
+                        epoch,
                     ) = s._next_mshr_alloc
                     s._state_mshr_free_count -= 1
                     m = s._state_mshr[mshr_id]
@@ -1057,9 +1224,10 @@ class ICacheV2CL(Component):
                     m.waiters[0] = (txn_id, vaddr)
                     m.num_waiters = 1
                     m.issued = False
+                    m.epoch = epoch
 
                 # ---- MSHR issued flag ------------------------------
-                if s._next_mshr_issue_id != INVALID_MSHR_ID:
+                if s._next_mshr_issue_id != s._cfg_INVALID_MSHR_ID:
                     s._state_mshr[s._next_mshr_issue_id].issued = True
 
                 # ---- MSHR free (LAST of the MSHR ops) --------------
@@ -1069,7 +1237,7 @@ class ICacheV2CL(Component):
                 # in the stack region -- the next alloc would then hand out a
                 # LIVE MSHR (two lines, one entry, lost waiters).  Free after
                 # alloc keeps push-at-count / pop-at-count-1 consistent.
-                if s._next_mshr_free_id != INVALID_MSHR_ID:
+                if s._next_mshr_free_id != s._cfg_INVALID_MSHR_ID:
                     mshr_id = s._next_mshr_free_id
                     m = s._state_mshr[mshr_id]
                     m.valid = False
@@ -1078,21 +1246,34 @@ class ICacheV2CL(Component):
                     s._state_mshr_free_list[s._state_mshr_free_count] = mshr_id
                     s._state_mshr_free_count += 1
 
-                # ---- Response queue -------------------------------
-                forwarded = s._next_resp_forwarded
-                for i in range(len(s._next_resp_push)):
-                    if i < forwarded:
+                # ---- Response ring: pops, then this cycle's pushes ---
+                if s._next_resp_pop and s._state_resp_count > 0:
+                    s._state_resp_q[s._state_resp_head] = None
+                    s._state_resp_head = (
+                        s._state_resp_head + 1
+                    ) % s._cfg_resp_depth
+                    s._state_resp_count -= 1
+                for i in range(s._cfg_resp_depth):
+                    if i >= s._next_resp_push_count:
+                        break
+                    if i < s._next_resp_forwarded:
                         continue
-                    s._state_resp_queue.append(s._next_resp_push[i])
-                if s._next_resp_pop and s._state_resp_queue:
-                    s._state_resp_queue.pop(0)
+                    s._state_resp_q[
+                        (s._state_resp_head + s._state_resp_count)
+                        % s._cfg_resp_depth
+                    ] = s._next_resp_push[i]
+                    s._state_resp_count += 1
+                assert s._state_resp_count <= s._cfg_resp_depth
 
                 # ---- Flush application (Spec Section 3.8) ----------
                 if s._next_flush_apply_all:
                     for st in range(s._cfg_num_sets):
                         for way in range(s._cfg_assoc):
                             s._state_tag_valid[st][way] = False
-                for st, way in s._next_flush_inv:
+                for i in range(s._cfg_num_sets * s._cfg_assoc):
+                    if i >= s._next_flush_inv_count:
+                        break
+                    st, way = s._next_flush_inv[i]
                     s._state_tag_valid[st][way] = False
 
                 # ---- Flush FSM state -------------------------------
@@ -1105,19 +1286,15 @@ class ICacheV2CL(Component):
                 s._state_flush_page = s._next_flush_page
                 s._state_flush_ptag = s._next_flush_ptag
                 s._state_flush_req_sent = s._next_flush_req_sent
+                s._state_flush_epoch = s._next_flush_epoch
 
                 # ---- Backpressure flag -----------------------------
                 s._state_stall_coalesce_full = s._next_stall_coalesce_full
 
-                # ---- Consume pending inputs (consumer clears) --------
-                if s._next_fetch_consumed:
-                    s._pending_fetch_req = None
-                if s._next_mem_resp_consumed:
-                    s._pending_mem_resp = None
-                if s._next_itlb_resp_consumed:
-                    s._pending_itlb_resp = None
-                if s._next_flush_consumed:
-                    s._pending_flush_req = None
+                # No pending_* clear here: each consuming @update_once clears
+                # its own slot in the cycle it consumes it (R5), because
+                # @update_ff runs BEFORE @update_once and would destroy a
+                # same-cycle request.
 
         # ==================================================================
         # Scheduling constraints (SAME-CYCLE data dependencies only)
@@ -1136,4 +1313,6 @@ class ICacheV2CL(Component):
         )
 
     def line_trace(s):
-        return f"req({s._pending_fetch_req is not None}) twb({s._twb_free_count()})"
+        pending = s._pending_fetch_req
+        live = pending is not None and pending.icache_req_valid
+        return f"req({live}) twb({s._twb_free_count()}) resp({s._state_resp_count})"

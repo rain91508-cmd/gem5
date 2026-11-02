@@ -9,11 +9,17 @@ counterexamples on unreachable states (e.g. ``lru = [1, 1]``).
 This rule enforces the conventions that let the Z3 prover safely assert a
 permutation invariant:
 
-1. The array must be reset-initialized to a known permutation of ``0..N-1``.
+1. The variable must be an array (a list/tuple initializer) whose initial
+   value is a known permutation of ``0..N-1``.
 2. The array may only be written inside helpers whose name contains
    ``lru_update`` or ``mru_update``.
 3. ``@update_ff`` must not write the array directly (except in the reset
    branch).
+
+A ``*lru*``/``*mru*`` name alone is NOT enough: a level counter or touch
+clock is a recency-counter structure, not a permutation array, and is
+reported as a warning instead (rename it to stop matching the array
+convention, or declare it as a permutation array).
 
 These constraints are fv-strict and cannot be waived.
 """
@@ -28,6 +34,7 @@ from ..ast_utils import (
     extract_writes_with_values,
     extract_local_calls,
     extract_reset_branches,
+    extract_const_funcs,
 )
 from . import Rule
 
@@ -41,49 +48,42 @@ class RFV10PermutationArrayInvariant(Rule):
     def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
         violations: List[Violation] = []
 
-        # Collect const_funcs (same pattern as FV12)
-        const_funcs: Set[str] = set()
-        construct_func = None
-        for item in comp.node.body:
-            if isinstance(item, ast.FunctionDef) and item.name == "construct":
-                construct_func = item
-                break
-        if construct_func:
-            for stmt in construct_func.body:
-                if isinstance(stmt, ast.FunctionDef):
-                    check_line = stmt.lineno - 2
-                    if 0 <= check_line < len(source_lines):
-                        if "# cl_check: const_func" in source_lines[check_line]:
-                            const_funcs.add(stmt.name)
+        const_funcs = extract_const_funcs(comp, source_lines)
 
-        perm_arrays = self._find_permutation_arrays(comp)
-        if not perm_arrays:
-            return violations
-
-        # 1. Validate reset initialization.
-        for attr_name in perm_arrays:
-            var_info = comp.variables.get(attr_name)
-            if var_info is None:
+        # Classify: only a variable initialized as a permutation array is
+        # subject to the permutation invariant.  A name-only lru/mru match on
+        # a non-permutation initializer is a recency-counter structure (e.g. a
+        # touch clock held in an int) — warned about, never invariant-checked.
+        perm_arrays: Set[str] = set()
+        for attr_name, var_info in comp.variables.items():
+            if var_info.prefix not in ("state", "other"):
                 continue
-            if not self._is_permutation_init(var_info.init_node, comp.all_construct_funcs, const_funcs):
+            if self._is_permutation_array(
+                var_info.init_node, comp.all_construct_funcs, const_funcs
+            ):
+                perm_arrays.add(attr_name)
+            elif self._PERM_NAME_RE.match(var_info.base_name):
                 violations.append(Violation(
                     rule="R_FV10",
-                    severity="error",
+                    severity="warning",
                     message=(
-                        f"Permutation array 's.{attr_name}' (line {var_info.line}) "
-                        f"is not initialized to a known permutation of 0..N-1. "
-                        f"Use 'list(range(N))', '[i for i in range(N)]', or "
-                        f"'[0, 1, ..., N-1]'. fv-strict: LRU-like arrays must "
-                        f"start as a valid permutation. This cannot be waived."
+                        f"'s.{attr_name}' (line {var_info.line}) matches the "
+                        f"LRU/MRU naming convention but is not initialized as a "
+                        f"permutation array: recency-counter structure, not a "
+                        f"permutation — rename or declare. The permutation "
+                        f"invariant is not applied to it."
                     ),
                     file=comp.file,
                     line=var_info.line,
                     col=0,
                 ))
 
-        # 2. Validate writes: only allowed LRU-update helpers may write the
-        #    permutation arrays; @update_ff must not write them directly
-        #    (except in reset branches).
+        if not perm_arrays:
+            return violations
+
+        # Validate writes: only allowed LRU-update helpers may write the
+        # permutation arrays; @update_ff must not write them directly
+        # (except in reset branches).
         for func_node in comp.update_ff_funcs:
             func_name = func_node.name
 
@@ -139,25 +139,27 @@ class RFV10PermutationArrayInvariant(Rule):
 
         return violations
 
-    def _find_permutation_arrays(self, comp: ComponentInfo) -> Set[str]:
-        """Return set of attribute names that are permutation arrays."""
-        result: Set[str] = set()
+    def _is_permutation_array(
+        self,
+        init_node: ast.expr,
+        all_funcs: Dict[str, ast.FunctionDef],
+        const_funcs: Set[str],
+    ) -> bool:
+        """A permutation array is an ARRAY whose initializer is a permutation.
 
-        for attr_name, var_info in comp.variables.items():
-            if var_info.prefix not in ("state", "other"):
-                continue
-
-            # Heuristic 1: name contains lru/mru.
-            if self._PERM_NAME_RE.match(var_info.base_name):
-                result.add(attr_name)
-                continue
-
-            # Heuristic 2: initialization is a list of the form
-            #   [i for i in range(N)]  or  list(range(N)).
-            if self._is_permutation_init(var_info.init_node):
-                result.add(attr_name)
-
-        return result
+        `_is_permutation_init` only accepts list/tuple-producing forms —
+        `list(range(N))`, `[i for i in range(N)]`, `[0, 1, ..., N-1]`,
+        `[val] * N` and const_func factories returning one — so a scalar
+        initializer such as `s._state_lru_clock = 0` can never be classified
+        as a permutation array.
+        """
+        if init_node is None:
+            return False
+        if not isinstance(
+            init_node, (ast.List, ast.Tuple, ast.ListComp, ast.Call, ast.BinOp)
+        ):
+            return False
+        return self._is_permutation_init(init_node, all_funcs, const_funcs)
 
     def _is_permutation_init(self, node: ast.expr, all_funcs: Dict[str, ast.FunctionDef] = None, const_funcs: Set[str] = None) -> bool:
         """Check whether an initializer is a known 0..N-1 permutation."""

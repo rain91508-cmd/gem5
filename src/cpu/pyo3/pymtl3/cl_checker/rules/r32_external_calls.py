@@ -4,7 +4,9 @@ Calls to functions defined outside construct() (including imports and class meth
 should be avoided in decorated functions. Use local helper functions defined in
 construct() or component interfaces instead.
 
-Built-in functions (range, len, zip, enumerate, etc.) are allowed.
+Built-in functions (range, len, zip, enumerate, etc.) are allowed, as are the
+built-in exception constructors (`raise AssertionError(...)`) and calls to a
+config-injected callable held in a `s._cfg_*` / `s.cfg_*` attribute.
 
 This ensures proper CL discipline where all state mutations go through tracked paths.
 """
@@ -28,6 +30,48 @@ BUILTIN_FUNCTIONS = {
     'isinstance', 'issubclass', 'hasattr', 'getattr', 'setattr',
     'print', 'hex', 'bin', 'oct', 'ord', 'chr', 'slice',
 }
+
+# Built-in exception constructors. Constructing an exception object neither reads
+# nor writes component state, so `raise AssertionError(...)` is not external coupling.
+BUILTIN_EXCEPTIONS = {
+    'BaseException', 'Exception', 'ArithmeticError', 'AssertionError',
+    'AttributeError', 'BufferError', 'EOFError', 'ImportError',
+    'LookupError', 'MemoryError', 'NameError', 'OSError', 'IOError',
+    'EnvironmentError', 'ReferenceError', 'RuntimeError', 'StopIteration',
+    'StopAsyncIteration', 'SyntaxError', 'SystemError', 'SystemExit',
+    'KeyboardInterrupt', 'GeneratorExit', 'TypeError', 'ValueError',
+    'ZeroDivisionError', 'FloatingPointError', 'OverflowError',
+    'IndexError', 'KeyError', 'NotImplementedError', 'RecursionError',
+    'UnboundLocalError', 'FileNotFoundError', 'FileExistsError',
+    'PermissionError', 'IsADirectoryError', 'NotADirectoryError',
+    'TimeoutError', 'ConnectionError', 'BrokenPipeError', 'UnicodeError',
+    'UnicodeDecodeError', 'UnicodeEncodeError', 'Warning', 'UserWarning',
+    'DeprecationWarning', 'RuntimeWarning', 'FutureWarning',
+}
+
+# `s.<attr>()` whose attribute is a config-injected callable (R_VAR/R31 prefix):
+# a configuration value, not component state.
+CFG_CALLABLE_PREFIXES = ('_cfg_', 'cfg_')
+
+
+def _collect_cfg_callable_attrs(func_node: ast.AST) -> Set[str]:
+    """Attribute names called as ``s.<_cfg_|cfg_>*()`` inside a function."""
+    names: Set[str] = set()
+
+    class CfgCallVisitor(ast.NodeVisitor):
+        def visit_Call(self, node):
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == 's'
+                and func.attr.startswith(CFG_CALLABLE_PREFIXES)
+            ):
+                names.add(func.attr)
+            self.generic_visit(node)
+
+    CfgCallVisitor().visit(func_node)
+    return names
 
 
 class R32ExternalCalls(BaseRule):
@@ -83,6 +127,9 @@ class R32ExternalCalls(BaseRule):
         # Extract local calls (simple function calls like _helper())
         local_calls = extract_local_calls(func_node)
 
+        # s.<_cfg_|cfg_>*() callees are configuration callables, not external code
+        cfg_calls = _collect_cfg_callable_attrs(func_node)
+
         # Also check for method calls that might be external
         external_calls = self._find_external_calls(func_node)
 
@@ -93,6 +140,14 @@ class R32ExternalCalls(BaseRule):
 
             # Skip if it's a built-in function (safe to use)
             if callee_name in BUILTIN_FUNCTIONS:
+                continue
+
+            # Skip if it's a built-in exception constructor (safe to raise)
+            if callee_name in BUILTIN_EXCEPTIONS:
+                continue
+
+            # Skip if it's a config-injected callable: s._cfg_foo() / s.cfg_foo()
+            if callee_name in cfg_calls:
                 continue
 
             # Skip if it's a CallerIfcCL or CalleeIfcCL interface port call

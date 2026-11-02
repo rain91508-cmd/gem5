@@ -160,6 +160,10 @@ class IEWCL(Component):
         cfg_iq_size_branch=P.IQSize_Branch,
         cfg_iq_size_vector=P.IQSize_Vector,
         cfg_iq_size_mem=P.IQSize_Mem,
+        # R12 (plan-set 2026-11-02 P5): forwarded to LSQParentCL -> LQCoreCL;
+        # -1 keeps the derived L*_HIT_LAT - ISS_LAT wake-chain depth.
+        cfg_l1_shift_depth_override=-1,
+        cfg_l2_shift_depth_override=-1,
     ):
         s.cfg_max_threads = cfg_max_threads
         # Per-cluster IQ sizes, forwarded to IQCL (OPT_A: IEW's max_sn scan
@@ -230,7 +234,9 @@ class IEWCL(Component):
             s.pending_resolve[tid] = (rob_idx, taken, target, mispredict)
 
         s.lsq = LSQParentCL(
-            cfg_max_threads=cfg_max_threads
+            cfg_max_threads=cfg_max_threads,
+            cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
+            cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
         )  # cl_check: allow=R30
         # IEW Spec §2.5: the violation_signal push (LSQ→IEW) is the FUNCTIONAL
         # memory-violation delivery path. LQCoreCL fires (tid, load_seq,

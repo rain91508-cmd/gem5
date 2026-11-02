@@ -1904,10 +1904,17 @@ def contains_non_range_for(node: ast.AST) -> List[Tuple[int, str]]:
 # ---------------------------------------------------------------------------
 
 
+def _normalized_dump(node: ast.AST) -> str:
+    """Structural dump of an expression: field names and line/col noise dropped."""
+    return ast.dump(node, annotate_fields=False, include_attributes=False)
+
+
 def ast_literal_equal(node_a: ast.expr, node_b: ast.expr) -> bool:
     """Compare two AST expression nodes for literal value equality.
 
     Handles:
+    - Structurally identical expressions of ANY node type (ListComp,
+      GeneratorExp, ...) — equal normalised dumps short-circuit to equal
     - Constants (int, bool, None, str)
     - Lists/tuples of literals (recursive)
     - Name references (must match exactly)
@@ -1915,6 +1922,13 @@ def ast_literal_equal(node_a: ast.expr, node_b: ast.expr) -> bool:
     """
     if type(node_a) != type(node_b):
         return False
+
+    # Two copies of the same expression are the same value even when the
+    # node type has no literal case below — e.g. the ITLB's
+    # `[_ITLBEntry() for _ in range(cfg_itlb_size)]` written once in construct
+    # and once in the reset branch.
+    if _normalized_dump(node_a) == _normalized_dump(node_b):
+        return True
 
     if isinstance(node_a, ast.Constant):
         return (
@@ -2033,6 +2047,27 @@ def extract_reset_writes_values(
 # ---------------------------------------------------------------------------
 # Construct initializer validation (R_FV12)
 # ---------------------------------------------------------------------------
+
+
+def extract_const_funcs(
+    comp: ComponentInfo, source_lines: List[str]
+) -> Set[str]:
+    """Return the construct-local functions marked `# cl_check: const_func`.
+
+    The marker sits on the line immediately above the `def`, declaring the
+    helper a pure constant factory.  R_FV12 verifies that contract (no writes
+    to s.*, no interface calls, returns a value); the other rules treat a call
+    to such a helper as a constant / pure expression.
+    """
+    const_funcs: Set[str] = set()
+    for stmt in comp.construct_body:
+        if not isinstance(stmt, ast.FunctionDef):
+            continue
+        marker_line = stmt.lineno - 2  # 1-based line numbering: -2 = line above
+        if 0 <= marker_line < len(source_lines):
+            if "# cl_check: const_func" in source_lines[marker_line]:
+                const_funcs.add(stmt.name)
+    return const_funcs
 
 
 def is_valid_initializer(

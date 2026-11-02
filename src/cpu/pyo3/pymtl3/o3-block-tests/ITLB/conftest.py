@@ -167,18 +167,21 @@ class RespSink(Component):
     """Callee-to-list sink for ITLBResp.
 
     Captures responses immediately when the DUT calls the callee, so tests
-    can observe same-cycle responses after sim_tick.
+    can observe same-cycle responses after sim_tick.  ``blocked`` is a test
+    hook (not a port): setting it between ticks drops ``rdy()`` so a test can
+    backpressure the DUT's response queue.
     """
 
     def construct(s, Type, depth=64):
         s._items = []
+        s.blocked = False
 
         def _recv(msg):
             s._items.append(msg)
 
         s.recv = CalleeIfcCL(
             method=_recv,
-            rdy=lambda: len(s._items) < depth,
+            rdy=lambda: (not s.blocked) and len(s._items) < depth,
             Type=Type,
         )
 
@@ -216,10 +219,10 @@ class InputSource(Component):
 class ITLBTestHarness(Component):
     """ITLBCL DUT + connected test models."""
 
-    def construct(s, mem_read=None, **itlb_kwargs):
+    def construct(s, cfg_mem_read=None, **itlb_kwargs):
         from o3.itlb_cl import ITLBCL
 
-        s.dut = ITLBCL(mem_read=mem_read, **itlb_kwargs)
+        s.dut = ITLBCL(cfg_mem_read=cfg_mem_read, **itlb_kwargs)
         s.resp_sink = RespSink(Type=ITLBResp)
         s.req_src = InputSource(Type=ITLBReq)
 
@@ -236,11 +239,11 @@ def make_itlb_harness(mem=None, **itlb_kwargs):
     """Create an ITLBCL DUT in a test harness with simulation setup.
 
     Returns (harness, mem).  The MemModel is passed to the DUT as the
-    injected ``mem_read`` walker callback.
+    injected ``cfg_mem_read`` walker callback.
     """
     if mem is None:
         mem = MemModel()
-    harness = ITLBTestHarness(mem_read=mem.read, **itlb_kwargs)
+    harness = ITLBTestHarness(cfg_mem_read=mem.read, **itlb_kwargs)
     harness.apply(DefaultPassGroup())
     harness.sim_reset()
     return harness, mem
@@ -258,9 +261,9 @@ def make_itlb_resp(**kwargs):
 
 def preload_entry(harness, index, vpage, ppage, asid=0, perm=0x5,
                   global_=False, lru_ts=0):
-    """Directly preload one TLB entry and its LRU recency counter.
+    """Directly preload one TLB entry and its recency counter.
 
-    ``lru_ts`` must be consistent with the harness's LRU clock (larger =
+    ``lru_ts`` must be consistent with the harness's recency clock (larger =
     more recently used); ``preload_entries`` maintains that invariant.
     """
     from o3.itlb_cl import _ITLBEntry
@@ -273,17 +276,17 @@ def preload_entry(harness, index, vpage, ppage, asid=0, perm=0x5,
         perm=perm,
         global_=global_,
     )
-    harness.dut._state_lru_counter[index] = lru_ts
+    harness.dut._state_recency_counter[index] = lru_ts
 
 
 def preload_entries(harness, specs):
     """Preload several entries: specs = list of dicts with preload_entry
-    keys.  Maintains the LRU clock invariant (clock = max lru_ts)."""
+    keys.  Maintains the recency-clock invariant (clock = max lru_ts)."""
     max_ts = 0
     for spec in specs:
         preload_entry(harness, **spec)
         max_ts = max(max_ts, spec.get("lru_ts", 0))
-    harness.dut._state_lru_clock = max_ts
+    harness.dut._state_recency_clock = max_ts
 
 
 def drive(harness, req):

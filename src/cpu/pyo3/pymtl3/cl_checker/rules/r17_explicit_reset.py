@@ -25,7 +25,13 @@ from ..ast_utils import (
 
 
 class R17ExplicitReset(BaseRule):
-    """R17: All variables must be reset with exact initial value match."""
+    """R17: All variables must be reset with exact initial value match.
+
+    The reset value is compared structurally against the construct initial
+    value (see ast_literal_equal), so two copies of the same expression —
+    including ListComps such as `[_ITLBEntry() for _ in range(N)]` — match
+    even though they carry different line numbers.
+    """
 
     def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
         violations: List[Violation] = []

@@ -182,7 +182,7 @@ Owned outside the cache (`ITLBCL`); described here because the cache's contract 
 | Component | Description |
 |-----------|-------------|
 | `entries[ITLBSize]` | `{vpage[VPN_WIDTH], ppage[PPN_WIDTH], asid[ASIDWidth], perm[3], valid, global}` |
-| `lru` | True LRU counter for replacement |
+| `recency_counter[ITLBSize]` + `recency_clock` | True LRU as a **recency timestamp** per entry plus a monotonic touch clock; the smallest counter is the victim. Not a permutation array (plan-set 2026-11-02 R10). |
 
 **Parameters:**
 - `ITLBSize`: number of entries (default 16)
@@ -349,6 +349,19 @@ succeeds, the ITLB fills an entry and responds with the translation; if it fails
 
 **Trigger:** ITLB lookup returns `hit=False` inside the ITLB.
 
+> **Model note — PTE read is a combinational callback (plan-set 2026-11-02, P2).** In `ITLBCL` the PTE read is
+> `cfg_mem_read(paddr)`, which returns the 8-byte word in the cycle the walk issues it; the walk engine's
+> `cfg_walk_latency` timer is the only modelled latency. An RTL ITLB needs a real memory port (request/response
+> handshake) and must stall the walk engine for the access latency. The callback is an injected immutable
+> configuration value, not state.
+>
+> **Model note — `itlb_req_tid` is ignored (P2).** The ASID comes from `itlb_req_satp` (Sv39 ASID, bits 59:44);
+> the ITLB keeps no per-thread ASID state, so the `tid` field is carried for interface symmetry only.
+>
+> **Model note — `cfg_resp_queue_size >= 2` is a construct precondition (P2).** The request path and the walk
+> engine may each enqueue one response per cycle and each reserves a slot, so the usable depth is `size - 2`;
+> `size < 2` deadlocks. The construct asserts the precondition.
+
 **Pseudo code (ITLB behavior):**
 ```
 itlbMissWalk(txn_id, vaddr, tid, context):
@@ -512,12 +525,36 @@ serialized against them; because the ITLB port is `txn_id`-keyed and the flush r
 tags flush translations with a **reserved `txn_id`** (all-ones). Fetch must never issue that value (spec §1.1
 "globally unique" leaves it free).
 
+**Reserved `txn_id` on the fetch path (plan-set 2026-11-02, P1 defect 3).** The reservation is enforced where
+the two paths meet, on the fetch port: a fetch request carrying the all-ones `txn_id` is **never accepted** —
+`icache_req_ready` deasserts for it and the request issues no translation, allocates no TWB slot and is answered
+by nothing (it is a Fetch protocol violation, and the model asserts on it at the accept site). Without that
+guard the request would be accepted, park in the TWB under the flush id, and its translation response would be
+taken for a flush-path result: the request would never be answered and its TWB slot would leak. The flush FSM
+keeps the reserved id for its own translations (§1.5).
+
+**Flush wins over an in-flight fill (plan-set 2026-11-02 R1).** A memory fetch issued before a flush may return
+after it; installing that line would re-validate pre-fence code after `fence.i`. The cache keeps a monotonic
+`flush_epoch`, incremented on the cycle a flush leaves `FLUSH_IDLE` (i.e. at acceptance, before any invalidation
+and before the `flush_ack`), and every MSHR records the epoch it was allocated in. At fill time:
+
+- a fill whose recorded epoch equals the current epoch installs its line normally (tag, valid and data);
+- a fill whose recorded epoch is **stale** predates a flush: it still answers its waiters — they were accepted
+  before the fence and are owed a response — but it **skips the tag/valid/data install entirely**, so the line
+  stays invalid. The MSHR is freed and its waiter list cleared exactly as for a normal fill.
+
+Consequences: the pre-fence waiters keep the one-response-per-accepted-request guarantee (§1.2) with the
+pre-fence data they were promised, and no post-flush lookup can hit pre-fence code. The flush itself does not
+touch MSHRs or the TWB — it only advances the epoch and invalidates lines, so an in-flight fetch costs no
+flush latency.
+
 **Trigger:** `flush_req_valid`.
 
 **Pseudo code:**
 ```
 processFlush(req):
     flushInProgress = 1
+    flush_epoch = flush_epoch + 1        // stamps every MSHR allocated from here on
     case req.type:
         0: // Invalidate all (no translation needed)
             for set in 0..NumSets-1:

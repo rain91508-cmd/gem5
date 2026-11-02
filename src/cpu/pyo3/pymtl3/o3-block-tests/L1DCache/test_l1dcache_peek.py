@@ -250,11 +250,12 @@ class TestL1DPeek:
         h = make_harness()
         data = line_from_bytes([0x22] * 64)
         h.pl2.out_refill.append(make_refill(0x40, data))
-        tick(h, 1)  # push accepted, staged (P4)
-        assert h.dut.pending_refill is not None
+        tick(h, 1)  # push accepted, staged (P4); consumer cleared the slot
+        assert h.dut.pending_refill is None  # R5: no carry across the edge
+        assert h.dut.next_refill_target is not None
         assert h.dut.peek_line(0x40) == data  # staged content visible
         tick(h, 1)  # committed into the arrays
-        assert h.dut.pending_refill is None
+        assert h.dut.next_refill_target is None
         assert h.dut.peek_line(0x40) == data
 
     def test_peek_staged_refill_same_cycle_store_merge(self):

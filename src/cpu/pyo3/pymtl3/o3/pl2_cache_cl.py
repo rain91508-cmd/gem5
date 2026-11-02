@@ -18,8 +18,14 @@ post-fill/post-merge refill push on `pl2_refill_push` (P2/P3).
 Interface contract (spec §1)
 ----------------------------
 CalleeIfcCL (Layer 1, buffered into `pending_*`; `rdy()` = accept slot free):
-  - l1d_pl2_load_req  (L1DPL2LoadReq)   rdy: a load accept slot is free and
-    response-token headroom exists (hit responses are committed at accept)
+  - l1d_pl2_load_req  (L1DPL2LoadReq)   rdy: a load accept slot is free.
+    The response-token table is NOT part of `rdy()`: every accepted load owns
+    exactly one response token until its response is emitted, and the table is
+    sized (cfg_resp_slots) so the accepted-but-unanswered population cannot
+    exceed it; exhaustion is therefore a bounded-capacity invariant enforced by
+    an assert at `_stage_token`, not a backpressure source. (Header corrected
+    2026-11-02: it previously claimed rdy included token headroom, which the
+    code never implemented.)
   - l1d_pl2_store_req (L1DPL2StoreReq)  rdy: the store accept slot is free
   - pl2_mem_resp      (PL2MemResp)      rdy: the single resp slot is free
   - cache_ctrl_cmd    (CacheCtrlCmd)    rdy: the ctrl slot is free
@@ -410,6 +416,18 @@ class PL2CacheCL(Component):
             + 4
         )
 
+        # Per-tick staging capacities (R23/R24: fixed arrays + counts, one
+        # array per writing @update_once block).  `intake_slots` bounds the
+        # data-channel requests processed in one tick; `req_events` adds the
+        # control-plane slot and bounds every event array one request may
+        # stage (response token, cbo reaction, push suppression).
+        s._cfg_intake_slots = s._cfg_read_ports + s._cfg_write_ports
+        s._cfg_req_events = s._cfg_intake_slots + 1
+        # The fill block stages one install push plus one deferred-retry
+        # upsert per resident MSHR (R2 backpressure).
+        s._cfg_push_upsert_fill_slots = cfg_num_mshrs + 1
+        s._cfg_mshr_pushenq_slots = cfg_num_mshrs + 1
+
         # ---------------------------------------------------------------
         # Construct-time validation (spec §7.1, I7)
         # ---------------------------------------------------------------
@@ -479,6 +497,28 @@ class PL2CacheCL(Component):
             return _WbEntry()
 
         # cl_check: const_func
+        def _make_wb_capture(line_addr, line_data):
+            """Occupied writeback entry capturing `line_data` of `line_addr`."""
+            return _WbEntry(
+                valid=True,
+                line_addr=line_addr,
+                line_data=line_data,
+                mem_id=0,
+                issued=False,
+            )
+
+        # cl_check: const_func
+        def _make_mem_req(paddr, size, is_write, data, id, memory_type):
+            return PL2MemReq(
+                paddr=paddr,
+                size=size,
+                is_write=is_write,
+                data=data,
+                id=id,
+                memory_type=memory_type,
+            )
+
+        # cl_check: const_func
         def _make_wb_buf():
             result = [None] * cfg_num_wb_entries
             for i in range(cfg_num_wb_entries):
@@ -495,6 +535,30 @@ class PL2CacheCL(Component):
             for i in range(cfg_num_nc_slots):
                 result[i] = _make_nc_slot()
             return result
+
+        # cl_check: const_func
+        def _make_nc_slot_occupied(
+            idx,
+            is_frag1,
+            cflow_hint,
+            is_load,
+            phys_addr,
+            size,
+            data,
+            memory_type,
+        ):
+            """Occupied NC/IO slot for one accepted uncached access (I4)."""
+            slot = _NcSlot()
+            slot.valid = True
+            slot.idx = idx
+            slot.is_frag1 = is_frag1
+            slot.cflow_hint = cflow_hint
+            slot.is_load = is_load
+            slot.phys_addr = phys_addr
+            slot.size = size
+            slot.data = data
+            slot.memory_type = memory_type
+            return slot
 
         # cl_check: const_func
         def _make_push_entry():
@@ -522,6 +586,111 @@ class PL2CacheCL(Component):
         def _make_pending(n):
             return [None] * n
 
+        # Request-payload factories for the Layer 2/4 blocks (R32).  The
+        # per-request response tokens, MSHR waiters and interface payloads
+        # are built here so no update block calls a module-level class.
+        # cl_check: const_func
+        def _make_store_tok(idx, is_frag1, ready_cycle):
+            """TOK_STORE response token gated on `ready_cycle` (§4.2)."""
+            return _RespToken(
+                kind=TOK_STORE,
+                idx=idx,
+                is_frag1=is_frag1,
+                ready_cycle=ready_cycle,
+            )
+
+        # cl_check: const_func
+        def _make_load_tok(idx, is_frag1, cflow_hint, data, ready_cycle):
+            """TOK_LOAD response token carrying the fetched bytes (§4.2)."""
+            return _RespToken(
+                kind=TOK_LOAD,
+                idx=idx,
+                is_frag1=is_frag1,
+                cflow_hint=cflow_hint,
+                data=data,
+                ready_cycle=ready_cycle,
+            )
+
+        # cl_check: const_func
+        def _make_ack_tok(tag, ready_cycle):
+            """TOK_ACK token echoing a CacheCtrl command tag (§1.8)."""
+            return _RespToken(
+                kind=TOK_ACK,
+                data=tag,
+                ready_cycle=ready_cycle,
+            )
+
+        # cl_check: const_func
+        def _make_load_waiter(
+            idx,
+            is_frag1,
+            cflow_hint,
+            want_refill,
+            memory_type,
+            phys_addr,
+            size,
+            accept_cycle,
+        ):
+            """Load-class MSHR waiter accepted at `accept_cycle` (§2.2)."""
+            return _Waiter(
+                idx=idx,
+                is_frag1=is_frag1,
+                cflow_hint=cflow_hint,
+                want_refill=want_refill,
+                memory_type=memory_type,
+                is_load=True,
+                phys_addr=phys_addr,
+                size=size,
+                accept_cycle=accept_cycle,
+            )
+
+        # cl_check: const_func
+        def _make_store_waiter(
+            idx,
+            is_frag1,
+            want_refill,
+            memory_type,
+            phys_addr,
+            size,
+            data,
+            cbo_type,
+            accept_cycle,
+        ):
+            """Store-class MSHR waiter carrying `data` to merge (§2.2)."""
+            return _Waiter(
+                idx=idx,
+                is_frag1=is_frag1,
+                want_refill=want_refill,
+                memory_type=memory_type,
+                is_load=False,
+                phys_addr=phys_addr,
+                size=size,
+                data=data,
+                cbo_type=cbo_type,
+                accept_cycle=accept_cycle,
+            )
+
+        # cl_check: const_func
+        def _make_load_resp(idx, is_frag1, data, fault, cflow_hint):
+            """L1D load response echoing `cflow_hint` (§1.2 / §1.9)."""
+            return L1DPL2LoadResp(
+                idx=idx,
+                is_frag1=is_frag1,
+                data=data,
+                fault=fault,
+                cflow_hint=cflow_hint,
+            )
+
+        # cl_check: const_func
+        def _make_store_resp(idx, is_frag1, fault):
+            """L1D store completion for `idx` (§1.4 / §1.11)."""
+            return L1DPL2StoreResp(idx=idx, is_frag1=is_frag1, fault=fault)
+
+        # cl_check: const_func
+        def _make_ctrl_ack(tag):
+            """CacheCtrl command completion echoing `tag` (§1.8)."""
+            return CacheCtrlAck(tag=tag)
+
         # ---------------------------------------------------------------
         # State (spec §2; mutated ONLY in up_ff_commit, Layer 5)
         # ---------------------------------------------------------------
@@ -542,6 +711,20 @@ class PL2CacheCL(Component):
         s._state_wb_err_sticky = False
         s._state_cycle = 0
 
+        # Occupancy counters, maintained incrementally by up_ff_commit (the
+        # sole mutator).  They replace the per-request set/dict
+        # comprehensions the free-slot helpers used to build (R8) and give
+        # the writeback-priority arbitration its occupancy (spec §3.10).
+        s._state_mshr_occ = 0
+        s._state_wb_occ = 0
+        s._state_nc_occ = 0
+        s._state_tok_occ = 0
+        s._state_push_occ = 0
+        # Rotating allocation cursor over the response-token table: the next
+        # free slot is found by walking forward from here, so allocation is
+        # amortised O(1) instead of a 60-entry scan per token (R8).
+        s._state_tok_ptr = 0
+
         # ---------------------------------------------------------------
         # Layer-1 accept buffers (spec §2.6)
         # ---------------------------------------------------------------
@@ -551,46 +734,78 @@ class PL2CacheCL(Component):
         s._pending_mem_resp = None
 
         # ---------------------------------------------------------------
-        # next_* staging wires (each written by exactly ONE @update_once,
-        # consumed/committed by up_ff_commit).  Cross-block reads follow
+        # next_* staging (each array written by exactly ONE @update_once,
+        # consumed/committed by up_ff_commit).  Fixed arrays + explicit
+        # counts (R23/R24); at most one staging entry per accepted request,
+        # so the capacities above are hard bounds.  Cross-block reads follow
         # the chain intake -> fill -> memport -> push -> resp only.
         # ---------------------------------------------------------------
         # intake
-        s._next_mshr_new = []  # (slot, _MSHREntry)
-        s._next_mshr_coalesce = []  # (slot, _Waiter, push_bump)
-        s._next_merge = []  # (index, way, mask, value) store hit merges
-        s._next_arr_valid_clear = []  # (index, way) cbo INVAL/FLUSH
-        s._next_arr_dirty_clear = []  # (index, way) cbo CLEAN/FLUSH
-        s._next_plru_touch_intake = []  # (index, way)
-        s._next_push_upsert_intake = []  # (line_addr, line_data, cycle)
-        s._next_push_suppress = []  # (line_addr, cycle) P8
-        s._next_tok_new = []  # (slot, _RespToken)
-        s._next_nc_new = []  # (slot, _NcSlot)
-        s._next_wb_cbo = []  # (slot, _WbEntry) cbo CLEAN/FLUSH captures
+        s._next_mshr_new = _make_pending(s._cfg_intake_slots)
+        s._next_mshr_new_count = 0
+        s._next_mshr_coalesce = _make_pending(s._cfg_intake_slots)
+        s._next_mshr_coalesce_count = 0
+        s._next_merge = _make_pending(s._cfg_intake_slots)
+        s._next_merge_count = 0
+        s._next_arr_valid_clear = _make_pending(s._cfg_req_events)
+        s._next_arr_valid_clear_count = 0
+        s._next_arr_dirty_clear = _make_pending(s._cfg_req_events)
+        s._next_arr_dirty_clear_count = 0
+        s._next_plru_touch_intake = _make_pending(s._cfg_intake_slots)
+        s._next_plru_touch_intake_count = 0
+        s._next_push_upsert_intake = _make_pending(s._cfg_intake_slots)
+        s._next_push_upsert_intake_count = 0
+        s._next_push_new_intake = 0
+        s._next_push_suppress = _make_pending(s._cfg_req_events)
+        s._next_push_suppress_count = 0
+        s._next_tok_new = _make_pending(s._cfg_req_events)
+        s._next_tok_new_count = 0
+        s._next_nc_new = _make_pending(s._cfg_intake_slots)
+        s._next_nc_new_count = 0
+        s._next_wb_cbo = _make_pending(s._cfg_req_events)
+        s._next_wb_cbo_count = 0
         # fill
-        s._next_mshr_fillset = []  # (slot, fill_data, to_state, is_arrival)
-        s._next_mshr_fault = []  # slot (fill error, §3.9)
-        s._next_mshr_pushenq = []  # slot (push upserted at install, I3)
-        s._next_arr_install = []  # (index, way, tag, data, dirty)
-        s._next_wb_fill = []  # (slot, _WbEntry) dirty-eviction captures
-        s._next_wb_free = []  # slot (writeback retired by mem resp)
-        s._next_push_upsert_fill = []  # (line_addr, line_data, cycle)
-        s._next_nc_done = []  # (slot, resp_data, error)
+        s._next_mshr_fillset = None  # (slot, fill_data, to_state, is_arrival)
+        s._next_mshr_fault = -1  # slot (fill error, §3.9)
+        s._next_mshr_pushenq = _make_pending(s._cfg_mshr_pushenq_slots)
+        s._next_mshr_pushenq_count = 0
+        s._next_arr_install = None  # (index, way, tag, data, dirty)
+        s._next_wb_fill = None  # (slot, _WbEntry) dirty-eviction capture
+        s._next_wb_free = -1  # slot (writeback retired by mem resp)
+        s._next_push_upsert_fill = _make_pending(
+            s._cfg_push_upsert_fill_slots
+        )
+        s._next_push_upsert_fill_count = 0
+        s._next_push_new_fill = 0
+        s._next_nc_done = None  # (slot, resp_data, error)
         s._next_wb_err = False
         # memport
-        s._next_wb_issue = []  # (slot, mem_id)
-        s._next_mshr_issue = []  # (slot, mem_id)
-        s._next_nc_issue = []  # (slot, mem_id)
+        s._next_wb_issue = None  # (slot, mem_id)
+        s._next_mshr_issue = None  # (slot, mem_id)
+        s._next_nc_issue = None  # (slot, mem_id)
         s._next_mem_id_alloc = 0
         s._next_rr_ptr = 0
+        # memport per-line occupancy snapshots (one bounded pass per array,
+        # R8: no per-candidate allocation and no O(N^2) nested scan).
+        s._next_mp_mshr_line = _make_pending(s._cfg_num_mshrs)
+        s._next_mp_mshr_line_count = 0
+        s._next_mp_issued_line = _make_pending(s._cfg_num_mshrs)
+        s._next_mp_issued_line_count = 0
+        s._next_mp_wb_line = _make_pending(s._cfg_num_wb_entries)
+        s._next_mp_wb_line_count = 0
         # push
-        s._next_push_send = []  # slot (sent, freed)
+        s._next_push_send = -1  # slot (sent, freed)
         s._next_push_accept = None  # (line_addr, cycle) or None
         # resp
-        s._next_tok_free = []  # slot
-        s._next_waiter_issued = []  # (mshr_slot, waiter_index)
-        s._next_mshr_free = []  # slot
-        s._next_nc_free = []  # slot
+        s._next_tok_ptr = 0
+        s._next_tok_free = _make_pending(s._cfg_req_events)
+        s._next_tok_free_count = 0
+        s._next_waiter_issued = _make_pending(s._cfg_intake_slots)
+        s._next_waiter_issued_count = 0
+        s._next_mshr_free = _make_pending(s._cfg_num_mshrs)
+        s._next_mshr_free_count = 0
+        s._next_nc_free = _make_pending(s._cfg_num_nc_slots)
+        s._next_nc_free_count = 0
 
         # ---------------------------------------------------------------
         # Pure helpers (no state mutation, no interface calls)
@@ -654,50 +869,101 @@ class PL2CacheCL(Component):
                 s._cfg_block_offset_width + s._cfg_index_width
             )) | (index << s._cfg_block_offset_width)
 
-        def _mshr_same_line(line_addr):
-            out = []
-            for k in range(cfg_num_mshrs):
-                m = s._state_mshr[k]
-                if m.valid and m.line_addr == line_addr:
-                    out.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-            return out
-
-        def _wb_same_line(line_addr):
-            out = []
-            for k in range(cfg_num_wb_entries):
-                wbe = s._state_wb_buf[k]
-                if wbe.valid and wbe.line_addr == line_addr:
-                    out.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-            return out
-
         def _free_mshr_slot():
-            used = {slot for (slot, _e) in s._next_mshr_new}
-            for k in range(cfg_num_mshrs):
-                if not s._state_mshr[k].valid and k not in used:
+            """Free MSHR slot, or -1 when the table is full.
+
+            Occupancy is the maintained counter plus the slot array itself
+            (R8: no per-request set/dict construction, no growing state).
+            """
+            if (
+                s._state_mshr_occ + s._next_mshr_new_count
+                >= s._cfg_num_mshrs
+            ):
+                return -1
+            for k in range(s._cfg_num_mshrs):
+                if s._state_mshr[k].valid:
+                    continue
+                taken = False
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_mshr_new_count:
+                        break
+                    if s._next_mshr_new[i][0] == k:
+                        taken = True
+                        break
+                if not taken:
                     return k
             return -1
 
-        def _free_wb_slot(extra_used):
-            used = {slot for (slot, _e) in s._next_wb_cbo}
-            used |= {slot for (slot, _e) in s._next_wb_fill}
-            used |= set(extra_used)
-            for k in range(cfg_num_wb_entries):
-                if not s._state_wb_buf[k].valid and k not in used:
+        def _free_wb_slot():
+            """Free writeback-buffer slot (R8: no per-request set build)."""
+            staged = s._next_wb_cbo_count
+            if s._next_wb_fill is not None:
+                staged += 1
+            if s._state_wb_occ + staged >= s._cfg_num_wb_entries:
+                return -1
+            for k in range(s._cfg_num_wb_entries):
+                if s._state_wb_buf[k].valid:
+                    continue
+                taken = False
+                for i in range(s._cfg_req_events):
+                    if i >= s._next_wb_cbo_count:
+                        break
+                    if s._next_wb_cbo[i][0] == k:
+                        taken = True
+                        break
+                if s._next_wb_fill is not None and s._next_wb_fill[0] == k:
+                    taken = True
+                if not taken:
                     return k
             return -1
 
         def _free_nc_slot():
-            used = {slot for (slot, _e) in s._next_nc_new}
-            for k in range(cfg_num_nc_slots):
-                if not s._state_nc_slot[k].valid and k not in used:
+            """Free NC/IO slot (R8: no per-request set build)."""
+            if s._state_nc_occ + s._next_nc_new_count >= s._cfg_num_nc_slots:
+                return -1
+            for k in range(s._cfg_num_nc_slots):
+                if s._state_nc_slot[k].valid:
+                    continue
+                taken = False
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_nc_new_count:
+                        break
+                    if s._next_nc_new[i][0] == k:
+                        taken = True
+                        break
+                if not taken:
                     return k
             return -1
 
         def _free_tok_slot():
-            used = {slot for (slot, _t) in s._next_tok_new}
-            for k in range(s._cfg_resp_slots):
-                if not s._state_resp_tok[k].valid and k not in used:
-                    return k
+            """Free response-token slot, walked from the allocation cursor.
+
+            R8: the table has `cfg_resp_slots` entries and is sparsely
+            occupied, so starting at the maintained cursor and stopping at
+            the first unused, unstaged entry is O(1) amortised instead of a
+            full-table scan per accepted request.
+            """
+            if s._state_tok_occ + s._next_tok_new_count >= s._cfg_resp_slots:
+                return -1
+            for n in range(s._cfg_resp_slots):
+                k = s._next_tok_ptr + n
+                if k >= s._cfg_resp_slots:
+                    k -= s._cfg_resp_slots
+                if s._state_resp_tok[k].valid:
+                    continue
+                taken = False
+                for i in range(s._cfg_req_events):
+                    if i >= s._next_tok_new_count:
+                        break
+                    if s._next_tok_new[i][0] == k:
+                        taken = True
+                        break
+                if taken:
+                    continue
+                s._next_tok_ptr = k + 1
+                if s._next_tok_ptr >= s._cfg_resp_slots:
+                    s._next_tok_ptr = 0
+                return k
             return -1
 
         def _size_ok(paddr, size):
@@ -728,17 +994,13 @@ class PL2CacheCL(Component):
         s._merge_bytes = _merge_bytes
         s._is_zero_block = _is_zero_block
 
-        def _store_overlay(line_addr, line):
-            """Overlay every PENDING store-merge for `line_addr` on `line`.
+        def _store_waiter_overlay(line_addr, line):
+            """Overlay the unmerged STORE-class waiter bytes of `line_addr`.
 
-            R3 (2026-11-01, merges-win-at-response-time): committed/pending
-            merges — including ZERO — always win over in-flight fill data, so
-            waiter responses and refill-push content are computed from the
-            freshest merge state at response/send time.  Pending = STORE-class
-            MSHR waiters (committed entries + this tick's staged coalesces),
-            this tick's staged intake hit merges, and store requests still in
-            the intake slots.  Bounded scans over the fixed MSHR/waiter/staging
-            arrays (cl_check note, module header).
+            Bounded (R8): one comparison per MSHR slot — only entries of
+            `line_addr` reach the waiter walk, and each walk stops at that
+            entry's `num_waiters` (at most one STORE-class MSHR per line,
+            §3.2/I5) — plus this tick's staged coalesces.
             """
             for k in range(s._cfg_num_mshrs):
                 m = s._state_mshr[k]
@@ -755,16 +1017,39 @@ class PL2CacheCL(Component):
                     line = _merge_bytes(
                         line, _byte_off_of(w.phys_addr), w.size, w.data
                     )
-                for (ck, cw, _cb) in s._next_mshr_coalesce:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    if ck == k:
-                        line = _merge_bytes(
-                            line, _byte_off_of(cw.phys_addr), cw.size, cw.data
-                        )
+            for i in range(s._cfg_intake_slots):
+                if i >= s._next_mshr_coalesce_count:
+                    break
+                (ck, cw, _cb) = s._next_mshr_coalesce[i]
+                if s._state_mshr[ck].line_addr != line_addr:
+                    continue
+                line = _merge_bytes(
+                    line, _byte_off_of(cw.phys_addr), cw.size, cw.data
+                )
+            return line
+
+        def _store_overlay(line_addr, line):
+            """Overlay every PENDING store-merge for `line_addr` on `line`.
+
+            R3 (2026-11-01, merges-win-at-response-time): committed/pending
+            merges — including ZERO — always win over in-flight fill data, so
+            waiter responses and refill-push content are computed from the
+            freshest merge state at response/send time.  Pending = STORE-class
+            MSHR waiters (committed entries + this tick's staged coalesces),
+            this tick's staged intake hit merges, and store requests still in
+            the intake slots.  Walks only the occupied staging slots and the
+            touched ways (R8).
+            """
+            line = _store_waiter_overlay(line_addr, line)
             index = _index_of(line_addr)
-            for (mi, mw, mask, value) in s._next_merge:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+            for i in range(s._cfg_intake_slots):
+                if i >= s._next_merge_count:
+                    break
+                (mi, mw, mask, value) = s._next_merge[i]
                 if mi == index and _line_of_way(mi, mw) == line_addr:
                     line = (line & ~mask) | value
-            for req in s._pending_store_reqs:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+            for i in range(s._cfg_write_ports):
+                req = s._pending_store_reqs[i]
                 if req is None or req.memory_type != MemoryType.CACHEABLE.value:
                     continue
                 if req.cbo_type not in (
@@ -800,19 +1085,131 @@ class PL2CacheCL(Component):
             acc = s._next_push_accept
             if acc is not None and acc[0] == line_addr and gate_cycle < acc[1]:
                 return True
-            for (eline, ecyc) in s._next_push_suppress:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+            for i in range(s._cfg_req_events):
+                if i >= s._next_push_suppress_count:
+                    break
+                (eline, ecyc) = s._next_push_suppress[i]
                 if eline == line_addr and gate_cycle < ecyc:
                     return True
             return False
 
-        def _stage_push_upsert(target, line_addr, line_data):
-            target.append((line_addr, line_data, s._state_cycle))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+        def _push_committed_hit(line_addr):
+            """Committed push-queue slot already holding `line_addr`, else -1."""
+            for k in range(s._cfg_push_queue_depth):
+                e = s._state_push_q[k]
+                if e.valid and e.line_addr == line_addr:
+                    return k
+            return -1
+
+        def _push_staged_hit(line_addr):
+            """True when this tick already staged an upsert for `line_addr`."""
+            for i in range(s._cfg_intake_slots):
+                if i >= s._next_push_upsert_intake_count:
+                    break
+                if s._next_push_upsert_intake[i][0] == line_addr:
+                    return True
+            for i in range(s._cfg_push_upsert_fill_slots):
+                if i >= s._next_push_upsert_fill_count:
+                    break
+                if s._next_push_upsert_fill[i][0] == line_addr:
+                    return True
+            return False
+
+        def _push_upsert_ok(line_addr):
+            """R2 backpressure predicate (spec §3.6.3, ruling R2).
+
+            An upsert for `line_addr` may be staged when the line is already
+            queued (content update, no entry needed) or when the queue still
+            has a free entry.  False means the producer must stall and retry:
+            no path may drop a push.
+            """
+            if _push_committed_hit(line_addr) >= 0:
+                return True
+            if _push_staged_hit(line_addr):
+                return True
+            return (
+                s._state_push_occ
+                + s._next_push_new_intake
+                + s._next_push_new_fill
+            ) < s._cfg_push_queue_depth
+
+        # cl_check: const_func
+        def _make_refill_push(line_addr, line_data):
+            return PL2RefillPush(line_addr=line_addr, line_data=line_data)
+
+        def _push_suppressed_now(line_addr):
+            """P8: a cbo reaction staged this tick suppresses `line_addr`."""
+            for i in range(s._cfg_req_events):
+                if i >= s._next_push_suppress_count:
+                    break
+                if s._next_push_suppress[i][0] == line_addr:
+                    return True
+            return False
+
+        def _push_upsert_slot(line_addr):
+            """Queue slot an upsert for `line_addr` lands in (read-only).
+
+            Existing entry first (content update), else a free entry, else
+            -1.  Used only by up_ff_commit, which stages an upsert only after
+            `_push_upsert_ok` guaranteed a slot (R2).
+            """
+            for k in range(s._cfg_push_queue_depth):
+                e = s._state_push_q[k]
+                if e.valid and e.line_addr == line_addr:
+                    return k
+            for k in range(s._cfg_push_queue_depth):
+                if not s._state_push_q[k].valid:
+                    return k
+            return -1
+
+        def _stage_push_upsert_intake(line_addr, line_data):
+            """Stage an intake push upsert (upsert by line, §2.3)."""
+            if _push_committed_hit(line_addr) < 0 and not _push_staged_hit(
+                line_addr
+            ):
+                s._next_push_new_intake += 1
+            for i in range(s._cfg_intake_slots):
+                if i >= s._next_push_upsert_intake_count:
+                    break
+                if s._next_push_upsert_intake[i][0] == line_addr:
+                    s._next_push_upsert_intake[i] = (line_addr, line_data)
+                    return
+            i = s._next_push_upsert_intake_count
+            assert i < s._cfg_intake_slots, (
+                "PL2CacheCL: intake push upsert staging overflow"
+            )
+            s._next_push_upsert_intake[i] = (line_addr, line_data)
+            s._next_push_upsert_intake_count = i + 1
+
+        def _stage_push_upsert_fill(line_addr, line_data):
+            """Stage a fill-side push upsert (install or deferred retry)."""
+            if _push_committed_hit(line_addr) < 0 and not _push_staged_hit(
+                line_addr
+            ):
+                s._next_push_new_fill += 1
+            for i in range(s._cfg_push_upsert_fill_slots):
+                if i >= s._next_push_upsert_fill_count:
+                    break
+                if s._next_push_upsert_fill[i][0] == line_addr:
+                    s._next_push_upsert_fill[i] = (line_addr, line_data)
+                    return
+            i = s._next_push_upsert_fill_count
+            assert i < s._cfg_push_upsert_fill_slots, (
+                "PL2CacheCL: fill push upsert staging overflow"
+            )
+            s._next_push_upsert_fill[i] = (line_addr, line_data)
+            s._next_push_upsert_fill_count = i + 1
 
         def _stage_token(tok):
             slot = _free_tok_slot()
             assert slot >= 0, "PL2CacheCL: response token table overflow"
             tok.valid = True
-            s._next_tok_new.append((slot, tok))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+            i = s._next_tok_new_count
+            assert i < s._cfg_req_events, (
+                "PL2CacheCL: response token staging overflow"
+            )
+            s._next_tok_new[i] = (slot, tok)
+            s._next_tok_new_count = i + 1
             return slot
 
         # ---------------------------------------------------------------
@@ -829,8 +1226,8 @@ class PL2CacheCL(Component):
             )
 
         def _load_req_rdy():
-            for x in s._pending_load_reqs:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                if x is None:
+            for i in range(s._cfg_read_ports):
+                if s._pending_load_reqs[i] is None:
                     return True
             return False
 
@@ -844,7 +1241,10 @@ class PL2CacheCL(Component):
             )
 
         def _store_req_rdy():
-            return any(x is None for x in s._pending_store_reqs)
+            for i in range(s._cfg_write_ports):
+                if s._pending_store_reqs[i] is None:
+                    return True
+            return False
 
         def _ctrl_cmd_recv(cmd: CacheCtrlCmd):
             assert cmd.op in (
@@ -898,8 +1298,10 @@ class PL2CacheCL(Component):
 
         def _staged_waiters(slot):
             n = 0
-            for (k, _w, _b) in s._next_mshr_coalesce:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                if k == slot:
+            for i in range(s._cfg_intake_slots):
+                if i >= s._next_mshr_coalesce_count:
+                    break
+                if s._next_mshr_coalesce[i][0] == slot:
                     n += 1
             return n
 
@@ -918,11 +1320,19 @@ class PL2CacheCL(Component):
                 ):
                     if m.num_waiters + _staged_waiters(k) >= s._cfg_max_waiters:
                         return False  # waiter overflow: backpressure
-                    s._next_mshr_coalesce.append(  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                        (k, waiter, waiter.want_refill and not m.push_needed)
+                    i = s._next_mshr_coalesce_count
+                    assert i < s._cfg_intake_slots, (
+                        "PL2CacheCL: MSHR coalesce staging overflow"
                     )
+                    s._next_mshr_coalesce[i] = (
+                        k, waiter, waiter.want_refill and not m.push_needed
+                    )
+                    s._next_mshr_coalesce_count = i + 1
                     return True
-            for (k, e) in s._next_mshr_new:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+            for i in range(s._cfg_intake_slots):
+                if i >= s._next_mshr_new_count:
+                    break
+                (k, e) = s._next_mshr_new[i]
                 if e.line_addr == line_addr and e.access_class == access_class:
                     if e.num_waiters >= s._cfg_max_waiters:
                         return False
@@ -975,7 +1385,12 @@ class PL2CacheCL(Component):
                 entry.fill_data = 0
                 entry.state = ST_FILL_DONE
                 entry.fill_done_cycle = s._state_cycle
-            s._next_mshr_new.append((slot, entry))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+            i = s._next_mshr_new_count
+            assert i < s._cfg_intake_slots, (
+                "PL2CacheCL: MSHR allocation staging overflow"
+            )
+            s._next_mshr_new[i] = (slot, entry)
+            s._next_mshr_new_count = i + 1
             return True
 
         # ---------------------------------------------------------------
@@ -1006,7 +1421,10 @@ class PL2CacheCL(Component):
             if way >= 0:
                 merged = s._state_data[index][way]
                 dirty_now = s._state_dirty[index][way]
-                for (mi, mw, mmask, mval) in s._next_merge:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_merge_count:
+                        break
+                    (mi, mw, mmask, mval) = s._next_merge[i]
                     if mi == index and mw == way:
                         merged = (merged & ~mmask) | mval
                         dirty_now = True
@@ -1014,29 +1432,43 @@ class PL2CacheCL(Component):
             need_wb = dirty_now and (is_clean or is_flush)
             wb_slot = -1
             if need_wb:
-                wb_slot = _free_wb_slot(())
+                wb_slot = _free_wb_slot()
                 if wb_slot < 0:
                     return False  # writeback buffer full: retry next cycle
 
             # P8: INVAL/FLUSH suppress queued refill pushes for the line.
             if is_inval or is_flush:
-                s._next_push_suppress.append((line_addr, s._state_cycle))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                if way >= 0:
-                    s._next_arr_valid_clear.append((index, way))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-            if need_wb:
-                s._next_wb_cbo.append(  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                    (
-                        wb_slot,
-                        _WbEntry(
-                            valid=True,
-                            line_addr=line_addr,
-                            line_data=merged,
-                            mem_id=0,
-                            issued=False,
-                        ),
-                    )
+                i = s._next_push_suppress_count
+                assert i < s._cfg_req_events, (
+                    "PL2CacheCL: push suppress staging overflow"
                 )
-                s._next_arr_dirty_clear.append((index, way))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                s._next_push_suppress[i] = (line_addr, s._state_cycle)
+                s._next_push_suppress_count = i + 1
+                if way >= 0:
+                    j = s._next_arr_valid_clear_count
+                    assert j < s._cfg_req_events, (
+                        "PL2CacheCL: valid-clear staging overflow"
+                    )
+                    s._next_arr_valid_clear[j] = (index, way)
+                    s._next_arr_valid_clear_count = j + 1
+            if need_wb:
+                i = s._next_wb_cbo_count
+                assert i < s._cfg_req_events, (
+                    "PL2CacheCL: cbo writeback staging overflow"
+                )
+                s._next_wb_cbo[i] = (
+                    wb_slot,
+                    _make_wb_capture(
+                        line_addr=line_addr, line_data=merged
+                    ),
+                )
+                s._next_wb_cbo_count = i + 1
+                j = s._next_arr_dirty_clear_count
+                assert j < s._cfg_req_events, (
+                    "PL2CacheCL: dirty-clear staging overflow"
+                )
+                s._next_arr_dirty_clear[j] = (index, way)
+                s._next_arr_dirty_clear_count = j + 1
                 tok.gate_wb = wb_slot
             _stage_token(tok)
             return True
@@ -1047,17 +1479,19 @@ class PL2CacheCL(Component):
 
         @update_once
         def up_once_intake():
-            s._next_mshr_new = []
-            s._next_mshr_coalesce = []
-            s._next_merge = []
-            s._next_arr_valid_clear = []
-            s._next_arr_dirty_clear = []
-            s._next_plru_touch_intake = []
-            s._next_push_upsert_intake = []
-            s._next_push_suppress = []
-            s._next_tok_new = []
-            s._next_nc_new = []
-            s._next_wb_cbo = []
+            s._next_mshr_new_count = 0
+            s._next_mshr_coalesce_count = 0
+            s._next_merge_count = 0
+            s._next_arr_valid_clear_count = 0
+            s._next_arr_dirty_clear_count = 0
+            s._next_plru_touch_intake_count = 0
+            s._next_push_upsert_intake_count = 0
+            s._next_push_new_intake = 0
+            s._next_push_suppress_count = 0
+            s._next_tok_new_count = 0
+            s._next_tok_ptr = s._state_tok_ptr
+            s._next_nc_new_count = 0
+            s._next_wb_cbo_count = 0
 
             # ---- store-channel requests (single slot) ------------------
             for i in range(s._cfg_write_ports):
@@ -1096,8 +1530,7 @@ class PL2CacheCL(Component):
                     if req.memory_type != MemoryType.CACHEABLE.value:
                         # maintenance on NC/IO is a no-op (§1.3/§3.7)
                         _stage_token(
-                            _RespToken(
-                                kind=TOK_STORE,
+                            _make_store_tok(
                                 idx=req.idx,
                                 is_frag1=req.is_frag1,
                                 ready_cycle=s._state_cycle,
@@ -1105,8 +1538,7 @@ class PL2CacheCL(Component):
                         )
                         s._pending_store_reqs[i] = None
                         continue
-                    tok = _RespToken(
-                        kind=TOK_STORE,
+                    tok = _make_store_tok(
                         idx=req.idx,
                         is_frag1=req.is_frag1,
                         ready_cycle=s._state_cycle,
@@ -1123,22 +1555,21 @@ class PL2CacheCL(Component):
                     slot = _free_nc_slot()
                     if slot < 0:
                         continue  # backpressure: retry
-                    s._next_nc_new.append(  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                        (
-                            slot,
-                            _NcSlot(
-                                valid=True,
-                                idx=req.idx,
-                                is_frag1=req.is_frag1,
-                                cflow_hint=0,
-                                is_load=False,
-                                phys_addr=paddr,
-                                size=size,
-                                data=data,
-                                memory_type=req.memory_type,
-                            ),
-                        )
+                    j = s._next_nc_new_count
+                    s._next_nc_new[j] = (
+                        slot,
+                        _make_nc_slot_occupied(
+                            idx=req.idx,
+                            is_frag1=req.is_frag1,
+                            cflow_hint=0,
+                            is_load=False,
+                            phys_addr=paddr,
+                            size=size,
+                            data=data,
+                            memory_type=req.memory_type,
+                        ),
                     )
+                    s._next_nc_new_count = j + 1
                     s._pending_store_reqs[i] = None
                     continue
 
@@ -1148,12 +1579,30 @@ class PL2CacheCL(Component):
                 off = _byte_off_of(paddr)
                 way = _lookup(line_addr)
                 if way >= 0:
+                    # R2: a want_refill hit needs a push-queue entry; while
+                    # the queue is full the request keeps its accept slot
+                    # and retries (spec §3.6.3 — pushes are never dropped).
+                    merged = 0
+                    if req.want_refill:
+                        merged = _merge_bytes(
+                            s._state_data[index][way], off, size, data
+                        )
+                        if not _push_upsert_ok(line_addr):
+                            continue
                     mask = _byte_mask(size) << (off * 8)
                     value = (data & _byte_mask(size)) << (off * 8)
-                    s._next_merge.append((index, way, mask, value))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                    s._next_plru_touch_intake.append((index, way))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                    tok = _RespToken(
-                        kind=TOK_STORE,
+                    s._next_merge[s._next_merge_count] = (
+                        index,
+                        way,
+                        mask,
+                        value,
+                    )
+                    s._next_merge_count += 1
+                    s._next_plru_touch_intake[
+                        s._next_plru_touch_intake_count
+                    ] = (index, way)
+                    s._next_plru_touch_intake_count += 1
+                    tok = _make_store_tok(
                         idx=req.idx,
                         is_frag1=req.is_frag1,
                         ready_cycle=s._state_cycle + s._cfg_l2_hit_lat,
@@ -1161,12 +1610,7 @@ class PL2CacheCL(Component):
                     if req.want_refill:
                         # post-merge refresh push (I3): content includes
                         # this store's bytes; gate the response on accept.
-                        merged = _merge_bytes(
-                            s._state_data[index][way], off, size, data
-                        )
-                        _stage_push_upsert(
-                            s._next_push_upsert_intake, line_addr, merged
-                        )
+                        _stage_push_upsert_intake(line_addr, merged)
                         tok.gate_line = line_addr
                         tok.gate_cycle = s._state_cycle
                     _stage_token(tok)
@@ -1174,13 +1618,11 @@ class PL2CacheCL(Component):
                     continue
 
                 # miss: allocate-and-merge (P3) via STORE-class MSHR (§3.2)
-                waiter = _Waiter(
+                waiter = _make_store_waiter(
                     idx=req.idx,
                     is_frag1=req.is_frag1,
-                    cflow_hint=0,
                     want_refill=req.want_refill,
                     memory_type=req.memory_type,
-                    is_load=False,
                     phys_addr=paddr,
                     size=size,
                     data=data,
@@ -1213,22 +1655,21 @@ class PL2CacheCL(Component):
                     slot = _free_nc_slot()
                     if slot < 0:
                         continue
-                    s._next_nc_new.append(  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                        (
-                            slot,
-                            _NcSlot(
-                                valid=True,
-                                idx=req.idx,
-                                is_frag1=req.is_frag1,
-                                cflow_hint=req.cflow_hint,
-                                is_load=True,
-                                phys_addr=paddr,
-                                size=req.size,
-                                data=0,
-                                memory_type=req.memory_type,
-                            ),
-                        )
+                    j = s._next_nc_new_count
+                    s._next_nc_new[j] = (
+                        slot,
+                        _make_nc_slot_occupied(
+                            idx=req.idx,
+                            is_frag1=req.is_frag1,
+                            cflow_hint=req.cflow_hint,
+                            is_load=True,
+                            phys_addr=paddr,
+                            size=req.size,
+                            data=0,
+                            memory_type=req.memory_type,
+                        ),
                     )
+                    s._next_nc_new_count = j + 1
                     s._pending_load_reqs[i] = None
                     continue
 
@@ -1237,12 +1678,15 @@ class PL2CacheCL(Component):
                 off = _byte_off_of(paddr)
                 way = _lookup(line_addr)
                 if way >= 0:
+                    # R2: the refresh push needs a queue entry; while the
+                    # queue is full the request retries (spec §3.6.3).
+                    if req.want_refill and not _push_upsert_ok(line_addr):
+                        continue
                     data = _extract_bytes(
                         s._state_data[index][way], off, req.size
                     )
                     _stage_token(
-                        _RespToken(
-                            kind=TOK_LOAD,
+                        _make_load_tok(
                             idx=req.idx,
                             is_frag1=req.is_frag1,
                             cflow_hint=req.cflow_hint,
@@ -1250,24 +1694,24 @@ class PL2CacheCL(Component):
                             ready_cycle=s._state_cycle + s._cfg_l2_hit_lat,
                         )
                     )
-                    s._next_plru_touch_intake.append((index, way))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                    s._next_plru_touch_intake[
+                        s._next_plru_touch_intake_count
+                    ] = (index, way)
+                    s._next_plru_touch_intake_count += 1
                     if req.want_refill:
                         # L1D missed but PL2 hit: refresh push, ungated (§3.1)
-                        _stage_push_upsert(
-                            s._next_push_upsert_intake,
-                            line_addr,
-                            s._state_data[index][way],
+                        _stage_push_upsert_intake(
+                            line_addr, s._state_data[index][way]
                         )
                     s._pending_load_reqs[i] = None
                     continue
 
-                waiter = _Waiter(
+                waiter = _make_load_waiter(
                     idx=req.idx,
                     is_frag1=req.is_frag1,
                     cflow_hint=req.cflow_hint,
                     want_refill=req.want_refill,
                     memory_type=req.memory_type,
-                    is_load=True,
                     phys_addr=paddr,
                     size=req.size,
                     accept_cycle=s._state_cycle,
@@ -1278,10 +1722,8 @@ class PL2CacheCL(Component):
             # ---- control-plane commands (§1.8 / §3.7 dual trigger) -----
             cmd = s._pending_ctrl_cmd
             if cmd is not None:
-                tok = _RespToken(
-                    kind=TOK_ACK,
-                    data=cmd.tag,
-                    ready_cycle=s._state_cycle,
+                tok = _make_ack_tok(
+                    tag=cmd.tag, ready_cycle=s._state_cycle
                 )
                 if _maint_react(cmd.op, cmd.line_addr, tok):
                     s._pending_ctrl_cmd = None
@@ -1303,7 +1745,7 @@ class PL2CacheCL(Component):
                 fill_data = 0 if error else resp.data
                 if error:
                     # §3.9: fault all waiters, skip install, no push.
-                    s._next_mshr_fault.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                    s._next_mshr_fault = k
                     return False
 
             # Victim selection + install decision (§3.3 steps 3-4).
@@ -1322,13 +1764,24 @@ class PL2CacheCL(Component):
             # Judgment call 7: defer if a same-tick staged merge/clear
             # targets the victim way (§4.4(5): nothing may be lost).
             conflict = False
-            for (mi, mw, _mask, _val) in s._next_merge:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+            for i in range(s._cfg_intake_slots):
+                if i >= s._next_merge_count:
+                    break
+                (mi, mw, _mask, _val) = s._next_merge[i]
                 if mi == index and mw == victim:
                     conflict = True
-            for lst in (s._next_arr_valid_clear, s._next_arr_dirty_clear):  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                for (mi, mw) in lst:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    if mi == index and mw == victim:
-                        conflict = True
+            for i in range(s._cfg_req_events):
+                if i >= s._next_arr_valid_clear_count:
+                    break
+                (mi, mw) = s._next_arr_valid_clear[i]
+                if mi == index and mw == victim:
+                    conflict = True
+            for i in range(s._cfg_req_events):
+                if i >= s._next_arr_dirty_clear_count:
+                    break
+                (mi, mw) = s._next_arr_dirty_clear[i]
+                if mi == index and mw == victim:
+                    conflict = True
             victim_dirty = (
                 existing < 0
                 and s._state_valid[index][victim]
@@ -1336,27 +1789,22 @@ class PL2CacheCL(Component):
             )
             wb_slot = -1
             if victim_dirty:
-                wb_slot = _free_wb_slot(())
+                wb_slot = _free_wb_slot()
             if conflict or (victim_dirty and wb_slot < 0):
                 # Hold in FILL_DONE (fill_data latched), retry next tick.
-                s._next_mshr_fillset.append(  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                    (k, fill_data, ST_FILL_DONE, is_arrival)
+                s._next_mshr_fillset = (
+                    k, fill_data, ST_FILL_DONE, is_arrival
                 )
                 return False
 
             # Capture dirty victim BEFORE the install overwrites the way (I6).
             if victim_dirty:
-                s._next_wb_fill.append(  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                    (
-                        wb_slot,
-                        _WbEntry(
-                            valid=True,
-                            line_addr=_line_of_way(index, victim),
-                            line_data=s._state_data[index][victim],
-                            mem_id=0,
-                            issued=False,
-                        ),
-                    )
+                s._next_wb_fill = (
+                    wb_slot,
+                    _make_wb_capture(
+                        _line_of_way(index, victim),
+                        s._state_data[index][victim],
+                    ),
                 )
 
             # Install + merge all STORE-class waiters in arrival order (I3):
@@ -1372,7 +1820,10 @@ class PL2CacheCL(Component):
                     merged = _merge_bytes(
                         merged, _byte_off_of(w.phys_addr), w.size, w.data
                     )
-                for (ck, cw, _cb) in s._next_mshr_coalesce:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_mshr_coalesce_count:
+                        break
+                    (ck, cw, _cb) = s._next_mshr_coalesce[i]
                     if ck == k and not cw.is_load:
                         merged = _merge_bytes(
                             merged,
@@ -1383,25 +1834,30 @@ class PL2CacheCL(Component):
             install_dirty = m.access_class == CLS_STORE
             if existing >= 0:
                 install_dirty = install_dirty or s._state_dirty[index][victim]
-            s._next_arr_install.append(  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                (index, victim, m.tag, merged, install_dirty)
-            )
+            s._next_arr_install = (index, victim, m.tag, merged, install_dirty)
             if m.push_needed:
-                _stage_push_upsert(s._next_push_upsert_fill, m.line_addr, merged)
-                s._next_mshr_pushenq.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-            s._next_mshr_fillset.append((k, fill_data, ST_PUSH_PENDING, is_arrival))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                # R2: the upsert is emitted only when the queue can hold it;
+                # otherwise the MSHR stays in PUSH_PENDING and the retry
+                # loop below enqueues it once a slot frees (never dropped).
+                if _push_upsert_ok(m.line_addr):
+                    _stage_push_upsert_fill(m.line_addr, merged)
+                    j = s._next_mshr_pushenq_count
+                    s._next_mshr_pushenq[j] = k
+                    s._next_mshr_pushenq_count = j + 1
+            s._next_mshr_fillset = (k, fill_data, ST_PUSH_PENDING, is_arrival)
             return True
 
         @update_once
         def up_once_fill():
-            s._next_mshr_fillset = []
-            s._next_mshr_fault = []
-            s._next_mshr_pushenq = []
-            s._next_arr_install = []
-            s._next_wb_fill = []
-            s._next_wb_free = []
-            s._next_push_upsert_fill = []
-            s._next_nc_done = []
+            s._next_mshr_fillset = None
+            s._next_mshr_fault = -1
+            s._next_mshr_pushenq_count = 0
+            s._next_arr_install = None
+            s._next_wb_fill = None
+            s._next_wb_free = -1
+            s._next_push_upsert_fill_count = 0
+            s._next_push_new_fill = 0
+            s._next_nc_done = None
             s._next_wb_err = False
 
             did_install = False
@@ -1428,15 +1884,15 @@ class PL2CacheCL(Component):
                             if resp.error:
                                 # §3.9: sticky debug flag, flow continues.
                                 s._next_wb_err = True
-                            s._next_wb_free.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                            s._next_wb_free = k
                             break
                 if not matched:
                     for k in range(s._cfg_num_nc_slots):
                         nc = s._state_nc_slot[k]
                         if nc.valid and nc.issued and nc.mem_id == resp.id:
                             matched = True
-                            s._next_nc_done.append(  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                                (k, resp.data, bool(resp.error))
+                            s._next_nc_done = (
+                                k, resp.data, bool(resp.error)
                             )
                             break
                 assert matched, (
@@ -1453,70 +1909,157 @@ class PL2CacheCL(Component):
                         _resolve_fill(k, m, None)
                         break
 
+            # ---- R2: deferred push upserts (queue was full at install) --
+            # The producer MSHR already sits in PUSH_PENDING; it is re-queued
+            # here as soon as the push queue has a free entry (spec §3.6.3:
+            # pushes are never dropped).  Committed state is read, so the
+            # entry installed this tick is not staged twice.
+            for k in range(s._cfg_num_mshrs):
+                m = s._state_mshr[k]
+                if (
+                    not m.valid
+                    or m.state != ST_PUSH_PENDING
+                    or not m.push_needed
+                    or m.push_done
+                    or m.push_enq_cycle != _PUSH_ENQ_NONE
+                ):
+                    continue
+                if not _push_upsert_ok(m.line_addr):
+                    continue
+                _stage_push_upsert_fill(
+                    m.line_addr, _fresh_line(m.line_addr, m.fill_data)
+                )
+                j = s._next_mshr_pushenq_count
+                s._next_mshr_pushenq[j] = k
+                s._next_mshr_pushenq_count = j + 1
+
         # ---------------------------------------------------------------
         # Layer 4a: up_once_memport — arbitration (spec §3.10)
         # ---------------------------------------------------------------
 
         @update_once
         def up_once_memport():
-            s._next_wb_issue = []
-            s._next_mshr_issue = []
-            s._next_nc_issue = []
+            s._next_wb_issue = None
+            s._next_mshr_issue = None
+            s._next_nc_issue = None
             s._next_mem_id_alloc = s._state_mem_id_alloc
             s._next_rr_ptr = s._state_rr_ptr
+            s._next_mp_mshr_line_count = 0
+            s._next_mp_issued_line_count = 0
+            s._next_mp_wb_line_count = 0
 
-            # Candidate scans (bounded, small N).
-            wb_cands = []
-            for k in range(s._cfg_num_wb_entries):
-                wbe = s._state_wb_buf[k]
-                if not wbe.valid or wbe.issued:
-                    continue
-                # I6: a WB for L is not issued after a FILL for L was issued.
-                if any(
-                    s._state_mshr[j].valid
-                    and s._state_mshr[j].line_addr == wbe.line_addr
-                    and s._state_mshr[j].state == ST_MEM_ISSUED
-                    for j in range(s._cfg_num_mshrs)
-                ):
-                    continue
-                wb_cands.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+            # ---- one bounded pass per array: per-line occupancy -------
+            # R8: the per-line predicates below (I5 same-line MSHR, I6
+            # writeback/fill ordering) read these compact snapshots instead
+            # of rescanning the whole table for every candidate.  An empty
+            # array costs nothing (occupancy is a maintained counter), so
+            # an idle cycle walks neither table.
+            has_alloc = False
+            if s._state_mshr_occ > 0:
+                want_issued = s._state_wb_occ > 0
+                for k in range(s._cfg_num_mshrs):
+                    m = s._state_mshr[k]
+                    if not m.valid:
+                        continue
+                    s._next_mp_mshr_line[s._next_mp_mshr_line_count] = (
+                        m.line_addr
+                    )
+                    s._next_mp_mshr_line_count += 1
+                    if m.state == ST_MEM_ISSUED:
+                        # Only the writeback I6 predicate reads this list.
+                        if want_issued:
+                            s._next_mp_issued_line[
+                                s._next_mp_issued_line_count
+                            ] = m.line_addr
+                            s._next_mp_issued_line_count += 1
+                    elif m.state == ST_ALLOCATED:
+                        has_alloc = True
+            # The writeback-line snapshot is only read by the FILL I6 check,
+            # so it is skipped when no fill can be issued.
+            if s._state_wb_occ > 0 and has_alloc:
+                for k in range(s._cfg_num_wb_entries):
+                    wbe = s._state_wb_buf[k]
+                    if wbe.valid:
+                        s._next_mp_wb_line[s._next_mp_wb_line_count] = (
+                            wbe.line_addr
+                        )
+                        s._next_mp_wb_line_count += 1
 
-            fill_cands = []
-            for k in range(s._cfg_num_mshrs):
-                m = s._state_mshr[k]
-                if not m.valid or m.state != ST_ALLOCATED:
-                    continue
-                # I5: one outstanding transaction per line; a second MSHR
-                # for a tracked line waits for the predecessor to retire.
-                if len(_mshr_same_line(m.line_addr)) > 1:
-                    continue
-                # I6: writeback-before-refill per line.
-                if _wb_same_line(m.line_addr):
-                    continue
-                fill_cands.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+            # ---- candidates (single pass each, first slot in index order)
+            wb_first = -1
+            if s._state_wb_occ > 0:
+                for k in range(s._cfg_num_wb_entries):
+                    wbe = s._state_wb_buf[k]
+                    if not wbe.valid or wbe.issued or wb_first >= 0:
+                        continue
+                    # I6: a WB for L is not issued after a FILL for L was
+                    # issued.
+                    busy = False
+                    for i in range(s._cfg_num_mshrs):
+                        if i >= s._next_mp_issued_line_count:
+                            break
+                        if s._next_mp_issued_line[i] == wbe.line_addr:
+                            busy = True
+                            break
+                    if busy:
+                        continue
+                    wb_first = k
 
-            nc_cands = []
-            for k in range(s._cfg_num_nc_slots):
-                nc = s._state_nc_slot[k]
-                if nc.valid and not nc.issued:
-                    nc_cands.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+            fill_first = -1
+            if s._state_mshr_occ > 0:
+                for k in range(s._cfg_num_mshrs):
+                    m = s._state_mshr[k]
+                    if (
+                        not m.valid
+                        or m.state != ST_ALLOCATED
+                        or fill_first >= 0
+                    ):
+                        continue
+                    # I5: one outstanding transaction per line; a second
+                    # MSHR for a tracked line waits for the predecessor to
+                    # retire.  Stop at the second match — only uniqueness
+                    # matters.
+                    same = 0
+                    for i in range(s._cfg_num_mshrs):
+                        if i >= s._next_mp_mshr_line_count:
+                            break
+                        if s._next_mp_mshr_line[i] == m.line_addr:
+                            same += 1
+                            if same > 1:
+                                break
+                    if same > 1:
+                        continue
+                    # I6: writeback-before-refill per line.
+                    blocked = False
+                    for i in range(s._cfg_num_wb_entries):
+                        if i >= s._next_mp_wb_line_count:
+                            break
+                        if s._next_mp_wb_line[i] == m.line_addr:
+                            blocked = True
+                            break
+                    if blocked:
+                        continue
+                    fill_first = k
 
-            wb_occ = sum(
-                1 for k in range(s._cfg_num_wb_entries) if s._state_wb_buf[k].valid
-            )
+            nc_first = -1
+            if s._state_nc_occ > 0:
+                for k in range(s._cfg_num_nc_slots):
+                    nc = s._state_nc_slot[k]
+                    if nc.valid and not nc.issued and nc_first < 0:
+                        nc_first = k
 
             # Class choice: WB credit priority, else round-robin (§3.10).
             chosen = -1  # 0=WB 1=FILL 2=NCIO
-            if wb_cands and wb_occ >= s._cfg_wb_prio_threshold:
+            if wb_first >= 0 and s._state_wb_occ >= s._cfg_wb_prio_threshold:
                 chosen = 0
             else:
                 for step in range(3):
                     cls = (s._state_rr_ptr + step) % 3
-                    if cls == 0 and wb_cands:
+                    if cls == 0 and wb_first >= 0:
                         chosen = 0
-                    elif cls == 1 and fill_cands:
+                    elif cls == 1 and fill_first >= 0:
                         chosen = 1
-                    elif cls == 2 and nc_cands:
+                    elif cls == 2 and nc_first >= 0:
                         chosen = 2
                     if chosen >= 0:
                         break
@@ -1532,9 +2075,9 @@ class PL2CacheCL(Component):
             s._next_rr_ptr = (chosen + 1) % 3
 
             if chosen == 0:
-                wbe = s._state_wb_buf[wb_cands[0]]
+                wbe = s._state_wb_buf[wb_first]
                 s.pl2_mem_req(
-                    PL2MemReq(
+                    _make_mem_req(
                         paddr=wbe.line_addr,
                         size=s._cfg_cache_line_width,
                         is_write=True,
@@ -1543,11 +2086,11 @@ class PL2CacheCL(Component):
                         memory_type=MemoryType.CACHEABLE.value,
                     )
                 )
-                s._next_wb_issue.append((wb_cands[0], mem_id))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                s._next_wb_issue = (wb_first, mem_id)
             elif chosen == 1:
-                m = s._state_mshr[fill_cands[0]]
+                m = s._state_mshr[fill_first]
                 s.pl2_mem_req(
-                    PL2MemReq(
+                    _make_mem_req(
                         paddr=m.line_addr,
                         size=s._cfg_cache_line_width,
                         is_write=False,
@@ -1556,11 +2099,11 @@ class PL2CacheCL(Component):
                         memory_type=MemoryType.CACHEABLE.value,
                     )
                 )
-                s._next_mshr_issue.append((fill_cands[0], mem_id))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                s._next_mshr_issue = (fill_first, mem_id)
             else:
-                nc = s._state_nc_slot[nc_cands[0]]
+                nc = s._state_nc_slot[nc_first]
                 s.pl2_mem_req(
-                    PL2MemReq(
+                    _make_mem_req(
                         paddr=nc.phys_addr,
                         size=nc.size,
                         is_write=not nc.is_load,
@@ -1569,7 +2112,7 @@ class PL2CacheCL(Component):
                         memory_type=nc.memory_type,
                     )
                 )
-                s._next_nc_issue.append((nc_cands[0], mem_id))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                s._next_nc_issue = (nc_first, mem_id)
 
         # ---------------------------------------------------------------
         # Layer 4b: up_once_push — refill-push send (spec §3.6)
@@ -1577,19 +2120,20 @@ class PL2CacheCL(Component):
 
         @update_once
         def up_once_push():
-            s._next_push_send = []
+            s._next_push_send = -1
             s._next_push_accept = None
-
-            # Suppressed-this-tick entries must not be sent (P8).
-            suppress_lines = set()
-            for (eline, _ecyc) in s._next_push_suppress:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                suppress_lines.add(eline)
 
             best = -1
             best_cycle = 0
             for k in range(s._cfg_push_queue_depth):
                 e = s._state_push_q[k]
-                if not e.valid or e.suppress or e.line_addr in suppress_lines:
+                # P8: a suppressed entry (latched, or staged this tick) is
+                # never sent; up_ff_commit drops it.
+                if (
+                    not e.valid
+                    or e.suppress
+                    or _push_suppressed_now(e.line_addr)
+                ):
                     continue
                 if best < 0 or e.enq_cycle < best_cycle:
                     best = k
@@ -1602,17 +2146,27 @@ class PL2CacheCL(Component):
             # R3 (2026-11-01): the pushed content reflects the store-merge
             # state at SEND time (merges, incl. ZERO, win over fill data).
             s.pl2_refill_push(
-                PL2RefillPush(
+                _make_refill_push(
                     line_addr=e.line_addr,
                     line_data=_fresh_line(e.line_addr, e.line_data),
                 )
             )
-            s._next_push_send.append(best)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+            s._next_push_send = best
             s._next_push_accept = (e.line_addr, s._state_cycle)
 
         # ---------------------------------------------------------------
         # Layer 4c: up_once_resp — response emission (spec §3.4/§4.2)
         # ---------------------------------------------------------------
+
+        def _waiter_issued_now(k, wi):
+            """The (MSHR slot, waiter) pair was answered earlier this tick."""
+            for i in range(s._cfg_intake_slots):
+                if i >= s._next_waiter_issued_count:
+                    break
+                (sk, swi) = s._next_waiter_issued[i]
+                if sk == k and swi == wi:
+                    return True
+            return False
 
         def _tok_ready(t):
             if s._state_cycle < t.ready_cycle:
@@ -1620,10 +2174,10 @@ class PL2CacheCL(Component):
             if t.gate_wb >= 0:
                 if t.gate_ok:
                     return True
-                for (slot, _mid) in s._next_wb_issue:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    if slot == t.gate_wb:
-                        return True
-                return False
+                issue = s._next_wb_issue
+                # Same-tick writeback issue satisfies the gate (a single
+                # issue per tick, so no scan is needed).
+                return issue is not None and issue[0] == t.gate_wb
             if t.gate_line >= 0:
                 return t.gate_ok or _push_event_match(
                     t.gate_line, t.gate_cycle
@@ -1632,10 +2186,10 @@ class PL2CacheCL(Component):
 
         @update_once
         def up_once_resp():
-            s._next_tok_free = []
-            s._next_waiter_issued = []
-            s._next_mshr_free = []
-            s._next_nc_free = []
+            s._next_tok_free_count = 0
+            s._next_waiter_issued_count = 0
+            s._next_mshr_free_count = 0
+            s._next_nc_free_count = 0
 
             load_budget = s._cfg_read_ports
             store_budget = s._cfg_write_ports
@@ -1649,13 +2203,13 @@ class PL2CacheCL(Component):
                 if t.kind == TOK_ACK:
                     if ack_budget == 0 or not s.cache_ctrl_ack.rdy():
                         continue
-                    s.cache_ctrl_ack(CacheCtrlAck(tag=t.data))
+                    s.cache_ctrl_ack(_make_ctrl_ack(tag=t.data))
                     ack_budget -= 1
                 elif t.kind == TOK_LOAD:
                     if load_budget == 0 or not s.l1d_pl2_load_resp.rdy():
                         continue
                     s.l1d_pl2_load_resp(
-                        L1DPL2LoadResp(
+                        _make_load_resp(
                             idx=t.idx,
                             is_frag1=t.is_frag1,
                             data=t.data,
@@ -1668,12 +2222,13 @@ class PL2CacheCL(Component):
                     if store_budget == 0 or not s.l1d_pl2_store_resp.rdy():
                         continue
                     s.l1d_pl2_store_resp(
-                        L1DPL2StoreResp(
+                        _make_store_resp(
                             idx=t.idx, is_frag1=t.is_frag1, fault=t.fault
                         )
                     )
                     store_budget -= 1
-                s._next_tok_free.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                s._next_tok_free[s._next_tok_free_count] = k
+                s._next_tok_free_count += 1
 
             # (2) NC/IO single responses (I4: exactly one per request)
             for k in range(s._cfg_num_nc_slots):
@@ -1688,7 +2243,7 @@ class PL2CacheCL(Component):
                         nc.resp_data & _byte_mask(nc.size)
                     )
                     s.l1d_pl2_load_resp(
-                        L1DPL2LoadResp(
+                        _make_load_resp(
                             idx=nc.idx,
                             is_frag1=nc.is_frag1,
                             data=data,
@@ -1701,24 +2256,27 @@ class PL2CacheCL(Component):
                     if store_budget == 0 or not s.l1d_pl2_store_resp.rdy():
                         continue
                     s.l1d_pl2_store_resp(
-                        L1DPL2StoreResp(
+                        _make_store_resp(
                             idx=nc.idx, is_frag1=nc.is_frag1, fault=fault
                         )
                     )
                     store_budget -= 1
-                s._next_nc_free.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                s._next_nc_free[s._next_nc_free_count] = k
+                s._next_nc_free_count += 1
 
             # (3) MSHR waiter responses (FIFO within an entry, §11.2)
-            local_issued = set()
             for k in range(s._cfg_num_mshrs):
                 m = s._state_mshr[k]
                 if not m.valid or m.state < ST_FILL_DONE:
                     continue
+                # R3 fresh-line view is constant within the tick, so it is
+                # computed once per entry and shared by its waiters (R8).
+                fresh = None
                 for wi in range(s._cfg_max_waiters):
                     if wi >= m.num_waiters:
                         break
                     w = m.waiters[wi]
-                    if w.resp_issued or (k, wi) in local_issued:
+                    if w.resp_issued or _waiter_issued_now(k, wi):
                         continue
                     ready = max(
                         w.accept_cycle + s._cfg_l2_hit_lat,
@@ -1741,13 +2299,15 @@ class PL2CacheCL(Component):
                         # committed/pending store merges (incl. ZERO) win over
                         # the in-flight fill data (a coalesced load that fills
                         # from stale memory must answer post-merge bytes).
+                        if fresh is None:
+                            fresh = _fresh_line(m.line_addr, m.fill_data)
                         data = 0 if fault else _extract_bytes(
-                            _fresh_line(m.line_addr, m.fill_data),
+                            fresh,
                             _byte_off_of(w.phys_addr),
                             w.size,
                         )
                         s.l1d_pl2_load_resp(
-                            L1DPL2LoadResp(
+                            _make_load_resp(
                                 idx=w.idx,
                                 is_frag1=w.is_frag1,
                                 data=data,
@@ -1760,13 +2320,15 @@ class PL2CacheCL(Component):
                         if store_budget == 0 or not s.l1d_pl2_store_resp.rdy():
                             continue
                         s.l1d_pl2_store_resp(
-                            L1DPL2StoreResp(
+                            _make_store_resp(
                                 idx=w.idx, is_frag1=w.is_frag1, fault=fault
                             )
                         )
                         store_budget -= 1
-                    s._next_waiter_issued.append((k, wi))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                    local_issued.add((k, wi))
+                    s._next_waiter_issued[
+                        s._next_waiter_issued_count
+                    ] = (k, wi)
+                    s._next_waiter_issued_count += 1
 
             # (4) MSHR retirement (all resp_issued and push done)
             for k in range(s._cfg_num_mshrs):
@@ -1777,7 +2339,10 @@ class PL2CacheCL(Component):
                 for wi in range(s._cfg_max_waiters):
                     if wi >= m.num_waiters:
                         break
-                    if not (m.waiters[wi].resp_issued or (k, wi) in local_issued):
+                    if not (
+                        m.waiters[wi].resp_issued
+                        or _waiter_issued_now(k, wi)
+                    ):
                         all_issued = False
                         break
                 push_ok = (
@@ -1786,7 +2351,8 @@ class PL2CacheCL(Component):
                     or _push_event_match(m.line_addr, m.push_enq_cycle)
                 )
                 if all_issued and push_ok:
-                    s._next_mshr_free.append(k)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
+                    s._next_mshr_free[s._next_mshr_free_count] = k
+                    s._next_mshr_free_count += 1
 
         # ---------------------------------------------------------------
         # Layer 5: up_ff_commit — the sole state mutator (R14/R16/R18)
@@ -1809,107 +2375,172 @@ class PL2CacheCL(Component):
                 s._state_rr_ptr = 0
                 s._state_wb_err_sticky = False
                 s._state_cycle = 0
+                s._state_mshr_occ = 0
+                s._state_wb_occ = 0
+                s._state_nc_occ = 0
+                s._state_tok_occ = 0
+                s._state_push_occ = 0
+                s._state_tok_ptr = 0
                 s._pending_load_reqs = _make_pending(s._cfg_read_ports)
                 s._pending_store_reqs = _make_pending(s._cfg_write_ports)
                 s._pending_ctrl_cmd = None
                 s._pending_mem_resp = None
-                s._next_mshr_new = []
-                s._next_mshr_coalesce = []
-                s._next_merge = []
-                s._next_arr_valid_clear = []
-                s._next_arr_dirty_clear = []
-                s._next_plru_touch_intake = []
-                s._next_push_upsert_intake = []
-                s._next_push_suppress = []
-                s._next_tok_new = []
-                s._next_nc_new = []
-                s._next_wb_cbo = []
-                s._next_mshr_fillset = []
-                s._next_mshr_fault = []
-                s._next_mshr_pushenq = []
-                s._next_arr_install = []
-                s._next_wb_fill = []
-                s._next_wb_free = []
-                s._next_push_upsert_fill = []
-                s._next_nc_done = []
+                s._next_mshr_new = _make_pending(s._cfg_intake_slots)
+                s._next_mshr_new_count = 0
+                s._next_mshr_coalesce = _make_pending(s._cfg_intake_slots)
+                s._next_mshr_coalesce_count = 0
+                s._next_merge = _make_pending(s._cfg_intake_slots)
+                s._next_merge_count = 0
+                s._next_arr_valid_clear = _make_pending(s._cfg_req_events)
+                s._next_arr_valid_clear_count = 0
+                s._next_arr_dirty_clear = _make_pending(s._cfg_req_events)
+                s._next_arr_dirty_clear_count = 0
+                s._next_plru_touch_intake = _make_pending(s._cfg_intake_slots)
+                s._next_plru_touch_intake_count = 0
+                s._next_push_upsert_intake = _make_pending(s._cfg_intake_slots)
+                s._next_push_upsert_intake_count = 0
+                s._next_push_new_intake = 0
+                s._next_push_suppress = _make_pending(s._cfg_req_events)
+                s._next_push_suppress_count = 0
+                s._next_tok_new = _make_pending(s._cfg_req_events)
+                s._next_tok_new_count = 0
+                s._next_nc_new = _make_pending(s._cfg_intake_slots)
+                s._next_nc_new_count = 0
+                s._next_wb_cbo = _make_pending(s._cfg_req_events)
+                s._next_wb_cbo_count = 0
+                s._next_mshr_fillset = None
+                s._next_mshr_fault = -1
+                s._next_mshr_pushenq = _make_pending(s._cfg_mshr_pushenq_slots)
+                s._next_mshr_pushenq_count = 0
+                s._next_arr_install = None
+                s._next_wb_fill = None
+                s._next_wb_free = -1
+                s._next_push_upsert_fill = _make_pending(
+                    s._cfg_push_upsert_fill_slots
+                )
+                s._next_push_upsert_fill_count = 0
+                s._next_push_new_fill = 0
+                s._next_nc_done = None
                 s._next_wb_err = False
-                s._next_wb_issue = []
-                s._next_mshr_issue = []
-                s._next_nc_issue = []
+                s._next_wb_issue = None
+                s._next_mshr_issue = None
+                s._next_nc_issue = None
                 s._next_mem_id_alloc = 0
                 s._next_rr_ptr = 0
-                s._next_push_send = []
+                s._next_mp_mshr_line = _make_pending(s._cfg_num_mshrs)
+                s._next_mp_mshr_line_count = 0
+                s._next_mp_issued_line = _make_pending(s._cfg_num_mshrs)
+                s._next_mp_issued_line_count = 0
+                s._next_mp_wb_line = _make_pending(s._cfg_num_wb_entries)
+                s._next_mp_wb_line_count = 0
+                s._next_push_send = -1
                 s._next_push_accept = None
-                s._next_tok_free = []
-                s._next_waiter_issued = []
-                s._next_mshr_free = []
-                s._next_nc_free = []
+                s._next_tok_ptr = 0
+                s._next_tok_free = _make_pending(s._cfg_req_events)
+                s._next_tok_free_count = 0
+                s._next_waiter_issued = _make_pending(s._cfg_intake_slots)
+                s._next_waiter_issued_count = 0
+                s._next_mshr_free = _make_pending(s._cfg_num_mshrs)
+                s._next_mshr_free_count = 0
+                s._next_nc_free = _make_pending(s._cfg_num_nc_slots)
+                s._next_nc_free_count = 0
             else:
                 # ---- cursors / flags ----------------------------------
                 s._state_mem_id_alloc = s._next_mem_id_alloc
                 s._state_rr_ptr = s._next_rr_ptr
+                s._state_tok_ptr = s._next_tok_ptr
                 if s._next_wb_err:
                     s._state_wb_err_sticky = True
 
                 # ---- array writes (§4.4(5): install commits first) ----
-                for (index, way, tag, data, dirty) in s._next_arr_install:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_valid[index][way] = True
-                    s._state_tag[index][way] = tag
-                    s._state_data[index][way] = data
-                    s._state_dirty[index][way] = dirty
-                    s._state_repl_bits[index] = _plru_touch_bits(
-                        s._state_repl_bits[index], way
+                if s._next_arr_install is not None:
+                    (inst_i, inst_w, inst_tag, inst_data, inst_dirty) = (
+                        s._next_arr_install
                     )
-                for (index, way, mask, value) in s._next_merge:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_data[index][way] = (
-                        s._state_data[index][way] & ~mask
+                    s._state_valid[inst_i][inst_w] = True
+                    s._state_tag[inst_i][inst_w] = inst_tag
+                    s._state_data[inst_i][inst_w] = inst_data
+                    s._state_dirty[inst_i][inst_w] = inst_dirty
+                    s._state_repl_bits[inst_i] = _plru_touch_bits(
+                        s._state_repl_bits[inst_i], inst_w
+                    )
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_merge_count:
+                        break
+                    (mi, mw, mask, value) = s._next_merge[i]
+                    s._state_data[mi][mw] = (
+                        s._state_data[mi][mw] & ~mask
                     ) | value
-                    s._state_dirty[index][way] = True
-                for (index, way) in s._next_plru_touch_intake:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_repl_bits[index] = _plru_touch_bits(
-                        s._state_repl_bits[index], way
+                    s._state_dirty[mi][mw] = True
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_plru_touch_intake_count:
+                        break
+                    (ti, tw) = s._next_plru_touch_intake[i]
+                    s._state_repl_bits[ti] = _plru_touch_bits(
+                        s._state_repl_bits[ti], tw
                     )
-                for (index, way) in s._next_arr_dirty_clear:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_dirty[index][way] = False
-                for (index, way) in s._next_arr_valid_clear:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_valid[index][way] = False
+                for i in range(s._cfg_req_events):
+                    if i >= s._next_arr_dirty_clear_count:
+                        break
+                    (di, dw) = s._next_arr_dirty_clear[i]
+                    s._state_dirty[di][dw] = False
+                for i in range(s._cfg_req_events):
+                    if i >= s._next_arr_valid_clear_count:
+                        break
+                    (vi, vw) = s._next_arr_valid_clear[i]
+                    s._state_valid[vi][vw] = False
 
                 # ---- MSHR table ---------------------------------------
-                for (slot, entry) in s._next_mshr_new:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_mshr_new_count:
+                        break
+                    (slot, entry) = s._next_mshr_new[i]
                     s._state_mshr[slot] = entry
-                for (slot, fill_data, to_state, is_arrival) in s._next_mshr_fillset:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    m = s._state_mshr[slot]
+                    s._state_mshr_occ += 1
+                if s._next_mshr_fillset is not None:
+                    (fslot, fill_data, to_state, is_arrival) = (
+                        s._next_mshr_fillset
+                    )
+                    m = s._state_mshr[fslot]
                     m.fill_data = fill_data
                     m.state = to_state
                     if is_arrival:
                         m.fill_done_cycle = s._state_cycle
-                for slot in s._next_mshr_fault:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    m = s._state_mshr[slot]
+                if s._next_mshr_fault >= 0:
+                    m = s._state_mshr[s._next_mshr_fault]
                     m.fault = 1
                     m.push_needed = False
                     m.push_done = True
                     m.state = ST_PUSH_PENDING
                     m.fill_done_cycle = s._state_cycle
-                for (slot, mem_id) in s._next_mshr_issue:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    m = s._state_mshr[slot]
+                if s._next_mshr_issue is not None:
+                    (issue_slot, issue_id) = s._next_mshr_issue
+                    m = s._state_mshr[issue_slot]
                     m.state = ST_MEM_ISSUED
-                    m.mem_id = mem_id
-                for slot in s._next_mshr_pushenq:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_mshr[slot].push_enq_cycle = s._state_cycle
-                for (slot, waiter, push_bump) in s._next_mshr_coalesce:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    m = s._state_mshr[slot]
+                    m.mem_id = issue_id
+                for i in range(s._cfg_mshr_pushenq_slots):
+                    if i >= s._next_mshr_pushenq_count:
+                        break
+                    s._state_mshr[
+                        s._next_mshr_pushenq[i]
+                    ].push_enq_cycle = s._state_cycle
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_mshr_coalesce_count:
+                        break
+                    (cslot, waiter, push_bump) = s._next_mshr_coalesce[i]
+                    m = s._state_mshr[cslot]
                     if push_bump:
                         m.push_needed = True
                     m.waiters[m.num_waiters] = waiter
                     m.num_waiters += 1
-                for (slot, wi) in s._next_waiter_issued:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_mshr[slot].waiters[wi].resp_issued = True
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_waiter_issued_count:
+                        break
+                    (wslot, wi) = s._next_waiter_issued[i]
+                    s._state_mshr[wslot].waiters[wi].resp_issued = True
                 # push-gate events (accept / P8 suppression release)
-                gate_events = []
                 if s._next_push_accept is not None:
-                    gate_events.append(s._next_push_accept)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                gate_events.extend(s._next_push_suppress)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                for (eline, ecyc) in gate_events:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+                    (eline, ecyc) = s._next_push_accept
                     for k in range(s._cfg_num_mshrs):
                         m = s._state_mshr[k]
                         if (
@@ -1919,75 +2550,138 @@ class PL2CacheCL(Component):
                             and m.push_enq_cycle < ecyc
                         ):
                             m.push_done = True
-                for slot in s._next_mshr_free:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_mshr[slot] = _make_mshr_entry()
+                for i in range(s._cfg_req_events):
+                    if i >= s._next_push_suppress_count:
+                        break
+                    (eline, ecyc) = s._next_push_suppress[i]
+                    for k in range(s._cfg_num_mshrs):
+                        m = s._state_mshr[k]
+                        if (
+                            m.valid
+                            and m.line_addr == eline
+                            and m.push_needed
+                            and m.push_enq_cycle < ecyc
+                        ):
+                            m.push_done = True
+                for i in range(s._cfg_num_mshrs):
+                    if i >= s._next_mshr_free_count:
+                        break
+                    s._state_mshr[s._next_mshr_free[i]] = _make_mshr_entry()
+                    s._state_mshr_occ -= 1
 
                 # ---- writeback buffer ---------------------------------
-                for slot in s._next_wb_free:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_wb_buf[slot] = _make_wb_entry()
-                for (slot, wbe) in s._next_wb_fill:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_wb_buf[slot] = wbe
-                for (slot, wbe) in s._next_wb_cbo:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_wb_buf[slot] = wbe
-                for (slot, mem_id) in s._next_wb_issue:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    wbe = s._state_wb_buf[slot]
+                if s._next_wb_free >= 0:
+                    s._state_wb_buf[s._next_wb_free] = _make_wb_entry()
+                    s._state_wb_occ -= 1
+                if s._next_wb_fill is not None:
+                    (wslot, wbe) = s._next_wb_fill
+                    s._state_wb_buf[wslot] = wbe
+                    s._state_wb_occ += 1
+                for i in range(s._cfg_req_events):
+                    if i >= s._next_wb_cbo_count:
+                        break
+                    (wslot, wbe) = s._next_wb_cbo[i]
+                    s._state_wb_buf[wslot] = wbe
+                    s._state_wb_occ += 1
+                if s._next_wb_issue is not None:
+                    (wslot, wbe_id) = s._next_wb_issue
+                    wbe = s._state_wb_buf[wslot]
                     wbe.issued = True
-                    wbe.mem_id = mem_id
+                    wbe.mem_id = wbe_id
 
                 # ---- NC slots ------------------------------------------
-                for (slot, nc) in s._next_nc_new:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_nc_slot[slot] = nc
-                for (slot, mem_id) in s._next_nc_issue:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    nc = s._state_nc_slot[slot]
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_nc_new_count:
+                        break
+                    (nslot, nc) = s._next_nc_new[i]
+                    s._state_nc_slot[nslot] = nc
+                    s._state_nc_occ += 1
+                if s._next_nc_issue is not None:
+                    (nslot, nc_id) = s._next_nc_issue
+                    nc = s._state_nc_slot[nslot]
                     nc.issued = True
-                    nc.mem_id = mem_id
-                for (slot, rdata, rerr) in s._next_nc_done:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    nc = s._state_nc_slot[slot]
+                    nc.mem_id = nc_id
+                if s._next_nc_done is not None:
+                    (nslot, rdata, rerr) = s._next_nc_done
+                    nc = s._state_nc_slot[nslot]
                     nc.done = True
                     nc.resp_data = rdata
                     nc.resp_error = rerr
-                for slot in s._next_nc_free:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_nc_slot[slot] = _make_nc_slot()
+                for i in range(s._cfg_num_nc_slots):
+                    if i >= s._next_nc_free_count:
+                        break
+                    s._state_nc_slot[s._next_nc_free[i]] = _make_nc_slot()
+                    s._state_nc_occ -= 1
 
                 # ---- push queue (frees first, then upserts) -----------
-                for slot in s._next_push_send:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_push_q[slot] = _make_push_entry()
+                if s._next_push_send >= 0:
+                    s._state_push_q[s._next_push_send] = _make_push_entry()
+                    s._state_push_occ -= 1
                 for k in range(s._cfg_push_queue_depth):
                     e = s._state_push_q[k]
-                    if e.valid:
-                        for (eline, _ecyc) in s._next_push_suppress:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                            if eline == e.line_addr:
-                                e.suppress = True
-                                s._state_push_q[k] = _make_push_entry()  # dropped (P8)
-                for (line_addr, line_data, cyc) in (  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._next_push_upsert_fill + s._next_push_upsert_intake
-                ):
-                    hit = -1
-                    for k in range(s._cfg_push_queue_depth):
-                        e = s._state_push_q[k]
-                        if e.valid and e.line_addr == line_addr:
-                            hit = k
+                    if not e.valid:
+                        continue
+                    for i in range(s._cfg_req_events):
+                        if i >= s._next_push_suppress_count:
                             break
-                    if hit >= 0:
-                        e = s._state_push_q[hit]
+                        (eline, _ecyc) = s._next_push_suppress[i]
+                        if eline == e.line_addr:
+                            e.suppress = True
+                            s._state_push_q[k] = _make_push_entry()  # P8
+                            s._state_push_occ -= 1
+                            break
+                for i in range(s._cfg_push_upsert_fill_slots):
+                    if i >= s._next_push_upsert_fill_count:
+                        break
+                    (line_addr, line_data) = s._next_push_upsert_fill[i]
+                    k = _push_upsert_slot(line_addr)
+                    assert k >= 0, (
+                        "PL2CacheCL: push upsert with a full queue (R2)"
+                    )
+                    e = s._state_push_q[k]
+                    if e.valid:
                         e.line_data = line_data
-                        e.upd_cycle = cyc
+                        e.upd_cycle = s._state_cycle
                     else:
-                        for k in range(s._cfg_push_queue_depth):
-                            if not s._state_push_q[k].valid:
-                                e = _make_push_entry()
-                                e.valid = True
-                                e.line_addr = line_addr
-                                e.line_data = line_data
-                                e.enq_cycle = cyc
-                                e.upd_cycle = cyc
-                                s._state_push_q[k] = e
-                                break
+                        e = _make_push_entry()
+                        e.valid = True
+                        e.line_addr = line_addr
+                        e.line_data = line_data
+                        e.enq_cycle = s._state_cycle
+                        e.upd_cycle = s._state_cycle
+                        s._state_push_q[k] = e
+                        s._state_push_occ += 1
+                for i in range(s._cfg_intake_slots):
+                    if i >= s._next_push_upsert_intake_count:
+                        break
+                    (line_addr, line_data) = s._next_push_upsert_intake[i]
+                    k = _push_upsert_slot(line_addr)
+                    assert k >= 0, (
+                        "PL2CacheCL: push upsert with a full queue (R2)"
+                    )
+                    e = s._state_push_q[k]
+                    if e.valid:
+                        e.line_data = line_data
+                        e.upd_cycle = s._state_cycle
+                    else:
+                        e = _make_push_entry()
+                        e.valid = True
+                        e.line_addr = line_addr
+                        e.line_data = line_data
+                        e.enq_cycle = s._state_cycle
+                        e.upd_cycle = s._state_cycle
+                        s._state_push_q[k] = e
+                        s._state_push_occ += 1
 
                 # ---- response tokens ----------------------------------
-                for (slot, tok) in s._next_tok_new:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_resp_tok[slot] = tok
-                for (eline, ecyc) in gate_events:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+                for i in range(s._cfg_req_events):
+                    if i >= s._next_tok_new_count:
+                        break
+                    (tslot, tok) = s._next_tok_new[i]
+                    s._state_resp_tok[tslot] = tok
+                    s._state_tok_occ += 1
+                if s._next_push_accept is not None:
+                    (eline, ecyc) = s._next_push_accept
                     for k in range(s._cfg_resp_slots):
                         t = s._state_resp_tok[k]
                         if (
@@ -1996,13 +2690,29 @@ class PL2CacheCL(Component):
                             and t.gate_cycle < ecyc
                         ):
                             t.gate_ok = True
-                for (slot, _mid) in s._next_wb_issue:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+                for i in range(s._cfg_req_events):
+                    if i >= s._next_push_suppress_count:
+                        break
+                    (eline, ecyc) = s._next_push_suppress[i]
                     for k in range(s._cfg_resp_slots):
                         t = s._state_resp_tok[k]
-                        if t.valid and t.gate_wb == slot:
+                        if (
+                            t.valid
+                            and t.gate_line == eline
+                            and t.gate_cycle < ecyc
+                        ):
                             t.gate_ok = True
-                for slot in s._next_tok_free:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-                    s._state_resp_tok[slot] = _make_resp_token()
+                if s._next_wb_issue is not None:
+                    (wslot, _wmid) = s._next_wb_issue
+                    for k in range(s._cfg_resp_slots):
+                        t = s._state_resp_tok[k]
+                        if t.valid and t.gate_wb == wslot:
+                            t.gate_ok = True
+                for i in range(s._cfg_req_events):
+                    if i >= s._next_tok_free_count:
+                        break
+                    s._state_resp_tok[s._next_tok_free[i]] = _make_resp_token()
+                    s._state_tok_occ -= 1
 
                 # ---- cycle counter ------------------------------------
                 s._state_cycle = s._state_cycle + 1
@@ -2044,6 +2754,11 @@ class PL2CacheCL(Component):
         in the intake slots, STORE-class MSHR waiters) — i.e. what the
         line will be at rest.  The TB checks L1D BEFORE PL2 (§0 note);
         at rest the two peeks agree.
+
+        Cost (R8): one compare per occupied staging slot, the assoc-wide
+        tag CAM, and one compare per MSHR slot — the waiter walk only runs
+        for STORE-class entries of this line and stops at `num_waiters`, so
+        it never touches the 16 x 8 MSHR/waiter matrix.
         """
         la = line_addr & ~(s._cfg_cache_line_width - 1)
         index = (la >> s._cfg_block_offset_width) & (
@@ -2053,11 +2768,13 @@ class PL2CacheCL(Component):
         line = None
         way = -1
         # Staged fill install supersedes the arrays (freshest commit).
-        for (i, w, t, data, _dirty) in s._next_arr_install:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-            if i == index and t == tag:
-                line = data
-                way = w
-                break
+        if s._next_arr_install is not None:
+            (inst_i, inst_w, inst_tag, inst_data, _inst_dirty) = (
+                s._next_arr_install
+            )
+            if inst_i == index and inst_tag == tag:
+                line = inst_data
+                way = inst_w
         if line is None:
             # Parallel scan: OK for small N (Assoc-way CAM tag compare)
             for w in range(s._cfg_assoc):
@@ -2071,8 +2788,11 @@ class PL2CacheCL(Component):
         if line is None:
             return None
         # (a) staged intake hit merges (accepted, unmerged).
-        for (i, w, mask, value) in s._next_merge:  # cl_check: allow=R23  (bounded parallel scan, see module header)
-            if i == index and w == way:
+        for i in range(s._cfg_intake_slots):
+            if i >= s._next_merge_count:
+                break
+            (mi, mw, mask, value) = s._next_merge[i]
+            if mi == index and mw == way:
                 line = (line & ~mask) | value
         # (b) store requests accepted into the intake slots, unprocessed.
         for k in range(s._cfg_write_ports):

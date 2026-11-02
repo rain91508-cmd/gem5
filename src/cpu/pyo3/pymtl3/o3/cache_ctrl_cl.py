@@ -167,6 +167,21 @@ class CacheCtrlCL(Component):
         def _make_cmd_staging():
             return _CmdStaging()
 
+        # cl_check: const_func
+        def _make_ctrl_cmd(op=1, line_addr=0, tag=0):
+            # Construct-local CacheCtrlCmd factory (R32: no external ctor).
+            return CacheCtrlCmd(op=op, line_addr=line_addr, tag=tag)
+
+        # cl_check: const_func
+        def _make_ctrl_ack(tag=0):
+            # Construct-local CacheCtrlAck factory (R32: no external ctor).
+            return CacheCtrlAck(tag=tag)
+
+        # cl_check: const_func
+        def _make_evict_notify(line_addr=0):
+            # Construct-local EvictNotify factory (R32: no external ctor).
+            return EvictNotify(line_addr=line_addr)
+
         # ------------------------------------------------------------------
         # State (§2) — mutated only in up_ff_commit (Layer 5)
         # ------------------------------------------------------------------
@@ -277,20 +292,20 @@ class CacheCtrlCL(Component):
                 return
             if not cmd.sent_l1d and s.cache_ctrl_cmd_l1d.rdy():
                 s.cache_ctrl_cmd_l1d(
-                    CacheCtrlCmd(
+                    _make_ctrl_cmd(
                         op=cmd.op, line_addr=cmd.line_addr, tag=cmd.tag
                     )
                 )
                 s.next_cmd_st.sent_l1d = True
             if not cmd.sent_pl2 and s.cache_ctrl_cmd_pl2.rdy():
                 s.cache_ctrl_cmd_pl2(
-                    CacheCtrlCmd(
+                    _make_ctrl_cmd(
                         op=cmd.op, line_addr=cmd.line_addr, tag=cmd.tag
                     )
                 )
                 s.next_cmd_st.sent_pl2 = True
             if cmd.acked_l1d and cmd.acked_pl2 and s.cache_ctrl_ack.rdy():
-                s.cache_ctrl_ack(CacheCtrlAck(tag=cmd.tag))
+                s.cache_ctrl_ack(_make_ctrl_ack(tag=cmd.tag))
                 s.next_cmd_st.clear = True
 
         @update_once
@@ -299,7 +314,7 @@ class CacheCtrlCL(Component):
             s.next_release_pop_count = 0
             if s.state_release_count > 0 and s.release.rdy():
                 s.release(
-                    EvictNotify(
+                    _make_evict_notify(
                         line_addr=s.state_release_data[
                             s.state_release_head
                         ].line_addr

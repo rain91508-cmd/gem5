@@ -166,6 +166,26 @@ class TestLD2LoadMiss:
         tick(h, 1)
         assert len(h.pl2.load_reqs) == 2
 
+    def test_ld_205_push_after_phase_a_commits_its_own_line(self):
+        # R5 (2026-11-02): a push that lands AFTER Phase A in its accept
+        # cycle must be staged and committed on a later edge -- never
+        # committed against the previous cycle's victim/data staging.
+        # A between-tick recv is exactly that late arrival.
+        h = make_harness()
+        data = _pattern_line(0x71)
+        h.dut.pl2_refill_push(make_refill(0x200, data))
+        assert h.dut.pending_refill is not None  # landed after Phase A
+        tick(h, 1)  # Phase A stages it and clears the slot (R5)
+        assert h.dut.pending_refill is None
+        assert h.dut.next_refill_target is not None
+        tick(h, 1)  # that edge commits the staged line
+        assert h.dut.next_refill_target is None
+        h.src_load.pending = make_load_req(paddr=0x208, size=8, idx=1)
+        tick(h, 2)
+        r = h.sink_load.pop_all()[0]
+        assert r.data == _bytes_at(data, 0x208, 8)  # pushed content, not 0
+        assert h.pl2.load_reqs == []  # hit: no refill request
+
 
 # ======================================================================
 # LD-3x: store hit write-through (§5.3, P1, I1/I5)

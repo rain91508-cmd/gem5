@@ -69,7 +69,9 @@ Data structures (spec §2; all fixed-size, occupancy by valid/count — R24):
   _state_repl_bits[set]          Assoc-1 tree-PLRU replacement bits
                                  (tree-PLRU bits are NOT a permutation)
   pending_refill                 1-entry staged push (§2.3; P4 visibility);
-                                 victim/evict capture stages via next_*
+                                 consumed by up_once_stage_refill, which
+                                 stages the whole entry as next_refill_target
+                                 (victim/evict capture also via next_*)
   pending_probe_req[N_rd]        probe track Phase A leg (§2.4)
   pending_probe_pa[N_rd]         probe track Phase B leg (§2.4)
   pending_load_req[N_rd], pending_store_req[N_wr], pending_pl2_*_resp,
@@ -146,6 +148,9 @@ class _StagedRefill:
     Victim choice / evict capture (§3.4 (a)) is staged by
     up_once_stage_refill into the next_refill_* staging wires instead of
     into this pending entry (Layer 1 buffers are only written by recv).
+    That block also consumes the entry itself (R5): it stages a copy in
+    next_refill_target and clears pending_refill, so the commit and the
+    later phases read the staged copy, never the Layer-1 slot.
     """
 
     valid: bool = False
@@ -290,6 +295,16 @@ class L1DCacheCL(Component):
             raise ValueError("L1DCacheCL: Assoc must be a power of two (§7.1)")
         if cfg_resp_depth < 1:
             raise ValueError("L1DCacheCL: ResponseBufferDepth >= 1 (§7.1)")
+        # R6 (2026-11-02): the store path is built for ONE write port --
+        # `pending_store_req[0]`, one PL2 store request and one merge per
+        # cycle (§3.2, §4.3).  The multi-port store datapath (per-port
+        # classification/merging and N_wr-wide forwarding) is a TODO, so a
+        # wider configuration must fail loudly here instead of silently
+        # behaving like a single port.
+        assert cfg_write_ports == 1, (
+            "L1DCacheCL: cfg_write_ports != 1 -- the multi-port store "
+            f"datapath is not implemented (TODO), got {cfg_write_ports}"
+        )
 
         # ------------------------------------------------------------------
         # Const factory functions for initializers (checker-compliant)
@@ -390,6 +405,92 @@ class L1DCacheCL(Component):
             return result
 
         # ------------------------------------------------------------------
+        # Payload factories (R32: the decorated blocks and the callee methods
+        # may only call construct-local helpers, never imported constructors)
+        # ------------------------------------------------------------------
+
+        # cl_check: const_func
+        def _make_probe_entry(valid, tag, index):
+            """Wrap _ProbeEntry (R32: construct-local factory)."""
+            return _ProbeEntry(valid=valid, tag=tag, index=index)
+
+        # cl_check: const_func
+        def _make_staged_refill(valid, line_addr, line_data):
+            """Wrap _StagedRefill (R32: construct-local factory)."""
+            return _StagedRefill(
+                valid=valid, line_addr=line_addr, line_data=line_data
+            )
+
+        # cl_check: const_func
+        def _make_l1d_pl2_load_req(
+            phys_addr, size, idx, is_frag1, memory_type, want_refill, cflow_hint
+        ):
+            """Wrap L1DPL2LoadReq (R32: construct-local factory)."""
+            return L1DPL2LoadReq(
+                phys_addr=phys_addr,
+                size=size,
+                idx=idx,
+                is_frag1=is_frag1,
+                memory_type=memory_type,
+                want_refill=want_refill,
+                cflow_hint=cflow_hint,
+            )
+
+        # cl_check: const_func
+        def _make_l1d_pl2_store_req(
+            phys_addr,
+            size,
+            data,
+            cbo_type,
+            idx,
+            is_frag1,
+            memory_type,
+            want_refill,
+        ):
+            """Wrap L1DPL2StoreReq (R32: construct-local factory)."""
+            return L1DPL2StoreReq(
+                phys_addr=phys_addr,
+                size=size,
+                data=data,
+                cbo_type=cbo_type,
+                idx=idx,
+                is_frag1=is_frag1,
+                memory_type=memory_type,
+                want_refill=want_refill,
+            )
+
+        # cl_check: const_func
+        def _make_cache_ctrl_ack(tag):
+            """Wrap CacheCtrlAck (R32: construct-local factory)."""
+            return CacheCtrlAck(tag=tag)
+
+        # cl_check: const_func
+        def _make_evict_notify(line_addr):
+            """Wrap EvictNotify (R32: construct-local factory)."""
+            return EvictNotify(line_addr=line_addr)
+
+        # cl_check: const_func
+        def _make_va_probe_resp(tag, hit, data):
+            """Wrap VAProbeResp (R32: construct-local factory)."""
+            return VAProbeResp(tag=tag, hit=hit, data=data)
+
+        # cl_check: const_func
+        def _make_load_dcache_resp(idx, is_frag1, data, fault, cflow_hint):
+            """Wrap LoadDCacheResp (R32: construct-local factory)."""
+            return LoadDCacheResp(
+                idx=idx,
+                is_frag1=is_frag1,
+                data=data,
+                fault=fault,
+                cflow_hint=cflow_hint,
+            )
+
+        # cl_check: const_func
+        def _make_store_dcache_resp(idx, is_frag1, fault):
+            """Wrap StoreDCacheResp (R32: construct-local factory)."""
+            return StoreDCacheResp(idx=idx, is_frag1=is_frag1, fault=fault)
+
+        # ------------------------------------------------------------------
         # State (§2) — mutated only in up_ff_commit (Layer 5)
         # ------------------------------------------------------------------
         s.state_tag_valid = _make_tag_valid()
@@ -443,6 +544,7 @@ class L1DCacheCL(Component):
         s.next_ctrl_inval = _make_invals()
         s.next_ctrl_inval_count = 0
         s.next_refill_suppress = False
+        s.next_refill_target = None  # Phase A's copy of pending_refill (R5)
         s.next_refill_victim_way = 0  # staged victim (refresh way or PLRU)
         s.next_refill_evict_valid = False  # commit will drop a valid victim
         s.next_refill_evict_line_addr = 0  # victim line (captured pre-overwrite)
@@ -533,8 +635,8 @@ class L1DCacheCL(Component):
         def _lookup(addr: int):
             """(hit, src, way, line) — staged refill first (P4 §4.3 (4))."""
             la = _line_addr_of(addr)
-            r = s.pending_refill
-            if r is not None and r.valid and r.line_addr == la:
+            r = s.next_refill_target
+            if r is not None and r.line_addr == la:
                 return (
                     True,
                     _SRC_STAGED,
@@ -553,15 +655,25 @@ class L1DCacheCL(Component):
             return (False, _SRC_NONE, -1, 0)
 
         def _fifo_admit() -> bool:
-            """Response-FIFO admission (§3.8): reserve-or-available.
+            """Response-FIFO admission (§3.8): registered occupancy only.
 
-            next_fifo_push_count is reset each tick by up_once_classify
-            (its single writer) and is only READ by @update_ff, so after
-            the commit edge folds the staged pushes into state_fifo_count
-            the leftover count is stale.  The epoch stamp separates the
-            two admission views: staged pushes count only while their
-            stamp matches state_fifo_epoch (within the tick that staged
-            them); after the commit edge the committed count alone decides.
+            Contract (R7, 2026-11-02): the admission lookahead a peer sees
+            through the Layer-1 `rdy()`s reflects REGISTERED occupancy —
+            `state_fifo_count`, the count committed at the last edge.  Every
+            intake `rdy()` that calls this is ordered BEFORE
+            up_once_classify (`M(rdy) < U(up_once_classify)`), because the
+            opposite order (staged pushes visible in the same tick's rdy)
+            is a combinational loop in hardware: recv -> pending slot ->
+            classify -> next_fifo_push_count -> rdy -> recv.
+
+            Reserving for THIS tick's pushes is therefore the push site's
+            job, not the lookahead's: `_fifo_push` re-checks the same
+            predicate against the staged count and returns False when the
+            entry does not fit, and every caller then KEEPS its `pending_*`
+            slot and retries next cycle (I10: nothing is ever dropped).  The
+            staged count still counts here inside the tick that staged it and
+            between ticks (the epoch stamp matches), so a producer never
+            over-reserves; only the mid-tick peer view is the registered one.
             """
             staged = s.next_fifo_push_count
             if s.next_fifo_push_epoch != s.state_fifo_epoch:
@@ -589,6 +701,10 @@ class L1DCacheCL(Component):
             e.fault = fault
             e.cflow_hint = cflow_hint
             s.next_fifo_push_count += 1
+            # Not-lossy invariant: the admit re-check above bounds the staged
+            # pushes by the committed count, so the staging array can never
+            # overrun (a producer that cannot stage keeps its pending slot).
+            assert s.next_fifo_push_count <= s._cfg_resp_depth
             return True
 
         def _stage_touch(index: int, way: int):
@@ -674,10 +790,8 @@ class L1DCacheCL(Component):
             computed by up_once_classify's refill bookkeeping (the
             next_refill_evict_valid capture, not yet cancelled).
             """
-            r = s.pending_refill
-            staged_match = (
-                r is not None and r.valid and r.line_addr == line_addr
-            )
+            r = s.next_refill_target
+            staged_match = r is not None and r.line_addr == line_addr
             if staged_match:
                 s.next_refill_suppress = True
                 if victim_open:
@@ -776,7 +890,7 @@ class L1DCacheCL(Component):
                 assert e is None or e.tag != msg.tag  # unique in-flight key
             for i in range(s._cfg_read_ports):
                 if s.pending_probe_req[i] is None:
-                    s.pending_probe_req[i] = _ProbeEntry(
+                    s.pending_probe_req[i] = _make_probe_entry(
                         valid=True,
                         tag=msg.tag,
                         index=_extract_index(msg.vaddr),
@@ -832,7 +946,7 @@ class L1DCacheCL(Component):
 
         def _refill_push_recv(msg: PL2RefillPush):
             assert msg.line_addr & (s._cfg_cache_line_width - 1) == 0  # §1.12
-            s.pending_refill = _StagedRefill(
+            s.pending_refill = _make_staged_refill(
                 valid=True,
                 line_addr=msg.line_addr,
                 line_data=msg.line_data,
@@ -942,14 +1056,24 @@ class L1DCacheCL(Component):
                 cbo suppression are staged by up_once_classify, the single
                 writer of next_evict_push / next_refill_suppress.
             (b) P4 same-cycle store merge into the staged line data.
+
+            R5 (2026-11-02): this block is pending_refill's last consumer, so
+            it consumes the entry into next_refill_target and clears the
+            Layer-1 slot itself.  pending_refill therefore never carries a
+            value across a clock edge: the commit reads the staged copy, and
+            a push that lands after Phase A is staged (and committed) one
+            cycle later instead of being committed with stale staging.
             """
             r = s.pending_refill
+            s.pending_refill = None  # last consumer clears (§2.3, R5)
+            s.next_refill_target = None
             s.next_refill_victim_way = 0
             s.next_refill_evict_valid = False
             s.next_refill_evict_line_addr = 0
             s.next_refill_line_data = 0
             if r is None or not r.valid:
                 return
+            s.next_refill_target = r
             index = _extract_index(r.line_addr)
             tg = _extract_tag(r.line_addr)
             match = -1
@@ -1014,10 +1138,10 @@ class L1DCacheCL(Component):
             # line: the cbo wins, §6.2 priority 1).  Ordered exactly as the
             # old Phase A (a)/(c) did: victim add first, (c) cancel second,
             # before any _cbo_react add/cancel below.
-            r = s.pending_refill
+            r = s.next_refill_target
             victim_open = False
             victim_line = 0
-            if r is not None and r.valid:
+            if r is not None:
                 if s.next_refill_evict_valid:
                     victim_line = s.next_refill_evict_line_addr
                     _stage_evict(victim_line)  # cancelled on suppression
@@ -1048,7 +1172,7 @@ class L1DCacheCL(Component):
                     # NC/IO (P5/I6): no array access, want_refill forced False.
                     if s.l1d_pl2_load_req.rdy():
                         s.l1d_pl2_load_req(
-                            L1DPL2LoadReq(
+                            _make_l1d_pl2_load_req(
                                 phys_addr=req.paddr,
                                 size=req.size,
                                 idx=req.idx,
@@ -1077,7 +1201,7 @@ class L1DCacheCL(Component):
                 elif s.l1d_pl2_load_req.rdy():
                     # Miss (P2/I4): forward, no allocation, no array write.
                     s.l1d_pl2_load_req(
-                        L1DPL2LoadReq(
+                        _make_l1d_pl2_load_req(
                             phys_addr=req.paddr,
                             size=req.size,
                             idx=req.idx,
@@ -1122,7 +1246,7 @@ class L1DCacheCL(Component):
                 # P1: unconditional write-through forwarding in the accept
                 # cycle; maintenance ops never request a push (§3.2 2f).
                 s.l1d_pl2_store_req(
-                    L1DPL2StoreReq(
+                    _make_l1d_pl2_store_req(
                         phys_addr=req.phys_addr,
                         size=req.size,
                         data=req.data,
@@ -1203,13 +1327,13 @@ class L1DCacheCL(Component):
 
             if s.state_ack_count > 0 and s.cache_ctrl_ack.rdy():
                 s.cache_ctrl_ack(
-                    CacheCtrlAck(tag=s.state_ack_data[s.state_ack_head].tag)
+                    _make_cache_ctrl_ack(s.state_ack_data[s.state_ack_head].tag)
                 )
                 s.next_ack_pop_count = 1
 
             if s.state_evict_count > 0 and s.evict_notify.rdy():
                 s.evict_notify(
-                    EvictNotify(
+                    _make_evict_notify(
                         line_addr=s.state_evict_data[s.state_evict_head].line_addr
                     )
                 )
@@ -1232,14 +1356,14 @@ class L1DCacheCL(Component):
                     if not s.lsq_dcache_va_probe_resp.rdy():
                         break
                     s.lsq_dcache_va_probe_resp(
-                        VAProbeResp(tag=e.key, hit=e.hit, data=e.data)
+                        _make_va_probe_resp(tag=e.key, hit=e.hit, data=e.data)
                     )
                     n_probe += 1
                 elif e.chan == _CHAN_LOAD:
                     if not s.lsq_dcache_load_resp.rdy():
                         break
                     s.lsq_dcache_load_resp(
-                        LoadDCacheResp(
+                        _make_load_dcache_resp(
                             idx=e.key,
                             is_frag1=e.is_frag1,
                             data=e.data,
@@ -1253,7 +1377,7 @@ class L1DCacheCL(Component):
                     if not s.lsq_dcache_store_resp.rdy():
                         break
                     s.lsq_dcache_store_resp(
-                        StoreDCacheResp(
+                        _make_store_dcache_resp(
                             idx=e.key, is_frag1=e.is_frag1, fault=e.fault
                         )
                     )
@@ -1314,6 +1438,7 @@ class L1DCacheCL(Component):
                 s.next_ctrl_inval = _make_invals()
                 s.next_ctrl_inval_count = 0
                 s.next_refill_suppress = False
+                s.next_refill_target = None
                 s.next_refill_victim_way = 0
                 s.next_refill_evict_valid = False
                 s.next_refill_evict_line_addr = 0
@@ -1408,9 +1533,11 @@ class L1DCacheCL(Component):
                     )
 
                 # 6. Refill commit (§3.4) — the only tag/data array write
-                #    site besides the store merge (I3).
-                r = s.pending_refill
-                if r is not None and r.valid and not s.next_refill_suppress:
+                #    site besides the store merge (I3).  Reads Phase A's
+                #    staged copy (R5): pending_refill was cleared by its
+                #    consumer in the cycle that staged it.
+                r = s.next_refill_target
+                if r is not None and not s.next_refill_suppress:
                     index = _extract_index(r.line_addr)
                     way = s.next_refill_victim_way
                     s.state_tag_tag[index][way] = _extract_tag(r.line_addr)
@@ -1419,7 +1546,6 @@ class L1DCacheCL(Component):
                     s._state_repl_bits[index] = _plru_touch_bits(
                         s._state_repl_bits[index], way
                     )
-                s.pending_refill = None  # last consumer clears (§2.3)
 
                 # 7. Advance the staging epoch: the commit above folded
                 #    last tick's next_fifo_push_count into state_fifo_count,
@@ -1441,6 +1567,30 @@ class L1DCacheCL(Component):
             M(s.cache_ctrl_cmd) < U(up_once_stage_refill),
             U(up_once_stage_refill) < U(up_once_classify),
             U(up_once_classify) < U(up_once_drain),
+            # R7 (2026-11-02): order the Layer-1 rdy lookaheads that read
+            # same-tick state, so they are not schedule-lucky.  Both halves
+            # order the rdy READ before the producer whose this-cycle effect
+            # it must not see:
+            #   (i) _fifo_admit() reads next_fifo_push_count/_epoch, staged
+            #       by up_once_classify.  The producer-before-rdy order is a
+            #       real combinational loop (recv -> pending slot ->
+            #       classify -> next_fifo_push_count -> rdy -> recv), so the
+            #       rdy observes REGISTERED occupancy only; see
+            #       _fifo_admit's contract.
+            #   (ii) _evict_room()/_ack_room() read the peers'
+            #       evict_notify.rdy()/cache_ctrl_ack.rdy(), whose
+            #       occupancy this cycle's drain call changes: the room
+            #       computation must see the pre-call state, because its +1
+            #       credit IS the pop the drain is about to make.
+            M(s.lsq_dcache_load_pa_req.rdy) < U(up_once_classify),
+            M(s.lsq_dcache_store_pa_req.rdy) < U(up_once_classify),
+            M(s.lsq_dcache_va_probe_pa.rdy) < U(up_once_classify),
+            M(s.l1d_pl2_load_resp.rdy) < U(up_once_classify),
+            M(s.l1d_pl2_store_resp.rdy) < U(up_once_classify),
+            M(s.pl2_refill_push.rdy) < M(s.evict_notify),
+            M(s.lsq_dcache_store_pa_req.rdy) < M(s.evict_notify),
+            M(s.cache_ctrl_cmd.rdy) < M(s.evict_notify),
+            M(s.cache_ctrl_cmd.rdy) < M(s.cache_ctrl_ack),
         )
 
     # ==================================================================
@@ -1462,8 +1612,8 @@ class L1DCacheCL(Component):
         la = line_addr & ~(s._cfg_cache_line_width - 1)
         line = None
         way = -1
-        r = s.pending_refill
-        if r is not None and r.valid and r.line_addr == la:
+        r = s.next_refill_target
+        if r is not None and r.line_addr == la:
             line = s.next_refill_line_data  # post same-cycle merge (P4)
         else:
             index = (la >> s._cfg_block_offset_width) & (

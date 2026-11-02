@@ -84,6 +84,22 @@ core<->cache loops (responses cross the core's registered pending buffers, so
 no same-cycle data dependency is lost) and uses plain ``//=`` for the acyclic
 pairs (cache<->ITLB, L1D/PL2<->CacheCtrl) plus the registered channel stubs
 for the L1D<->PL2 edges.
+
+Speculative wake (R12, plan-set 2026-11-02 P5): this TB pins the LSQ's L1/L2
+speculation-wake chain to depth 0 at CONSTRUCT (``cfg_l1_shift_depth_override``
+/ ``cfg_l2_shift_depth_override`` = 0 forwarded through O3CoreCL -> IEWCL ->
+LSQParentCL -> LQCoreCL), i.e. it declares the configuration it builds instead
+of poking the derived fields after construction.  Reason (ADR 0033 §12 Q15):
+the shift registers wake a load's dependents at the FIXED latencies
+L1_HIT_LAT/L2_HIT_LAT (params.py: "if the D-Cache model returns L1 results
+later, override").  This hierarchy's resolve time is variable (L1D -> PL2 ->
+memory, tens of cycles on a miss), so a fixed-latency speculative wake can
+precede the producer's writeback and hand consumers stale operand bytes
+(observed on rv64ui-p-fence_i: the sh's STD read a0 before the lh's data
+landed).  Depth 0 is the spec's degenerate no-speculative-ack case ("the block
+is a no-op -- early-ack ... not handled"): no speculative ack ever fires and
+dependents wake only at the producer's real completion, which is correct for
+any latency.
 """
 
 import os
@@ -185,33 +201,51 @@ class RegChannel(Component):
     freshness note describes.
     """
 
-    def construct(s, Type):
+    def construct(s, cfg_msg_type):
         s.pending_in = None
-        s.pending_out = None
+        # One-entry hand-off register: pending_in is the callee-written inbox,
+        # state_out the registered payload that crosses the edge.  up_fwd is the
+        # register's last consumer: it raises next_out_consumed, and the clock
+        # edge (which runs BEFORE @update_once in CL) clears the register, so
+        # the slot is free again before the next up_fwd.  Register cleared at
+        # the edge, never in the combinational phase (R15/R_VAR clean).
+        s.state_out = None
+        s.next_out_consumed = False
 
         def _recv(msg):
             s.pending_in = msg
 
-        s.recv = CalleeIfcCL(
-            method=_recv, rdy=lambda: s.pending_in is None, Type=Type
+        # @export: the channel's receive side is resolved by the parent TB
+        # (see the s.ch_d_* instantiations), so it is referenced from outside
+        # this component's own construct.
+        s.recv = CalleeIfcCL(  # @export
+            method=_recv, rdy=lambda: s.pending_in is None, Type=cfg_msg_type
         )
-        s.send = CallerIfcCL(Type=Type)
+        s.send = CallerIfcCL(Type=cfg_msg_type)
 
         @update_ff
         def up_reg():
             if s.reset:
                 s.pending_in = None
-                s.pending_out = None
+                s.state_out = None
+                s.next_out_consumed = False
             else:
-                if s.pending_out is None and s.pending_in is not None:
-                    s.pending_out = s.pending_in
+                # Consumed at the previous tick's forward: free the register
+                # before this edge may refill it (same-cycle throughput as a
+                # combinational clear, since @update_ff runs first).  The flag
+                # is re-armed by up_fwd (its single writer, R14b).
+                if s.next_out_consumed:
+                    s.state_out = None
+                if s.state_out is None and s.pending_in is not None:
+                    s.state_out = s.pending_in
                     s.pending_in = None
 
         @update_once
         def up_fwd():
-            if s.pending_out is not None and s.send.rdy():
-                s.send(s.pending_out)
-                s.pending_out = None
+            s.next_out_consumed = False
+            if s.state_out is not None and s.send.rdy():
+                s.send(s.state_out)
+                s.next_out_consumed = True
 
         s.up_fwd = up_fwd
 
@@ -250,6 +284,10 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
             cfg_l2_enable=cfg_l2_enable,
             cfg_predict_latency=cfg_predict_latency,
             cfg_cpred_l2_type=cfg_cpred_l2_type,
+            # R12 (plan-set 2026-11-02 P5): declare the speculative-wake policy
+            # at construct.  See the module docstring "Speculative wake".
+            cfg_l1_shift_depth_override=0,
+            cfg_l2_shift_depth_override=0,
         )
 
         # ------------------------------------------------------------------
@@ -265,7 +303,7 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
             cfg_thread_id_width=P.ThreadIdWidth,
         )
         s.itlb = ITLBCL(
-            mem_read=s._itlb_walk_mem_read,
+            cfg_mem_read=s._itlb_walk_mem_read,
             cfg_itlb_size=ITLB_SIZE,
             cfg_max_threads=max_threads,
             cfg_thread_id_width=P.ThreadIdWidth,
@@ -359,11 +397,11 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
 
         # L1D <-> PL2 through registered channel stubs (the peek harness's
         # proven recipe; see the RegChannel docstring).
-        s.ch_d_load_req = RegChannel(Type=L1DPL2LoadReq)
-        s.ch_d_store_req = RegChannel(Type=L1DPL2StoreReq)
-        s.ch_d_load_resp = RegChannel(Type=L1DPL2LoadResp)
-        s.ch_d_store_resp = RegChannel(Type=L1DPL2StoreResp)
-        s.ch_d_refill = RegChannel(Type=PL2RefillPush)
+        s.ch_d_load_req = RegChannel(cfg_msg_type=L1DPL2LoadReq)
+        s.ch_d_store_req = RegChannel(cfg_msg_type=L1DPL2StoreReq)
+        s.ch_d_load_resp = RegChannel(cfg_msg_type=L1DPL2LoadResp)
+        s.ch_d_store_resp = RegChannel(cfg_msg_type=L1DPL2StoreResp)
+        s.ch_d_refill = RegChannel(cfg_msg_type=PL2RefillPush)
         s.l1d.l1d_pl2_load_req //= s.ch_d_load_req.recv
         s.ch_d_load_req.send //= s.pl2.l1d_pl2_load_req
         s.l1d.l1d_pl2_store_req //= s.ch_d_store_req.recv
@@ -538,16 +576,16 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         Youngest (drain-order) match wins per lane -- the same byte-lane law
         as the bare-metal ``_dcache_fwd_probe``.  Captured stores are the
         tap-queue entries (oldest first) then the store-req RegChannel slots
-        (pending_out is older than pending_in).  CBO.INVAL/CLEAN/FLUSH write
-        no data; CBO.ZERO zeroes its full block.
+        (state_pending_out is older than pending_in).  CBO.INVAL/CLEAN/FLUSH
+        write no data; CBO.ZERO zeroes its full block.
         """
         word_hi = word_lo + 8
         overlay = 0
         covered = 0
         srcs = list(s._d_store_q)
         ch = s.ch_d_store_req
-        if ch.pending_out is not None:
-            srcs.append(ch.pending_out)
+        if ch.state_out is not None:
+            srcs.append(ch.state_out)
         if ch.pending_in is not None:
             srcs.append(ch.pending_in)
         for st in srcs:  # oldest -> youngest, youngest wins per lane
@@ -753,26 +791,6 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
 
     def wire_handlers(s):
         super().wire_handlers()
-
-        # Q15 (ADR 0033 §12) speculative-wakeup policy for a real cache
-        # hierarchy: the L1/L2 speculation shift registers wake a load's
-        # dependents at the FIXED latencies L1_HIT_LAT/L2_HIT_LAT (params.py:
-        # "if the D-Cache model returns L1 results later, override").  This
-        # hierarchy's resolve time is variable (L1D -> PL2 -> memory, up to
-        # tens of cycles on a miss), so a fixed-latency speculative wake can
-        # precede the producer's writeback and hand consumers stale operand
-        # bytes (observed on rv64ui-p-fence_i: the sh's STD read a0 before
-        # the lh's data landed).  The depth-0 form is the spec'd degenerate
-        # case ("the block is a no-op -- early-ack ... not handled"): with
-        # both depths 0 no speculative ack ever fires and dependents wake
-        # only at the producer's real completion, which is correct for any
-        # latency.  The fields are read live by up_once_l1_shift/
-        # up_once_l2_shift and by lsq_parent's push gates, so the
-        # post-construction assignment takes effect for the whole run (the
-        # shift-register state arrays keep their constructed size and are
-        # simply never popped).
-        s.core.iew.lsq.lq_core.cfg_l1_shift_depth = 0
-        s.core.iew.lsq.lq_core.cfg_l2_shift_depth = 0
 
         # Fetch request -> ICacheV2CL (accept gated on the cache's TWB/MSHR/
         # flush state, so Fetch holds refused requests).

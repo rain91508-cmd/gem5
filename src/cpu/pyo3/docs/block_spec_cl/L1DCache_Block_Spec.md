@@ -70,7 +70,7 @@ Notation:
 - `IndexWidth = log2(NumSets)` (default `6`)
 - `TagWidth = AddrWidth − IndexWidth − BlockOffsetWidth` (default `52`)
 - `LineDataWidth = CacheBlkSize × 8 = 512`
-- `N_rd = DcacheReadPorts = 3` (load/probe accept width), `N_wr = DcacheWritePorts = 1` (store accept width), `D_resp = ResponseBufferDepth = 3` (response FIFO depth)
+- `N_rd = DcacheReadPorts = 3` (load/probe accept width), `N_wr = DcacheWritePorts = 1` (store accept width), `D_resp = ResponseBufferDepth = 4` (response FIFO depth; a power of two so the ring wrap is a mask — plan-set 2026-11-02 R11)
 
 All combinational signals are resolved within one CL cycle (`@update_once` or direct wire). Registered signals are latched at the cycle boundary (`@update_ff`). Every `CalleeIfcCL` port buffers into `pending_*` (Layer 1); every `CallerIfcCL` call is issued from `@update_once` (Layers 2–4) only — never from `@update_ff`. `rdy()` on every callee port checks the target `pending_*` slot availability (R20).
 
@@ -356,8 +356,14 @@ Phase B reads the arrays/staged refill at `index` and compares the paddr tag; th
 
 ### 2.6 Control / Eviction Staging
 
-- `state_ctrl_commit = {valid, tag, evict_valid, evict_line_addr}` — committed at the accept+1 edge together with the cbo invalidation; consumed on the same cycle by the ack/evict calls (§3.6).
-- `state_evict = {valid, line_addr}` — committed at the refill-commit edge when a victim is dropped; consumed the same cycle by `evict_notify` (§3.7).
+Both notification paths are **bounded staging queues** drained by Phase C, not single-entry registers (the queue depths are fixed at construct and are not `O3Params` knobs):
+
+- `state_ack_data[1]` + `state_ack_head/count` — the CacheCtrl cbo acknowledgement queue (depth 1: at most one CacheCtrl cbo per cycle). Pushed from the classification phase; popped by the ack call in Phase C.
+- `state_evict_data[4]` + `state_evict_head/count` — the eviction-notify queue (depth 4 = the 3-wide response-push cap plus one slot of staging slack). Pushed when a refill victim is dropped or a cbo invalidates a line; popped by `evict_notify` in Phase C.
+
+Both are reset to `head = count = 0` and both carry a construct-time `assert count <= depth` at the commit site. A full queue is backpressure (the producer holds its pending slot and retries), never a drop.
+
+`pending_refill` is cleared by its **last consumer**, `up_once_stage_refill` (Layer 4), in the same cycle it consumes it (plan-set 2026-11-02 R5) — it does not survive to the commit edge.
 
 ### 2.7 Per-Cycle Accept State
 
@@ -573,11 +579,15 @@ Ordering constraints (same-tick combinational data flow): `M(recv) < U(up_once_s
 ```text
 tick N:
   @update_ff(up_ff_commit):
-    1. commit staged refill (if pending_refill.valid and not suppressed): tag/data write
-       at (index, victim_way), plru_touch, stage state_evict if a victim was dropped
-    2. commit store update-on-hit merges (next_store_merge) and cbo invalidations
-       (next_ctrl_commit -> state_ctrl_commit + tag invalidate)
-    3. commit PLRU touches; consume/clear next_*; reset branch when s.reset
+    1. fold the staged response pushes into the response FIFO ring (head/count)
+    2. notification queues: pops first, then this cycle's staged pushes (evict depth 4, ack depth 1)
+    3. cbo invalidations (next_ctrl_inval -> tag invalidate) — BEFORE the refill commit, so a refill
+       victim way survives the edge (§6.2 priority 1)
+    4. store update-on-hit merges (next_store_merge) — also before the refill commit: a merge into a
+       victim way dies with the victim (the store is already at PL2 — P1)
+    5. PLRU touches
+    6. refill commit (pending_refill tag/data write at (index, victim_way), evict staging)
+    7. reset branch when s.reset
   @update_once:
     Phase A — up_once_stage_refill:      (P4: refill accept ordered BEFORE classification)
       accept pending_refill; choose victim/refresh; capture evict_line_addr;
@@ -591,8 +601,17 @@ tick N:
       relay pending_pl2_*_resp into the FIFO; stage cbo reactions (§3.6)
     Phase C — up_once_drain:             (response delivery + notifications)
       drain FIFO entries into lsq_dcache_{va_probe,load,store}_resp (rdy-guarded);
-      issue cache_ctrl_ack / evict_notify from state_ctrl_commit / state_evict
+      issue cache_ctrl_ack / evict_notify from the ack/evict staging queues
 ```
+
+**`rdy()` contract (plan-set 2026-11-02 R7).** The Layer-1 `rdy()` guards are ordered **before** the
+classification block that stages this cycle's reservations (`M(<intake>.rdy) < U(up_once_classify)`, plus
+`M(pl2_refill_push.rdy) / M(store_pa_req.rdy) / M(cache_ctrl_cmd.rdy) < M(evict_notify)` and
+`M(cache_ctrl_cmd.rdy) < M(cache_ctrl_ack)`). Consequently `rdy()` reflects **registered** occupancy only;
+same-cycle reservations are the push site's job — `_fifo_push` re-checks admission and returns False, and the
+caller keeps its `pending_*` slot and retries next cycle (I10: nothing is dropped). The opposite ordering
+(producer block before the rdy guard) is a combinational loop in hardware (`recv -> pending -> classify ->
+staged count -> rdy -> recv`) and must not be reintroduced.
 
 Same-cycle hazard rules: (1) an access in Phase B sees a refill accepted in Phase A (P4/I9); (2) a same-cycle store's merge lands in `pending_refill.line_data` in Phase A and is visible to Phase B (the store classifies as a staged hit) and to the commit (P4); (3) the FIFO enqueue (Phase B) is never drained before the next cycle (delivery = enqueue + 1; the drain phase reads committed FIFO state); (4) arbitration when several Phase-B events name one line in one cycle: refill-staged content > committed arrays (the staged line is newer); a same-cycle cbo cmd suppresses the refill commit (cmd wins) and invalidates; two stores to one line cannot occur (accept width `N_wr = 1`).
 
@@ -728,8 +747,8 @@ Reset is synchronous (`@update_ff` `s.reset` branch; R17). First cycle after res
 | `DCACHE_HIT_CYCLES` / `L1_HIT_LAT` | 1 | Hit latency (params.py: `L1_HIT_LAT = DCACHE_HIT_CYCLES`). |
 | `L2_HIT_LAT` | 10 | PL2 hit latency (params.py; consumed for budgeting only — L1D's timing is event-driven). |
 | `DcacheReadPorts` | 3 | Load/probe accept width; load-response drain cap. |
-| `DcacheWritePorts` | 1 | Store accept width; store-response drain cap (W-wide TSO issue cap). |
-| `ResponseBufferDepth` | 3 | Response FIFO depth (independent parameter; = `DcacheReadPorts` in the current config). |
+| `DcacheWritePorts` | 1 | Store accept width; store-response drain cap (W-wide TSO issue cap). **Only 1 is implemented**: the construct asserts `cfg_write_ports == 1`; a multi-port store datapath is a TODO, not a silent no-op. |
+| `ResponseBufferDepth` | 4 | Response FIFO depth (independent parameter; power of two so the ring wrap is a mask — plan-set 2026-11-02 R11). |
 | `AddrWidth` / `DataWidth` / `SizeWidth` / `FaultCodeWidth` | 64 / 64 / 4 / 8 | From `O3Params`. |
 | `LineDataWidth` | `CacheBlkSize × 8` = 512 | Line data as Python int. |
 

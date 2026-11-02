@@ -69,6 +69,14 @@ class LQCoreCL(Component):
         cfg_ISS_LAT=P.ISS_LAT,  # ADR 0033 §12 Q15
         cfg_L1_HIT_LAT=P.L1_HIT_LAT,  # ADR 0033 §12 Q15
         cfg_L2_HIT_LAT=P.L2_HIT_LAT,
+        # R12 (plan-set 2026-11-02 P5): pin the speculative-wake chain depth
+        # instead of deriving it.  -1 keeps the derived depth
+        # (cfg_L*_HIT_LAT - cfg_ISS_LAT); a value >= 0 pins it.  A caller that
+        # owns the resolve-latency policy (the cachehier TB: a real variable-
+        # latency hierarchy, spec's degenerate no-speculative-ack case) declares
+        # the depth at construct instead of poking the field afterwards.
+        cfg_l1_shift_depth_override=-1,
+        cfg_l2_shift_depth_override=-1,
     ):  # ADR 0033 §12 Q15
         s.cfg_lq_size = cfg_lq_size
         s.cfg_max_threads = cfg_max_threads
@@ -352,7 +360,12 @@ class LQCoreCL(Component):
         # speculation benefit). Set L1_HIT_LAT >= 2 to enable speculation.
         # Shift direction: [0] = pop-side (fires this cycle), [-1] = push-side.
         # -------------------------------------------------------------------
-        s.cfg_l1_shift_depth = max(0, s.cfg_L1_HIT_LAT - s.cfg_ISS_LAT)
+        # R12: a value >= 0 pins the depth; -1 derives it as documented above.
+        s.cfg_l1_shift_depth = (
+            cfg_l1_shift_depth_override
+            if cfg_l1_shift_depth_override >= 0
+            else max(0, s.cfg_L1_HIT_LAT - s.cfg_ISS_LAT)
+        )
 
         # cl_check: const_func
         # D4-race fix (ADR 0033 §12 Q15): slot payload carries the producing
@@ -396,7 +409,12 @@ class LQCoreCL(Component):
         # after L1 NACK, so IQ sees (ack, nack, ack) sequence.
         # Shift direction matches L1: [0]=pop-side, [-1]=push-side.
         # -------------------------------------------------------------------
-        s.cfg_l2_shift_depth = max(0, s.cfg_L2_HIT_LAT - s.cfg_ISS_LAT)
+        # R12: a value >= 0 pins the depth; -1 derives it as documented above.
+        s.cfg_l2_shift_depth = (
+            cfg_l2_shift_depth_override
+            if cfg_l2_shift_depth_override >= 0
+            else max(0, s.cfg_L2_HIT_LAT - s.cfg_ISS_LAT)
+        )
 
         # cl_check: const_func
         # D4-race fix (ADR 0033 §12 Q15): slot payload carries the producing

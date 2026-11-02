@@ -14,6 +14,11 @@ inline into the Z3 transition function.
 Impure helpers (write state, call interfaces, allocate memory) are forbidden
 because they violate the single-writer / no-side-effects semantics that Z3
 needs.
+
+Exception: a construct-local helper with `# cl_check: const_func` on the
+line above its `def` is a declared constant factory.  R_FV12 proves it writes
+no s.*, calls no interface and returns a value, so a call to it is pure by
+contract and is not reported here.
 """
 
 import ast
@@ -27,6 +32,7 @@ from ..ast_utils import (
     ComponentInfo,
     extract_all_writes_recursive,
     extract_calls_on_s,
+    extract_const_funcs,
 )
 from ..violations import Violation
 from . import Rule
@@ -42,6 +48,11 @@ class RFV08PureUpdateFF(Rule):
       - No while loops / no recursion / for range only
 
     Impure helper calls are FORBIDDEN and cannot be waived.
+
+    A call to a construct-local helper marked `# cl_check: const_func` is a
+    constant factory, not an impure helper: R_FV12 already proves such a
+    helper writes no s.*, calls no interface and returns a value, so the call
+    is pure by contract and is not reported.
     """
 
     _BUILTINS: Set[str] = {
@@ -92,6 +103,10 @@ class RFV08PureUpdateFF(Rule):
     ) -> List[Violation]:
         violations = []
 
+        # Construct-local factories declared pure via `# cl_check: const_func`
+        # (same contract R_FV12 verifies).
+        const_funcs = extract_const_funcs(comp, source_lines)
+
         # Step 1: Analyze each helper function for purity
         # Cache results: {func_name: (is_pure, reason_if_impure)}
         purity_cache: Dict[str, tuple] = {}
@@ -110,6 +125,9 @@ class RFV08PureUpdateFF(Rule):
                         and node.func.value.id == "s"
                     ):
                         method_name = node.func.attr
+                        # Declared constant factory — pure, never reported.
+                        if method_name in const_funcs:
+                            continue
                         # If it's a known construct-internal helper, check it
                         if method_name in comp.all_construct_funcs:
                             if method_name not in purity_cache:
@@ -149,6 +167,9 @@ class RFV08PureUpdateFF(Rule):
                 if isinstance(node.func, ast.Name):
                     name = node.func.id
                     if name in self._BUILTINS:
+                        continue
+                    # Declared constant factory — pure, never reported.
+                    if name in const_funcs:
                         continue
                     if name not in comp.all_construct_funcs:
                         # Unknown external function — flag it
