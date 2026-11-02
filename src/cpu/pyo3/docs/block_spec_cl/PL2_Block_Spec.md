@@ -26,7 +26,7 @@
 |---------|------------|
 | Line | A `CacheBlkSize` = 64-byte block. Line data crosses interfaces as a 512-bit Python `int` (`line_data`); byte *i* of the line occupies bits `[8i+7 : 8i]` (little-endian). |
 | `line_addr` | `phys_addr & ~(CacheBlkSize-1)` — the 64B-aligned **byte** address of a line (width `AddrWidth`; low `BlockOffsetWidth` bits zero — the form asserted in [L1DCache_Block_Spec.md](L1DCache_Block_Spec.md) §1.12 and carried by `PL2RefillPush`/`CacheCtrlCmd`). `LineAddrWidth = AddrWidth - BlockOffsetWidth` is the internal line-INDEX width (`line_addr >> BlockOffsetWidth`) used by tag computation only. |
-| Access | One upstream load or store request, always contained in a single 64B line (the LSQ splits cross-line accesses into per-line cflows — LSQv2 §1, ADR §15 R4 — so PL2 never splits a request). Sizes are 1, 2, 4, or 8 bytes. |
+| Access | One upstream load or store request, always contained in a single 64B line (the LSQ splits cross-line accesses into per-line cflows — LSQv2 §1, ADR §15 R4 — so PL2 never splits a request). Sizes are **1–8 bytes, line-contained (v1 misaligned splits produce non-scalar pieces — R1 ruling 2026-11-01)**; this supersedes the scalar-era "1, 2, 4, or 8" assumption (a 2-frag line split such as `lw@+61` yields 3+1-byte pieces). |
 | Access class | `LOAD` or `STORE`. A store request with `cbo_type == ZERO` is class `STORE`. Maintenance requests (`cbo_type ∈ {INVAL, CLEAN, FLUSH}`) are their own class and never coalesce (§3.7). |
 | Waiter | One upstream access attached to an MSHR entry, awaiting the line fill or store merge. Carries `{idx, is_frag1, cflow_hint, want_refill, memory_type}` plus per-class payload (§2.2). |
 | MSHR | Miss-status holding register. PL2 allocates exactly one memory transaction per MSHR entry and tracks all its waiters (§2.2). PL2 owns ALL D-side miss tracking (I2). |
@@ -53,6 +53,8 @@
 - **P7 (L1D eviction):** L1D eviction is clean and notify-only (no data movement to PL2).
 - **P8 (PL2 cbo reactions):** `INVAL` → drop the line including dirty data (Zicbom-legal discard — see §3.7 for the data-loss legality); `CLEAN` → write back if dirty, keep valid; `FLUSH` → write back if dirty + invalidate. Pending refill pushes targeting an invalidated line are suppressed; any already-pushed stale content is corrected by the L1D-side rule that a later push refreshes (P4 — assumption noted, §11.2).
 
+> **TB peek freshness order (normative; shared text — identical in [L1DCache_Block_Spec.md](L1DCache_Block_Spec.md) §0):** out-of-band TB reads (icache line fills, ITLB PTE walks) use the `peek_line` observation API (L1D §1.16, PL2 §1.12) and **check L1D BEFORE PL2**: an in-flight write-through window (a store accepted at L1D but not yet accepted at PL2) makes L1D's peek fresher than PL2's; at rest the two peeks agree. The rule is sound because every store originates at L1D and travels down through PL2 (write-through, P1), so for any line both blocks know, L1D's copy is never older than PL2's.
+
 ### 0.3 Invariants
 
 - **I1 (write-back ownership)** — Dirty state for D-side lines exists ONLY in PL2. PL2 is a write-back cache: on eviction of a dirty victim, PL2 issues exactly one full-line (64B) writeback to the memory port; a clean victim is dropped with no memory traffic. *Check:* state census finds no dirty bit outside `state_dirty`; per eviction, memory-port trace shows exactly one `pl2_mem_req{is_write=True, size=64}` iff the victim was dirty.
@@ -72,7 +74,7 @@ Notation:
 - `NumSets = PL2Size / (Assoc × CacheBlkSize)`; `IndexWidth = log2(NumSets)`; `BlockOffsetWidth = log2(CacheBlkSize)`; `TagWidth = AddrWidth - IndexWidth - BlockOffsetWidth`; `LineAddrWidth = AddrWidth - BlockOffsetWidth`
 - `LSQIdxWidth = max(log2(LQSize), log2(SQSize))` (5 at defaults)
 - `MSHRIdWidth = log2(NumMSHRs)` (4 at defaults); `MemIdWidth = log2(NumMSHRs + NumWBEntries + NumNCSlots)` (5 at defaults)
-- `LineWidthBits = CacheBlkSize × 8` (512); `FaultCodeWidth = 8`; `SizeWidth = 4` (values 1/2/4/8)
+- `LineWidthBits = CacheBlkSize × 8` (512); `FaultCodeWidth = 8`; `SizeWidth = 4` (values 1..8 — any line-contained size, R1 ruling 2026-11-01)
 
 All combinational signals are resolved within one CL cycle (`@update_once` or direct wire). Registered signals are latched at the cycle boundary (`@update_ff`). All fields crossing interfaces are Python `int`/`bool` dataclass fields; widths above are the hardware-equivalent ranges.
 
@@ -87,7 +89,7 @@ Load requests forwarded by L1D (access misses; NC/IO loads per P5). One call per
 | Signal / Field | Width | Description |
 |--------|-------|-------------|
 | `phys_addr` | AddrWidth | Physical address; always within one 64B line. |
-| `size` | 4 (1/2/4/8) | Access size in bytes. |
+| `size` | 4 (1..8) | Access size in bytes — any line-contained size (R1 ruling 2026-11-01; non-scalar split pieces included). |
 | `idx` | LSQIdxWidth | LQ entry index; echoed on the response for matching (no seqnum). |
 | `is_frag1` | 1 | True for the second fragment of a split load; echoed on the response. |
 | `memory_type` | 2 | `MemoryType` (`CACHEABLE=0`, `NC=1`, `IO=2`) per ADR 0044. |
@@ -117,7 +119,7 @@ EVERY store is forwarded (P1), plus store-channel cbo maintenance requests (ADR 
 | Signal / Field | Width | Description |
 |--------|-------|-------------|
 | `phys_addr` | AddrWidth | Physical address; within one 64B line. |
-| `size` | 4 (1/2/4/8) | Store size in bytes. |
+| `size` | 4 (1..8) | Store size in bytes — any line-contained size (R1 ruling 2026-11-01); the `ZERO` block form uses `size == CacheBlkSize` (§3.5). |
 | `data` | DataWidth | Store data; the low `size` bytes are merged at `phys_addr mod 64`. Consumed only when `cbo_type ∈ {NONE, ZERO}` (§3.7). |
 | `cbo_type` | 3 | `CboType` (0=NONE regular store, 1=INVAL, 2=CLEAN, 3=FLUSH, 4=ZERO). `ZERO` behaves as a regular store carrying write data; `INVAL/CLEAN/FLUSH` are maintenance ops that do NOT consume the `data` payload. |
 | `idx` | LSQIdxWidth | SQ entry index; echoed on the response. |
@@ -212,7 +214,19 @@ No fetch buffers, fetch queues, or fetch machinery are built now. The reserved s
 
 ### 1.11 Completeness sweep
 
-Every wire/method on the block boundary appears exactly once above: 1.1–1.5 (L1D side), 1.6–1.7 (memory port), 1.8–1.9 (CacheCtrl), 1.10 (reserved, unused in this configuration). There are no other external wires: VAProbe is L1D-internal (P6), the LSQ never talks to PL2 directly (requests are derived from `lsq_dcache_ifc.py` dataclasses via L1D), and there is no snoop port in this round (§10).
+Every wire/method on the block boundary appears exactly once above: 1.1–1.5 (L1D side), 1.6–1.7 (memory port), 1.8–1.9 (CacheCtrl), 1.10 (reserved, unused in this configuration), 1.12 (observation method — not a port). There are no other external wires: VAProbe is L1D-internal (P6), the LSQ never talks to PL2 directly (requests are derived from `lsq_dcache_ifc.py` dataclasses via L1D), and there is no snoop port in this round (§10).
+
+### 1.12 TB peek (observation API): `peek_line(s, line_addr) -> Optional[int]`
+
+A CL **method call, NOT a port** — the TB's read-through visibility hook (§10 "TB wiring" visibility sub-item). Returns the full 512-bit line (Python `int`, byte *i* at bits `[8i+7:8i]`) if the block currently knows that line's content, else `None`. Read-only: no PLRU touch, no state change. The TB checks L1D BEFORE PL2 (§0 freshness note); at rest the two peeks agree.
+
+| Returned content | When |
+|--------|-------|
+| Valid array line, **including pending/unmerged store merges** | A valid way's tag matches `line_addr`; overlaid with the staged intake merges (§3.5), store requests buffered in the intake slots, and STORE-class MSHR waiter bytes — the freshest content the block will commit, i.e. what the line will be at rest. |
+| Staged fill install | A fill install staged this tick (§3.3) supersedes the arrays — the freshest version the block will commit (its content already includes the merged STORE-class waiters, I3). |
+| `None` | The block does not know the line (no valid way, no staged install). A fill that has not arrived is not predicted. |
+
+> **Latency rationale:** combinational method read of committed + staged state — the TB observes the between-tick state exactly; it is not a port precisely so it cannot perturb the schedule (and cannot close the L1D↔PL2 scheduling loop).
 
 ## 2. Internal Data Structures
 
@@ -386,9 +400,9 @@ else:
 
 1. Decode; if `cbo_type ∈ {INVAL, CLEAN, FLUSH}`: run the maintenance reaction (the §3.7 idempotent local reaction table — dual-trigger rule); the `data` payload is NOT consumed; completion = `l1d_pl2_store_resp` when the reaction completes (including writeback ACCEPTED for CLEAN/FLUSH). DONE.
 2. If `cbo_type ∈ {NONE, ZERO}` and `memory_type != CACHEABLE`: assert `want_refill == False` (I4); NC/IO single-shot path (§3.8) with `is_write=True`. DONE. (`ZERO` on NC/IO is an access-sized zero-data write — the payload is the store data.)
-3. Cacheable store (`NONE`/`ZERO`). Tag lookup with fill bypass (§4.4):
+3. Cacheable store (`NONE`/`ZERO`). **ZERO block semantics (amended 2026-11-01):** a `ZERO` request at `size == CacheBlkSize` zeroes the CacheBlkSize block CONTAINING `phys_addr` (base = `phys_addr & ~(CacheBlkSize-1)`; the payload is ignored) — every merge below operates on (block base, full block size, zero data). A `ZERO` at scalar size is an ordinary byte merge of its payload. Tag lookup with fill bypass (§4.4):
    - **Hit:** merge `data[0 +: size]` at `byte_off` into `state_data` (byte-enabled; commit at N+1, §4.4), set `state_dirty = 1`, update PLRU. Completion: emit `l1d_pl2_store_resp` at accept + `L2_HIT_LAT` (I7); when `want_refill`, ALSO enqueue a post-merge refresh push (upsert, §2.3) and gate the response on its acceptance (§3.4). **No push when `want_refill=False`** (§3.4 policy).
-   - **Miss (allocate-and-merge, P3):** MSHR allocation as STORE class (§3.2; existing same-class MSHR coalesces as a merge waiter). On fill: fetch the line from memory via the MSHR, merge the store (and any coalesced stores in arrival order), install, and — when `want_refill` — push the post-merge line (I3). Completion after merge + push issued (§3.4).
+   - **Miss (allocate-and-merge, P3):** MSHR allocation as STORE class (§3.2; existing same-class MSHR coalesces as a merge waiter). On fill: fetch the line from memory via the MSHR, merge the store (and any coalesced stores in arrival order), install, and — when `want_refill` — push the post-merge line (I3). Completion after merge + push issued (§3.4). **ZERO full-line overwrite (R3 ruling 2026-11-01):** a `size == CacheBlkSize` `ZERO` miss allocates/updates the line as **zeros (dirty) with NO memory fetch** — a full-line write needs no fetch-then-merge: the STORE-class MSHR skips the memory transaction entirely and goes straight to the install path with zero fill data, so the arrival-order waiter merge yields zeros + any later coalesced stores' bytes. Coalescing into an already-fetching MSHR stays on the normal path (the merge-at-install is equivalent). **Merges win over fill data at install (same ruling):** a fill arriving for a line the arrays already hold must not clobber the fresher content — the fill is the memory snapshot taken at issue time, older than every merge already applied — so the install refreshes the existing way (content = fresh view, §5.1 rule).
 
 > **Caller:** L1D, forwarding EVERY store (P1) and store-channel cbo requests (ADR 0018). Store ordering across cycles is the store channel's single-slot accept order (DcacheWritePorts = 1); overlapping same-line stores merge in program order.
 
@@ -408,7 +422,7 @@ Both entry points drive one reaction engine over `line_addr`. **Dual trigger (no
 | `INVAL` (1) | Drop the line INCLUDING dirty data (no writeback). **Data-loss legality (normative):** this is Zicbom-legal — `cbo.inval` is defined to discard the copy without writeback; software that needs the data must execute `cbo.clean` first. PL2 must not "helpfully" write back. Queued refill pushes for the line are suppressed (§3.6). | Ack / `store_resp` when the local drop is committed. |
 | `CLEAN` (2) | If valid AND dirty: capture the line into the writeback buffer (write-back), clear `state_dirty`, KEEP `state_valid`. If not dirty or absent: no memory traffic. | Ack / `store_resp` when the writeback is ACCEPTED on `pl2_mem_req` (or immediately if none needed). |
 | `FLUSH` (3) | If valid AND dirty: writeback (as CLEAN). Then invalidate (`state_valid = 0`). Queued refill pushes for the line are suppressed. | As CLEAN + invalidate committed. |
-| `ZERO` (4) | NOT a maintenance op at PL2: behaves as a regular store carrying write data (§3.5). | As a store. |
+| `ZERO` (4) | NOT a maintenance op at PL2: a store op with **block semantics** (§3.5) — at `size == CacheBlkSize` it zeroes the CacheBlkSize block CONTAINING `phys_addr` (base = `phys_addr & ~(CacheBlkSize-1)`, payload ignored), **allocating/updating the line as zeros (dirty) with NO memory fetch (R3 ruling 2026-11-01 — a full-line write needs no fetch-then-merge)**; at scalar size it is a regular store carrying write data. | As a store. |
 | `NONE` (0) | Regular store (§3.5). | As a store. |
 
 - Command on an absent line (no MSHR, no queue entry): INVAL/CLEAN/FLUSH complete immediately (nothing to drop/write/flush).
@@ -539,6 +553,8 @@ Miss-level throughput is bounded by `NumMSHRs` (16) outstanding lines; sustained
 3. Cycle N+1+mem_lat: `pl2_mem_resp{id, data, error=0}`; `FILL_DONE`; victim selected; install (clean or dirty victim → writeback capture first, I6); push upsert enqueued (§3.3).
 4. Next cycle: push ACCEPT on `pl2_refill_push` (L1D rdy) — L1D receives the line (P2). Response exits the pipeline at `max(fill+1, N+L2_HIT_LAT)` (I7): `l1d_pl2_load_resp{idx, cflow_hint, data}`.
 5. MSHR frees once all `resp_issued` and `push_done` set.
+
+> **Merges win at response/send time (R3 ruling 2026-11-01, normative):** every waiter response and every refill-push payload is computed from the **freshest merge state at response/send time** — committed/pending store merges (including `ZERO`) always win over in-flight fill data. Pending merges = STORE-class MSHR waiters (committed + same-tick staged coalesces), same-tick staged intake hit-merges, and store requests still in the intake slots; the committed array / staged install is the base when the block knows the line, and `fill_data`/queued content otherwise (overlaid with the pending merges). This closes the fill-vs-merge race: a coalesced load that fills from stale memory must answer post-merge bytes (§5.2), and a queued push reflects merges accepted after its enqueue. The same fresh-view content law is the install base (§3.5).
 
 ### 5.2 Coalesced Misses
 
@@ -716,11 +732,11 @@ The stub L1D also plays the L1D-side rules (P4/P6/P7) by construction; a joint i
 
 | Excluded | Reason / owner / re-entry trigger |
 |----------|-----------------------------------|
-| CacheCtrl block implementation | Only the port contract + reactions are in scope (§1.8/§3.7). The producer block (fence/commit-driven) lands with the fence-machinery round. |
+| CacheCtrl block implementation | **Implemented** ([CacheCtrl_Block_Spec.md](CacheCtrl_Block_Spec.md), `o3/cache_ctrl_cl.py`): cmd fan-out + aggregated ack + `evict_notify`→`release` forwarding; the release edge is **TB-sink until LSQv2**. Only the port contract + reactions are in PL2's scope (§1.8/§3.7). | LSQv2 cutover rewires the release edge. |
 | Sbuffer (write buffering, line merging, forceWrite) | Future PL2 enhancement. Re-entry: when it lands, (a) I8's "no write buffering" census flips and Commit's `has_stores_to_wb` gate must also see PL2/Sbuffer empty (LSQv2 §3.7(i)); (b) the §5.4 suppression policy must be re-examined against buffered writes. |
 | Instruction-fetch serving (unified I+D) | Reserved port names only (§1.10); fetch buffers/machinery belong to the icache-side round. |
 | Bus side-effect modeling (device semantics, idempotence) | Future; revisit with O3↔PL2 wiring (LSQv2 §1 out-of-scope row — G-44 discharged the ordering hook; only side effects remain). The `memory_type` field on `pl2_mem_req` is carried now for it (ADR 0044). |
-| TB wiring + gem5 bridge migration | Out of scope this round (block-level scope only). Re-entry: the O3↔PL2 wiring round (LSQv2 §3.7(ii)) migrates the three TB-served memory interfaces to PL2-served and the gem5 bridge from `pymtl3/gem5_bridge.py` to this block's memory port. |
+| TB wiring + gem5 bridge migration | Out of scope this round (block-level scope only). **Visibility sub-item discharged:** the `peek_line` read-through (§1.12) is implemented (same in L1D §1.16), with the L1D-before-PL2 freshness order (§0). Re-entry: the O3↔PL2 wiring round (LSQv2 §3.7(ii)) migrates the three TB-served memory interfaces to PL2-served and the gem5 bridge from `pymtl3/gem5_bridge.py` to this block's memory port. |
 | Legacy `pymtl3/pl2_cache.py` migration | Superseded by this block (§11.3); migrating its importers is out of scope this round. |
 | Fence `has_stores_to_wb` PL2-empty gate | Documented future consequence only (I8, §0 ruling block); not built. |
 | Snoop/probe port to PL2 | PL2 receives no probes (P6); if a coherent-snoop producer appears, the E1 release port (LSQv2 §3.2) is the integration point — a future decision. |

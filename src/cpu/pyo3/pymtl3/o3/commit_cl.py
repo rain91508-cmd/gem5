@@ -627,10 +627,17 @@ class CommitCL(Component):
         # up_commit.)
         def _p7_boundary_pos(_tid, _idx, _prev):
             if _idx >= 0 and s._next_bc_rob_max_entries[_tid] > 0:
-                _an = s._next_bc_rob_alloc_count[_tid] - (
-                    (s._next_bc_rob_alloc_ptr[_tid] - _idx)
-                    % s._next_bc_rob_max_entries[_tid]
-                )
+                _me_p = s._next_bc_rob_max_entries[_tid]
+                _age_p = (s._next_bc_rob_alloc_ptr[_tid] - _idx) % _me_p
+                # Occupancy-aware age (ADR 0010 amendment): at the full ring
+                # (count == max_e, head == tail) the oldest entry's age is
+                # max_e, but the raw mod form computes 0.  count derives from
+                # the free-entries export (Dynamic policy, single partition).
+                if _age_p == 0 and (
+                    s._cfg_rob_size - s._next_bc_free_rob_entries[_tid]
+                ) == _me_p:
+                    _age_p = _me_p
+                _an = s._next_bc_rob_alloc_count[_tid] - _age_p
                 if _prev:
                     _an -= 1
                 return _an

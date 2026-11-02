@@ -38,7 +38,7 @@ from pymtl3 import (
 from .interfaces.fu_complete_ifc import (
     LSQExecuteRespBundle,  # rv64ua SC result
 )
-from .interfaces.lsq_dcache_ifc import StoreToDCacheReq
+from .interfaces.lsq_dcache_ifc import CboType, StoreToDCacheReq
 from .interfaces.types import (
     FaultInfo,
     as_fault_info,
@@ -601,7 +601,7 @@ class SQStoreCL(Component):
         s.pending_forward_tag = 0
         s.pending_forward_phys_addr = 0
         s.pending_forward_size = 0
-        s.pending_forward_sq_head = 0
+        s.pending_forward_sq_snap = 0
         s.pending_forward_tid = 0
 
         s.pending_set_reservation = False
@@ -942,7 +942,7 @@ class SQStoreCL(Component):
                 tag,
                 phys_addr,
                 size,
-                sq_head,
+                load_sq_snap,
                 tid=0,
                 load_is_atomic=False,
                 load_sq_idx=-1,
@@ -959,29 +959,29 @@ class SQStoreCL(Component):
                 waiting_sq_idx = 0
                 lq_idx = tag  # tag is the caller's LQ index (passed as idx)
 
-                # Per-thread partition scan (Spec §2.1)
-                # Scan OLDER stores: from sq_head-1 (youngest store at load
-                # dispatch time = sqIt) DOWN to store_head (oldest store still
-                # in SQ).  Stores inserted AFTER the load was dispatched are
-                # NOT scanned here — violation_check handles them when their
-                # PA becomes known.
+                # Per-thread partition scan (Spec §2.1, §3.3 amended).
+                # M5: select OLDER stores by the MONOTONE ALLOC KEY — the age
+                # law the violation CAM already uses (ADR 0042 seqnum-age
+                # keys): a store is older than the load iff
+                # entry["sq_alloc"] < load_sq_snap (the load's SQ allocation
+                # snapshot at dispatch) — NOT by ring positions.  The old
+                # ring window [store_head, sq_head) aliases at the full ring
+                # (head == tail reads as an empty window) and silently drops
+                # older stores.  Stores inserted AFTER the load was dispatched
+                # (sq_alloc >= load_sq_snap) are NOT scanned here —
+                # violation_check handles them when their PA becomes known.
+                # The walk is youngest-first (descending key) so "youngest
+                # match wins" is preserved.
                 base = tid * s.cfg_sq_per_thread
-                local_store_head = s.state_store_head[tid]
-                local_sq_head = (
-                    sq_head - base
-                )  # convert global sq_head to local
-                for offset in range(s.cfg_sq_per_thread):
-                    local_idx = (
-                        local_sq_head - 1 - offset
-                    ) % s.cfg_sq_per_thread
-                    if (
-                        local_idx
-                        == (local_store_head - 1) % s.cfg_sq_per_thread
-                    ):
-                        break  # reached SQ head — stop
-                    idx = base + local_idx
+                older = []
+                for local_idx in range(s.cfg_sq_per_thread):
+                    e = s.state_sq[base + local_idx]
+                    if e["valid"] and e["sq_alloc"] < load_sq_snap:
+                        older.append((e["sq_alloc"], base + local_idx))
+                older.sort(reverse=True)
+                for _age_key, idx in older:
                     entry = s.state_sq[idx]
-                    if not entry["valid"] or not entry["eff_addr_valid"]:
+                    if not entry["eff_addr_valid"]:
                         continue
                     # rv64ua: a FAILED SC (reservation lost) never wrote to
                     # memory — its SQ entry must NOT forward its (never-written)
@@ -1005,14 +1005,27 @@ class SQStoreCL(Component):
                     # paired entry is recycle-safe per the P1 argument).
                     if load_is_atomic and idx == load_sq_idx:
                         continue
-                    # Skip cache_maintenance stores (Spec §3.3 decision matrix)
-                    if entry["cache_maintenance"]:
+                    # Skip cache_maintenance stores (Spec §3.3 decision matrix).
+                    # R3 (2026-11-01): ZERO carries data — it participates as
+                    # an ordinary data store (its data is the zeroed block);
+                    # INVAL/CLEAN/FLUSH have no data and stay excluded.
+                    if entry["cache_maintenance"] and (
+                        entry["cbo_type"] != CboType.ZERO.value
+                    ):
                         continue
                     # G2: split stores are non-forwardable (ADR 0021 C10)
                     if entry["split"] is not None:
                         continue
                     st_s = entry["phys_addr"]
                     st_e = entry["phys_addr"] + entry["size"]
+                    st_data = entry["store_data"]
+                    if entry["cache_maintenance"]:
+                        # ZERO block form: zeroes the block CONTAINING
+                        # phys_addr — normalize the covered range and the
+                        # forwarded payload (zeros).
+                        st_s = entry["phys_addr"] & ~(P.CacheBlkSize - 1)
+                        st_e = st_s + P.CacheBlkSize
+                        st_data = 0
                     if req_s < st_e and req_e > st_s:
                         # ADR 0027: waiting_data store (PA valid, data NOT
                         # valid) — register dynamic dependency instead of
@@ -1098,7 +1111,7 @@ class SQStoreCL(Component):
                             # data+2 returned 0x9a instead of 0x9b).
                             _fwd_offset = req_s - st_s
                             found_data = (
-                                entry["store_data"] >> (_fwd_offset * 8)
+                                st_data >> (_fwd_offset * 8)
                             ) & ((1 << (size * 8)) - 1)
                             break
                         else:
@@ -1112,7 +1125,7 @@ class SQStoreCL(Component):
                 s.pending_forward_tag = tag
                 s.pending_forward_phys_addr = phys_addr
                 s.pending_forward_size = size
-                s.pending_forward_sq_head = sq_head
+                s.pending_forward_sq_snap = load_sq_snap
                 s.pending_forward_tid = tid
                 s.pending_forward_processed = False
 
@@ -1131,14 +1144,10 @@ class SQStoreCL(Component):
                 if os.environ.get("LRSC_DEBUG") and phys_addr == 0x80002008:
                     # Show the SQ entries scanned (state snapshot) for this LR query.
                     _snap = []
-                    _b2 = tid * s.cfg_sq_per_thread
-                    for _o in range(s.cfg_sq_per_thread):
-                        _li = (local_sq_head - 1 - _o) % s.cfg_sq_per_thread
-                        if _li == (local_store_head - 1) % s.cfg_sq_per_thread:
-                            break
-                        _e = s.state_sq[_b2 + _li]
+                    for _k_dbg, _i_dbg in older:
+                        _e = s.state_sq[_i_dbg]
                         _snap.append(
-                            f"sq{_li}:seq{_e['seqnum']}sc={_e['is_sc']}"
+                            f"sq{_i_dbg}:seq{_e['seqnum']}sc={_e['is_sc']}"
                             f"at={_e['is_atomic']}eff={_e['eff_addr_valid']}"
                             f"cmp={_e['completed']}fsm={_e['fsm']}"
                             f"fail={_e.get('sc_failed')}"
@@ -1833,15 +1842,29 @@ class SQStoreCL(Component):
                             # Revision 7: violation scan fires at the TLB
                             # response (covers the ADR 0030 direct-EA SC, whose
                             # fsm goes idle→executed without 'translated').
-                            # CBO stores skip the scan (ADR 0018).
-                            if not entry["cache_maintenance"]:
+                            # CBO stores skip the scan (ADR 0018) — except
+                            # ZERO, which carries data (R3, 2026-11-01) and
+                            # scans as an ordinary data store over the block
+                            # it zeroes.
+                            if not entry["cache_maintenance"] or (
+                                entry["cbo_type"] == CboType.ZERO.value
+                            ):
                                 _c = s.pending_violation_push_count
-                                s.pending_violation_push_paddrs[_c] = entry[
-                                    "phys_addr"
-                                ]
-                                s.pending_violation_push_sizes[_c] = entry[
-                                    "size"
-                                ]
+                                if entry["cbo_type"] == CboType.ZERO.value:
+                                    _zs = entry["phys_addr"] & ~(
+                                        P.CacheBlkSize - 1
+                                    )
+                                    s.pending_violation_push_paddrs[_c] = _zs
+                                    s.pending_violation_push_sizes[_c] = (
+                                        P.CacheBlkSize
+                                    )
+                                else:
+                                    s.pending_violation_push_paddrs[_c] = (
+                                        entry["phys_addr"]
+                                    )
+                                    s.pending_violation_push_sizes[_c] = entry[
+                                        "size"
+                                    ]
                                 s.pending_violation_push_idxs[_c] = idx
                                 s.pending_violation_push_seqnums[_c] = entry[
                                     "seqnum"
@@ -2017,27 +2040,31 @@ class SQStoreCL(Component):
                 lq_idx = s.pending_forward_tag  # caller's LQ index
 
                 base = tid * s.cfg_sq_per_thread
-                local_store_head = s.state_store_head[tid]
-                local_sq_head = s.pending_forward_sq_head - base
-                # Scan OLDER stores: from sq_head-1 (youngest store at load
-                # dispatch time = sqIt) DOWN to store_head (oldest store still
-                # in SQ).  Stores inserted AFTER the load was dispatched
-                # (positions sq_head..tail-1) are NOT scanned here — they are
-                # handled by violation_check when their PA becomes known.
-                # Break when we've scanned past store_head (reached
-                # store_head-1).
-                for offset in range(s.cfg_sq_size // s.cfg_max_threads):
-                    local_idx = (
-                        local_sq_head - 1 - offset
-                    ) % s.cfg_sq_per_thread
-                    if (
-                        local_idx
-                        == (local_store_head - 1) % s.cfg_sq_per_thread
-                    ):
-                        break  # reached SQ head — stop
-                    idx = base + local_idx
+                # M5 (mirrors _forward_method): OLDER stores are selected by
+                # the MONOTONE ALLOC KEY (entry["sq_alloc"] < the load's
+                # dispatch key, ADR 0042 age law), NOT by ring positions —
+                # the ring window aliases at the full ring.  Youngest-first,
+                # via a bounded rank selection (no dynamic allocation): rank
+                # r picks the r-th largest sq_alloc below the snapshot.
+                _prev_key = s.pending_forward_sq_snap
+                for _rank in range(s.cfg_sq_per_thread):
+                    _sel = -1
+                    _sel_key = -1
+                    for _si in range(s.cfg_sq_per_thread):
+                        _c = s.next_sq_A[base + _si]
+                        if (
+                            _c["valid"]
+                            and _prev_key > _c["sq_alloc"]
+                            and _c["sq_alloc"] > _sel_key
+                        ):
+                            _sel_key = _c["sq_alloc"]
+                            _sel = _si
+                    if _sel < 0:
+                        break
+                    _prev_key = _sel_key
+                    idx = base + _sel
                     entry = s.next_sq_A[idx]
-                    if not entry["valid"] or not entry["eff_addr_valid"]:
+                    if not entry["eff_addr_valid"]:
                         continue
                     # rv64ua: a FAILED SC (reservation lost) never wrote to
                     # memory — its SQ entry must NOT forward its (never-written)
@@ -2785,7 +2812,13 @@ class SQStoreCL(Component):
                         StoreToDCacheReq(
                             phys_addr=sp["frag1_paddr"],
                             size=sp["frag1_size"],
-                            data=entry["store_data"],
+                            # M3 (2026-11-01): store_data is right-aligned to
+                            # the store's start address (P6 byte-select
+                            # convention), so frag1's payload is the HIGH
+                            # frag0_size bytes — shift them down to the
+                            # right-aligned frag1 position (mirrors the load
+                            # splice f0 | f1 << f0_size*8).
+                            data=entry["store_data"] >> (sp["frag0_size"] * 8),
                             cbo_type=entry["cbo_type"],
                             idx=idx,
                             is_frag1=True,
@@ -3281,7 +3314,7 @@ class SQStoreCL(Component):
                 s.pending_forward_tag = 0
                 s.pending_forward_phys_addr = 0
                 s.pending_forward_size = 0
-                s.pending_forward_sq_head = 0
+                s.pending_forward_sq_snap = 0
                 s.pending_forward_tid = 0
                 s.pending_set_reservation = False
                 s.pending_set_reservation_addr = 0

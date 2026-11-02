@@ -454,11 +454,19 @@ class ROBCL(Component):
             Valid only while the entry is live (age < count); positions are
             only ever compared against other live/captured positions, which
             is exactly the comparison domain the seqnum versions used.
+
+            Occupancy-aware age (ADR 0010 amendment): the raw mod form
+            aliases at the full ring (count == max_e and head == tail), where
+            the head entry's age must be max_e but ``(tail - rob_idx) % max_e``
+            computes 0.  Disambiguate with occupancy; equivalently
+            ``((tail - rob_idx - 1) % max_e) + 1`` (domain [1..max_e]).
             """
             max_e = s._state_max_entries[tid]
             if max_e <= 0:
                 return 0
             age = (s._state_tail_ptr[tid] - rob_idx) % max_e
+            if age == 0 and s._state_count[tid] == max_e:
+                age = max_e
             return s._state_alloc_count[tid] - age
 
         s._alloc_no_of = _alloc_no_of

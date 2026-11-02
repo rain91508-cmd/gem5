@@ -749,6 +749,10 @@ class LQCoreCL(Component):
         s.pending_violation_detected = False
         s.pending_violation_seqnum = 0
 
+        # R2 (2026-11-01): deferred-violation fire queue (Layer-1 buffer of
+        # the deferred_violation CalleeIfcCL; consumed by up_process).
+        s.pending_deferred_queue = []
+
         # C3: pending TLBI invalidation (Spec §1.10, §3.8) - per-thread.
         # Buffered by tlbi_inv CalleeIfcCL; consumed by up_once_tlbi_stale_mark
         # which applies stale markings DIRECTLY in @update_once (no longer
@@ -772,7 +776,7 @@ class LQCoreCL(Component):
         # CallerIfcCL outputs
         s.forward_query = (
             CallerIfcCL()
-        )  # @export  (tag, phys_addr, size, sq_head)
+        )  # @export  (tag, phys_addr, size, load_sq_snap)
         s.lsq_execute_resp = CallerIfcCL()  # @export  (LSQExecuteRespBundle via
         # create_load/create_store; Batch 11/G11: bare fault field DELETED, fault_info carried)
         s.violation_signal = (
@@ -1134,6 +1138,30 @@ class LQCoreCL(Component):
 
         s.violation_check = CalleeIfcCL(
             method=_violation_method(), rdy=lambda: True
+        )
+
+        # Layer 1: deferred_violation CalleeIfcCL (R2, 2026-11-01 — deferred
+        # violation repair).  Called by the parent's translate_result path
+        # when a load whose mark (`deferred_viol_check`) says the translate-
+        # time scan skipped it has now completed translation and overlaps an
+        # older store.  Buffers the fire; up_process (running after
+        # parent.up_process) raises the SAME repair path as the scan:
+        # sticky+ack state + violation_signal with the LOAD as squash target.
+        def _deferred_violation_method():
+            def method(idx, store_seqnum=0, store_pc=0):
+                s.pending_deferred_queue.append(
+                    {
+                        "idx": idx,
+                        "store_seq": store_seqnum,
+                        "store_pc": store_pc,
+                    }
+                )
+
+            return method
+
+        s.deferred_violation = CalleeIfcCL(
+            method=_deferred_violation_method(),
+            rdy=lambda: len(s.pending_deferred_queue) < s.cfg_lq_size,
         )
 
         # Layer 1: violation_ack CalleeIfcCL — clears sticky violation state (Spec §1.1, §3.7)
@@ -2112,6 +2140,39 @@ class LQCoreCL(Component):
             # since the previous tick.
             s.pending_set_phys_addrs = []
 
+            # R2 (2026-11-01, deferred violation repair): consume the
+            # deferred_violation fires staged by the parent's translate_result
+            # path.  The repair uses the SAME path the translate-time scan
+            # uses: sticky+ack state (oldest-wins; a second violation on the
+            # same thread before violation_ack is dropped, not queued) and
+            # violation_signal with the invalidated LOAD as the squash target.
+            for _dv in s.pending_deferred_queue:  # cl_check: allow=R23  (bounded per-tick call queue, same shape as pending_set_phys_addrs)
+                idx = _dv["idx"]
+                if not (0 <= idx < s.cfg_lq_size):
+                    continue
+                entry = s.next_lq_A[idx]
+                if not entry["valid"]:
+                    continue
+                tid = entry["tid"]
+                if s.state_violation_valid[tid] or s.pending_violation_commit:
+                    break  # sticky guard: drop (Spec §3.7)
+                s.pending_violation_detected = True
+                s.pending_violation_commit = True
+                s.pending_violation_commit_tid = tid
+                s.pending_violation_commit_store_seq = _dv["store_seq"]
+                s.pending_violation_commit_store_pc = _dv["store_pc"]
+                s.pending_violation_commit_load_seq = entry["seqnum"]
+                s.pending_violation_commit_load_pc = entry["pc"]
+                s.violation_signal(
+                    tid,
+                    entry["seqnum"],
+                    entry["pc"],
+                    entry["rob_idx"],
+                    entry.get("sre_id", -1),
+                )
+                break  # one fire per tick (the sticky drops the rest)
+            s.pending_deferred_queue = []
+
             # Batch 6: batch drain -- process EVERY staged response this
             # cycle (spec §7: drained in @update_once, one @update_once
             # pass per batch). Loop bound is the state count snapshot;
@@ -2336,6 +2397,11 @@ class LQCoreCL(Component):
                         if not entry["valid"] or entry["tid"] != vtid:
                             continue
                         if not entry["eff_addr_valid"]:
+                            # R2 (2026-11-01): NOT a silent hole — the deferred
+                            # violation repair (LSQParentCL translate_result
+                            # path) re-checks every load at its own translation
+                            # completion against the stores whose scans it
+                            # outlived, with this same window law.
                             continue
                         strictly_ordered = entry.get("strictly_ordered", False)
                         if strictly_ordered:
@@ -2850,7 +2916,7 @@ class LQCoreCL(Component):
 
                 phys_addr = entry["phys_addr"]
                 size = entry["size"]
-                sq_head = entry["sq_head"]
+                sq_snap = entry["sq_snap"]
 
                 # Stage B: SQ CAM forward search (combinational)
                 # ADR 0027: forward_query returns 6-tuple
@@ -2872,7 +2938,7 @@ class LQCoreCL(Component):
                         idx,
                         phys_addr,
                         size,
-                        sq_head,
+                        sq_snap,
                         tid=entry["tid"],
                         load_is_atomic=entry["is_atomic"],
                         load_sq_idx=entry["sq_idx"],
@@ -3231,6 +3297,11 @@ class LQCoreCL(Component):
             M(s.set_phys_addr) < U(up_process),
             M(s.insert.rdy) < U(up_process),
             M(s.set_phys_addr.rdy) < U(up_process),
+            # R2 (2026-11-01): deferred_violation is called by
+            # parent.up_process (translate_result path) and consumed by
+            # up_process — same M<U propagation as insert/set_phys_addr.
+            M(s.deferred_violation) < U(up_process),
+            M(s.deferred_violation.rdy) < U(up_process),
             # P1 class F: set_execute_fields is called by parent.up_process
             # in the execute_load processing; M<U orders it before up_process
             # applies the buffered fields (same-cycle M<U, legitimate).
@@ -3318,6 +3389,7 @@ class LQCoreCL(Component):
                 s.pending_insert_sq_head = 0
                 s.pending_insert_tid = 0
                 s.pending_set_phys_addrs = []
+                s.pending_deferred_queue = []  # R2 reset
                 # P1 class F/G: reset the execute-field buffer.
                 s.pending_execute_fields_count = 0
                 s.pending_execute_fields_idx = [0] * s.cfg_lq_size

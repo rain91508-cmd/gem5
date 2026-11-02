@@ -48,6 +48,22 @@ alloc_no_of(tid, rob_idx) = alloc_count[tid] − ((tail_ptr[tid] − rob_idx) mo
   retires; live-entry comparisons use the current window), so the **half-range
   assert** (`F2`) enforces the limit with a full window to spare.
 
+> **Amended 2026-11-01 (occupancy-aware age law).** The mod-form age above
+> aliases at the **full ring**: when `count == max_entries` the ring is
+> `head == tail`, and the oldest (head) entry's true FIFO rank is
+> `max_entries`, but `(tail_ptr − slot) mod max_entries` computes `0` — the
+> position then overshoots by `max_entries` and poisons
+> `last_retired_alloc_no` (observed: `rob_cl.py` boundary assert on
+> `rv64ui-p-ld_st` under the cachehier TB). The normative age law is
+> therefore **occupancy-aware**: when the raw age is `0` **and**
+> `count == max_entries`, the age is `max_entries`; equivalently
+> `age(slot) = ((tail_ptr − slot − 1) mod max_entries) + 1` (domain
+> `[1 .. max_entries]` for live entries). This applies to every site that
+> derives a position from a ring slot: `ROBCL._alloc_no_of`,
+> `CommitCL._p7_boundary_pos`, and the RenameMap restore-CAM boundary rank
+> `ext(B) = (A − B) mod M` (which takes the same law in its domain form, no
+> live count needed).
+
 ### Boundary transport — `(slot, prev)`, not a pre-decremented index
 
 Every squash origin ships the **unoffset instruction slot** plus a

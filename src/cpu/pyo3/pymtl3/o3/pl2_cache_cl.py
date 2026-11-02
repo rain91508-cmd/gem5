@@ -114,7 +114,7 @@ Judgment calls on spec ambiguities (each also listed in the task report):
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from pymtl3 import (
     CalleeIfcCL,
@@ -701,9 +701,21 @@ class PL2CacheCL(Component):
             return -1
 
         def _size_ok(paddr, size):
+            # R1 (2026-11-01): any line-contained size 1..8 is legal — the
+            # L1D's 2-frag line split yields non-scalar pieces (e.g. lw@+61
+            # -> 3+1).  Line containment is still mandatory.
             return (
-                size in (1, 2, 4, 8)
+                1 <= size <= 8
                 and _byte_off_of(paddr) + size <= s._cfg_cache_line_width
+            )
+
+        def _is_zero_block(req):
+            # cbo.zero block form (size == CacheBlkSize): zeroes the block
+            # CONTAINING phys_addr (base = phys_addr & ~(CacheBlkSize-1)),
+            # payload ignored (block size == line width here).
+            return (
+                req.cbo_type == CboType.ZERO.value
+                and req.size == s._cfg_cache_line_width
             )
 
         # Exposed for block-test white-box helpers (icache_cl precedent).
@@ -714,6 +726,74 @@ class PL2CacheCL(Component):
         s._plru_walk = _plru_walk
         s._extract_bytes = _extract_bytes
         s._merge_bytes = _merge_bytes
+        s._is_zero_block = _is_zero_block
+
+        def _store_overlay(line_addr, line):
+            """Overlay every PENDING store-merge for `line_addr` on `line`.
+
+            R3 (2026-11-01, merges-win-at-response-time): committed/pending
+            merges — including ZERO — always win over in-flight fill data, so
+            waiter responses and refill-push content are computed from the
+            freshest merge state at response/send time.  Pending = STORE-class
+            MSHR waiters (committed entries + this tick's staged coalesces),
+            this tick's staged intake hit merges, and store requests still in
+            the intake slots.  Bounded scans over the fixed MSHR/waiter/staging
+            arrays (cl_check note, module header).
+            """
+            for k in range(s._cfg_num_mshrs):
+                m = s._state_mshr[k]
+                if (
+                    not m.valid
+                    or m.access_class != CLS_STORE
+                    or m.line_addr != line_addr
+                ):
+                    continue
+                for wi in range(s._cfg_max_waiters):
+                    if wi >= m.num_waiters:
+                        break
+                    w = m.waiters[wi]
+                    line = _merge_bytes(
+                        line, _byte_off_of(w.phys_addr), w.size, w.data
+                    )
+                for (ck, cw, _cb) in s._next_mshr_coalesce:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+                    if ck == k:
+                        line = _merge_bytes(
+                            line, _byte_off_of(cw.phys_addr), cw.size, cw.data
+                        )
+            index = _index_of(line_addr)
+            for (mi, mw, mask, value) in s._next_merge:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+                if mi == index and _line_of_way(mi, mw) == line_addr:
+                    line = (line & ~mask) | value
+            for req in s._pending_store_reqs:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+                if req is None or req.memory_type != MemoryType.CACHEABLE.value:
+                    continue
+                if req.cbo_type not in (
+                    CboType.NONE.value,
+                    CboType.ZERO.value,
+                ):
+                    continue
+                _ea = req.phys_addr
+                _ed = req.data
+                if _is_zero_block(req):
+                    _ea = _line_addr_of(req.phys_addr)
+                    _ed = 0
+                if _line_addr_of(_ea) != line_addr:
+                    continue
+                line = _merge_bytes(line, _byte_off_of(_ea), req.size, _ed)
+            return line
+
+        def _fresh_line(line_addr, fallback):
+            """Freshest content for `line_addr` at response/send time (R3).
+
+            The committed arrays / staged install carry the merged-into state;
+            `fallback` (fill data / queued push content) is used only when the
+            block does not know the line, and is itself overlaid with the
+            pending merges.  Mirrors peek_line's view.
+            """
+            line = s.peek_line(line_addr)
+            if line is not None:
+                return line
+            return _store_overlay(line_addr, fallback)
 
         def _push_event_match(line_addr, gate_cycle):
             """Same-tick push accept/suppress visible to the gate check."""
@@ -880,6 +960,21 @@ class PL2CacheCL(Component):
             entry.push_needed = waiter.want_refill
             entry.num_waiters = 1
             entry.waiters[0] = waiter
+            # R3 (2026-11-01, ZERO is a full-line overwrite): a size-64
+            # cbo.zero allocates/updates the line as zeros (dirty) with NO
+            # memory fetch — a full-line write needs no fetch-then-merge.
+            # Skip the memory transaction entirely: the entry goes straight
+            # to the install-retry state with zero fill data (the generic
+            # arrival-order waiter merge then yields zeros + any later stores'
+            # bytes).  Coalesces into an ALREADY-fetching MSHR stay on the
+            # normal path (the merge-at-install is equivalent).
+            if (
+                waiter.cbo_type == CboType.ZERO.value
+                and waiter.size == s._cfg_cache_line_width
+            ):
+                entry.fill_data = 0
+                entry.state = ST_FILL_DONE
+                entry.fill_done_cycle = s._state_cycle
             s._next_mshr_new.append((slot, entry))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
             return True
 
@@ -970,9 +1065,10 @@ class PL2CacheCL(Component):
                 if req is None:
                     continue
                 paddr = req.phys_addr
-                assert _size_ok(paddr, req.size), (
-                    "PL2CacheCL: store size must be 1/2/4/8 and "
-                    "line-contained (§7.1)"
+                assert _size_ok(paddr, req.size) or _is_zero_block(req), (
+                    "PL2CacheCL: store size must be 1-8 bytes and "
+                    "line-contained (§7.1, R1 2026-11-01), or a cbo.zero "
+                    "block op (§3.5)"
                 )
                 assert req.memory_type in (
                     MemoryType.CACHEABLE.value,
@@ -980,6 +1076,16 @@ class PL2CacheCL(Component):
                     MemoryType.IO.value,
                 ), "PL2CacheCL: bad memory_type"
                 cbo = req.cbo_type
+                # cbo.zero block form (§3.5 amended): the op zeroes the
+                # CacheBlkSize block CONTAINING phys_addr.  Normalize to
+                # (block base, size, 0) once here so every merge below (hit
+                # merge / refill-merged push / NC one-shot / MSHR waiter)
+                # applies the block semantics generically.
+                size = req.size
+                data = req.data
+                if _is_zero_block(req):
+                    paddr = _line_addr_of(paddr)
+                    data = 0
 
                 # (1) maintenance ops (§3.5 step 1 / §3.7 dual trigger)
                 if cbo in (
@@ -1027,8 +1133,8 @@ class PL2CacheCL(Component):
                                 cflow_hint=0,
                                 is_load=False,
                                 phys_addr=paddr,
-                                size=req.size,
-                                data=req.data,
+                                size=size,
+                                data=data,
                                 memory_type=req.memory_type,
                             ),
                         )
@@ -1042,8 +1148,8 @@ class PL2CacheCL(Component):
                 off = _byte_off_of(paddr)
                 way = _lookup(line_addr)
                 if way >= 0:
-                    mask = _byte_mask(req.size) << (off * 8)
-                    value = (req.data & _byte_mask(req.size)) << (off * 8)
+                    mask = _byte_mask(size) << (off * 8)
+                    value = (data & _byte_mask(size)) << (off * 8)
                     s._next_merge.append((index, way, mask, value))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
                     s._next_plru_touch_intake.append((index, way))  # cl_check: allow=R24  (bounded per-tick staging, see module header)
                     tok = _RespToken(
@@ -1056,7 +1162,7 @@ class PL2CacheCL(Component):
                         # post-merge refresh push (I3): content includes
                         # this store's bytes; gate the response on accept.
                         merged = _merge_bytes(
-                            s._state_data[index][way], off, req.size, req.data
+                            s._state_data[index][way], off, size, data
                         )
                         _stage_push_upsert(
                             s._next_push_upsert_intake, line_addr, merged
@@ -1076,8 +1182,8 @@ class PL2CacheCL(Component):
                     memory_type=req.memory_type,
                     is_load=False,
                     phys_addr=paddr,
-                    size=req.size,
-                    data=req.data,
+                    size=size,
+                    data=data,
                     cbo_type=cbo,
                     accept_cycle=s._state_cycle,
                 )
@@ -1091,8 +1197,8 @@ class PL2CacheCL(Component):
                     continue
                 paddr = req.phys_addr
                 assert _size_ok(paddr, req.size), (
-                    "PL2CacheCL: load size must be 1/2/4/8 and "
-                    "line-contained (§7.1)"
+                    "PL2CacheCL: load size must be 1-8 bytes and "
+                    "line-contained (§7.1, R1 2026-11-01)"
                 )
                 assert req.memory_type in (
                     MemoryType.CACHEABLE.value,
@@ -1202,7 +1308,17 @@ class PL2CacheCL(Component):
 
             # Victim selection + install decision (§3.3 steps 3-4).
             index = m.index
-            victim = _plru_walk(s._state_repl_bits[index])
+            # R3 (2026-11-01, merges-win-over-fill): a fill arriving for a line
+            # the arrays ALREADY hold must not clobber the fresher content —
+            # the fill is the memory snapshot taken at issue time, older than
+            # every merge already applied (a ZERO full-line overwrite
+            # supersedes it entirely).  Refresh the existing way instead of
+            # allocating a victim; no dirty victim can be displaced.
+            existing = _lookup(m.line_addr)
+            if existing >= 0:
+                victim = existing
+            else:
+                victim = _plru_walk(s._state_repl_bits[index])
             # Judgment call 7: defer if a same-tick staged merge/clear
             # targets the victim way (§4.4(5): nothing may be lost).
             conflict = False
@@ -1214,7 +1330,9 @@ class PL2CacheCL(Component):
                     if mi == index and mw == victim:
                         conflict = True
             victim_dirty = (
-                s._state_valid[index][victim] and s._state_dirty[index][victim]
+                existing < 0
+                and s._state_valid[index][victim]
+                and s._state_dirty[index][victim]
             )
             wb_slot = -1
             if victim_dirty:
@@ -1243,7 +1361,9 @@ class PL2CacheCL(Component):
 
             # Install + merge all STORE-class waiters in arrival order (I3):
             # committed waiters first, then this tick's staged coalesces.
-            merged = fill_data
+            # R3 (2026-11-01): the install base is the FRESH line view —
+            # committed/pending merges (incl. ZERO) win over the fill data.
+            merged = _fresh_line(m.line_addr, fill_data)
             if m.access_class == CLS_STORE:
                 for wi in range(s._cfg_max_waiters):
                     if wi >= m.num_waiters:
@@ -1260,8 +1380,11 @@ class PL2CacheCL(Component):
                             cw.size,
                             cw.data,
                         )
+            install_dirty = m.access_class == CLS_STORE
+            if existing >= 0:
+                install_dirty = install_dirty or s._state_dirty[index][victim]
             s._next_arr_install.append(  # cl_check: allow=R24  (bounded per-tick staging, see module header)
-                (index, victim, m.tag, merged, m.access_class == CLS_STORE)
+                (index, victim, m.tag, merged, install_dirty)
             )
             if m.push_needed:
                 _stage_push_upsert(s._next_push_upsert_fill, m.line_addr, merged)
@@ -1476,8 +1599,13 @@ class PL2CacheCL(Component):
             e = s._state_push_q[best]
             if not s.pl2_refill_push.rdy():
                 return  # backpressure: queue holds (§5.8)
+            # R3 (2026-11-01): the pushed content reflects the store-merge
+            # state at SEND time (merges, incl. ZERO, win over fill data).
             s.pl2_refill_push(
-                PL2RefillPush(line_addr=e.line_addr, line_data=e.line_data)
+                PL2RefillPush(
+                    line_addr=e.line_addr,
+                    line_data=_fresh_line(e.line_addr, e.line_data),
+                )
             )
             s._next_push_send.append(best)  # cl_check: allow=R24  (bounded per-tick staging, see module header)
             s._next_push_accept = (e.line_addr, s._state_cycle)
@@ -1609,8 +1737,14 @@ class PL2CacheCL(Component):
                     if w.is_load:
                         if load_budget == 0 or not s.l1d_pl2_load_resp.rdy():
                             continue
+                        # R3 (2026-11-01): answer the FRESH line content —
+                        # committed/pending store merges (incl. ZERO) win over
+                        # the in-flight fill data (a coalesced load that fills
+                        # from stale memory must answer post-merge bytes).
                         data = 0 if fault else _extract_bytes(
-                            m.fill_data, _byte_off_of(w.phys_addr), w.size
+                            _fresh_line(m.line_addr, m.fill_data),
+                            _byte_off_of(w.phys_addr),
+                            w.size,
                         )
                         s.l1d_pl2_load_resp(
                             L1DPL2LoadResp(
@@ -1893,3 +2027,93 @@ class PL2CacheCL(Component):
         s.up_once_memport = up_once_memport
         s.up_once_push = up_once_push
         s.up_once_resp = up_once_resp
+
+    # ==================================================================
+    # TB observation API (spec §1.12) — a CL method call, NOT a port.
+    # ==================================================================
+
+    def peek_line(s, line_addr: int) -> Optional[int]:
+        """Return the freshest 512-bit line content this block will commit
+        for `line_addr` (byte *i* at bits [8i+7:8i]), or None if the block
+        does not currently know the line (spec §1.12).
+
+        Read-only: no PLRU touch, no state change.  Base: a valid array
+        line (including a staged fill install — the freshest version the
+        block will commit).  Overlaid: pending/unmerged store merges the
+        block has accepted (staged intake merges, store requests buffered
+        in the intake slots, STORE-class MSHR waiters) — i.e. what the
+        line will be at rest.  The TB checks L1D BEFORE PL2 (§0 note);
+        at rest the two peeks agree.
+        """
+        la = line_addr & ~(s._cfg_cache_line_width - 1)
+        index = (la >> s._cfg_block_offset_width) & (
+            (1 << s._cfg_index_width) - 1
+        )
+        tag = la >> (s._cfg_block_offset_width + s._cfg_index_width)
+        line = None
+        way = -1
+        # Staged fill install supersedes the arrays (freshest commit).
+        for (i, w, t, data, _dirty) in s._next_arr_install:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+            if i == index and t == tag:
+                line = data
+                way = w
+                break
+        if line is None:
+            # Parallel scan: OK for small N (Assoc-way CAM tag compare)
+            for w in range(s._cfg_assoc):
+                if (
+                    s._state_valid[index][w]
+                    and s._state_tag[index][w] == tag
+                ):
+                    line = s._state_data[index][w]
+                    way = w
+                    break
+        if line is None:
+            return None
+        # (a) staged intake hit merges (accepted, unmerged).
+        for (i, w, mask, value) in s._next_merge:  # cl_check: allow=R23  (bounded parallel scan, see module header)
+            if i == index and w == way:
+                line = (line & ~mask) | value
+        # (b) store requests accepted into the intake slots, unprocessed.
+        for k in range(s._cfg_write_ports):
+            req = s._pending_store_reqs[k]
+            if req is None:
+                continue
+            if req.cbo_type not in (
+                CboType.NONE.value,
+                CboType.ZERO.value,
+            ):
+                continue
+            if req.memory_type != MemoryType.CACHEABLE.value:
+                continue
+            if (req.phys_addr & ~(s._cfg_cache_line_width - 1)) != la:
+                continue
+            _ea = req.phys_addr
+            _ed = req.data
+            if s._is_zero_block(req):
+                _ea = s._line_addr_of(req.phys_addr)
+                _ed = 0
+            off = _ea & (s._cfg_cache_line_width - 1)
+            mask = ((1 << (req.size * 8)) - 1) << (off * 8)
+            line = (line & ~mask) | (
+                (_ed & ((1 << (req.size * 8)) - 1)) << (off * 8)
+            )
+        # (c) STORE-class MSHR waiters (accepted; merged at install).
+        for k in range(s._cfg_num_mshrs):
+            m = s._state_mshr[k]
+            if (
+                not m.valid
+                or m.line_addr != la
+                or m.access_class != CLS_STORE
+            ):
+                continue
+            for wi in range(s._cfg_max_waiters):
+                if wi >= m.num_waiters:
+                    break
+                w = m.waiters[wi]
+                off = w.phys_addr & (s._cfg_cache_line_width - 1)
+                mask = ((1 << (w.size * 8)) - 1) << (off * 8)
+                line = (line & ~mask) | (
+                    (w.data & ((1 << (w.size * 8)) - 1)) << (off * 8)
+                )
+        return line

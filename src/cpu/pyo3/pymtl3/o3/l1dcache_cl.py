@@ -489,6 +489,27 @@ class L1DCacheCL(Component):
             mask = ((1 << (size * 8)) - 1) << (off * 8)
             return (line & ~mask) | ((data << (off * 8)) & mask)
 
+        def _store_effect(req):
+            """(addr, size, data) of a store's data merge (§3.2 step 2c).
+
+            cbo.zero block form (size == CacheBlkSize): zeroes the block
+            CONTAINING phys_addr (base = phys_addr & ~(CacheBlkSize-1)),
+            payload ignored (block size == line width here).  Scalar stores
+            (and scalar ZERO) merge their own bytes at their own offset.
+            """
+            if (
+                req.cbo_type == CboType.ZERO.value
+                and req.size == s._cfg_cache_line_width
+            ):
+                return (_line_addr_of(req.phys_addr), req.size, 0)
+            return (req.phys_addr, req.size, req.data)
+
+        def _is_zero_block(req) -> bool:
+            return (
+                req.cbo_type == CboType.ZERO.value
+                and req.size == s._cfg_cache_line_width
+            )
+
         def _plru_walk(index: int) -> int:
             """Tree-PLRU victim way (§2.2 / ICache §3.7)."""
             node = 0
@@ -683,13 +704,16 @@ class L1DCacheCL(Component):
         s._extract_tag = _extract_tag
         s._line_addr_from = _line_addr_from
         s._plru_walk = _plru_walk
+        s._store_effect = _store_effect
 
         # ==================================================================
         # Layer 1: CalleeIfcCL methods (buffer-only; R19/R20)
         # ==================================================================
 
         def _load_pa_req_recv(msg: LoadToDCacheReq):
-            assert msg.size in (1, 2, 4, 8)  # §11.2 decision 8
+            # R1 (2026-11-01): any line-contained size 1..8 is accepted — the
+            # 2-frag line split yields non-scalar pieces (e.g. lw@+61 -> 3+1).
+            assert 1 <= msg.size <= 8  # §11.2 decision 8 (amended)
             assert _byte_offset(msg.paddr) + msg.size <= s._cfg_cache_line_width
             assert msg.memory_type in (
                 MemoryType.CACHEABLE.value,
@@ -710,8 +734,14 @@ class L1DCacheCL(Component):
             )
 
         def _store_pa_req_recv(msg: StoreToDCacheReq):
-            assert msg.size in (1, 2, 4, 8)
-            assert _byte_offset(msg.phys_addr) + msg.size <= s._cfg_cache_line_width
+            # cbo.zero block form (size == CacheBlkSize) is line-contained by
+            # construction (its base is line-aligned); other stores: R1
+            # (2026-11-01) any line-contained size 1..8 (non-scalar split
+            # pieces included).
+            assert (1 <= msg.size <= 8) or _is_zero_block(msg)
+            assert _is_zero_block(msg) or (
+                _byte_offset(msg.phys_addr) + msg.size <= s._cfg_cache_line_width
+            )
             assert msg.memory_type in (
                 MemoryType.CACHEABLE.value,
                 MemoryType.NC.value,
@@ -952,8 +982,9 @@ class L1DCacheCL(Component):
                 and st.memory_type == MemoryType.CACHEABLE.value
                 and _line_addr_of(st.phys_addr) == r.line_addr
             ):
+                _ea, _es, _ed = _store_effect(st)
                 s.next_refill_line_data = _merge_bytes(
-                    s.next_refill_line_data, st.phys_addr, st.size, st.data
+                    s.next_refill_line_data, _ea, _es, _ed
                 )
 
         @update_once
@@ -1071,12 +1102,13 @@ class L1DCacheCL(Component):
                     hit, src, way, _line = _lookup(req.phys_addr)
                     if hit and src == _SRC_ARRAY:
                         # I5 update-on-hit (staged hits merged in Phase A).
+                        _ea, _es, _ed = _store_effect(req)
                         _stage_merge(
                             _extract_index(req.phys_addr),
                             way,
-                            _byte_offset(req.phys_addr),
-                            req.size,
-                            req.data,
+                            _byte_offset(_ea),
+                            _es,
+                            _ed,
                         )
                         _stage_touch(_extract_index(req.phys_addr), way)
                 if req.cbo_type in (CboType.INVAL.value, CboType.FLUSH.value):
@@ -1410,3 +1442,63 @@ class L1DCacheCL(Component):
             U(up_once_stage_refill) < U(up_once_classify),
             U(up_once_classify) < U(up_once_drain),
         )
+
+    # ==================================================================
+    # TB observation API (spec §1.16) — a CL method call, NOT a port.
+    # ==================================================================
+
+    def peek_line(s, line_addr: int) -> Optional[int]:
+        """Return the freshest 512-bit line content this block will commit
+        for `line_addr` (byte *i* at bits [8i+7:8i]), or None if the block
+        does not currently know the line (spec §1.16).
+
+        Read-only: no PLRU touch, no state change.  Included: committed
+        array content (post update-on-hit), the staged refill (post the P4
+        same-cycle store merge), and store bytes accepted but not yet
+        merged (write-through in-flight window).  Pending maintenance ops
+        (cbo) are not reflected — peek reports content knowledge, not
+        validity futures.  The TB checks L1D BEFORE PL2 (§0 note).
+        """
+        la = line_addr & ~(s._cfg_cache_line_width - 1)
+        line = None
+        way = -1
+        r = s.pending_refill
+        if r is not None and r.valid and r.line_addr == la:
+            line = s.next_refill_line_data  # post same-cycle merge (P4)
+        else:
+            index = (la >> s._cfg_block_offset_width) & (
+                (1 << s._cfg_index_width) - 1
+            )
+            tg = la >> (s._cfg_block_offset_width + s._cfg_index_width)
+            # Parallel scan: OK for small N (8-way CAM tag compare)
+            for w in range(s._cfg_assoc):
+                if (
+                    s.state_tag_valid[index][w]
+                    and s.state_tag_tag[index][w] == tg
+                ):
+                    line = s.state_data[index][w]
+                    way = w
+                    break
+            if line is not None:
+                m = s.next_store_merge
+                if m is not None and m.index == index and m.way == way:
+                    mask = ((1 << (m.size * 8)) - 1) << (m.offset * 8)
+                    line = (line & ~mask) | (
+                        (m.data << (m.offset * 8)) & mask
+                    )
+        if line is None:
+            return None
+        # Accepted-but-unmerged store bytes (the write-through in-flight
+        # window: the store sits in the intake slot or its merge is staged).
+        st = s.pending_store_req[0] if s._cfg_write_ports == 1 else None
+        if (
+            st is not None
+            and st.cbo_type in (CboType.NONE.value, CboType.ZERO.value)
+            and st.memory_type == MemoryType.CACHEABLE.value
+            and (st.phys_addr & ~(s._cfg_cache_line_width - 1)) == la
+        ):
+            _ea, _es, _ed = s._store_effect(st)
+            off = _ea & (s._cfg_cache_line_width - 1)
+            mask = ((1 << (_es * 8)) - 1) << (off * 8)
+            line = (line & ~mask) | ((_ed << (off * 8)) & mask)
+        return line
