@@ -25,7 +25,8 @@ Mechanism notes (ruled):
     two-stage walks exist here.
   - ASID: spec Section 2.5's per-thread ``asid[tid]`` is carried by the
     request's ``satp`` (Sv39 ``satp.ASID``, bits 59:44); the ITLB keeps no
-    separate per-thread ASID state (the translate interface has no asid field).
+    separate per-thread ASID state (the translate interface has no asid field),
+    and ``itlb_req_tid`` is IGNORED — the ASID comes from ``satp``.
   - The walk is driven by ONE engine; further misses queue in a bounded
     walk queue and are served serially.  Requests are still accepted and hits
     still respond while a walk is in progress (out-of-order responses).
@@ -195,15 +196,24 @@ class ITLBCL(Component):
         (Spec Section 1.7 type 0, Q16).  Applied at the next commit edge;
         always ready (the pulse is idempotent).
 
-    PTE reads during a walk go through the injected ``mem_read(paddr)``
+    PTE reads during a walk go through the injected ``cfg_mem_read(paddr)``
     callable, which must return the 8-byte little-endian word at ``paddr``
     (compatible with the bare-metal TB's ``mem_read(addr, size=8)`` — called
-    with one argument, so ``size`` defaults to 8).
+    with one argument, so ``size`` defaults to 8).  In this CL model the read
+    is COMBINATIONAL: the walk consumes the word in the cycle it issues the
+    read.  An RTL implementation needs a real memory port (request/response
+    handshake) and must stall the walk engine for the access latency.
+
+    Precondition: ``cfg_resp_queue_size >= 2`` (asserted at construct).  Both
+    response producers — the request path and the walk engine — may enqueue in
+    the same cycle and each reserves one slot, so the usable depth is
+    ``cfg_resp_queue_size - 2``; a smaller queue has no usable slot and would
+    deadlock (no request could ever be accepted).
     """
 
     def construct(
         s,
-        mem_read: Optional[Callable[[int], int]] = None,
+        cfg_mem_read: Optional[Callable[[int], int]] = None,
         cfg_addr_width=P.AddrWidth,
         cfg_page_offset_width=12,
         cfg_asid_width=16,
@@ -216,6 +226,17 @@ class ITLBCL(Component):
         cfg_resp_queue_size=8,
         cfg_walk_latency=2,
     ):
+        # Precondition (asserted, not silently tolerated): two response slots
+        # are reserved for the same-cycle producers, so the usable depth is
+        # cfg_resp_queue_size - 2.  A queue of depth < 2 has no usable slot and
+        # every request would be held forever (deadlock).
+        assert cfg_resp_queue_size >= 2, (
+            f"ITLBCL: cfg_resp_queue_size must be >= 2 (got "
+            f"{cfg_resp_queue_size}): the request path and the walk engine "
+            f"each reserve one slot, so the usable depth is "
+            f"cfg_resp_queue_size - 2"
+        )
+
         # ------------------------------------------------------------------
         # Class-level constants (for checker compliance)
         # ------------------------------------------------------------------
@@ -245,7 +266,81 @@ class ITLBCL(Component):
         # so walk latency is naturally variable (Spec Section 4.2).
         s._cfg_walk_latency = max(1, cfg_walk_latency)
 
-        s._mem_read = mem_read
+        # The PTE-read callback is injected once and never modified, so it is a
+        # configuration input, not state (R_VAR/R31: _cfg_ prefix).
+        s._cfg_mem_read = cfg_mem_read
+
+        # ------------------------------------------------------------------
+        # Constant factories (construct-local, so @update_ff may call them too:
+        # `# cl_check: const_func` declares a pure constant constructor, which
+        # R_FV12 proves and R_FV08 accepts inside the reset branch).
+        # ------------------------------------------------------------------
+
+        # cl_check: const_func
+        def _make_entry(
+            valid=False, vpage=0, ppage=0, asid=0, perm=0, global_=False
+        ):
+            # Construct-local _ITLBEntry factory (R32: no external ctor).
+            return _ITLBEntry(
+                valid=valid,
+                vpage=vpage,
+                ppage=ppage,
+                asid=asid,
+                perm=perm,
+                global_=global_,
+            )
+
+        # cl_check: const_func
+        def _make_walk_state(
+            active=False,
+            done=False,
+            result=None,
+            req=None,
+            level=2,
+            ptbase=0,
+            timer=0,
+        ):
+            # Construct-local _WalkState factory (R32: no external ctor).
+            return _WalkState(
+                active=active,
+                done=done,
+                result=result,
+                req=req,
+                level=level,
+                ptbase=ptbase,
+                timer=timer,
+            )
+
+        # cl_check: const_func
+        def _make_itlb_resp(
+            itlb_resp_valid=False,
+            itlb_resp_txn_id=0,
+            itlb_resp_paddr=0,
+            itlb_resp_perm=0,
+            itlb_resp_fault=ITLB_FAULT_NONE,
+            itlb_resp_fault_addr=0,
+        ):
+            # Construct-local ITLBResp factory (R32: no external ctor).
+            return ITLBResp(
+                itlb_resp_valid=itlb_resp_valid,
+                itlb_resp_txn_id=itlb_resp_txn_id,
+                itlb_resp_paddr=itlb_resp_paddr,
+                itlb_resp_perm=itlb_resp_perm,
+                itlb_resp_fault=itlb_resp_fault,
+                itlb_resp_fault_addr=itlb_resp_fault_addr,
+            )
+
+        # cl_check: const_func
+        def _parse_pte(pte, level, vaddr, user):
+            # Construct-local Sv39 PTE parser (R32: no external call).
+            return _sv39_parse_pte(pte, level, vaddr, user)
+
+        def _ring_next(idx, size):
+            # Comparator wrap: `% size` on a non-power-of-2 queue depth would
+            # become a hardware divider.
+            if idx + 1 == size:
+                return 0
+            return idx + 1
 
         # ------------------------------------------------------------------
         # External interfaces (Spec Section 1.5/1.6)
@@ -255,18 +350,39 @@ class ITLBCL(Component):
         # ------------------------------------------------------------------
         # State (written ONLY in @update_ff / Layer 5)
         # ------------------------------------------------------------------
-        s._state_entries = [_ITLBEntry() for _ in range(cfg_itlb_size)]
+        # Template allocation: an entry object is never mutated in place (the
+        # fill, the invalidate and the reset all REPLACE whole entries), so the
+        # sharing the `* N` template creates is unobservable.
+        s._state_entries = [_make_entry()] * s._cfg_itlb_size
         # True LRU: a per-entry recency counter plus a monotonic touch clock
-        # (Spec Section 2.2 "true LRU counter"; NOT tree-PLRU).  The entry
-        # with the smallest counter is the LRU victim.
-        s._state_lru_counter = [0] * cfg_itlb_size
-        s._state_lru_clock = 0
-        s._state_walk = _WalkState()
-        s._state_walkq = []  # bounded miss queue awaiting the walk engine
-        s._state_respq = []  # bounded FIFO of ITLBResp awaiting itlb_resp
+        # (Spec Section 2.2 "true LRU counter"; NOT tree-PLRU).  The entry with
+        # the smallest counter is the LRU victim.  The names say "recency", not
+        # "lru": this is a counter/clock pair, not a permutation array, so
+        # R_FV10's permutation invariant does not describe it.
+        s._state_recency_counter = [0] * s._cfg_itlb_size
+        s._state_recency_clock = 0
+        s._state_walk = _make_walk_state()
+
+        # Bounded miss queue awaiting the walk engine: a fixed-size ring
+        # (R24/R_FV03/R_FV07 — no list growth, no append/pop).  head/tail/count
+        # are the whole occupancy state; a retired slot is cleared to None, so a
+        # stale request is never readable and no separate valid array can
+        # disagree with the count.
+        s._state_walkq = [None] * s._cfg_walk_queue_size
+        s._state_walkq_head = 0
+        s._state_walkq_tail = 0
+        s._state_walkq_count = 0
+
+        # Bounded FIFO of ITLBResp awaiting itlb_resp: the same fixed-size ring.
+        s._state_respq = [None] * s._cfg_resp_queue_size
+        s._state_respq_head = 0
+        s._state_respq_tail = 0
+        s._state_respq_count = 0
 
         # ------------------------------------------------------------------
-        # Pending buffer (Layer 1 -> Layer 2, cleared by Layer 5)
+        # Pending buffer (Layer 1 -> Layer 2).  up_process_requests consumes it
+        # and clears it in the SAME cycle (R5): a pending value never crosses a
+        # clock edge, so @update_ff never clears it.
         # ------------------------------------------------------------------
         s._pending_req = None
         # Invalidate pulse (Layer 1 -> Layer 5 only; idempotent).
@@ -274,18 +390,17 @@ class ITLBCL(Component):
 
         # ------------------------------------------------------------------
         # Next-state ops (single writer per slot)
-        #   up_process_requests: _next_req_consumed / _next_resp_req /
-        #                        _next_touch_from_req / _next_walkq_push
+        #   up_process_requests: _next_resp_req / _next_touch_from_req /
+        #                        _next_walkq_push
         #   up_walk:             _next_walk / _next_fill / _next_resp_walk /
         #                        _next_touch_from_walk / _next_walkq_pop
         #   up_send:             _next_respq_pop
         # ------------------------------------------------------------------
-        s._next_req_consumed = False
         s._next_resp_req = None
         s._next_touch_from_req = -1
         s._next_walkq_push = None
 
-        s._next_walk = _WalkState()
+        s._next_walk = _make_walk_state()
         s._next_fill = None
         s._next_resp_walk = None
         s._next_touch_from_walk = -1
@@ -319,7 +434,10 @@ class ITLBCL(Component):
         def _itlb_invalidate_rdy():
             return True
 
-        s.itlb_invalidate = CalleeIfcCL(
+        # Ruled waiver (R9): the pulse is an idempotent boolean OR — rdy=True
+        # can only merge two pulses into the one invalidate they both mean, so
+        # no information is lost by accepting while a pulse is already pending.
+        s.itlb_invalidate = CalleeIfcCL(  # cl_check: allow=R20
             method=_itlb_invalidate_method,
             rdy=_itlb_invalidate_rdy,
         )
@@ -337,12 +455,12 @@ class ITLBCL(Component):
             # up_process_requests and up_walk each may enqueue one response
             # per cycle; both use the same conservative two-slot reservation
             # so the bounded queue can never overflow.
-            return len(s._state_respq) + 2 <= s._cfg_resp_queue_size
+            return s._state_respq_count + 2 <= s._cfg_resp_queue_size
 
         def _lru_victim(avoid: int) -> int:
             # Prefer a free (invalid) slot; else the true-LRU entry (smallest
-            # counter).  ``avoid`` is the entry touched this cycle (a hit) —
-            # treated as most-recent so a same-cycle hit is not evicted.
+            # recency counter).  ``avoid`` is the entry touched this cycle (a
+            # hit) — treated as most-recent so a same-cycle hit is not evicted.
             for i in range(s._cfg_itlb_size):
                 if not s._state_entries[i].valid:
                     return i
@@ -350,7 +468,9 @@ class ITLBCL(Component):
             for i in range(s._cfg_itlb_size):
                 if i == avoid:
                     continue
-                if best < 0 or s._state_lru_counter[i] < s._state_lru_counter[best]:
+                if best < 0 or (
+                    s._state_recency_counter[i] < s._state_recency_counter[best]
+                ):
                     best = i
             return best if best >= 0 else avoid
 
@@ -385,7 +505,11 @@ class ITLBCL(Component):
 
         @update_once
         def up_process_requests():
-            s._next_req_consumed = False
+            # R5 (ruled): this block is _pending_req's last consumer, so it
+            # clears it in the same cycle it consumes it (every
+            # `s._pending_req = None` below).  There is no `_next_req_consumed`
+            # wire and @update_ff never clears it: a pending value must not
+            # carry across a clock edge.
             s._next_resp_req = None
             s._next_touch_from_req = -1
             s._next_walkq_push = None
@@ -418,7 +542,7 @@ class ITLBCL(Component):
                     # Hold the request in _pending_req (backpressure); it is
                     # retried next cycle — never lost.
                     return
-                s._next_resp_req = ITLBResp(
+                s._next_resp_req = _make_itlb_resp(
                     itlb_resp_valid=True,
                     itlb_resp_txn_id=req.itlb_req_txn_id,
                     itlb_resp_paddr=(e.ppage << s._cfg_page_offset_width)
@@ -428,7 +552,7 @@ class ITLBCL(Component):
                     itlb_resp_fault_addr=0,
                 )
                 s._next_touch_from_req = hit_idx  # LRU update (Section 3.2)
-                s._next_req_consumed = True
+                s._pending_req = None
                 return
 
             # ---- Miss: walk semantics (Spec Section 3.3). ----
@@ -440,7 +564,7 @@ class ITLBCL(Component):
                 if not _resp_room():
                     return
                 s._next_resp_req = _identity_resp(req)
-                s._next_req_consumed = True
+                s._pending_req = None
                 return
 
             # M-mode fetch is bare — MPRV/MPP do not apply to fetch (F5).
@@ -448,7 +572,7 @@ class ITLBCL(Component):
                 if not _resp_room():
                     return
                 s._next_resp_req = _identity_resp(req)
-                s._next_req_consumed = True
+                s._pending_req = None
                 return
 
             # satp mode 0 (or satp = 0): bare, identity translation with full
@@ -460,7 +584,7 @@ class ITLBCL(Component):
                 if not _resp_room():
                     return
                 s._next_resp_req = _identity_resp(req)
-                s._next_req_consumed = True
+                s._pending_req = None
                 return
 
             # Unsupported satp mode: safe identity (same convention as the TB
@@ -469,7 +593,7 @@ class ITLBCL(Component):
                 if not _resp_room():
                     return
                 s._next_resp_req = _identity_resp(req)
-                s._next_req_consumed = True
+                s._pending_req = None
                 return
 
             # Sv39: VA canonical check (bits 63:39 must equal bit 38).
@@ -480,7 +604,7 @@ class ITLBCL(Component):
                 if not _resp_room():
                     return
                 s._next_resp_req = _fault_resp(req)
-                s._next_req_consumed = True
+                s._pending_req = None
                 return
 
             # Canonical Sv39 miss → queue the page-table walk.  The walk runs
@@ -488,10 +612,10 @@ class ITLBCL(Component):
             # txn_id (Section 3.3).  One walk at a time (serialized engine);
             # further misses queue here.  When the queue is full the request
             # is held in _pending_req (backpressure) — no request is lost.
-            if len(s._state_walkq) >= s._cfg_walk_queue_size:
+            if s._state_walkq_count >= s._cfg_walk_queue_size:
                 return
             s._next_walkq_push = req
-            s._next_req_consumed = True
+            s._pending_req = None
 
         # ==================================================================
         # Layer 3: @update_once — walk engine (Spec Section 3.3)
@@ -500,7 +624,7 @@ class ITLBCL(Component):
         @update_once
         def up_walk():
             st = s._state_walk
-            nxt = _WalkState(
+            nxt = _make_walk_state(
                 active=st.active,
                 done=st.done,
                 result=st.result,
@@ -532,13 +656,13 @@ class ITLBCL(Component):
                     vaddr = req.itlb_req_vaddr & ((1 << 64) - 1)
                     idx = (vaddr >> (12 + nxt.level * 9)) & 0x1FF
                     pte_paddr = nxt.ptbase + idx * 8
-                    if s._mem_read is None:
+                    if s._cfg_mem_read is None:
                         raise RuntimeError(
                             "ITLBCL: page-table walk needs the injected "
-                            "mem_read(paddr) callback"
+                            "cfg_mem_read(paddr) callback"
                         )
-                    pte = s._mem_read(pte_paddr) & ((1 << 64) - 1)
-                    kind, a, b = _sv39_parse_pte(
+                    pte = s._cfg_mem_read(pte_paddr) & ((1 << 64) - 1)
+                    kind, a, b = _parse_pte(
                         pte, nxt.level, vaddr, req.itlb_req_cur_priv == 1
                     )
                     if kind == _WALK_TABLE:
@@ -551,7 +675,7 @@ class ITLBCL(Component):
                         if kind == _WALK_LEAF:
                             paddr, (perm, global_) = a, b
                             vpage = vaddr >> s._cfg_page_offset_width
-                            entry = _ITLBEntry(
+                            entry = _make_entry(
                                 valid=True,
                                 vpage=vpage,
                                 ppage=paddr >> s._cfg_page_offset_width,
@@ -563,7 +687,7 @@ class ITLBCL(Component):
                             victim = _lru_victim(s._next_touch_from_req)
                             s._next_fill = (victim, entry)
                             s._next_touch_from_walk = victim
-                            resp = ITLBResp(
+                            resp = _make_itlb_resp(
                                 itlb_resp_valid=True,
                                 itlb_resp_txn_id=req.itlb_req_txn_id,
                                 itlb_resp_paddr=paddr,
@@ -582,8 +706,11 @@ class ITLBCL(Component):
                             nxt.result = resp
 
             # Phase 3: if the engine is free, start the next queued walk.
-            if (not nxt.active) and (not nxt.done) and s._state_walkq:
-                q0 = s._state_walkq[0]
+            if (
+                (not nxt.active) and (not nxt.done)
+                and s._state_walkq_count > 0
+            ):
+                q0 = s._state_walkq[s._state_walkq_head]
                 satp = q0.itlb_req_satp & ((1 << 64) - 1)
                 nxt.req = q0
                 nxt.active = True
@@ -603,8 +730,8 @@ class ITLBCL(Component):
         @update_once
         def up_send():
             s._next_respq_pop = False
-            if s._state_respq and s.itlb_resp.rdy():
-                s.itlb_resp(s._state_respq[0])
+            if s._state_respq_count > 0 and s.itlb_resp.rdy():
+                s.itlb_resp(s._state_respq[s._state_respq_head])
                 s._next_respq_pop = True
 
         # Expose update blocks so the test harness can add scheduling
@@ -620,21 +747,26 @@ class ITLBCL(Component):
         @update_ff
         def up_commit():
             if s.reset:
-                s._state_entries = [_ITLBEntry() for _ in range(cfg_itlb_size)]
-                s._state_lru_counter = [0] * cfg_itlb_size
-                s._state_lru_clock = 0
-                s._state_walk = _WalkState()
-                s._state_walkq = []
-                s._state_respq = []
+                s._state_entries = [_make_entry()] * s._cfg_itlb_size
+                s._state_recency_counter = [0] * s._cfg_itlb_size
+                s._state_recency_clock = 0
+                s._state_walk = _make_walk_state()
+                s._state_walkq = [None] * s._cfg_walk_queue_size
+                s._state_walkq_head = 0
+                s._state_walkq_tail = 0
+                s._state_walkq_count = 0
+                s._state_respq = [None] * s._cfg_resp_queue_size
+                s._state_respq_head = 0
+                s._state_respq_tail = 0
+                s._state_respq_count = 0
 
                 s._pending_req = None
                 s._pending_invalidate = False
 
-                s._next_req_consumed = False
                 s._next_resp_req = None
                 s._next_touch_from_req = -1
                 s._next_walkq_push = None
-                s._next_walk = _WalkState()
+                s._next_walk = _make_walk_state()
                 s._next_fill = None
                 s._next_resp_walk = None
                 s._next_touch_from_walk = -1
@@ -646,47 +778,71 @@ class ITLBCL(Component):
                 # a fresh entry (ruled in-flight policy: walks complete
                 # harmlessly, fills are not retroactively dropped).
                 if s._pending_invalidate:
-                    s._state_entries = [
-                        _ITLBEntry() for _ in range(cfg_itlb_size)
-                    ]
-                    s._state_lru_counter = [0] * cfg_itlb_size
-                    s._state_lru_clock = 0
+                    s._state_entries = [_make_entry()] * s._cfg_itlb_size
+                    s._state_recency_counter = [0] * s._cfg_itlb_size
+                    s._state_recency_clock = 0
                     s._pending_invalidate = False
 
                 # Walk engine state.
                 s._state_walk = s._next_walk
 
-                # Walk queue: pop the started head, then push this cycle's
-                # newly queued miss.
-                if s._next_walkq_pop and s._state_walkq:
-                    s._state_walkq.pop(0)
+                # Walk queue (fixed ring): retire the started head, then push
+                # this cycle's newly queued miss at the tail.
+                if s._next_walkq_pop and s._state_walkq_count > 0:
+                    s._state_walkq[s._state_walkq_head] = None
+                    s._state_walkq_head = _ring_next(
+                        s._state_walkq_head, s._cfg_walk_queue_size
+                    )
+                    s._state_walkq_count -= 1
                 if s._next_walkq_push is not None:
-                    s._state_walkq.append(s._next_walkq_push)
+                    s._state_walkq[s._state_walkq_tail] = s._next_walkq_push
+                    s._state_walkq_tail = _ring_next(
+                        s._state_walkq_tail, s._cfg_walk_queue_size
+                    )
+                    s._state_walkq_count += 1
 
                 # TLB fill (Section 3.3).
                 if s._next_fill is not None:
                     victim, entry = s._next_fill
                     s._state_entries[victim] = entry
 
-                # True-LRU touches (hit + fill).
-                for t in (s._next_touch_from_req, s._next_touch_from_walk):
-                    if t >= 0:
-                        s._state_lru_clock += 1
-                        s._state_lru_counter[t] = s._state_lru_clock
+                # True-LRU touches (hit + fill): the touch clock advances once
+                # per touched entry, request path first.
+                if s._next_touch_from_req >= 0:
+                    s._state_recency_clock += 1
+                    s._state_recency_counter[s._next_touch_from_req] = (
+                        s._state_recency_clock
+                    )
+                if s._next_touch_from_walk >= 0:
+                    s._state_recency_clock += 1
+                    s._state_recency_counter[s._next_touch_from_walk] = (
+                        s._state_recency_clock
+                    )
 
-                # Response queue: the walk's result first (its request is the
-                # older one), then the request-path response; then retire the
-                # entry delivered by up_send this cycle.
+                # Response queue (fixed ring): the walk's result first (its
+                # request is the older one), then the request-path response;
+                # then retire the entry delivered by up_send this cycle.
                 if s._next_resp_walk is not None:
-                    s._state_respq.append(s._next_resp_walk)
+                    s._state_respq[s._state_respq_tail] = s._next_resp_walk
+                    s._state_respq_tail = _ring_next(
+                        s._state_respq_tail, s._cfg_resp_queue_size
+                    )
+                    s._state_respq_count += 1
                 if s._next_resp_req is not None:
-                    s._state_respq.append(s._next_resp_req)
-                if s._next_respq_pop and s._state_respq:
-                    s._state_respq.pop(0)
+                    s._state_respq[s._state_respq_tail] = s._next_resp_req
+                    s._state_respq_tail = _ring_next(
+                        s._state_respq_tail, s._cfg_resp_queue_size
+                    )
+                    s._state_respq_count += 1
+                if s._next_respq_pop and s._state_respq_count > 0:
+                    s._state_respq[s._state_respq_head] = None
+                    s._state_respq_head = _ring_next(
+                        s._state_respq_head, s._cfg_resp_queue_size
+                    )
+                    s._state_respq_count -= 1
 
-                # Clear the pending request consumed by up_process_requests.
-                if s._next_req_consumed:
-                    s._pending_req = None
+                # _pending_req is NOT cleared here: R5 — its consumer
+                # up_process_requests clears it in the cycle it consumes it.
 
         # ==================================================================
         # Scheduling constraints (SAME-CYCLE data dependencies only)

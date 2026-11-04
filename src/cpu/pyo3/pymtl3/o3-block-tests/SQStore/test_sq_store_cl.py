@@ -139,10 +139,11 @@ class TestForwardQuery:
         dut.sim_tick()
         dut.sim_tick()
         # Load at same address, size 4 (fully covered by store size 8)
-        # sq_head = SQ tail snapshot at load dispatch (1 store inserted → tail=1).
-        # Per integration (lsq_parent_cl.py): sq_head = tid*cfg_sq_per_thread +
-        # state_sq_alloc[tid], i.e. the next-alloc index = number of stores.
-        dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=1)
+        # load_sq_snap = the load's SQ allocation snapshot (sq_snap, ADR-0042
+        # monotone age key) = state_sq_alloc_count at dispatch = 1 store
+        # allocated before the load.  Older stores are selected by
+        # entry.sq_alloc < load_sq_snap (not ring positions).
+        dut.forward_query(tag=0, phys_addr=0x1000, size=4, load_sq_snap=1)
         dut.sim_tick()
         assert dut.pending_forward_result_hit is True
 
@@ -155,7 +156,7 @@ class TestForwardQuery:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.forward_query(tag=0, phys_addr=0x5000, size=4, sq_head=0)
+        dut.forward_query(tag=0, phys_addr=0x5000, size=4, load_sq_snap=1)
         dut.sim_tick()
         assert dut.pending_forward_result_hit is False
         assert dut.pending_forward_result_partial is False
@@ -171,8 +172,8 @@ class TestForwardQuery:
         dut.sim_tick()
         dut.sim_tick()
         # Load at same address, size 8 (partially covered by store size 4)
-        # sq_head = SQ tail snapshot at load dispatch (1 store inserted → tail=1).
-        dut.forward_query(tag=0, phys_addr=0x1000, size=8, sq_head=1)
+        # load_sq_snap = the load's SQ allocation snapshot = 1 (1 older store).
+        dut.forward_query(tag=0, phys_addr=0x1000, size=8, load_sq_snap=1)
         dut.sim_tick()
         assert dut.pending_forward_result_hit is False
         assert dut.pending_forward_result_partial is True
@@ -287,7 +288,9 @@ class TestForwardingCAMMatrix:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
+        result = dut.forward_query(
+            tag=0, phys_addr=0x1000, size=4, load_sq_snap=1
+        )
         assert result[0] is False  # no hit (atomic excludes forward)
 
 
@@ -697,7 +700,9 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
+        result = dut.forward_query(
+            tag=0, phys_addr=0x1000, size=4, load_sq_snap=1
+        )
         assert result[0] is False  # no hit (CBO excluded from forwarding)
 
     def test_cbo_no_violation_scan_on_translated(self):
@@ -1253,8 +1258,10 @@ class TestPartialForwardStallSeqnum:
         dut.sim_tick()
         dut.sim_tick()
         # Load size 8 partially overlaps store size 4 at 0x1000
-        # sq_head = SQ tail snapshot at load dispatch (1 store inserted → tail=1).
-        result = dut.forward_query(tag=0, phys_addr=0x1000, size=8, sq_head=1)
+        # load_sq_snap = the load's SQ allocation snapshot = 1 (1 older store).
+        result = dut.forward_query(
+            tag=0, phys_addr=0x1000, size=8, load_sq_snap=1
+        )
         assert (
             len(result) == 6
         )  # 6-tuple (hit, partial, data, stalling_seq, found_waiting_data, waiting_sq_idx)
@@ -1276,8 +1283,10 @@ class TestPartialForwardStallSeqnum:
         dut.sim_tick()
         dut.sim_tick()
         # Load size 4 fully covered by store size 8
-        # sq_head = SQ tail snapshot at load dispatch (1 store inserted → tail=1).
-        result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=1)
+        # load_sq_snap = the load's SQ allocation snapshot = 1 (1 older store).
+        result = dut.forward_query(
+            tag=0, phys_addr=0x1000, size=4, load_sq_snap=1
+        )
         assert result[0] is True  # hit
         assert result[1] is False  # not partial
         assert result[3] == 0  # no stalling seqnum
@@ -1292,7 +1301,9 @@ class TestPartialForwardStallSeqnum:
         dut.sim_tick()
         dut.sim_tick()
         # Load at different address — no overlap
-        result = dut.forward_query(tag=0, phys_addr=0x5000, size=4, sq_head=0)
+        result = dut.forward_query(
+            tag=0, phys_addr=0x5000, size=4, load_sq_snap=1
+        )
         assert result[0] is False  # no hit
         assert result[1] is False  # not partial
         assert result[3] == 0  # no stalling seqnum
@@ -1363,7 +1374,9 @@ class TestSplitStoreNonForwardable:
             "frag1_size": 4,
         }
         # Load at frag0's PA — should NOT forward (split store non-forwardable)
-        result = dut.forward_query(tag=0, phys_addr=0x0FFC, size=4, sq_head=0)
+        result = dut.forward_query(
+            tag=0, phys_addr=0x0FFC, size=4, load_sq_snap=1
+        )
         assert result[0] is False, "split store must not be forwardable"
 
 

@@ -232,8 +232,30 @@ class DTLBProbeCL(Component):
             # single-slot + ring design processed exactly ONE request per
             # cycle -- the ring only widened the receive buffer, not the
             # service rate.
+            #
+            # Probe-track cap (2026-11-01, M1 probe-pair completion
+            # hardening): the L1D's speculative-probe track is N_rd wide
+            # (L1DCache §2.4) and a probe PA can only be delivered after its
+            # own req reaches the L1D.  Never let more than N_rd probes be
+            # outstanding (req sent, result not yet out) — a request whose
+            # probe would exceed the cap is HELD at the queue head.  Without
+            # this, M3's 2-frag accesses (two probes each) can push 4+ probe
+            # reqs into the delivery path ahead of their PA legs; the req
+            # that cannot park head-of-line blocks every PA leg behind it and
+            # no probe pair ever completes (seen as a full-pipeline wedge on
+            # PYO3_TB=cachehier at rv64ui-p-ma_data test 76).
             _nreq = min(s.cfg_DTLBPorts, len(s.pending_translate_reqs))
+            _outstanding_probes = 0
+            for _t in range(s.cfg_max_tags):
+                _e = s.state_in_flight[_t]
+                if _e["active"] and _e["l1_probed"] and not _e["result_sent"]:
+                    _outstanding_probes += 1
+            _served = 0
             for _k in range(_nreq):
+                if _outstanding_probes >= P.DcacheReadPorts:
+                    break  # hold the rest until a probe pair retires
+                _outstanding_probes += 1
+                _served += 1
                 nr = s.pending_translate_reqs[_k]
                 tag = nr["tag"]
                 entry = s.next_in_flight[tag]
@@ -295,8 +317,8 @@ class DTLBProbeCL(Component):
                     VAProbeReq(tag=tag, vaddr=nr["vaddr"])
                 )
                 entry["l1_probed"] = True
-            if _nreq:
-                s.pending_translate_reqs = s.pending_translate_reqs[_nreq:]
+            if _served:
+                s.pending_translate_reqs = s.pending_translate_reqs[_served:]
 
             # Process DTLB responses -- up to cfg_DTLBPorts per cycle
             _nresp = min(s.cfg_DTLBPorts, len(s.pending_dtlb_resps))
@@ -315,6 +337,19 @@ class DTLBProbeCL(Component):
                     # If fault, send result immediately
                     if resp["fault"].fault_code != 0:
                         entry["l1_cancelled"] = True
+                        # Probe-pair completion (L1D spec 3.3 contract:
+                        # every accepted VAProbeReq is completed by exactly
+                        # one VAProbePA, even on fault/cancel).  The REQ was
+                        # already sent; L1D's two-phase pairing parks it
+                        # until the tag-matched PA arrives.  Send the PA to
+                        # complete the pair even though the probe is
+                        # cancelled -- the late L1 response is ignored below
+                        # (l1_cancelled early-continue).
+                        if entry["l1_probed"]:
+                            s.dcache_va_probe_pa(
+                                # cl_check: allow=R32 -- message-dataclass constructor
+                                VAProbePA(tag=tag, paddr=resp["paddr"])
+                            )
                         s.pending_result_queue.append(
                             {
                                 "tag": tag,
@@ -329,8 +364,17 @@ class DTLBProbeCL(Component):
                         # DTLB miss recovery (spec 3.4): speculative L1
                         # probe was cancelled -- send translate_result
                         # with l1_hit=False immediately; parent re-issues
-                        # via dcache_load_pa_req.  Do NOT send
-                        # dcache_va_probe_pa (probe no longer valid).
+                        # via dcache_load_pa_req.  Still send
+                        # dcache_va_probe_pa to complete the parked probe
+                        # pair (L1D spec 3.3: every accepted VAProbeReq is
+                        # completed by exactly one VAProbePA, even on
+                        # fault/cancel); the late L1 response is ignored
+                        # via l1_cancelled.
+                        if entry["l1_probed"]:
+                            s.dcache_va_probe_pa(
+                                # cl_check: allow=R32 -- message-dataclass constructor
+                                VAProbePA(tag=tag, paddr=resp["paddr"])
+                            )
                         s.pending_result_queue.append(
                             {
                                 "tag": tag,

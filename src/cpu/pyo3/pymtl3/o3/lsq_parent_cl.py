@@ -47,6 +47,7 @@ from .dtlb_probe_cl import DTLBProbeCL
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
 from .interfaces.lsq_dcache_ifc import (
+    CboType,
     LoadDCacheResp,
     StoreDCacheResp,
     VAProbeResp,
@@ -83,6 +84,10 @@ class LSQParentCL(Component):
         # could not forward it and tests patched a nonexistent name).
         cfg_ResponseBufferDepth=P.ResponseBufferDepth,
         cfg_DcacheReadPorts=P.DcacheReadPorts,  # Batch 6: Stage C read-port budget
+        # R12 (plan-set 2026-11-02 P5): forwarded verbatim to LQCoreCL; -1
+        # keeps the derived L*_HIT_LAT - ISS_LAT wake-chain depth.
+        cfg_l1_shift_depth_override=-1,
+        cfg_l2_shift_depth_override=-1,
     ):  # ADR 0033 §12 Q15
         s.cfg_lq_size = cfg_lq_size
         s.cfg_sq_size = cfg_sq_size
@@ -143,6 +148,8 @@ class LSQParentCL(Component):
             cfg_L2_HIT_LAT=cfg_L2_HIT_LAT,
             cfg_ResponseBufferDepth=cfg_ResponseBufferDepth,
             cfg_DcacheReadPorts=cfg_DcacheReadPorts,  # Batch 6
+            cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
+            cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
         )
         # ADR 0024 Decision 2 (C2): StoreSetCL — 4th LSQ sub-block.
         # LSQ-private predictor (SSIT/LFST/storeList/clear-counter).
@@ -282,6 +289,13 @@ class LSQParentCL(Component):
         # DTLB completion path: translate_result -> set_phys_addr on LQ/SQ
         s.parent_lq_set_phys_addr = CallerIfcCL()
         s.parent_lq_set_phys_addr //= s.lq_core.set_phys_addr
+
+        # R2 (2026-11-01, deferred violation repair): the parent's
+        # translate_result path re-checks a scan-skipped load against older
+        # stores and reports a hit here; LQCoreCL raises the scan's own repair
+        # path (sticky+ack, violation_signal with the load as squash target).
+        s.parent_lq_deferred_violation = CallerIfcCL()
+        s.parent_lq_deferred_violation //= s.lq_core.deferred_violation
 
         s.parent_sq_set_phys_addr = CallerIfcCL()
         s.parent_sq_set_phys_addr //= s.sq_store.set_phys_addr
@@ -1536,14 +1550,22 @@ class LSQParentCL(Component):
                     # the LQ entry — the TB two-stage walker keys on it.
                     force_virt = entry.get("force_virt", False)
 
-                    # ADR 0005: split detection — page boundary is 4KB (0x1000)
-                    page_offset = vaddr & 0xFFF
-                    is_split = (page_offset + size) > 0x1000
+                    # ADR 0005: split detection.  M3 (2026-11-01): the
+                    # access splits at the first boundary it crosses.  4KB
+                    # page boundaries are 64B-line boundaries, so splitting
+                    # at the first crossed CACHE-LINE boundary yields the
+                    # identical fragments for page-crossing accesses while
+                    # also covering cross-line/misaligned shapes — every
+                    # request reaching the D-Cache is then line-contained
+                    # (its contract).  size <= 8 crosses at most one
+                    # boundary, so 2 fragments always suffice.
+                    line_offset = vaddr & (P.CacheBlkSize - 1)
+                    is_split = (line_offset + size) > P.CacheBlkSize
                     split_dict = None
                     if is_split:
-                        frag0_size = 0x1000 - page_offset
+                        frag0_size = P.CacheBlkSize - line_offset
                         frag1_size = size - frag0_size
-                        frag1_vaddr = (vaddr & ~0xFFF) + 0x1000
+                        frag1_vaddr = vaddr + frag0_size
                         split_dict = {
                             "frag0_valid": False,
                             "frag1_valid": False,
@@ -1722,13 +1744,23 @@ class LSQParentCL(Component):
                         # it for hsv.
                         force_virt = sq_entry.get("force_virt", False)
                         # ADR 0027: DTLB only for STA (store_uop == "ADDR")
-                        page_offset = vaddr & 0xFFF
-                        is_split = (page_offset + size) > 0x1000
+                        # ADR 0005 split detection, M3 (2026-11-01): split at
+                        # the first crossed CACHE-LINE boundary (4KB page
+                        # boundaries are line boundaries — identical fragments
+                        # for page-crossing accesses; every D-Cache request is
+                        # then line-contained).  cbo ops (cache_maintenance)
+                        # are line/block ops — never fragment (cbo.zero's
+                        # block semantics, M4).
+                        line_offset = vaddr & (P.CacheBlkSize - 1)
+                        is_split = (
+                            not sq_entry["cache_maintenance"]
+                            and (line_offset + size) > P.CacheBlkSize
+                        )
                         split_dict = None
                         if is_split:
-                            frag0_size = 0x1000 - page_offset
+                            frag0_size = P.CacheBlkSize - line_offset
                             frag1_size = size - frag0_size
-                            frag1_vaddr = (vaddr & ~0xFFF) + 0x1000
+                            frag1_vaddr = vaddr + frag0_size
                             split_dict = {
                                 "frag0_valid": False,
                                 "frag1_valid": False,
@@ -1881,6 +1913,126 @@ class LSQParentCL(Component):
                                 )
                             s.fu_nack(
                                 entry["cluster_id"], entry["iq_local_id"]
+                            )
+
+                    # R2 (2026-11-01, deferred violation repair): when this
+                    # load's own translation completes, RE-CHECK it against
+                    # OLDER stores whose translate-time scan it outlived (the
+                    # scan skips loads with eff_addr_valid=0 and never
+                    # re-checks them — SQStoreCL_SubBlock_Spec §5's recorded
+                    # hole), using the SAME window law the scan uses — age
+                    # (store.sq_alloc < load.sq_snap, ADR 0042 keys) and the
+                    # LSQDepCheckShift range overlap (GAP-R3-6); the scan's
+                    # strictly_ordered exclusion is applied here too.
+                    # Stores still un-translated are NOT re-checked here: their
+                    # own translate-time scan will see this (now translated)
+                    # load.  Fire scope (C10 reliance chain): only pairs the
+                    # SQ forward CAM cannot serve — a split load skips the CAM
+                    # entirely and a split store is non-forwardable (ADR 0021
+                    # C10) — can commit stale data; those are repaired via
+                    # violation_signal/replay (LQCoreCL, sticky+ack) at every
+                    # translation completion until the store is visible
+                    # (completed), so a replay that again outruns the store's
+                    # writeback is repaired again.
+                    if (
+                        outcome == "ok"
+                        and entry["valid"]
+                        and not entry.get("strictly_ordered", False)
+                    ):
+                        if entry["split"] is None:
+                            d_lo = paddr
+                        else:
+                            d_lo = None
+                            if entry["split"].get("frag0_valid", False):
+                                d_lo = entry["split"]["frag0_paddr"]
+                            for _p in s.lq_core.pending_set_phys_addrs:  # cl_check: allow=R23  (bounded per-tick call queue, ≤ DTLBPorts entries)
+                                if (
+                                    _p["idx"] == actual_idx
+                                    and not _p["is_frag1"]
+                                ):
+                                    d_lo = _p["paddr"]
+                            if d_lo is None:
+                                d_lo = paddr
+                        d_hi = d_lo + entry["size"] - 1
+                        _shift = cfg_LSQDepCheckShift
+                        ls = d_lo >> _shift
+                        le2 = d_hi >> _shift
+                        _found = None
+                        _sbase = entry["tid"] * s.cfg_sq_per_thread
+                        for _sl in range(s.cfg_sq_per_thread):
+                            st = s.sq_store.state_sq[_sbase + _sl]
+                            if not st["valid"] or not st["eff_addr_valid"]:
+                                continue
+                            # Visible / never-written stores cannot make the
+                            # load stale.  Visibility is the writeback ISSUE
+                            # (issued=True, both fragments for a split store):
+                            # the write is on the cache's accept queue ahead
+                            # of any later load read (FIFO delivery, stores
+                            # first), and every accepted merge — including a
+                            # pending PL2 merge — wins over fill data at
+                            # response time (R3).  A squashed or failed-SC
+                            # store never writes at all — excluded so the
+                            # repair terminates on it.
+                            if (
+                                st["issued"]
+                                or st.get("sc_failed")
+                                or st.get("is_squashed")
+                            ):
+                                continue
+                            # Window law: the store must be OLDER than the
+                            # load (d_sq = sq_snap - sq_alloc >= 1).
+                            if st["sq_alloc"] >= entry["sq_snap"]:
+                                continue
+                            # Data stores only (R3b: ZERO carries data).
+                            if st["cache_maintenance"] and (
+                                st["cbo_type"] != CboType.ZERO.value
+                            ):
+                                continue
+                            # C10 reliance chain: pairs the forward CAM
+                            # serves never commit stale data (forward hit /
+                            # partial-stall / waiting_data).
+                            if (
+                                entry["split"] is None
+                                and st["split"] is None
+                            ):
+                                continue
+                            if (
+                                st["cbo_type"] == CboType.ZERO.value
+                                and st["size"] == P.CacheBlkSize
+                            ):
+                                _wins = [
+                                    (
+                                        st["phys_addr"]
+                                        & ~(P.CacheBlkSize - 1),
+                                        P.CacheBlkSize,
+                                    )
+                                ]
+                            elif st["split"] is not None:
+                                _wins = [
+                                    (
+                                        st["split"]["frag0_paddr"],
+                                        st["split"]["frag0_size"],
+                                    ),
+                                    (
+                                        st["split"]["frag1_paddr"],
+                                        st["split"]["frag1_size"],
+                                    ),
+                                ]
+                            else:
+                                _wins = [(st["phys_addr"], st["size"])]
+                            for (_ws, _wz) in _wins:  # cl_check: allow=R23  (bounded ≤ 2-entry window list per store)
+                                ss = _ws >> _shift
+                                se2 = (_ws + _wz - 1) >> _shift
+                                if ls <= se2 and ss <= le2:
+                                    _found = st
+                                    break
+                            if _found is not None:
+                                break
+                        if _found is not None:
+                            s.parent_lq_deferred_violation(
+                                actual_idx,
+                                _found["seqnum"],
+                                _found["pc"],
                             )
             # Batch 5: the queue is cleared HERE (consumer side), not in
             # up_clear -- @update_ff runs before @update_once in a tick,

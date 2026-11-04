@@ -1195,7 +1195,11 @@ class RenameMapCL(Component):
             program-order rank (a mod on the age term would double-count
             the wrap the mod itself folds in).  The boundary B is a live
             ROB entry (never more than one window old), so its exact rank
-            is the mod form ext(B) = (A - B) mod M.  ext is an extended
+            is the mod form ext(B) = (A - B) mod M, disambiguated at the
+            full-ring alias by the occupancy-aware law (ADR 0010
+            amendment): ext(B) = ((A - B - 1) mod M) + 1 (domain [1..M];
+            equals the mod form everywhere except the aliased 0, which is
+            M).  ext is an extended
             OLDNESS rank; genDelta = 0 tags rank in [0, A) and
             genDelta = 1 tags in (M, M + A], so an out-of-window tag can
             never outrank an in-window one (the wrap-alias fix).
@@ -1244,7 +1248,13 @@ class RenameMapCL(Component):
             _p8_A = req.rmap_ckpt_restore_alloc_ptr
             _p8_gen = req.rmap_ckpt_restore_gen & 0x3
             _p8_M = s._cfg_rob_max_entries
-            _p8_ext_b = (_p8_A - _p8_B) % _p8_M
+            # P8 boundary rank, occupancy-aware age (ADR 0010 amendment):
+            # the raw mod form (A - B) mod M aliases to 0 when the boundary
+            # is the oldest live entry of a full ring (true age M).  The
+            # domain-[1..M] form ((A - B - 1) mod M) + 1 is the same
+            # occupancy-aware law without needing the live count; it differs
+            # from the mod form only at the aliased 0, where it yields M.
+            _p8_ext_b = ((_p8_A - _p8_B - 1) % _p8_M) + 1
             found_slot = -1
             best_ext = -1
             for slot in range(s._cfg_num_checkpoints):

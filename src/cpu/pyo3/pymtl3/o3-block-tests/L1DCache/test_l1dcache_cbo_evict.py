@@ -232,14 +232,15 @@ class TestLD8Evict:
 class TestLD9Backpressure:
     def test_ld_901_resp_fifo_full_backpressures(self):
         h = make_harness()
-        for i, addr in enumerate((0x000, 0x40, 0x80)):
+        addrs = (0x000, 0x40, 0x80, 0xC0)  # one per response-FIFO entry
+        for i, addr in enumerate(addrs):
             fill_line(h.dut, addr, _pattern_line(0x10 * (i + 1)), way=0)
         h.sink_load.stall = True  # LSQ side not ready
-        for i in range(3):
-            h.src_load.pending = make_load_req(paddr=0x000 if i == 0 else (
-                0x40 if i == 1 else 0x80), size=8, idx=i)
+        for i in range(h.dut._cfg_resp_depth):
+            h.src_load.pending = make_load_req(
+                paddr=addrs[i], size=8, idx=i)
             tick(h, 1)
-        # FIFO now full (3 staged/committed responses, none drained).
+        # FIFO now full (D_resp staged/committed responses, none drained).
         assert h.dut.lsq_dcache_load_pa_req.rdy() is False  # admission ctrl
         assert h.dut.l1d_pl2_load_resp.rdy() is False  # PL2 holds
         h.pl2.out_load_resp.append(make_pl2_load_resp(idx=9, data=0x5A))
@@ -250,10 +251,11 @@ class TestLD9Backpressure:
         assert h.sink_load.count() == 0
         # Release: everything drains, nothing lost (credit check).
         h.sink_load.stall = False
-        tick(h, 6)
+        tick(h, 8)
         rs = h.sink_load.pop_all()
-        assert sorted(r.idx for r in rs) == [0, 1, 2, 4, 9]
-        assert len(rs) == 5  # 3 hits + held hit + relayed miss resp
+        assert sorted(r.idx for r in rs) == [0, 1, 2, 3, 4, 9]
+        assert len(rs) == h.dut._cfg_resp_depth + 2  # D_resp hits + held hit
+        # + relayed miss resp
 
     def test_ld_902_refill_push_backpressure(self):
         h = make_harness()
@@ -330,6 +332,14 @@ class TestLD10Geometry:
         h.src_load.pending = make_load_req(paddr=0x000, size=8, idx=1)
         tick(h, 1)
         assert h.pl2.load_reqs[-1].want_refill is True
+
+    def test_ld_1005_multi_write_port_rejected(self):
+        # R6 (2026-11-02): the store path is single-port by construction;
+        # the multi-port store datapath is a TODO, so a wider config must
+        # fail at construct instead of silently behaving like one port.
+        with pytest.raises(AssertionError) as exc:
+            make_harness(cfg_write_ports=2)
+        assert "multi-port store" in str(exc.value)
 
 
 # ======================================================================

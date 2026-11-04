@@ -2,7 +2,10 @@
 
 Spec reference: docs/superpowers/plans/2026-10-31-plan-set-icache-vipt.md
 section 5 (TB work, ruled Q8/Q10) and docs/block_spec_cl/ICache_Block_Spec.md
-(the VIPT restate).
+(the VIPT restate).  The D-side integration follows the frozen wiring contract
+(L1DCache_Block_Spec.md / PL2_Block_Spec.md / CacheCtrl_Block_Spec.md port
+tables) and the proven L1D+PL2 harness in
+o3-block-tests/L1DCache/test_l1dcache_peek.py.
 
 Composition (the ruled mechanism):
   - The core's ``icache_req``/``icache_resp`` fetch ports are served by a real
@@ -12,9 +15,8 @@ Composition (the ruled mechanism):
     is the only thing that answers fetches.
   - ``ICacheV2CL``'s ``itlb_req``/``itlb_resp`` wire (``//=``) to a real
     ``ITLBCL`` (16-entry FA + true LRU, Sv39 walker inside).  The walker's PTE
-    reads go through the injected ``mem_read`` callback backed by the TB's
-    paged sparse memory (with the D-cache store-forward overlay, the same
-    visibility contract the bare-metal fetch walker used).
+    reads go through the injected ``mem_read`` callback backed by the ruled
+    peek composition (below).
   - ``ICacheV2CL``'s ``mem_req``/``mem_resp`` are backed by the TB memory with
     configurable fill latency (env ``PYO3_IC_MEM_LAT``, default
     ``O3Params.L2_IC_LATENCY``, minimum 1 -- a response must cross a register
@@ -24,23 +26,80 @@ Composition (the ruled mechanism):
     (the model side never waits on it).  Q16 (Spec Section 1.7 as updated): a
     type-0 flush additionally pulses ``ITLBCL.itlb_invalidate`` (cache lines
     AND all ITLB entries); types 1/2 flush cache lines only.
-  - Everything D-side (loads/stores, DTLB walks, VA probe, magic exit store)
-    is the bare-metal TB's, reused byte-identically via subclassing.
+  - D-side: the core's ``lsq_dcache_*`` request ports are re-pointed (post-
+    apply method monkey-patching, like the I-side) at a real ``L1DCacheCL``:
+    loads/stores/probes enter L1D through small FIFO tap queues and L1D's
+    response callers are bridged back to the core.  The inherited bare-metal
+    D-side responders are disconnected exactly like the I-responder (their
+    handlers are never registered again, their buffers stay empty, their
+    update blocks idle).
+  - ``L1DCacheCL`` connects to a real ``PL2CacheCL`` through registered
+    1-entry channel stubs (``RegChannel``, the proven recipe from
+    test_l1dcache_peek.py): direct ``//=`` between the two blocks does not
+    elaborate -- the two blocks' internal ``M(recv) < U(...)`` chains close a
+    same-tick constraint loop through the load/store req/resp and refill-push
+    channels.  The register boundary is also the "in-flight write-through
+    window" of the L1D-before-PL2 freshness note.
+  - ``PL2CacheCL``'s memory port (``PL2MemReq``/``PL2MemResp``) is backed by
+    the TB paged sparse memory with configurable latency (env
+    ``PYO3_PL2_MEM_LAT``, default ``O3Params.L2_IC_LATENCY``, minimum 1 --
+    same register-edge rationale as the I-side fill responder).  Requests are
+    served FIFO: a request's memory effect is applied when it is served and
+    only its RESPONSE is delayed, so PL2's writeback-before-refill ordering
+    (I6) is preserved at the memory.  Full-line writebacks
+    (``is_write`` + ``size=64``) land all 64 bytes; unloaded-page READS answer
+    ``error=True`` (the icache fill's uncorrectable-error policy -- the blocks
+    propagate the fault).
+  - ``CacheCtrlCL`` coordinates the release/cbo plane per the frozen contract:
+    L1D.evict_notify -> CC.evict_notify; CC.cache_ctrl_cmd_l1d/pl2 -> L1D/PL2
+    cache_ctrl_cmd; L1D/PL2 cache_ctrl_ack -> CC.cache_ctrl_ack_l1d/pl2.
+    CC.release is TB-sunk this round (v1 ``snoop_inv`` is the wrong signal --
+    violation/ReExec semantics -- so ``core.snoop_inv`` stays stubbed) and
+    counted as ``dcache_release_count`` in the perf readout.  CC's aggregated
+    ``cache_ctrl_cmd`` intake is drivable through ``cache_ctrl_send``.
+
+Out-of-band read composition (RULED): ``_itlb_walk_mem_read`` and
+``_ic_fill_read`` read per 8-byte word: same-cycle store overlay (not-yet-
+accepted stores, byte-lane accurate -- the ``_dcache_fwd_probe`` mechanism)
+-> ``l1d.peek_line`` -> ``pl2.peek_line`` -> ``mem_read``.  L1D BEFORE PL2
+(an in-flight write-through window makes L1D fresher; at rest they agree).
+Words are extracted from the 512-bit line ints (byte i at bits [8i+7:8i]).
+``_dcache_fwd_probe`` is overridden to the same composition so the inherited
+DTLB walker's PTE reads (``_sv39_walk``/``_two_stage_walk``) see cache-resident
+stores too -- bare-metal kept TB memory fresh on every store, a write-back
+hierarchy does not, so a peek-less PTE read would go stale.
 
 Selection: env ``PYO3_TB=cachehier`` picks this TB in the runner entry points;
 unset/anything else keeps ``O3CoreBareMetalTbCL`` (the default, untouched).
 
-CL scheduling note (why the fetch<->cache loop is bridged by method
-monkey-patching and not ``//=``): the core carries the scheduler-cycle-break
-constraints ``M(icache_resp) < U(fetch.up_dispatch / decode.up_dispatch /
-bpu.up_process)`` and fetch's ``up_dispatch`` both calls ``icache_req`` and
-consumes ``icache_resp``; a resolved method net would close the loop
+CL scheduling note (why the core<->cache bridges are method monkey-patching
+and not ``//=``): the core carries the scheduler-cycle-break constraints
+``M(icache_resp) < U(fetch.up_dispatch / decode.up_dispatch / bpu.up_process)``
+and fetch's ``up_dispatch`` both calls ``icache_req`` and consumes
+``icache_resp``; a resolved method net would close the loop
 ``up_dispatch < cache.up_process < up_issue < up_forward < up_dispatch`` into a
 constraint cycle.  The bare-metal TB has always sat outside the scheduler via
 post-apply method wiring; this TB keeps exactly that proven pattern for the
-core<->cache loop (the cache's responses cross fetch's ``@update_ff`` pending
-buffer, so no same-cycle data dependency is lost) and uses plain ``//=`` for
-the cache<->ITLB pair, whose constraint graph is acyclic.
+core<->cache loops (responses cross the core's registered pending buffers, so
+no same-cycle data dependency is lost) and uses plain ``//=`` for the acyclic
+pairs (cache<->ITLB, L1D/PL2<->CacheCtrl) plus the registered channel stubs
+for the L1D<->PL2 edges.
+
+Speculative wake (R12, plan-set 2026-11-02 P5): this TB pins the LSQ's L1/L2
+speculation-wake chain to depth 0 at CONSTRUCT (``cfg_l1_shift_depth_override``
+/ ``cfg_l2_shift_depth_override`` = 0 forwarded through O3CoreCL -> IEWCL ->
+LSQParentCL -> LQCoreCL), i.e. it declares the configuration it builds instead
+of poking the derived fields after construction.  Reason (ADR 0033 §12 Q15):
+the shift registers wake a load's dependents at the FIXED latencies
+L1_HIT_LAT/L2_HIT_LAT (params.py: "if the D-Cache model returns L1 results
+later, override").  This hierarchy's resolve time is variable (L1D -> PL2 ->
+memory, tens of cycles on a miss), so a fixed-latency speculative wake can
+precede the producer's writeback and hand consumers stale operand bytes
+(observed on rv64ui-p-fence_i: the sh's STD read a0 before the lh's data
+landed).  Depth 0 is the spec's degenerate no-speculative-ack case ("the block
+is a no-op -- early-ack ... not handled"): no speculative ack ever fires and
+dependents wake only at the producer's real completion, which is correct for
+any latency.
 """
 
 import os
@@ -50,17 +109,33 @@ _pymtl3_dir = os.path.dirname(__file__)
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
+from o3.cache_ctrl_cl import CacheCtrlCL
 from o3.icache_v2_cl import ICacheV2CL
 from o3.interfaces.icache_flush_ifc import FLUSH_INVALIDATE_ALL
 from o3.interfaces.icache_mem_ifc import ICacheMemResp
+from o3.interfaces.l1d_pl2_ifc import (
+    L1DPL2LoadReq,
+    L1DPL2LoadResp,
+    L1DPL2StoreReq,
+    L1DPL2StoreResp,
+    PL2RefillPush,
+)
 from o3.itlb_cl import ITLBCL
+from o3.l1dcache_cl import L1DCacheCL
 from o3.params import O3Params as P
+from o3.pl2_cache_cl import (
+    PL2CacheCL,
+    PL2MemResp,
+)
 from o3_testbench.o3_core_bare_metal_tb_cl import (
     O3CoreBareMetalTbCL,
     _settle_should_never_fire,
     read_elf_entry,
 )
 from pymtl3 import (
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
     update_ff,
     update_once,
 )
@@ -73,6 +148,17 @@ IC_CACHE_SIZE = 16 * 1024
 IC_ASSOC = 4
 IC_LINE_SIZE = P.CacheBlkSize  # 64
 ITLB_SIZE = 16  # ITLBCL default (spec 2.2)
+
+# D-side hierarchy geometry: the blocks' spec defaults.
+#   L1D: 32 KB, 8-way, 64 B lines -> 64 sets x 64 B = 4 KB (VIPT-safe, the
+#        L1DCacheCL construct-time no-alias check passes at equality).
+#   PL2: 512 KB, 8-way, 64 B lines -> 1024 sets.
+DC_CACHE_SIZE = 32 * 1024
+DC_ASSOC = 8
+DC_LINE_SIZE = P.CacheBlkSize  # 64
+PL2_CACHE_SIZE = 512 * 1024
+PL2_ASSOC = 8
+CC_RELEASE_Q_DEPTH = 8  # CacheCtrlCL default
 
 
 def _ic_mem_latency_from_env():
@@ -89,13 +175,89 @@ def _ic_mem_latency_from_env():
     return max(1, lat)
 
 
-class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
-    """Bare-metal testbench with the real VIPT I-cache in the fetch path.
+def _pl2_mem_latency_from_env():
+    """Memory latency for PL2CacheCL mem requests (env PYO3_PL2_MEM_LAT).
 
-    Reuses O3CoreBareMetalTbCL wholesale (memory model, D-side responders,
-    DTLB walker plumbing, trap handler, perf counters) and replaces only the
-    I-side: fetches are served by ICacheV2CL + ITLBCL instead of the TB's
-    live-memory responder.
+    Default P.L2_IC_LATENCY; minimum 1 (the response must cross a register
+    edge -- same rationale as the I-side fill responder).
+    """
+    raw = os.environ.get("PYO3_PL2_MEM_LAT", "")
+    try:
+        lat = int(raw) if raw else P.L2_IC_LATENCY
+    except ValueError:
+        lat = P.L2_IC_LATENCY
+    return max(1, lat)
+
+
+class RegChannel(Component):
+    """Registered 1-entry channel stub for the L1D<->PL2 edges.
+
+    Proven recipe from o3-block-tests/L1DCache/test_l1dcache_peek.py: direct
+    ``//=`` between L1DCacheCL and PL2CacheCL does not elaborate (a same-tick
+    constraint loop through the two blocks' ``M(recv) < U(...)`` chains), so
+    each channel buffers one message across a register edge
+    (recv -> @update_ff register -> @update_once forward).  That register
+    boundary is also the "in-flight write-through window" the L1D-before-PL2
+    freshness note describes.
+    """
+
+    def construct(s, cfg_msg_type):
+        s.pending_in = None
+        # One-entry hand-off register: pending_in is the callee-written inbox,
+        # state_out the registered payload that crosses the edge.  up_fwd is the
+        # register's last consumer: it raises next_out_consumed, and the clock
+        # edge (which runs BEFORE @update_once in CL) clears the register, so
+        # the slot is free again before the next up_fwd.  Register cleared at
+        # the edge, never in the combinational phase (R15/R_VAR clean).
+        s.state_out = None
+        s.next_out_consumed = False
+
+        def _recv(msg):
+            s.pending_in = msg
+
+        # @export: the channel's receive side is resolved by the parent TB
+        # (see the s.ch_d_* instantiations), so it is referenced from outside
+        # this component's own construct.
+        s.recv = CalleeIfcCL(  # @export
+            method=_recv, rdy=lambda: s.pending_in is None, Type=cfg_msg_type
+        )
+        s.send = CallerIfcCL(Type=cfg_msg_type)
+
+        @update_ff
+        def up_reg():
+            if s.reset:
+                s.pending_in = None
+                s.state_out = None
+                s.next_out_consumed = False
+            else:
+                # Consumed at the previous tick's forward: free the register
+                # before this edge may refill it (same-cycle throughput as a
+                # combinational clear, since @update_ff runs first).  The flag
+                # is re-armed by up_fwd (its single writer, R14b).
+                if s.next_out_consumed:
+                    s.state_out = None
+                if s.state_out is None and s.pending_in is not None:
+                    s.state_out = s.pending_in
+                    s.pending_in = None
+
+        @update_once
+        def up_fwd():
+            s.next_out_consumed = False
+            if s.state_out is not None and s.send.rdy():
+                s.send(s.state_out)
+                s.next_out_consumed = True
+
+        s.up_fwd = up_fwd
+
+
+class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
+    """Bare-metal testbench with the real caches in the I- and D-path.
+
+    Reuses O3CoreBareMetalTbCL wholesale (memory model, DTLB walker plumbing,
+    trap handler, perf counters) and replaces:
+      - the I-side: fetches served by ICacheV2CL + ITLBCL;
+      - the D-side: loads/stores/probes served by L1DCacheCL -> PL2CacheCL ->
+        a PL2 memory responder, coordinated by CacheCtrlCL.
     """
 
     def construct(
@@ -122,6 +284,10 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
             cfg_l2_enable=cfg_l2_enable,
             cfg_predict_latency=cfg_predict_latency,
             cfg_cpred_l2_type=cfg_cpred_l2_type,
+            # R12 (plan-set 2026-11-02 P5): declare the speculative-wake policy
+            # at construct.  See the module docstring "Speculative wake".
+            cfg_l1_shift_depth_override=0,
+            cfg_l2_shift_depth_override=0,
         )
 
         # ------------------------------------------------------------------
@@ -137,7 +303,7 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
             cfg_thread_id_width=P.ThreadIdWidth,
         )
         s.itlb = ITLBCL(
-            mem_read=s._itlb_walk_mem_read,
+            cfg_mem_read=s._itlb_walk_mem_read,
             cfg_itlb_size=ITLB_SIZE,
             cfg_max_threads=max_threads,
             cfg_thread_id_width=P.ThreadIdWidth,
@@ -207,6 +373,173 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
 
         s.up_ic_mem_tick = up_ic_mem_tick
 
+        # ------------------------------------------------------------------
+        # Real D-side hierarchy: L1DCacheCL -> RegChannel x5 -> PL2CacheCL,
+        # with CacheCtrlCL on the release/cbo plane (frozen wiring contract).
+        # ------------------------------------------------------------------
+        s._cfg_pl2_mem_latency = _pl2_mem_latency_from_env()
+
+        s.l1d = L1DCacheCL(
+            cfg_l1d_size=DC_CACHE_SIZE,
+            cfg_assoc=DC_ASSOC,
+            cfg_cache_line_width=DC_LINE_SIZE,
+        )
+        s.pl2 = PL2CacheCL(
+            cfg_pl2_size=PL2_CACHE_SIZE,
+            cfg_assoc=PL2_ASSOC,
+            cfg_cache_line_width=DC_LINE_SIZE,
+        )
+        s.cctrl = CacheCtrlCL(
+            cfg_release_q_depth=CC_RELEASE_Q_DEPTH,
+            cfg_cache_line_width=P.CacheBlkSize,
+            cfg_addr_width=P.AddrWidth,
+        )
+
+        # L1D <-> PL2 through registered channel stubs (the peek harness's
+        # proven recipe; see the RegChannel docstring).
+        s.ch_d_load_req = RegChannel(cfg_msg_type=L1DPL2LoadReq)
+        s.ch_d_store_req = RegChannel(cfg_msg_type=L1DPL2StoreReq)
+        s.ch_d_load_resp = RegChannel(cfg_msg_type=L1DPL2LoadResp)
+        s.ch_d_store_resp = RegChannel(cfg_msg_type=L1DPL2StoreResp)
+        s.ch_d_refill = RegChannel(cfg_msg_type=PL2RefillPush)
+        s.l1d.l1d_pl2_load_req //= s.ch_d_load_req.recv
+        s.ch_d_load_req.send //= s.pl2.l1d_pl2_load_req
+        s.l1d.l1d_pl2_store_req //= s.ch_d_store_req.recv
+        s.ch_d_store_req.send //= s.pl2.l1d_pl2_store_req
+        s.pl2.l1d_pl2_load_resp //= s.ch_d_load_resp.recv
+        s.ch_d_load_resp.send //= s.l1d.l1d_pl2_load_resp
+        s.pl2.l1d_pl2_store_resp //= s.ch_d_store_resp.recv
+        s.ch_d_store_resp.send //= s.l1d.l1d_pl2_store_resp
+        s.pl2.pl2_refill_push //= s.ch_d_refill.recv
+        s.ch_d_refill.send //= s.l1d.pl2_refill_push
+
+        # CacheCtrl triangle (frozen contract; acyclic -- CacheCtrl's ack
+        # intake is registered on purpose so the TB wiring cannot close a
+        # scheduling loop through the targets' ack producers).
+        s.l1d.evict_notify //= s.cctrl.evict_notify
+        s.cctrl.cache_ctrl_cmd_l1d //= s.l1d.cache_ctrl_cmd
+        s.cctrl.cache_ctrl_cmd_pl2 //= s.pl2.cache_ctrl_cmd
+        s.l1d.cache_ctrl_ack //= s.cctrl.cache_ctrl_ack_l1d
+        s.pl2.cache_ctrl_ack //= s.cctrl.cache_ctrl_ack_pl2
+
+        # ------------------------------------------------------------------
+        # D-side tap queues (accept-always toward the core, exactly the
+        # bare-metal handlers' rdy semantics; drain into L1D at L1D's pace).
+        #
+        # The store queue is ALSO the `_dcache_fwd_probe` same-cycle capture:
+        # a store stays visible to out-of-band reads from accept until L1D
+        # accepts it (peek_line covers it from there on).
+        # ------------------------------------------------------------------
+        s._d_store_q = []  # list of StoreToDCacheReq
+        s._d_load_q = []  # list of LoadToDCacheReq
+        s._d_probe_q = []  # list of (0=VAProbeReq|1=VAProbePA, msg)
+
+        @update_once
+        def up_d_drain():
+            # Stores FIRST (the bare-metal responder's ordering comment:
+            # same-cycle store writes land before load reads), then loads,
+            # then probe legs (strict FIFO per queue; a probe PA never passes
+            # its own req, which L1D's pairing asserts).
+            while s._d_store_q:
+                if not s.l1d.lsq_dcache_store_pa_req.rdy():
+                    break
+                s.l1d.lsq_dcache_store_pa_req(s._d_store_q.pop(0))
+            while s._d_load_q:
+                if not s.l1d.lsq_dcache_load_pa_req.rdy():
+                    break
+                s.l1d.lsq_dcache_load_pa_req(s._d_load_q.pop(0))
+            while s._d_probe_q:
+                kind, msg = s._d_probe_q[0]
+                if kind == 0:
+                    if not s.l1d.lsq_dcache_va_probe_req.rdy():
+                        break
+                    s.l1d.lsq_dcache_va_probe_req(msg)
+                else:
+                    if not s.l1d.lsq_dcache_va_probe_pa.rdy():
+                        break
+                    s.l1d.lsq_dcache_va_probe_pa(msg)
+                s._d_probe_q.pop(0)
+
+        s.up_d_drain = up_d_drain
+
+        # ------------------------------------------------------------------
+        # PL2 memory responder (PL2MemReq -> TB memory -> PL2MemResp with
+        # PYO3_PL2_MEM_LAT countdown latency).  Mirrors the _ic_mem_* shape:
+        # request handler buffers, @update_once serves from TB memory and
+        # queues the response at now + latency, @update_ff ticks the
+        # countdown (never below 0), delivery gated on pl2_mem_resp.rdy().
+        #
+        # FIFO service order matters: a request's memory effect applies when
+        # it is SERVED and only its response is delayed, so PL2's I6
+        # writeback-before-refill order is preserved at the memory image.
+        # ------------------------------------------------------------------
+        s._pl2_mem_pending = []  # list of PL2MemReq
+        s._pl2_mem_resp_fifo = []  # list of [PL2MemResp, countdown]
+
+        def _pl2_mem_req_method(req):
+            s._pl2_mem_pending.append(req)
+
+        s._pl2_mem_req_method = _pl2_mem_req_method
+
+        @update_once
+        def up_pl2_mem():
+            for req in s._pl2_mem_pending:
+                pa = s._norm_addr(req.paddr)
+                if req.is_write:
+                    # is_write + size=64 = full-line writeback: every one of
+                    # the 64 bytes lands in memory; NC/IO writes (if ever) are
+                    # access-sized.  Writes always complete cleanly.
+                    s.mem_write(pa, size=req.size, data=req.data)
+                    resp = PL2MemResp(id=req.id, data=0, error=False)
+                else:
+                    data = s.mem_read(pa, size=req.size)
+                    # Unloaded page = uncorrectable memory error (the icache
+                    # fill's policy): the blocks propagate fault=1.
+                    error = not s._is_addr_loaded(pa)
+                    resp = PL2MemResp(id=req.id, data=data, error=error)
+                s._pl2_mem_resp_fifo.append([resp, s._cfg_pl2_mem_latency])
+            s._pl2_mem_pending.clear()
+            remaining = []
+            for entry in s._pl2_mem_resp_fifo:
+                if entry[1] <= 0:
+                    if s.pl2.pl2_mem_resp.rdy():
+                        s.pl2.pl2_mem_resp(entry[0])
+                    else:
+                        # backpressure: hold at countdown 0, retry next cycle
+                        remaining.append(entry)
+                else:
+                    remaining.append(entry)
+            s._pl2_mem_resp_fifo = remaining
+
+        s.up_pl2_mem = up_pl2_mem
+
+        @update_ff
+        def up_pl2_mem_tick():
+            if s.reset:
+                s._pl2_mem_pending.clear()
+                s._pl2_mem_resp_fifo.clear()
+            else:
+                for entry in s._pl2_mem_resp_fifo:
+                    if entry[1] > 0:
+                        entry[1] -= 1
+
+        s.up_pl2_mem_tick = up_pl2_mem_tick
+
+        # ------------------------------------------------------------------
+        # @update_ff: reset the D-side tap queues.
+        # ------------------------------------------------------------------
+        @update_ff
+        def up_d_tick():
+            if s.reset:
+                s._d_store_q.clear()
+                s._d_load_q.clear()
+                s._d_probe_q.clear()
+
+        s.up_d_tick = up_d_tick
+
+        # CacheCtrl release sink accounting (surfaced in the perf readout).
+        s._dcache_release_count = 0
+
         # Run header: a row must name the TB and cache config it ran against
         # (project convention).  Printed last so it cannot perturb model
         # object allocation order (ADR-0053).
@@ -215,35 +548,120 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
             f"ic={IC_CACHE_SIZE >> 10}KB:{IC_ASSOC}way:{IC_LINE_SIZE}B:"
             f"{IC_CACHE_SIZE // (IC_ASSOC * IC_LINE_SIZE)}sets "
             f"itlb={ITLB_SIZE}fa mem_lat={s._cfg_ic_mem_latency} "
+            f"dc={DC_CACHE_SIZE >> 10}KB:{DC_ASSOC}way:{DC_LINE_SIZE}B:"
+            f"{DC_CACHE_SIZE // (DC_ASSOC * DC_LINE_SIZE)}sets "
+            f"pl2={PL2_CACHE_SIZE >> 10}KB:{PL2_ASSOC}way:{DC_LINE_SIZE}B:"
+            f"{PL2_CACHE_SIZE // (PL2_ASSOC * DC_LINE_SIZE)}sets "
+            f"cc=q{CC_RELEASE_Q_DEPTH} "
+            f"pl2_mem_lat={s._cfg_pl2_mem_latency} "
             f"threads={max_threads}",
             flush=True,
         )
 
     # ------------------------------------------------------------------
-    # ITLB walk PTE reads: TB memory with the D-cache store-forward overlay
-    # (same visibility contract as the bare-metal fetch walker's PTE reads --
-    # `_sv39_walk_fetch` in the parent class).
+    # Out-of-band read composition (RULED, see the module docstring):
+    #   same-cycle store overlay -> l1d.peek_line -> pl2.peek_line -> mem
+    # L1D BEFORE PL2; words extracted from the 512-bit line ints (byte i at
+    # bits [8i+7:8i]).  The overlay covers every tapped store between core
+    # accept and PL2 accept (the tap queue + the store-req RegChannel slots);
+    # L1D's peek covers accepted-but-unmerged bytes, PL2's peek the rest.
+    # ------------------------------------------------------------------
+
+    def _d_store_overlay(s, word_lo):
+        """Byte-lane same-cycle store overlay over not-yet-at-PL2 stores.
+
+        Returns (overlay, covered): ``overlay`` holds the forwarded byte
+        values for lanes whose byte is written by some captured store and
+        ``covered`` has bit i set for such lanes (lane 0 = byte at word_lo).
+        Youngest (drain-order) match wins per lane -- the same byte-lane law
+        as the bare-metal ``_dcache_fwd_probe``.  Captured stores are the
+        tap-queue entries (oldest first) then the store-req RegChannel slots
+        (state_pending_out is older than pending_in).  CBO.INVAL/CLEAN/FLUSH
+        write no data; CBO.ZERO zeroes its full block.
+        """
+        word_hi = word_lo + 8
+        overlay = 0
+        covered = 0
+        srcs = list(s._d_store_q)
+        ch = s.ch_d_store_req
+        if ch.state_out is not None:
+            srcs.append(ch.state_out)
+        if ch.pending_in is not None:
+            srcs.append(ch.pending_in)
+        for st in srcs:  # oldest -> youngest, youngest wins per lane
+            if st.cbo_type in (1, 2, 3):
+                continue  # CBO.INVAL/CLEAN/FLUSH hint: no data write
+            if st.cbo_type == 4:
+                lo = s._norm_addr(st.phys_addr) & ~(st.size - 1)
+                data = 0  # CBO.ZERO: zero the full block
+            else:
+                lo = s._norm_addr(st.phys_addr)
+                data = st.data
+            hi = lo + st.size
+            for b in range(max(lo, word_lo), min(hi, word_hi)):
+                shift = (b - word_lo) * 8
+                byte = (data >> ((b - lo) * 8)) & 0xFF
+                overlay = (overlay & ~(0xFF << shift)) | (byte << shift)
+                covered |= 1 << (b - word_lo)
+        return overlay, covered
+
+    def _d_fresh_word(s, paddr):
+        """The ruled freshness chain for one 8-byte word at ``paddr``.
+
+        overlay (same-cycle stores) -> l1d.peek_line -> pl2.peek_line ->
+        mem_read; the freshest source wins per byte lane.
+        """
+        word_lo = paddr & ~0x7
+        line_addr = word_lo & ~(P.CacheBlkSize - 1)
+        line = s.l1d.peek_line(line_addr)
+        if line is None:
+            line = s.pl2.peek_line(line_addr)
+        if line is not None:
+            val = (line >> ((word_lo - line_addr) * 8)) & ((1 << 64) - 1)
+        else:
+            val = s.mem_read(word_lo, 8) & ((1 << 64) - 1)
+        overlay, covered = s._d_store_overlay(word_lo)
+        if covered:
+            for lane in range(8):
+                if (covered >> lane) & 1:
+                    shift = lane * 8
+                    val = (val & ~(0xFF << shift)) | (
+                        ((overlay >> shift) & 0xFF) << shift
+                    )
+        return val & ((1 << 64) - 1)
+
+    def _dcache_fwd_probe(s, pte_addr):
+        """Store-forwarding probe: the ruled freshness chain.
+
+        Extended from the bare-metal overlay-only contract (whose caller fell
+        back to TB memory) to the full overlay -> l1d -> pl2 -> mem chain:
+        the inherited DTLB walkers' PTE reads call this and then mem_read, and
+        a write-back hierarchy keeps PTE stores out of TB memory, so a
+        peek-less fallback would read stale PTEs.  Never returns None (mem is
+        the final base), which every caller accepts.
+        """
+        return s._d_fresh_word(pte_addr)
+
+    # ------------------------------------------------------------------
+    # ITLB walk PTE reads / I-side line fills: the ruled composition
+    # (``_d_fresh_word`` IS the ruled chain -- overlay -> l1d.peek ->
+    # pl2.peek -> mem_read).
     # ------------------------------------------------------------------
 
     def _itlb_walk_mem_read(s, paddr):
         paddr = s._norm_addr(paddr)
-        pte = s._dcache_fwd_probe(paddr)
-        if pte is None:
-            pte = s.mem_read(paddr, 8)
-        return pte & ((1 << 64) - 1)
+        return s._d_fresh_word(paddr)
 
     def _ic_fill_read(s, paddr, size):
-        """Read a `size`-byte line fill, overlaying captured same-cycle stores.
+        """Read a `size`-byte line fill word-wise through the ruled chain.
 
-        Byte-lane accurate word-wise application of `_dcache_fwd_probe`, so a
-        store draining this cycle is visible to a fill read this cycle
-        regardless of intra-cycle block order.
+        Byte-lane accurate word-wise freshness so a store draining this cycle
+        is visible to a fill read this cycle regardless of intra-cycle block
+        order, and cache-resident stores are visible without any D-side flush.
         """
         val = 0
         for off in range(0, size, 8):
-            word = s._dcache_fwd_probe(paddr + off)
-            if word is None:
-                word = s.mem_read(paddr + off, 8)
+            word = s._d_fresh_word(paddr + off)
             val |= (word & ((1 << 64) - 1)) << (off * 8)
         return val
 
@@ -279,10 +697,96 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         return None
 
     # ------------------------------------------------------------------
+    # D-side tap + response bridges (registered post-apply in wire_handlers)
+    # ------------------------------------------------------------------
+
+    def _d_store_tap(s, req):
+        """Store stream tap: magic-exit detection + capture + forward.
+
+        The magic exit store is detected exactly as the bare-metal responder
+        detects it (pa == exit_addr captures exit_code, halts, prints the
+        exit table once); EVERY store -- including the exit store -- is
+        forwarded unconditionally to L1D (the queue drains when L1D is
+        ready; the queue is also the ``_dcache_fwd_probe`` same-cycle
+        capture).
+        """
+        pa = s._norm_addr(req.phys_addr)
+        if pa == (s._cfg_exit_addr & 0xFFFFFFFF):
+            s.exit_code = req.data
+            s.halted = True
+            # Perf-counter standard block: print once right after the
+            # simulation finishes (before the worker's RESULT line).
+            if not s._perf_printed:
+                s._perf_printed = True
+                s.print_perf_counters()
+                # #129: the outstanding-cap report line, only when the
+                # randomness/cap machinery is enabled.
+                if s._ic_rand_en:
+                    print(
+                        f"[TB] ic_cap max_os={s._ic_max_outstanding} "
+                        f"peak_os={s._ic_peak_outstanding} "
+                        f"refusal_cycles={s._ic_refusal_cycles}",
+                        flush=True,
+                    )
+        s._d_store_q.append(req)
+
+    def _d_load_req_to_l1d(s, req):
+        s._d_load_q.append(req)
+
+    def _d_probe_req_to_l1d(s, msg):
+        s._d_probe_q.append((0, msg))
+
+    def _d_probe_pa_to_l1d(s, msg):
+        s._d_probe_q.append((1, msg))
+
+    def _d_load_resp_to_core(s, resp):
+        s.core.lsq_dcache_load_resp(resp)
+
+    def _d_load_resp_rdy(s):
+        return s.core.lsq_dcache_load_resp.rdy()
+
+    def _d_store_resp_to_core(s, resp):
+        s.core.lsq_dcache_store_resp(resp)
+
+    def _d_store_resp_rdy(s):
+        return s.core.lsq_dcache_store_resp.rdy()
+
+    def _d_probe_resp_to_core(s, resp):
+        s.core.dcache_va_probe_resp(resp)
+
+    def _d_probe_resp_rdy(s):
+        return s.core.dcache_va_probe_resp.rdy()
+
+    # ------------------------------------------------------------------
+    # CacheCtrl TB-side surfaces
+    # ------------------------------------------------------------------
+
+    def _cc_release_sink(s, notify):
+        # v1 ruling: the LSQ has no correct release consumer yet (snoop_inv
+        # is violation/ReExec semantics), so the TB sinks `release` and
+        # counts it for the perf readout.
+        s._dcache_release_count += 1
+
+    def _cc_ack_sink(s, ack):
+        # Aggregated cbo completion: consumed, never waited on this round.
+        return None
+
+    def cache_ctrl_send(s, cmd):
+        """Drive one CacheCtrlCmd into CacheCtrl's aggregated cmd intake.
+
+        TB surface for future cbo orchestration/tests.  Returns False when
+        the intake is busy (command not accepted).
+        """
+        if not s.cctrl.cache_ctrl_cmd.rdy():
+            return False
+        s.cctrl.cache_ctrl_cmd(cmd)
+        return True
+
+    # ------------------------------------------------------------------
     # wire_handlers: everything the bare-metal TB wires, then re-point the
-    # I-side at the real cache.  The inherited live-memory I-responder handler
-    # registered by super().wire_handlers() is replaced here and never sees a
-    # request.
+    # I-side AND the D-side at the real caches.  The inherited live-memory
+    # I- and D-responder handlers registered by super().wire_handlers() are
+    # replaced here and never see a request (their buffers stay empty).
     # ------------------------------------------------------------------
 
     def wire_handlers(s):
@@ -306,6 +810,59 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         # Line fills -> TB memory responder.
         s.icache.mem_req.method = s._ic_mem_req_method
         s.icache.mem_req.rdy.method = lambda: True
+
+        # D-side: core request ports -> L1D tap queues (accept-always, the
+        # bare-metal handlers' rdy semantics; the SQ's M5 backpressure check
+        # and the LQ's port budget are honored through the queues).
+        s.core.lsq_dcache_load_pa_req.method = s._d_load_req_to_l1d
+        s.core.lsq_dcache_load_pa_req.rdy.method = lambda: True
+        s.core.lsq_dcache_store_pa_req.method = s._d_store_tap
+        s.core.lsq_dcache_store_pa_req.rdy.method = lambda: True
+        s.core.lsq_dcache_va_probe_req.method = s._d_probe_req_to_l1d
+        s.core.lsq_dcache_va_probe_req.rdy.method = lambda: True
+        s.core.lsq_dcache_va_probe_pa.method = s._d_probe_pa_to_l1d
+        s.core.lsq_dcache_va_probe_pa.rdy.method = lambda: True
+
+        # L1D response callers -> core (mirror _ic_resp_to_fetch/_ic_resp_rdy).
+        s.l1d.lsq_dcache_load_resp.method = s._d_load_resp_to_core
+        s.l1d.lsq_dcache_load_resp.rdy.method = s._d_load_resp_rdy
+        s.l1d.lsq_dcache_store_resp.method = s._d_store_resp_to_core
+        s.l1d.lsq_dcache_store_resp.rdy.method = s._d_store_resp_rdy
+        s.l1d.lsq_dcache_va_probe_resp.method = s._d_probe_resp_to_core
+        s.l1d.lsq_dcache_va_probe_resp.rdy.method = s._d_probe_resp_rdy
+
+        # PL2 memory port -> TB memory responder.
+        s.pl2.pl2_mem_req.method = s._pl2_mem_req_method
+        s.pl2.pl2_mem_req.rdy.method = lambda: True
+
+        # CacheCtrl TB-side outputs: release sink (counted) + aggregate ack
+        # sink (consumed).  The aggregated cache_ctrl_cmd INPUT stays
+        # drivable through cache_ctrl_send().
+        s.cctrl.release.method = s._cc_release_sink
+        s.cctrl.release.rdy.method = lambda: True
+        s.cctrl.cache_ctrl_ack.method = s._cc_ack_sink
+        s.cctrl.cache_ctrl_ack.rdy.method = lambda: True
+
+    # ------------------------------------------------------------------
+    # Perf readout extension: the cache-hierarchy counters ride alongside
+    # the registry table (the bare-metal TB's registry and rows are
+    # untouched).
+    # ------------------------------------------------------------------
+
+    def get_perf_counters(s):
+        vals = super().get_perf_counters()
+        vals["dcache_release_count"] = s._dcache_release_count
+        return vals
+
+    def print_perf_counters(s, label=""):
+        from o3.perf_counters import REGISTRY
+
+        header = f"PERF_COUNTERS {label}".strip()
+        print(header)
+        for name, meta in REGISTRY.items():
+            print(f"  {meta['label']:<32} {s._perf_counter_value(name):>10d}")
+        print(f"  {'dcache_release_count':<32} {s._dcache_release_count:>10d}")
+        print("END_PERF_COUNTERS")
 
 
 def run_elf(

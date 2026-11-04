@@ -60,6 +60,8 @@ L1DCacheCL is the cycle-level L1 data cache between the LSQ (LSQv2) and the priv
 - **P7 (eviction)** — L1D victim is always clean → drop + `evict_notify`; no memory traffic from L1D.
 - **P8 (PL2 cbo reactions — owned by the PL2 spec, listed for cross-reference only)** — INVAL → drop incl. dirty; CLEAN → wb-if-dirty keep valid; FLUSH → wb-if-dirty + invalidate; pending refill pushes of an invalidated line suppressed.
 
+> **TB peek freshness order (normative; shared text — identical in [PL2_Block_Spec.md](PL2_Block_Spec.md) §0):** out-of-band TB reads (icache line fills, ITLB PTE walks) use the `peek_line` observation API (L1D §1.16, PL2 §1.12) and **check L1D BEFORE PL2**: an in-flight write-through window (a store accepted at L1D but not yet accepted at PL2) makes L1D's peek fresher than PL2's; at rest the two peeks agree. The rule is sound because every store originates at L1D and travels down through PL2 (write-through, P1), so for any line both blocks know, L1D's copy is never older than PL2's.
+
 ## 1. Interfaces and Signals
 
 Notation:
@@ -68,7 +70,7 @@ Notation:
 - `IndexWidth = log2(NumSets)` (default `6`)
 - `TagWidth = AddrWidth − IndexWidth − BlockOffsetWidth` (default `52`)
 - `LineDataWidth = CacheBlkSize × 8 = 512`
-- `N_rd = DcacheReadPorts = 3` (load/probe accept width), `N_wr = DcacheWritePorts = 1` (store accept width), `D_resp = ResponseBufferDepth = 3` (response FIFO depth)
+- `N_rd = DcacheReadPorts = 3` (load/probe accept width), `N_wr = DcacheWritePorts = 1` (store accept width), `D_resp = ResponseBufferDepth = 4` (response FIFO depth; a power of two so the ring wrap is a mask — plan-set 2026-11-02 R11)
 
 All combinational signals are resolved within one CL cycle (`@update_once` or direct wire). Registered signals are latched at the cycle boundary (`@update_ff`). Every `CalleeIfcCL` port buffers into `pending_*` (Layer 1); every `CallerIfcCL` call is issued from `@update_once` (Layers 2–4) only — never from `@update_ff`. `rdy()` on every callee port checks the target `pending_*` slot availability (R20).
 
@@ -272,7 +274,20 @@ Completion of the local reaction to the matching `cache_ctrl_cmd`, issued on the
 
 > **Latency rationale:** the notification certifies a completed departure, so it fires on the cycle after the departure decision (the cycle whose `@update_ff` edge dropped/invalidated the line), not on the decision cycle (§11.2).
 
-**Completeness sweep:** the port census above is the complete L1D boundary — 7 LSQ ports (frozen), 5 PL2 ports (new), 3 control ports (new). There is no fill-request port (I3), no writeback port (I1/P7), no MSHR-status port, and no probe-skip decision port (CG-1 struck probe-skip: the probe fires regardless, P5).
+### 1.16 TB peek (observation API): `peek_line(s, line_addr) -> Optional[int]`
+
+A CL **method call, NOT a port** — the TB's read-through visibility hook (§10 "TB wiring" visibility sub-item). Returns the full 512-bit line (Python `int`, byte *i* at bits `[8i+7:8i]`) if the block currently knows that line's content, else `None`. Read-only: no PLRU touch, no state change. The TB checks L1D BEFORE PL2 (§0 freshness note).
+
+| Returned content | When |
+|--------|-------|
+| Valid array line, **post update-on-hit** | A valid way's tag matches `line_addr` (any byte address in the line maps to the line); staged update-on-hit store merges are included. |
+| Staged refill, **post the same-cycle merge** | `pending_refill` names the line (P4): the post-merge staged content (`next_refill_line_data`) wins over the arrays. |
+| Accepted-but-unmerged store bytes | Store bytes in the intake slot or staged but uncommitted are overlaid — the freshest content the block will commit (the write-through in-flight window of the §0 note). |
+| `None` | The block does not know the line (no valid way, no staged refill). Pending maintenance (cbo) ops are not reflected — peek reports content knowledge, not validity futures. |
+
+> **Latency rationale:** combinational method read of committed + staged state — the TB observes the between-tick state exactly; it is not a port precisely so it cannot perturb the schedule (and cannot close the L1D↔PL2 scheduling loop).
+
+**Completeness sweep:** the port census above is the complete L1D boundary — 7 LSQ ports (frozen), 5 PL2 ports (new), 3 control ports (new), plus the §1.16 observation method (not a port). There is no fill-request port (I3), no writeback port (I1/P7), no MSHR-status port, and no probe-skip decision port (CG-1 struck probe-skip: the probe fires regardless, P5).
 
 ## 2. Internal Data Structures
 
@@ -341,8 +356,14 @@ Phase B reads the arrays/staged refill at `index` and compares the paddr tag; th
 
 ### 2.6 Control / Eviction Staging
 
-- `state_ctrl_commit = {valid, tag, evict_valid, evict_line_addr}` — committed at the accept+1 edge together with the cbo invalidation; consumed on the same cycle by the ack/evict calls (§3.6).
-- `state_evict = {valid, line_addr}` — committed at the refill-commit edge when a victim is dropped; consumed the same cycle by `evict_notify` (§3.7).
+Both notification paths are **bounded staging queues** drained by Phase C, not single-entry registers (the queue depths are fixed at construct and are not `O3Params` knobs):
+
+- `state_ack_data[1]` + `state_ack_head/count` — the CacheCtrl cbo acknowledgement queue (depth 1: at most one CacheCtrl cbo per cycle). Pushed from the classification phase; popped by the ack call in Phase C.
+- `state_evict_data[4]` + `state_evict_head/count` — the eviction-notify queue (depth 4 = the 3-wide response-push cap plus one slot of staging slack). Pushed when a refill victim is dropped or a cbo invalidates a line; popped by `evict_notify` in Phase C.
+
+Both are reset to `head = count = 0` and both carry a construct-time `assert count <= depth` at the commit site. A full queue is backpressure (the producer holds its pending slot and retries), never a drop.
+
+`pending_refill` is cleared by its **last consumer**, `up_once_stage_refill` (Layer 4), in the same cycle it consumes it (plan-set 2026-11-02 R5) — it does not survive to the commit edge.
 
 ### 2.7 Per-Cycle Accept State
 
@@ -406,9 +427,9 @@ s.state_plru[...] = apply(s.next_plru_touch); consume/clear next_* ; reset branc
 2. Classification `@update_once` (accept cycle; after refill staging — P4):
    a. NC/IO (`memory_type != CACHEABLE`): no array access of any kind. Forward with `want_refill=False` (P5).
    b. Cacheable: lookup as §3.1 step 2b (including staged-refill hit).
-   c. Hit → **update-on-hit** (I5) for store data (`cbo_type ∈ {NONE, ZERO}`): merge the low `size` bytes of `data` at the request offset into the hit way's line (staged hit: merge into `pending_refill.line_data` — P4's same-cycle merge, which commits with the refill). `plru_touch` (committed way only). No response yet.
+   c. Hit → **update-on-hit** (I5) for store data (`cbo_type ∈ {NONE, ZERO}`): merge the low `size` bytes of `data` at the request offset into the hit way's line (staged hit: merge into `pending_refill.line_data` — P4's same-cycle merge, which commits with the refill). The `ZERO` **block form** (`size == CacheBlkSize`) merges zeros over the whole containing block instead (see 2e). `plru_touch` (committed way only). No response yet.
    d. Miss → **no array write** (I5). Do not allocate (I4).
-   e. **Store-channel cbo (`cbo_type != NONE`) — dual trigger of the §3.6 local reaction table:** `INVAL`/`FLUSH` invalidate the addressed line if present and valid (+ `evict_notify`, I8); `CLEAN` is a local no-op (never dirty, I1); `ZERO` is ordinary store data (steps 2b–2d + the P3 write-through path). The step-2c merge applies to `NONE`/`ZERO` only (INVAL/CLEAN/FLUSH consume no `data` payload).
+   e. **Store-channel cbo (`cbo_type != NONE`) — dual trigger of the §3.6 local reaction table:** `INVAL`/`FLUSH` invalidate the addressed line if present and valid (+ `evict_notify`, I8); `CLEAN` is a local no-op (never dirty, I1); `ZERO` is store data (steps 2b–2d + the P3 write-through path) with **block semantics pinned (amended 2026-11-01)**: at scalar size (`size ∈ {1,2,4,8}`) it is an ordinary byte merge of its payload; at `size == CacheBlkSize` (64 B — the v1 `cbo.zero` sender shape) it **zeroes the CacheBlkSize block CONTAINING `phys_addr`** (base = `phys_addr & ~(CacheBlkSize-1)`; the payload is ignored and the merge covers the full block). Write-through rules are unchanged: L1D zeroes its copy if present and forwards to PL2, which zeroes its line and issues the memory effect per its rules. The step-2c merge applies to `NONE`/`ZERO` only (INVAL/CLEAN/FLUSH consume no `data` payload). **R3 ruling 2026-11-01:** the `size == CacheBlkSize` `ZERO` form is a **full-line overwrite** — PL2 allocates/updates the line as zeros (dirty) with NO memory fetch (PL2_Block_Spec §3.5/§3.7), and PL2 waiter responses / refill-push content reflect store-merge state at response time (merges win over in-flight fill data, PL2 §5.1).
    f. **Forward unconditionally** (P1, I1): `l1d_pl2_store_req(...)` with `want_refill = (cbo_type ∈ {NONE, ZERO} and memory_type == CACHEABLE and miss)` (a cbo maintenance op never requests a push). PL2 applies its own reaction table (P8) from the same `cbo_type` trigger. On a cacheable store miss PL2 merges and then pushes the POST-merge line (P3) — the store's bytes are in the allocated line by construction.
 3. Layer 5 commits the line merge (hit) and PLRU touch.
 4. Completion (P1): `l1d_pl2_store_resp.recv` (§3.5) enqueues `{chan=STORE, key=idx, is_frag1, fault}`; `lsq_dcache_store_resp` fires from the FIFO drain. Completion is never produced earlier than PL2's store response (§10 for the future optimization).
@@ -448,6 +469,7 @@ if req is not None:
 3. Classification `@update_once` (accept cycle of Phase B; ordered after refill staging — P4): match `tag` to the track entry; compare `paddr` tag against `state_tag[index][*]` and `pending_refill` (staged-refill forwarding — P6/P4). Compute `hit`, and on hit extract the 64-bit word containing the probed address (§1.3) from the hit way or `pending_refill.line_data`.
 4. Enqueue `{chan=PROBE, key=tag, data, aux=hit}`; the FIFO delivers `lsq_dcache_va_probe_resp` at Phase B + 1 (L1_HIT_LAT = 1).
 5. NC/IO: no special casing is needed — such lines are never in the arrays and never staged, so the probe misses (P5, CG-1: the probe fires regardless). PLRU is not touched by probe hits (§11.2).
+6. **Probe-pair completion contract (amended 2026-11-01):** every accepted `VAProbeReq` is completed by exactly one `VAProbePA`, even on fault/cancel. The producer (DTLBProbe) must send the PA leg to complete the pair even when the probe is cancelled (translation fault result or DTLB-miss recovery); the two-phase pairing (§2.4, I10 — req+PA matched by tag, both clear together) parks the track entry forever otherwise. A cancelled probe's late response is ignored by the producer on its cancel path.
 
 > Called by: LSQv2 LoadUnit s0b/s2 probe issue (LSQv2 §3.1, E3). `VAProbeReq`/`VAProbePA`/`VAProbeResp` are the frozen dataclasses (§3.1 census shape: both probe legs carry `memory_type`, but the VA leg's value is don't-care per LSQv2 §3.1 B5 — the meaningful type rides the PA leg).
 
@@ -495,7 +517,7 @@ The store channel's `cbo_type` and the `cache_ctrl_cmd` channel are **dual trigg
 | `INVAL` | Invalidate the named line if present and valid (+ `evict_notify{line_addr}`); complete. |
 | `CLEAN` | **No-op** — L1D is never dirty (I1); complete. |
 | `FLUSH` | Invalidate if present and valid (+ `evict_notify{line_addr}`); complete. |
-| `ZERO` | Ordinary store data — the P3 write-through path (§3.2 steps 2b–2d); no invalidation. (Store-channel only; not a valid `CacheCtrlCmd.op`.) |
+| `ZERO` | Store data with block semantics — the P3 write-through path (§3.2 steps 2b–2d); no invalidation. Scalar size = ordinary byte merge; at `size == CacheBlkSize` the op zeroes the CacheBlkSize block CONTAINING `phys_addr` (base = `phys_addr & ~(CacheBlkSize-1)`, payload ignored). (Store-channel only; not a valid `CacheCtrlCmd.op`.) |
 
 Trigger-specific completion: the `cache_ctrl_cmd` trigger completes with `cache_ctrl_ack{tag}`; the store-channel trigger completes with the ordinary `lsq_dcache_store_resp` (P1 — after PL2's completion) and issues **no** ack. `evict_notify` fires identically for both triggers (I8). L1D still forwards every store-channel access — including cbo ops — to PL2 (P1), which applies its own reaction table (P8) from the same `cbo_type` trigger.
 
@@ -557,11 +579,15 @@ Ordering constraints (same-tick combinational data flow): `M(recv) < U(up_once_s
 ```text
 tick N:
   @update_ff(up_ff_commit):
-    1. commit staged refill (if pending_refill.valid and not suppressed): tag/data write
-       at (index, victim_way), plru_touch, stage state_evict if a victim was dropped
-    2. commit store update-on-hit merges (next_store_merge) and cbo invalidations
-       (next_ctrl_commit -> state_ctrl_commit + tag invalidate)
-    3. commit PLRU touches; consume/clear next_*; reset branch when s.reset
+    1. fold the staged response pushes into the response FIFO ring (head/count)
+    2. notification queues: pops first, then this cycle's staged pushes (evict depth 4, ack depth 1)
+    3. cbo invalidations (next_ctrl_inval -> tag invalidate) — BEFORE the refill commit, so a refill
+       victim way survives the edge (§6.2 priority 1)
+    4. store update-on-hit merges (next_store_merge) — also before the refill commit: a merge into a
+       victim way dies with the victim (the store is already at PL2 — P1)
+    5. PLRU touches
+    6. refill commit (pending_refill tag/data write at (index, victim_way), evict staging)
+    7. reset branch when s.reset
   @update_once:
     Phase A — up_once_stage_refill:      (P4: refill accept ordered BEFORE classification)
       accept pending_refill; choose victim/refresh; capture evict_line_addr;
@@ -575,8 +601,17 @@ tick N:
       relay pending_pl2_*_resp into the FIFO; stage cbo reactions (§3.6)
     Phase C — up_once_drain:             (response delivery + notifications)
       drain FIFO entries into lsq_dcache_{va_probe,load,store}_resp (rdy-guarded);
-      issue cache_ctrl_ack / evict_notify from state_ctrl_commit / state_evict
+      issue cache_ctrl_ack / evict_notify from the ack/evict staging queues
 ```
+
+**`rdy()` contract (plan-set 2026-11-02 R7).** The Layer-1 `rdy()` guards are ordered **before** the
+classification block that stages this cycle's reservations (`M(<intake>.rdy) < U(up_once_classify)`, plus
+`M(pl2_refill_push.rdy) / M(store_pa_req.rdy) / M(cache_ctrl_cmd.rdy) < M(evict_notify)` and
+`M(cache_ctrl_cmd.rdy) < M(cache_ctrl_ack)`). Consequently `rdy()` reflects **registered** occupancy only;
+same-cycle reservations are the push site's job — `_fifo_push` re-checks admission and returns False, and the
+caller keeps its `pending_*` slot and retries next cycle (I10: nothing is dropped). The opposite ordering
+(producer block before the rdy guard) is a combinational loop in hardware (`recv -> pending -> classify ->
+staged count -> rdy -> recv`) and must not be reintroduced.
 
 Same-cycle hazard rules: (1) an access in Phase B sees a refill accepted in Phase A (P4/I9); (2) a same-cycle store's merge lands in `pending_refill.line_data` in Phase A and is visible to Phase B (the store classifies as a staged hit) and to the commit (P4); (3) the FIFO enqueue (Phase B) is never drained before the next cycle (delivery = enqueue + 1; the drain phase reads committed FIFO state); (4) arbitration when several Phase-B events name one line in one cycle: refill-staged content > committed arrays (the staged line is newer); a same-cycle cbo cmd suppresses the refill commit (cmd wins) and invalidates; two stores to one line cannot occur (accept width `N_wr = 1`).
 
@@ -712,8 +747,8 @@ Reset is synchronous (`@update_ff` `s.reset` branch; R17). First cycle after res
 | `DCACHE_HIT_CYCLES` / `L1_HIT_LAT` | 1 | Hit latency (params.py: `L1_HIT_LAT = DCACHE_HIT_CYCLES`). |
 | `L2_HIT_LAT` | 10 | PL2 hit latency (params.py; consumed for budgeting only — L1D's timing is event-driven). |
 | `DcacheReadPorts` | 3 | Load/probe accept width; load-response drain cap. |
-| `DcacheWritePorts` | 1 | Store accept width; store-response drain cap (W-wide TSO issue cap). |
-| `ResponseBufferDepth` | 3 | Response FIFO depth (independent parameter; = `DcacheReadPorts` in the current config). |
+| `DcacheWritePorts` | 1 | Store accept width; store-response drain cap (W-wide TSO issue cap). **Only 1 is implemented**: the construct asserts `cfg_write_ports == 1`; a multi-port store datapath is a TODO, not a silent no-op. |
+| `ResponseBufferDepth` | 4 | Response FIFO depth (independent parameter; power of two so the ring wrap is a mask — plan-set 2026-11-02 R11). |
 | `AddrWidth` / `DataWidth` / `SizeWidth` / `FaultCodeWidth` | 64 / 64 / 4 / 8 | From `O3Params`. |
 | `LineDataWidth` | `CacheBlkSize × 8` = 512 | Line data as Python int. |
 
@@ -768,9 +803,9 @@ Block tests (`pymtl3/o3-block-tests/L1DCache/`, per the repo convention) **stub 
 
 | Item | Status | Re-entry trigger |
 |------|--------|------------------|
-| **CacheCtrl implementation** (centralized cbo fan-out icache/dcache/pl2/lsq + release coordination) | Out of scope this round; L1D defines `cache_ctrl_cmd`/`cache_ctrl_ack`/`evict_notify` and the local reactions only (decision 7). Block tests stub CacheCtrl. | CacheCtrl spec/impl scheduled. |
-| **Store-channel `cbo_type` ↔ `cache_ctrl_cmd` orchestration** | Resolved (2026-10-31 ruling): the two are **dual triggers of ONE L1D-local reaction table** (§3.6) — INVAL/FLUSH invalidate + `evict_notify`, CLEAN is a no-op (never dirty), ZERO is ordinary store data (P3) — and L1D still forwards the access to PL2, which applies its own reaction table (P8) from the same triggers. CacheCtrl remains the future orchestrator (icache/LSQ fan-out); the store-channel trigger is the LSQ-side path. | CacheCtrl implementation; must reconcile against PL2 P8. |
-| **TB wiring** (`O3CoreBareMetalTbCL`) | Out of scope; the TB keeps its D$ responder stub; tests stub PL2 + CacheCtrl. | TB rewire milestone (LSQv2 §3.7 (ii): O3↔PL2 wiring, signatures unchanged per E3). |
+| **CacheCtrl implementation** (centralized cbo fan-out icache/dcache/pl2/lsq + release coordination) | **Implemented** ([CacheCtrl_Block_Spec.md](CacheCtrl_Block_Spec.md), `o3/cache_ctrl_cl.py`): cmd fan-out + aggregated ack + `evict_notify`→`release` forwarding. Release edge is **TB-sink until LSQv2** (v1 has no correct release consumer); L1D defines `cache_ctrl_cmd`/`cache_ctrl_ack`/`evict_notify` and the local reactions only (decision 7). | LSQv2 cutover rewires `release` → LoadQueueRAR. |
+| **Store-channel `cbo_type` ↔ `cache_ctrl_cmd` orchestration** | Resolved (2026-10-31 ruling): the two are **dual triggers of ONE L1D-local reaction table** (§3.6) — INVAL/FLUSH invalidate + `evict_notify`, CLEAN is a no-op (never dirty), ZERO is ordinary store data (P3) — and L1D still forwards the access to PL2, which applies its own reaction table (P8) from the same triggers. CacheCtrl remains the orchestrator (icache/LSQ fan-out; the store-channel trigger stays at the caches — CacheCtrl spec §10). | — (must stay reconciled against PL2 P8). |
+| **TB wiring** (`O3CoreBareMetalTbCL`) | Out of scope; the TB keeps its D$ responder stub. **Visibility sub-item discharged:** the `peek_line` read-through (§1.16) is implemented (same in PL2 §1.12), with the L1D-before-PL2 freshness order (§0). The `release` edge is TB-sink until LSQv2 (§10 row 1). | TB rewire milestone (LSQv2 §3.7 (ii): O3↔PL2 wiring, signatures unchanged per E3). |
 | **gem5 bridge** | Out of scope. | gem5 cosim integration scheduled. |
 | **Sbuffer (store buffer)** | Not built; P1's uniform completion (PL2 merge) is the contract. | Store-buffering reintroduction — would amend P1 and the store completion path. |
 | **Early-complete-on-L1-hit store response** | Documented future optimization, **not built** (P1). Interface unchanged if built. | Store completion latency measured as a bottleneck. |
@@ -796,7 +831,7 @@ Block tests (`pymtl3/o3-block-tests/L1DCache/`, per the repo convention) **stub 
 5. **Cbo cmd latency = 1 (ack on commit cycle), 1 cmd/cycle pipelined.**
 6. **Store-channel `cbo_type` and `cache_ctrl_cmd` are dual triggers of ONE local reaction table** (§3.6; the 2026-10-31 ruling — supersedes the earlier "no store-channel local reaction" reading). The store-channel trigger completes via `lsq_dcache_store_resp` (no `cache_ctrl_ack`); `evict_notify` fires identically for both triggers (I8). CacheCtrl remains the future orchestrator (icache/LSQ fan-out). Reversible by routing all reactions behind CacheCtrl (the §10 orchestration trigger).
 7. **P3 generalization:** every pushed line carries PL2's post-merge content as of the push call, including stores PL2 accepted earlier — this is the PL2-side half of the store-vs-refill race; P4 is the L1D-side half. The fixed P3 wording covers the store-miss case; this generalization is what makes cross-cycle races (older push vs newer store) unreachable. Must be stated identically in the PL2 spec (§11.1 deviation check).
-8. **Accesses are line-contained** (no straddling requests; `size ≤ 8`, split loads/stores arrive as `is_frag1` fragments) — asserted at intake.
+8. **Accesses are line-contained** (no straddling requests; split loads/stores arrive as `is_frag1` fragments) — asserted at intake. **Size law (R1 ruling 2026-11-01): 1–8 bytes, line-contained (v1 misaligned splits produce non-scalar pieces)** — this supersedes the scalar-era "1/2/4/8" assumption: the v1 2-frag line split yields non-scalar pieces (e.g. `lw@+61` → 3+1), and the byte-granular data paths accept any such piece. Only the scalar-size validation assert was relaxed; the line-containment assert is unchanged.
 
 ### 11.3 Cross-Reference Table
 

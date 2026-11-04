@@ -137,12 +137,14 @@ class O3Params:
     # multi-port batch; the parameter also widens the admission ring).
     DTLBPorts = 5
     # ResponseBufferDepth -- D-Cache response FIFO depth. INDEPENDENT
-    # parameter (suggested = DcacheReadPorts). Batch 6: set to
+    # parameter (suggested >= DcacheReadPorts). Batch 6: sized at
     # DcacheReadPorts so the batch resp-drain (@update_once, spec §7) can
     # keep pace with DcacheReadPorts-wide Stage C issue. Backpressure is
     # expressed by dcache_resp rdy() occupancy (no dcache_resp_stall line,
-    # spec Q2-5).
-    ResponseBufferDepth = 3
+    # spec Q2-5). Ruling R11 (2026-11-02): a power of two (was 3) so the
+    # response ring's `% depth` wrap is a bit-mask, not a divider — no
+    # behaviour change, only capacity/cycle numbers.
+    ResponseBufferDepth = 4
     # GAP-R3-6: LSQDepCheckShift — right-shift addresses before violation CAM
     # comparison. Default 0 = byte-granular. Non-zero for cache-line granularity.
     LSQDepCheckShift = 0

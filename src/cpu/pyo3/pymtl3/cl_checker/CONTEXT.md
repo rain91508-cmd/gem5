@@ -29,7 +29,7 @@
 - **R14a**: Each `pending_*` variable must be written in exactly one CalleeIfcCL method (non-clear writes). Clear writes must be in exactly one method.
 - **R14b**: Each `next_*` variable must be written in exactly one `@update_once`.
 - **R15**: `state_*` variables must not be written outside `@update_ff`.
-- **R17** (replacement): All `state_*`, `next_*`, `pending_*` variables must appear in `@update_ff` reset with exact literal match to construct initial values.
+- **R17** (replacement): All `state_*`, `next_*`, `pending_*` variables must appear in `@update_ff` reset with a value structurally identical to the construct initial value (two copies of the same expression, ListComps included, match).
 - **R19**: CalleeIfcCL methods may only write `pending_*` variables.
 - **R20**: `rdy()` guards must reference pending variables written by the callee method.
 - **R_FV05**: CalleeIfcCL methods must not write `next_*` (fv-strict, non-waivable).

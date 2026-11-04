@@ -22,6 +22,11 @@ Pinned behaviors (task test list):
  10. backpressure: TWB-full and MSHR-full each deassert icache_req_ready;
      reassert when capacity frees
  11. PLRU victim order across a fill sequence
+ 12. flush vs an in-flight fill (plan-set 2026-11-02 R1): the pre-fence fill
+     still answers its waiter but never installs tag/valid/data
+ 13. valid=0 presentations are not requests (fetch and flush), and the
+     reserved all-ones flush txn_id is rejected on the fetch path
+ 14. R20 intake guards (mem_resp / itlb_resp) and post-reset state
 """
 
 import pytest
@@ -32,9 +37,12 @@ from .conftest import (
     fill_cache_line,
     inject_fetch,
     inject_mem_resp,
+    make_fetch_req,
     make_flush_req,
     make_icache_v2,
     make_icache_v2_harness,
+    make_itlb_resp,
+    make_mem_resp,
     run,
     tick,
     window_of,
@@ -558,3 +566,225 @@ class TestPLRU:
         assert valid[1] and tags[1] == 0x51, (
             f"second fill did not land in way 1 (tags={tags})"
         )
+
+
+# ======================================================================
+# 12. Flush wins over an in-flight fill (plan-set 2026-11-02 R1)
+# ======================================================================
+
+
+class TestFlushVsInFlightFill:
+    def test_fill_that_predates_a_flush_answers_but_never_installs(self):
+        """A memory fetch issued before `fence.i` must not re-validate the
+        line it was fetching: its waiter is answered (it was accepted
+        pre-fence) but the tag/valid/data install is skipped (Spec 3.8)."""
+        h = make_icache_v2_harness(translate_fn=_map_translate({0x1000: 0x5000}))
+        line = distinct_line()
+
+        inject_fetch(h, txn_id=1, vaddr=0x1000)
+        run(h, 5)
+        assert len(h.mem.reqs) == 1, "the miss did not issue its memory fetch"
+        assert h.dut._state_mshr[0].valid
+        epoch_at_alloc = h.dut._state_mshr[0].epoch
+
+        # fence.i lands while the fetch is in flight.
+        ack = _flush(h, flush_req_type=0)
+        assert ack.flush_ack is True
+        assert h.dut._state_flush_epoch == epoch_at_alloc + 1, (
+            "the flush did not bump the flush epoch"
+        )
+
+        inject_mem_resp(h, mshr_id=0, data=line)
+        r = await_resp(h, 1)
+        assert r.icache_resp_fault == 0
+        assert r.icache_resp_data == line, (
+            "the pre-fence fill did not answer its pre-fence waiter"
+        )
+        run(h, 2)  # let the (skipped) install commit
+
+        # The line must NOT be cached: refetching it misses to memory again.
+        inject_fetch(h, txn_id=2, vaddr=0x1000)
+        run(h, 5)
+        assert len(h.mem.reqs) == 2, (
+            "the pre-fence fill installed its line after the flush "
+            "(pre-fence code would be served post-fence)"
+        )
+
+    def test_fill_that_postdates_the_flush_still_installs(self):
+        """Control: a fetch issued AFTER the flush is installed normally."""
+        h = make_icache_v2_harness(translate_fn=_map_translate({0x1000: 0x5000}))
+        line = distinct_line()
+
+        ack = _flush(h, flush_req_type=0)
+        assert ack.flush_ack is True
+
+        inject_fetch(h, txn_id=1, vaddr=0x1000)
+        run(h, 5)
+        assert len(h.mem.reqs) == 1
+        inject_mem_resp(h, mshr_id=0, data=line)
+        await_resp(h, 1)
+        run(h, 2)
+
+        inject_fetch(h, txn_id=2, vaddr=0x1000)
+        r = await_resp(h, 2)
+        assert r.icache_resp_data == line
+        assert len(h.mem.reqs) == 1, (
+            "a post-flush fill was not installed (it hit memory again)"
+        )
+
+
+# ======================================================================
+# 13. valid=0 presentations and the reserved flush txn_id
+# ======================================================================
+
+
+class TestInvalidPresentationAndReservedTxnId:
+    def test_valid0_fetch_is_not_a_request(self):
+        """Spec 1.1: a valid=0 presentation is not a fetch request, so it
+        must not issue a translation or a memory fetch."""
+        h = make_icache_v2_harness()
+        h.fetch_src.pending = make_fetch_req(
+            icache_req_valid=False,
+            icache_req_vaddr=0x1000,
+            icache_req_txn_id=1,
+        )
+        run(h, 4)
+
+        assert len(h.itlb.received) == 0, "valid=0 issued a real ITLB translation"
+        assert len(h.mem.reqs) == 0, "valid=0 issued a real memory fetch"
+        assert h.resp_sink.count() == 0
+        assert h.dut._twb_free_count() == h.dut._cfg_twb_size, (
+            "valid=0 parked a TWB slot"
+        )
+
+        # The port is not wedged: the next real request is served.
+        assert h.dut.icache_from_fetch.rdy(), (
+            "a valid=0 presentation left icache_req_ready low"
+        )
+        fill_cache_line(h.dut, 0x1000, 0x1000, distinct_line(), way=0)
+        inject_fetch(h, txn_id=2, vaddr=0x1000)
+        r = await_resp(h, 2)
+        assert r.icache_resp_fault == 0
+
+    def test_valid0_flush_does_not_lock_the_port(self):
+        """A valid=0 flush presentation leaves the slot free: the FSM never
+        starts and the next real flush is accepted (no permanent lockup)."""
+        h = make_icache_v2_harness()
+        h.flush_src.pending = make_flush_req(flush_req_valid=False)
+        run(h, 4)
+
+        assert h.dut._state_flush_stage == h.dut._cfg_FLUSH_IDLE
+        assert h.flush_sink.count() == 0
+        assert h.dut.flush_req.rdy(), (
+            "a valid=0 flush presentation locked flush_req_ready low"
+        )
+        assert h.dut._state_flush_epoch == 0, (
+            "a valid=0 flush presentation started the flush FSM"
+        )
+
+        ack = _flush(h, flush_req_type=0)
+        assert ack.flush_ack is True
+
+    def test_reserved_flush_txn_id_is_rejected_on_the_fetch_path(self):
+        """Spec 3.8: the all-ones txn_id belongs to the flush path.  A fetch
+        request carrying it is never accepted -- no translation, no fetch, no
+        TWB slot consumed, and no flush-FSM side effect."""
+        h = make_icache_v2_harness()
+        reserved = h.dut._cfg_flush_txn_id
+        h.fetch_src.pending = make_fetch_req(
+            icache_req_valid=True,
+            icache_req_vaddr=0x1000,
+            icache_req_txn_id=reserved,
+        )
+        run(h, 4)
+
+        assert not h.dut.icache_from_fetch.rdy(), (
+            "icache_req_ready stayed high for the reserved flush txn_id"
+        )
+        assert len(h.itlb.received) == 0, (
+            "the reserved txn_id was translated on the fetch path"
+        )
+        assert len(h.mem.reqs) == 0
+        assert h.dut._twb_free_count() == h.dut._cfg_twb_size, (
+            "the fetch path leaked a TWB slot on the reserved txn_id"
+        )
+        assert h.resp_sink.count() == 0
+        assert h.dut._state_flush_stage == h.dut._cfg_FLUSH_IDLE
+        assert h.dut._state_flush_epoch == 0, (
+            "the rejected request was routed into the flush branch"
+        )
+
+
+# ======================================================================
+# 14. R20 intake guards and post-reset state
+# ======================================================================
+
+
+class TestIntakeSlotsAndReset:
+    def test_a_full_intake_slot_deasserts_ready(self):
+        """R20: rdy() guards the pending slot, so a second message cannot
+        overwrite an unconsumed one.  Driven straight through the
+        CalleeIfcCL ports to see the occupancy view between the store and
+        its consumer (the scheduled sources never observe it)."""
+        h = make_icache_v2_harness()
+
+        assert h.dut.mem_resp.rdy()
+        h.dut.mem_resp(
+            make_mem_resp(mem_resp_valid=True, mem_resp_mshr_id=0, mem_resp_data=0)
+        )
+        assert not h.dut.mem_resp.rdy(), (
+            "mem_resp accepted a second response into an occupied slot"
+        )
+        assert h.dut.itlb_resp.rdy(), "the itlb_resp intake was blocked too"
+
+        h.dut.itlb_resp(
+            make_itlb_resp(
+                itlb_resp_valid=True,
+                itlb_resp_txn_id=1,
+                itlb_resp_paddr=0x1000,
+                itlb_resp_perm=0x7,
+            )
+        )
+        assert not h.dut.itlb_resp.rdy(), (
+            "itlb_resp accepted a second response into an occupied slot"
+        )
+
+        # The consumer clears both slots in the cycle it consumes them.
+        tick(h)
+        assert h.dut.mem_resp.rdy(), "the consumed mem_resp slot was not freed"
+        assert h.dut.itlb_resp.rdy(), "the consumed itlb_resp slot was not freed"
+
+    def test_reset_clears_every_piece_of_state(self):
+        h = make_icache_v2_harness()
+        line = distinct_line()
+        # Dirty everything: a filled line, a hit response, an in-flight fill.
+        fill_cache_line(h.dut, 0x1000, 0x1000, line, way=0)
+        inject_fetch(h, txn_id=1, vaddr=0x1000)
+        await_resp(h, 1)
+        inject_fetch(h, txn_id=2, vaddr=0x1400)
+        run(h, 5)
+        assert h.dut._state_mshr[0].valid, "setup: no in-flight fill to reset"
+
+        h.sim_reset()
+
+        dut = h.dut
+        assert dut._state_resp_count == 0
+        assert dut._state_resp_head == 0
+        assert dut._state_flush_stage == dut._cfg_FLUSH_IDLE
+        assert dut._state_flush_epoch == 0
+        assert dut._state_flush_type == dut._cfg_FLUSH_INVALIDATE_ALL
+        assert dut._state_stall_coalesce_full is False
+        assert dut._state_mshr_free_count == dut._cfg_num_mshrs
+        assert dut._twb_free_count() == dut._cfg_twb_size
+        for i in range(dut._cfg_num_mshrs):
+            assert dut._state_mshr[i].valid is False
+            assert dut._state_mshr[i].epoch == 0
+        assert dut._pending_fetch_req is None
+        assert dut._pending_mem_resp is None
+        assert dut._pending_itlb_resp is None
+        assert dut._pending_flush_req is None
+        for st in range(dut._cfg_num_sets):
+            for way in range(dut._cfg_assoc):
+                assert dut._state_tag_valid[st][way] is False
+        assert dut.icache_from_fetch.rdy()
+        assert dut.flush_req.rdy()

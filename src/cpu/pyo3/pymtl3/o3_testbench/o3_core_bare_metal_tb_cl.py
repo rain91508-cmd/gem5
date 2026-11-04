@@ -95,6 +95,10 @@ class O3CoreBareMetalTbCL(Component):
         cfg_l2_enable=False,
         cfg_predict_latency=2,
         cfg_cpred_l2_type="gshare",
+        # R12 (plan-set 2026-11-02 P5): forwarded to O3CoreCL -> IEWCL ->
+        # LSQParentCL -> LQCoreCL; -1 keeps the derived wake-chain depth.
+        cfg_l1_shift_depth_override=-1,
+        cfg_l2_shift_depth_override=-1,
     ):
         s._cfg_exit_addr = exit_addr
         s._cfg_max_threads = max_threads
@@ -112,6 +116,8 @@ class O3CoreBareMetalTbCL(Component):
             cfg_l2_enable=cfg_l2_enable,
             cfg_predict_latency=cfg_predict_latency,
             cfg_cpred_l2_type=cfg_cpred_l2_type,
+            cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
+            cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
         )  # cl_check: allow=R30
         # Batch 5: DTLB response port width (multi-port DTLBProbeCL)
         s._cfg_dtlb_ports = s.core.iew.lsq.dtlb_probe.cfg_DTLBPorts

@@ -350,6 +350,11 @@ def make_flush_req(**kwargs):
     return ICacheFlushReq(**kwargs)
 
 
+def make_itlb_resp(**kwargs):
+    """Create an ITLBResp with default values."""
+    return ITLBResp(**kwargs)
+
+
 def tick(harness):
     """Advance one cycle and return fetch responses produced this cycle."""
     harness.sim_tick()

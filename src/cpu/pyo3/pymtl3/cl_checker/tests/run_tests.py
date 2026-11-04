@@ -20,6 +20,47 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from cl_checker.checker import CLChecker
 from cl_checker.violations import Violation
 
+# Every rule the checker knows about, for fixtures asserting "none of these".
+ALL_RULE_NAMES: List[str] = [
+    "R05",
+    "R14",
+    "R14a",
+    "R14b",
+    "R15",
+    "R16",
+    "R17",
+    "R18",
+    "R19",
+    "R20",
+    "R21",
+    "R22",
+    "R23",
+    "R24",
+    "R26",
+    "R27",
+    "R28",
+    "R29",
+    "R30",
+    "R31",
+    "R32",
+    "R33",
+    "R34",
+    "R37",
+    "R_VAR",
+    "R_FV01",
+    "R_FV02",
+    "R_FV03",
+    "R_FV04",
+    "R_FV05",
+    "R_FV06",
+    "R_FV07",
+    "R_FV08",
+    "R_FV09",
+    "R_FV10",
+    "R_FV11",
+    "R_FV12",
+]
+
 # Test cases: (fixture_file, expected_rules, unexpected_rules)
 # expected_rules: rules that SHOULD fire (the target violations)
 # unexpected_rules: rules that should NOT fire (any other rules)
@@ -873,6 +914,72 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
             "R_FV12",
         ],
     ),
+    # R32 exemptions (2026-11-02 plan-set, cache audit): a built-in exception
+    # constructor is not "an external function not defined in construct".
+    "good_r32_builtin_exception.py": (
+        [],
+        [
+            "R14",
+            "R14a",
+            "R14b",
+            "R15",
+            "R16",
+            "R18",
+            "R19",
+            "R20",
+            "R21",
+            "R22",
+            "R23",
+            "R24",
+            "R26",
+            "R17",
+            "R27",
+            "R28",
+            "R30",
+            "R31",
+            "R32",
+            "R33",
+            "R34",
+            "R37",
+            "R_VAR",
+            "R_FV02",
+            "R_FV08",
+            "R_FV12",
+        ],
+    ),
+    # R32 exemption: s._cfg_foo() / s.cfg_foo() is a config-injected callable,
+    # not external code (and not state).
+    "good_r32_cfg_callable.py": (
+        [],
+        [
+            "R14",
+            "R14a",
+            "R14b",
+            "R15",
+            "R16",
+            "R18",
+            "R19",
+            "R20",
+            "R21",
+            "R22",
+            "R23",
+            "R24",
+            "R26",
+            "R17",
+            "R27",
+            "R28",
+            "R30",
+            "R31",
+            "R32",
+            "R33",
+            "R34",
+            "R37",
+            "R_VAR",
+            "R_FV02",
+            "R_FV08",
+            "R_FV12",
+        ],
+    ),
     # Item 4: R_FV08 _BUILTINS includes any()/all(). Neither may be flagged
     # as an unknown function in @update_ff.
     "good_fv08_any_all_builtins.py": (
@@ -972,6 +1079,37 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
             "R_FV12",
         ],
     ),
+    # --- Checker fixes (2026-11-02 plan-set P0) ---
+    # R_FV08: a construct-local helper marked `# cl_check: const_func` is a
+    # pure constant factory (R_FV12's contract) — calling it from @update_ff
+    # must not be reported as an impure helper call.
+    "good_fv08_const_func.py": (
+        [],
+        ALL_RULE_NAMES,
+    ),
+    # R17: two copies of the same ListComp initializer are the same value, so
+    # the reset assignment matches and R17 must not fire.  R_FV12/R_FV04 still
+    # (correctly) report the raw comprehensions — that is the ITLB shape the
+    # const_func factories remove in P2.
+    "good_r17_listcomp_reset.py": (
+        ["R_FV04", "R_FV12"],
+        [r for r in ALL_RULE_NAMES if r not in ("R_FV04", "R_FV12")],
+    ),
+    # R_FV10: an *lru*-named recency counter is not a permutation array —
+    # warning only (see EXPECTED_WARNING_CASES), never the permutation ERROR.
+    "good_fv10_counter_lru.py": (
+        [],
+        [r for r in ALL_RULE_NAMES if r != "R_FV10"],
+    ),
+}
+
+# Rules that must fire as WARNINGS only.  A listed rule reported with severity
+# "error" fails the case: these fixtures exercise the warning shape of a rule
+# and must never see its blocking shape.
+EXPECTED_WARNING_CASES: Dict[str, List[str]] = {
+    # R_FV10 on a name-only *lru*/*mru* match whose initializer is not a
+    # permutation: "recency-counter structure, not a permutation".
+    "good_fv10_counter_lru.py": ["R_FV10"],
 }
 
 
@@ -1004,9 +1142,12 @@ def run_tests() -> bool:
 
         violations = checker.check_file(str(fixture_path))
         found_rules = sorted({v.rule for v in violations})
+        found_error_rules = {v.rule for v in violations if v.severity == "error"}
 
-        # Check expected rules
-        expected_set = set(expected_rules)
+        expected_warnings = EXPECTED_WARNING_CASES.get(fixture_name, [])
+
+        # Check expected rules (errors plus rules expected as warnings)
+        expected_set = set(expected_rules) | set(expected_warnings)
         found_set = set(found_rules)
         unexpected_set = set(unexpected_rules)
 
@@ -1015,8 +1156,10 @@ def run_tests() -> bool:
         # Rules that fired unexpectedly (excluding R29 since it's heuristic-based)
         # R29 is allowed to fire on all test fixtures since they don't fully wire ifcs
         extra = (found_set & unexpected_set) - {"R29"}
+        # A rule expected as a warning that is reported as an error
+        wrong_severity = sorted(set(expected_warnings) & found_error_rules)
 
-        if missing or extra:
+        if missing or extra or wrong_severity:
             all_passed = False
             status = "FAIL"
         else:
@@ -1025,12 +1168,19 @@ def run_tests() -> bool:
 
         print(f"\n[{status}] {fixture_name}")
         print(f"       Expected: {expected_rules or 'no violations'}")
+        if expected_warnings:
+            print(f"       Expected warnings: {sorted(expected_warnings)}")
         print(f"       Found:    {found_rules or 'no violations'}")
 
         if missing:
             print(f"       MISSING:  {sorted(missing)}")
         if extra:
             print(f"       EXTRA:    {sorted(extra)}")
+        if wrong_severity:
+            print(
+                f"       WRONG SEVERITY (expected warning, got error): "
+                f"{wrong_severity}"
+            )
 
         # Show detailed violations
         if violations:

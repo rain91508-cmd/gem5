@@ -6,7 +6,64 @@
 
 ***
 
-Last updated: 2026-10-31 (**Read-only L1D + private PL2 specs & CL impl LANDED (dcache_pl2_cl round).**
+Last updated: 2026-11-03 (**Cache-block audit fixes LANDED — 0 checker errors in all six in-scope files, PL2's 81
+waivers removed, 13 defects fixed.** Plan-set
+[`2026-11-02-plan-set-cache-audit-fixes.md`](superpowers/plans/2026-11-02-plan-set-cache-audit-fixes.md) (13 grilled
+rulings R1–R13). **Checker (`cl_checker`, default == `--fv-strict`): all six in-scope files report "No violations
+found" — 0 errors AND 0 warnings.** Waivers: **exactly 1**, the ruled R20 idempotent-pulse on `itlb_invalidate`;
+PL2's 81 R23/R24 waivers are gone. R32 was zeroed by adding construct-local payload factories plus two checker
+exemptions (builtin exception constructors, and `s.cfg_*`/`s._cfg_*` injected callables — 32 builtin-exception
+ctors and the `_cfg_mem_read` call were misread as external coupling). Repo-wide `o3/` findings 289 → 185
+(same-checker: 274 → 185), zero new findings in any file. **Checker fixes (ruled R3/R10):** R_FV08 honours
+`# cl_check: const_func`
+on construct-local factories; R17 compares initializers structurally (identical ListComps match); R_FV10 requires a
+list-typed permutation initializer and demotes a name-only `*lru*` match to a warning; 51/51 self-tests.
+**Defects:** ICacheV2 flush-`rdy` lockup on `valid=0`; fetch accepted `valid=0`; reserved `txn_id` routed into the
+flush branch (TWB leak); **in-flight fill re-validated a line after `flush.i`** → `_state_flush_epoch` + per-MSHR
+allocation epoch (stale-epoch fills answer their pre-fence waiters but never install tag/valid/data, spec §3.8
+amended); PL2 **silent push-queue-full drop** (producer MSHR leaked) → backpressure, spec §3.6.3 now implemented;
+L1D `cfg_write_ports>1` silently stuck stores → construct assert (multi-port = TODO), `% resp_depth` 3 → 4,
+missing rdy-ordering constraints added in the **mirror** direction (the plan-set's direction is a hardware
+combinational loop — re-grilled), `pending_refill` consumer-clear; ITLB walkq/respq Python lists → fixed rings,
+`resp_queue_size >= 2` precondition; TB post-construct config poke → additive
+`cfg_l{1,2}_shift_depth_override` threaded TB→O3Core→IEW→LSQParent→LQCore (default `-1` preserves all callers).
+**Layer discipline (ruled R5):** `pending_*` is now cleared by its consuming `@update_once` in the same cycle in
+ICacheV2/ITLB/L1D — no pending value crosses an edge. This removed a one-cycle bubble per request, so cachehier
+rows are **1 cycle shorter** (add 2478→2477, ld 2102→2101, sw 2421→2420, icache-alias 2628→2627, jalr 1530→1515,
+jal unchanged); never slower, instruction streams byte-identical. **Gates:** ICacheV2 27 / ITLB 21 / L1DCache 56 /
+PL2 55 / CacheCtrl 27 / Testbench 135+1xf, all stable across perm seeds 0–3; ICache 63, FrontEnd 21, Commit 78,
+Fetch 272, IEW 110, LSQv2 6, SQStore 119, LQCore 127, LSQParent 261 green; rv64ui-p cachehier 54/54 PASS.
+**Known/pre-existing (verified identical on `git archive HEAD`):** `O3Control` 39/45 and `DTLBProbe` 28/29 (stale
+expectation figures, not regressions); `rv64ua-p-lrsc` does not halt on the **cachehier** TB (pre-existing: TIMEOUT at
+20K cycles on the pre-change model too — bare-metal PASSes at 17,282 cycles at every seed); `ziccid` xfail(NOTRUN)
+on cachehier; checker `--no-suppress` is honoured only by R_VAR (R20/R32 ignore it).
+***
+
+Last updated: 2026-11-02 (**Cachehier TB D-side integration LANDED — real L1D/PL2/CacheCtrl + 8 latent-v1 fixes.**
+`O3CoreCachehierTbCL` now serves the D-side from the real hierarchy (LSQ→`L1DCacheCL`→`PL2CacheCL`→mem
+responder, env `PYO3_PL2_MEM_LAT`, magic-exit tap, registered L1D↔PL2 channel stubs — direct `//=`
+does not elaborate). Out-of-band reads use **peek read-through** (`_ic_fill_read`/`_itlb_walk_mem_read`
+= same-cycle overlay → `l1d.peek_line` → `pl2.peek_line` → mem): **fence.i needs NO D-side flush**
+(2026-11-01 ruling). NEW `CacheCtrl_Block_Spec.md` + `o3/cache_ctrl_cl.py` + 27 tests (evict_notify
+collector; `release` → TB sink until LSQv2 — v1 `snoop_inv` is the wrong signal and stays stubbed;
+cmd fan-out to L1D+PL2 with both-acks aggregation; icache target reserved). `peek_line` added to both
+caches (L1D 54 / PL2 51 tests). **Eight latent v1 bugs exposed by real cache latencies, all fixed
+(2026-11-01 rulings M1–M5, R1–R3):** M1 DTLBProbe completes the probe pair on fault/cancel (4 TB
+timeouts — probe slots leaked per fault); M2 occupancy-aware P7 age in `rob_cl`/`commit_cl` + rename
+restore CAM (ld_st full-ROB aliasing; ADR 0010 amended); M3 v1's OWN 2-frag line split completed
+(ma_data/ma_addr — v1 terms, not LSQv2); M4 `cbo.zero` = full-line zero at size 64; M5 SQ forward-CAM
+monotone-key window (ADR 0042 law — ld_st stale forward at full SQ); R1 caches accept line-contained
+sizes 1–8; R2 ADR 0021 C10 kept + deferred-violation repair at translation completion (re-fires until
+the store is visible); R3 PL2 merges-win-over-fill + ZERO participates in forwarding. DTLBProbe
+probe-admission cap (outstanding ≤ probe-track width) landed as a blocker fix — **flagged for
+review**. **Gates:** default TB **204/204**; cachehier **202/204** (`ziccid` xfail(NOTRUN) per Q15;
+`lrsc` pre-existing schedule flake, identical pre-change); PC commit streams byte-identical across
+TBs (the `order=` token is a block-schedule fingerprint, not the identity gate); suites
+54/51/27/261/119/127 green; `cl_checker` 0 new errors. **Open:** `ld_st` cachehier non-halt under
+`det=0 seed=42` at 200K cycles (deterministic-seed runs pass — schedule-dependent, lrsc-flake class);
+ma_data 9854 cyc thin cap margin; probe-admission cap needs a ruling.
+***
+Also landed 2026-10-31 (**Read-only L1D + private PL2 specs & CL impl LANDED (dcache_pl2_cl round).**
 Specs `docs/block_spec_cl/L1DCache_Block_Spec.md` (818 ln) + `PL2_Block_Spec.md` (777 ln) encode the
 grilled decisions: write-through never-dirty L1D (update-on-hit, allocate only via pushed refill),
 PL2 owns ALL D-side miss tracking (16 MSHRs, coalescing, per-waiter `cflow_hint` echo) and pushes

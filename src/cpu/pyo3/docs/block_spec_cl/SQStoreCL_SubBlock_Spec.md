@@ -225,17 +225,17 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 2. **On success**: set `state_sq[idx].phys_addr = phys_addr, eff_addr_valid=True, fsm=translated`. `is_frag1=True` on a non-split entry is a no-op (only split entries issue frag1 tags).
 3. `force_virt` (set at insert, §2) is carried through to the DTLB request so the TB two-stage walker translates this store's access (ADR 0039).
 
-### 3.3 `forward_query(tag, phys_addr, size, sq_head)` — Forwarding CAM
+### 3.3 `forward_query(tag, phys_addr, size, load_sq_snap)` — Forwarding CAM
 
-1. Scan SQ from `sq_head` to tail (youngest first)
-2. Skip entries with `eff_addr_valid=False`, `cache_maintenance=True`
+1. Select OLDER stores by the **monotone age key** (amended 2026-11-01): a resident SQ entry is older than the querying load iff `entry.sq_alloc < load_sq_snap`, where `load_sq_snap` is the load's SQ allocation snapshot at dispatch (`sq_snap`, the ADR-0042 seqnum-age-keys law — the same predicate the violation CAM uses) and `entry.sq_alloc` is the entry's monotone SQ allocation index. Scan the selected set **youngest first** (descending `sq_alloc`) so "youngest match wins". **Not by ring positions:** the former ring window "from `sq_head` down to `store_head`" aliases at the full ring (`head == tail` reads as an empty window) and silently drops older stores. Stores dispatched at or after the load (`sq_alloc >= load_sq_snap`) are never scanned here — `violation_check` handles them when their PA becomes known.
+2. Skip entries with `eff_addr_valid=False`; skip maintenance ops with no data (`cache_maintenance=True` and `cbo_type != ZERO`) — **ZERO carries data (the zeroed block) and participates as an ordinary data store (R3 ruling 2026-11-01)**; INVAL/CLEAN/FLUSH stay excluded (no data)
 3. Compare `phys_addr` ranges: full coverage → return `(True, data, False)`; partial → `(False, 0, True)`; no match → `(False, 0, False)`
 4. Atomic stores → return `(False, 0, True)` (stall+replay)
-5. Zero-fill stores → return `(True, 0, False)` (zero-data forward)
+5. Zero-fill stores (R3 ruling 2026-11-01): the covered range is the **block containing `phys_addr`** (`base = phys_addr & ~(CacheBlkSize-1)`, size `CacheBlkSize`) and the forwarded payload is zeros — full coverage of a querying load within that block → `(True, 0, False)` (zero-data forward); partial coverage → `(False, 0, True)` (stall+replay, as any partial store)
 
 ### 3.4 `store_execute(idx)` — Store Execute
 
-1. Trigger `violation_check(phys_addr, size, lq_head)` on LQCoreCL
+1. Trigger `violation_check(phys_addr, size, lq_head)` on LQCoreCL. **ZERO stores scan too (R3 ruling 2026-11-01):** `cbo_type == ZERO` carries data, so its translate-time scan fires like an ordinary data store over the zeroed block window (`(phys_addr & ~(CacheBlkSize-1), CacheBlkSize)`); the other CBOs (`INVAL`/`CLEAN`/`FLUSH`) keep the ADR 0018 no-scan rule (no data).
 2. Set FSM to `executed`
 
 > **ADR 0021 callout (C10 — per-fragment violation_check for split stores, 2026-07-06):** if the entry has a `split` field (page-boundary split), `violation_check` is called TWICE — once for `(frag0_pa, frag0_size, lq_head)` and once for `(frag1_pa, frag1_size, lq_head)`. This is required because Load A might overlap frag0 while Load B might overlap frag1 — a single combined call would miss one of them. See ADR 0021 C10 decision 3 "Per-fragment CAM scan" and LSQ_Block_Spec.md §3.4.
@@ -655,6 +655,7 @@ def up_ff_store_complete():
 - ~~No split/unaligned store handling~~ **Resolved by ADR 0021 C10 (2026-07-06):** full two-fragment split D-Cache store access now specified in §3.10 (page-boundary split only; cache-line splits handled internally by the D-Cache).
 - No cache maintenance operation (CBO) writeback
 - No fence predecessor/successor set handling
+- ~~**Open (known hole, recorded 2026-11-01, out of scope of the M5 fix):** the translate-time violation scan skips not-yet-translated loads (`eff_addr_valid=0`) and there is no later repair pass — a load whose address translates after the store's scan is never re-checked against that store.~~ **RESOLVED — deferred violation repair (R2 ruling 2026-11-01).** Every load whose own translation completes is re-checked against the OLDER stores whose translate-time scan it outlived (i.e. stores with `eff_addr_valid=1` at the load's translation completion; stores still un-translated will see the now-translated load in their own scan). The re-check uses the SAME window law the scan uses — age (`store.sq_alloc < load.sq_snap`, the ADR 0042 keys) and the `LSQDepCheckShift` range overlap, with the scan's `strictly_ordered` exclusion — and fires `violation_signal`/replay through the scan's own sticky+ack repair path (LQCoreCL owns the fire; the load is the squash target). It runs at every translation completion until the store's writeback is visible, so a replay that again outruns a slow store is repaired again. **C10 reliance chain (explicit):** ADR 0021 C10 pins split loads OUT of the forward CAM and makes split stores non-forwardable, so those pairs have NO forwarding RAW protection and rely ENTIRELY on this backstop — the repair therefore fires for exactly the pairs the forward CAM cannot serve (split load or split store); CAM-servable pairs (forward hit / partial-stall / waiting_data) never commit stale data and are not replayed. The repair lives in `lsq_parent_cl.py` (the `translate_result` path) + `lq_core_cl.py` (`deferred_violation` CalleeIfcCL → `violation_signal`).
 
 > **ADR 0021 status (2026-07-06):** the three CRITICAL gaps resolved by ADR 0021 are now specified in this sub-block spec:
 > - **C3 (TLBI stale re-translation):** §1.10 (`tlbi_inv`), §1.11 (`translate_req`), §1.12 (`has_stale`), §2 (`vaddr`/`has_stale_translation` fields + `pending_tlbi_inv`/`state_tlbi_in_flight` state), §3.9 (`up_once_tlbi_stale_scan`), §3.11 (stale clear in `store_complete_handler`).
