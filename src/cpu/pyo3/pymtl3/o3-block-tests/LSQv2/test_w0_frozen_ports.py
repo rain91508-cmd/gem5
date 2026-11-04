@@ -25,8 +25,10 @@ AMBIGUITIES carried literally (per the W0 landing brief — do not fill in):
   with its stated ``(tid, vsq_id, is_frag1)`` form.
 - ``write_data``: three forms (per-cflow, caller-only extras, early
   form); all three carried.
-- ``fu_real_complete``: ``vec[W]`` with W = ``iq_completion_port_width``,
-  value TBD — the test pins the literal ``vec[W]`` + ``value TBD``.
+- ``fu_real_complete``: split per F06(a) (2026-11-02) into one §3.1 row
+  per call. The bundle row pins ``(tid, vec[W]: [...])`` (tid per SQ-Q18,
+  no seqnum per Q-6); W = ``iq_completion_port_width``, value TBD, now
+  lives in that row's Bound cell, not its Signature cell.
 - Per-argument scalar types: §3.1 states arity + argument names +
   constructor/structural forms; it does NOT state per-argument scalar
   types (e.g. ``tid: Bits(TidW)`` lives nowhere in §3.1 — the §2 width
@@ -264,14 +266,33 @@ EXPECTED_ROWS = [
         ],
     },
     {
-        "ports": ["fu_real_complete", "fu_early_complete", "fu_nack"],
+        # F06(a) (2026-11-02): the lumped row was split into one row per
+        # call; the bundle carries tid (SQ-Q18) and no seqnum (Q-6).
+        "ports": ["fu_real_complete"],
         "dir": "out",
         "transport": "CallerIfcCL",
         "sig": [
-            "vec[W] of {valid, cluster_id, iq_local_id}",
-            "iq_completion_port_width",
-            "value TBD",
+            "(tid, vec[W]: [{valid, cluster_id, iq_local_id}])",
+            "one call/cycle",
+            "F6-4 CONSOLIDATE",
+        ],
+    },
+    {
+        "ports": ["fu_early_complete"],
+        "dir": "out",
+        "transport": "CallerIfcCL",
+        "sig": [
             "(cluster_id, iq_local_id[, seqnum])",
+            "seqnum diagnostic-only",
+        ],
+    },
+    {
+        "ports": ["fu_nack"],
+        "dir": "out",
+        "transport": "CallerIfcCL",
+        "sig": [
+            "(cluster_id, iq_local_id[, seqnum])",
+            "seqnum diagnostic-only",
         ],
     },
     {
