@@ -46,6 +46,8 @@ the walk applied (a hit re-check with fewer rules would let a hit succeed
 where a walk would fault).  The frozen wire forms are untouched.
 """
 
+import os
+
 from dataclasses import dataclass
 from typing import Optional
 
@@ -250,6 +252,29 @@ class _QueuedMiss:
     ireq: Optional[ITLBReq]
 
 
+@dataclass
+class _MMUTCEntry:
+    """Walk-cache entry (§2.4): intermediate POINTERS only, never
+    translations (D2).  Key (§3.4 step 2, D13-derived):
+    ``(stage, level, prefix, ASID, VMID, global)``.
+
+    ``stage`` 0 = S-stage (single-stage walk), 1/2 = VS/G (Inc 7).
+    ``level`` 0 = root/L2 pointer (covers a 1G region), 1 = L1 pointer
+    (covers a 2M region).  ``prefix`` is the VA bits above the level's
+    offset: root level VA[38:30], L1 level VA[38:21].  A pointer whose
+    read faulted is NEVER entered (§3.8 step 2).
+    """
+
+    valid: bool = False
+    stage: int = 0
+    level: int = 0
+    prefix: int = 0
+    next_ppn: int = 0
+    asid: int = 0
+    vmid: int = 0
+    global_: bool = False
+
+
 class MMUCL(Component):
     """The in-core MMU (ADR 0057): D-side + I-side over one DTLB + walker."""
 
@@ -268,12 +293,19 @@ class MMUCL(Component):
         # the request's satp, tid ignored), so these only feed _cfg_ slots.
         cfg_max_threads=P.MaxThreads,
         cfg_thread_id_width=P.ThreadIdWidth,
+        # Inc 2 (§2.3/§2.4, D2/D5/D14): walk cache + shared L2 TLB.
+        cfg_mmutc_size=64,
+        cfg_l2_sets=256,
+        cfg_l2_ways=8,
     ):
         assert cfg_resp_queue_size >= 4, (
             "MMUCL: cfg_resp_queue_size must be >= 4: the request path and "
             "the walk path each reserve one response slot per wire form"
         )
         assert cfg_missq_size >= 1
+        assert cfg_l2_ways in (2, 4, 8), (
+            "MMUCL: L2 PLRU tree supports 2/4/8 ways (§2.3 8-way default)"
+        )
         cfg_max_threads = max(1, cfg_max_threads)
         cfg_thread_id_width = max(1, cfg_thread_id_width)
 
@@ -290,6 +322,10 @@ class MMUCL(Component):
         s._cfg_walk_level_latency = max(1, cfg_walk_level_latency)
         s._cfg_max_threads = cfg_max_threads
         s._cfg_thread_id_width = cfg_thread_id_width
+        s._cfg_mmutc_size = cfg_mmutc_size
+        s._cfg_l2_sets = cfg_l2_sets
+        s._cfg_l2_ways = cfg_l2_ways
+        s._cfg_l2_assoc_levels = {2: 1, 4: 2, 8: 3}[cfg_l2_ways]
 
         # ------------------------------------------------------------------
         # Constant factories (R32: construct-local; @update_ff may call them)
@@ -322,6 +358,22 @@ class MMUCL(Component):
         # cl_check: const_func
         def _make_walk_state(**kw):
             return _WalkState(**kw)
+
+        # cl_check: const_func
+        def _make_mmutc_entry(
+            valid=False, stage=0, level=0, prefix=0, next_ppn=0, asid=0, vmid=0,
+            global_=False,
+        ):
+            return _MMUTCEntry(
+                valid=valid,
+                stage=stage,
+                level=level,
+                prefix=prefix,
+                next_ppn=next_ppn,
+                asid=asid,
+                vmid=vmid,
+                global_=global_,
+            )
 
         # cl_check: const_func
         def _make_fault_info(valid=False, code=0, addr=0):
@@ -389,6 +441,25 @@ class MMUCL(Component):
         s._state_itlb_recency = [0] * s._cfg_itlb_size
         s._state_dtlb_clock = 0
         s._state_itlb_clock = 0
+        # Inc 2 (§2.4/§2.3): MMUTC (pointers only, FA true-LRU) + the shared
+        # L2 TLB (leaves only, 8-way set-associative, PLRU, cap 2M, D18).
+        # The L2 is stored as parallel per-set/per-way rows (the PL2 tag/
+        # data convention); ``base`` is the entry's block-base VA (VPN form)
+        # so the D15 single-match invariant is checkable exactly.
+        s._state_mmutc = [_make_mmutc_entry()] * s._cfg_mmutc_size
+        s._state_mmutc_recency = [0] * s._cfg_mmutc_size
+        s._state_mmutc_clock = 0
+        _l2_none = 0
+        s._state_l2_valid = [[_l2_none] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_base = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_size = [[_PAGE_4K] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_ppn = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_perm = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_user = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_pbmt = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_asid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_global = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_repl = [[0] * s._cfg_l2_sets][0]  # PLRU bits per set
         s._state_walk = _make_walk_state()
         s._state_missq = [None] * s._cfg_missq_size
         s._state_missq_head = 0
@@ -426,12 +497,24 @@ class MMUCL(Component):
         s._next_walk = _make_walk_state()
         s._next_dtlb_fill = None
         s._next_itlb_fill = None
+        # Request-path L2-refill fills (§3.3 step 3) — separate slots: the
+        # request path runs BEFORE up_walk (which owns the walk-fill slots
+        # above and clears them at entry), so a same-cycle L2 refill must
+        # not be wiped by the walker's slot reset.
+        s._next_dtlb_fill_req = None
+        s._next_itlb_fill_req = None
         s._next_dtlb_touch_req = -1
         s._next_dtlb_touch_walk = -1
         s._next_itlb_touch_req = -1
         s._next_itlb_touch_walk = -1
         s._next_d_resp_pop = False
         s._next_i_resp_pop = False
+        # Inc 2 next-state ops: L2 fill (row dict) + MMUTC fill/touch.
+        s._next_l2_fill = None
+        s._next_l2_evict = ()  # tuple of (set, way) overlap kills
+        s._next_l2_touch = None  # (set, way)
+        s._next_mmutc_fill = None  # (idx, entry)
+        s._next_mmutc_touch = -1
 
         # ==================================================================
         # Layer 1: callee methods
@@ -541,6 +624,123 @@ class MMUCL(Component):
                     best = i
             return best if best >= 0 else avoid
 
+        # ------------------------------------------------------------------
+        # Inc 2 helpers: shared L2 TLB (§3.3) + MMUTC (§3.4)
+        # ------------------------------------------------------------------
+
+        def _l2_set_of(vaddr):
+            # §3.3 step 1: uniform index VA[28:21] for BOTH sizes the L2
+            # holds (the whole point of the 2M cap, D18).
+            return (vaddr >> 21) & (s._cfg_l2_sets - 1)
+
+        def _l2_probe(vaddr, asid):
+            """§3.3: one probe, one set.  Returns (set, way) or (set, -1).
+
+            Match: block-base VA (exact, so two 4K entries in one set are
+            distinguishable while D15's single-match invariant holds) +
+            ASID/global triple.  The entry's size class rides the entry.
+            """
+            vpn = vaddr >> s._cfg_page_offset_width
+            si = _l2_set_of(vaddr)
+            for w in range(s._cfg_l2_ways):
+                if not s._state_l2_valid[si][w]:
+                    continue
+                if not (
+                    s._state_l2_global[si][w] or s._state_l2_asid[si][w] == asid
+                ):
+                    continue
+                e_base = s._state_l2_base[si][w]
+                e_size = s._state_l2_size[si][w]
+                sz_shift = _SIZE_SHIFT[e_size] - s._cfg_page_offset_width
+                mask = (1 << sz_shift) - 1 if sz_shift > 0 else 0
+                if (vpn & ~mask) == (e_base & ~mask):
+                    return si, w
+            return si, -1
+
+        def _l2_touch_bits(bits, way):
+            way_b = 0
+            for level in range(s._cfg_l2_assoc_levels):
+                bit = (way >> (s._cfg_l2_assoc_levels - 1 - level)) & 1
+                bits &= ~(1 << way_b)
+                bits |= (1 - bit) << way_b
+                way_b = way_b * 2 + 1 + bit
+            return bits
+
+        def _l2_victim_way(si):
+            # Tree-PLRU victim way (the PL2/ICache §3.7 algorithm).
+            bits = s._state_l2_repl[si]
+            node = 0
+            for _ in range(s._cfg_l2_assoc_levels):
+                bit = (bits >> node) & 1
+                node = node * 2 + 1 + bit
+            return node - (s._cfg_l2_ways - 1)
+
+        def _l2_plan_fill(vaddr, size, asid):
+            """Plan an L2 fill (PURE read; the commit applies it).
+
+            Returns (set, way, evict_list): overlap victims per D15 (same
+            scope, overlapping range) are killed at commit, then the fill
+            lands on the first free way or the PLRU victim."""
+            vpn = vaddr >> s._cfg_page_offset_width
+            sz_shift = _SIZE_SHIFT[size] - s._cfg_page_offset_width
+            new_lo = vpn & ~((1 << sz_shift) - 1)
+            new_hi = new_lo + ((1 << sz_shift) - 1)
+            si = _l2_set_of(vaddr)
+            victim = -1
+            evict = []
+            for w in range(s._cfg_l2_ways):
+                if not s._state_l2_valid[si][w]:
+                    if victim < 0:
+                        victim = w
+                    continue
+                if not (
+                    s._state_l2_global[si][w] or s._state_l2_asid[si][w] == asid
+                ):
+                    continue
+                e_base = s._state_l2_base[si][w]
+                e_size = s._state_l2_size[si][w]
+                e_shift = _SIZE_SHIFT[e_size] - s._cfg_page_offset_width
+                e_lo = e_base & ~((1 << e_shift) - 1)
+                e_hi = e_lo + ((1 << e_shift) - 1)
+                if e_lo <= new_hi and new_lo <= e_hi:
+                    evict.append((si, w))
+                    if victim < 0:
+                        victim = w
+            if victim < 0:
+                victim = _l2_victim_way(si)
+            return si, victim, evict
+
+        def _l2_row_entry(si, way):
+            """Snapshot an L2 row as an L1 entry (the §3.3 step 3 refill)."""
+            return _make_entry(
+                valid=True,
+                vtag=s._state_l2_base[si][way],
+                ppn=s._state_l2_ppn[si][way],
+                size=s._state_l2_size[si][way],
+                asid=s._state_l2_asid[si][way],
+                perm=s._state_l2_perm[si][way],
+                global_=s._state_l2_global[si][way],
+                user=s._state_l2_user[si][way],
+                pbmt=s._state_l2_pbmt[si][way],
+            )
+
+        def _mmutc_lookup(stage, level, prefix, asid):
+            """§3.4 step 2 key: (stage, level, prefix) + the ASID/global
+            tag triple.  (VMID rides at Inc 7; S-stage pointers are tagged
+            by ASID with VMID 0 ignored, §2.4.)  Returns the entry index
+            or -1."""
+            for i in range(s._cfg_mmutc_size):
+                e = s._state_mmutc[i]
+                if (
+                    e.valid
+                    and e.stage == stage
+                    and e.level == level
+                    and e.prefix == prefix
+                    and (e.global_ or e.asid == asid)
+                ):
+                    return i
+            return -1
+
         def _resp_room_d() -> bool:
             # Two same-cycle producers (request path + walk path) each
             # reserve one slot (the landed ITLB's reservation rule).
@@ -629,6 +829,8 @@ class MMUCL(Component):
             s._next_missq_push = None
             s._next_dtlb_touch_req = -1
             s._next_itlb_touch_req = -1
+            s._next_dtlb_fill_req = None
+            s._next_itlb_fill_req = None
 
             # ---------------- D side (§1.1) ----------------
             req = s._pending_dreq
@@ -675,9 +877,50 @@ class MMUCL(Component):
                                 s._next_dtlb_touch_req = hit
                             s._pending_dreq = None
                     else:
-                        # §2.6: miss → miss queue; a full queue holds the
-                        # request in place (never dropped).
-                        if s._state_missq_count < s._cfg_missq_size:
+                        # §3.3 step 3: L1 miss → the shared L2 is probed.
+                        # A hit REFILLS the requesting L1 and answers from
+                        # the refilled entry (zero PTE reads, l1_hit=False
+                        # — an L2 hit is not a DTLB hit, §1.2).
+                        si, way = _l2_probe(vaddr, asid)
+                        if way >= 0 and _resp_room_d():
+                            e2 = _l2_row_entry(si, way)
+                            # Hit-time permission re-check (same rules the
+                            # walk applied, §3.1 step 4).
+                            eff = _d_eff_priv(req)
+                            s_mode = eff == 1
+                            if e2.user and s_mode and not req.sum:
+                                s._next_d_resp_req = _d_fault(req, 13)
+                            elif not e2.user and eff == 0:
+                                s._next_d_resp_req = _d_fault(req, 13)
+                            elif req.cmd == CMD_LD and not (
+                                (e2.perm & ITLB_PERM_R)
+                                or (req.mxr and (e2.perm & ITLB_PERM_X))
+                            ):
+                                s._next_d_resp_req = _d_fault(req, 13)
+                            elif req.cmd in (CMD_ST, CMD_ATOM_W) and not (
+                                e2.perm & ITLB_PERM_W
+                            ):
+                                s._next_d_resp_req = _d_fault(req, 15)
+                            else:
+                                dvictim = _lru_victim(
+                                    s._state_dtlb, s._state_dtlb_recency,
+                                    s._cfg_dtlb_size, -1,
+                                )
+                                s._next_dtlb_fill_req = (dvictim, e2)
+                                s._next_dtlb_touch_req = dvictim
+                                s._next_l2_touch = (si, way)
+                                s._next_d_resp_req = _make_translate_result(
+                                    tag=req.tag,
+                                    paddr=_l1_hit_paddr(e2, req.vaddr),
+                                    memory_type=_classify(e2.pbmt),
+                                    l1_hit=False,
+                                    epoch=req.epoch,
+                                    tlb_hint=req.tlb_hint,
+                                )
+                            s._pending_dreq = None
+                        elif s._state_missq_count < s._cfg_missq_size:
+                            # §2.6: miss → miss queue; a full queue holds the
+                            # request in place (never dropped).
                             s._next_missq_push = _QueuedMiss(
                                 is_i=False, dreq=req, ireq=None
                             )
@@ -711,7 +954,37 @@ class MMUCL(Component):
                                 s._next_itlb_touch_req = hit
                             s._pending_ireq = None
                     else:
-                        if s._state_missq_count < s._cfg_missq_size:
+                        # §3.3 step 3: I-side L2 probe — a hit refills the
+                        # ITLB and answers (l1_hit=False on the D wire is
+                        # the D-side counterpart; I-side responses carry no
+                        # l1_hit field — the I-cache re-runs its lookup).
+                        si, way = _l2_probe(vaddr, asid)
+                        if way >= 0 and _resp_room_i():
+                            e2 = _l2_row_entry(si, way)
+                            if (e2.user and ireq.itlb_req_cur_priv == 1) or (
+                                not e2.user and ireq.itlb_req_cur_priv == 0
+                            ):
+                                s._next_i_resp_req = _i_fault(ireq)
+                            else:
+                                ivictim = _lru_victim(
+                                    s._state_itlb, s._state_itlb_recency,
+                                    s._cfg_itlb_size, -1,
+                                )
+                                s._next_itlb_fill_req = (ivictim, e2)
+                                s._next_itlb_touch_req = ivictim
+                                s._next_l2_touch = (si, way)
+                                s._next_i_resp_req = _make_itlb_resp(
+                                    itlb_resp_valid=True,
+                                    itlb_resp_txn_id=ireq.itlb_req_txn_id,
+                                    itlb_resp_paddr=_l1_hit_paddr(
+                                        e2, ireq.itlb_req_vaddr
+                                    ),
+                                    itlb_resp_perm=e2.perm,
+                                    itlb_resp_fault=ITLB_FAULT_NONE,
+                                    itlb_resp_fault_addr=0,
+                                )
+                            s._pending_ireq = None
+                        elif s._state_missq_count < s._cfg_missq_size:
                             s._next_missq_push = _QueuedMiss(
                                 is_i=True, dreq=None, ireq=ireq
                             )
@@ -755,6 +1028,11 @@ class MMUCL(Component):
             s._next_missq_pop = False
             s._next_d_resp_walk = None
             s._next_i_resp_walk = None
+            s._next_l2_fill = None
+            s._next_l2_evict = ()
+            s._next_l2_touch = None
+            s._next_mmutc_fill = None
+            s._next_mmutc_touch = -1
 
             # Phase 1: emit parked terminal results once the queue has room.
             if nxt.done:
@@ -780,7 +1058,27 @@ class MMUCL(Component):
                         vaddr = nxt.ireq.itlb_req_vaddr & ((1 << 64) - 1)
                     else:
                         vaddr = nxt.req.vaddr & ((1 << 64) - 1)
+                    # §3.4 step 1: consult the MMUTC BEFORE the table read.
+                    # A hit supplies the next table's PPN: this level's read
+                    # is SKIPPED and the walk descends with the cached
+                    # pointer (Inc 7 adds VS/G stages; S-stage is Inc 2's).
                     idx = (vaddr >> (12 + nxt.level * 9)) & 0x1FF
+                    prefix = vaddr >> (12 + nxt.level * 9)
+                    asid = _target_asid(
+                        nxt.req.satp if nxt.ireq is None else nxt.ireq.itlb_req_satp
+                    )
+                    mmi = _mmutc_lookup(0, nxt.level, prefix, asid)
+                    if mmi >= 0:
+                        nxt.ptbase = s._state_mmutc[mmi].next_ppn << 12
+                        nxt.level -= 1
+                        nxt.timer = s._cfg_walk_level_latency
+                        s._next_mmutc_touch = mmi
+                        s._next_walk = nxt
+                        if nxt.level < 0:
+                            # Cannot happen for Sv39 (level 0 prefix is the
+                            # leaf's own index): guarded for safety.
+                            pass
+                        return
                     pte_paddr = nxt.ptbase + idx * 8
                     if s.mmu_pl2_req.rdy():
                         s.mmu_pl2_req(MMUPL2Req(paddr=pte_paddr, size=8, id=0))
@@ -825,16 +1123,21 @@ class MMUCL(Component):
 
         def _finish_walk(nxt):
             """§3.5 step 5: fill the requesting side's L1 with the NATIVE
-            size; answer under the waiter's own key with l1_hit=False."""
+            size, fill the shared L2 per §3.3 (4K/2M directly; a 1G leaf
+            as ONLY the containing 2M unit, D18), and answer under the
+            waiter's own key with l1_hit=False."""
             vaddr = _walk_req_vaddr(nxt)
             is_dside = nxt.req is not None
+            asid = _target_asid(
+                nxt.req.satp if is_dside else nxt.ireq.itlb_req_satp
+            )
             if is_dside:
                 entry = _make_entry(
                     valid=True,
                     vtag=_l1_vtag(vaddr, nxt.leaf_size),
                     ppn=nxt.leaf_paddr >> s._cfg_page_offset_width,
                     size=nxt.leaf_size,
-                    asid=_target_asid(nxt.req.satp),
+                    asid=asid,
                     perm=nxt.leaf_perm,
                     global_=nxt.leaf_global,
                     user=nxt.leaf_user,
@@ -859,7 +1162,7 @@ class MMUCL(Component):
                     vtag=_l1_vtag(vaddr, nxt.leaf_size),
                     ppn=nxt.leaf_paddr >> s._cfg_page_offset_width,
                     size=nxt.leaf_size,
-                    asid=_target_asid(nxt.ireq.itlb_req_satp),
+                    asid=asid,
                     perm=nxt.leaf_perm,
                     global_=nxt.leaf_global,
                     user=nxt.leaf_user,
@@ -878,7 +1181,44 @@ class MMUCL(Component):
                     itlb_resp_fault=ITLB_FAULT_NONE,
                     itlb_resp_fault_addr=0,
                 )
+            # ---- Shared L2 fill (§3.3 step 4 / §3.10 step 1 / D18) ----
+            if nxt.leaf_size == _PAGE_1G:
+                # A 1G leaf NEVER enters the L2: the L2 fills with the
+                # containing 2M unit only, derived from the same leaf
+                # (base adjusted to that unit, same perms/tags), on demand.
+                # The leaf PA already carries the VA's low 30 bits (the
+                # superpage splice), so the unit base clears the 2M offset.
+                l2_base = _l1_vtag(vaddr, _PAGE_2M)
+                l2_ppn = (nxt.leaf_paddr & ~0x1FFFFF) >> s._cfg_page_offset_width
+                l2_size = _PAGE_2M
+            else:
+                l2_base = _l1_vtag(vaddr, nxt.leaf_size)
+                l2_ppn = nxt.leaf_paddr >> s._cfg_page_offset_width
+                l2_size = nxt.leaf_size
+            si, way, evict = _l2_plan_fill(vaddr, l2_size, asid)
+            if os.environ.get("PYO3_MMU_SPY"):
+                print(
+                    "  FILL set=%d way=%d base=%#x size=%d ppn=%#x vaddr=%#x leaf_size=%d"
+                    % (si, way, l2_base, l2_size, l2_ppn, vaddr, nxt.leaf_size)
+                )
+            s._next_l2_fill = dict(
+                set=si,
+                way=way,
+                base=l2_base,
+                size=l2_size,
+                ppn=l2_ppn,
+                perm=nxt.leaf_perm,
+                user=nxt.leaf_user,
+                pbmt=nxt.leaf_pbmt,
+                asid=asid,
+                global_=nxt.leaf_global,
+            )
+            s._next_l2_evict = tuple(evict)
+            s._next_l2_touch = (si, way)
             nxt.active = False
+            nxt.wait_resp = False
+            nxt.wait_ad = False
+            s._next_walk = nxt
             nxt.wait_resp = False
             nxt.wait_ad = False
             s._next_walk = nxt
@@ -999,7 +1339,30 @@ class MMUCL(Component):
                     _finish_walk_fault(nxt, 13 if is_dside else 12)
                     return
                 if kind == _WALK_TABLE:
-                    # §3.5 step 3: descend.  (MMUTC pointer fill: Inc 2.)
+                    # §3.5 step 3: descend; the pointer read at THIS level
+                    # fills the MMUTC (§3.4 step 3 / D5: both pointer
+                    # levels cached).  A faulting pointer is never cached
+                    # (§3.8 step 2) — this arm only runs on success.
+                    prefix = _walk_req_vaddr(nxt) >> (12 + nxt.level * 9)
+                    asid = _target_asid(
+                        nxt.req.satp if is_dside else nxt.ireq.itlb_req_satp
+                    )
+                    victim = _lru_victim(
+                        s._state_mmutc, s._state_mmutc_recency,
+                        s._cfg_mmutc_size, -1,
+                    )
+                    s._next_mmutc_fill = (
+                        victim,
+                        _make_mmutc_entry(
+                            valid=True,
+                            stage=0,
+                            level=nxt.level,
+                            prefix=prefix,
+                            next_ppn=a >> 12,
+                            asid=asid,
+                        ),
+                    )
+                    s._next_mmutc_touch = victim
                     nxt.ptbase = a
                     nxt.level -= 1
                     nxt.timer = s._cfg_walk_level_latency
@@ -1139,12 +1502,33 @@ class MMUCL(Component):
                 s._next_walk = _make_walk_state()
                 s._next_dtlb_fill = None
                 s._next_itlb_fill = None
+                s._next_dtlb_fill_req = None
+                s._next_itlb_fill_req = None
                 s._next_dtlb_touch_req = -1
                 s._next_dtlb_touch_walk = -1
                 s._next_itlb_touch_req = -1
                 s._next_itlb_touch_walk = -1
                 s._next_d_resp_pop = False
                 s._next_i_resp_pop = False
+                s._next_l2_fill = None
+                s._next_l2_evict = ()
+                s._next_l2_touch = None
+                s._next_mmutc_fill = None
+                s._next_mmutc_touch = -1
+                s._state_mmutc = [_make_mmutc_entry()] * s._cfg_mmutc_size
+                s._state_mmutc_recency = [0] * s._cfg_mmutc_size
+                s._state_mmutc_clock = 0
+                _zero = 0
+                s._state_l2_valid = [[_zero] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_base = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_size = [[_PAGE_4K] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_ppn = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_perm = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_user = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_pbmt = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_asid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_global = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_repl = [_zero] * s._cfg_l2_sets
             else:
                 # Transitional invalidate pulse (retired by §1.8; Inc 8
                 # re-wires cachehier onto mmu_fence).
@@ -1182,6 +1566,50 @@ class MMUCL(Component):
                 if s._next_itlb_fill is not None:
                     victim, entry = s._next_itlb_fill
                     s._state_itlb[victim] = entry
+                # Request-path L2-refill fills (§3.3 step 3).
+                if s._next_dtlb_fill_req is not None:
+                    victim, entry = s._next_dtlb_fill_req
+                    s._state_dtlb[victim] = entry
+                if s._next_itlb_fill_req is not None:
+                    victim, entry = s._next_itlb_fill_req
+                    s._state_itlb[victim] = entry
+
+                # Shared L2 fill (§3.3/§3.10/D18): overlap kills first, then
+                # the fill, then the PLRU touch.
+                for esi, eway in s._next_l2_evict:
+                    s._state_l2_valid[esi][eway] = 0
+                if s._next_l2_fill is not None:
+                    f = s._next_l2_fill
+                    si, way = f["set"], f["way"]
+                    s._state_l2_valid[si][way] = 1
+                    s._state_l2_base[si][way] = f["base"]
+                    s._state_l2_size[si][way] = f["size"]
+                    s._state_l2_ppn[si][way] = f["ppn"]
+                    s._state_l2_perm[si][way] = f["perm"]
+                    s._state_l2_user[si][way] = f["user"]
+                    s._state_l2_pbmt[si][way] = f["pbmt"]
+                    s._state_l2_asid[si][way] = f["asid"]
+                    s._state_l2_global[si][way] = f["global_"]
+                if s._next_l2_touch is not None:
+                    tsi, tway = s._next_l2_touch
+                    bits = s._state_l2_repl[tsi]
+                    node = 0
+                    for _lv in range(s._cfg_l2_assoc_levels):
+                        bit = (tway >> (s._cfg_l2_assoc_levels - 1 - _lv)) & 1
+                        bits &= ~(1 << node)
+                        bits |= (1 - bit) << node
+                        node = node * 2 + 1 + bit
+                    s._state_l2_repl[tsi] = bits
+
+                # MMUTC fill + true-LRU touch (§3.4 step 3 / D5).
+                if s._next_mmutc_fill is not None:
+                    mvi, mentry = s._next_mmutc_fill
+                    s._state_mmutc[mvi] = mentry
+                if s._next_mmutc_touch >= 0:
+                    s._state_mmutc_clock += 1
+                    s._state_mmutc_recency[s._next_mmutc_touch] = (
+                        s._state_mmutc_clock
+                    )
 
                 # True-LRU touches: request path first, then the walk fill.
                 if s._next_dtlb_touch_req >= 0:
