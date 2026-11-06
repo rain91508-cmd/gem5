@@ -23,10 +23,10 @@
 Fetch issues **window-aligned** virtual address requests with globally unique transaction IDs: `icache_req_size`
 bytes, starting at an address aligned to that size (ADR-0052 D14 rebased the fetch unit from the cache line to the
 `FT_SIZE` window, and the two are equal only when `FT_SIZE == CacheBlkSize`). The I-cache performs VIPT lookup
-(translating on every access via the external ITLB) and returns data or fault information.
+(translating on every access via the in-core MMU's ITLB — ADR 0057 D1; ADR 0039's outside-core placement is superseded) and returns data or fault information.
 
-The request carries the per-request I-side VM context (plan-set DECISION 1, 2026-08-13) so the ITLB can run the
-Sv39 walk without any other state. MPRV/MPP do NOT apply to fetch (F5) — the fetch walker uses `cur_priv`
+The request carries the per-request I-side VM context (plan-set DECISION 1, 2026-08-13) so the shared MMU walker pool can run the
+walk without any other state (MMU §3.5; ADR 0057 D1/D3). MPRV/MPP do NOT apply to fetch (F5) — the MMU walker uses `cur_priv`
 (the actual privilege) only.
 
 **What a sub-line request means against a line-granular cache.** Storage, tags and the index stay line-granular —
@@ -42,7 +42,7 @@ why coalescing is legal only at *equal* widths (§1.2, ADR-0052 D2).
 | `icache_req_valid` | 1 | Request valid |
 | `icache_req_ready` | 1 | I-cache ready to accept request |
 | `icache_req_vaddr` | AddrWidth | Virtual address, aligned to `icache_req_size` |
-| `icache_req_tid` | ThreadIdWidth | Thread ID (for ITLB ASID selection) |
+| `icache_req_tid` | ThreadIdWidth | Thread ID (carried for interface symmetry; the ASID comes from `satp` — §3.3 model note) |
 | `icache_req_txn_id` | TxnIdWidth | Globally unique transaction ID |
 | `icache_req_cur_priv` | 2 | Current privilege (fetch uses actual priv; MPRV/MPP do not apply, F5) |
 | `icache_req_satp` | 64 | `satp` (Sv39 walk base + mode) |
@@ -100,7 +100,7 @@ line to the physical line — see §2.3).
 
 **Re-keyed by the VIPT restate:** translation happens on **every** request (the physical tag is needed for the
 compare), not only on misses. The request/response pair is identified by the `txn_id` of the fetch request; the
-ITLB may answer out of order and late (on an internal ITLB miss it runs the Sv39 walk first — §3.3).
+ITLB may answer out of order and late (on an ITLB miss the shared MMU walks first — §3.3; MMU §3.5, ADR 0057 D1/D3).
 
 | Signal | Width | Description |
 |--------|-------|-------------|
@@ -108,9 +108,9 @@ ITLB may answer out of order and late (on an internal ITLB miss it runs the Sv39
 | `itlb_req_ready` | 1 | ITLB ready to accept |
 | `itlb_req_txn_id` | TxnIdWidth | Transaction ID (matches the fetch request; response matching) |
 | `itlb_req_vaddr` | AddrWidth | Virtual address to translate |
-| `itlb_req_tid` | ThreadIdWidth | Thread ID (selects ASID) |
+| `itlb_req_tid` | ThreadIdWidth | Thread ID (carried for interface symmetry; the ASID comes from `satp` — §3.3 model note) |
 | `itlb_req_type` | 2 | Access type: Execute (0) |
-| `itlb_req_cur_priv` / `itlb_req_satp` / `itlb_req_mxr` / `itlb_req_sum` / `itlb_req_v` / `itlb_req_force_virt` / `itlb_req_vsatp` / `itlb_req_hgatp` / `itlb_req_hade_m` / `itlb_req_hade_h` | (as §1.1) | The I-side VM context, copied from the fetch request (the ITLB owns the walk and needs it) |
+| `itlb_req_cur_priv` / `itlb_req_satp` / `itlb_req_mxr` / `itlb_req_sum` / `itlb_req_v` / `itlb_req_force_virt` / `itlb_req_vsatp` / `itlb_req_hgatp` / `itlb_req_hade_m` / `itlb_req_hade_h` | (as §1.1) | The I-side VM context, copied from the fetch request (the MMU latches the context at acceptance and the walker uses the latched context — MMU §2.8/§3.11, ADR 0057 D17) |
 
 ### 1.6 ITLB → I-Cache: Translation Response Port
 
@@ -126,15 +126,17 @@ ITLB may answer out of order and late (on an internal ITLB miss it runs the Sv39
 
 ### 1.7 Flush/Invalidate Control
 
-Software-initiated cache maintenance operations (for self-modifying code, context switch).
+Software-initiated cache maintenance operations (for self-modifying code, context switch, and TLB fences — type 0 carries the MMU fence in `flush_req_fence_form` / `flush_req_fence_scope`).
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `flush_req_valid` | 1 | Flush request valid |
-| `flush_req_type` | 2 | 0: invalidate all cache lines **and all ITLB entries** (Q16: `sfence.vma` must invalidate address-translation caches — the type-0 raise on the serialize-after family carries both), 1: invalidate by VA (cache lines only), 2: invalidate by VA range (cache lines only) |
+| `flush_req_type` | 2 | 0: invalidate all cache lines and issue `mmu_fence` with the form/scope in `flush_req_fence_form` / `flush_req_fence_scope` (Q8 fence forms; drain-then-sweep — §3.8; MMU §1.8/§3.9, ADR 0057 D8/D9), 1: invalidate by VA (cache lines only), 2: invalidate by VA range (cache lines only) |
 | `flush_req_vaddr` | AddrWidth | Virtual address (for type 1, 2) |
 | `flush_req_vaddr_end` | AddrWidth | End address (for type 2) |
 | `flush_req_tid` | ThreadIdWidth | Thread ID |
+| `flush_req_fence_form` | 2 | `mmu_fence` form for type 0 (MMU §1.8, ADR 0057 D8): 0 = none (fence.i / CSR-squash raise — no TLB fence, cache lines only), 1 = `sfence.vma`, 2 = `hfence.vvma`, 3 = `hfence.gvma`. Ignored for types 1/2 |
+| `flush_req_fence_scope` | (ISA fields) | Scope for the named form, as the ISA defines it: VA + ASID, VA + all-ASID, ASID-only, or all (`sfence.vma` / `hfence.vvma`); GPA + VMID, GPA + all-VMID, VMID-only, or all (`hfence.gvma`). Meaningful only when `flush_req_fence_form` != none |
 | `flush_req_cur_priv` … `flush_req_hade_h` | (as §1.1) | I-side VM context for VA→PA translation of type 1/2 flushes (type 0 ignores it). When `satp = 0` translation is the identity |
 | `flush_ack` | 1 | Flush complete |
 
@@ -176,12 +178,12 @@ A configuration violating this is refused at construction (the same class of che
 
 ### 2.2 ITLB
 
-Small fully-associative TLB for instruction fetch translations, with its own Sv39 page-table walker (§3.3).
+Small fully-associative TLB for instruction fetch translations (fully associative, true LRU — MMU §2.1, ADR 0057 D14), fronting the shared in-core MMU walker pool (§3.3; MMU §2.5/§3.5, ADR 0057 D1/D3).
 Owned outside the cache (`ITLBCL`); described here because the cache's contract depends on it.
 
 | Component | Description |
 |-----------|-------------|
-| `entries[ITLBSize]` | `{vpage[VPN_WIDTH], ppage[PPN_WIDTH], asid[ASIDWidth], perm[3], valid, global}` |
+| `entries[ITLBSize]` | `{vpage[VPN_WIDTH], ppage[PPN_WIDTH], size[2], asid[ASIDWidth], vmid[VMIDWidth], perm[3], valid, global}` — `size`: 0 = 4K, 1 = 2M, 2 = 1G (native large pages, MMU §2.1, ADR 0057 D6); `vmid`: 0 for single-stage fills, the guest VMID for combined two-stage entries (MMU §2.1, D13) |
 | `recency_counter[ITLBSize]` + `recency_clock` | True LRU as a **recency timestamp** per entry plus a monotonic touch clock; the smallest counter is the victim. Not a permutation array (plan-set 2026-11-02 R10). |
 
 **Parameters:**
@@ -189,11 +191,20 @@ Owned outside the cache (`ITLBCL`); described here because the cache's contract 
 - `VPN_WIDTH = AddrWidth - PageOffsetWidth`
 - `PPN_WIDTH = AddrWidth - PageOffsetWidth`
 - `PageOffsetWidth = 12` (4KB pages)
+- `VMIDWidth = 14` at RV64 (derived from the `hgatp` VMID field, bits 53:40; 7 at RV32 — MMU §2, ADR 0057 D7)
 
 **Lookup (per-request, on every cache access):**
 ```
 vpage = vaddr[PageOffsetWidth +: VPN_WIDTH]
-match = entries[i] where entries[i].vpage == vpage && entries[i].asid == asid[tid] && entries[i].valid
+// Single-hit invariant (ADR 0057 D15, MMU §3.1): at most one entry matches a lookup;
+// a multi-hit is a spec violation, not a priority decision.
+match = entries[i] where entries[i].valid
+        && (entries[i].global || entries[i].asid == satp.ASID)
+        && (entries[i].vmid == 0 || entries[i].vmid == hgatp.VMID)
+        && size-masked VA match by entries[i].size (MMU §3.1, ADR 0057 D6):
+           4K: vpage == entries[i].vpage;
+           2M: vpage[26:9] == entries[i].vpage[26:9];
+           1G: vpage[26:18] == entries[i].vpage[26:18]
 ```
 
 ### 2.3 Coalescing MSHRs
@@ -230,7 +241,7 @@ Synonym misses (two VPNs, one PPN) therefore merge into a single fill.
 
 ### 2.4 Translation-Wait Buffer
 
-Requests whose translation has not yet arrived (ITLB miss → walk, §3.3) park here. Pinned by `txn_id`; the
+Requests whose translation has not yet arrived (ITLB miss → shared MMU walk, §3.3) park here. Pinned by `txn_id`; the
 set read is **not** held — the full lookup re-runs when the translation lands (§3.1, plan-set Q4 ruling:
 fresh reads make concurrent fills/evictions during the walk correct with no revalidation logic).
 
@@ -250,7 +261,7 @@ exactly one response — a request is never lost after accept.
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `asid[tid]` | ASIDWidth | Address space identifier for ITLB lookup |
+| `asid[tid]` — retired | — | No per-thread ASID state: the ASID is derived per request from the request's `satp` (Sv39 ASID, bits 59:44) (MMU §2.8; §3.3 model note). |
 
 ### 2.6 Global State
 
@@ -314,7 +325,7 @@ processRequest(req):
 
 ### 3.2 ITLB Lookup
 
-**Description:** Fully-associative lookup of virtual page number with ASID match, performed on **every**
+**Description:** Fully-associative lookup with size-masked VA match and ASID/VMID/global tags (MMU §3.1, ADR 0057 D6/D7/D13), performed on **every**
 access. Returns physical page number and permissions. The request and response are identified by the fetch
 request's `txn_id`. Responses may arrive out of order.
 
@@ -326,34 +337,47 @@ request's `txn_id`. Responses may arrive out of order.
 
 **Pseudo code:**
 ```
-itlb_lookup(txn_id, vaddr, tid):
+itlb_lookup(txn_id, vaddr, tid, context):
     vpage = vaddr[PageOffsetWidth +: VPN_WIDTH]
-    target_asid = asid[tid]
+    target_asid = context.satp.ASID    // bits 59:44; no per-thread ASID state (MMU §2.8)
+    target_vmid = context.hgatp.VMID   // bits 53:40 (MMU §2)
     for i in 0..ITLBSize-1:
         if entries[i].valid &&
-           entries[i].vpage == vpage &&
-           (entries[i].global || entries[i].asid == target_asid):
+           // Size-masked VA match (§2.2; MMU §3.1, D6): 4K: vpage == entries[i].vpage;
+           // 2M: vpage[26:9] == entries[i].vpage[26:9]; 1G: vpage[26:18] == entries[i].vpage[26:18]
+           size_masked(entries[i].size, entries[i].vpage, vpage) &&
+           (entries[i].global || entries[i].asid == target_asid) &&
+           // Single-stage entries carry vmid 0 and do not match on VMID;
+           // combined entries match only their own VMID (MMU §3.1, D7/D13).
+           // Single-hit invariant (D15): at most one entry matches.
+           (entries[i].vmid == 0 || entries[i].vmid == target_vmid):
             updateLRU(i)
             return {hit=True, txn_id=txn_id,
-                    paddr=entries[i].ppage << PageOffsetWidth | vaddr[0:PageOffsetWidth],
+                    // Offset bits for the entry's size spliced from the VA (MMU §3.1):
+                    // 4K: VA[11:0]; 2M: VA[20:0]; 1G: VA[29:0].
+                    paddr=(entries[i].ppage << PageOffsetWidth)
+                          | (vaddr & (page_bytes(entries[i].size) - 1)),
                     perm=entries[i].perm, fault=0}
-    return {hit=False, txn_id=txn_id}    // ITLB miss → page table walk (§3.3)
+    return {hit=False, txn_id=txn_id}    // ITLB miss → shared MMU walk (§3.3)
 ```
 
 ### 3.3 ITLB Miss — Page Table Walk
 
-**Description:** On an internal ITLB miss, the ITLB performs an Sv39 page table walk (it owns the walker).
-The I-cache is unaware of the PTW details; the response simply arrives late for the parked `txn_id`. If the walk
-succeeds, the ITLB fills an entry and responds with the translation; if it fails, it responds with a fault
-(mcause 12; 0x14–0x17 for two-stage guest faults).
+**Description:** On an ITLB miss there is no ITLB-internal walker: the miss goes to the shared in-core MMU
+(ADR 0057 D1/D3), which probes the shared L2 TLB, consults the walk cache, and grants a walker from the shared
+pool (MMU §3.3–§3.5). The I-cache is unaware of the walk details; the response simply arrives late for the
+parked `txn_id`. If the walk succeeds, the MMU fills the ITLB with the native-size entry (and the L2 per D18)
+and responds with the translation; if it fails, it responds with a fault
+(mcause 12; 0x14–0x17 for two-stage guest faults) with no fill and no entry (MMU §3.8, D12).
+The I-side wire form is unchanged: `txn_id`-keyed late/out-of-order responses (ADR 0057 D4).
 
 **Trigger:** ITLB lookup returns `hit=False` inside the ITLB.
 
-> **Model note — PTE read is a combinational callback (plan-set 2026-11-02, P2).** In `ITLBCL` the PTE read is
-> `cfg_mem_read(paddr)`, which returns the 8-byte word in the cycle the walk issues it; the walk engine's
-> `cfg_walk_latency` timer is the only modelled latency. An RTL ITLB needs a real memory port (request/response
-> handshake) and must stall the walk engine for the access latency. The callback is an injected immutable
-> configuration value, not state.
+> **Model note — PTE reads go through PL2 (ADR 0057 D10, MMU §1.5/§3.5).** The walker reads PTEs through
+> PL2, cacheable, sharing the PL2 MSHRs; it stalls at read issue when no MSHR is free and never drops. The
+> landed `ITLBCL`'s combinational `cfg_mem_read(paddr)` callback (plan-set 2026-11-02, P2) is superseded by
+> this discipline; retiring the callback is code follow-up (ADR 0057 §5), not a spec change here. The walker
+> FSM costs `WalkLevelLat = 2` cycles per level (MMU §4.2, carried from the landed `cfg_walk_latency`).
 >
 > **Model note — `itlb_req_tid` is ignored (P2).** The ASID comes from `itlb_req_satp` (Sv39 ASID, bits 59:44);
 > the ITLB keeps no per-thread ASID state, so the `tid` field is carried for interface symmetry only.
@@ -362,26 +386,35 @@ succeeds, the ITLB fills an entry and responds with the translation; if it fails
 > engine may each enqueue one response per cycle and each reserves a slot, so the usable depth is `size - 2`;
 > `size < 2` deadlocks. The construct asserts the precondition.
 
-**Pseudo code (ITLB behavior):**
+**Pseudo code (MMU walk behavior; the walk itself is MMU §3.5):**
 ```
 itlbMissWalk(txn_id, vaddr, tid, context):
-    // Issue page table walk request to memory (PTE reads via the walker's memory callback)
-    ptw_paddr = walkBaseAddr + (vaddr[PageOffsetWidth +: VPN_WIDTH] * PTE_SIZE)
-    issue memory request for PTE
+    // No ITLB-internal walker. The miss enters the shared MMU (MMU §3.3–§3.5):
+    // L2 TLB probe → walk-cache consult per level → walker-pool grant
+    // (4 walkers, duplicate-miss coalescing, work-conserving round-robin I/D,
+    //  MMU §2.5/§2.6/§3.6/§3.11, D3). PTE reads go through PL2 (MMU §1.5, D10).
+    // The VM context is latched at acceptance; the walk uses the latched
+    // context even if the CSR changes mid-walk (MMU §2.8/§3.11, D17).
 
-    // On memory response: parse PTE, fill ITLB entry
-    onPTWResponse(txn_id, pte_data):
-        pte = parsePTE(pte_data)
-        if pte.valid:
-            // Fill ITLB
-            replace_idx = lru_replace()
-            entries[replace_idx] = {vpage=..., ppage=..., asid=asid[tid],
-                                     perm=pte.perm, valid=True, global=pte.global}
-            // Respond to I-cache (ITLB hit shape)
-            send_itlb_resp(txn_id, paddr=..., perm=..., fault=0)
-        else:
-            // Page fault
-            send_itlb_resp(txn_id, fault=FAULT_PAGE_FAULT, fault_addr=vaddr)
+    // On walk completion the MMU fills the ITLB and answers under txn_id:
+    onWalkFill(txn_id, leaf):
+        // Overlap eviction first (MMU §3.10, D15): evict every valid entry
+        // with the same tag scope (same ASID + VMID, or either entry global
+        // with the other's ASID matching) whose range overlaps the new
+        // entry's range. The hit path pays nothing for this (MMU §3.1).
+        for i in 0..ITLBSize-1:
+            if entries[i].valid && same_scope(entries[i], leaf)
+               && ranges_overlap(entries[i], leaf):
+                entries[i].valid = 0
+        replace_idx = lru_replace()
+        entries[replace_idx] = {vpage=leaf.vpage, ppage=leaf.ppage, size=leaf.size,
+                                asid=leaf.asid, vmid=leaf.vmid,
+                                perm=leaf.perm, valid=True, global=leaf.global}
+        send_itlb_resp(txn_id, paddr=..., perm=leaf.perm, fault=0)
+
+    // On walk fault: fault response, no fill, no entry (MMU §3.8, D12).
+    onWalkFault(txn_id, fault):
+        send_itlb_resp(txn_id, fault=fault.code, fault_addr=vaddr)
 ```
 
 ### 3.4 Translation Parking and Re-Lookup
@@ -515,10 +548,15 @@ set index inside the page offset, so a VA alone still determines the set; only t
 translated `paddr`.
 
 **Who drives it (2026-10-31, plan-set Q12).** **Commit** drives `FLUSH_INVALIDATE_ALL` (type 0) on the
-`fence.i` squash path; the front end then refetches through the flushed cache. This is the first live driver of
-the port (ADR-0052 D10 deleted the earlier store-gated flush driver as over-specification; `fence.i` is the
-legitimate event). The by-VA types keep their contract for `icache.IVAU`-style maintenance (§5.6) and for the
+serialize-after family (fence.i / `sfence.vma` / CSR squashes, Q14); the front end then refetches through the
+flushed cache. This is the first live driver of the port (ADR-0052 D10 deleted the earlier store-gated flush
+driver as over-specification). The driver supplies `flush_req_fence_form` / `flush_req_fence_scope` from the
+retired fence instruction when the raise names one; a raise with no fence instruction (fence.i / CSR squash)
+carries form none — cache lines only, no `mmu_fence` (only the Q8 fence forms invalidate; fence.i is not a TLB
+fence). The by-VA types keep their contract for `icache.IVAU`-style maintenance (§5.6) and for the
 BTB flush wiring (#55) later. The block tests drive the port directly.
+
+**Retired: `itlb_invalidate` (Q16 pulse).** The landed `ITLBCL` all-entries `itlb_invalidate` pulse (Q16, 2026-11-01) is retired in favour of `mmu_fence` (MMU §1.8, ADR 0057 D8/D9; ADR 0057 §5 lists the retirement as follow-up). Its landed ordering — the invalidate applied first at the commit edge, so a same-cycle walk fill lands afterwards as a fresh entry (in-flight walks complete, fills land fresh) — contradicts drain-then-sweep and is NOT carried forward: under Q9 the fence waits for in-scope walks, then sweeps once, and fills landing during the drain are killed by the sweep (MMU §3.9 steps 2–4). The code landing replaces the pulse with drain-then-sweep; no spec text here restates the pulse's ordering as a rule.
 
 **Contract note:** flush-driven translations share the per-request ITLB port with fetch translations and are
 serialized against them; because the ITLB port is `txn_id`-keyed and the flush request carries none, the cache
@@ -556,10 +594,16 @@ processFlush(req):
     flushInProgress = 1
     flush_epoch = flush_epoch + 1        // stamps every MSHR allocated from here on
     case req.type:
-        0: // Invalidate all (no translation needed)
+        0: // Invalidate all cache lines; TLB effect is the named mmu_fence
             for set in 0..NumSets-1:
                 for way in 0..Assoc-1:
                     tag[set][way].valid = 0
+            if req.fence_form != none:
+                issue mmu_fence(req.fence_form, req.fence_scope)  // MMU §1.8/§3.9
+                // Drain-then-sweep (D9): the fence waits for in-scope walks,
+                // then sweeps all four structures once; fills landing during
+                // the drain are killed by the sweep. flush_ack waits for the
+                // fence completion (MMU §3.9 step 6).
         1: // Invalidate by VA: translate, index from VA, ptag match
             t = itlb_translate(req.vaddr, req.tid, req.context)   // walk if needed
             if t.fault: ack; return                                // nothing to invalidate
@@ -578,6 +622,8 @@ processFlush(req):
                         if tag[set][way].ptag == ptag && tag[set][way].valid:
                             tag[set][way].valid = 0
     flushInProgress = 0
+    // flush_ack: for type 0 with a fence form, held until the mmu_fence
+    // completes (drain-then-sweep, MMU §3.9 step 6); otherwise asserted here.
     flush_ack = 1
 ```
 
@@ -617,7 +663,7 @@ The ITLB translation is on every access's path.
 | Event | Latency | Notes |
 |-------|---------|-------|
 | ITLB hit | 1 cycle | Translation issued in C0, result + lookup in C1 |
-| ITLB miss (page table walk) | Variable (5–30+ cycles) | Request parks in TWB; other requests proceed |
+| ITLB miss (MMU walk — shared walker pool) | Variable (5–30+ cycles) | Request parks in TWB; other requests proceed |
 | ITLB fault | 1 cycle (or walk latency) | Fault response sent for the txn_id; no MSHR involved |
 
 ### 4.3 Memory Access Latency
@@ -693,7 +739,7 @@ I-Cache: icache_resp (window, txn_id, fault=0) → Fetch
 ```
 Fetch: icache_req (vaddr, txn_id) → I-Cache
     ↓ (C0: accept; translation request)
-ITLB: miss → Sv39 walk (5–30+ cycles)
+MMU: miss → shared L2 / walk-cache / walker-pool walk (5–30+ cycles)
     ↓ (request parks in TWB, pinned by txn_id; no state captured)
 ITLB: itlb_resp (paddr, perm) late
     ↓ (§3.4: dequeue TWB; full lookup re-runs — fresh set read + compare)
@@ -730,9 +776,13 @@ I-Cache: fill cache; txn_id=1 gets window(A), txn_id=2 gets window(B)
 ### 5.6 Flush Flow
 
 ```
-fence.i: Commit retires the fence → flush_req (type=0) → I-Cache
-    ↓ (invalidate all; flush_ack)
+fence.i: Commit retires the fence → flush_req (type=0, fence_form=none) → I-Cache
+    ↓ (invalidate all cache lines; no mmu_fence; flush_ack)
 Frontend squash refetches through the flushed cache
+
+sfence.vma / hfence.vvma / hfence.gvma: Commit retires the fence → flush_req (type=0, fence_form + scope) → I-Cache
+    ↓ (invalidate all cache lines; mmu_fence drain-then-sweep; flush_ack after fence completion)
+Frontend squash refetches through the flushed cache and the swept TLBs
 
 IC IVAU (type=1, vaddr=X): Commit → flush_req → I-Cache
     ↓ (translate X; invalidate ptag-matching ways in the VA-derived set)
@@ -812,7 +862,6 @@ Miss determination is post-translation, so no ITLB states are needed in the MSHR
 | `mshr[i].valid` | 0 (all MSHRs free) |
 | `twb[i].valid` | 0 (all TWB slots empty) |
 | `itlb.entries[i].valid` | 0 (all ITLB entries invalid) |
-| `asid[tid]` | 0 |
 | `flushInProgress` | 0 |
 
 ---
@@ -832,6 +881,7 @@ Miss determination is post-translation, so no ITLB states are needed in the MSHR
 | `TWBSize` | 4 | Translation-wait buffer slots |
 | `PageOffsetWidth` | 12 | Page offset bits (4KB pages) |
 | `ASIDWidth` | 16 | Address space identifier width |
+| `VMIDWidth` | 14 | Virtual-machine identifier width (RV64; 7 at RV32 — MMU §2, ADR 0057 D7) |
 | `AddrWidth` | 64 | Virtual/physical address width |
 | `PTAG_WIDTH` | `AddrWidth - IndexWidth - BlockOffsetWidth` | Physical tag width (derived) |
 | `FaultWidth` | 8–16 | Fault encoding width (mcause values) |
