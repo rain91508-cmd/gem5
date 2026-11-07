@@ -183,6 +183,8 @@ Entirely new — v1 has no FreeList/CAM library (v1 `violation_check` is a full 
 
 ## 8. Open Items
 
+Status: all entries CLOSED/RULED — tombstone register; no open item remains in this file.
+
 - ~~**[g-P6] the cflow-generation pacing question (the LRQ's `alloc_width`)**~~ — **RULED by ADR §16 (`g-1`/`g-P6`). TOMBSTONED.** The interim — `alloc_width = MaxFlowNum`, so no legal cycle can hard-raise on the exact-judgment `do_allocate(k)`, with the `≤ LoadPorts` phrasing recorded as the scalar-instance form — **is the ruling**: generation is paced at **1 cflow/cycle per pipeline** (Block §2.3's `FlowIssueRate = 1`, ratified), and the LRQ instance is declared **`alloc_width = MaxFlowNum`**. The "may shrink back if the architect paces to `≤ LoadPorts`" alternative is **closed**, and the ADR/LRQ/parent wording widens to `MaxFlowNum` (§1.1's pacing-pair bullet; §3.5; LRQ §1.1/§3.8; LoadUnit §3.1a #3). Same subject as Block §2.3 `[g-1]` — both sides now carry the ruling.
 
 - ~~**[g-1 / Block §2.3's `[GAP g-1]` — cross-ref]**~~ — **RULED by ADR §16 (`g-1`/`g-P6`). TOMBSTONED.** This library's half is `[g-P6]`'s (above); the Block-side half is `FlowIssueRate`'s row. §1.1 carries the ruling as the pacing pair, not the `[GAP g-1]` citation; this entry exists so the historical flag id is traceable and is not re-registered as open.
