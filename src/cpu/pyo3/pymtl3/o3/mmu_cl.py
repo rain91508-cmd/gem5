@@ -212,12 +212,21 @@ class _TLBEntry:
 
 @dataclass
 class _WalkState:
-    """The single serialized walker (plan Inc 1; the pool of 4 at Inc 3).
+    """One walker slot's FSM (§2.5/§6.1; the pool is ``NumWalkers`` slots,
+    Inc 3).  One walker serves ONE miss at a time — it is never
+    time-shared between two misses; coalescing attaches waiters, it does
+    not multiplex the walker.
 
     Phases (§6.1 subset): issue (``timer`` countdown), READ_PTE
     (``wait_resp``), CHECK_PTE, UPDATE_AD (``wait_ad``), FILL/FAULT
     (``done`` parks the terminal result until the response queue has room
     — no response is ever lost).
+
+    ``waiters`` (§3.6, D3): duplicate-miss coalescing — misses with the
+    same key (same page VA, latched context, fence generation) that
+    arrived while this walk was in flight.  Each waiter carries its own
+    request and is answered under its own key at the fan-out; a waiter
+    never occupies a walker slot.
     """
 
     active: bool = False
@@ -241,6 +250,8 @@ class _WalkState:
     leaf_pbmt: int = 0
     leaf_user: bool = False
     ad_retries: int = 0
+    waiters: tuple = ()  # coalesced _QueuedMiss entries (§3.6)
+    gen: int = 0  # fence generation at acceptance (§3.9; stamped Inc 5)
 
 
 @dataclass
@@ -460,11 +471,22 @@ class MMUCL(Component):
         s._state_l2_asid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
         s._state_l2_global = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
         s._state_l2_repl = [[0] * s._cfg_l2_sets][0]  # PLRU bits per set
-        s._state_walk = _make_walk_state()
-        s._state_missq = [None] * s._cfg_missq_size
-        s._state_missq_head = 0
-        s._state_missq_tail = 0
-        s._state_missq_count = 0
+        # Inc 3 (§2.5/§2.6/§3.11, D3): the walker pool (NumWalkers slots,
+        # build-time parameter default 4), the SPLIT I/D miss queues (the
+        # grant order needs per-side heads), and the work-conserving
+        # round-robin side pointer.
+        s._cfg_num_walkers = 4
+        s._state_walkers = [_make_walk_state() for _ in range(s._cfg_num_walkers)]
+        s._state_missq_d = [None] * s._cfg_missq_size
+        s._state_missq_d_head = 0
+        s._state_missq_d_tail = 0
+        s._state_missq_d_count = 0
+        s._state_missq_i = [None] * s._cfg_missq_size
+        s._state_missq_i_head = 0
+        s._state_missq_i_tail = 0
+        s._state_missq_i_count = 0
+        s._state_rr_side = 0  # 0 = D side's turn next, 1 = I side's
+        s._state_rr_side_next = 0
         s._state_d_resp = [None] * s._cfg_resp_queue_size
         s._state_d_resp_head = 0
         s._state_d_resp_tail = 0
@@ -475,28 +497,35 @@ class MMUCL(Component):
         s._state_i_resp_count = 0
 
         # ------------------------------------------------------------------
-        # Pending buffers (Layer 1 -> consumer; cleared same cycle, R5)
+        # Pending buffers (Layer 1 -> consumer; cleared same cycle, R5).
+        # The PL2 response buffers are FIFOs of depth NumWalkers (Inc 3):
+        # with the pool, several walkers' reads may complete in one cycle,
+        # and a single-slot buffer would silently OVERWRITE the earlier
+        # response — its walker would wait forever (the traced T01 hang).
+        # The consumer (up_pl2_collect) drains the whole FIFO per cycle.
         # ------------------------------------------------------------------
         s._pending_dreq = None
         s._pending_ireq = None
         s._pending_invalidate = False
-        s._pending_pl2_resp = None
-        s._pending_ad_resp = None
+        s._pending_pl2_resps = []
+        s._pending_ad_resps = []
 
         # ------------------------------------------------------------------
-        # Next-state ops.  Response and touch slots are SPLIT per producer
-        # (request path / walk path) so a same-cycle hit + walk completion
-        # co-exists (the landed ITLB's two-slot reservation pattern).
+        # Next-state ops.  Response/fill/touch slots are LISTS from Inc 3:
+        # multiple walkers may complete in one cycle, and the request path
+        # may refill an L1 while a walker completes (the landed ITLB's
+        # two-slot reservation pattern, generalized to the pool).
         # ------------------------------------------------------------------
         s._next_d_resp_req = None
-        s._next_d_resp_walk = None
+        s._next_d_resp_walk = []  # list: one per completing walker
         s._next_i_resp_req = None
-        s._next_i_resp_walk = None
-        s._next_missq_push = None
-        s._next_missq_pop = False
-        s._next_walk = _make_walk_state()
-        s._next_dtlb_fill = None
-        s._next_itlb_fill = None
+        s._next_i_resp_walk = []
+        s._next_missq_pushes = []  # list of _QueuedMiss (D first, then I)
+        s._next_missq_pops = []  # list of is_i bools
+        s._next_walkers = None  # None = keep; else the full next list
+        s._next_walker_attachments = []  # (walker_idx, _QueuedMiss)
+        s._next_dtlb_fill = []  # list of (victim, entry)
+        s._next_itlb_fill = []
         # Request-path L2-refill fills (§3.3 step 3) — separate slots: the
         # request path runs BEFORE up_walk (which owns the walk-fill slots
         # above and clears them at entry), so a same-cycle L2 refill must
@@ -504,17 +533,17 @@ class MMUCL(Component):
         s._next_dtlb_fill_req = None
         s._next_itlb_fill_req = None
         s._next_dtlb_touch_req = -1
-        s._next_dtlb_touch_walk = -1
+        s._next_dtlb_touch_walk = []  # list: one per completing walker
         s._next_itlb_touch_req = -1
-        s._next_itlb_touch_walk = -1
+        s._next_itlb_touch_walk = []
         s._next_d_resp_pop = False
         s._next_i_resp_pop = False
         # Inc 2 next-state ops: L2 fill (row dict) + MMUTC fill/touch.
-        s._next_l2_fill = None
-        s._next_l2_evict = ()  # tuple of (set, way) overlap kills
-        s._next_l2_touch = None  # (set, way)
-        s._next_mmutc_fill = None  # (idx, entry)
-        s._next_mmutc_touch = -1
+        s._next_l2_fill = []  # list of row dicts
+        s._next_l2_evict = []  # list of (set, way) overlap kills
+        s._next_l2_touches = []  # list of (set, way)
+        s._next_mmutc_fills = []  # list of (idx, entry)
+        s._next_mmutc_touches = []  # list of idx
 
         # ==================================================================
         # Layer 1: callee methods
@@ -558,14 +587,23 @@ class MMUCL(Component):
         )
 
         def _pl2_resp_method(resp):
-            s._pending_pl2_resp = resp
+            # FIFO: multiple walkers' responses may land in one cycle; the
+            # buffer must hold them all until up_pl2_collect drains it.
+            assert len(s._pending_pl2_resps) < s._cfg_num_walkers, (
+                "MMUCL: mmu_pl2_resp FIFO overflow (more completions than "
+                "walkers in one cycle — the producer violates the wire"
+            )
+            s._pending_pl2_resps.append(resp)
 
         s.mmu_pl2_resp = CalleeIfcCL(  # cl_check: allow=R20
             method=_pl2_resp_method, rdy=lambda: True
         )
 
         def _ad_resp_method(resp):
-            s._pending_ad_resp = resp
+            assert len(s._pending_ad_resps) < s._cfg_num_walkers, (
+                "MMUCL: mmu_pl2_ad_resp FIFO overflow"
+            )
+            s._pending_ad_resps.append(resp)
 
         s.mmu_pl2_ad_resp = CalleeIfcCL(  # cl_check: allow=R20
             method=_ad_resp_method, rdy=lambda: True
@@ -818,6 +856,25 @@ class MMUCL(Component):
         s._target_asid = _target_asid
         s._l1_lookup = _l1_lookup
 
+        def _miss_key(vaddr, satp):
+            """§3.6 step 1 coalescing key: the miss VA reduced to the page
+            the miss is for, plus the latched context's ASID and root
+            (the regime is Sv39 single-stage at Inc 3; the stage term and
+            the fence generation join at Inc 5/7)."""
+            page = (vaddr & ((1 << 64) - 1)) >> s._cfg_page_offset_width
+            return (page, _target_asid(satp), satp & 0xFFFFFFFFFFF)
+
+        # (Walker staging moved into up_walk: the request path only APPENDS
+        # to _next_walker_attachments — @update_once blocks never write
+        # _state_*, the @update_ff commit applies staged ops.)
+
+        def _stage_walker(idx, nxt):
+            """Stage a walker slot's next state (slot granularity; the list
+            is committed whole by @update_ff)."""
+            if s._next_walkers is None:
+                s._next_walkers = list(s._state_walkers)
+            s._next_walkers[idx] = nxt
+
         # ==================================================================
         # Layer 2: request processing (§3.1 lookup / §3.2 identity)
         # ==================================================================
@@ -826,7 +883,8 @@ class MMUCL(Component):
         def up_process_requests():
             s._next_d_resp_req = None
             s._next_i_resp_req = None
-            s._next_missq_push = None
+            s._next_missq_pushes = []
+            s._next_walker_attachments = []
             s._next_dtlb_touch_req = -1
             s._next_itlb_touch_req = -1
             s._next_dtlb_fill_req = None
@@ -908,7 +966,7 @@ class MMUCL(Component):
                                 )
                                 s._next_dtlb_fill_req = (dvictim, e2)
                                 s._next_dtlb_touch_req = dvictim
-                                s._next_l2_touch = (si, way)
+                                s._next_l2_touches.append((si, way))
                                 s._next_d_resp_req = _make_translate_result(
                                     tag=req.tag,
                                     paddr=_l1_hit_paddr(e2, req.vaddr),
@@ -918,13 +976,20 @@ class MMUCL(Component):
                                     tlb_hint=req.tlb_hint,
                                 )
                             s._pending_dreq = None
-                        elif s._state_missq_count < s._cfg_missq_size:
+                        else:
                             # §2.6: miss → miss queue; a full queue holds the
-                            # request in place (never dropped).
-                            s._next_missq_push = _QueuedMiss(
-                                is_i=False, dreq=req, ireq=None
-                            )
-                            s._pending_dreq = None
+                            # request in place (never dropped).  Coalescing
+                            # (§3.6) is evaluated at the GRANT point in
+                            # up_walk — the miss is served from the queue
+                            # head, and a same-key in-flight walk there
+                            # absorbs it as a waiter (the accept-point form
+                            # raced the _next_* commit edge; grant-point is
+                            # the standard hardware shape).
+                            if s._state_missq_d_count < s._cfg_missq_size:
+                                s._next_missq_pushes.append(
+                                    _QueuedMiss(is_i=False, dreq=req, ireq=None)
+                                )
+                                s._pending_dreq = None
 
             # ---------------- I side (§1.3) ----------------
             ireq = s._pending_ireq
@@ -972,7 +1037,7 @@ class MMUCL(Component):
                                 )
                                 s._next_itlb_fill_req = (ivictim, e2)
                                 s._next_itlb_touch_req = ivictim
-                                s._next_l2_touch = (si, way)
+                                s._next_l2_touches.append((si, way))
                                 s._next_i_resp_req = _make_itlb_resp(
                                     itlb_resp_valid=True,
                                     itlb_resp_txn_id=ireq.itlb_req_txn_id,
@@ -984,133 +1049,225 @@ class MMUCL(Component):
                                     itlb_resp_fault_addr=0,
                                 )
                             s._pending_ireq = None
-                        elif s._state_missq_count < s._cfg_missq_size:
-                            s._next_missq_push = _QueuedMiss(
-                                is_i=True, dreq=None, ireq=ireq
-                            )
-                            s._pending_ireq = None
+                        else:
+                            # §2.6 (I-side form); coalescing at the grant
+                            # point (see the D-side note above).
+                            if s._state_missq_i_count < s._cfg_missq_size:
+                                s._next_missq_pushes.append(
+                                    _QueuedMiss(is_i=True, dreq=None, ireq=ireq)
+                                )
+                                s._pending_ireq = None
 
         # ==================================================================
-        # Layer 3: walk engine issue (§3.5 steps 1-2)
+        # Layer 3: walker-pool issue + advance (§3.5 steps 1-2, §3.11, D3)
         # ==================================================================
 
         @update_once
         def up_walk():
-            st = s._state_walk
-            nxt = _make_walk_state(
-                active=st.active,
-                wait_resp=st.wait_resp,
-                wait_ad=st.wait_ad,
-                done=st.done,
-                result=st.result,
-                iresult=st.iresult,
-                req=st.req,
-                ireq=st.ireq,
-                level=st.level,
-                ptbase=st.ptbase,
-                timer=st.timer,
-                leaf_pte_paddr=st.leaf_pte_paddr,
-                leaf_pte=st.leaf_pte,
-                leaf_new_pte=st.leaf_new_pte,
-                leaf_paddr=st.leaf_paddr,
-                leaf_perm=st.leaf_perm,
-                leaf_global=st.leaf_global,
-                leaf_size=st.leaf_size,
-                leaf_pbmt=st.leaf_pbmt,
-                leaf_user=st.leaf_user,
-                ad_retries=st.ad_retries,
-            )
-            s._next_walk = nxt
-            s._next_dtlb_fill = None
-            s._next_itlb_fill = None
-            s._next_dtlb_touch_walk = -1
-            s._next_itlb_touch_walk = -1
-            s._next_missq_pop = False
-            s._next_d_resp_walk = None
-            s._next_i_resp_walk = None
-            s._next_l2_fill = None
-            s._next_l2_evict = ()
-            s._next_l2_touch = None
-            s._next_mmutc_fill = None
-            s._next_mmutc_touch = -1
+            # Pool next-state: each slot replaced whole (single-writer rule
+            # kept at slot granularity; @update_ff commits the list).
+            pool = list(s._state_walkers)
+            # Per-walker slot ops (lists: several walkers may complete in
+            # one cycle; the commit applies them in walker order).
+            s._next_d_resp_walk = []
+            s._next_i_resp_walk = []
+            s._next_dtlb_fill = []
+            s._next_itlb_fill = []
+            s._next_dtlb_touch_walk = []
+            s._next_itlb_touch_walk = []
+            s._next_missq_pops = []
+            s._next_l2_fill = []
+            s._next_l2_evict = []
+            s._next_l2_touches = []
+            s._next_mmutc_fills = []
+            s._next_mmutc_touches = []
 
-            # Phase 1: emit parked terminal results once the queue has room.
-            if nxt.done:
-                if nxt.result is not None and _resp_room_d():
-                    s._next_d_resp_walk = nxt.result
-                    nxt.done = False
-                    nxt.result = None
-                elif nxt.iresult is not None and _resp_room_i():
-                    s._next_i_resp_walk = nxt.iresult
-                    nxt.done = False
-                    nxt.iresult = None
+            # Phase 1+2 per slot: emit parked results, advance active walks.
+            for wi in range(s._cfg_num_walkers):
+                w = pool[wi]
+                nxt = _copy_walk(w)
 
-            # Phase 2: advance the active walk.
-            if nxt.active:
-                if nxt.wait_resp or nxt.wait_ad:
-                    pass  # responses land via up_pl2_collect (later this cycle)
-                elif nxt.timer > 1:
-                    nxt.timer -= 1
-                else:
-                    # Issue this level's PTE read (§3.5 step 2).  Stall at
-                    # issue when no MSHR is free — never drop (§1.5/D10).
-                    if nxt.ireq is not None:
-                        vaddr = nxt.ireq.itlb_req_vaddr & ((1 << 64) - 1)
+                if nxt.done:
+                    if nxt.result is not None and _resp_room_d():
+                        s._next_d_resp_walk.append(nxt.result)
+                        nxt.done = False
+                        nxt.result = None
+                    elif nxt.iresult is not None and _resp_room_i():
+                        s._next_i_resp_walk.append(nxt.iresult)
+                        nxt.done = False
+                        nxt.iresult = None
+
+                if nxt.active:
+                    if nxt.wait_resp or nxt.wait_ad:
+                        pass  # responses land via up_pl2_collect (same cycle)
+                    elif nxt.timer > 1:
+                        nxt.timer -= 1
+                        pool[wi] = nxt
                     else:
-                        vaddr = nxt.req.vaddr & ((1 << 64) - 1)
-                    # §3.4 step 1: consult the MMUTC BEFORE the table read.
-                    # A hit supplies the next table's PPN: this level's read
-                    # is SKIPPED and the walk descends with the cached
-                    # pointer (Inc 7 adds VS/G stages; S-stage is Inc 2's).
-                    idx = (vaddr >> (12 + nxt.level * 9)) & 0x1FF
-                    prefix = vaddr >> (12 + nxt.level * 9)
-                    asid = _target_asid(
-                        nxt.req.satp if nxt.ireq is None else nxt.ireq.itlb_req_satp
-                    )
-                    mmi = _mmutc_lookup(0, nxt.level, prefix, asid)
-                    if mmi >= 0:
-                        nxt.ptbase = s._state_mmutc[mmi].next_ppn << 12
-                        nxt.level -= 1
-                        nxt.timer = s._cfg_walk_level_latency
-                        s._next_mmutc_touch = mmi
-                        s._next_walk = nxt
-                        if nxt.level < 0:
-                            # Cannot happen for Sv39 (level 0 prefix is the
-                            # leaf's own index): guarded for safety.
-                            pass
-                        return
-                    pte_paddr = nxt.ptbase + idx * 8
-                    if s.mmu_pl2_req.rdy():
-                        s.mmu_pl2_req(MMUPL2Req(paddr=pte_paddr, size=8, id=0))
-                        nxt.wait_resp = True
-                        nxt.leaf_pte_paddr = pte_paddr
-                    # else: stalled this cycle; retried next cycle.
+                        # Issue this level's PTE read (§3.5 step 2), after
+                        # the MMUTC consult (§3.4 step 1).  id = walker
+                        # index (§1.5/§1.6: matched to the walker slot).
+                        if nxt.ireq is not None:
+                            vaddr = nxt.ireq.itlb_req_vaddr & ((1 << 64) - 1)
+                        else:
+                            vaddr = nxt.req.vaddr & ((1 << 64) - 1)
+                        idx = (vaddr >> (12 + nxt.level * 9)) & 0x1FF
+                        prefix = vaddr >> (12 + nxt.level * 9)
+                        asid = _target_asid(
+                            nxt.req.satp if nxt.ireq is None else nxt.ireq.itlb_req_satp
+                        )
+                        mmi = _mmutc_lookup(0, nxt.level, prefix, asid)
+                        if mmi >= 0:
+                            nxt.ptbase = s._state_mmutc[mmi].next_ppn << 12
+                            nxt.level -= 1
+                            nxt.timer = s._cfg_walk_level_latency
+                            s._next_mmutc_touches.append(mmi)
+                            pool[wi] = nxt
+                            continue
+                        pte_paddr = nxt.ptbase + idx * 8
+                        if s.mmu_pl2_req.rdy():
+                            s.mmu_pl2_req(MMUPL2Req(paddr=pte_paddr, size=8, id=wi))
+                            nxt.wait_resp = True
+                            nxt.leaf_pte_paddr = pte_paddr
+                        # else: stalled at issue this cycle (no MSHR free);
+                        # retried next cycle — never dropped (§1.5/D10).
+                        pool[wi] = nxt
 
-            # Phase 3: start the next queued miss if the walker is free.
-            if (not nxt.active) and (not nxt.done) and s._state_missq_count > 0:
-                q0 = s._state_missq[s._state_missq_head]
-                if q0.is_i:
-                    satp = q0.ireq.itlb_req_satp & ((1 << 64) - 1)
-                    nxt.ireq = q0.ireq
-                    nxt.req = None
+            # Phase 3: grant free walkers from the miss queues,
+            # work-conserving round-robin (§3.11 step 2, D3): the rr side's
+            # head first; an idle side's turn is skipped (its grant goes to
+            # the other side immediately); within a side, oldest first.
+            # The pops are staged, so this loop tracks how many entries it
+            # has ALREADY granted per side this cycle (a walker granted
+            # earlier in this same loop must not re-read the same head).
+            rr = s._state_rr_side
+            granted_d = 0
+            granted_i = 0
+            for wi in range(s._cfg_num_walkers):
+                w = pool[wi]
+                if w.active or w.done:
+                    continue
+                grant = None
+                grant_is_i = None
+                # Two attempts: rr side, then the other side (skip idle).
+                for attempt in range(2):
+                    side = (rr + attempt) % 2
+                    if side == 0 and s._state_missq_d_count - granted_d > 0:
+                        # §3.6 step 1 at the grant point: while the head
+                        # coalesces onto an in-flight walk of the SAME
+                        # side, absorb it as a waiter (no walker slot, no
+                        # second walk) and advance the queue head.  The
+                        # fence-generation term joins at Inc 5.
+                        merged = True
+                        while merged:
+                            merged = False
+                            if s._state_missq_d_count - granted_d <= 0:
+                                break
+                            head = s._state_missq_d[
+                                (s._state_missq_d_head + granted_d) % s._cfg_missq_size
+                            ]
+                            if head is None or head.dreq is None:
+                                break
+                            key = _miss_key(head.dreq.vaddr, head.dreq.satp)
+                            for wj, wr in enumerate(pool):
+                                if (
+                                    wr.active
+                                    and wr.req is not None
+                                    and _miss_key(wr.req.vaddr, wr.req.satp) == key
+                                ):
+                                    nw = _copy_walk(wr)
+                                    nw.waiters = nw.waiters + (head,)
+                                    pool[wj] = nw
+                                    granted_d += 1  # head consumed, no grant
+                                    merged = True
+                                    break
+                        if s._state_missq_d_count - granted_d > 0:
+                            grant = s._state_missq_d[
+                                (s._state_missq_d_head + granted_d) % s._cfg_missq_size
+                            ]
+                            grant_is_i = False
+                            granted_d += 1
+                            break  # one grant per free walker per cycle
+                        else:
+                            continue
+                    elif side == 1 and s._state_missq_i_count - granted_i > 0:
+                        # I-side form of the same grant-point coalescing.
+                        merged = True
+                        while merged:
+                            merged = False
+                            if s._state_missq_i_count - granted_i <= 0:
+                                break
+                            head = s._state_missq_i[
+                                (s._state_missq_i_head + granted_i) % s._cfg_missq_size
+                            ]
+                            if head is None or head.ireq is None:
+                                break
+                            key = _miss_key(
+                                head.ireq.itlb_req_vaddr, head.ireq.itlb_req_satp
+                            )
+                            for wj, wr in enumerate(pool):
+                                if (
+                                    wr.active
+                                    and wr.ireq is not None
+                                    and _miss_key(
+                                        wr.ireq.itlb_req_vaddr,
+                                        wr.ireq.itlb_req_satp,
+                                    )
+                                    == key
+                                ):
+                                    nw = _copy_walk(wr)
+                                    nw.waiters = nw.waiters + (head,)
+                                    pool[wj] = nw
+                                    granted_i += 1  # head consumed, no grant
+                                    merged = True
+                                    break
+                        if s._state_missq_i_count - granted_i > 0:
+                            grant = s._state_missq_i[
+                                (s._state_missq_i_head + granted_i) % s._cfg_missq_size
+                            ]
+                            grant_is_i = True
+                            granted_i += 1
+                            break  # one grant per free walker per cycle
+                        else:
+                            continue
+                    else:
+                        continue
+                if grant is None:
+                    continue
+                if grant_is_i:
+                    satp = grant.ireq.itlb_req_satp & ((1 << 64) - 1)
+                    nw = _copy_walk(w)
+                    nw.ireq = grant.ireq
+                    nw.req = None
                 else:
-                    satp = q0.dreq.satp & ((1 << 64) - 1)
-                    nxt.req = q0.dreq
-                    nxt.ireq = None
-                nxt.active = True
-                nxt.wait_resp = False
-                nxt.wait_ad = False
-                nxt.done = False
-                nxt.result = None
-                nxt.iresult = None
-                nxt.level = 2
-                nxt.ptbase = (satp & 0xFFFFFFFFFFF) << 12
-                nxt.timer = s._cfg_walk_level_latency
-                nxt.ad_retries = 0
-                s._next_missq_pop = True
+                    satp = grant.dreq.satp & ((1 << 64) - 1)
+                    nw = _copy_walk(w)
+                    nw.req = grant.dreq
+                    nw.ireq = None
+                nw.active = True
+                nw.wait_resp = False
+                nw.wait_ad = False
+                nw.done = False
+                nw.result = None
+                nw.iresult = None
+                nw.level = 2
+                nw.ptbase = (satp & 0xFFFFFFFFFFF) << 12
+                nw.timer = s._cfg_walk_level_latency
+                nw.ad_retries = 0
+                nw.waiters = ()
+                pool[wi] = nw
+                rr = 1 - grant_is_i  # the granted side's turn is spent
 
-            s._next_walk = nxt
+            for _ in range(granted_d):
+                s._next_missq_pops.append(False)
+            for _ in range(granted_i):
+                s._next_missq_pops.append(True)
+            s._state_rr_side_next = rr
+            s._next_walkers = pool
 
+        # ==================================================================
+        # Layer 3b: PL2/AD response collection + PTE check + fill
+        # (§3.5 steps 3-5, §3.7, §3.8)
         # ==================================================================
         # Layer 3b: PL2/AD response collection + PTE check + fill
         # (§3.5 steps 3-5, §3.7, §3.8)
@@ -1121,11 +1278,13 @@ class MMUCL(Component):
                 return nxt.ireq.itlb_req_vaddr & ((1 << 64) - 1)
             return nxt.req.vaddr & ((1 << 64) - 1)
 
-        def _finish_walk(nxt):
-            """§3.5 step 5: fill the requesting side's L1 with the NATIVE
-            size, fill the shared L2 per §3.3 (4K/2M directly; a 1G leaf
-            as ONLY the containing 2M unit, D18), and answer under the
-            waiter's own key with l1_hit=False."""
+        def _finish_walk_into(widx, nxt):
+            """§3.5 step 5 for walker slot widx: fill the requesting side's
+            L1 with the NATIVE size, fill the shared L2 per §3.3 (4K/2M
+            directly; a 1G leaf as ONLY the containing 2M unit, D18), fan
+            out to the walker's coalesced waiters under THEIR OWN keys
+            (§3.6 step 2), and answer the walker's own request with
+            l1_hit=False (§1.2)."""
             vaddr = _walk_req_vaddr(nxt)
             is_dside = nxt.req is not None
             asid = _target_asid(
@@ -1146,16 +1305,16 @@ class MMUCL(Component):
                 victim = _lru_victim(
                     s._state_dtlb, s._state_dtlb_recency, s._cfg_dtlb_size, -1
                 )
-                s._next_dtlb_fill = (victim, entry)
-                s._next_dtlb_touch_walk = victim
-                s._next_d_resp_walk = _make_translate_result(
+                s._next_dtlb_fill.append((victim, entry))
+                s._next_dtlb_touch_walk.append(victim)
+                s._next_d_resp_walk.append(_make_translate_result(
                     tag=nxt.req.tag,
                     paddr=nxt.leaf_paddr,
                     memory_type=_classify(nxt.leaf_pbmt),
                     l1_hit=False,
                     epoch=nxt.req.epoch,
                     tlb_hint=nxt.req.tlb_hint,
-                )
+                ))
             else:
                 entry = _make_entry(
                     valid=True,
@@ -1171,16 +1330,39 @@ class MMUCL(Component):
                 victim = _lru_victim(
                     s._state_itlb, s._state_itlb_recency, s._cfg_itlb_size, -1
                 )
-                s._next_itlb_fill = (victim, entry)
-                s._next_itlb_touch_walk = victim
-                s._next_i_resp_walk = _make_itlb_resp(
+                s._next_itlb_fill.append((victim, entry))
+                s._next_itlb_touch_walk.append(victim)
+                s._next_i_resp_walk.append(_make_itlb_resp(
                     itlb_resp_valid=True,
                     itlb_resp_txn_id=nxt.ireq.itlb_req_txn_id,
                     itlb_resp_paddr=nxt.leaf_paddr,
                     itlb_resp_perm=nxt.leaf_perm,
                     itlb_resp_fault=ITLB_FAULT_NONE,
                     itlb_resp_fault_addr=0,
-                )
+                ))
+            # Coalesced-waiter fan-out (§3.6 step 2): every waiter is
+            # answered under ITS OWN key — its own echoed epoch/tlb_hint
+            # (D-side) or txn_id (I-side).  A faulting walk answers its
+            # waiters with the fault (handled in _finish_walk_fault_into).
+            for att in nxt.waiters:
+                if att.is_i:
+                    s._next_i_resp_walk.append(_make_itlb_resp(
+                        itlb_resp_valid=True,
+                        itlb_resp_txn_id=att.ireq.itlb_req_txn_id,
+                        itlb_resp_paddr=nxt.leaf_paddr,
+                        itlb_resp_perm=nxt.leaf_perm,
+                        itlb_resp_fault=ITLB_FAULT_NONE,
+                        itlb_resp_fault_addr=0,
+                    ))
+                else:
+                    s._next_d_resp_walk.append(_make_translate_result(
+                        tag=att.dreq.tag,
+                        paddr=nxt.leaf_paddr,
+                        memory_type=_classify(nxt.leaf_pbmt),
+                        l1_hit=False,
+                        epoch=att.dreq.epoch,
+                        tlb_hint=att.dreq.tlb_hint,
+                    ))
             # ---- Shared L2 fill (§3.3 step 4 / §3.10 step 1 / D18) ----
             if nxt.leaf_size == _PAGE_1G:
                 # A 1G leaf NEVER enters the L2: the L2 fills with the
@@ -1198,10 +1380,11 @@ class MMUCL(Component):
             si, way, evict = _l2_plan_fill(vaddr, l2_size, asid)
             if os.environ.get("PYO3_MMU_SPY"):
                 print(
-                    "  FILL set=%d way=%d base=%#x size=%d ppn=%#x vaddr=%#x leaf_size=%d"
-                    % (si, way, l2_base, l2_size, l2_ppn, vaddr, nxt.leaf_size)
+                    "  FILL w%d set=%d way=%d base=%#x size=%d ppn=%#x vaddr=%#x leaf_size=%d waiters=%d"
+                    % (widx, si, way, l2_base, l2_size, l2_ppn, vaddr,
+                       nxt.leaf_size, len(nxt.waiters))
                 )
-            s._next_l2_fill = dict(
+            s._next_l2_fill.append(dict(
                 set=si,
                 way=way,
                 base=l2_base,
@@ -1212,28 +1395,32 @@ class MMUCL(Component):
                 pbmt=nxt.leaf_pbmt,
                 asid=asid,
                 global_=nxt.leaf_global,
-            )
-            s._next_l2_evict = tuple(evict)
-            s._next_l2_touch = (si, way)
+            ))
+            s._next_l2_evict.extend(evict)
+            s._next_l2_touches.append((si, way))
             nxt.active = False
             nxt.wait_resp = False
             nxt.wait_ad = False
-            s._next_walk = nxt
-            nxt.wait_resp = False
-            nxt.wait_ad = False
-            s._next_walk = nxt
+            _stage_walker(widx, nxt)
 
-        def _finish_walk_fault(nxt, code):
-            """§3.8: fault as a response under the waiter's own key; no
-            fill anywhere, the faulting pointer is never cached."""
+        def _finish_walk_fault_into(widx, nxt, code):
+            """§3.8 for walker slot widx: fault as a response under the
+            waiter's own key — the walker's own request AND every coalesced
+            waiter (§3.6 step 4: no waiter left unanswered).  No fill
+            anywhere, the faulting pointer is never cached."""
             if nxt.req is not None:
-                s._next_d_resp_walk = _d_fault(nxt.req, code)
+                s._next_d_resp_walk.append(_d_fault(nxt.req, code))
             else:
-                s._next_i_resp_walk = _i_fault(nxt.ireq)
+                s._next_i_resp_walk.append(_i_fault(nxt.ireq))
+            for att in nxt.waiters:
+                if att.is_i:
+                    s._next_i_resp_walk.append(_i_fault(att.ireq))
+                else:
+                    s._next_d_resp_walk.append(_d_fault(att.dreq, code))
             nxt.active = False
             nxt.wait_resp = False
             nxt.wait_ad = False
-            s._next_walk = nxt
+            _stage_walker(widx, nxt)
 
         def _parse_leaf_with_req(nxt, pte):
             """Re-derive the request context from the LATCHED request (§2.8)
@@ -1262,158 +1449,171 @@ class MMUCL(Component):
 
         @update_once
         def up_pl2_collect():
-            resp = s._pending_pl2_resp
-            ad_resp = s._pending_ad_resp
-            st = s._state_walk
+            pool = s._state_walkers
+            # Per-walker completion lists are staged here (up_walk cleared
+            # them earlier this cycle; this block appends).  Drain the WHOLE
+            # response FIFOs: with the pool, several walkers complete per
+            # cycle and a single-response pass would strand the others.
 
-            # ---- A/D compare-and-set completion (§3.7 steps 2-4) ----
-            if ad_resp is not None and st.active and st.wait_ad:
-                s._pending_ad_resp = None
-                nxt = _copy_walk(st)
-                if ad_resp.success:
-                    # Re-parse the UPDATED PTE (the CAS wrote the required
-                    # bits); the leaf result is now final (need_ad clears).
-                    kind, a, b = _parse_leaf_with_req(nxt, nxt.leaf_new_pte)
-                    if kind != _WALK_LEAF:  # pragma: no cover (invariant)
-                        raise AssertionError("MMUCL: leaf re-parse after CAS failed")
+            # ---- A/D compare-and-set completions (§3.7 steps 2-4) ----
+            while s._pending_ad_resps:
+                ad_resp = s._pending_ad_resps.pop(0)
+                widx = ad_resp.id & (s._cfg_num_walkers - 1)
+                st = pool[widx]
+                if st.active and st.wait_ad:
+                    nxt = _copy_walk(st)
+                    if ad_resp.success:
+                        # Re-parse the UPDATED PTE (the CAS wrote the required
+                        # bits); the leaf result is now final (need_ad clears).
+                        kind, a, b = _parse_leaf_with_req(nxt, nxt.leaf_new_pte)
+                        if kind != _WALK_LEAF:  # pragma: no cover (invariant)
+                            raise AssertionError(
+                                "MMUCL: leaf re-parse after CAS failed"
+                            )
+                        paddr, (perm, global_, size, pbmt, need_ad, user) = a, b
+                        if need_ad:  # pragma: no cover (invariant)
+                            raise AssertionError("MMUCL: A/D still clear after CAS")
+                        nxt.leaf_paddr = paddr
+                        nxt.leaf_perm = perm
+                        nxt.leaf_global = global_
+                        nxt.leaf_size = size
+                        nxt.leaf_pbmt = pbmt
+                        nxt.leaf_user = user
+                        _finish_walk_into(widx, nxt)
+                    else:
+                        # CAS mismatch (§3.7 step 4): re-read the leaf and
+                        # re-check (Svadu step-7 discipline).  Bounded: a
+                        # persistent mismatch degrades to a fault instead of
+                        # a model livelock.
+                        nxt.ad_retries += 1
+                        if nxt.ad_retries > 4:
+                            _finish_walk_fault_into(
+                                widx, nxt, 13 if nxt.req is not None else 12
+                            )
+                        else:
+                            # Re-issue the leaf read.  The stub frees the
+                            # read's MSHR when it serves, so issue succeeds
+                            # here; the MSHR-exhaustion surface (T13, Inc 6)
+                            # reworks this path onto stall-at-issue.
+                            if s.mmu_pl2_req.rdy():
+                                s.mmu_pl2_req(
+                                    MMUPL2Req(paddr=nxt.leaf_pte_paddr, size=8, id=widx)
+                                )
+                                nxt.wait_resp = True
+                                nxt.wait_ad = False
+                            # else: keep wait_ad; retried next cycle.
+                    _stage_walker(widx, nxt)
+
+            # ---- PTE read responses (§3.5 steps 3-4), id = walker slot ----
+            while s._pending_pl2_resps:
+                resp = s._pending_pl2_resps.pop(0)
+                widx = resp.id & (s._cfg_num_walkers - 1)
+                st = pool[widx]
+                if st.active and st.wait_resp:
+                    nxt = _copy_walk(st)
+                    if resp.fault != 0:
+                        # §3.8 step 4: a PTE read that faults at the PL2 leg
+                        # is a walker fault (access fault on the table).
+                        _finish_walk_fault_into(
+                            widx, nxt, 13 if nxt.req is not None else 12
+                        )
+                        continue
+                    pte = resp.data & ((1 << 64) - 1)
+                    # Parse at the CURRENT level (leaf or table).
+                    is_dside = nxt.req is not None
+                    if is_dside:
+                        cmd = nxt.req.cmd
+                        sum_ = nxt.req.sum
+                        mxr = nxt.req.mxr
+                        cur_priv = _d_eff_priv(nxt.req)
+                    else:
+                        cmd = CMD_LD
+                        sum_ = False
+                        mxr = False
+                        cur_priv = nxt.ireq.itlb_req_cur_priv
+                    kind, a, b = _sv39_parse_pte(
+                        pte, nxt.level, _walk_req_vaddr(nxt), cmd, is_dside,
+                        sum_, mxr, cur_priv,
+                    )
+                    if kind == _WALK_FAULT:
+                        _finish_walk_fault_into(widx, nxt, 13 if is_dside else 12)
+                        continue
+                    if kind == _WALK_TABLE:
+                        # §3.5 step 3: descend; the pointer read at THIS
+                        # level fills the MMUTC (§3.4 step 3 / D5: both
+                        # pointer levels cached).  A faulting pointer is
+                        # never cached (§3.8 step 2) — success-only arm.
+                        prefix = _walk_req_vaddr(nxt) >> (12 + nxt.level * 9)
+                        asid = _target_asid(
+                            nxt.req.satp if is_dside else nxt.ireq.itlb_req_satp
+                        )
+                        victim = _lru_victim(
+                            s._state_mmutc, s._state_mmutc_recency,
+                            s._cfg_mmutc_size, -1,
+                        )
+                        s._next_mmutc_fills.append((
+                            victim,
+                            _make_mmutc_entry(
+                                valid=True,
+                                stage=0,
+                                level=nxt.level,
+                                prefix=prefix,
+                                next_ppn=a >> 12,
+                                asid=asid,
+                            ),
+                        ))
+                        s._next_mmutc_touches.append(victim)
+                        nxt.ptbase = a
+                        nxt.level -= 1
+                        nxt.timer = s._cfg_walk_level_latency
+                        nxt.wait_resp = False
+                        _stage_walker(widx, nxt)
+                        continue
+                    # Leaf found (§3.5 step 4).
                     paddr, (perm, global_, size, pbmt, need_ad, user) = a, b
-                    if need_ad:  # pragma: no cover (invariant)
-                        raise AssertionError("MMUCL: A/D still clear after CAS")
+                    nxt.leaf_pte = pte
                     nxt.leaf_paddr = paddr
                     nxt.leaf_perm = perm
                     nxt.leaf_global = global_
                     nxt.leaf_size = size
                     nxt.leaf_pbmt = pbmt
                     nxt.leaf_user = user
-                    _finish_walk(nxt)
-                else:
-                    # CAS mismatch (§3.7 step 4): re-read the leaf and
-                    # re-check (Svadu step-7 discipline).  Bounded: a
-                    # persistent mismatch degrades to a fault instead of a
-                    # model livelock.
-                    nxt.ad_retries += 1
-                    if nxt.ad_retries > 4:
-                        _finish_walk_fault(nxt, 13 if nxt.req is not None else 12)
-                    else:
-                        # Re-issue the leaf read.  The stub frees the read's
-                        # MSHR when it serves, so issue succeeds here; the
-                        # MSHR-exhaustion surface (T13, Inc 6) reworks this
-                        # path onto the stall-at-issue mechanism.
-                        if s.mmu_pl2_req.rdy():
-                            s.mmu_pl2_req(
-                                MMUPL2Req(paddr=nxt.leaf_pte_paddr, size=8, id=0)
+                    if need_ad:
+                        # ADUE gate (§3.7 step 5): the request's hade_m.
+                        if is_dside:
+                            hade = nxt.req.hade_m
+                            adue_fault_code = (
+                                15 if cmd in (CMD_ST, CMD_ATOM_W) else 13
                             )
-                            nxt.wait_resp = True
-                            nxt.wait_ad = False
-                        # else: keep wait_ad; retried next cycle.
-                s._next_walk = nxt
-                return
-
-            # ---- PTE read response (§3.5 steps 3-4) ----
-            if resp is not None and st.active and st.wait_resp:
-                s._pending_pl2_resp = None
-                nxt = _copy_walk(st)
-                if resp.fault != 0:
-                    # §3.8 step 4: a PTE read that faults at the PL2 leg is
-                    # a walker fault (access fault on the table address).
-                    _finish_walk_fault(nxt, 13 if nxt.req is not None else 12)
-                    return
-                pte = resp.data & ((1 << 64) - 1)
-                # Parse at the CURRENT level (leaf or table).
-                is_dside = nxt.req is not None
-                if is_dside:
-                    cmd = nxt.req.cmd
-                    sum_ = nxt.req.sum
-                    mxr = nxt.req.mxr
-                    cur_priv = _d_eff_priv(nxt.req)
-                else:
-                    cmd = CMD_LD
-                    sum_ = False
-                    mxr = False
-                    cur_priv = nxt.ireq.itlb_req_cur_priv
-                kind, a, b = _sv39_parse_pte(
-                    pte, nxt.level, _walk_req_vaddr(nxt), cmd, is_dside,
-                    sum_, mxr, cur_priv,
-                )
-                if kind == _WALK_FAULT:
-                    _finish_walk_fault(nxt, 13 if is_dside else 12)
-                    return
-                if kind == _WALK_TABLE:
-                    # §3.5 step 3: descend; the pointer read at THIS level
-                    # fills the MMUTC (§3.4 step 3 / D5: both pointer
-                    # levels cached).  A faulting pointer is never cached
-                    # (§3.8 step 2) — this arm only runs on success.
-                    prefix = _walk_req_vaddr(nxt) >> (12 + nxt.level * 9)
-                    asid = _target_asid(
-                        nxt.req.satp if is_dside else nxt.ireq.itlb_req_satp
-                    )
-                    victim = _lru_victim(
-                        s._state_mmutc, s._state_mmutc_recency,
-                        s._cfg_mmutc_size, -1,
-                    )
-                    s._next_mmutc_fill = (
-                        victim,
-                        _make_mmutc_entry(
-                            valid=True,
-                            stage=0,
-                            level=nxt.level,
-                            prefix=prefix,
-                            next_ppn=a >> 12,
-                            asid=asid,
-                        ),
-                    )
-                    s._next_mmutc_touch = victim
-                    nxt.ptbase = a
-                    nxt.level -= 1
-                    nxt.timer = s._cfg_walk_level_latency
-                    nxt.wait_resp = False
-                    s._next_walk = nxt
-                    return
-                # Leaf found (§3.5 step 4).
-                paddr, (perm, global_, size, pbmt, need_ad, user) = a, b
-                nxt.leaf_pte = pte
-                nxt.leaf_paddr = paddr
-                nxt.leaf_perm = perm
-                nxt.leaf_global = global_
-                nxt.leaf_size = size
-                nxt.leaf_pbmt = pbmt
-                nxt.leaf_user = user
-                if need_ad:
-                    # ADUE gate (§3.7 step 5): the request's hade_m.
-                    if is_dside:
-                        hade = nxt.req.hade_m
-                        adue_fault_code = (
-                            15 if cmd in (CMD_ST, CMD_ATOM_W) else 13
+                        else:
+                            hade = nxt.ireq.itlb_req_hade_m
+                            adue_fault_code = 12
+                        if not hade:
+                            _finish_walk_fault_into(widx, nxt, adue_fault_code)
+                            continue
+                        # Svadu leaf-only CAS through PL2 (§3.7 step 2), as
+                        # a STORE-class write; the fill waits for the resp.
+                        new_pte = pte
+                        if not (pte & _PTE_A):
+                            new_pte |= _PTE_A
+                        if is_dside and cmd in (CMD_ST, CMD_ATOM_W) and not (
+                            pte & _PTE_D
+                        ):
+                            new_pte |= _PTE_D
+                        nxt.leaf_new_pte = new_pte
+                        nxt.wait_ad = True
+                        s.mmu_pl2_ad_write(
+                            MMUADWrite(
+                                paddr=nxt.leaf_pte_paddr,
+                                expected_pte=pte,
+                                new_pte=new_pte,
+                                id=widx,
+                            )
                         )
-                    else:
-                        hade = nxt.ireq.itlb_req_hade_m
-                        adue_fault_code = 12
-                    if not hade:
-                        _finish_walk_fault(nxt, adue_fault_code)
-                        return
-                    # Svadu leaf-only CAS through PL2 (§3.7 step 2), as a
-                    # STORE-class write; the fill waits for the response.
-                    new_pte = pte
-                    if not (pte & _PTE_A):
-                        new_pte |= _PTE_A
-                    if is_dside and cmd in (CMD_ST, CMD_ATOM_W) and not (
-                        pte & _PTE_D
-                    ):
-                        new_pte |= _PTE_D
-                    nxt.leaf_new_pte = new_pte
-                    nxt.wait_ad = True
-                    s.mmu_pl2_ad_write(
-                        MMUADWrite(
-                            paddr=nxt.leaf_pte_paddr,
-                            expected_pte=pte,
-                            new_pte=new_pte,
-                            id=0,
-                        )
-                    )
-                    s._next_walk = nxt
-                    return
-                # Required bits already set → straight to fill.
-                _finish_walk(nxt)
+                        _stage_walker(widx, nxt)
+                        continue
+                    # Required bits already set → straight to fill.
+                    _finish_walk_into(widx, nxt)
 
         def _copy_walk(st):
             return _make_walk_state(
@@ -1438,6 +1638,8 @@ class MMUCL(Component):
                 leaf_pbmt=st.leaf_pbmt,
                 leaf_user=st.leaf_user,
                 ad_retries=st.ad_retries,
+                waiters=st.waiters,
+                gen=st.gen,
             )
 
         # ==================================================================
@@ -1475,46 +1677,6 @@ class MMUCL(Component):
                 s._state_itlb_recency = [0] * s._cfg_itlb_size
                 s._state_dtlb_clock = 0
                 s._state_itlb_clock = 0
-                s._state_walk = _make_walk_state()
-                s._state_missq = [None] * s._cfg_missq_size
-                s._state_missq_head = 0
-                s._state_missq_tail = 0
-                s._state_missq_count = 0
-                s._state_d_resp = [None] * s._cfg_resp_queue_size
-                s._state_d_resp_head = 0
-                s._state_d_resp_tail = 0
-                s._state_d_resp_count = 0
-                s._state_i_resp = [None] * s._cfg_resp_queue_size
-                s._state_i_resp_head = 0
-                s._state_i_resp_tail = 0
-                s._state_i_resp_count = 0
-                s._pending_dreq = None
-                s._pending_ireq = None
-                s._pending_invalidate = False
-                s._pending_pl2_resp = None
-                s._pending_ad_resp = None
-                s._next_d_resp_req = None
-                s._next_d_resp_walk = None
-                s._next_i_resp_req = None
-                s._next_i_resp_walk = None
-                s._next_missq_push = None
-                s._next_missq_pop = False
-                s._next_walk = _make_walk_state()
-                s._next_dtlb_fill = None
-                s._next_itlb_fill = None
-                s._next_dtlb_fill_req = None
-                s._next_itlb_fill_req = None
-                s._next_dtlb_touch_req = -1
-                s._next_dtlb_touch_walk = -1
-                s._next_itlb_touch_req = -1
-                s._next_itlb_touch_walk = -1
-                s._next_d_resp_pop = False
-                s._next_i_resp_pop = False
-                s._next_l2_fill = None
-                s._next_l2_evict = ()
-                s._next_l2_touch = None
-                s._next_mmutc_fill = None
-                s._next_mmutc_touch = -1
                 s._state_mmutc = [_make_mmutc_entry()] * s._cfg_mmutc_size
                 s._state_mmutc_recency = [0] * s._cfg_mmutc_size
                 s._state_mmutc_clock = 0
@@ -1529,6 +1691,54 @@ class MMUCL(Component):
                 s._state_l2_asid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_global = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_repl = [_zero] * s._cfg_l2_sets
+                s._state_walkers = [_make_walk_state() for _ in range(s._cfg_num_walkers)]
+                s._state_missq_d = [None] * s._cfg_missq_size
+                s._state_d_resp_head = 0
+                s._state_d_resp_tail = 0
+                s._state_d_resp_count = 0
+                s._state_i_resp = [None] * s._cfg_resp_queue_size
+                s._state_i_resp_head = 0
+                s._state_i_resp_tail = 0
+                s._state_i_resp_count = 0
+                s._pending_dreq = None
+                s._pending_ireq = None
+                s._pending_invalidate = False
+                s._pending_pl2_resps = []
+                s._pending_ad_resps = []
+                s._state_walkers = [_make_walk_state() for _ in range(s._cfg_num_walkers)]
+                s._state_missq_d = [None] * s._cfg_missq_size
+                s._state_missq_d_head = 0
+                s._state_missq_d_tail = 0
+                s._state_missq_d_count = 0
+                s._state_missq_i = [None] * s._cfg_missq_size
+                s._state_missq_i_head = 0
+                s._state_missq_i_tail = 0
+                s._state_missq_i_count = 0
+                s._state_rr_side = 0
+                s._state_rr_side_next = 0
+                s._next_d_resp_req = None
+                s._next_d_resp_walk = []
+                s._next_i_resp_req = None
+                s._next_i_resp_walk = []
+                s._next_missq_pushes = []
+                s._next_missq_pops = []
+                s._next_walkers = None
+                s._next_walker_attachments = []
+                s._next_dtlb_fill = []
+                s._next_itlb_fill = []
+                s._next_dtlb_fill_req = None
+                s._next_itlb_fill_req = None
+                s._next_dtlb_touch_req = -1
+                s._next_dtlb_touch_walk = []
+                s._next_itlb_touch_req = -1
+                s._next_itlb_touch_walk = []
+                s._next_d_resp_pop = False
+                s._next_i_resp_pop = False
+                s._next_l2_fill = []
+                s._next_l2_evict = []
+                s._next_l2_touches = []
+                s._next_mmutc_fills = []
+                s._next_mmutc_touches = []
             else:
                 # Transitional invalidate pulse (retired by §1.8; Inc 8
                 # re-wires cachehier onto mmu_fence).
@@ -1541,30 +1751,47 @@ class MMUCL(Component):
                     s._state_itlb_clock = 0
                     s._pending_invalidate = False
 
-                # Walk engine.
-                s._state_walk = s._next_walk
+                # Walker pool (each slot replaced whole).
+                if s._next_walkers is not None:
+                    s._state_walkers = s._next_walkers
+                s._state_rr_side = s._state_rr_side_next
 
-                # Miss queue (fixed ring): retire the granted head, then
-                # push this cycle's new miss at the tail.
-                if s._next_missq_pop and s._state_missq_count > 0:
-                    s._state_missq[s._state_missq_head] = None
-                    s._state_missq_head = _ring_next(
-                        s._state_missq_head, s._cfg_missq_size
-                    )
-                    s._state_missq_count -= 1
-                if s._next_missq_push is not None:
-                    s._state_missq[s._state_missq_tail] = s._next_missq_push
-                    s._state_missq_tail = _ring_next(
-                        s._state_missq_tail, s._cfg_missq_size
-                    )
-                    s._state_missq_count += 1
+                # Miss queues (fixed rings): retire the granted heads, then
+                # push this cycle's new misses at the tails (D pushes first
+                # to preserve the request-path D-then-I ordering).
+                for is_i in s._next_missq_pops:
+                    if is_i:
+                        if s._state_missq_i_count > 0:
+                            s._state_missq_i[s._state_missq_i_head] = None
+                            s._state_missq_i_head = _ring_next(
+                                s._state_missq_i_head, s._cfg_missq_size
+                            )
+                            s._state_missq_i_count -= 1
+                    else:
+                        if s._state_missq_d_count > 0:
+                            s._state_missq_d[s._state_missq_d_head] = None
+                            s._state_missq_d_head = _ring_next(
+                                s._state_missq_d_head, s._cfg_missq_size
+                            )
+                            s._state_missq_d_count -= 1
+                for att in s._next_missq_pushes:
+                    if att.is_i:
+                        s._state_missq_i[s._state_missq_i_tail] = att
+                        s._state_missq_i_tail = _ring_next(
+                            s._state_missq_i_tail, s._cfg_missq_size
+                        )
+                        s._state_missq_i_count += 1
+                    else:
+                        s._state_missq_d[s._state_missq_d_tail] = att
+                        s._state_missq_d_tail = _ring_next(
+                            s._state_missq_d_tail, s._cfg_missq_size
+                        )
+                        s._state_missq_d_count += 1
 
-                # L1 fills (§3.5 step 5).
-                if s._next_dtlb_fill is not None:
-                    victim, entry = s._next_dtlb_fill
+                # L1 fills (§3.5 step 5) — one per completing walker.
+                for victim, entry in s._next_dtlb_fill:
                     s._state_dtlb[victim] = entry
-                if s._next_itlb_fill is not None:
-                    victim, entry = s._next_itlb_fill
+                for victim, entry in s._next_itlb_fill:
                     s._state_itlb[victim] = entry
                 # Request-path L2-refill fills (§3.3 step 3).
                 if s._next_dtlb_fill_req is not None:
@@ -1578,8 +1805,7 @@ class MMUCL(Component):
                 # the fill, then the PLRU touch.
                 for esi, eway in s._next_l2_evict:
                     s._state_l2_valid[esi][eway] = 0
-                if s._next_l2_fill is not None:
-                    f = s._next_l2_fill
+                for f in s._next_l2_fill:
                     si, way = f["set"], f["way"]
                     s._state_l2_valid[si][way] = 1
                     s._state_l2_base[si][way] = f["base"]
@@ -1590,8 +1816,7 @@ class MMUCL(Component):
                     s._state_l2_pbmt[si][way] = f["pbmt"]
                     s._state_l2_asid[si][way] = f["asid"]
                     s._state_l2_global[si][way] = f["global_"]
-                if s._next_l2_touch is not None:
-                    tsi, tway = s._next_l2_touch
+                for tsi, tway in s._next_l2_touches:
                     bits = s._state_l2_repl[tsi]
                     node = 0
                     for _lv in range(s._cfg_l2_assoc_levels):
@@ -1601,42 +1826,36 @@ class MMUCL(Component):
                         node = node * 2 + 1 + bit
                     s._state_l2_repl[tsi] = bits
 
-                # MMUTC fill + true-LRU touch (§3.4 step 3 / D5).
-                if s._next_mmutc_fill is not None:
-                    mvi, mentry = s._next_mmutc_fill
+                # MMUTC fills + true-LRU touches (§3.4 step 3 / D5).
+                for mvi, mentry in s._next_mmutc_fills:
                     s._state_mmutc[mvi] = mentry
-                if s._next_mmutc_touch >= 0:
+                for mti in s._next_mmutc_touches:
                     s._state_mmutc_clock += 1
-                    s._state_mmutc_recency[s._next_mmutc_touch] = (
-                        s._state_mmutc_clock
-                    )
+                    s._state_mmutc_recency[mti] = s._state_mmutc_clock
 
-                # True-LRU touches: request path first, then the walk fill.
+                # True-LRU touches: request path first, then walk fills.
                 if s._next_dtlb_touch_req >= 0:
                     s._state_dtlb_clock += 1
                     s._state_dtlb_recency[s._next_dtlb_touch_req] = (
                         s._state_dtlb_clock
                     )
-                if s._next_dtlb_touch_walk >= 0:
+                for t in s._next_dtlb_touch_walk:
                     s._state_dtlb_clock += 1
-                    s._state_dtlb_recency[s._next_dtlb_touch_walk] = (
-                        s._state_dtlb_clock
-                    )
+                    s._state_dtlb_recency[t] = s._state_dtlb_clock
                 if s._next_itlb_touch_req >= 0:
                     s._state_itlb_clock += 1
                     s._state_itlb_recency[s._next_itlb_touch_req] = (
                         s._state_itlb_clock
                     )
-                if s._next_itlb_touch_walk >= 0:
+                for t in s._next_itlb_touch_walk:
                     s._state_itlb_clock += 1
-                    s._state_itlb_recency[s._next_itlb_touch_walk] = (
-                        s._state_itlb_clock
-                    )
+                    s._state_itlb_recency[t] = s._state_itlb_clock
 
-                # Response queues (fixed ring): the walk's result first (its
-                # request is the older one), then the request path's.
-                if s._next_d_resp_walk is not None:
-                    s._state_d_resp[s._state_d_resp_tail] = s._next_d_resp_walk
+                # Response queues (fixed ring): the walk results first
+                # (their requests are the older ones, walker order), then
+                # the request path's.
+                for r in s._next_d_resp_walk:
+                    s._state_d_resp[s._state_d_resp_tail] = r
                     s._state_d_resp_tail = _ring_next(
                         s._state_d_resp_tail, s._cfg_resp_queue_size
                     )
@@ -1647,8 +1866,8 @@ class MMUCL(Component):
                         s._state_d_resp_tail, s._cfg_resp_queue_size
                     )
                     s._state_d_resp_count += 1
-                if s._next_i_resp_walk is not None:
-                    s._state_i_resp[s._state_i_resp_tail] = s._next_i_resp_walk
+                for r in s._next_i_resp_walk:
+                    s._state_i_resp[s._state_i_resp_tail] = r
                     s._state_i_resp_tail = _ring_next(
                         s._state_i_resp_tail, s._cfg_resp_queue_size
                     )
