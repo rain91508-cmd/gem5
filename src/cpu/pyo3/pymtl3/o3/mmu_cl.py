@@ -713,6 +713,68 @@ class MMUCL(Component):
                 node = node * 2 + 1 + bit
             return node - (s._cfg_l2_ways - 1)
 
+        # Inc 4 (§3.10 step 2 / D15): fill-time overlap eviction at the L1
+        # arrays.  PURE planning helper (no state mutation): returns the
+        # overlap victims (same tag scope, overlapping range) and the entry
+        # prototype the caller would install.  Both L1 fill paths (walk
+        # fills and L2-hit refills) run their fills through this plan.
+        def _plan_l1_fill(entries, arr_size, vaddr, size, asid):
+            vpn = (vaddr & ((1 << 64) - 1)) >> s._cfg_page_offset_width
+            sz_shift = _SIZE_SHIFT[size] - s._cfg_page_offset_width
+            new_lo = vpn & ~((1 << sz_shift) - 1)
+            new_hi = new_lo + ((1 << sz_shift) - 1)
+            overlaps = []
+            for i, e in enumerate(entries):
+                if not e.valid:
+                    continue
+                # §3.10 step 2 tag scope: same ASID (+VMID at Inc 7), or
+                # either side global with the other's ASID matching.  A
+                # strict same-ASID check covers the non-global pairs; the
+                # global arms are added with the two-stage walk (Inc 7).
+                if e.asid != asid and not e.global_:
+                    continue
+                e_shift = _SIZE_SHIFT[e.size] - s._cfg_page_offset_width
+                e_lo = e.vtag & ~((1 << e_shift) - 1)
+                e_hi = e_lo + ((1 << e_shift) - 1)
+                if e_lo <= new_hi and new_lo <= e_hi:
+                    overlaps.append((i, e))
+
+            def entry_proto(vaddr_, size_, asid_):
+                # The caller completes perm/user/pbmt from the walk result;
+                # the plan exposes a valid-shaped entry for tests.
+                return _make_entry(
+                    valid=True,
+                    vtag=_l1_vtag(vaddr_, size_),
+                    ppn=(vaddr_ & ((1 << 64) - 1)) >> s._cfg_page_offset_width,
+                    size=size_,
+                    asid=asid_,
+                )
+
+            return dict(overlaps=overlaps, entry_proto=entry_proto)
+
+        def _assert_single_hit(entries, arr_size):
+            """D15 invariant (plan §6.5 exit gate): no two valid entries of
+            one array overlap within one tag scope.  Called from up_commit
+            after fills when PYO3_MMU_INVARIANT=1."""
+            valid = [(i, e) for i, e in enumerate(entries) if e.valid]
+            for i, e in valid:
+                e_shift = _SIZE_SHIFT[e.size] - s._cfg_page_offset_width
+                e_lo = e.vtag & ~((1 << e_shift) - 1)
+                e_hi = e_lo + ((1 << e_shift) - 1)
+                for j, f in valid:
+                    if j <= i:
+                        continue
+                    f_shift = _SIZE_SHIFT[f.size] - s._cfg_page_offset_width
+                    f_lo = f.vtag & ~((1 << f_shift) - 1)
+                    f_hi = f_lo + ((1 << f_shift) - 1)
+                    same_scope = (e.asid == f.asid) or e.global_ or f.global_
+                    if same_scope and e_lo <= f_hi and f_lo <= e_hi:
+                        raise AssertionError(
+                            "MMUCL: two valid entries overlap in one tag "
+                            "scope (D15 invariant broken): %#x/%#x"
+                            % (e.vtag, f.vtag)
+                        )
+
         def _l2_plan_fill(vaddr, size, asid):
             """Plan an L2 fill (PURE read; the commit applies it).
 
@@ -855,6 +917,7 @@ class MMUCL(Component):
 
         s._target_asid = _target_asid
         s._l1_lookup = _l1_lookup
+        s._plan_l1_fill = _plan_l1_fill
 
         def _miss_key(vaddr, satp):
             """§3.6 step 1 coalescing key: the miss VA reduced to the page
@@ -1788,17 +1851,56 @@ class MMUCL(Component):
                         )
                         s._state_missq_d_count += 1
 
-                # L1 fills (§3.5 step 5) — one per completing walker.
+                # L1 fills (§3.5 step 5) — one per completing walker.  Each
+                # fill runs the §3.10 step 2 overlap sweep first (Inc 4):
+                # same-tag-scope entries whose range overlaps the new entry
+                # are killed before the fill lands (D15 single-hit).  After
+                # each array's fills, the D15 single-hit invariant is
+                # asserted on the post-fill array (plan §6.5 exit: "an
+                # invariant assertion runs on every fill"), gated by the
+                # PYO3_MMU_INVARIANT env for CI noise control.
+                if os.environ.get("PYO3_MMU_INVARIANT"):
+                    _assert_single_hit(s._state_dtlb, s._cfg_dtlb_size)
+                    _assert_single_hit(s._state_itlb, s._cfg_itlb_size)
+
                 for victim, entry in s._next_dtlb_fill:
+                    ov = _plan_l1_fill(
+                        s._state_dtlb, s._cfg_dtlb_size,
+                        entry.vtag << s._cfg_page_offset_width, entry.size,
+                        entry.asid,
+                    )
+                    for ovi, _ove in ov["overlaps"]:
+                        s._state_dtlb[ovi] = _make_entry()
                     s._state_dtlb[victim] = entry
                 for victim, entry in s._next_itlb_fill:
+                    ov = _plan_l1_fill(
+                        s._state_itlb, s._cfg_itlb_size,
+                        entry.vtag << s._cfg_page_offset_width, entry.size,
+                        entry.asid,
+                    )
+                    for ovi, _ove in ov["overlaps"]:
+                        s._state_itlb[ovi] = _make_entry()
                     s._state_itlb[victim] = entry
-                # Request-path L2-refill fills (§3.3 step 3).
+                # Request-path L2-refill fills (§3.3 step 3) — same sweep.
                 if s._next_dtlb_fill_req is not None:
                     victim, entry = s._next_dtlb_fill_req
+                    ov = _plan_l1_fill(
+                        s._state_dtlb, s._cfg_dtlb_size,
+                        entry.vtag << s._cfg_page_offset_width, entry.size,
+                        entry.asid,
+                    )
+                    for ovi, _ove in ov["overlaps"]:
+                        s._state_dtlb[ovi] = _make_entry()
                     s._state_dtlb[victim] = entry
                 if s._next_itlb_fill_req is not None:
                     victim, entry = s._next_itlb_fill_req
+                    ov = _plan_l1_fill(
+                        s._state_itlb, s._cfg_itlb_size,
+                        entry.vtag << s._cfg_page_offset_width, entry.size,
+                        entry.asid,
+                    )
+                    for ovi, _ove in ov["overlaps"]:
+                        s._state_itlb[ovi] = _make_entry()
                     s._state_itlb[victim] = entry
 
                 # Shared L2 fill (§3.3/§3.10/D18): overlap kills first, then

@@ -188,6 +188,14 @@ def map_page(mem, root_paddr, vaddr, leaf_ppn, level=0, **flags):
         return
     root_pte = _rd(root_paddr + vpn2 * 8)
     if root_pte & 0x1:
+        # A LEAF at the root (a 1G mapping) must not be reinterpreted as a
+        # table pointer: a lower-level map under the same vpn2 is a caller
+        # error (the 1G leaf covers the whole region).
+        if (root_pte & 0x0E) != 0:
+            raise ValueError(
+                "map_page: root PTE for vpn2=%d is already a leaf (1G "
+                "mapping covers this region)" % vpn2
+            )
         t1 = ((root_pte >> 10) & 0xFFFFFFFFFFF) << 12
     else:
         t1 = mem.alloc_page()
