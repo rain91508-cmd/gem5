@@ -35,7 +35,7 @@ _o3_interfaces.__package__ = "o3.interfaces"
 sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
-from pymtl3 import DefaultPassGroup
+from pymtl3 import DefaultPassGroup, b1
 
 
 @pytest.fixture(autouse=True)
@@ -71,6 +71,12 @@ def make_iew(**kwargs):
 
     dut = IEWCL(**kwargs)
     dut.apply(DefaultPassGroup())
+
+    # ADR 0045 (PSQ §3.5 amendment): the L1D §1.17 Sbuffer fence-gate term
+    # enters on stores_pending_ext.  IEW is top here, so it is a top-level
+    # InPort driven with @= (check_top_level_inports requirement): tie-off 0
+    # = nothing buffered — default IEW behavior is unchanged.
+    dut.stores_pending_ext @= b1(0)
 
     # W4: backward_ctrl_out is an exported CallerIfcCL that fires every
     # cycle (no guard) with the merged backward bus. Must mock BEFORE

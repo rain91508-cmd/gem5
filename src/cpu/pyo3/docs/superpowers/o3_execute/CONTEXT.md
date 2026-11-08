@@ -874,3 +874,25 @@ _Avoid_: proposing squash as a fix for the stale path without an order position 
 **§20 G-56 — vector-pattern principle: one call/cycle, fixed-width vec with valid bits, never a variable-length list** → Block §0.
 
 **§20 G-57 — commit load/store retire numbers are configurable; commit width unchanged** → Commit §6.1; Block §2.
+
+### Sbuffer / Write-Merge-Buffer Grilling (2026-11-06)
+
+**Sbuffer (write merge buffer)**:
+The L1D-owned intake structure that absorbs stores at the L1D store port, merges same-cacheline stores into one cacheline-sized write in program order (later-wins per overlapping byte), and drains free-order across lines to PL2. It is the freshest-write view: loads, probes, and the TB `peek_line` read through it via byte-level overlay. Reference model: XiangShan Sbuffer (LSQ spec §6.7). Decision record: `superpowers/plans/2026-11-06-plan-set-sbuffer-write-merge-buffer.md`.
+_Avoid_: "cacheline size write merge buffer" (use Sbuffer), "PL2 Sbuffer" (ownership is L1D since 2026-11-06; the old §10 note said PL2 — superseded), "store buffer" (that name belongs to the SQStore/WriteBack pending structures and to XiangShan's differently-placed buffer)
+
+**Absorb-completion**:
+`StoreDCacheResp` fires when the Sbuffer accepts the store (accept + FIFO transit). It certifies absorption and program-order merge, NOT presence in the cache arrays or PL2. Durability for fences is "Sbuffer empty" (`has_stores_to_wb`). Supersedes the old "uniform completion = PL2 merge" (P1) guarantee.
+_Avoid_: "store completes at PL2 merge" (pre-2026-11-06 semantics), "resp ⇒ written into dcache/pl2"
+
+**Masked cacheline write (drain write)**:
+The Sbuffer→PL2 drain unit: `{line_addr, 512-bit data, 64-bit byte mask}`. `mask == all` is a full-line overwrite (generalized ZERO form: install dirty, no memory fetch); a partial mask byte-merges (fetch-merging one STORE-class MSHR if PL2 lacks the line). Fire-and-forget: no per-drain response.
+_Avoid_: "cacheline write" alone (ambiguous with the writeback — the writeback is a different, memory-bound 64B write), "store request" for this unit
+
+**Byte-level overlay (freshest-view forwarding)**:
+The read semantics of the write path: array line content overlaid with the Sbuffer entry's masked bytes (buffer wins where masked, arrays fill the rest — words may be half/half). Not a hit-priority mux. Applied to load-hit extraction, load-miss response relay, VAProbe words, and `peek_line`. WAR-safety rests on the retire-gated PSQ drain (buffered stores are older than every unresponded load).
+_Avoid_: "Sbuffer hit takes priority" (it is a per-byte merge, not a word-level priority)
+
+**ORDERED entry**:
+An Sbuffer entry (barrier/release store) marked to drain only when it is the oldest live entry — the successor of the `resp_frontier` barrier gate, which provably weakened once absorb-completion landed (resp no longer proves drain). Preserves "release store cannot become visible before the older stores it covers" under free cross-line drain.
+_Avoid_: "barrier waits for drain-all" (only the marked line waits for older lines; other lines drain freely)

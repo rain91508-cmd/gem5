@@ -180,7 +180,7 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending D-cache writeback. Dedicated point-to-point wire, not a backward-bus broadcast. This is the store-pending gate used by the canonical non-spec release (§3.5). |
+| `iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending D-cache writeback. Dedicated point-to-point wire, not a backward-bus broadcast. This is the store-pending gate used by the canonical non-spec release (§3.5). **[ADR 0045 amendment:]** the producer-side aggregation is now `(SQ not empty) OR (Sbuffer not empty)` — since absorb-completion, a store's LSQ departure no longer implies it reached the caches; absorbed-but-undrained stores live in the L1D-owned Sbuffer, and the gate must see them empty before a fence/release/fault path may proceed (PL2 I8; PSQ §3.5). Consumer-side usage is unchanged. |
 
 ### 1.8 CPU Control Interface
 

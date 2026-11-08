@@ -9,13 +9,19 @@ not forwarded — empty list only this round; load-req `data` unpopulated).
 Purpose
 -------
 The L1 data cache between the LSQ (LSQv2) and the private L2 (PL2).  It
-serves the two-phase VIPT VA-probe path and the load/store PA-access path.
-Lines are allocated ONLY from the PL2 refill push (I3/I4); every cacheable
-access miss is forwarded to PL2 with `want_refill=True` and PL2 owns all
-miss tracking.  Every accepted store is forwarded to PL2 unconditionally
-(P1, write-through); store hits additionally merge the addressed bytes into
-the local copy (I5).  Victims are always clean: departures are dropped with
-an `evict_notify` and zero memory traffic (P7, I8).
+serves the two-phase VIPT VA-probe path and the load/store PA-access path,
+and is a buffered write-through, never-dirty cache (ADR 0045): every store
+is ABSORBED by the Sbuffer (§3.9) at its accept cycle and completes at
+absorb (P1); same-line stores byte-merge per byte in arrival (program)
+order and drain as fire-and-forget masked cacheline writes to PL2 (§1.10
+kind 1).  Lines are allocated ONLY from the PL2 refill push (I3/I4); the
+arrays hold clean line copies updated at Sbuffer drain merges and refill
+commits.  Every read path (load-hit extraction, load-miss response relay,
+VAProbe words, peek_line) and every array-write commit applies the
+freshest-view overlay (§3.9 (f)): arrays/staged content overlaid with the
+line's live Sbuffer + same-cycle intake bytes (buffer wins where masked).
+Victims are always clean: departures are dropped with an `evict_notify`
+and zero memory traffic (P7, I8).
 
 Port contract (§1; rdy conditions in brackets):
   CalleeIfcCL (Layer 1 buffers, one writer each):
@@ -23,6 +29,7 @@ Port contract (§1; rdy conditions in brackets):
     lsq_dcache_va_probe_pa  (VAProbePA)       [FIFO admission]
     lsq_dcache_load_pa_req  (LoadToDCacheReq) [free slot + FIFO admission]
     lsq_dcache_store_pa_req (StoreToDCacheReq)[free slot + FIFO admission
+                                               + Sbuffer free entry (§3.8)
                                                + evict-staging room]
     l1d_pl2_load_resp  (L1DPL2LoadResp)      [free slot + FIFO admission]
     l1d_pl2_store_resp (L1DPL2StoreResp)     [free slot + FIFO admission]
@@ -34,28 +41,39 @@ Port contract (§1; rdy conditions in brackets):
     lsq_dcache_load_resp     (LoadDCacheResp)— response-FIFO drain
     lsq_dcache_store_resp    (StoreDCacheResp)— response-FIFO drain
     l1d_pl2_load_req  (L1DPL2LoadReq)        — accept-cycle forwarding
-    l1d_pl2_store_req (L1DPL2StoreReq)       — accept-cycle forwarding
+    l1d_pl2_store_req (L1DPL2StoreReq)       — drain writes (Phase B2) +
+                                               scalar NC/cbo beats
     cache_ctrl_ack    (CacheCtrlAck)         — cbo commit cycle (accept+1)
     evict_notify      (EvictNotify)          — every line departure (I8)
+  Status output (OutPort, §1.17, driven by up_once_sbuf_status):
+    sbuf_empty (Bits1)                       — 1 iff no live Sbuffer entry
+                                               (the ADR-0045 fence-gate term)
 
-Invariants (spec §0.2): I1 write-through/never dirty (no dirty bit; stores
-forwarded hit-or-miss); I2 no-alias VIPT (NumSets*CacheBlkSize <= 4 KiB,
-enforced at construct); I3 no MSHR / no fill-request port; I4 push-only
-fills (misses never allocate); I5 update-on-hit (only the addressed bytes);
-I6 NC/IO exclusion (never cached, want_refill forced False, probes can
-never hit); I7 fault pass-through (hit responses carry fault 0); I8 clean
-drop + exactly one evict_notify per departure; I9/P4 same-cycle ordering
-(refill accept before access classification; same-cycle stores merge into
-the staged refill); I10 exactly one LSQ response per accepted request.
+Invariants (spec §0.2): I1 buffered write-through/never dirty (no dirty
+bit; stores absorbed and drained exactly once); I2 no-alias VIPT
+(NumSets*CacheBlkSize <= 4 KiB, enforced at construct); I3 no MSHR / no
+fill-request port / no per-request tracking (the miss-response overlay
+span rides the response — span echo, §1.9); I4 push-only fills (misses
+never allocate); I5 drain-merge only (data writes = refill commit + the
+Sbuffer drain merge into a valid line; absorb writes no array byte); I6
+NC/IO exclusion (never cached, never buffered, want_refill forced False,
+probes can never hit); I7 fault pass-through (absorb-completed stores
+carry fault 0; NC/IO and cbo completions relay the PL2 fault verbatim);
+I8 clean drop + exactly one evict_notify per departure; I9/P4 same-cycle
+ordering (refill accept before access classification; every read and
+every array-write commit sees/commits the freshest view); I10 exactly one
+LSQ response per accepted request (absorb-completion for cacheable
+stores; drain writes are fire-and-forget and produce no response); I11
+WAR safety of the freshest-wins overlay (retire-gated PSQ drain).
 
 CL layering (5-layer pattern, spec §4.1/§4.3):
   Layer 1   callee methods buffer into pending_* only (R19/R20).
-  Layer 2-4 @update_once: up_once_stage_refill (Phase A: victim choice,
-            P4 same-cycle merge) -> up_once_classify (Phase B:
-            classification, forwarding, FIFO staging, cbo suppression and
-            reactions, victim-notify staging — the single writer of each
-            next_* staging buffer) -> up_once_drain (Phase C: response
-            delivery + notifications).
+  Layer 2-4 @update_once: up_once_stage_refill (Phase A: victim choice)
+            -> up_once_classify (Phase B: classification, store absorb,
+            cbo pre-reactions, forwarding, FIFO staging) ->
+            up_once_sbuf_drain (Phase B2: one fire-and-forget drain write,
+            §3.9 (b)) -> up_once_drain (Phase C: response delivery +
+            notifications).
   Layer 5   @update_ff up_ff_commit is the SOLE state mutator; it commits
             the staged responses/refill/merges/touches/invalidations and
             performs the synchronous reset (§6.3).  No interface call is
@@ -68,6 +86,15 @@ Data structures (spec §2; all fixed-size, occupancy by valid/count — R24):
   state_data[set][way]           512-bit line
   _state_repl_bits[set]          Assoc-1 tree-PLRU replacement bits
                                  (tree-PLRU bits are NOT a permutation)
+  state_sbuf[NumSbufLines]       the Sbuffer (§2/§3.9): {valid, line_addr,
+                                 line_data(512), line_mask(64), ordered,
+                                 stamp}; CAM on line_addr, one entry per
+                                 line, byte-merged at absorb
+  state_sbuf_stamp               creation-order counter (the ORDERED-oldest
+                                 gate, §3.9 (d))
+  state_sbuf_sel                 tree-PLRU bits over the Sbuffer entries —
+                                 the free/PLRU drain-victim choice (§3.9
+                                 (b); XiangShan LSQ §6.7 literal)
   pending_refill                 1-entry staged push (§2.3; P4 visibility);
                                  consumed by up_once_stage_refill, which
                                  stages the whole entry as next_refill_target
@@ -135,6 +162,9 @@ _SRC_STAGED = 2
 # victim + one store-channel cbo + one CacheCtrl cbo).
 _EVICT_STAGE_CAP = 3
 
+# Sbuffer entries (§7 NumSbufLines, ADR 0045).
+_NUM_SBUF_LINES = 16
+
 
 # ---------------------------------------------------------------------------
 # Internal data structures (spec §2, R28)
@@ -198,14 +228,54 @@ class _AckEntry:
 
 
 @dataclass
-class _MergeOp:
-    """Store update-on-hit byte merge (I5), committed by @update_ff."""
+class _SbufEntry:
+    """state_sbuf entry (§2/§3.9 (a)) — the Sbuffer line record.
 
-    index: int = 0
-    way: int = 0
+    One entry per line_addr (CAM); byte-merged at absorb in arrival
+    (= program) order, later-wins per overlapping byte.  `ordered` marks
+    an ORDERED entry (barrier store) that drains only when it is the
+    oldest live entry (§3.9 (d)); `stamp` is the creation-order tag.
+    """
+
+    valid: bool = False
+    line_addr: int = 0  # 64 B-aligned byte address
+    line_data: int = 0  # 512-bit line; masked bytes are the buffered write
+    line_mask: int = 0  # byte-valid mask (bit i = line byte i); ~0 = full line
+    ordered: bool = False
+    stamp: int = 0
+
+
+@dataclass
+class _SbufAbsorb:
+    """Staged Sbuffer absorb (§3.2 step 2b), committed by @update_ff.
+
+    `alloc` distinguishes a free-entry allocation (§3.9 (a): a live entry
+    is never replaced) from a CAM-merge into `entry_idx`; the masked bytes
+    merge in arrival order (later-wins)."""
+
+    line_addr: int = 0
+    entry_idx: int = -1
+    alloc: bool = False
     offset: int = 0  # byte offset within the line
     size: int = 0  # bytes merged
-    data: int = 0  # right-justified store data
+    data: int = 0  # right-justified store data (ZERO block: 0)
+    ordered: bool = False  # barrier marking (§3.9 (d))
+
+
+@dataclass
+class _DrainOp:
+    """Staged Sbuffer drain (§3.9 (b)): entry free + local masked merge.
+
+    The merge lands in (merge_index, merge_way) only when the line is
+    still valid at the commit edge (I5 — never allocates); merge_index
+    < 0 = no valid line (the bytes already rode the fire-and-forget
+    drain write)."""
+
+    entry_idx: int = -1
+    merge_index: int = -1
+    merge_way: int = -1
+    line_data: int = 0  # effective entry content (post absorb-then-may-drain)
+    line_mask: int = 0  # byte-valid mask of line_data
 
 
 @dataclass
@@ -262,6 +332,8 @@ class L1DCacheCL(Component):
         )
         s._cfg_line_data_width = cfg_cache_line_width * 8
         s._cfg_assoc_levels = (cfg_assoc - 1).bit_length()  # PLRU tree depth
+        s._cfg_num_sbuf_lines = _NUM_SBUF_LINES  # §7 NumSbufLines
+        s._cfg_sbuf_levels = (s._cfg_num_sbuf_lines - 1).bit_length()
         s._cfg_evict_stage_cap = _EVICT_STAGE_CAP  # scan bound (R_FV02)
         s._cfg_evict_q_depth = 4  # staging slack beyond the 3-wide push cap
         s._cfg_ack_q_depth = 1  # at most one CacheCtrl cbo per cycle
@@ -332,6 +404,13 @@ class L1DCacheCL(Component):
             return result
 
         # cl_check: const_func
+        def _make_sbuf():
+            result = [None] * s._cfg_num_sbuf_lines
+            for i in range(s._cfg_num_sbuf_lines):
+                result[i] = _SbufEntry()
+            return result
+
+        # cl_check: const_func
         def _make_repl_bits():
             return [0] * s._cfg_num_sets
 
@@ -390,6 +469,32 @@ class L1DCacheCL(Component):
             return result
 
         # cl_check: const_func
+        def _make_sbuf_absorb(
+            line_addr, entry_idx, alloc, offset, size, data, ordered
+        ):
+            """Wrap _SbufAbsorb (R32: construct-local factory)."""
+            return _SbufAbsorb(
+                line_addr=line_addr,
+                entry_idx=entry_idx,
+                alloc=alloc,
+                offset=offset,
+                size=size,
+                data=data,
+                ordered=ordered,
+            )
+
+        # cl_check: const_func
+        def _make_drain_op(entry_idx, merge_index, merge_way, line_data, line_mask):
+            """Wrap _DrainOp (R32: construct-local factory)."""
+            return _DrainOp(
+                entry_idx=entry_idx,
+                merge_index=merge_index,
+                merge_way=merge_way,
+                line_data=line_data,
+                line_mask=line_mask,
+            )
+
+        # cl_check: const_func
         def _make_touches():
             n_touch = s._cfg_read_ports + s._cfg_write_ports
             result = [None] * n_touch
@@ -445,9 +550,14 @@ class L1DCacheCL(Component):
             idx,
             is_frag1,
             memory_type,
-            want_refill,
+            line_data=0,
+            line_mask=0,
         ):
-            """Wrap L1DPL2StoreReq (R32: construct-local factory)."""
+            """Wrap L1DPL2StoreReq (R32: construct-local factory).
+
+            `line_data`/`line_mask` carry the §1.10 kind-1 drain write
+            (masked cacheline write, ADR 0045); 0 on scalar beats.  No
+            `want_refill` (§1.10 field list — removed with P3)."""
             return L1DPL2StoreReq(
                 phys_addr=phys_addr,
                 size=size,
@@ -456,7 +566,8 @@ class L1DCacheCL(Component):
                 idx=idx,
                 is_frag1=is_frag1,
                 memory_type=memory_type,
-                want_refill=want_refill,
+                line_data=line_data,
+                line_mask=line_mask,
             )
 
         # cl_check: const_func
@@ -498,6 +609,10 @@ class L1DCacheCL(Component):
         s.state_data = _make_data()
         s._state_repl_bits = _make_repl_bits()
 
+        s.state_sbuf = _make_sbuf()
+        s.state_sbuf_stamp = 0  # next creation stamp (§3.9 (a))
+        s.state_sbuf_sel = 0  # tree-PLRU bits (§3.9 (b) free/PLRU choice)
+
         s.state_fifo_data = _make_fifo()
         s.state_fifo_head = 0
         s.state_fifo_count = 0
@@ -538,7 +653,12 @@ class L1DCacheCL(Component):
         s.next_ack_push = _make_ack_push()
         s.next_ack_push_count = 0
         s.next_ack_pop_count = 0
-        s.next_store_merge = None
+        s.next_sbuf_absorb = None  # staged absorb (§3.2 step 2b)
+        s.next_sbuf_free = None  # staged drain free + local merge (§3.9 (b))
+        s.next_sbuf_drop_idx = -1  # staged INVAL entry drop (§3.9 (c))
+        s.next_sbuf_prio_idx = -1  # CLEAN/FLUSH drain-priority mark (§3.9 (c))
+        s.next_store_beat = False  # scalar beat issued this tick (ch arbitration)
+        s.next_refill_fresh_data = 0  # refill commit content, overlaid (P4)
         s.next_plru_touch = _make_touches()
         s.next_plru_touch_count = 0
         s.next_ctrl_inval = _make_invals()
@@ -610,6 +730,148 @@ class L1DCacheCL(Component):
             return (
                 req.cbo_type == CboType.ZERO.value
                 and req.size == s._cfg_cache_line_width
+            )
+
+        def _is_absorbable(req) -> bool:
+            """Cacheable NONE/ZERO data store (§3.2 step 2b) — the only
+            kind that enters the Sbuffer (P5: NC/IO never do)."""
+            return (
+                req.memory_type == MemoryType.CACHEABLE.value
+                and req.cbo_type in (CboType.NONE.value, CboType.ZERO.value)
+            )
+
+        def _byte_mask_to_bits(mask: int) -> int:
+            """Byte-valid mask (bit i = line byte i) -> data-bit mask."""
+            bits = 0
+            for i in range(s._cfg_cache_line_width):
+                if (mask >> i) & 1:
+                    bits |= 0xFF << (8 * i)
+            return bits
+
+        def _sbuf_cam(line_addr: int) -> int:
+            """Live Sbuffer entry for the line (§3.9 (a) CAM) or -1."""
+            for i in range(s._cfg_num_sbuf_lines):
+                e = s.state_sbuf[i]
+                if e.valid and e.line_addr == line_addr:
+                    return i
+            return -1
+
+        def _sbuf_first_free() -> int:
+            """A FREE entry to allocate (§3.9 (a): a live entry is never
+            replaced)."""
+            for i in range(s._cfg_num_sbuf_lines):
+                if not s.state_sbuf[i].valid:
+                    return i
+            return -1
+
+        def _sbuf_effective(idx: int):
+            """(data, byte_mask) of entry `idx` with this tick's staged
+            absorb merge applied — absorb-then-may-drain (§4.3 hazard (4):
+            the Phase-B2 victim postdates the Phase-B absorb)."""
+            e = s.state_sbuf[idx]
+            data, mask = e.line_data, e.line_mask
+            a = s.next_sbuf_absorb
+            if a is not None and a.entry_idx == idx:
+                data = _merge_bytes(data, a.offset, a.size, a.data)
+                mask |= ((1 << a.size) - 1) << a.offset
+            return data, mask
+
+        def _sbuf_fresh(line_addr: int):
+            """(data, bit_mask) of the freshest buffered bytes for the line
+            (§3.9 (f)): the live entry, this tick's staged absorb, and the
+            same-cycle intake store slot (P4 hazard (2) — same-cycle reads
+            see the store's bytes regardless of block order).  Uncovered
+            bits are zero — callers fill them from the arrays/staged/payload
+            (buffer wins where masked)."""
+            data = 0
+            mask = 0
+            for i in range(s._cfg_num_sbuf_lines):
+                e = s.state_sbuf[i]
+                if e.valid and e.line_addr == line_addr:
+                    m = _byte_mask_to_bits(e.line_mask)
+                    data = (data & ~m) | (e.line_data & m)
+                    mask |= m
+                    break  # one entry per line (CAM, §3.9 (a))
+            a = s.next_sbuf_absorb
+            if a is not None and a.line_addr == line_addr:
+                # Absorbed this tick: its bytes are the entry's at the edge.
+                m = ((1 << (a.size * 8)) - 1) << (a.offset * 8)
+                data = (data & ~m) | ((a.data << (a.offset * 8)) & m)
+                mask |= m
+            else:
+                st = s.pending_store_req[0] if s._cfg_write_ports == 1 else None
+                if st is not None and _is_absorbable(st) and (
+                    _line_addr_of(st.phys_addr) == line_addr
+                ):
+                    ea, es, ed = _store_effect(st)
+                    off = _byte_offset(ea)
+                    m = ((1 << (es * 8)) - 1) << (off * 8)
+                    data = (data & ~m) | ((ed << (off * 8)) & m)
+                    mask |= m
+            return data, mask
+
+        def _sbuf_touch_bits(bits: int, idx: int) -> int:
+            """Tree-PLRU bits with the tree pointed away from `idx`
+            (§2.2 algorithm, Sbuffer-entries parameterization)."""
+            node = 0
+            for level in range(s._cfg_sbuf_levels):
+                bit = (idx >> (s._cfg_sbuf_levels - 1 - level)) & 1
+                bits &= ~(1 << node)
+                bits |= (1 - bit) << node
+                node = node * 2 + 1 + bit
+            return bits
+
+        def _sbuf_subtree_any(node: int, depth: int, drainable) -> bool:
+            span = 1 << (s._cfg_sbuf_levels - depth)
+            base = (node - ((1 << depth) - 1)) * span
+            # Constant-bound scan (R_FV02/R23) with the leaf range inside.
+            for i in range(s._cfg_num_sbuf_lines):
+                if base <= i < base + span and drainable[i]:
+                    return True
+            return False
+
+        def _sbuf_victim(drainable) -> int:
+            """Free/PLRU drain victim among the drainable entries (§3.9 (b)
+            — XiangShan LSQ §6.7 literal: PLRU picks the drain victim among
+            the rows sendable to DCache).  Cross-line drain order is
+            deliberately NOT program order (the D4 TSO relaxation)."""
+            node = 0
+            for d in range(s._cfg_sbuf_levels):
+                bit = (s.state_sbuf_sel >> node) & 1
+                pref = node * 2 + 1 + bit
+                other = node * 2 + 2 - bit
+                node = pref if _sbuf_subtree_any(pref, d + 1, drainable) else other
+            return node - (s._cfg_num_sbuf_lines - 1)
+
+        def _sbuf_oldest_clear() -> bool:
+            """NC/IO gate (§3.9 (d)): no older live Sbuffer entry remains.
+            Under the asserted N_wr=1 no entry can be created while the
+            one-shot holds the intake slot, so "no older live entry" is
+            exactly "no live entry"."""
+            for i in range(s._cfg_num_sbuf_lines):
+                if s.state_sbuf[i].valid:
+                    return False
+            return True
+
+        def _stage_sbuf_absorb(req):
+            """Stage the absorb (§3.2 step 2b / §3.9 (a)): byte-merge into
+            the live CAM entry (later-wins in arrival order) or allocate a
+            FREE entry.  R20: the store rdy() gates on a free entry."""
+            line = _line_addr_of(req.phys_addr)
+            ea, es, ed = _store_effect(req)  # ZERO block form normalized
+            eidx = _sbuf_cam(line)
+            alloc = eidx < 0
+            if alloc:
+                eidx = _sbuf_first_free()
+                assert eidx >= 0, "Sbuffer absorb without a free entry"
+            s.next_sbuf_absorb = _make_sbuf_absorb(
+                line_addr=line,
+                entry_idx=eidx,
+                alloc=alloc,
+                offset=_byte_offset(ea),
+                size=es,
+                data=ed,
+                ordered=bool(req.barrier),
             )
 
         def _plru_walk(index: int) -> int:
@@ -714,10 +976,19 @@ class L1DCacheCL(Component):
                 s.next_plru_touch[i].way = way
                 s.next_plru_touch_count = i + 1
 
-        def _stage_merge(index: int, way: int, offset: int, size: int, data: int):
-            s.next_store_merge = _MergeOp(
-                index=index, way=way, offset=offset, size=size, data=data
-            )
+        def _overlay_payload(r):
+            """Freshest-view overlay of a miss-response payload (§3.5 step
+            2; span echo — gap ruling 2026-11-08): map the payload's `size`
+            right-justified bytes onto line bytes at `phys_addr mod 64` and
+            overlay the live Sbuffer + intake bytes on exactly that span
+            (buffer wins where masked; the payload fills the rest)."""
+            off = _byte_offset(r.phys_addr)
+            span = ((1 << (r.size * 8)) - 1) << (off * 8)
+            fd, fm = _sbuf_fresh(_line_addr_of(r.phys_addr))
+            use = fm & span
+            payload_line = (r.data << (off * 8)) & span
+            merged = (payload_line & ~use) | (fd & use)
+            return (merged >> (off * 8)) & ((1 << (r.size * 8)) - 1)
 
         def _stage_evict(line_addr: int):
             """Stage one evict_notify, deduped by line_addr (§3.7/I8).
@@ -819,6 +1090,8 @@ class L1DCacheCL(Component):
         s._line_addr_from = _line_addr_from
         s._plru_walk = _plru_walk
         s._store_effect = _store_effect
+        s._sbuf_fresh = _sbuf_fresh
+        s._sbuf_cam = _sbuf_cam
 
         # ==================================================================
         # Layer 1: CalleeIfcCL methods (buffer-only; R19/R20)
@@ -880,7 +1153,18 @@ class L1DCacheCL(Component):
                 any(x is None for x in s.pending_store_req)
                 and _fifo_admit()
                 and _evict_room(2)  # a store cbo may depart one line
+                and _sbuf_admit()  # §3.8: Sbuffer full => backpressure
             )
+
+        def _sbuf_admit() -> bool:
+            """Sbuffer-full backpressure (§3.8, ADR 0045): the store rdy()
+            deasserts when no entry would be free for an arriving line —
+            never a drop (I10).  The msg-less `rdy()` (R20) cannot see the
+            arriving line, so the check is the conservative free-entry form
+            of the spec's "no free entry and no mergeable entry".  Same-
+            cycle reservations are the absorb site's job (one store slot,
+            one absorb per tick)."""
+            return any(not e.valid for e in s.state_sbuf)
 
         def _va_probe_req_recv(msg: VAProbeReq):
             # Phase A (§1.1): buffer {tag, index} in the req leg; the key
@@ -1041,6 +1325,14 @@ class L1DCacheCL(Component):
         s.cache_ctrl_ack = CallerIfcCL(Type=CacheCtrlAck)
         s.evict_notify = CallerIfcCL(Type=EvictNotify)
 
+        # Status output (§1.17): 1 iff no Sbuffer entry is live (absorbed-
+        # but-undrained stores exist <=> 0).  The ADR 0045 fence-gate term
+        # (P1 durability): feeds the parent's has_stores_to_wb aggregation
+        # (PSQ §3.5 ADR-0045 amendment) across the TB boundary.  Driven by
+        # up_once_sbuf_status below (combinational @update_once wire, not a
+        # method call — it must not close a scheduling loop, §1.17).
+        s.sbuf_empty = OutPort(Bits1)
+
         # ==================================================================
         # Layer 2-4: @update_once blocks (Phase A -> B -> C, §4.3)
         # ==================================================================
@@ -1055,7 +1347,10 @@ class L1DCacheCL(Component):
                 overwrite).  The victim's evict_notify and the (c) same-cycle
                 cbo suppression are staged by up_once_classify, the single
                 writer of next_evict_push / next_refill_suppress.
-            (b) P4 same-cycle store merge into the staged line data.
+            (b) SUPERSEDED by the Sbuffer overlay (ADR 0045, §3.4 (b)): the
+                staged line stays raw; the freshest-view overlay at the
+                commit (Phase B2) and on every read path (§3.9 (f)) provides
+                the same-cycle store visibility.
 
             R5 (2026-11-02): this block is pending_refill's last consumer, so
             it consumes the entry into next_refill_target and clears the
@@ -1096,20 +1391,7 @@ class L1DCacheCL(Component):
                     s.next_refill_evict_line_addr = _line_addr_from(
                         index, way
                     )
-            s.next_refill_line_data = r.line_data
-
-            # (b) P4 same-cycle store merge (NONE/ZERO data stores only).
-            st = s.pending_store_req[0] if s._cfg_write_ports == 1 else None
-            if (
-                st is not None
-                and st.cbo_type in (CboType.NONE.value, CboType.ZERO.value)
-                and st.memory_type == MemoryType.CACHEABLE.value
-                and _line_addr_of(st.phys_addr) == r.line_addr
-            ):
-                _ea, _es, _ed = _store_effect(st)
-                s.next_refill_line_data = _merge_bytes(
-                    s.next_refill_line_data, _ea, _es, _ed
-                )
+            s.next_refill_line_data = r.line_data  # raw; overlay at commit (P4)
 
         @update_once
         def up_once_classify():
@@ -1127,7 +1409,10 @@ class L1DCacheCL(Component):
             s.next_fifo_push_epoch = s.state_fifo_epoch
             s.next_evict_push_count = 0
             s.next_ack_push_count = 0
-            s.next_store_merge = None
+            s.next_sbuf_absorb = None
+            s.next_sbuf_drop_idx = -1
+            s.next_sbuf_prio_idx = -1
+            s.next_store_beat = False
             s.next_plru_touch_count = 0
             s.next_ctrl_inval_count = 0
             s.next_refill_suppress = False
@@ -1185,12 +1470,20 @@ class L1DCacheCL(Component):
                         s.pending_load_req[i] = None
                     continue
                 hit, src, way, line = _lookup(req.paddr)
-                if hit:
+                # Freshest view (§3.9 (f)): arrays/staged overlaid with the
+                # line's buffered bytes.  Hit rule: arrays/staged hit OR the
+                # buffer covers the whole queried size-byte span.
+                fd, fm = _sbuf_fresh(_line_addr_of(req.paddr))
+                off = _byte_offset(req.paddr)
+                span = ((1 << (req.size * 8)) - 1) << (off * 8)
+                if hit or (fm & span) == span:
+                    base = line if hit else 0
+                    fresh = (base & ~fm) | (fd & fm)
                     if _fifo_push(
                         _CHAN_LOAD,
                         req.idx,
                         req.is_frag1,
-                        _extract_bytes(line, req.paddr, req.size),
+                        _extract_bytes(fresh, req.paddr, req.size),
                         False,
                         0,  # I7: hit => fault 0
                         req.cflow_hint,  # G-41 stamped from the request
@@ -1213,51 +1506,101 @@ class L1DCacheCL(Component):
                     )
                     s.pending_load_req[i] = None
 
-            # ---- store classification (§3.2) ----
+            # ---- store classification (§3.2 — Sbuffer absorb, P1) ----
             req = s.pending_store_req[0] if s._cfg_write_ports == 1 else None
-            if req is not None and s.l1d_pl2_store_req.rdy():
-                is_data = req.cbo_type in (
-                    CboType.NONE.value,
-                    CboType.ZERO.value,
-                )
-                cacheable = req.memory_type == MemoryType.CACHEABLE.value
-                hit = False
-                if cacheable and is_data:
-                    hit, src, way, _line = _lookup(req.phys_addr)
-                    if hit and src == _SRC_ARRAY:
-                        # I5 update-on-hit (staged hits merged in Phase A).
-                        _ea, _es, _ed = _store_effect(req)
-                        _stage_merge(
-                            _extract_index(req.phys_addr),
-                            way,
-                            _byte_offset(_ea),
-                            _es,
-                            _ed,
+            if req is not None:
+                if req.memory_type != MemoryType.CACHEABLE.value:
+                    # NC/IO (§3.2 step 2a, §3.9 (d)/(e)): never buffered;
+                    # the one-shot beat issues only after every older live
+                    # entry has drained (device-visible order).
+                    if _sbuf_oldest_clear() and s.l1d_pl2_store_req.rdy():
+                        s.l1d_pl2_store_req(
+                            _make_l1d_pl2_store_req(
+                                phys_addr=req.phys_addr,
+                                size=req.size,
+                                data=req.data,
+                                cbo_type=req.cbo_type,
+                                idx=req.idx,
+                                is_frag1=req.is_frag1,
+                                memory_type=req.memory_type,
+                            )
                         )
-                        _stage_touch(_extract_index(req.phys_addr), way)
-                if req.cbo_type in (CboType.INVAL.value, CboType.FLUSH.value):
-                    _cbo_react(
-                        req.cbo_type,
-                        _line_addr_of(req.phys_addr),
-                        ack=False,
-                        ack_tag=0,
-                        victim_open=victim_open,
-                    )
-                # P1: unconditional write-through forwarding in the accept
-                # cycle; maintenance ops never request a push (§3.2 2f).
-                s.l1d_pl2_store_req(
-                    _make_l1d_pl2_store_req(
-                        phys_addr=req.phys_addr,
-                        size=req.size,
-                        data=req.data,
-                        cbo_type=req.cbo_type,
-                        idx=req.idx,
-                        is_frag1=req.is_frag1,
-                        memory_type=req.memory_type,
-                        want_refill=is_data and cacheable and not hit,
-                    )
-                )
-                s.pending_store_req[0] = None
+                        s.next_store_beat = True
+                        s.pending_store_req[0] = None
+                elif req.cbo_type in (
+                    CboType.INVAL.value,
+                    CboType.CLEAN.value,
+                    CboType.FLUSH.value,
+                ):
+                    # Store-channel cbo (§3.2 step 2c): Sbuffer
+                    # pre-reaction (P8) THEN the scalar maintenance beat
+                    # (§1.10 kind 2); completion via the §3.5 relay — NOT
+                    # absorb-completed (I7: fault = the PL2 fault).
+                    line = _line_addr_of(req.phys_addr)
+                    eidx = _sbuf_cam(line)
+                    if req.cbo_type == CboType.INVAL.value:
+                        # INVAL: drop the line's entry (Zicbom-legal
+                        # discard), then the local reaction (§3.6 table).
+                        if s.l1d_pl2_store_req.rdy():
+                            if eidx >= 0:
+                                s.next_sbuf_drop_idx = eidx
+                            _cbo_react(
+                                req.cbo_type,
+                                line,
+                                ack=False,
+                                ack_tag=0,
+                                victim_open=victim_open,
+                            )
+                            s.l1d_pl2_store_req(
+                                _make_l1d_pl2_store_req(
+                                    phys_addr=req.phys_addr,
+                                    size=req.size,
+                                    data=req.data,
+                                    cbo_type=req.cbo_type,
+                                    idx=req.idx,
+                                    is_frag1=req.is_frag1,
+                                    memory_type=req.memory_type,
+                                )
+                            )
+                            s.next_store_beat = True
+                            s.pending_store_req[0] = None
+                    else:
+                        # CLEAN/FLUSH: drain the line's entry FIRST (§3.9
+                        # (c) — the buffered bytes must survive the
+                        # writeback), then the local reaction + beat.
+                        if eidx >= 0:
+                            s.next_sbuf_prio_idx = eidx  # hold the slot
+                        elif s.l1d_pl2_store_req.rdy():
+                            _cbo_react(
+                                req.cbo_type,
+                                line,
+                                ack=False,
+                                ack_tag=0,
+                                victim_open=victim_open,
+                            )
+                            s.l1d_pl2_store_req(
+                                _make_l1d_pl2_store_req(
+                                    phys_addr=req.phys_addr,
+                                    size=req.size,
+                                    data=req.data,
+                                    cbo_type=req.cbo_type,
+                                    idx=req.idx,
+                                    is_frag1=req.is_frag1,
+                                    memory_type=req.memory_type,
+                                )
+                            )
+                            s.next_store_beat = True
+                            s.pending_store_req[0] = None
+                else:
+                    # NONE/ZERO data store: absorb + absorb-completion
+                    # (§3.2 step 2b, P1).  No array write (I5), no PL2
+                    # traffic, no plru_touch at absorb; the completion
+                    # certifies absorption + program-order merge only.
+                    if _fifo_push(
+                        _CHAN_STORE, req.idx, req.is_frag1, 0, False, 0, 0
+                    ):
+                        _stage_sbuf_absorb(req)
+                        s.pending_store_req[0] = None
 
             # ---- two-phase VIPT probe (§3.3, P6) ----
             # The two intake legs (pending_probe_req / pending_probe_pa)
@@ -1280,9 +1623,20 @@ class L1DCacheCL(Component):
                 # The PA leg's memory_type is the meaningful one (B5);
                 # NC/IO can never hit (I6/P5).
                 if pa.memory_type == MemoryType.CACHEABLE.value:
-                    hit, _src, _way, line = _lookup(pa.paddr)
-                    if hit:
-                        data = _extract_word(line, pa.paddr)
+                    a_hit, _src, _way, line = _lookup(pa.paddr)
+                    # §3.9 (f) hit rule: arrays/staged hit OR the buffer
+                    # covers the whole 64-bit word; extract the freshest
+                    # view (arrays/staged overlaid with buffered bytes).
+                    fd, fm = _sbuf_fresh(_line_addr_of(pa.paddr))
+                    woff = _byte_offset(pa.paddr) & ~(
+                        s._cfg_data_width // 8 - 1
+                    )
+                    span = ((1 << s._cfg_data_width) - 1) << (woff * 8)
+                    if a_hit or (fm & span) == span:
+                        base = line if a_hit else 0
+                        fresh = (base & ~fm) | (fd & fm)
+                        hit = True
+                        data = _extract_word(fresh, pa.paddr)
                 if _fifo_push(_CHAN_PROBE, e.tag, False, data, hit, 0, 0):
                     s.pending_probe_req[i] = None
                     s.pending_probe_pa[pa_j] = None
@@ -1291,7 +1645,14 @@ class L1DCacheCL(Component):
             # ---- PL2 response relay (§3.5; fault verbatim, I7) ----
             r = s.pending_pl2_load_resp
             if r is not None and _fifo_push(
-                _CHAN_LOAD, r.idx, r.is_frag1, r.data, False, r.fault, r.cflow_hint
+                _CHAN_LOAD,
+                r.idx,
+                r.is_frag1,
+                _overlay_payload(r),  # §3.5 step 2: freshest view over the
+                # echoed span (span echo — G-span ruling 2026-11-08)
+                False,
+                r.fault,
+                r.cflow_hint,
             ):
                 s.pending_pl2_load_resp = None
             r = s.pending_pl2_store_resp
@@ -1301,16 +1662,118 @@ class L1DCacheCL(Component):
                 s.pending_pl2_store_resp = None
 
             # ---- CacheCtrl cbo reaction (§3.6 dual trigger) ----
+            # Same Sbuffer pre-reaction as the store-channel trigger (P8):
+            # INVAL drops the line's entry first; CLEAN/FLUSH drain it
+            # first (§3.9 (c)) — the ack fires after the reaction.
             cmd = s.pending_ctrl_cmd
             if cmd is not None:
-                _cbo_react(
-                    cmd.op,
-                    cmd.line_addr,
-                    ack=True,
-                    ack_tag=cmd.tag,
-                    victim_open=victim_open,
+                line = cmd.line_addr
+                eidx = _sbuf_cam(line)
+                if cmd.op == CboType.INVAL.value:
+                    if eidx >= 0:
+                        s.next_sbuf_drop_idx = eidx  # drop (P8), no writeback
+                    _cbo_react(
+                        cmd.op,
+                        line,
+                        ack=True,
+                        ack_tag=cmd.tag,
+                        victim_open=victim_open,
+                    )
+                    s.pending_ctrl_cmd = None
+                elif eidx >= 0:
+                    s.next_sbuf_prio_idx = eidx  # drain-first; hold the cmd
+                else:
+                    _cbo_react(
+                        cmd.op,
+                        line,
+                        ack=True,
+                        ack_tag=cmd.tag,
+                        victim_open=victim_open,
+                    )
+                    s.pending_ctrl_cmd = None
+
+        @update_once
+        def up_once_sbuf_drain():
+            """Phase B2 (§3.9 (b), §4.3): one fire-and-forget drain write.
+
+            Victim = free/PLRU among the drainable entries (§3.9 (b);
+            ORDERED only when oldest, §3.9 (d); the CLEAN/FLUSH
+            drain-priority mark first, §3.9 (c)).  The entry frees at the
+            PL2 rdy() accept + the local merge commit; the local merge
+            writes the entry's masked bytes into the line only if it is
+            valid in the arrays (I5 — never allocates)."""
+            s.next_sbuf_free = None
+            s.next_refill_fresh_data = 0
+
+            # Refill commit content = the freshest view (P4: every
+            # array-write commit commits arrays/staged content overlaid
+            # with the line's buffered bytes — a stale fill can never
+            # clobber them).
+            r = s.next_refill_target
+            if r is not None:
+                fd, fm = _sbuf_fresh(r.line_addr)
+                s.next_refill_fresh_data = (r.line_data & ~fm) | (fd & fm)
+
+            # Drainable set (§3.9 (b)/(d)): non-ORDERED, or ORDERED and the
+            # oldest live entry (creation stamp).
+            oldest = -1
+            for i in range(s._cfg_num_sbuf_lines):
+                e = s.state_sbuf[i]
+                if e.valid and (oldest < 0 or e.stamp < s.state_sbuf[oldest].stamp):
+                    oldest = i
+            drainable = [False] * s._cfg_num_sbuf_lines
+            any_drainable = False
+            for i in range(s._cfg_num_sbuf_lines):
+                e = s.state_sbuf[i]
+                # The INVAL-dropped entry never drains (§3.9 (c): no
+                # writeback of dropped bytes) — excluded this tick.
+                if (
+                    e.valid
+                    and i != s.next_sbuf_drop_idx
+                    and (not e.ordered or i == oldest)
+                ):
+                    drainable[i] = True
+                    any_drainable = True
+            # One store-channel beat per cycle: a Phase-B scalar beat owns
+            # the channel this tick (§1.10 — 1 accept/cycle at PL2).
+            if (
+                not any_drainable
+                or s.next_store_beat
+                or not s.l1d_pl2_store_req.rdy()
+            ):
+                return
+            idx = s.next_sbuf_prio_idx  # §3.9 (c): drain-priority first
+            if idx < 0 or not drainable[idx]:
+                idx = _sbuf_victim(drainable)
+            if idx < 0:
+                return
+            e = s.state_sbuf[idx]
+            data, mask = _sbuf_effective(idx)  # absorb-then-may-drain (§4.3)
+            s.l1d_pl2_store_req(
+                _make_l1d_pl2_store_req(
+                    phys_addr=e.line_addr,
+                    size=s._cfg_cache_line_width,
+                    data=0,
+                    cbo_type=CboType.NONE.value,
+                    idx=0,
+                    is_frag1=False,
+                    memory_type=MemoryType.CACHEABLE.value,
+                    line_data=data,
+                    line_mask=mask,
                 )
-                s.pending_ctrl_cmd = None
+            )
+            index = _extract_index(e.line_addr)
+            tg = _extract_tag(e.line_addr)
+            mi, mw = -1, -1
+            # Parallel scan: OK for small N (8-way CAM tag compare)
+            for way in range(s._cfg_assoc):
+                if (
+                    s.state_tag_valid[index][way]
+                    and s.state_tag_tag[index][way] == tg
+                ):
+                    mi, mw = index, way
+                    break
+            s.next_sbuf_free = _make_drain_op(idx, mi, mw, data, mask)
 
         @update_once
         def up_once_drain():
@@ -1388,7 +1851,30 @@ class L1DCacheCL(Component):
         # Expose blocks for testbench scheduling constraints (§4.1).
         s.up_once_stage_refill = up_once_stage_refill
         s.up_once_classify = up_once_classify
+        s.up_once_sbuf_drain = up_once_sbuf_drain
         s.up_once_drain = up_once_drain
+
+        @update_once
+        def up_once_sbuf_status():
+            """§1.17 sbuf_empty status output (combinational).
+
+            1 iff state_sbuf holds no live entry; a staged absorb counts as
+            absorbed (P1: the accept IS the absorb — its entry commits at
+            the next edge), exactly the old observation-method semantics.
+            Ordered after up_once_classify (the single writer of
+            next_sbuf_absorb, R14b) so the staged absorb is visible in the
+            same cycle it is staged.  The consumer is the parent-level
+            has_stores_to_wb aggregation (PSQ §3.5 ADR-0045 amendment).
+            """
+            empty = 1
+            for i in range(s._cfg_num_sbuf_lines):
+                if s.state_sbuf[i].valid:
+                    empty = 0
+            if s.next_sbuf_absorb is not None:
+                empty = 0
+            s.sbuf_empty @= empty
+
+        s.up_once_sbuf_status = up_once_sbuf_status
 
         # ==================================================================
         # Layer 5: @update_ff — the sole state mutator (R14/R16/R18)
@@ -1402,6 +1888,9 @@ class L1DCacheCL(Component):
                 s.state_tag_tag = _make_tag_tag()
                 s.state_data = _make_data()
                 s._state_repl_bits = _make_repl_bits()
+                s.state_sbuf = _make_sbuf()
+                s.state_sbuf_stamp = 0
+                s.state_sbuf_sel = 0
                 s.state_fifo_data = _make_fifo()
                 s.state_fifo_head = 0
                 s.state_fifo_count = 0
@@ -1432,7 +1921,12 @@ class L1DCacheCL(Component):
                 s.next_ack_push = _make_ack_push()
                 s.next_ack_push_count = 0
                 s.next_ack_pop_count = 0
-                s.next_store_merge = None
+                s.next_sbuf_absorb = None
+                s.next_sbuf_free = None
+                s.next_sbuf_drop_idx = -1
+                s.next_sbuf_prio_idx = -1
+                s.next_store_beat = False
+                s.next_refill_fresh_data = 0
                 s.next_plru_touch = _make_touches()
                 s.next_plru_touch_count = 0
                 s.next_ctrl_inval = _make_invals()
@@ -1511,19 +2005,49 @@ class L1DCacheCL(Component):
                     e = s.next_ctrl_inval[i]
                     s.state_tag_valid[e.index][e.way] = False
 
-                # 4. Store update-on-hit merges (I5).  Applied before the
-                #    refill commit: a merge into a victim way dies with the
-                #    victim (the store is already at PL2 — P1).
-                m = s.next_store_merge
-                if m is not None:
-                    s.state_data[m.index][m.way] = _merge_bytes(
-                        s.state_data[m.index][m.way],
-                        m.offset,
-                        m.size,
-                        m.data,
+                # 4. Sbuffer commit (§4.3 step 4): absorb merges/allocation
+                #    first, then the INVAL drop (§3.9 (c)) and the drain
+                #    free + local masked merge (§3.9 (b)).  A same-cycle
+                #    absorb into a draining entry lands before its free
+                #    (absorb-then-may-drain — the bytes already rode the
+                #    fire-and-forget drain write and the local merge).  A
+                #    drain merge into a victim way dies with the victim at
+                #    step 6 — its bytes already rode the beat.
+                a = s.next_sbuf_absorb
+                if a is not None:
+                    e = s.state_sbuf[a.entry_idx]
+                    if a.alloc:
+                        e.valid = True
+                        e.line_addr = a.line_addr
+                        e.line_data = 0
+                        e.line_mask = 0
+                        e.ordered = a.ordered
+                        e.stamp = s.state_sbuf_stamp
+                        s.state_sbuf_stamp += 1
+                    e.line_data = _merge_bytes(
+                        e.line_data, a.offset, a.size, a.data
                     )
+                    e.line_mask |= ((1 << a.size) - 1) << a.offset
+                    e.ordered = e.ordered or a.ordered
+                    s.state_sbuf_sel = _sbuf_touch_bits(
+                        s.state_sbuf_sel, a.entry_idx
+                    )
+                if s.next_sbuf_drop_idx >= 0:
+                    s.state_sbuf[s.next_sbuf_drop_idx].valid = False
+                d = s.next_sbuf_free
+                if d is not None:
+                    s.state_sbuf[d.entry_idx].valid = False
+                    if (
+                        d.merge_index >= 0
+                        and s.state_tag_valid[d.merge_index][d.merge_way]
+                    ):
+                        bits = _byte_mask_to_bits(d.line_mask)
+                        i, w = d.merge_index, d.merge_way
+                        s.state_data[i][w] = (
+                            s.state_data[i][w] & ~bits
+                        ) | (d.line_data & bits)
 
-                # 5. Staged PLRU touches (load/store PA hits, §2.2).
+                # 5. Staged PLRU touches (load PA hits, §2.2).
                 for i in range(s._cfg_read_ports + s._cfg_write_ports):
                     if i >= s.next_plru_touch_count:
                         break
@@ -1532,17 +2056,19 @@ class L1DCacheCL(Component):
                         s._state_repl_bits[t.index], t.way
                     )
 
-                # 6. Refill commit (§3.4) — the only tag/data array write
-                #    site besides the store merge (I3).  Reads Phase A's
-                #    staged copy (R5): pending_refill was cleared by its
-                #    consumer in the cycle that staged it.
+                # 6. Refill commit (§3.4) — a tag/data array write site
+                #    besides the drain merge (I3/I5).  Reads Phase A's
+                #    staged copy (R5) and commits the freshest view: the
+                #    staged line overlaid with the line's buffered bytes
+                #    (P4 — computed by Phase B2, a stale fill can never
+                #    clobber them).
                 r = s.next_refill_target
                 if r is not None and not s.next_refill_suppress:
                     index = _extract_index(r.line_addr)
                     way = s.next_refill_victim_way
                     s.state_tag_tag[index][way] = _extract_tag(r.line_addr)
                     s.state_tag_valid[index][way] = True
-                    s.state_data[index][way] = s.next_refill_line_data
+                    s.state_data[index][way] = s.next_refill_fresh_data
                     s._state_repl_bits[index] = _plru_touch_bits(
                         s._state_repl_bits[index], way
                     )
@@ -1566,7 +2092,12 @@ class L1DCacheCL(Component):
             M(s.pl2_refill_push) < U(up_once_stage_refill),
             M(s.cache_ctrl_cmd) < U(up_once_stage_refill),
             U(up_once_stage_refill) < U(up_once_classify),
-            U(up_once_classify) < U(up_once_drain),
+            U(up_once_classify) < U(up_once_sbuf_drain),
+            U(up_once_sbuf_drain) < U(up_once_drain),
+            # §1.17: the sbuf_empty status reads next_sbuf_absorb, staged by
+            # up_once_classify (its single writer, R14b) — same-cycle, so the
+            # gate term sees the staged absorb in its accept cycle.
+            U(up_once_classify) < U(up_once_sbuf_status),
             # R7 (2026-11-02): order the Layer-1 rdy lookaheads that read
             # same-tick state, so they are not schedule-lucky.  Both halves
             # order the rdy READ before the producer whose this-cycle effect
@@ -1594,7 +2125,9 @@ class L1DCacheCL(Component):
         )
 
     # ==================================================================
-    # TB observation API (spec §1.16) — a CL method call, NOT a port.
+    # TB observation API (spec §1.16) — CL method calls, NOT ports.
+    # (§1.17's sbuf_empty is the OutPort status output driven by
+    # up_once_sbuf_status, not a method.)
     # ==================================================================
 
     def peek_line(s, line_addr: int) -> Optional[int]:
@@ -1602,19 +2135,20 @@ class L1DCacheCL(Component):
         for `line_addr` (byte *i* at bits [8i+7:8i]), or None if the block
         does not currently know the line (spec §1.16).
 
-        Read-only: no PLRU touch, no state change.  Included: committed
-        array content (post update-on-hit), the staged refill (post the P4
-        same-cycle store merge), and store bytes accepted but not yet
-        merged (write-through in-flight window).  Pending maintenance ops
-        (cbo) are not reflected — peek reports content knowledge, not
-        validity futures.  The TB checks L1D BEFORE PL2 (§0 note).
+        Read-only: no PLRU touch, no state change.  Returns the P4
+        freshest view: arrays/staged content overlaid with the line's
+        live Sbuffer entry bytes and same-cycle intake store bytes
+        (§3.9 (f), buffer wins where masked).  Sbuffer-only content is
+        returned over a zero base (the covered bytes).  Pending
+        maintenance ops (cbo) are not reflected — peek reports content
+        knowledge, not validity futures.  The TB checks L1D BEFORE PL2
+        (§0 note).
         """
         la = line_addr & ~(s._cfg_cache_line_width - 1)
         line = None
-        way = -1
         r = s.next_refill_target
         if r is not None and r.line_addr == la:
-            line = s.next_refill_line_data  # post same-cycle merge (P4)
+            line = s.next_refill_line_data  # staged content (P4)
         else:
             index = (la >> s._cfg_block_offset_width) & (
                 (1 << s._cfg_index_width) - 1
@@ -1627,28 +2161,9 @@ class L1DCacheCL(Component):
                     and s.state_tag_tag[index][w] == tg
                 ):
                     line = s.state_data[index][w]
-                    way = w
                     break
-            if line is not None:
-                m = s.next_store_merge
-                if m is not None and m.index == index and m.way == way:
-                    mask = ((1 << (m.size * 8)) - 1) << (m.offset * 8)
-                    line = (line & ~mask) | (
-                        (m.data << (m.offset * 8)) & mask
-                    )
+        fd, fm = s._sbuf_fresh(la)  # live entry + staged absorb + intake
         if line is None:
-            return None
-        # Accepted-but-unmerged store bytes (the write-through in-flight
-        # window: the store sits in the intake slot or its merge is staged).
-        st = s.pending_store_req[0] if s._cfg_write_ports == 1 else None
-        if (
-            st is not None
-            and st.cbo_type in (CboType.NONE.value, CboType.ZERO.value)
-            and st.memory_type == MemoryType.CACHEABLE.value
-            and (st.phys_addr & ~(s._cfg_cache_line_width - 1)) == la
-        ):
-            _ea, _es, _ed = s._store_effect(st)
-            off = _ea & (s._cfg_cache_line_width - 1)
-            mask = ((1 << (_es * 8)) - 1) << (off * 8)
-            line = (line & ~mask) | ((_ed << (off * 8)) & mask)
-        return line
+            # §1.16 Sbuffer-only row: covered bytes over a zero base.
+            return fd if fm else None
+        return (line & ~fm) | (fd & fm)

@@ -570,6 +570,14 @@ class SQStoreCL(Component):
         s.pending_force_complete = False
         s.pending_force_complete_idx = 0
         s.pending_force_complete_processed = False
+        # Pair-atomicity of AMOs (2026-11-08, lrsc-deadlock fix; spec note in
+        # SQStoreCL_SubBlock_Spec.md §3.12): pair_kill pending buffer — the
+        # paired SQ half's resolution when the AMO's LQ half takes the C6
+        # squashed-bypass (a squashed AMO is all-or-nothing).  Multi-slot (up
+        # to cfg_sq_size) so concurrent kills don't collide.  Applied in
+        # up_process_insert.
+        s.pending_pair_kill_count = 0
+        s.pending_pair_kill_idx = [0] * s.cfg_sq_size
         # P1 class I: execute-store ADDR/DATA fields.  Multi-slot (up to
         # cfg_store_ports stores issue per cycle) so concurrent slots don't
         # collide.  Applied in up_process_insert.
@@ -1454,6 +1462,31 @@ class SQStoreCL(Component):
             rdy=lambda: True,
         )
 
+        # Pair-atomicity of AMOs (2026-11-08, lrsc-deadlock fix; spec note in
+        # SQStoreCL_SubBlock_Spec.md §3.12): pair_kill CalleeIfcCL — the LQ
+        # half's C6 squashed-bypass resolves its paired SQ half the same way
+        # (no memory effect, no writeback, entry released, storesToWB
+        # credited back).  The kill counts as the RMW handshake resolution
+        # (set_amo_data is never coming once the AMO RMW was skipped), so
+        # every is_atomic entry reaches amo_data_ready exactly once —
+        # handshake or pair-kill — and the writeback engine's
+        # `is_atomic and not amo_data_ready` gate can never wait forever.
+        def _pair_kill_method():
+            def method(idx):
+                if (
+                    0 <= idx < s.cfg_sq_size
+                    and s.pending_pair_kill_count < s.cfg_sq_size
+                ):
+                    s.pending_pair_kill_idx[s.pending_pair_kill_count] = idx
+                    s.pending_pair_kill_count += 1
+
+            return method
+
+        s.pair_kill = CalleeIfcCL(
+            method=_pair_kill_method(),
+            rdy=lambda: True,
+        )
+
         # Note: retire_store CalleeIfcCL was ELIMINATED by ADR 0021 C7.
         # state_store_head is now advanced by up_ff_store_complete batch-pop
         # (Spec §3.11) when consecutive completed=1 entries are at the SQ head.
@@ -1965,6 +1998,34 @@ class SQStoreCL(Component):
                     s.next_sq_A[idx]["completed"] = True
                 s.pending_force_complete_processed = True
 
+            # Pair-atomicity of AMOs (2026-11-08, lrsc-deadlock fix; spec note
+            # in SQStoreCL_SubBlock_Spec.md §3.12): apply pair_kill — a
+            # squashed AMO is all-or-nothing.  amo_data_ready: the pair-kill
+            # IS the RMW handshake resolution (set_amo_data will never fire
+            # once the AMO RMW was skipped) — exactly-once with the
+            # handshake, so the is_atomic writeback gate can never wait
+            # forever.  execute_resp_notified: the store-executed
+            # self-notification must never fire for a killed pair half (and
+            # the one-shot flag closes the same-tick race with
+            # up_once_waiting_data_to_executed's amo_data_ready gate).
+            # is_squashed: the sticky no-memory-effect marker (never write
+            # memory even if a stale path resurrects canWB).  completed:
+            # released like the squashed-store bypass (P1 class H); the
+            # authoritative storesToWB recompute in up_clear credits back
+            # the count.
+            for _pk in range(s.cfg_sq_size):
+                if _pk >= s.pending_pair_kill_count:
+                    break
+                _pk_idx = s.pending_pair_kill_idx[_pk]
+                if _pk_idx < s.cfg_sq_size:
+                    _pk_e = s.next_sq_A[_pk_idx]
+                    if _pk_e["valid"] and _pk_e["is_atomic"]:
+                        _pk_e["amo_data_ready"] = True
+                        _pk_e["execute_resp_notified"] = True
+                        _pk_e["is_squashed"] = True
+                        _pk_e["completed"] = True
+            s.pending_pair_kill_count = 0
+
             # ADR 0041: Process disable_barrier — the aq load's EXECUTE event.
             # Clear the placeholder's barrier bit; that single bit flip both
             # un-bars FUTURE loads (the un-scanned scan skips a disabled
@@ -2309,6 +2370,16 @@ class SQStoreCL(Component):
                     entry["valid"]
                     and entry["fsm"] == "executed"
                     and not entry["execute_resp_notified"]
+                    # Pair-atomicity of AMOs (2026-11-08, lrsc-deadlock fix;
+                    # spec note in SQStoreCL_SubBlock_Spec.md §3.12): an
+                    # is_atomic SQ half MUST NOT self-report "store executed"
+                    # before the RMW handshake (set_amo_data -> amo_data_ready)
+                    # has landed — an AMO never self-reports executed
+                    # prematurely, and its shared ROB entry must not retire on
+                    # such a notification (the early retire commit-pops the
+                    # still-in-flight LQ half and strands the writeback engine
+                    # on the is_atomic amo_data_ready gate).
+                    and (not entry["is_atomic"] or entry["amo_data_ready"])
                 ):
                     if os.environ.get("LRSC_DEBUG") and entry["is_sc"]:
                         print(
@@ -3234,6 +3305,11 @@ class SQStoreCL(Component):
             M(s.disable_barrier.rdy) < U(up_process_insert),
             M(s.force_complete) < U(up_process_insert),
             M(s.force_complete.rdy) < U(up_process_insert),
+            # Pair-atomicity of AMOs (2026-11-08): pair_kill buffered by the
+            # parent's up_process must land in up_process_insert before the
+            # same-tick chain consumers (W-block notification scan).
+            M(s.pair_kill) < U(up_process_insert),
+            M(s.pair_kill.rdy) < U(up_process_insert),
             M(s.set_execute_fields) < U(up_process_insert),
             M(s.set_execute_fields.rdy) < U(up_process_insert),
             M(s.set_store_data) < U(up_process_insert),
@@ -3389,6 +3465,9 @@ class SQStoreCL(Component):
                 s.pending_disable_barrier = False
                 s.pending_disable_barrier_idx = 0
                 s.pending_fence_pop_tid = [False] * s.cfg_max_threads
+                # Pair-atomicity of AMOs (2026-11-08): reset pair_kill buffer.
+                s.pending_pair_kill_count = 0
+                s.pending_pair_kill_idx = [0] * s.cfg_sq_size
                 # P1 class H: reset force_complete pending state.
                 s.pending_force_complete = False
                 s.pending_force_complete_idx = 0

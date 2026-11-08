@@ -33,9 +33,11 @@ if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
+    Bits1,
     CalleeIfcCL,
     CallerIfcCL,
     Component,
+    InPort,
     M,
     U,
 )
@@ -257,6 +259,19 @@ class O3CoreCL(Component):
         s.lsq_dcache_store_pa_req = s.iew.lsq_dcache_store_pa_req
         s.lsq_dcache_load_resp = s.iew.lsq_dcache_load_resp
         s.lsq_dcache_store_resp = s.iew.lsq_dcache_store_resp
+
+        # ------------------------------------------------------------------
+        # External interfaces — ADR 0045 fence-gate term (L1D §1.17
+        # sbuf_empty status, PSQ §3.5 amendment).  Real InPort + parent->
+        # child connection to IEW.LSQ (same idiom as IEW: a Python alias of
+        # the child signal breaks check_top_level_inports for top-of-test
+        # instantiations).  Tie-off 0 = nothing buffered: an unwired input
+        # leaves the default/bare-metal has_stores_to_wb aggregation
+        # unchanged.
+        # ------------------------------------------------------------------
+
+        s.stores_pending_ext = InPort(Bits1)
+        s.iew.stores_pending_ext //= s.stores_pending_ext
 
         # ------------------------------------------------------------------
         # External interfaces — Invalidation (CalleeIfcCL inputs, aliased

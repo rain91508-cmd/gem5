@@ -97,7 +97,7 @@ class TestLD7Cbo:
         tick(h, 1)
         q = h.pl2.store_reqs[0]
         assert q.cbo_type == CBO_INVAL  # forwarded verbatim (P1)
-        assert q.want_refill is False  # maintenance never requests a push
+        assert not hasattr(q, "want_refill")  # §1.10: field gone with P3
         tick(h, 1)  # commit cycle
         assert [e.line_addr for e in h.sink_evict.pop_all()] == [0x000]
         assert h.sink_ack.pop_all() == []  # store trigger: no ack
@@ -133,27 +133,35 @@ class TestLD7Cbo:
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == _bytes_at(data, 0x100, 8)
 
-    def test_ld_708_store_channel_zero_is_ordinary_store(self):
+    def test_ld_708_store_channel_zero_absorbs(self):
+        # §9 T17 (§3.6 ZERO row, §3.2 step 2b): ZERO is the Sbuffer absorb
+        # path — scalar ZERO merges like an ordinary store; the block form
+        # (size == CacheBlkSize) absorbs as mask=all, data 0 (payload
+        # ignored).  Both drain normally (§3.9 (b)).
         h = make_harness()
         data = _pattern_line(0x70)
         fill_line(h.dut, 0x100, data, way=0)
-        # ZERO on a hit: merges like a store (P3 path), want_refill False.
         h.src_store.pending = make_store_req(
             phys_addr=0x104, size=4, data=0x0DDBA11, idx=1, cbo_type=CBO_ZERO
         )
         tick(h, 1)
-        assert h.pl2.store_reqs[0].cbo_type == CBO_ZERO
-        assert h.pl2.store_reqs[0].want_refill is False
+        assert h.pl2.store_reqs == []  # absorb: no PL2 beat at accept
         tick(h, 1)
         h.src_load.pending = make_load_req(paddr=0x104, size=4, idx=2)
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == 0x0DDBA11
-        # ZERO on a miss: ordinary store miss => want_refill True.
+        # ZERO block form: full-line entry, mask=all, data 0.
         h.src_store.pending = make_store_req(
-            phys_addr=0x300, size=8, data=0xF00D, idx=3, cbo_type=CBO_ZERO
+            phys_addr=0x300, size=64, data=0xF00D, idx=3, cbo_type=CBO_ZERO
         )
-        tick(h, 1)
-        assert h.pl2.store_reqs[-1].want_refill is True
+        tick(h, 2)
+        d1 = [q for q in h.pl2.store_reqs if q.phys_addr == 0x100 and q.line_mask]
+        d3 = [q for q in h.pl2.store_reqs if q.phys_addr == 0x300 and q.line_mask]
+        assert len(d1) == 1 and d1[0].line_mask == 0xF << 4  # scalar ZERO
+        assert d1[0].line_data == 0x0DDBA11 << (4 * 8)
+        assert len(d3) == 1
+        assert d3[0].line_mask == (1 << 64) - 1  # mask=all (§3.9 (a))
+        assert d3[0].line_data == 0  # data 0, payload ignored
 
     def test_ld_709_same_cycle_refill_suppressed_by_cbo(self):
         # Push of X racing a cbo INVAL of X: the push is accepted (PL2 is
@@ -281,14 +289,13 @@ class TestLD9Backpressure:
         h.src_store.pending = make_store_req(phys_addr=0x000, size=8, data=1, idx=7)
         h.src_probe_a.pending = make_probe_req(tag=1, vaddr=0x000)
         h.src_probe_b.pending = make_probe_pa(tag=1, paddr=0x000)
-        tick(h, 1)
-        h.pl2.out_store_resp.append(make_pl2_store_resp(idx=7, fault=0))
         tick(h, 4)
         assert h.sink_store.count() == 0
         assert h.sink_probe.count() == 0
         h.sink_store.stall = False
         h.sink_probe.stall = False
         tick(h, 3)
+        # P1: the store completed at absorb — no PL2 store_resp is needed.
         assert h.sink_store.pop_all()[0].idx == 7
         assert h.sink_probe.pop_all()[0].hit is True
 
@@ -349,6 +356,12 @@ class TestLD10Geometry:
 
 class TestLD13Invariants:
     def test_ld_1301_mixed_traffic_invariant_counters(self):
+        # §9 T13 (I1–I10 "Check" clauses, ADR 0045 amendments): every
+        # accepted store is absorbed and reaches PL2 exactly once via its
+        # drain write (I1: bytes covered by drains == bytes absorbed);
+        # absorb-completion for every cacheable store (I10 credit check);
+        # NC/IO never requests a refill (I6); one evict_notify per
+        # departure (I8); hit responses carry fault 0 (I7).
         h = make_harness()
         line_a = _pattern_line(0xE0)
         fill_line(h.dut, 0x000, line_a, way=0)  # set 0 way 0 (A)
@@ -361,32 +374,32 @@ class TestLD13Invariants:
         tick(h, 2)
         assert h.sink_load.pop_all()[0].fault == 0  # I7: hit => fault 0
         accepted += 1
-        # 2. load miss + relayed resp (no push scripted)
+        # 2. load miss + relayed resp (span echo; no push scripted)
         h.src_load.pending = make_load_req(paddr=0x500, size=8, idx=2)
         tick(h, 1)
         accepted += 1
         h.pl2.out_load_resp.append(
-            make_pl2_load_resp(idx=2, data=0x33, fault=0, cflow_hint=2)
+            make_pl2_load_resp(
+                idx=2, data=0x33, fault=0, cflow_hint=2,
+                phys_addr=0x500, size=8,  # G-span echo (§1.9)
+            )
         )
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == 0x33
-        # 3. store hit on A (merged) — must be forwarded (I1)
+        # 3. store on A — absorbed, not forwarded (P1)
         h.src_store.pending = make_store_req(
             phys_addr=0x004, size=4, data=0xFEED, idx=1
         )
         tick(h, 2)
         accepted += 1
-        # 4. store miss — forwarded with want_refill (P2/P3)
+        # 4. store on a cold line — absorbed (P1)
         h.src_store.pending = make_store_req(
             phys_addr=0x600, size=8, data=0x22, idx=2
         )
-        tick(h, 1)
+        tick(h, 2)
         accepted += 1
-        assert h.pl2.store_reqs[-1].want_refill is True
-        h.pl2.out_store_resp.append(make_pl2_store_resp(idx=1, fault=0))
-        h.pl2.out_store_resp.append(make_pl2_store_resp(idx=2, fault=0))
-        tick(h, 4)
-        assert sorted(r.idx for r in h.sink_store.pop_all()) == [1, 2]
+        assert h.sink_store.count() == 2  # both absorb-completed (I10)
+        h.sink_store.pop_all()
         # 5. NC load — forwarded with want_refill forced False (I6)
         h.src_load.pending = make_load_req(
             paddr=0x700, size=8, idx=3, memory_type=NC
@@ -395,7 +408,9 @@ class TestLD13Invariants:
         accepted += 1
         assert h.pl2.load_reqs[-1].want_refill is False
         h.pl2.out_load_resp.append(
-            make_pl2_load_resp(idx=3, data=0x44, cflow_hint=3)
+            make_pl2_load_resp(
+                idx=3, data=0x44, cflow_hint=3, phys_addr=0x700, size=8
+            )
         )
         tick(h, 2)
         h.sink_load.pop_all()
@@ -405,7 +420,7 @@ class TestLD13Invariants:
         tick(h, 2)
         assert h.sink_probe.pop_all()[0].hit is True
         accepted += 1
-        # 7. PLRU eviction: the load/store hits touched PLRU away from A,
+        # 7. PLRU eviction: the load hit on A touched PLRU away from A,
         #    so the push victim is way 1 (line 0x200).
         h.pl2.out_refill.append(make_refill(0x400, _pattern_line(0xE3)))
         tick(h, 2)
@@ -415,11 +430,19 @@ class TestLD13Invariants:
         tick(h, 2)
         assert [e.line_addr for e in h.sink_evict.pop_all()] == [0x000]
 
-        # I1: every accepted store forwarded to PL2, unconditionally.
-        stores = [q for q in h.pl2.store_reqs]
-        assert len(stores) == 2
-        # I6: NC/IO accesses never request a refill.
-        for q in h.pl2.load_reqs + h.pl2.store_reqs:
+        # I1 (amended): each absorbed store reaches PL2 exactly once via
+        # its fire-and-forget drain write; the masks cover exactly the
+        # absorbed bytes (no per-store forwards, no store pushes — P3
+        # retired; the store channel has no want_refill at all, §1.10).
+        drains = [q for q in h.pl2.store_reqs if q.line_mask != 0]
+        assert sorted((q.phys_addr, q.line_mask) for q in drains) == [
+            (0x000, 0xF << 4),
+            (0x600, 0xFF),
+        ]
+        assert all(not hasattr(q, "want_refill") for q in h.pl2.store_reqs)
+        # I6: NC/IO accesses never request a refill (load channel; the
+        # store channel has no want_refill field since P3, §1.10).
+        for q in h.pl2.load_reqs:
             if q.memory_type != CACHEABLE:
                 assert q.want_refill is False
         # I8: exactly one evict_notify per departure (2 scripted above).

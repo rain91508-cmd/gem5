@@ -135,6 +135,7 @@ class StoreToDCacheReq:
     idx: int = 0  # SQ entry index
     is_frag1: bool = False  # True for second fragment of a split store
     memory_type: int = 0  # MemoryType enum value (0=CACHEABLE, 1=NC, 2=IO)
+    barrier: int = 0  # ORDERED marking (ADR 0045 D6); Sbuffer-owned
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -146,6 +147,7 @@ class StoreToDCacheReq:
             "idx": self.idx,
             "is_frag1": bool(self.is_frag1),
             "memory_type": self.memory_type,
+            "barrier": self.barrier,
         }
 
     @classmethod
@@ -159,6 +161,7 @@ class StoreToDCacheReq:
             idx=d.get("idx", 0),
             is_frag1=d.get("is_frag1", False),
             memory_type=d.get("memory_type", 0),
+            barrier=d.get("barrier", 0),
         )
 
 

@@ -460,6 +460,8 @@ class ROBCL(Component):
             the head entry's age must be max_e but ``(tail - rob_idx) % max_e``
             computes 0.  Disambiguate with occupancy; equivalently
             ``((tail - rob_idx - 1) % max_e) + 1`` (domain [1..max_e]).
+            ADR 0010: that domain is for LIVE entries only — the call
+            sites pass live slots (guarded by count > 0).
             """
             max_e = s._state_max_entries[tid]
             if max_e <= 0:

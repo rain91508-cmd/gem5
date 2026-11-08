@@ -73,12 +73,30 @@ Layer 5     `@update_ff` is the sole state mutator and makes no interface
             calls (R14/R16/R18).  Full synchronous reset branch (R17).
 
 Parallel-scan exception (checklist §2, spec §2.2/§8): the MSHR CAM (16),
-push-queue upsert/send scan (8), waiter scans (8) and response-token scans
-are bounded `for i in range(N)` small-N parallel scans — intentional.
+push-queue upsert/send scan (8), waiter scans (8), response-token scans and
+the byte-mask expansion (64, §3.5 kind 1) are bounded `for i in range(N)`
+small-N parallel scans — intentional.
+
+Drain writes (ADR 0045, spec §1.3 kind 1 / §3.5): `line_mask != 0` on the
+store channel marks the Sbuffer's masked cacheline write — fire-and-forget
+(NO `l1d_pl2_store_resp`, NO refill push; pushes are load-driven only).
+`line_mask == all` is a full-line overwrite with NO memory fetch (the
+generalized R3 ZERO form); a partial mask byte-merges on hit and allocates
+ONE STORE-class fetch-merge MSHR on miss whose `{mask, data}` merge
+payloads coalesce (I5 same-class) and merge at install in arrival order.
+A fetch-merge fill error installs nothing and lands in
+`state_drain_err_sticky` (the `state_wb_err_sticky` pattern, §3.9) — there
+is no response to carry it.  The legacy scalar store branch (former §3.5
+kind 4, scalar NONE/ZERO cacheable stores) is DELETED (dead-path deletion
+ruling 2026-11-08): a `line_mask == 0` cacheable store beat is now a
+protocol violation asserted at intake (§3.5 step 4); scalar beats are
+legal only as kind 2 (cbo maintenance) or kind 3 (NC/IO).
 
 Internal record data structures are `@dataclass` (R28) with fixed-size
 pre-allocated arrays (R24).  Implementation-only bookkeeping fields (beyond
-the spec §2.2/§2.4/§2.5 field lists) are: waiter `accept_cycle` (I7 floor),
+the spec §2.2/§2.4/§2.5 field lists) are: waiter `accept_cycle` (I7 floor)
+and `drain_mask` (ADR 0045 drain-write merge payload marker — `data` then
+carries the 512-bit payload, `phys_addr` the line address; never resp-bound),
 MSHR `push_enq_cycle`/`fill_done_cycle` (gate/ordering math), NC slot
 `data`/`memory_type`/`done`/`resp_*` (payload + response staging, freed
 on response emission) and the
@@ -264,6 +282,11 @@ class _Waiter:
     cbo_type: int = 0
     resp_issued: bool = False
     accept_cycle: int = 0
+    # ADR 0045 (§3.5 kind 1): drain-write merge payload marker.  When
+    # non-zero this record is NOT a resp-bound waiter — `data` carries the
+    # 512-bit masked payload, `phys_addr` the line address; it merges at
+    # install like a store waiter and produces no response (§1.4).
+    drain_mask: int = 0
 
 
 @dataclass
@@ -355,6 +378,13 @@ class _RespToken:
     cflow_hint: int = 0
     data: int = 0
     fault: int = 0
+    # ADR 0045 span echo (gap ruling 2026-11-08, G-span; §1.2): the
+    # request's phys_addr/size ride the response so the L1D can map the
+    # payload onto line bytes for its freshest-view relay overlay (L1D
+    # §3.5).  Hit tokens carry them here; waiter/NC responses echo from
+    # those records (the cflow_hint echo pattern).
+    phys_addr: int = 0
+    size: int = 0
     ready_cycle: int = 0
     gate_line: int = -1
     gate_cycle: int = 0
@@ -406,6 +436,9 @@ class PL2CacheCL(Component):
         s._cfg_id_pool = cfg_num_mshrs + cfg_num_wb_entries + cfg_num_nc_slots
         s._cfg_mem_id_width = max(1, (s._cfg_id_pool - 1).bit_length())
         s._cfg_wb_prio_threshold = cfg_num_wb_entries // 2
+        # Full-line byte-valid mask in the §1.3 line_mask domain (64 bits —
+        # one bit per CacheBlkSize byte): `line_mask == all` = overwrite.
+        s._cfg_full_line_mask = (1 << cfg_cache_line_width) - 1
 
         # Response-token table capacity (bounded, R24): in-flight hit
         # tokens + maintenance completions.
@@ -600,7 +633,9 @@ class PL2CacheCL(Component):
             )
 
         # cl_check: const_func
-        def _make_load_tok(idx, is_frag1, cflow_hint, data, ready_cycle):
+        def _make_load_tok(
+            idx, is_frag1, cflow_hint, data, phys_addr, size, ready_cycle
+        ):
             """TOK_LOAD response token carrying the fetched bytes (§4.2)."""
             return _RespToken(
                 kind=TOK_LOAD,
@@ -608,6 +643,8 @@ class PL2CacheCL(Component):
                 is_frag1=is_frag1,
                 cflow_hint=cflow_hint,
                 data=data,
+                phys_addr=phys_addr,
+                size=size,
                 ready_cycle=ready_cycle,
             )
 
@@ -645,40 +682,42 @@ class PL2CacheCL(Component):
             )
 
         # cl_check: const_func
-        def _make_store_waiter(
-            idx,
-            is_frag1,
-            want_refill,
-            memory_type,
-            phys_addr,
-            size,
-            data,
-            cbo_type,
+        def _make_drain_waiter(
+            line_addr,
+            line_mask,
+            line_data,
             accept_cycle,
         ):
-            """Store-class MSHR waiter carrying `data` to merge (§2.2)."""
+            """Drain-write merge payload `{mask, data}` (§3.5 kind 1).
+
+            NOT a resp-bound waiter (§3.4, ADR 0045): it merges at install
+            in arrival order like a store waiter but produces no response
+            and never drives a push (fire-and-forget).
+            """
             return _Waiter(
-                idx=idx,
-                is_frag1=is_frag1,
-                want_refill=want_refill,
-                memory_type=memory_type,
+                want_refill=False,
+                memory_type=MemoryType.CACHEABLE.value,
                 is_load=False,
-                phys_addr=phys_addr,
-                size=size,
-                data=data,
-                cbo_type=cbo_type,
+                phys_addr=line_addr,
+                size=s._cfg_cache_line_width,
+                data=line_data,
+                cbo_type=CboType.NONE.value,
                 accept_cycle=accept_cycle,
+                drain_mask=line_mask,
             )
 
         # cl_check: const_func
-        def _make_load_resp(idx, is_frag1, data, fault, cflow_hint):
-            """L1D load response echoing `cflow_hint` (§1.2 / §1.9)."""
+        def _make_load_resp(idx, is_frag1, data, fault, cflow_hint, phys_addr, size):
+            """L1D load response echoing `cflow_hint` and the request span
+            (`phys_addr`/`size`, the G-span ruling 2026-11-08) per §1.2."""
             return L1DPL2LoadResp(
                 idx=idx,
                 is_frag1=is_frag1,
                 data=data,
                 fault=fault,
                 cflow_hint=cflow_hint,
+                phys_addr=phys_addr,
+                size=size,
             )
 
         # cl_check: const_func
@@ -709,6 +748,9 @@ class PL2CacheCL(Component):
         s._state_mem_id_alloc = 0
         s._state_rr_ptr = 0
         s._state_wb_err_sticky = False
+        # ADR 0045 (§3.9): fetch-merge fill error of a drain write — no
+        # response carries the fault, so it lands here (sticky debug flag).
+        s._state_drain_err_sticky = False
         s._state_cycle = 0
 
         # Occupancy counters, maintained incrementally by up_ff_commit (the
@@ -779,6 +821,7 @@ class PL2CacheCL(Component):
         s._next_push_new_fill = 0
         s._next_nc_done = None  # (slot, resp_data, error)
         s._next_wb_err = False
+        s._next_drain_err = False  # fetch-merge fill error (ADR 0045 §3.9)
         # memport
         s._next_wb_issue = None  # (slot, mem_id)
         s._next_mshr_issue = None  # (slot, mem_id)
@@ -837,6 +880,21 @@ class PL2CacheCL(Component):
         def _merge_bytes(line, off, size, data):
             mask = _byte_mask(size) << (off * 8)
             return (line & ~mask) | ((data & _byte_mask(size)) << (off * 8))
+
+        def _line_mask_to_bits(byte_mask):
+            """Expand the §1.3 byte-valid mask to bit form: byte *i* (bits
+            [8i+7:8i]) enabled iff bit *i* of `byte_mask` is set."""
+            bits = 0
+            for i in range(s._cfg_cache_line_width):
+                if (byte_mask >> i) & 1:
+                    bits |= 0xFF << (8 * i)
+            return bits
+
+        def _merge_masked(line, byte_mask, data):
+            """Byte-merge the `byte_mask`-enabled bytes of `data` into `line`
+            (§3.5 kind 1 drain write; byte *i* at bits [8i+7:8i])."""
+            bits = _line_mask_to_bits(byte_mask)
+            return (line & ~bits) | (data & bits)
 
         def _plru_walk(bits):
             """Tree-PLRU victim way (ICache_Block_Spec §3.7 algorithm)."""
@@ -992,6 +1050,8 @@ class PL2CacheCL(Component):
         s._plru_walk = _plru_walk
         s._extract_bytes = _extract_bytes
         s._merge_bytes = _merge_bytes
+        s._merge_masked = _merge_masked
+        s._line_mask_to_bits = _line_mask_to_bits
         s._is_zero_block = _is_zero_block
 
         def _store_waiter_overlay(line_addr, line):
@@ -1000,7 +1060,9 @@ class PL2CacheCL(Component):
             Bounded (R8): one comparison per MSHR slot — only entries of
             `line_addr` reach the waiter walk, and each walk stops at that
             entry's `num_waiters` (at most one STORE-class MSHR per line,
-            §3.2/I5) — plus this tick's staged coalesces.
+            §3.2/I5) — plus this tick's staged coalesces.  Store waiters
+            are drain payloads only (the legacy scalar waiter is deleted
+            with the kind-4 branch — dead-path deletion 2026-11-08).
             """
             for k in range(s._cfg_num_mshrs):
                 m = s._state_mshr[k]
@@ -1014,18 +1076,16 @@ class PL2CacheCL(Component):
                     if wi >= m.num_waiters:
                         break
                     w = m.waiters[wi]
-                    line = _merge_bytes(
-                        line, _byte_off_of(w.phys_addr), w.size, w.data
-                    )
+                    if w.drain_mask != 0:
+                        line = _merge_masked(line, w.drain_mask, w.data)
             for i in range(s._cfg_intake_slots):
                 if i >= s._next_mshr_coalesce_count:
                     break
                 (ck, cw, _cb) = s._next_mshr_coalesce[i]
                 if s._state_mshr[ck].line_addr != line_addr:
                     continue
-                line = _merge_bytes(
-                    line, _byte_off_of(cw.phys_addr), cw.size, cw.data
-                )
+                if cw.drain_mask != 0:
+                    line = _merge_masked(line, cw.drain_mask, cw.data)
             return line
 
         def _store_overlay(line_addr, line):
@@ -1052,19 +1112,16 @@ class PL2CacheCL(Component):
                 req = s._pending_store_reqs[i]
                 if req is None or req.memory_type != MemoryType.CACHEABLE.value:
                     continue
-                if req.cbo_type not in (
-                    CboType.NONE.value,
-                    CboType.ZERO.value,
-                ):
+                if req.line_mask != 0:
+                    # ADR 0045 drain write (§3.5 kind 1): masked cacheline
+                    # bytes — freshest-wins like any pending store (R3).
+                    if _line_addr_of(req.phys_addr) != line_addr:
+                        continue
+                    line = _merge_masked(line, req.line_mask, req.line_data)
                     continue
-                _ea = req.phys_addr
-                _ed = req.data
-                if _is_zero_block(req):
-                    _ea = _line_addr_of(req.phys_addr)
-                    _ed = 0
-                if _line_addr_of(_ea) != line_addr:
-                    continue
-                line = _merge_bytes(line, _byte_off_of(_ea), req.size, _ed)
+                # Scalar beats carry no cacheable store bytes (kind 2/3
+                # only — §3.5 step 4; the legacy scalar overlay arm is
+                # deleted with the kind-4 branch).
             return line
 
         def _fresh_line(line_addr, fallback):
@@ -1378,9 +1435,14 @@ class PL2CacheCL(Component):
             # arrival-order waiter merge then yields zeros + any later stores'
             # bytes).  Coalesces into an ALREADY-fetching MSHR stay on the
             # normal path (the merge-at-install is equivalent).
+            # ADR 0045 (§3.5 kind 1): a full-mask drain write is this form
+            # generalized — install/refresh as `line_data`, dirty, NO fetch.
             if (
-                waiter.cbo_type == CboType.ZERO.value
-                and waiter.size == s._cfg_cache_line_width
+                waiter.drain_mask == s._cfg_full_line_mask
+                or (
+                    waiter.cbo_type == CboType.ZERO.value
+                    and waiter.size == s._cfg_cache_line_width
+                )
             ):
                 entry.fill_data = 0
                 entry.state = ST_FILL_DONE
@@ -1499,6 +1561,78 @@ class PL2CacheCL(Component):
                 if req is None:
                     continue
                 paddr = req.phys_addr
+                # (0) Sbuffer drain write — `line_mask != 0` (§1.3 kind 1,
+                # §3.5; ADR 0045/P3).  Fire-and-forget masked cacheline
+                # write: NO response (§1.4), NO push (P2 — load-driven only).
+                if req.line_mask != 0:
+                    assert (
+                        (
+                            paddr
+                            & (s._cfg_cache_line_width - 1)
+                        ) == 0
+                        and req.size == s._cfg_cache_line_width
+                        and req.memory_type == MemoryType.CACHEABLE.value
+                    ), (
+                        "PL2CacheCL: drain write must be {line_addr, "
+                        "size=CacheBlkSize, CACHEABLE} (§1.3 kind 1)"
+                    )
+                    line_addr = _line_addr_of(paddr)
+                    index = _index_of(line_addr)
+                    way = _lookup(line_addr)
+                    if way >= 0:
+                        # hit: byte-merge the masked bytes (full mask =
+                        # full-line overwrite), dirty at N+1, PLRU (§3.5).
+                        mask = _line_mask_to_bits(req.line_mask)
+                        s._next_merge[s._next_merge_count] = (
+                            index,
+                            way,
+                            mask,
+                            req.line_data & mask,
+                        )
+                        s._next_merge_count += 1
+                        s._next_plru_touch_intake[
+                            s._next_plru_touch_intake_count
+                        ] = (index, way)
+                        s._next_plru_touch_intake_count += 1
+                        s._pending_store_reqs[i] = None
+                        continue
+                    # miss: `line_mask == all` installs with NO fetch (the
+                    # generalized R3 ZERO form — _attach_miss); a partial
+                    # mask fetches once and merges the masked bytes at
+                    # install (§3.5 kind 1).  A later drain write for the
+                    # line coalesces into the pending fetch-merge (I5).
+                    if _attach_miss(
+                        line_addr,
+                        CLS_STORE,
+                        _make_drain_waiter(
+                            line_addr=line_addr,
+                            line_mask=req.line_mask,
+                            line_data=req.line_data,
+                            accept_cycle=s._state_cycle,
+                        ),
+                    ):
+                        s._pending_store_reqs[i] = None
+                    continue
+                # (4) Protocol violation (§3.5 step 4 — dead-path deletion
+                # ruling 2026-11-08, supersedes the deleted kind-4 legacy
+                # branch): since ADR 0045 the L1D emits regular stores only
+                # as `line_mask != 0` drain writes; a scalar beat is legal
+                # only as kind 2 (cbo maintenance) or kind 3 (NC/IO).  A
+                # `line_mask == 0` cacheable store beat (NONE or the
+                # scalar-ZERO legacy form) is asserted here.
+                assert (
+                    req.cbo_type
+                    in (
+                        CboType.INVAL.value,
+                        CboType.CLEAN.value,
+                        CboType.FLUSH.value,
+                    )
+                    or req.memory_type != MemoryType.CACHEABLE.value
+                ), (
+                    "PL2CacheCL: line_mask==0 cacheable store beat = "
+                    "protocol violation (§3.5 step 4; scalar beats are "
+                    "kind 2 cbo maintenance or kind 3 NC/IO only)"
+                )
                 assert _size_ok(paddr, req.size) or _is_zero_block(req), (
                     "PL2CacheCL: store size must be 1-8 bytes and "
                     "line-contained (§7.1, R1 2026-11-01), or a cbo.zero "
@@ -1549,9 +1683,6 @@ class PL2CacheCL(Component):
 
                 # (2) NC/IO one-shot (§3.8, I4)
                 if req.memory_type != MemoryType.CACHEABLE.value:
-                    assert not req.want_refill, (
-                        "I4: want_refill must be False for NC/IO (§3.8 step 1)"
-                    )
                     slot = _free_nc_slot()
                     if slot < 0:
                         continue  # backpressure: retry
@@ -1572,65 +1703,6 @@ class PL2CacheCL(Component):
                     s._next_nc_new_count = j + 1
                     s._pending_store_reqs[i] = None
                     continue
-
-                # (3) cacheable store (NONE/ZERO): hit merge / miss (§3.5)
-                line_addr = _line_addr_of(paddr)
-                index = _index_of(line_addr)
-                off = _byte_off_of(paddr)
-                way = _lookup(line_addr)
-                if way >= 0:
-                    # R2: a want_refill hit needs a push-queue entry; while
-                    # the queue is full the request keeps its accept slot
-                    # and retries (spec §3.6.3 — pushes are never dropped).
-                    merged = 0
-                    if req.want_refill:
-                        merged = _merge_bytes(
-                            s._state_data[index][way], off, size, data
-                        )
-                        if not _push_upsert_ok(line_addr):
-                            continue
-                    mask = _byte_mask(size) << (off * 8)
-                    value = (data & _byte_mask(size)) << (off * 8)
-                    s._next_merge[s._next_merge_count] = (
-                        index,
-                        way,
-                        mask,
-                        value,
-                    )
-                    s._next_merge_count += 1
-                    s._next_plru_touch_intake[
-                        s._next_plru_touch_intake_count
-                    ] = (index, way)
-                    s._next_plru_touch_intake_count += 1
-                    tok = _make_store_tok(
-                        idx=req.idx,
-                        is_frag1=req.is_frag1,
-                        ready_cycle=s._state_cycle + s._cfg_l2_hit_lat,
-                    )
-                    if req.want_refill:
-                        # post-merge refresh push (I3): content includes
-                        # this store's bytes; gate the response on accept.
-                        _stage_push_upsert_intake(line_addr, merged)
-                        tok.gate_line = line_addr
-                        tok.gate_cycle = s._state_cycle
-                    _stage_token(tok)
-                    s._pending_store_reqs[i] = None
-                    continue
-
-                # miss: allocate-and-merge (P3) via STORE-class MSHR (§3.2)
-                waiter = _make_store_waiter(
-                    idx=req.idx,
-                    is_frag1=req.is_frag1,
-                    want_refill=req.want_refill,
-                    memory_type=req.memory_type,
-                    phys_addr=paddr,
-                    size=size,
-                    data=data,
-                    cbo_type=cbo,
-                    accept_cycle=s._state_cycle,
-                )
-                if _attach_miss(line_addr, CLS_STORE, waiter):
-                    s._pending_store_reqs[i] = None
 
             # ---- load-channel requests (read_ports slots) --------------
             for i in range(s._cfg_read_ports):
@@ -1691,6 +1763,8 @@ class PL2CacheCL(Component):
                             is_frag1=req.is_frag1,
                             cflow_hint=req.cflow_hint,
                             data=data,
+                            phys_addr=paddr,
+                            size=req.size,
                             ready_cycle=s._state_cycle + s._cfg_l2_hit_lat,
                         )
                     )
@@ -1732,6 +1806,22 @@ class PL2CacheCL(Component):
         # Layer 3: up_once_fill — mem resp intake, install, victim WB
         # ---------------------------------------------------------------
 
+        def _mshr_has_drain(k, m):
+            """True when MSHR `k` carries a drain-write merge payload
+            (committed waiters + this tick's staged coalesces)."""
+            for wi in range(s._cfg_max_waiters):
+                if wi >= m.num_waiters:
+                    break
+                if m.waiters[wi].drain_mask != 0:
+                    return True
+            for i in range(s._cfg_intake_slots):
+                if i >= s._next_mshr_coalesce_count:
+                    break
+                (ck, cw, _cb) = s._next_mshr_coalesce[i]
+                if ck == k and cw.drain_mask != 0:
+                    return True
+            return False
+
         def _resolve_fill(k, m, resp):
             """Fill arrival + install attempt for MSHR `k` (spec §3.3).
 
@@ -1746,6 +1836,11 @@ class PL2CacheCL(Component):
                 if error:
                     # §3.9: fault all waiters, skip install, no push.
                     s._next_mshr_fault = k
+                    # ADR 0045 (§3.5/§3.9): a fetch-merge fill error of a
+                    # drain write has no response to carry the fault — the
+                    # sticky debug flag (state_wb_err_sticky pattern).
+                    if _mshr_has_drain(k, m):
+                        s._next_drain_err = True
                     return False
 
             # Victim selection + install decision (§3.3 steps 3-4).
@@ -1817,20 +1912,30 @@ class PL2CacheCL(Component):
                     if wi >= m.num_waiters:
                         break
                     w = m.waiters[wi]
-                    merged = _merge_bytes(
-                        merged, _byte_off_of(w.phys_addr), w.size, w.data
-                    )
+                    if w.drain_mask != 0:
+                        # Drain payload (§3.5 kind 1): masked bytes merge
+                        # in arrival order like scalar store bytes.
+                        merged = _merge_masked(merged, w.drain_mask, w.data)
+                    else:
+                        merged = _merge_bytes(
+                            merged, _byte_off_of(w.phys_addr), w.size, w.data
+                        )
                 for i in range(s._cfg_intake_slots):
                     if i >= s._next_mshr_coalesce_count:
                         break
                     (ck, cw, _cb) = s._next_mshr_coalesce[i]
                     if ck == k and not cw.is_load:
-                        merged = _merge_bytes(
-                            merged,
-                            _byte_off_of(cw.phys_addr),
-                            cw.size,
-                            cw.data,
-                        )
+                        if cw.drain_mask != 0:
+                            merged = _merge_masked(
+                                merged, cw.drain_mask, cw.data
+                            )
+                        else:
+                            merged = _merge_bytes(
+                                merged,
+                                _byte_off_of(cw.phys_addr),
+                                cw.size,
+                                cw.data,
+                            )
             install_dirty = m.access_class == CLS_STORE
             if existing >= 0:
                 install_dirty = install_dirty or s._state_dirty[index][victim]
@@ -1859,6 +1964,7 @@ class PL2CacheCL(Component):
             s._next_push_new_fill = 0
             s._next_nc_done = None
             s._next_wb_err = False
+            s._next_drain_err = False
 
             did_install = False
 
@@ -2215,6 +2321,8 @@ class PL2CacheCL(Component):
                             data=t.data,
                             fault=t.fault,
                             cflow_hint=t.cflow_hint,
+                            phys_addr=t.phys_addr,
+                            size=t.size,
                         )
                     )
                     load_budget -= 1
@@ -2249,6 +2357,8 @@ class PL2CacheCL(Component):
                             data=data,
                             fault=fault,
                             cflow_hint=nc.cflow_hint,
+                            phys_addr=nc.phys_addr,
+                            size=nc.size,
                         )
                     )
                     load_budget -= 1
@@ -2276,6 +2386,10 @@ class PL2CacheCL(Component):
                     if wi >= m.num_waiters:
                         break
                     w = m.waiters[wi]
+                    if w.drain_mask != 0:
+                        # Drain payload (§3.5 kind 1): fire-and-forget — no
+                        # response rides it (§1.4/§3.4, ADR 0045).
+                        continue
                     if w.resp_issued or _waiter_issued_now(k, wi):
                         continue
                     ready = max(
@@ -2284,47 +2398,36 @@ class PL2CacheCL(Component):
                     )
                     if s._state_cycle < ready:
                         continue
-                    # Store completions wait for push ACCEPT (P3); load
-                    # responses are NOT gated on push (§3.4).
-                    if (not w.is_load) and w.want_refill and not (
-                        m.push_done
-                        or _push_event_match(m.line_addr, m.push_enq_cycle)
-                    ):
-                        continue
                     fault = m.fault
-                    if w.is_load:
-                        if load_budget == 0 or not s.l1d_pl2_load_resp.rdy():
-                            continue
-                        # R3 (2026-11-01): answer the FRESH line content —
-                        # committed/pending store merges (incl. ZERO) win over
-                        # the in-flight fill data (a coalesced load that fills
-                        # from stale memory must answer post-merge bytes).
-                        if fresh is None:
-                            fresh = _fresh_line(m.line_addr, m.fill_data)
-                        data = 0 if fault else _extract_bytes(
-                            fresh,
-                            _byte_off_of(w.phys_addr),
-                            w.size,
+                    # Only load waiters are resp-bound (§3.4, ADR 0045):
+                    # the legacy scalar-store completion path is DELETED
+                    # with the kind-4 branch (dead-path deletion 2026-11-08);
+                    # drain payloads never reach here (skipped above).
+                    if load_budget == 0 or not s.l1d_pl2_load_resp.rdy():
+                        continue
+                    # R3 (2026-11-01): answer the FRESH line content —
+                    # committed/pending store merges (incl. ZERO) win over
+                    # the in-flight fill data (a coalesced load that fills
+                    # from stale memory must answer post-merge bytes).
+                    if fresh is None:
+                        fresh = _fresh_line(m.line_addr, m.fill_data)
+                    data = 0 if fault else _extract_bytes(
+                        fresh,
+                        _byte_off_of(w.phys_addr),
+                        w.size,
+                    )
+                    s.l1d_pl2_load_resp(
+                        _make_load_resp(
+                            idx=w.idx,
+                            is_frag1=w.is_frag1,
+                            data=data,
+                            fault=fault,
+                            cflow_hint=w.cflow_hint,
+                            phys_addr=w.phys_addr,
+                            size=w.size,
                         )
-                        s.l1d_pl2_load_resp(
-                            _make_load_resp(
-                                idx=w.idx,
-                                is_frag1=w.is_frag1,
-                                data=data,
-                                fault=fault,
-                                cflow_hint=w.cflow_hint,
-                            )
-                        )
-                        load_budget -= 1
-                    else:
-                        if store_budget == 0 or not s.l1d_pl2_store_resp.rdy():
-                            continue
-                        s.l1d_pl2_store_resp(
-                            _make_store_resp(
-                                idx=w.idx, is_frag1=w.is_frag1, fault=fault
-                            )
-                        )
-                        store_budget -= 1
+                    )
+                    load_budget -= 1
                     s._next_waiter_issued[
                         s._next_waiter_issued_count
                     ] = (k, wi)
@@ -2339,6 +2442,15 @@ class PL2CacheCL(Component):
                 for wi in range(s._cfg_max_waiters):
                     if wi >= m.num_waiters:
                         break
+                    if m.waiters[wi].drain_mask != 0:
+                        # Drain payloads are never resp-bound (§3.4) —
+                        # their effect IS the install merge, so the entry
+                        # frees only after it (§6.1: FREE is a PUSH_PENDING
+                        # transition).
+                        if m.state < ST_PUSH_PENDING:
+                            all_issued = False
+                            break
+                        continue
                     if not (
                         m.waiters[wi].resp_issued
                         or _waiter_issued_now(k, wi)
@@ -2374,6 +2486,7 @@ class PL2CacheCL(Component):
                 s._state_mem_id_alloc = 0
                 s._state_rr_ptr = 0
                 s._state_wb_err_sticky = False
+                s._state_drain_err_sticky = False
                 s._state_cycle = 0
                 s._state_mshr_occ = 0
                 s._state_wb_occ = 0
@@ -2422,6 +2535,7 @@ class PL2CacheCL(Component):
                 s._next_push_new_fill = 0
                 s._next_nc_done = None
                 s._next_wb_err = False
+                s._next_drain_err = False
                 s._next_wb_issue = None
                 s._next_mshr_issue = None
                 s._next_nc_issue = None
@@ -2451,6 +2565,8 @@ class PL2CacheCL(Component):
                 s._state_tok_ptr = s._next_tok_ptr
                 if s._next_wb_err:
                     s._state_wb_err_sticky = True
+                if s._next_drain_err:
+                    s._state_drain_err_sticky = True
 
                 # ---- array writes (§4.4(5): install commits first) ----
                 if s._next_arr_install is not None:
@@ -2799,25 +2915,15 @@ class PL2CacheCL(Component):
             req = s._pending_store_reqs[k]
             if req is None:
                 continue
-            if req.cbo_type not in (
-                CboType.NONE.value,
-                CboType.ZERO.value,
-            ):
+            if req.line_mask != 0:
+                # Drain write (§3.5 kind 1): masked cacheline bytes.
+                if (req.phys_addr & ~(s._cfg_cache_line_width - 1)) != la:
+                    continue
+                line = s._merge_masked(line, req.line_mask, req.line_data)
                 continue
-            if req.memory_type != MemoryType.CACHEABLE.value:
-                continue
-            if (req.phys_addr & ~(s._cfg_cache_line_width - 1)) != la:
-                continue
-            _ea = req.phys_addr
-            _ed = req.data
-            if s._is_zero_block(req):
-                _ea = s._line_addr_of(req.phys_addr)
-                _ed = 0
-            off = _ea & (s._cfg_cache_line_width - 1)
-            mask = ((1 << (req.size * 8)) - 1) << (off * 8)
-            line = (line & ~mask) | (
-                (_ed & ((1 << (req.size * 8)) - 1)) << (off * 8)
-            )
+            # Scalar beats carry no cacheable store bytes (kind 2/3 only —
+            # §3.5 step 4; the legacy scalar overlay arm is deleted with
+            # the kind-4 branch).
         # (c) STORE-class MSHR waiters (accepted; merged at install).
         for k in range(s._cfg_num_mshrs):
             m = s._state_mshr[k]
@@ -2831,9 +2937,6 @@ class PL2CacheCL(Component):
                 if wi >= m.num_waiters:
                     break
                 w = m.waiters[wi]
-                off = w.phys_addr & (s._cfg_cache_line_width - 1)
-                mask = ((1 << (w.size * 8)) - 1) << (off * 8)
-                line = (line & ~mask) | (
-                    (w.data & ((1 << (w.size * 8)) - 1)) << (off * 8)
-                )
+                if w.drain_mask != 0:
+                    line = s._merge_masked(line, w.drain_mask, w.data)
         return line
