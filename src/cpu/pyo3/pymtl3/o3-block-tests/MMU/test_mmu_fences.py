@@ -59,6 +59,7 @@ from .conftest import (
     mk_satp,
     translate_d,
 )
+from .test_mmu_faults_twostage import mk_hgatp
 
 
 # ---------------------------------------------------------------------------
@@ -393,10 +394,14 @@ class TestT18CombinedDiesToBothHfences:
         seed_entry(h, vmid=3, region=0x40000000, ppn=0x41)
         seed_entry(h, vmid=0, region=0x40400000, ppn=0x43)
 
-        # The combined entry answers lookups before the fence.
+        # The combined entry answers lookups before the fence.  The lookup
+        # is UNDER THE SAME VMID the entry was seeded under — the row's own
+        # stimulus ("the same VA under the same VMID"): a combined entry
+        # matches only when ``vmid == request VMID`` (§3.1 step 2, Q26(a)).
+        guest_hgatp = mk_hgatp(mode=8, vmid=3)
         r = translate_d(
             h, make_translate_req(tag=1, vaddr=va_a, cmd=CMD_LD, satp=satp,
-                                  cur_priv=1),
+                                  cur_priv=1, hgatp=guest_hgatp),
         )
         assert r.paddr == 0x41000 and r.l1_hit is True
 
@@ -412,10 +417,11 @@ class TestT18CombinedDiesToBothHfences:
                 "hfence.vvma all-ASID must kill the combined entry (T18)"
             )
 
-        # The same VA no longer hits the dead entry.
+        # The same VA no longer hits the dead entry (same lookup stimulus:
+        # the same VA under the same VMID, Q26(a)).
         r2 = translate_d(
             h, make_translate_req(tag=2, vaddr=va_a, cmd=CMD_LD, satp=satp,
-                                  cur_priv=1),
+                                  cur_priv=1, hgatp=guest_hgatp),
         )
         assert r2.l1_hit is False, "the combined entry must be dead (T18)"
 
