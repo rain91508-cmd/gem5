@@ -121,6 +121,8 @@ from o3.interfaces.l1d_pl2_ifc import (
     PL2RefillPush,
 )
 from o3.itlb_cl import ITLBCL
+from o3.interfaces.mmu_ifc import MMUADWrite, MMUPL2Req
+from o3.mmu_cl import MMUCL
 from o3.l1dcache_cl import L1DCacheCL
 from o3.params import O3Params as P
 from o3.pl2_cache_cl import (
@@ -137,6 +139,7 @@ from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
     Component,
+    U,
     Wire,
     update_ff,
     update_once,
@@ -307,16 +310,73 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
             cfg_max_threads=max_threads,
             cfg_thread_id_width=P.ThreadIdWidth,
         )
-        s.itlb = ITLBCL(
-            cfg_mem_read=s._itlb_walk_mem_read,
+        # Inc 1 (MMU_Test_Plan.md): the landed ITLB is served by the in-core
+        # MMU (ADR 0057 D1) -- MMUCL owns itlb_req/itlb_resp and extends the
+        # DTLB/identity/walker machinery behind the same wire forms.  The
+        # walker's PTE reads ride the PL2 WIRE FORMS (MMU §1.5/§1.6); the
+        # TB-side tap below serves them combinationally through the SAME
+        # ruled peek composition the ITLB callback used (_d_fresh_word), so
+        # walker freshness behavior is unchanged.  (The real PL2CacheCL
+        # gains these ports at Inc 6/9; this tap is the transitional
+        # boundary -- the same shape as the D-side responders.)
+        s.mmu = MMUCL(
             cfg_itlb_size=ITLB_SIZE,
             cfg_max_threads=max_threads,
             cfg_thread_id_width=P.ThreadIdWidth,
         )
+        s._mmu_pl2_reqs = []  # buffered MMUPL2Req (walker PTE reads)
+        s._mmu_ad_writes = []  # buffered MMUADWrite (Svadu leaf CAS)
 
-        # cache <-> ITLB: resolved method nets (acyclic constraint graph).
-        s.icache.itlb_req //= s.itlb.itlb_req
-        s.icache.itlb_resp //= s.itlb.itlb_resp
+        def _mmu_pl2_req_method(req):
+            s._mmu_pl2_reqs.append(req)
+
+        def _mmu_ad_write_method(req):
+            s._mmu_ad_writes.append(req)
+
+        s.mmu_pl2_tap = CalleeIfcCL(
+            method=_mmu_pl2_req_method, rdy=lambda: True, Type=MMUPL2Req
+        )
+        s.mmu_ad_tap = CalleeIfcCL(
+            method=_mmu_ad_write_method, rdy=lambda: True, Type=MMUADWrite
+        )
+
+        # cache <-> MMU: resolved method nets (acyclic constraint graph).
+        s.icache.itlb_req //= s.mmu.itlb_req
+        s.icache.itlb_resp //= s.mmu.itlb_resp
+        s.mmu.mmu_pl2_req //= s.mmu_pl2_tap
+        s.mmu.mmu_pl2_ad_write //= s.mmu_ad_tap
+
+        @update_once
+        def up_mmu_pl2_serve():
+            # Drain the walker's buffered PL2 reads into responses, and the
+            # A/D CAS writes into their responses, BEFORE up_pl2_collect
+            # consumes them (constraint below).  PTE reads go through the
+            # ruled peek chain; the CAS writes the TB memory image (the
+            # same image the retired TB walker used to mutate).  Inc 6
+            # moves both onto the real PL2 with its STORE-class merge.
+            from o3.interfaces.mmu_ifc import MMUADResp, MMUPL2Resp
+
+            while s._mmu_pl2_reqs:
+                r = s._mmu_pl2_reqs.pop(0)
+                data = s._itlb_walk_mem_read(r.paddr) & ((1 << 64) - 1)
+                s.mmu.mmu_pl2_resp(MMUPL2Resp(id=r.id, data=data, fault=0))
+            while s._mmu_ad_writes:
+                r = s._mmu_ad_writes.pop(0)
+                cur = s._itlb_walk_mem_read(r.paddr) & ((1 << 64) - 1)
+                ok = cur == r.expected_pte
+                if ok:
+                    s.mem_write(r.paddr, size=8, data=r.new_pte)
+                s.mmu.mmu_pl2_ad_resp(MMUADResp(id=r.id, success=ok, fault=0))
+
+        s.up_mmu_pl2_serve = up_mmu_pl2_serve
+
+        # Same-cycle ordering: serve PL2 responses after up_walk issues the
+        # reads and before up_pl2_collect consumes them (the wire-form
+        # restatement of the landed cfg_mem_read combinational discipline).
+        s.add_constraints(
+            U(s.mmu.up_walk) < U(s.up_mmu_pl2_serve),
+            U(s.up_mmu_pl2_serve) < U(s.mmu.up_pl2_collect),
+        )
 
         # ------------------------------------------------------------------
         # I-side line-fill memory responder (ICacheMemReq -> TB memory ->
@@ -706,8 +766,12 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         # Q16 (Spec Section 1.7 as updated): a type-0 flush invalidates cache
         # lines AND all ITLB entries (sfence.vma must invalidate address-
         # translation caches).  Types 1/2 stay cache-lines-only.
+        #
+        # Inc 1 (MMU_Test_Plan.md): the pulse now lands on the in-core MMU
+        # (transitionally -- MMU §1.8 retires the pulse at Inc 8 when the
+        # mmu_fence forms are wired; the DTLB sweep rides the same pulse).
         if req.flush_req_type == FLUSH_INVALIDATE_ALL:
-            s.itlb.itlb_invalidate()
+            s.mmu.itlb_invalidate()
 
     def _ic_flush_rdy(s):
         return s.icache.flush_req.rdy()
