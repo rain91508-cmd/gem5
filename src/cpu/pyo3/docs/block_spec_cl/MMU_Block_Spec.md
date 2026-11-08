@@ -84,7 +84,7 @@
 
 ## 2. Internal Data Structures
 
-All four structures are indexed by the same tag triple (Decision 7): `(ASID, VMID, global)`. `ASIDWidth = 16` (`satp` bits 59:44); `VMIDWidth = 14` at RV64, derived from the `hgatp` VMID field as implemented in the tree's own Spike (`riscv-isa-sim/riscv/encoding.h` `HGATP64_VMID`, bits 53:40; `triggers.cc` `VMIDMAX(HSXLEN)` = 14 at HSXLEN 64, 7 at 32). A `global` entry matches any ASID; a non-global entry matches only its own ASID. VMID is matched the same way: a combined two-stage entry carries the VMID it was filled under, and a fence of either stage's form must be able to kill it (Decision 13).
+All four structures are indexed by the same tag triple (Decision 7): `(ASID, VMID, global)`. `ASIDWidth = 16` (`satp` bits 59:44); `VMIDWidth = 14` at RV64, derived from the `hgatp` VMID field as implemented in the tree's own Spike (`riscv-isa-sim/riscv/encoding.h` `HGATP64_VMID`, bits 53:40; `triggers.cc` `VMIDMAX(HSXLEN)` = 14 at HSXLEN 64, 7 at 32). A `global` entry matches any ASID; a non-global entry matches only its own ASID. VMID is matched the same way: a combined two-stage entry carries the VMID it was filled under, and a fence of either stage's form must be able to kill it (Decision 13). **Tag scope (ruled Q24(a), 2026-11-08).** Two entries are the **same tag scope** iff **some request's tag triple would match both**: `global` intersects every ASID, and a single-stage entry's VMID 0 intersects every VMID; a combined entry's VMID — including VMID 0, which is a legal `hgatp` value and does not make a combined entry single-stage — intersects only its own. Same-tag-scope entries with overlapping address ranges may never coexist (§3.10 step 2); this is what makes the D15 single-hit invariant structural.
 
 ### 2.1 ITLB Entry (`state_itlb[ITLBSize]`, `ITLBSize = 16` default)
 
@@ -110,7 +110,7 @@ Same fields as §2.1. Organization: **fully associative, true LRU** (Decision 14
 | Field | Width | Description |
 |-------|-------|-------------|
 | `valid` | 1 | Entry holds a translation |
-| `tag` | 10 | `VA[38:29]` — the VA bits above the 2M offset (see §3.3 for why this one tag serves both sizes the L2 holds) |
+| `vtag` | `AddrWidth - PageOffsetWidth` (52) | Block-base virtual page number, same width convention as §2.1 (4K or 2M base; for Sv39 the live bits are `VA[38:12]`). Matched **size-masked**, the §3.1 rule restated for the L2 (ruled Q22(a), 2026-11-08): the entry's exact block-base VA, never a truncated tag — the drafted 10-bit `VA[38:29]` tag left `VA[20:12]` of a 4K VPN uncovered and let two 4K entries sharing a set alias |
 | `ppn` | `AddrWidth - PageOffsetWidth` (52) | Block-base physical page number (4K or 2M base), same width convention as §2.1 |
 | `size` | 1 | `0 = 4K, 1 = 2M` — **the L2 caps at 2M** (Decision 18); there is no 1G form in this array |
 | `asid` / `vmid` / `perm` / `global` | as §2.1 | Tags and permissions as §2.1 |
@@ -175,7 +175,7 @@ At acceptance the MMU latches the request's full VM context (Decision 17): `satp
    - `2M`: `VA[38:21] == vtag[26:9]` (the entry's base with its low 9 bits masked)
    - `1G`: `VA[38:30] == vtag[26:18]` (the entry's base with its low 18 bits masked)
    The physical address is the entry's `ppn` base with the VA's offset bits for the entry's size spliced in: `paddr = (ppn_base << 12) | (VA & (size - 1))`.
-3. **Single-hit invariant (Decision 15).** At most one entry matches a lookup. The invariant is maintained by fill-time eviction (§3.10) and asserted on every lookup: a multi-hit is a spec violation, not a priority decision. There is no largest-wins, smallest-wins, or most-recent-wins rule anywhere in this file.
+3. **Single-hit invariant (Decision 15).** At most one entry matches a lookup. The invariant is structural: any two entries that could jointly match one lookup are the same tag scope with overlapping ranges (§2, Q24(a)) and are forbidden to coexist by §3.10 step 2. The invariant is maintained by fill-time eviction (§3.10) and asserted on every lookup: a multi-hit is a spec violation, not a priority decision. There is no largest-wins, smallest-wins, or most-recent-wins rule anywhere in this file.
 4. On a match the permission check runs against the entry's folded `perm` and the request's `cmd` / `cur_priv` / `sum` / `mxr` / `v` regime: a load on a non-readable leaf, a store/AMO on a non-writable leaf, an instruction fetch on a non-executable leaf, or a U-access from S without SUM, faults with the leaf's fault code (§3.8). A matching entry that fails permission faults — it is not refilled, and the walker is not started.
 5. On a miss the request goes to the L2 (§3.3), then to the walk cache and walker (§3.4/§3.5). The L1 is not probed again until a fill lands.
 
@@ -185,8 +185,8 @@ When the latched context says translation is off — `satp.MODE == Bare`, or a f
 
 ### 3.3 L2 TLB Lookup and the 2M Cap (Decision 18)
 
-1. On an L1 miss the shared L2 is probed: set index `VA[28:21]` (8 bits, 256 sets), tag compare `VA[38:29]` against the entry's `tag` within the set, plus the ASID/VMID/global triple of §2.3.
-2. The index rule is **uniform for both sizes the L2 holds**, and that is the whole point of the cap: for a 4K entry, `VA[28:21]` are VPN bits (part of the page number); for a 2M entry, `VA[28:21]` are offset bits inside the block (the block's identity is `VA[38:29]`, the tag). One probe, one set, no per-size probe sequence.
+1. On an L1 miss the shared L2 is probed: set index `VA[28:21]` (8 bits, 256 sets), then the size-masked match of the request VA against the entry's block-base `vtag` within the set (the §3.1 rule, Q22(a)), plus the ASID/VMID/global triple of §2.3.
+2. The index rule is **uniform for both sizes the L2 holds**, and that is the whole point of the cap: for a 4K entry, `VA[28:21]` are VPN bits (part of the page number); for a 2M entry, `VA[28:21]` are offset bits inside the block (the block's identity is its block-base `vtag`, matched size-masked — Q22(a)). One probe, one set, no per-size probe sequence.
 3. On an L2 hit the entry refills the requesting side's L1 (§3.10) and the request is answered from the refilled L1 entry. An L2 hit on a 2M entry refills a native 2M L1 entry; an L2 hit on a 4K entry refills a 4K L1 entry.
 4. A 1G leaf never enters the L2. When the walker finds a 1G leaf, it fills the L1s with the native 1G entry and fills the L2 with **only the 2M unit containing the requested address**, derived from the same leaf (PPN base adjusted to that 2M unit, same permissions and tags), on demand. No eager 512-entry splinter ever materializes; a 1G region accrues L2 entries only for the 2M units actually touched.
 5. On an L2 miss the request goes to the walk cache / walker. The L2 is not probed again until a fill lands.
@@ -250,7 +250,7 @@ Two-stage walk (nested, Decision 13): a forced request (`force_virt`, or `v` wit
 ### 3.10 Fill, Eviction, Replacement
 
 1. A fill writes the entry into the requesting side's L1 and into the L2 (§3.3/§3.5 step 5), and every pointer the walk read into the MMUTC (§3.4). A fill never writes a side's L1 it was not requested from: an I-side walk fills the ITLB, a D-side walk fills the DTLB; the L2 and MMUTC are shared and filled by either side.
-2. **Overlap eviction (Decision 15).** Before writing a new entry, the MMU evicts every existing entry **in the same array, with the same tag scope** (same ASID + VMID, or either entry global with the other's ASID matching), whose address range overlaps the new entry's range. The eviction is a CAM sweep on the fill path, where it is affordable; the hit path pays nothing for it (§3.1 step 3).
+2. **Overlap eviction (Decision 15).** Before writing a new entry, the MMU evicts every existing entry **in the same array, with the same tag scope** (per §2's Q24(a) intersection rule: some request's tag triple would match both), whose address range overlaps the new entry's range. The eviction is a CAM sweep on the fill path, where it is affordable; the hit path pays nothing for it (§3.1 step 3). The sweep runs on **every** fill source (walker fills and L2-hit refills alike). **Reachability (Q23(a), 2026-11-08):** a same-tag-scope overlap can only be created by a direct fill — on a live Sv39 request path the covering entry answers the inner-address lookup first (and a 2M leaf cannot coexist with inner 4K leaves in one page table; a stale covering entry after a PTE rewrite keeps answering until a fence kills it — T09's surface), so the same-tags inner-fill sequence is unreachable end-to-end. The mechanism is therefore pinned at the fill-helper level (both directions, scope rules, ITLB/DTLB symmetry), and D15's single-match invariant is pinned end-to-end on the reachable different-tag-scope case (two same-range entries in different tag scopes; a lookup matches exactly one).
 3. **Replacement.** A fill into a full fully-associative array evicts the true-LRU entry (ITLB, DTLB, MMUTC). A fill into a full L2 set evicts the PLRU victim of that set. A fill that evicts an entry invalidates only that entry; no other entry's recency changes except the LRU/PLRU update for the filled entry.
 4. A fill of a 1G leaf into the L2 follows §3.3 step 4 (containing 2M unit only). A fill never creates a 1G entry in the L2, and never creates an entry whose size the array does not hold.
 
@@ -392,7 +392,7 @@ Each row names its home: the spec section that carries the mechanism, and the AD
 | `MMU-T16` | Walk to a leaf with the `V` bit clear at level 1 | Fault response with the single-stage code; no entry filled in any structure; the faulting pointer not cached | §3.8, D12 |
 | `MMU-T17` | Forced two-stage request to a guest VA | One combined VA→PA entry, tagged (ASID, VMID), permissions folded; second request for the same VA hits in one lookup | §3.5, D13 |
 | `MMU-T18` | `hfence.vvma` all-ASID, then the same VA under the same VMID | The combined entry is dead (VS fence kills it); a `hfence.gvma` all-VMID likewise kills it | §3.9, D13 |
-| `MMU-T19` | Fill a 2M entry, then fill a 4K entry inside its range (same tags) | The 2M entry is evicted by the fill; exactly one entry matches the 4K address afterwards | §3.10, D15 |
+| `MMU-T19` | Fill a 2M entry, then fill a 4K entry inside its range (same tags) | The 2M entry is evicted by the fill; exactly one entry matches the 4K address afterwards. **Reachability (Q23(a)):** the same-tags inner-fill sequence is unreachable end-to-end on Sv39 request paths — pinned at the fill-helper level, with D15 pinned end-to-end via the reachable different-tag-scope case (§3.10 step 2) | §3.10, D15 |
 | `MMU-T20` | Request with `satp.MODE = Bare` | Identity answer, no walk, no fill; a later request with translation on does not hit any cached identity entry | §3.2, D16 |
 | `MMU-T21` | Start a walk, then change `satp` mid-walk | The walk completes under the latched root; the fill is tagged with the latched ASID/VMID | §3.11, D17 |
 | `MMU-T22` | Walk to a 1G leaf for address X; request 600 distinct 2M units of the same 1G region | The L2 accrues only the units actually requested, one per request; no 512-entry splinter ever materializes | §3.3, D18 |
