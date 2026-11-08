@@ -15,10 +15,16 @@ Pinned behaviors (plan-set §4.1 block tests):
      still in flight — the walk engine is serialized per the ruled mechanism)
   T8 a slow walk does not block a hit for a different txn (late response
      discipline)
-  T10 all-entries invalidate pulse (Spec Section 1.7 type 0, Q16): filled
-      entries drop; the next lookup re-walks and refills.  In-flight walks
-      are NOT cancelled — they complete and their fills land as fresh
-      entries (the ruled in-flight policy).
+  T10 RETIRED — the all-entries invalidate pulse (Spec Section 1.7 type 0,
+      Q16) is gone (MMU_Block_Spec.md §1.8, Q9 ruling).  Its landed
+      ordering — in-flight walks kept completing and their fills landed as
+      FRESH entries past the invalidate — contradicts Q9's drain-then-sweep
+      (fills landing during a fence drain are KILLED by the sweep).  The
+      old T10 tests asserted that retired behavior and were removed rather
+      than left green; the replacement mechanism (mmu_fence drain-then-
+      sweep + fence-generation stamp) is pinned by
+      o3-block-tests/MMU/test_mmu_fences.py (MMU-T10/T11/T12/T18).  What
+      remains of T10 here is the retirement pin: the pulse port is gone.
 
 Additional pins (plan-set 2026-11-02 P2):
   - superpage leaves at level 1 (2 MiB) and level 2 (1 GiB): the PA is
@@ -27,8 +33,8 @@ Additional pins (plan-set 2026-11-02 P2):
   - walkq-full hold (a full bounded walk queue holds the miss, never drops it)
     and respq-full park (a walk that terminates with no response room parks in
     ``_state_walk.done`` and is emitted when the sink drains);
-  - back-to-back invalidate pulses (same cycle and consecutive cycles) and the
-    post-reset state assertion;
+  - the post-reset state assertion (the invalidate-pulse pins rode on the
+    retired port and are gone with it);
   - the ``cfg_resp_queue_size >= 2`` construct precondition.
 """
 
@@ -491,89 +497,27 @@ class TestITLBOutOfOrder:
 
 
 # ======================================================================
-# T10: all-entries invalidate (Spec Section 1.7 type 0, Q16)
+# T10: RETIRED — the all-entries invalidate pulse (see module docstring)
 # ======================================================================
 
 
 class TestITLBInvalidate:
-    def test_t10_invalidate_all_rewalk_and_refill(self):
-        """Q16 pin (a): the invalidate pulse drops every filled entry (and
-        resets LRU state); the next lookup re-walks (mem.read_count grows)
-        and refills, then hits again with no third walk."""
+    def test_t10_pulse_retired_port_is_gone(self):
+        """T10 retirement pin (MMU_Block_Spec.md §1.8, Q9): the
+        ``itlb_invalidate`` all-entries pulse and its ``_pending_invalidate``
+        state do not exist any more.  The old T10 tests asserted retired
+        behavior (all-entries clear + in-flight fills landing FRESH past the
+        clear — an ordering Q9's drain-then-sweep contradicts) and were
+        deleted with the reason recorded in this module's docstring; the
+        replacement fence mechanism is pinned by
+        o3-block-tests/MMU/test_mmu_fences.py.  This pin keeps the retired
+        port from reappearing green-by-accident."""
         h, mem = make_itlb_harness()
-        root = mem.alloc_page()
-        satp = mk_satp(mode=8, asid=0, ppn=root >> 12)
-        vaddr = (0x40000 << 12) | 0xABC
-        map_page(mem, root, vaddr, leaf_ppn=0x800, r=1, x=1, a=1)
-
-        resp = translate(h, _sv39_req(itlb_req_txn_id=1, itlb_req_vaddr=vaddr,
-                                      itlb_req_satp=satp))
-        assert resp.itlb_resp_paddr == (0x800 << 12) | 0xABC
-        assert mem.read_count == 3  # one walk filled the entry
-
-        # Pulse the all-entries invalidate; applied at the next commit edge.
-        h.dut.itlb_invalidate()
-        h.sim_tick()
-        assert all(not e.valid for e in h.dut._state_entries)
-        assert h.dut._state_recency_clock == 0
-
-        # Next lookup misses, re-walks (walk-count callback), and refills.
-        resp2 = translate(h, _sv39_req(itlb_req_txn_id=2, itlb_req_vaddr=vaddr,
-                                       itlb_req_satp=satp))
-        assert resp2.itlb_resp_txn_id == 2
-        assert resp2.itlb_resp_paddr == (0x800 << 12) | 0xABC
-        assert mem.read_count == 6  # a second full 3-level walk
-        vpage = vaddr >> 12
-        refilled = [e for e in h.dut._state_entries
-                    if e.valid and e.vpage == vpage]
-        assert len(refilled) == 1
-        assert refilled[0].ppage == 0x800
-
-        # The refilled entry hits again — no third walk.
-        resp3 = translate(h, _sv39_req(itlb_req_txn_id=3, itlb_req_vaddr=vaddr,
-                                       itlb_req_satp=satp))
-        assert resp3.itlb_resp_paddr == (0x800 << 12) | 0xABC
-        assert mem.read_count == 6
-
-    def test_t10_inflight_walk_completes_and_fills(self):
-        """Q16 in-flight policy pin: a walk in flight at the invalidate is
-        NOT cancelled — it completes, its response is delivered (txn-matched)
-        and its fill lands as a FRESH entry after the invalidate (ruled
-        policy: fills may land as fresh entries; responses never drop)."""
-        h, mem = make_itlb_harness(cfg_walk_latency=4)
-        root = mem.alloc_page()
-        satp = mk_satp(mode=8, asid=0, ppn=root >> 12)
-        vaddr = (0x40000 << 12) | 0xABC
-        map_page(mem, root, vaddr, leaf_ppn=0x800, r=1, x=1, a=1)
-
-        drive(h, _sv39_req(itlb_req_txn_id=5, itlb_req_vaddr=vaddr,
-                           itlb_req_satp=satp))
-        h.sim_tick()
-        h.sim_tick()
-        # The miss is in flight (queued or being walked)...
-        assert h.dut._state_walkq_count or h.dut._state_walk.active
-
-        # ...when the all-entries invalidate lands.
-        h.dut.itlb_invalidate()
-        h.sim_tick()
-        assert all(not e.valid for e in h.dut._state_entries)
-
-        # The in-flight walk completes: response delivered, fill lands fresh.
-        got = []
-        for _ in range(60):
-            h.sim_tick()
-            got.extend(collect(h))
-            if got:
-                break
-        assert len(got) == 1
-        assert got[0].itlb_resp_txn_id == 5
-        assert got[0].itlb_resp_paddr == (0x800 << 12) | 0xABC
-        assert got[0].itlb_resp_fault == 0
-        vpage = vaddr >> 12
-        fresh = [e for e in h.dut._state_entries
-                 if e.valid and e.vpage == vpage]
-        assert len(fresh) == 1  # fill landed as a fresh entry
-        assert fresh[0].ppage == 0x800
+        assert not hasattr(h.dut, "itlb_invalidate"), (
+            "itlb_invalidate is retired (MMU §1.8/Q9); fences go through "
+            "mmu_fence drain-then-sweep on the MMU"
+        )
+        assert not hasattr(h.dut, "_pending_invalidate")
 
 
 # ======================================================================
@@ -776,52 +720,9 @@ class TestITLBRespQueueFull:
 
 
 # ======================================================================
-# Invalidate pulses and post-reset state
+# Post-reset state (the invalidate-pulse storm pins were removed with the
+# retired port — see the module docstring's T10 record)
 # ======================================================================
-
-
-class TestITLBInvalidatePulses:
-    def test_back_to_back_invalidate_pulses(self):
-        """Two pulses in the same cycle collapse into one invalidate (the port
-        is always ready, the pulse is an idempotent OR); consecutive-cycle
-        pulses behave the same and leave the DUT fully usable."""
-        h, mem = make_itlb_harness()
-        root = mem.alloc_page()
-        satp = mk_satp(mode=8, asid=0, ppn=root >> 12)
-        vaddr = (0x40000 << 12) | 0xABC
-        map_page(mem, root, vaddr, leaf_ppn=0x800, r=1, x=1, a=1)
-
-        resp = translate(h, _sv39_req(itlb_req_txn_id=1,
-                                      itlb_req_vaddr=vaddr,
-                                      itlb_req_satp=satp))
-        assert resp.itlb_resp_paddr == (0x800 << 12) | 0xABC
-        assert any(e.valid for e in h.dut._state_entries)
-
-        # Same cycle: both pulses accepted, one invalidate applied.
-        assert h.dut.itlb_invalidate.rdy()
-        h.dut.itlb_invalidate()
-        assert h.dut.itlb_invalidate.rdy()  # still ready: idempotent pulse
-        h.dut.itlb_invalidate()
-        h.sim_tick()
-        assert all(not e.valid for e in h.dut._state_entries)
-        assert h.dut._state_recency_clock == 0
-        assert not h.dut._pending_invalidate
-
-        # Consecutive cycles: same effect, no state left behind.
-        h.dut.itlb_invalidate()
-        h.sim_tick()
-        h.dut.itlb_invalidate()
-        h.sim_tick()
-        assert all(not e.valid for e in h.dut._state_entries)
-        assert h.dut._state_recency_clock == 0
-
-        # The TLB still translates (and refills) after the pulses.
-        resp2 = translate(h, _sv39_req(itlb_req_txn_id=2,
-                                       itlb_req_vaddr=vaddr,
-                                       itlb_req_satp=satp))
-        assert resp2.itlb_resp_txn_id == 2
-        assert resp2.itlb_resp_paddr == (0x800 << 12) | 0xABC
-        assert any(e.valid for e in h.dut._state_entries)
 
 
 class TestITLBPostReset:
@@ -861,7 +762,6 @@ class TestITLBPostReset:
         assert not dut._state_walk.active
         assert not dut._state_walk.done
         assert dut._pending_req is None
-        assert not dut._pending_invalidate
 
         # ...and the DUT works from the clean state: the mapping re-walks.
         reads_before = mem.read_count

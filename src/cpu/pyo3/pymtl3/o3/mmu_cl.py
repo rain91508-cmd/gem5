@@ -66,7 +66,12 @@ from .interfaces.mmu_ifc import (
     CMD_ATOM_W,
     CMD_LD,
     CMD_ST,
+    FENCE_HFENCE_GVMA,
+    FENCE_HFENCE_VVMA,
+    FENCE_SFENCE_VMA,
     MMUADWrite,
+    MMUFence,
+    MMUFenceScope,
     MMUPL2Req,
     TranslateReq,
     TranslateResult,
@@ -191,12 +196,14 @@ def _sv39_parse_pte(pte, level, vaddr, cmd, is_dside, sum_, mxr, cur_priv):
 
 @dataclass
 class _TLBEntry:
-    """L1 TLB entry (§2.1/§2.2): native large pages, ASID+global tags.
+    """L1 TLB entry (§2.1/§2.2): native large pages, ASID+VMID+global tags.
 
     ``user``/``pbmt`` ride for the hit-time permission/classify re-checks
-    (see the module docstring's internal-state note).  ``vmid`` arrives at
-    Inc 7 with the two-stage walk; single-stage entries are the only
-    entries until then.
+    (see the module docstring's internal-state note).  ``vmid`` (§2.1) is 0
+    for single-stage fills; a nonzero VMID marks the combined two-stage
+    entry of D13 — it dies to BOTH ``hfence.vvma`` and ``hfence.gvma``
+    (§3.9 step 3).  The walk that FILLS combined entries lands at Inc 7;
+    the fence sweep (Inc 5) already scopes on the tag.
     """
 
     valid: bool = False
@@ -204,6 +211,7 @@ class _TLBEntry:
     ppn: int = 0  # block-base PPN
     size: int = _PAGE_4K
     asid: int = 0
+    vmid: int = 0
     perm: int = 0
     global_: bool = False
     user: bool = False
@@ -256,11 +264,18 @@ class _WalkState:
 
 @dataclass
 class _QueuedMiss:
-    """Miss-queue entry (§2.6): a parked D-side or I-side miss."""
+    """Miss-queue entry (§2.6): a parked D-side or I-side miss.
+
+    ``gen`` (§2.6/§2.7, Q21): the fence generation current at the miss's
+    ACCEPTANCE.  The coalescing gate (§3.9 step 5) lets a miss attach to an
+    in-flight walk only across a matching generation — a post-fence miss
+    never attaches to a pre-fence walk.
+    """
 
     is_i: bool
     dreq: Optional[TranslateReq]
     ireq: Optional[ITLBReq]
+    gen: int = 0
 
 
 @dataclass
@@ -349,6 +364,7 @@ class MMUCL(Component):
             ppn=0,
             size=_PAGE_4K,
             asid=0,
+            vmid=0,
             perm=0,
             global_=False,
             user=False,
@@ -360,6 +376,7 @@ class MMUCL(Component):
                 ppn=ppn,
                 size=size,
                 asid=asid,
+                vmid=vmid,
                 perm=perm,
                 global_=global_,
                 user=user,
@@ -469,6 +486,7 @@ class MMUCL(Component):
         s._state_l2_user = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
         s._state_l2_pbmt = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
         s._state_l2_asid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_vmid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
         s._state_l2_global = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
         s._state_l2_repl = [[0] * s._cfg_l2_sets][0]  # PLRU bits per set
         # Inc 3 (§2.5/§2.6/§3.11, D3): the walker pool (NumWalkers slots,
@@ -495,6 +513,14 @@ class MMUCL(Component):
         s._state_i_resp_head = 0
         s._state_i_resp_tail = 0
         s._state_i_resp_count = 0
+        # Inc 5 (§2.7/§3.9, D8/D9/Q21): the fence generation counter and the
+        # one-fence-at-a-time drain-then-sweep FSM.  The generation
+        # increments at the fence's ACCEPTANCE (the commit edge); every miss
+        # and walk carries the generation current at its acceptance.
+        s._state_fence_gen = 0
+        s._state_fence_active = False
+        s._state_fence_form = FENCE_SFENCE_VMA
+        s._state_fence_scope = MMUFenceScope()
 
         # ------------------------------------------------------------------
         # Pending buffers (Layer 1 -> consumer; cleared same cycle, R5).
@@ -506,7 +532,15 @@ class MMUCL(Component):
         # ------------------------------------------------------------------
         s._pending_dreq = None
         s._pending_ireq = None
-        s._pending_invalidate = False
+        # Fence generation stamped at each request's ACCEPTANCE (Layer 1,
+        # §3.9 step 5): the companions travel with the pending request into
+        # the miss queue so a request held across a fence mark keeps the
+        # generation it was accepted under.
+        s._pending_dreq_gen = 0
+        s._pending_ireq_gen = 0
+        # Fence request (Layer 1 -> Layer 5; consumed by up_commit, the same
+        # cross-phase handoff the retired itlb_invalidate pulse used).
+        s._pending_fence = None
         s._pending_pl2_resps = []
         s._pending_ad_resps = []
 
@@ -551,6 +585,7 @@ class MMUCL(Component):
 
         def _translate_req_method(req: TranslateReq):
             s._pending_dreq = req
+            s._pending_dreq_gen = s._state_fence_gen  # §3.9 step 5 stamp
 
         def _translate_req_rdy():
             # §1.1's DTLBPorts=7 census bounds the REQUESTER-side call rate
@@ -565,6 +600,7 @@ class MMUCL(Component):
 
         def _itlb_req_method(req: ITLBReq):
             s._pending_ireq = req
+            s._pending_ireq_gen = s._state_fence_gen  # §3.9 step 5 stamp
 
         def _itlb_req_rdy():
             return s._pending_ireq is None
@@ -573,17 +609,22 @@ class MMUCL(Component):
             method=_itlb_req_method, rdy=_itlb_req_rdy, Type=ITLBReq
         )
 
-        # Transitional (retired by §1.8; Inc 8 re-wires cachehier onto
-        # mmu_fence): the pulse clears both L1 arrays for now.
-        def _itlb_invalidate_method():
-            s._pending_invalidate = True
+        # mmu_fence (§1.8, the Q8 RISC-V forms only): the landed
+        # itlb_invalidate all-entries pulse is RETIRED — its ordering (fills
+        # land fresh past the invalidate) contradicted Q9's drain-then-sweep.
+        # One fence at a time: the CSR/commit side serializes fences (§1.8),
+        # and completion is the return of readiness after the sweep (§3.9
+        # step 6: the fence completes only after the sweep).
+        def _mmu_fence_method(fence: MMUFence):
+            s._pending_fence = fence
 
-        def _itlb_invalidate_rdy():
-            return True
+        def _mmu_fence_rdy():
+            return s._pending_fence is None and not s._state_fence_active
 
-        s.itlb_invalidate = CalleeIfcCL(  # cl_check: allow=R20
-            method=_itlb_invalidate_method,
-            rdy=_itlb_invalidate_rdy,
+        s.mmu_fence = CalleeIfcCL(
+            method=_mmu_fence_method,
+            rdy=_mmu_fence_rdy,
+            Type=MMUFence,
         )
 
         def _pl2_resp_method(resp):
@@ -818,6 +859,7 @@ class MMUCL(Component):
                 ppn=s._state_l2_ppn[si][way],
                 size=s._state_l2_size[si][way],
                 asid=s._state_l2_asid[si][way],
+                vmid=s._state_l2_vmid[si][way],
                 perm=s._state_l2_perm[si][way],
                 global_=s._state_l2_global[si][way],
                 user=s._state_l2_user[si][way],
@@ -840,6 +882,115 @@ class MMUCL(Component):
                 ):
                     return i
             return -1
+
+        # ------------------------------------------------------------------
+        # Inc 5 (§3.9, D8/D9/D13): fence sweep scope and the one-shot sweep.
+        # ------------------------------------------------------------------
+
+        def _fence_in_scope(form, scope, vmid, global_, asid, lo, hi):
+            """§3.9 step 3: does this fence kill one entry?
+
+            Axes, in the spec's own terms:
+              - stage scope ("for the fence's stage scope"; D13: a combined
+                two-stage entry dies to BOTH hfence forms): at Inc 5 an
+                entry is single-stage iff it carries VMID 0 (§2.1); a
+                VMID-carrying entry is the combined entry.  sfence.vma
+                covers S-stage; hfence.vvma covers VS + combined;
+                hfence.gvma covers G + combined.  (The pure VS/G entry
+                classes arrive with the two-stage walk, Inc 7.)
+              - VA axis: every entry whose range contains the fenced
+                address — including a larger covering entry (D8 owed point,
+                resolved by D15).
+              - ASID axis: single-ASID spares global entries — "global
+                entries die only to an all-ASID / all-VMID fence of matching
+                scope, never to a single-ASID fence" (§3.9 step 3).
+              - VMID axis (hfence.gvma): every entry CARRYING that VMID
+                (T10), global or not.
+            ``lo``/``hi`` are the entry's covered VA range (for an MMUTC
+            pointer its covered region: root = 1G, L1 pointer = 2M).
+            """
+            combined = vmid != 0
+            if form == FENCE_SFENCE_VMA:
+                if combined:
+                    return False
+            elif not combined:
+                return False
+            if scope.addr is not None:
+                addr = scope.addr & ((1 << 64) - 1)
+                if not (lo <= addr <= hi):
+                    return False
+            if scope.asid is not None:
+                if global_ or asid != scope.asid:
+                    return False
+            if scope.vmid is not None:
+                if vmid != scope.vmid:
+                    return False
+            return True
+
+        def _fence_sweep(form, scope):
+            """§3.9 step 3: ONE sweep across all four structures.  Called
+            only from up_commit (Layer 5), AFTER that edge's fills (a fill
+            landing during the drain dies to the sweep — §3.9 step 4)."""
+
+            # ITLB + DTLB.
+            for arr, arr_size in (
+                (s._state_itlb, s._cfg_itlb_size),
+                (s._state_dtlb, s._cfg_dtlb_size),
+            ):
+                for i in range(arr_size):
+                    e = arr[i]
+                    if not e.valid:
+                        continue
+                    e_shift = _SIZE_SHIFT[e.size]
+                    lo = (e.vtag << s._cfg_page_offset_width) & ~((1 << e_shift) - 1)
+                    if _fence_in_scope(
+                        form, scope, e.vmid, e.global_, e.asid, lo,
+                        lo + (1 << e_shift) - 1,
+                    ):
+                        arr[i] = _make_entry()
+
+            # Shared L2 TLB.
+            for si in range(s._cfg_l2_sets):
+                for w in range(s._cfg_l2_ways):
+                    if not s._state_l2_valid[si][w]:
+                        continue
+                    e_shift = _SIZE_SHIFT[s._state_l2_size[si][w]]
+                    lo = (s._state_l2_base[si][w] << s._cfg_page_offset_width) & ~(
+                        (1 << e_shift) - 1
+                    )
+                    if _fence_in_scope(
+                        form, scope, s._state_l2_vmid[si][w],
+                        s._state_l2_global[si][w], s._state_l2_asid[si][w],
+                        lo, lo + (1 << e_shift) - 1,
+                    ):
+                        s._state_l2_valid[si][w] = 0
+
+            # MMUTC walk cache: a pointer dies when the fenced address falls
+            # inside its covered range (root: the 1G region; L1: the 2M
+            # region) — §3.9 step 3.
+            for i in range(s._cfg_mmutc_size):
+                e = s._state_mmutc[i]
+                if not e.valid:
+                    continue
+                if e.level >= 2:
+                    lo = e.prefix << 30
+                    hi = lo + (1 << 30) - 1
+                else:
+                    lo = e.prefix << 21
+                    hi = lo + (1 << 21) - 1
+                if _fence_in_scope(
+                    form, scope, e.vmid, e.global_, e.asid, lo, hi,
+                ):
+                    s._state_mmutc[i] = _make_mmutc_entry()
+
+        def _fence_walk_in_scope(w, form):
+            """§3.9 step 2: a walk is in scope when its regime falls under
+            the fence's form (sfence.vma covers S-stage walks; hfence.vvma
+            covers VS-stage walks; hfence.gvma covers G-stage walks and
+            combined entries).  Every Inc-5 walk is the single-stage S walk
+            (the VS/G/combined regimes arrive with the two-stage walk,
+            Inc 7), so only sfence.vma drains walks today."""
+            return form == FENCE_SFENCE_VMA
 
         def _resp_room_d() -> bool:
             # Two same-cycle producers (request path + walk path) each
@@ -1050,7 +1201,10 @@ class MMUCL(Component):
                             # the standard hardware shape).
                             if s._state_missq_d_count < s._cfg_missq_size:
                                 s._next_missq_pushes.append(
-                                    _QueuedMiss(is_i=False, dreq=req, ireq=None)
+                                    _QueuedMiss(
+                                        is_i=False, dreq=req, ireq=None,
+                                        gen=s._pending_dreq_gen,
+                                    )
                                 )
                                 s._pending_dreq = None
 
@@ -1117,7 +1271,10 @@ class MMUCL(Component):
                             # point (see the D-side note above).
                             if s._state_missq_i_count < s._cfg_missq_size:
                                 s._next_missq_pushes.append(
-                                    _QueuedMiss(is_i=True, dreq=None, ireq=ireq)
+                                    _QueuedMiss(
+                                        is_i=True, dreq=None, ireq=ireq,
+                                        gen=s._pending_ireq_gen,
+                                    )
                                 )
                                 s._pending_ireq = None
 
@@ -1203,6 +1360,17 @@ class MMUCL(Component):
             # The pops are staged, so this loop tracks how many entries it
             # has ALREADY granted per side this cycle (a walker granted
             # earlier in this same loop must not re-read the same head).
+            #
+            # Inc 5 (§3.9 step 5 / §4.3 / Q21):
+            #   - the COALESCING gate: a queued miss attaches to an in-flight
+            #     walk only across a matching fence generation — a post-fence
+            #     miss never attaches to a pre-fence walk (attachment-only
+            #     gating; nothing is killed at fill by generation);
+            #   - the WALK gate: while a fence is in progress 0 new walks
+            #     start (post-fence misses queue for their own post-sweep
+            #     walk).  Coalescing itself is not a new walk, so the merge
+            #     pass still runs during a fence.
+            fence_block = s._pending_fence is not None or s._state_fence_active
             rr = s._state_rr_side
             granted_d = 0
             granted_i = 0
@@ -1218,9 +1386,9 @@ class MMUCL(Component):
                     if side == 0 and s._state_missq_d_count - granted_d > 0:
                         # §3.6 step 1 at the grant point: while the head
                         # coalesces onto an in-flight walk of the SAME
-                        # side, absorb it as a waiter (no walker slot, no
-                        # second walk) and advance the queue head.  The
-                        # fence-generation term joins at Inc 5.
+                        # side AND the same fence generation (Q21), absorb
+                        # it as a waiter (no walker slot, no second walk)
+                        # and advance the queue head.
                         merged = True
                         while merged:
                             merged = False
@@ -1237,6 +1405,7 @@ class MMUCL(Component):
                                     wr.active
                                     and wr.req is not None
                                     and _miss_key(wr.req.vaddr, wr.req.satp) == key
+                                    and wr.gen == head.gen
                                 ):
                                     nw = _copy_walk(wr)
                                     nw.waiters = nw.waiters + (head,)
@@ -1245,6 +1414,10 @@ class MMUCL(Component):
                                     merged = True
                                     break
                         if s._state_missq_d_count - granted_d > 0:
+                            if fence_block:
+                                # §4.3: 0 new walks start while a fence is
+                                # in progress; the head waits in the queue.
+                                continue
                             grant = s._state_missq_d[
                                 (s._state_missq_d_head + granted_d) % s._cfg_missq_size
                             ]
@@ -1277,6 +1450,7 @@ class MMUCL(Component):
                                         wr.ireq.itlb_req_satp,
                                     )
                                     == key
+                                    and wr.gen == head.gen
                                 ):
                                     nw = _copy_walk(wr)
                                     nw.waiters = nw.waiters + (head,)
@@ -1285,6 +1459,8 @@ class MMUCL(Component):
                                     merged = True
                                     break
                         if s._state_missq_i_count - granted_i > 0:
+                            if fence_block:
+                                continue
                             grant = s._state_missq_i[
                                 (s._state_missq_i_head + granted_i) % s._cfg_missq_size
                             ]
@@ -1318,6 +1494,7 @@ class MMUCL(Component):
                 nw.timer = s._cfg_walk_level_latency
                 nw.ad_retries = 0
                 nw.waiters = ()
+                nw.gen = grant.gen  # §2.5: fence generation at acceptance
                 pool[wi] = nw
                 rr = 1 - grant_is_i  # the granted side's turn is spent
 
@@ -1457,6 +1634,8 @@ class MMUCL(Component):
                 user=nxt.leaf_user,
                 pbmt=nxt.leaf_pbmt,
                 asid=asid,
+                vmid=0,  # single-stage fill (§2.1); the latched VMID comes
+                # with the two-stage walk (Inc 7)
                 global_=nxt.leaf_global,
             ))
             s._next_l2_evict.extend(evict)
@@ -1752,6 +1931,7 @@ class MMUCL(Component):
                 s._state_l2_user = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_pbmt = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_asid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_vmid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_global = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_repl = [_zero] * s._cfg_l2_sets
                 s._state_walkers = [_make_walk_state() for _ in range(s._cfg_num_walkers)]
@@ -1765,7 +1945,13 @@ class MMUCL(Component):
                 s._state_i_resp_count = 0
                 s._pending_dreq = None
                 s._pending_ireq = None
-                s._pending_invalidate = False
+                s._pending_dreq_gen = 0
+                s._pending_ireq_gen = 0
+                s._pending_fence = None
+                s._state_fence_gen = 0
+                s._state_fence_active = False
+                s._state_fence_form = FENCE_SFENCE_VMA
+                s._state_fence_scope = MMUFenceScope()
                 s._pending_pl2_resps = []
                 s._pending_ad_resps = []
                 s._state_walkers = [_make_walk_state() for _ in range(s._cfg_num_walkers)]
@@ -1803,17 +1989,6 @@ class MMUCL(Component):
                 s._next_mmutc_fills = []
                 s._next_mmutc_touches = []
             else:
-                # Transitional invalidate pulse (retired by §1.8; Inc 8
-                # re-wires cachehier onto mmu_fence).
-                if s._pending_invalidate:
-                    s._state_dtlb = [_make_entry()] * s._cfg_dtlb_size
-                    s._state_itlb = [_make_entry()] * s._cfg_itlb_size
-                    s._state_dtlb_recency = [0] * s._cfg_dtlb_size
-                    s._state_itlb_recency = [0] * s._cfg_itlb_size
-                    s._state_dtlb_clock = 0
-                    s._state_itlb_clock = 0
-                    s._pending_invalidate = False
-
                 # Walker pool (each slot replaced whole).
                 if s._next_walkers is not None:
                     s._state_walkers = s._next_walkers
@@ -1917,6 +2092,7 @@ class MMUCL(Component):
                     s._state_l2_user[si][way] = f["user"]
                     s._state_l2_pbmt[si][way] = f["pbmt"]
                     s._state_l2_asid[si][way] = f["asid"]
+                    s._state_l2_vmid[si][way] = f["vmid"]
                     s._state_l2_global[si][way] = f["global_"]
                 for tsi, tway in s._next_l2_touches:
                     bits = s._state_l2_repl[tsi]
@@ -1998,6 +2174,37 @@ class MMUCL(Component):
                 # _pending_dreq/_pending_ireq are NOT cleared here (R5):
                 # their consumer up_process_requests clears them in the
                 # cycle it consumes them.
+
+                # ------------------------------------------------------------------
+                # Fence: drain-then-sweep (§3.9, D8/D9/Q21).  Runs LAST in
+                # the commit so the sweep sees THIS edge's fills (a fill
+                # landing during the drain dies to the sweep — §3.9 step 4,
+                # "the sweep is the last fence action, and no fill can slip
+                # past it") and THIS edge's walker completions (the drain
+                # ends at the edge where the last in-scope walk completes).
+                # ------------------------------------------------------------------
+                if s._pending_fence is not None:
+                    # §3.9 step 1: on acceptance the generation increments
+                    # and the fence's form/scope are recorded.  The accept
+                    # edge never sweeps (drain + one sweep cycle, §4.2).
+                    _f = s._pending_fence
+                    s._pending_fence = None
+                    s._state_fence_gen += 1
+                    s._state_fence_active = True
+                    s._state_fence_form = _f.form
+                    s._state_fence_scope = _f.scope
+                elif s._state_fence_active:
+                    # §3.9 step 2: drain — the fence waits for every
+                    # in-scope outstanding walk (out-of-scope walks continue
+                    # and gate nothing here; the fence cancels no walk).
+                    if not any(
+                        w.active and _fence_walk_in_scope(w, s._state_fence_form)
+                        for w in s._state_walkers
+                    ):
+                        # §3.9 step 3: one sweep across all four structures;
+                        # step 6: the fence completes only after the sweep.
+                        _fence_sweep(s._state_fence_form, s._state_fence_scope)
+                        s._state_fence_active = False
 
         # ==================================================================
         # Scheduling constraints (same-cycle data dependencies only)

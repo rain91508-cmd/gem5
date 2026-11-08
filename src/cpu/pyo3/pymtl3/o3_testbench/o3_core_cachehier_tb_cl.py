@@ -23,9 +23,11 @@ Composition (the ruled mechanism):
     edge or the fetch<->cache chain becomes a same-cycle combinational loop).
   - The core's ``icache_flush`` (the Q12 Commit flush driver, fire-and-forget)
     wires to ``ICacheV2CL``'s ``flush_req``; ``flush_ack`` is simply consumed
-    (the model side never waits on it).  Q16 (Spec Section 1.7 as updated): a
-    type-0 flush additionally pulses ``ITLBCL.itlb_invalidate`` (cache lines
-    AND all ITLB entries); types 1/2 flush cache lines only.
+    (the model side never waits on it).  Q19: a flush raise (including the
+    fence.i type-0 raise) is CACHE-LINES-ONLY -- it never touches the MMU.
+    The ``itlb_invalidate`` pulse is retired (MMU §1.8/Q9); translation
+    caches are invalidated only via ``mmu.mmu_fence`` (the Q8 RISC-V fence
+    forms, CSR/commit side).
   - D-side: the core's ``lsq_dcache_*`` request ports are re-pointed (post-
     apply method monkey-patching, like the I-side) at a real ``L1DCacheCL``:
     loads/stores/probes enter L1D through small FIFO tap queues and L1D's
@@ -111,7 +113,6 @@ if _pymtl3_dir not in sys.path:
 
 from o3.cache_ctrl_cl import CacheCtrlCL
 from o3.icache_v2_cl import ICacheV2CL
-from o3.interfaces.icache_flush_ifc import FLUSH_INVALIDATE_ALL
 from o3.interfaces.icache_mem_ifc import ICacheMemResp
 from o3.interfaces.l1d_pl2_ifc import (
     L1DPL2LoadReq,
@@ -743,15 +744,13 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
 
     def _ic_flush_to_cache(s, req):
         s.icache.flush_req(req)
-        # Q16 (Spec Section 1.7 as updated): a type-0 flush invalidates cache
-        # lines AND all ITLB entries (sfence.vma must invalidate address-
-        # translation caches).  Types 1/2 stay cache-lines-only.
-        #
-        # Inc 1 (MMU_Test_Plan.md): the pulse now lands on the in-core MMU
-        # (transitionally -- MMU §1.8 retires the pulse at Inc 8 when the
-        # mmu_fence forms are wired; the DTLB sweep rides the same pulse).
-        if req.flush_req_type == FLUSH_INVALIDATE_ALL:
-            s.mmu.itlb_invalidate()
+        # Q19 (ruled 2026-11-06): the fence.i raise is CACHE-LINES-ONLY --
+        # it is not an MMU event.  The former type-0 pulse onto
+        # ``mmu.itlb_invalidate`` (transitional through Inc 4) is RETIRED
+        # (MMU §1.8; its landed ordering contradicted Q9's drain-then-
+        # sweep).  Translation caches are invalidated only by the RISC-V
+        # fence forms on ``mmu.mmu_fence`` (MMU §1.8, driven from the
+        # CSR/commit side), never by this flush raise.
 
     def _ic_flush_rdy(s):
         return s.icache.flush_req.rdy()

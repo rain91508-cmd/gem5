@@ -30,18 +30,17 @@ Mechanism notes (ruled):
   - The walk is driven by ONE engine; further misses queue in a bounded
     walk queue and are served serially.  Requests are still accepted and hits
     still respond while a walk is in progress (out-of-order responses).
-  - ``itlb_invalidate`` (Spec Section 1.7 type 0 as updated by Q16,
-    2026-11-01): a type-0 flush invalidates ALL entries (sfence.vma must
-    invalidate address-translation caches).  In-flight walks are NOT
-    cancelled — the active walk and queued misses complete normally, their
-    responses are never dropped, and their fills land as FRESH entries after
-    the invalidate (Q16: acceptable).  Rationale: dropping a walk would drop
-    its txn_id response and stall the cache's translation waiter forever
-    (spec Section 1.5/1.6: matching is by txn_id, no retry protocol).
+  - The ``itlb_invalidate`` all-entries pulse is RETIRED (MMU_Block_Spec.md
+    §1.8, Q9 ruling, 2026-11-06): its landed ordering (a type-0 flush
+    cleared all entries while in-flight walks kept landing FRESH fills past
+    the clear) contradicts Q9's drain-then-sweep.  Invalidation of address
+    translation caches is now exclusively the ``mmu_fence`` RISC-V fence
+    forms on the in-core MMU (MMU §1.8/§3.9; the fence mechanism is pinned
+    by o3-block-tests/MMU/test_mmu_fences.py).  A fence.i flush raise is
+    cache-lines-only (Q19).
 
 CL discipline (5-layer pattern, like neighboring components):
-  Layer 1  ``itlb_req`` callee buffers into ``_pending_req``; the
-           ``itlb_invalidate`` callee pulses ``_pending_invalidate``.
+  Layer 1  ``itlb_req`` callee buffers into ``_pending_req``.
   Layer 2  ``up_process_requests`` — lookup / bare fast path / walk enqueue;
            writes ``_next_*`` ops only.
   Layer 3  ``up_walk`` — advances the walk engine (PTE reads via the injected
@@ -192,9 +191,10 @@ class ITLBCL(Component):
       - itlb_req:  CalleeIfcCL(Type=ITLBReq)  — per-request translation
       - itlb_resp: CallerIfcCL(Type=ITLBResp) — late / out-of-order responses,
         matched by txn_id only
-      - itlb_invalidate: CalleeIfcCL(Type=None) — all-entries invalidate pulse
-        (Spec Section 1.7 type 0, Q16).  Applied at the next commit edge;
-        always ready (the pulse is idempotent).
+
+    (The ``itlb_invalidate`` all-entries pulse is RETIRED, MMU §1.8/Q9 —
+    see the module docstring.  Fence-driven invalidation lives on the
+    in-core MMU's ``mmu_fence`` port.)
 
     PTE reads during a walk go through the injected ``cfg_mem_read(paddr)``
     callable, which must return the 8-byte little-endian word at ``paddr``
@@ -351,7 +351,7 @@ class ITLBCL(Component):
         # State (written ONLY in @update_ff / Layer 5)
         # ------------------------------------------------------------------
         # Template allocation: an entry object is never mutated in place (the
-        # fill, the invalidate and the reset all REPLACE whole entries), so the
+        # fill and the reset both REPLACE whole entries), so the
         # sharing the `* N` template creates is unobservable.
         s._state_entries = [_make_entry()] * s._cfg_itlb_size
         # True LRU: a per-entry recency counter plus a monotonic touch clock
@@ -385,8 +385,6 @@ class ITLBCL(Component):
         # clock edge, so @update_ff never clears it.
         # ------------------------------------------------------------------
         s._pending_req = None
-        # Invalidate pulse (Layer 1 -> Layer 5 only; idempotent).
-        s._pending_invalidate = False
 
         # ------------------------------------------------------------------
         # Next-state ops (single writer per slot)
@@ -422,24 +420,6 @@ class ITLBCL(Component):
             method=_itlb_req_method,
             rdy=_itlb_req_rdy,
             Type=ITLBReq,
-        )
-
-        # Spec Section 1.7 type 0 (Q16): all-entries invalidate pulse.  A
-        # single pending flag is enough — repeated pulses are idempotent, so
-        # the port is always ready.  Consumed by up_commit at the next commit
-        # edge (cross-phase: no M<U constraint needed).
-        def _itlb_invalidate_method():
-            s._pending_invalidate = True
-
-        def _itlb_invalidate_rdy():
-            return True
-
-        # Ruled waiver (R9): the pulse is an idempotent boolean OR — rdy=True
-        # can only merge two pulses into the one invalidate they both mean, so
-        # no information is lost by accepting while a pulse is already pending.
-        s.itlb_invalidate = CalleeIfcCL(  # cl_check: allow=R20
-            method=_itlb_invalidate_method,
-            rdy=_itlb_invalidate_rdy,
         )
 
         # ==================================================================
@@ -761,7 +741,6 @@ class ITLBCL(Component):
                 s._state_respq_count = 0
 
                 s._pending_req = None
-                s._pending_invalidate = False
 
                 s._next_resp_req = None
                 s._next_touch_from_req = -1
@@ -773,16 +752,6 @@ class ITLBCL(Component):
                 s._next_walkq_pop = False
                 s._next_respq_pop = False
             else:
-                # All-entries invalidate (Spec Section 1.7 type 0, Q16),
-                # applied FIRST so a same-cycle walk fill lands afterwards as
-                # a fresh entry (ruled in-flight policy: walks complete
-                # harmlessly, fills are not retroactively dropped).
-                if s._pending_invalidate:
-                    s._state_entries = [_make_entry()] * s._cfg_itlb_size
-                    s._state_recency_counter = [0] * s._cfg_itlb_size
-                    s._state_recency_clock = 0
-                    s._pending_invalidate = False
-
                 # Walk engine state.
                 s._state_walk = s._next_walk
 
