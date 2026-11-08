@@ -166,20 +166,49 @@ class MemModel:
 
 
 def map_page(mem, root_paddr, vaddr, leaf_ppn, level=0, **flags):
-    """Install an Sv39 mapping (ITLB conftest; 0 = 4K, 1 = 2M, 2 = 1G leaf)."""
+    """Install an Sv39 mapping (ITLB conftest; 0 = 4K, 1 = 2M, 2 = 1G leaf).
+
+    Intermediate tables are REUSED when already installed: two VAs in the
+    same 2M region share the level-0 table (each call allocating fresh
+    tables would overwrite the root/t1 pointer and orphan the earlier
+    mapping's leaf -- hit by the Inc-1 LRU test's 65 adjacent pages).
+    """
     vpn2 = (vaddr >> 30) & 0x1FF
     vpn1 = (vaddr >> 21) & 0x1FF
     vpn0 = (vaddr >> 12) & 0x1FF
+
+    def _rd(a):
+        v = 0
+        for i in range(8):
+            v |= mem.mem.get(a + i, 0) << (8 * i)
+        return v
+
     if level == 2:
         mem.write(root_paddr + vpn2 * 8, mk_pte(leaf_ppn, **flags))
         return
-    t1 = mem.alloc_page()
-    mem.write(root_paddr + vpn2 * 8, mk_pte(t1 >> 12))
+    root_pte = _rd(root_paddr + vpn2 * 8)
+    if root_pte & 0x1:
+        # A LEAF at the root (a 1G mapping) must not be reinterpreted as a
+        # table pointer: a lower-level map under the same vpn2 is a caller
+        # error (the 1G leaf covers the whole region).
+        if (root_pte & 0x0E) != 0:
+            raise ValueError(
+                "map_page: root PTE for vpn2=%d is already a leaf (1G "
+                "mapping covers this region)" % vpn2
+            )
+        t1 = ((root_pte >> 10) & 0xFFFFFFFFFFF) << 12
+    else:
+        t1 = mem.alloc_page()
+        mem.write(root_paddr + vpn2 * 8, mk_pte(t1 >> 12))
     if level == 1:
         mem.write(t1 + vpn1 * 8, mk_pte(leaf_ppn, **flags))
         return
-    t0 = mem.alloc_page()
-    mem.write(t1 + vpn1 * 8, mk_pte(t0 >> 12))
+    t1_pte = _rd(t1 + vpn1 * 8)
+    if t1_pte & 0x1:
+        t0 = ((t1_pte >> 10) & 0xFFFFFFFFFFF) << 12
+    else:
+        t0 = mem.alloc_page()
+        mem.write(t1 + vpn1 * 8, mk_pte(t0 >> 12))
     mem.write(t0 + vpn0 * 8, mk_pte(leaf_ppn, **flags))
 
 
@@ -386,6 +415,13 @@ class MMUTestHarness(Component):
         from o3.interfaces.itlb_ifc import ITLBReq, ITLBResp
         from o3.interfaces.mmu_ifc import TranslateReq, TranslateResult
 
+        # Register the stub as a child FIRST: a component constructed
+        # outside a parent defers its construct until elaborate, so its
+        # ports do not exist until it is attached.  Assigning it here
+        # triggers the child construct at attachment (the same mechanism
+        # that makes `s.dut = MMUCL(...)` ports connectable below).
+        s.pl2 = pl2
+
         s.dut = MMUCL(**mmu_kwargs)
         s.resp_sink = RespSink(Type=TranslateResult)
         s.itlb_resp_sink = RespSink(Type=ITLBResp)
@@ -415,6 +451,13 @@ def make_mmu_harness(mem=None, pl2_num_mshrs=16, pl2_resp_lat=1, **mmu_kwargs):
 
     Raises ModuleNotFoundError until o3.mmu_cl.MMUCL lands (Increment 1) --
     the expected "no MMU" red of Increment 0.
+
+    Construction order matters: the PL2Stub is NOT pre-applied here.  A
+    child component's ports do not exist until its top-level apply(), so
+    the stub is constructed plain and its ports are connected inside
+    MMUTestHarness.construct; the SINGLE harness apply() elaborates both
+    (the same pattern as make_pl2_stub, which applies its own stub only
+    for the standalone self-test rig).
     """
     if mem is None:
         mem = MemModel()
