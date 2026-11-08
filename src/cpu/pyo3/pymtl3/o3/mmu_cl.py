@@ -110,6 +110,17 @@ _SIZE_SHIFT = {_PAGE_4K: 12, _PAGE_2M: 21, _PAGE_1G: 30}
 _SIZE_LEVEL = {_PAGE_4K: 0, _PAGE_2M: 1, _PAGE_1G: 2}
 
 
+def _access_fault_code(req):
+    """Walker-leg MEMORY-fault mcause (spec §3.8 steps 1+4, §3.7 step 6;
+    ADR 0057 Q25(a) ruled 2026-11-08): the RISC-V ACCESS-fault code of the
+    ORIGINAL access type — 1 instruction (fetch), 5 load, 7 store/AMO.
+    ``req`` is the D-side ``TranslateReq``; ``None`` marks an I-side fetch.
+    (Page faults keep their own family: 12/13/15, 0x14-0x17.)"""
+    if req is None:
+        return 1
+    return 7 if req.cmd in (CMD_ST, CMD_ATOM_W) else 5
+
+
 def _sv39_parse_pte(pte, level, vaddr, cmd, is_dside, sum_, mxr, cur_priv):
     """Parse one Sv39 PTE for the MMU walk (one parser, both sides).
 
@@ -240,6 +251,11 @@ class _WalkState:
     active: bool = False
     wait_resp: bool = False  # a PL2 PTE read is in flight
     wait_ad: bool = False  # an A/D CAS is in flight
+    # §6.1: UPDATE_AD --CAS mismatch--> READ_PTE (Svadu step-7 leaf
+    # re-read) parked AT ISSUE: the re-read issues through READ_PTE's
+    # stall-not-drop path (§1.5/D10) — held and retried every cycle until
+    # an MSHR frees.  No read is in flight while this is set.
+    ad_reread: bool = False
     done: bool = False  # terminal result parked (queue was full)
     result: Optional[TranslateResult] = None
     iresult: Optional[ITLBResp] = None
@@ -1046,13 +1062,13 @@ class MMUCL(Component):
                 itlb_resp_fault_addr=0,
             )
 
-        def _i_fault(req):
+        def _i_fault(req, code=ITLB_FAULT_INSTR_PAGE_FAULT):
             return _make_itlb_resp(
                 itlb_resp_valid=True,
                 itlb_resp_txn_id=req.itlb_req_txn_id,
                 itlb_resp_paddr=0,
                 itlb_resp_perm=0,
-                itlb_resp_fault=ITLB_FAULT_INSTR_PAGE_FAULT,
+                itlb_resp_fault=code,
                 itlb_resp_fault_addr=req.itlb_req_vaddr,
             )
 
@@ -1320,6 +1336,24 @@ class MMUCL(Component):
                 if nxt.active:
                     if nxt.wait_resp or nxt.wait_ad:
                         pass  # responses land via up_pl2_collect (same cycle)
+                    elif nxt.ad_reread:
+                        # §6.1: UPDATE_AD --CAS mismatch--> READ_PTE (Svadu
+                        # step-7 re-read of the leaf).  The re-read issues
+                        # through READ_PTE's own stall-not-drop path (§1.5/
+                        # D10): held here and retried EVERY cycle until an
+                        # MSHR frees — never dropped, no fill before it
+                        # lands (the leaf is re-parsed on its response).
+                        if s.mmu_pl2_req.rdy():
+                            s.mmu_pl2_req(
+                                MMUPL2Req(
+                                    paddr=nxt.leaf_pte_paddr, size=8, id=wi
+                                )
+                            )
+                            nxt.wait_resp = True
+                            nxt.ad_reread = False
+                        # else: stalled at issue this cycle (no MSHR free);
+                        # retried next cycle — never dropped (§1.5/D10).
+                        pool[wi] = nxt
                     elif nxt.timer > 1:
                         nxt.timer -= 1
                         pool[wi] = nxt
@@ -1486,6 +1520,7 @@ class MMUCL(Component):
                 nw.active = True
                 nw.wait_resp = False
                 nw.wait_ad = False
+                nw.ad_reread = False
                 nw.done = False
                 nw.result = None
                 nw.iresult = None
@@ -1643,25 +1678,46 @@ class MMUCL(Component):
             nxt.active = False
             nxt.wait_resp = False
             nxt.wait_ad = False
+            nxt.ad_reread = False
             _stage_walker(widx, nxt)
 
-        def _finish_walk_fault_into(widx, nxt, code):
+        def _finish_walk_fault_into(widx, nxt, code, mem_fault=False):
             """§3.8 for walker slot widx: fault as a response under the
             waiter's own key — the walker's own request AND every coalesced
             waiter (§3.6 step 4: no waiter left unanswered).  No fill
-            anywhere, the faulting pointer is never cached."""
+            anywhere, the faulting pointer is never cached.
+
+            ``code`` is the page-fault code (12/13/15, the ADUE forms).
+            ``mem_fault=True`` marks a WALKER-LEG MEMORY fault (§3.7 step 6
+            / §3.8 step 4, ruled Q25(a) 2026-11-08): each response then
+            carries the RISC-V access-fault mcause of ITS OWN original
+            access type — 1 fetch / 5 load / 7 store/AMO — not a page-fault
+            code and never the wire's fault value."""
+
+            def _resp_code(req, is_i):
+                if mem_fault:
+                    return _access_fault_code(req)
+                return ITLB_FAULT_INSTR_PAGE_FAULT if is_i else code
+
             if nxt.req is not None:
-                s._next_d_resp_walk.append(_d_fault(nxt.req, code))
+                s._next_d_resp_walk.append(
+                    _d_fault(nxt.req, _resp_code(nxt.req, False))
+                )
             else:
-                s._next_i_resp_walk.append(_i_fault(nxt.ireq))
+                s._next_i_resp_walk.append(_i_fault(nxt.ireq, _resp_code(None, True)))
             for att in nxt.waiters:
                 if att.is_i:
-                    s._next_i_resp_walk.append(_i_fault(att.ireq))
+                    s._next_i_resp_walk.append(
+                        _i_fault(att.ireq, _resp_code(None, True))
+                    )
                 else:
-                    s._next_d_resp_walk.append(_d_fault(att.dreq, code))
+                    s._next_d_resp_walk.append(
+                        _d_fault(att.dreq, _resp_code(att.dreq, False))
+                    )
             nxt.active = False
             nxt.wait_resp = False
             nxt.wait_ad = False
+            nxt.ad_reread = False
             _stage_walker(widx, nxt)
 
         def _parse_leaf_with_req(nxt, pte):
@@ -1704,7 +1760,18 @@ class MMUCL(Component):
                 st = pool[widx]
                 if st.active and st.wait_ad:
                     nxt = _copy_walk(st)
-                    if ad_resp.success:
+                    if ad_resp.fault:
+                        # §3.7 step 6 / §3.8 (ruled Q25(a) 2026-11-08): a
+                        # faulting PTE store is a WALKER-LEG MEMORY fault —
+                        # reported IMMEDIATELY as a walker fault (fault
+                        # descriptor, no fill, §3.8 step 2) with the
+                        # access-fault mcause of the original access type
+                        # (1 fetch / 5 load / 7 store/AMO).  It is NEVER
+                        # folded into the CAS-mismatch retry loop: a
+                        # compare-and-set failure is a mismatch; a faulting
+                        # write is not.
+                        _finish_walk_fault_into(widx, nxt, 0, mem_fault=True)
+                    elif ad_resp.success:
                         # Re-parse the UPDATED PTE (the CAS wrote the required
                         # bits); the leaf result is now final (need_ad clears).
                         kind, a, b = _parse_leaf_with_req(nxt, nxt.leaf_new_pte)
@@ -1733,17 +1800,17 @@ class MMUCL(Component):
                                 widx, nxt, 13 if nxt.req is not None else 12
                             )
                         else:
-                            # Re-issue the leaf read.  The stub frees the
-                            # read's MSHR when it serves, so issue succeeds
-                            # here; the MSHR-exhaustion surface (T13, Inc 6)
-                            # reworks this path onto stall-at-issue.
-                            if s.mmu_pl2_req.rdy():
-                                s.mmu_pl2_req(
-                                    MMUPL2Req(paddr=nxt.leaf_pte_paddr, size=8, id=widx)
-                                )
-                                nxt.wait_resp = True
-                                nxt.wait_ad = False
-                            # else: keep wait_ad; retried next cycle.
+                            # §6.1: UPDATE_AD --mismatch--> READ_PTE (the
+                            # Svadu step-7 leaf re-read).  The re-read
+                            # issues through READ_PTE's own stall-not-drop
+                            # path (§1.5/D10): up_walk holds the state and
+                            # retries the ISSUE every cycle until an MSHR
+                            # frees — never hangs, never drops, and no fill
+                            # is made before the re-read lands.  Nothing is
+                            # in flight between the mismatch and the issue.
+                            nxt.wait_resp = False
+                            nxt.wait_ad = False
+                            nxt.ad_reread = True
                     _stage_walker(widx, nxt)
 
             # ---- PTE read responses (§3.5 steps 3-4), id = walker slot ----
@@ -1755,10 +1822,11 @@ class MMUCL(Component):
                     nxt = _copy_walk(st)
                     if resp.fault != 0:
                         # §3.8 step 4: a PTE read that faults at the PL2 leg
-                        # is a walker fault (access fault on the table).
-                        _finish_walk_fault_into(
-                            widx, nxt, 13 if nxt.req is not None else 12
-                        )
+                        # is a walker fault (access fault on the table
+                        # address itself) — reported with the access-fault
+                        # code of the ORIGINAL access type (ruled Q25(a)):
+                        # 1 fetch / 5 load / 7 store/AMO.
+                        _finish_walk_fault_into(widx, nxt, 0, mem_fault=True)
                         continue
                     pte = resp.data & ((1 << 64) - 1)
                     # Parse at the CURRENT level (leaf or table).
@@ -1862,6 +1930,7 @@ class MMUCL(Component):
                 active=st.active,
                 wait_resp=st.wait_resp,
                 wait_ad=st.wait_ad,
+                ad_reread=st.ad_reread,
                 done=st.done,
                 result=st.result,
                 iresult=st.iresult,

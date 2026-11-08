@@ -164,6 +164,15 @@ class MemModel:
             val |= self.mem.get(paddr + i, 0) << (8 * i)
         return val
 
+    def peek(self, paddr):
+        """Non-counting read: test observation only, does not bump
+        read_count (the MMU-T14/T15 visibility checks must not perturb the
+        walk-read accounting)."""
+        val = 0
+        for i in range(8):
+            val |= self.mem.get(paddr + i, 0) << (8 * i)
+        return val
+
 
 def map_page(mem, root_paddr, vaddr, leaf_ppn, level=0, **flags):
     """Install an Sv39 mapping (ITLB conftest; 0 = 4K, 1 = 2M, 2 = 1G leaf).
@@ -337,25 +346,59 @@ class PL2Stub(Component):
         s._tick = 0
         s.reads_accepted = 0
         s.cas_attempts = 0
+        # Observation logs (test-infra mechanics): reads_log records every
+        # accepted PTE read as (paddr, id); cas_log records every A/D
+        # compare-and-set as (paddr, expected_pte, new_pte, success) at the
+        # tick it became visible in the MemModel.
+        s.reads_log = []
+        s.cas_log = []
+        # Fault-injection hooks (test-infra mechanics, DEFAULT INERT — no
+        # behavior change for tests that do not set them):
+        #   ad_fault     — when nonzero, every A/D compare-and-set responds
+        #                  as a PMA/PMP-FAULTING PTE store (mmu_pl2_ad_resp
+        #                  .fault set, no memory access; §3.7 step 6).
+        #   read_faults  — paddr -> fault code: a PTE read whose paddr is
+        #                  keyed here is served with mmu_pl2_resp.fault set
+        #                  (access fault on the table address itself, §1.6)
+        #                  and no data; the MSHR is still held until served.
+        s.ad_fault = 0
+        s.read_faults = {}
 
         def _pl2_req(req):
             assert s.mshrs_free > 0, "PL2Stub: req accepted with no free MSHR"
             assert req.size == 8, "walker PTE reads are 8-byte (spec 1.5)"
             s.mshrs_free -= 1
             s.reads_accepted += 1
-            data = s._mem.read(req.paddr)
-            s._pending.append(
-                (s._tick + s._resp_lat - 1, StubPL2Resp(id=req.id, data=data, fault=0))
-            )
+            s.reads_log.append((req.paddr, req.id))
+            if req.paddr in s.read_faults:
+                resp = StubPL2Resp(
+                    id=req.id, data=0, fault=s.read_faults[req.paddr]
+                )
+            else:
+                data = s._mem.read(req.paddr)
+                resp = StubPL2Resp(id=req.id, data=data, fault=0)
+            s._pending.append((s._tick + s._resp_lat - 1, resp))
 
         def _ad_write(req):
             s.cas_attempts += 1
+            if s.ad_fault:
+                # A faulting PTE store: the write never lands (no memory
+                # access) and the result is a FAULT, not a CAS mismatch.
+                s.cas_log.append((req.paddr, req.expected_pte, req.new_pte, False))
+                s._ad_pending.append(
+                    (
+                        s._tick + s._ad_lat - 1,
+                        StubADResp(id=req.id, success=False, fault=s.ad_fault),
+                    )
+                )
+                return
             cur = s._mem.read(req.paddr)
             if cur == req.expected_pte:
                 s._mem.write(req.paddr, req.new_pte)
                 succ = True
             else:
                 succ = False
+            s.cas_log.append((req.paddr, req.expected_pte, req.new_pte, succ))
             s._ad_pending.append(
                 (s._tick + s._ad_lat - 1, StubADResp(id=req.id, success=succ, fault=0))
             )
