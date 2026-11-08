@@ -10,6 +10,7 @@ responds at max(fill+1, A+L2_HIT_LAT) = A+10 (I7).
 import pytest
 
 from .conftest import (
+    L1DPL2LoadReq,
     Recorder,
     assert_one_unanswered_per_line,
     make_pl2_harness,
@@ -219,6 +220,69 @@ class TestP22CoalescedMisses:
         push_ticks = [t for (t, p) in rec.push if p.line_data == merged]
         store_tick = rec.store[0][0]
         assert store_tick >= push_ticks[0]
+
+    def test_p2_2c_staged_load_coalesces_never_overlay_fill_line(self):
+        """P2-2c (§5.2 / I3 / R3 fresh-view): LOAD-class waiter bytes must
+        NEVER overlay a line.  Three same-line load coalesces staged in the
+        fill cycle must not phantom-merge their unpopulated waiter `data`
+        (§2.2: waiter `data` is "STORE class only ... ignored for LOAD";
+        ADR 0044 F4-20: a read carries no write data) into the fill line:
+        every loaded byte must equal the fill data, and the install / refill
+        push must be byte-exact (regression pin for the rv64ui-p-lhu
+        tohost=9 phantom merge)."""
+        h = make_pl2_harness(mem_latency=3, **small_cfg())
+        rec = Recorder(h)
+        la = 0x2000
+        # W allocates the LOAD-class MSHR (committed before the fill cycle).
+        a = _accept(
+            h, rec,
+            phys_addr=la + 0x00, size=8, idx=1, want_refill=True,
+            cflow_hint=1,
+        )
+        rec.tick(3)  # stamps a+1..a+3; the fill (mem resp) lands next tick
+        assert h.mem.resps == [], "fill must not have arrived yet"
+        # Three same-line loads accepted in ONE cycle (the TB's 3 read
+        # ports): gray-box Layer-1 intake-slot fill — the InputSource is
+        # single-slot (test_pl2_peek pokes the same slots).  Each coalesces
+        # into the committed LOAD MSHR as a same-tick staged coalesce; the
+        # fill resolves in the SAME cycle (intake < fill, §3.11).
+        same_line = [
+            (la + 0x04, 2, 2),  # (phys_addr, size, idx) — the lhu shape
+            (la + 0x08, 8, 3),
+            (la + 0x18, 4, 4),
+        ]
+        for i, (pa, sz, idx) in enumerate(same_line):
+            h.dut._pending_load_reqs[i] = L1DPL2LoadReq(
+                phys_addr=pa, size=sz, idx=idx, want_refill=True,
+                cflow_hint=idx,
+            )
+        rec.tick()  # the fill cycle: 3 staged coalesces + fill resolve
+        assert len(h.mem.resps) == 1, "fill must resolve in this cycle"
+        assert h.mem.resps[0][0] == a + 4  # §5.1 tick arithmetic
+
+        pat = h.mem.line_pattern(la)
+        rec.until(lambda r: len(r.load) == 4)
+        # Every loaded byte equals the FILL data, not zero (F4-20).
+        by_idx = {m2.idx: (t, m2) for (t, m2) in rec.load}
+        for (pa, sz, idx) in [(la, 8, 1)] + same_line:
+            exp = h.dut._extract_bytes(pat, pa & 63, sz)
+            assert by_idx[idx][1].data == exp, (
+                f"load idx={idx} must read fill data {exp:#x}, got "
+                f"{by_idx[idx][1].data:#x} (phantom load-waiter merge)"
+            )
+        # I3: the refill push carries the byte-exact post-fill line —
+        # fill data, NO load-waiter bytes.
+        assert len(rec.push) == 1
+        (pt, push) = rec.push[0]
+        assert push.line_addr == la
+        assert push.line_data == pat, (
+            "refill push must carry pure fill data: load waiter bytes must "
+            "never overlay a line (I3/R3)"
+        )
+        # The committed line is byte-exact (fresh-view / peek §1.12).
+        assert h.dut.peek_line(la) == pat
+        rec.until(lambda r: not mshrs_in_use(h))
+        assert_one_unanswered_per_line(h)
 
 
 # ======================================================================

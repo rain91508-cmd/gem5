@@ -1021,6 +1021,8 @@ class PL2CacheCL(Component):
                 if i >= s._next_mshr_coalesce_count:
                     break
                 (ck, cw, _cb) = s._next_mshr_coalesce[i]
+                if cw.is_load:
+                    continue
                 if s._state_mshr[ck].line_addr != line_addr:
                     continue
                 line = _merge_bytes(
