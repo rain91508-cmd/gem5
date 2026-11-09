@@ -1,0 +1,218 @@
+# LSQv2 Spec Set — Independent Comprehensive Review (Consolidated)
+
+- **Date:** 2026-11-09
+- **Scope:** all 15 files `src/cpu/pyo3/docs/block_spec_cl/LSQv2*` (Block spec + 13 sub-block specs + TestbenchInjection), ~5,100 lines / ~2.6 MB, read in full.
+- **Independence statement:** this review consulted ONLY the 15 spec files (plus existence checks of referenced files). No file under `docs/reviews/`, no prior review/audit/fixlog, and no implementation code was read. All shell inspection ran in WSL at `/home/cp/gem5`.
+- **Method:** seven parallel cluster deep-reads (block; load core = LoadUnit/VLQ/LQSupport; RAR/RAW/Replay; StoreUnit/VSQ; PSQ/StoreSet; ParentCL/Testbench; VectorLSQ/MergeBuffer), followed by a consolidator verification pass that re-read the cited text of every Critical/High claim against the actual files. Two agent claims were adjusted on verification (noted in §2.3). Line numbers below are true file line numbers at HEAD (`a93ffd7bae`).
+
+---
+
+## 1. Executive summary
+
+**Overall verdict:** the LSQv2 architecture is fundamentally sound in its core mechanisms — virtual/physical queue split, cflow-granular store body, frontier-based ordering, mark-and-drain squash, credit conservation — and the spec set is unusually rigorous about edge semantics, single-writer discipline, vacuity hazards, and identity spaces. However, the set is **not yet implementation-ready**:
+
+1. **Two Critical functional defects** survive in live normative text: a squash-range off-by-one that orphans the first younger store/load uop on any branch redirect (§2.1 C-01), and a RAR born-released fold that silently drops cacheable release coverage in the CAM-write window, breaking load–load ordering detection (§2.1 C-02).
+2. **~20 High-severity gaps**: an explicitly undischarged post-ORB liveness proof, a Nack carve-out that recreates the M1 visibility hole, retired-store TLBI re-translation hazards, an LR/SC reservation story incomplete for multi-hart, several livelock-shaped wake/free delivery gaps, and four RVV-semantics defects (vstart unit conversion, whole-register loads, fault-only-first cross-uop behavior, missing SEW latch).
+3. **Pervasive amendment scarring**: dozens of stale restatements that contradict the rulings they cite (registration counts, field ownership, interface arities, free timing, census counts, corrupted citations). Individually Low/Medium, collectively they make single-site grepping dangerous — an implementer who reads one cell gets the wrong rule with non-trivial probability. The "all items CLOSED" registers are not a reliable substitute for a consistency pass.
+4. **Cross-file parameters are consistent** (queue sizes, port counts, credit init, widths all agree across the set), but **six interface seams diverge** in arity, producer count, or rate bounds (§4).
+5. **Hardware friendliness:** acceptable as a CL model, but several declared single-cycle cross-structure paths, wide CAM fan-ins, and full-table per-cycle scans need registered stages/banking before RTL. Concrete performance/cost levers are listed in §6.
+
+**Recommended gate:** fix C-01/C-02 and the ordering/liveness Highs, close the six interface seams, and run a mechanical stale-text sweep before implementation cutover. Performance tuning should follow, not precede, those fixes.
+
+---
+
+## 2. Functional correctness findings
+
+Severity: **Critical** = breaks architectural correctness or wedges the pipeline on common behavior; **High** = correctness/liveness gap on reachable behavior or a contradiction at a correctness-critical seam; **Medium/Low** = §3.
+
+### 2.1 Critical
+
+**C-01 — Squash range off-by-one for non-allocating boundary instructions (VSQ + VLQ + PSQ fan-out).**
+*Where:* `LSQv2_VirtualStoreQueue_SubBlock_Spec.md:44,174-176`; `LSQv2_Block_Spec.md:56,639,681`; same predicate family on the VLQ `lq_snap` side.
+*Verified text:* Block:56 defines `vsq_snap`/`sq_snap` as "the VSQ allocation frontier at the instruction's dispatch position, taken **BEFORE** the instruction's own SQ/LQ halves reserve"; VSQ:44 rules "`≥ vsq_snap` (the boundary instruction dies) against `> vsq_snap` (it survives)".
+*Problem:* the predicate is inherited from XiangShan, where *every* instruction occupies an SQ entry, so the boundary's own entry sits at the snap and `>` correctly spares it. In LSQv2 only store uops allocate VSQ entries. A **branch** (the typical `include=false` redirect source) allocates nothing: its snap equals the id the *first younger instruction's first store uop* will receive. `> vsq_snap` therefore **spares that younger uop**. The StoreUnit ROB-range kill filter still kills its passes, leaving an orphan `allocated`, never-`executed` VSQ entry: the retire walk stalls on it (or silently retires it when the ROB slot recycles), and `vsq_free` leaks. `redirect_clean` re-emits the same range to the PSQ, propagating the error. The identical argument applies to the VLQ's `lq_snap` range for the first younger load uop.
+*Fix:* for `¬include`, start the range at the frontier **after** the boundary instruction's own allocation (store a post-own-reserve snap in the ROB for squash use, keeping the pre-own sample only for `sq_snap`/AMO-DRAIN), or add the boundary's own entry count. Add a directed test: branch redirect with a store/load as the first younger instruction.
+
+**C-02 — RAR born-released fold drops cacheable release coverage (undetected RAR violations).**
+*Where:* `LSQv2_LoadQueueRAR_SubBlock_Spec.md:94,96,100,145,147`.
+*Verified text:* §3.1 #3 rules "`released₀ = is_nc_or_device`. (The `data_valid` arm is struck …)" yet the same item says "releases at N−1/N **must be folded** into the initial value"; the visibility matrix (147) says "if C ∈ {N−1,N} E's coverage is the fold … **the fold is the NC/device arm only**".
+*Problem:* the formula contains no release-match term, and runtime marking (§3.2) excludes same-cycle allocations. A cacheable load registering at N whose line is released (eviction/snoop) at N−1 or N is never marked `released`; an older load's later query misses → **load–load ordering violation goes undetected** (RVWMO). The prose simultaneously claims the hole is covered and defines a fold that cannot cover it. `test_born_released_fold.py` pins only the NC=True case, so TDD will not catch this.
+*Fix:* restore the match term independent of `data_valid`: `released₀ = is_nc_or_device ∨ release_match(hash, last_release) ∨ release_match(hash, pending_release)` (strike the *gate*, not the *match*); add a non-NC release-at-N−1/N test.
+
+### 2.2 High
+
+Ordering / recovery / memory-model:
+
+- **H-01 — PSQ retire carve-out includes Nack (M1-class hole).** `PSQ:231` grants the vacuous-complete pass to entries marked "`has_exception`/Nack" ("this store never needs one"), but a Nacked store *is* the §3.9 retry producer and demonstrably needs an address; `PSQ:225` holds `cflow-resident` false while stale/Nacked, and :245/:303 hold the frontiers. Implemented literally, a Nacked store passes `retire_ready`/`visibility`, younger loads' RAW registrations release, and loads complete on stale memory with nothing in flight to nuke. *Fix:* strike "/Nack" from :231; add a negative test (Nacked-at-STA entry HOLDS both facts).
+- **H-02 — Retired stores are not exempt from TLBI stale-marking.** `PSQ:310` marks "every in-flight translated entry" of the tid; "in-flight" is undefined and plausibly includes `canWB`-set entries awaiting drain (the :241 cursor defers their stale nodes). Re-translating a retired store after an OS mapping change can return a different PA (wrong-page write) or a fault, and the :314 retry-fault arm then converts it to a **no-op pop — silently losing a retired store's write** (its ROB entry is gone; no trap deliverable). *Fix:* rule explicitly that `canWB`-set (or any accepted-beat) entries drain with their stored PA and are exempt from `mark_stale`/re-translation; TLBI completion waits for those drains.
+- **H-03 — Within-uop drain-order freedom contradicts link order for side-effecting memory.** `Block:72` mandates link-list drain order for cross-line scalar stores (low head, high follows); `Block:671` says "order **within** a uop is free (cflows are disjoint byte ranges)". For IO/device cross-line stores the two writes are ordered bus transactions; disjointness does not make them reorderable. *Fix:* restrict the freedom to cacheable/weak types, or mandate link order for any uop with a side-effecting cflow (the cursor already walks the list).
+- **H-04 — LR/SC reservation invalidation incomplete (multi-hart).** `StoreUnit:62,184-192` gives `rsv` exactly three mutators (set/resolution/squash-clear); there is **no other-hart-write invalidation path** — no snoop/probe input, and DCache drain is PSQ-owned. In this SMT-capable model, hart B's store to hart A's reserved line never clears `rsv[A]`; SC can succeed after an intervening other-hart write, violating LR/SC atomicity. The Block spec is equally silent (`C-6/C-7` describe only the polling discipline; "LR-older" is undefined prose). *Fix:* add a reservation-snoop interface (drain/probe → clear on line match) or an explicit cross-ref to its owner, define the invalidation set, and add a test. Also document same-hart behavior and the SC forward-progress argument under frontend runahead (younger speculative LRs overwrite `rsv` and can spuriously fail a head SC indefinitely — see M-14).
+- **H-05 — StoreUnit multi-cflow fault clip assumes in-order landing.** `SU:162` fires each slot's `write_addr` "at its own line's result", but the link-head invariant ("lower line first", §3.6 #2) and the two-place fault clip ("every later cflow … `has_exception=True`", §3.2 #4) assume generation-order effects. Translation results can return out of order (the spec itself ratifies mixed hit/Nack): the high line can land first and become link head; a later low-line fault has no rule to retroactively clip an already-landed sibling; and on the PSQ-driven retry path the `fault_latch` owner is unnamed. Drain gating prevents wrong memory writes, but RAW registration/forwarding of a never-draining sibling and the link-order invariant are unsound as written. *Fix:* buffer out-of-order results and emit effects in cflow order, or define retroactive clip/no-op conversion and name the retry-path latch owner.
+- **H-06 — RAR one-vs-two registration contradiction.** `RAR:191` states as live Gate-ruling text "a line-crossing scalar load = ONE registration" and claims the one-registration law is normative, while :22 (C1-5), §3.1 #1, :169 and :195 rule TWO cflows → TWO registrations (W4-F03(a)); :21 and :153 carry further residuals. If the one-registration reading is implemented, the second line loses RAR protection. *Fix:* delete/rewrite the three residuals to the ruled per-cflow form.
+
+Liveness / deadlock / wake delivery:
+
+- **H-07 — Post-ORB liveness proof explicitly undischarged.** `Block:104` ("the replacement liveness proof is owed in the PSQ spec and is not asserted here"), `PSQ:27,189` ("no deadlock scenario is adopted; the progress argument is owed"). ADR 0058 removed the ORB's promote-oldest/evict-youngest progress argument. Concrete risk paths: (a) `eorn` debits per empty-search event with no once-per-uop guard saturate at 0, and recovery is accept-pop only — a replay storm throttles the very re-promotions that produce accept-pops (cross-thread, no `[tid]`); (b) the retreat floor at `psq_cmt_ptr` can be vacuous while the commit pointer holds at stale/limbo entries; (c) the head store's victim window requires `¬canWB` victims, but older entries are precisely the `canWB`-marked ones. *Fix:* provide a monotone measure and scenario analysis (eorn=0, floor-vacuous retreat, all-resident-¬canWB), or a once-per-uop debit guard; make this a cutover blocker, not a parked obligation.
+- **H-08 — LRQ `C_TM` wake event can be lost (livelock).** `Replay:85` claims "no wake event can be lost", but the `C_TM` wake (:147) is an event match on `tlb_hint_id`, which is written only at the s3 replay-enqueue (:105), and the intra-pass order (:223, verified) contains **no step applying `translate_result`/`mdp_wakeup` events**. A fast walk returning before the hint lands fails the match and the event is gone; `C_TM` has no frontier/level backstop. *Fix:* add the event-application step after enqueue, guarantee response-hold-until-matched, or add a spurious-benign `tlb_walk_done[tid]` backstop disjunct.
+- **H-09 — RAW cross-thread deferred candidate has no holding state.** `RAW:122` (verified): the cross-thread loser "is presented on its next round-robin turn"; but `RAW:88` declares `p1/p2` single registers with no deferred-candidate register, and `RAW:136` (verified) asserts every contributor fires "N+3 **exactly**". Either the loser is dropped (missed violation — the store fires once per (cflow,epoch)) or it fires late, contradicting the latency claim. (Within-thread loser dropping *is* correctly justified by oldest-wins squash coverage.) *Fix:* declare a per-thread pending-candidate register and reconcile the latency statement.
+- **H-10 — VLQ `lq_free_edge` has no delivery for zero-LRQ-entry uops.** `VLQ:106,225` rule the G-48 physical-free hold is released **only** by the LRQ-delivered `lq_free_edge(lq_idx)`; `Replay:185` fires it on "the last of a uop's LRQ entries to free". A uop squashed between dispatch and cflow generation (or a zero-participation vector uop squashed) has **zero** LRQ entries — no edge can ever fire, the marked entry stalls `state_deq_ptr`, and forward-only allocation (G-42) wedges dispatch after an ordinary redirect. *Fix:* rule that the LRQ asserts the edge for any squashed `lq_idx` with no live entries (or deliver a combinational no-entry predicate); add a squash-before-generation test. Also state the marked-and-hold-cleared free class in the §3.3 dequeue predicate itself.
+- **H-11 — VLQ retire-watermark assert fires on legal AMO behavior.** `VLQ:133` hard-raises unless every position in `(old watermark, retire_pos]` is dequeued, but an AMO load half completes early and is held by `amo_hold` until the **store half drains** (:74/:106); the store-retire gate does not require drain completion, so the instruction can legally retire before the hold releases. *Fix:* exempt `amo_hold` entries, or rule that `release_amo_hold` precedes the retire delivery and name the guarantor.
+- **H-12 — VSQ `uop_drained`/FREE timing: three divergent statements.** `VSQ:103` ("fires at accept, not at resp" — itself self-contradictory), :126 (F05(d): free at **last response**), :265 (edge "the cycle after the PSQ's last pop"). This determines `vsq_free` timing, dealloc-pointer advance, and the `resp_frontier`/FENCE interplay. *Fix:* conform all sites to one firing condition (F05(d) option (d) appears intended).
+- **H-13 — Zero-participation store can wedge the commit fold.** `VSQ:81` holds the fold on any `sta_done`-clear entry; a zero-participation store (`vl=0`/`vstart≥vl`) never sets `sta_done` and has no cflows. The `retire_ready` frontier has the settled-`psLsElem>0` candidate test (:159), but the `psq_cmt_ptr` fold text (:238) names only "placeholder or barrier" vacuous pass. Read literally, the fold holds forever → ROB-head wedge. *Fix:* state the fold's candidate exclusion identically to `retire_ready`'s (settled `psLsElem = 0`); extend `test_commit_pointer_fold.py`.
+- **H-14 — Line-crossing load merge: high-side-first fate undefined.** `LoadUnit:115` defines `hold.frag0` as the *head's* data; :209 says the high side's arrived data "waits in `hold.frag0`"; :207's "the whole pair re-executes on re-issue" contradicts :209's "the high-side cflow … is NOT dropped". If the head replays while the high side completes first, there is no decision-table row, no latch for high-side data, and no done-bit after the high side's LRQ entry frees — data loss or double-free reachable. *Fix:* two-slot fragment hold (data+done per side keyed by `lq_idx`), add the high-side-first row, strike the whole-pair residue.
+
+RVV semantics (vector cluster):
+
+- **H-15 — `vstart` → EEW flow-index factor inverted; unit convention lacks a decode contract.** `VectorLSQ:140` (verified): "`vstart` stays SEW-unit (ADR §20 G-60), its EEW flow index `vstart × (EEW/SEW)`". Dimensional check: SEW-unit index → byte offset `vstart·SEW/8` → EEW flow index `vstart·SEW/EEW`. The spec's factor is inverted (e.g. SEW=8, EEW=16, vstart=2: spec skips 4 flows = 8 bytes; correct is 1 flow = 2 bytes). Separately, RVV memory instructions count `vl`/`vstart` in **EEW** elements; the SEW-unit internal convention is only correct if decode converts (×EEW/SEW) before the port — that contract is stated nowhere in the set. *Fix:* correct the factor; state the decode-side conversion explicitly (or keep the ports EEW-native and make participation windows EEW-unit).
+- **H-16 — MergeBuffer cannot evaluate completion for EEW≠SEW: `sew` not latched.** `MB:77` says `sew` "is NOT latched" (its stated sole purpose — the EEW>SEW assertion — was struck by W4-F15(a), :170/:290), yet the participation range `[chunk_idx·(VLEN/SEW), …)` (:90) and SEW-unit `elem_valid` indexing (:92) both need SEW at arrival/completion time. *Fix:* latch `sew` (or derived `VLEN/SEW`) on the slot; delete the stale purpose text. Related: :92's widening geometry ("one SEW element spans several EEW beats") is wrong for loads — extension bytes are locally generated, so if `elem_valid` ANDs over all SEW-element byte keys it never sets → completion deadlock; state that only memory-sourced bytes count.
+- **H-17 — Whole-register / mask loads-stores: no vl/vstart/mask override.** `VectorLSQ:178` lowers `vl1re8.v`-class to `UNIT_STRIDE eew=8`, but RVV whole-register moves **ignore `vtype`/`vl`/`vstart`/mask**; both files apply the universal CSR-snapshot participation window, so with `vl < VLMAX` or `vstart>0` only part of the register moves. `vlm.v`/`vsm.v` (ceil(vl/8) bytes) are absent. *Fix:* add the decode-override contract (`vl:=VLMAX, vstart:=0, mask:=all-ones`) for whole-register forms and name the mask-load/store lowering.
+- **H-18 — Fault-only-first cross-uop coherence.** `MB:135-140`: the trap test uses the **per-uop** first element (`e0` = smallest in the uop's own range), so a fault on uop k>0's first element traps where RVV truncates `vl` (only the *instruction's* first active element faulting traps); and when the truncating uop fires `vl_new`, in-flight younger siblings still hold `vl_eff=vl` and will write elements ≥ `vl_new` that RVV requires to be tail — no cross-slot suppression/tail-conversion is named. *Fix:* instruction-level first-element comparison; define younger-sibling cancellation or tail-conversion on truncation.
+
+Verification-side Highs:
+
+- **H-19 — TB NC-head discriminator stale + coverage hole.** `TestbenchInjection:141` (verified) derives head-authorization from "`¬isCacheable(memory_type)`", while `ParentCL:314` (verified) rules G-44 CORRECTED: "plain NC does NOT wait (the discriminator is PMA side-effect, not `¬isCacheable`)". TB §6's own arms use the correct side-effect fact, but the §3 constructor contradicts it, and the negative control tests only a cacheable twin — the plain-NC-vs-device distinction is never exercised. *Fix:* align :141; add a plain-NC twin negative control.
+- **H-20 — Redirect range-cancel unconstructible in the testbench.** `ParentCL:160` requires Commit sidebands `squash_vsq_snap`/`squash_lq_snap` for the boundary slot ("not arguments of `ic_squash`"); the TB redirect injector drives only `ic_squash(squashed_num, tid, boundary_pos=None)` and the TB file contains no sideband/snap producer or ROB stub. By the TB spec's own §0 rule, an unconstructible §6 scenario is a defect of the TB spec. *Fix:* specify the Commit/ROB-sideband stub (or injector knob) and how dispatch-time frontiers are populated in block tests.
+
+### 2.3 Verification adjustments (consolidator pass)
+
+- **Rejected:** the claim that `execute_vec_load ≤ VLoadPorts` + `execute_vec_store ≤ VStoreAddrPorts` violates the shared vector budget. `Block:262` explicitly scopes `VLoadPorts` to dispatch-accept and completion-fire, "applied INDEPENDENTLY … not shared across stages"; the execute rows are issue-stage bounds. No contradiction (the historical name remains a clarity wart).
+- **Downgraded (High→Medium M-02):** the "element-set transport missing" claim. The mechanism *is* defined — `PSQ:43,84,136` house the per-entry element set in the data buffer and name `write_addr` as its writer; the defect is that the formal slot tuples in `SU:76`/PSQ §1.1 omit the leg and its encoding/width is undefined.
+
+---
+
+## 3. Consistency, clarity, self-containedness
+
+### 3.1 Medium findings (grouped)
+
+**Interface schemas / rates (details also in §4):**
+- **M-01** `mark_committed` arity three-way divergence: `VLQ:38`'s table row says `[(tid, lq_idx, rob_idx)]` with per-element tid (SQ-Q18(a)) while the *same cell* says "Payload form confirmed (C1-6): `(tid, [(lq_idx, rob_idx)])`"; `LoadUnit:88` and `MB:65` use the 2-tuple and cite VLQ as authority. Pick one shape (per-element tid is needed for the shared-instance assert) and fix all three.
+- **M-02** `write_addr` slot tuple omits the element-set leg the prose requires (see §2.3); encoding/width undefined.
+- **M-03** `set_executed` bound `≤1/cycle` (`VSQ:46-48`) vs up to 3 STA lanes completing per cycle (`storeAddrPorts=2 + VStoreAddrPorts=1`); no arbiter/buffer declared. `uop_drained` likewise has two different bounds (`VSQ:56` vs :125) and Parent W20 rows still show the superseded single-id form.
+- **M-04** `mark_store_addr_ready` has two producers (StoreUnit STA s1 and PSQ §3.9 retry completion, `PSQ:316`) but StoreSet's W4 pin names only StoreSet←StoreUnit, and StoreSet's frozen "≤1 call per interface per cycle" (:28) contradicts its own multi-STA batching rule (:122). Name both producers, state the bound/collision rule, add a two-producer test.
+- **M-05** StoreSet training CAM-miss: "entry gone → dropped, never mis-trained" (:103) vs "untracked at dispatch → train via rule 2" (:108) present the *same observable* (storeList CAM miss) with no discriminator; rule 2 also needs the store PC, which a miss cannot supply. Pick one CAM-miss rule or add a tracked-bit/generation.
+- **M-06** `reserve_credits` per-pair tid divergence: `PSQ:47` `(tid, [(tid, vsq_id, nsLsElem)])` vs `PSQ:171`/`Block:299` `(tid, [(vsq_id, nsLsElem)])`.
+
+**Undefined terms / missing homes (self-containedness):**
+- **M-07** `eorn` rides normative paths in `SU:202,218` with no definition or citation (its home is PSQ §3.0/`IORN=ORBSize`); `ParentCL:150` uses `IORN` without expansion; `Block:352` leaves `fu_real_complete`'s width `W = iq_completion_port_width` **TBD** on a frozen port (kill-compensation drain latency and the G-34 test are unimplementable). The EEW≠SEW index-mapping machinery is declared "U-F16's question, not decided here" (`LoadUnit:143`) while §8 claims remainder CLOSED.
+- **M-08** Parent admission decision tree: head-priority failure appears in both the park example (`{2,2,2,2}` → "parks the third", :250) and the stall condition (:253); `its_takes` depends on the admit/park decision and shares `avail` with same-cycle promotion draws, with no evaluation order. Publish an explicit order (promotion draw → admit/park on `avail ≥ nsLsElem` → head-priority on admitted arrivals).
+- **M-09** Truncated normative sentences at load-bearing rulings: `SU:162` ends mid-clause exactly where faulted-entry replay-victim eligibility is ruled; `SU:177` cuts off the AMO replay alternatives note. Content unrecoverable from context — restore.
+- **M-10** Store-side TLB-epoch churn: whether a superseded re-issue reuses its `tlb_txn` slot or allocates a second (16-slot table, freed only at match-and-drop) is unstated at Block level (`Block:165,348,470`); state one-slot-per-cflow re-stamp-in-place or bound the churn.
+
+**Load-side mechanics:**
+- **M-11** NC one-shot has no handshake-retry path: `LoadUnit:162,191` forbid re-issue and make park retry cacheable-only; if the channel does not *accept* the single request, the access is lost. Distinguish "one memory access" from hold-valid-until-accepted.
+- **M-12** Vector-unaligned s0a raise never states s2 suppression (unlike the scalar s1 fault, :150): a misaligned vector flow to NC/device memory would issue a bus access before faulting — an illegal side effect. State the skip explicitly.
+- **M-13** RAR mechanics gaps: requery `alloc_id` echo "looked up by `(tid, lrq_idx)`" with no lookup structure defined (:52); parked-lane re-presentation staging/supersede mechanics vs the ≤LoadPorts population proof and ≤1/cycle scan (:84,118,130); whole-call-or-Nack atomicity claim (:95,133) vs the per-request Nack rule (§3.1 #4) — partial admission/spin reachable; "exactly one table pass per cycle" (:100) vs two distinct full-table evaluations in the intra-pass order (:145).
+- **M-14** SC forward progress: `set_reservation` unconditionally overwrites on any LR writeback including younger runahead LRs; the age guard then spuriously fails a head SC repeatedly in a tight loop with no convergence argument (`SU:191,286`). Document convergence or gate overwrite younger than an armed SC.
+- **M-15** RAW same-pass bypass fires for Nacked/revoked registrations (no allocation-success gate, no P1 re-validation; :100,116) — safe but contradicts the "never produced data ⇒ never fires" XS-equivalence claim and mis-trains MDP; the `datavalid` bit is born-True/never-cleared (dead conjunct) and the store-tuple `rob_idx` is dead/unsuppliable at the PSQ fire site (:48,129,162).
+- **M-16** LRQ breaker: "the stalled thread's oldest IO load" has no tie-break when the combined `generation_alloc` caller stalls both threads (:207); the spare rationale cites VLQ head but the G-44 gate keys on ROB head (:163). Stale-class preemption (:163) vs the "no starvation" claim (:203) needs a bounded-drain argument.
+- **M-17** LQSupport/LoadUnit seams: "whole cflow set in one pass" (`LQSupport:129`) vs per-cycle union ≤LoadPorts+1 (`:42`, LoadUnit C-D04) — different `k` for the free-count gate; RAW register-write staging unstated if `LoadPorts > num_write=3`; LoadUnit kill filter's bare `≥/>` comparison (:73,171) vs the shared wrap-aware extended-key rule (`LQSupport:139`); scalar ordering-gate site (s2 verdict vs generation hold) ambiguous (:47,113,156); `ld_wb_ptr` exported as "oldest not-yet-completed" but stalled by completed-but-held (`amo_hold`/G-48) entries, over-registering RAR and over-holding `C_RAR` (performance-relevant, see §6).
+
+**Store/PSQ mechanics:**
+- **M-18** Park-reuse vs clear-at-admission: `PSQ:151` clears `dataValid` at `write_addr` allocation, but park-reuse-in-place is completed by a `write_addr` call (:197) whose parked bytes must survive and whose STD cannot re-deliver — the exemption is only implied; M14(a)'s "element set" wording in the same paragraph contradicts the Q5 park-first ruling (:136,185,477). The "exactly four events" completeness sentence (:197) lists three.
+- **M-19** ADR 0045 (L1D Sbuffer) integration stale: `PSQ:9,11,354` still say "no Sbuffer" while §3.5 weaves absorb-completion/response-at-absorb through; :254 concedes `resp_frontier` no longer proves "older stores reached PL2" yet §3.8 barrier clauses and `test_local_visibility_accept.py` (:372) still assert the superseded PL2-MSHR mechanism.
+- **M-20** Block-level AMO/cross-line gaps: the "no post-gate replay cause can fire" claim for the AMO load half (`Block:603-611`, `LoadUnit:230`) is not reconciled with TLBI stale-on-entry replay (pin the cflow after PA-read accept or epoch-gate the RMW hook); a cross-line store's "both translations settle before either drains" is implied by `retire_ready` but never stated normatively (one sentence closes it).
+
+**Vector mechanics (beyond H-15..H-18):**
+- **M-21** Ordered vs unordered indexed accesses: the shape tuple has no `ordered` bit and `VectorLSQ:179` grants blanket cflow-order freedom; RVV requires ordered-indexed/segment/unit-stride element order in the global memory order. Add the distinction (or map ordered forms to `strictly_ordered`). Indexed **index-EEW** may differ from data EEW (`vluxei8.v` with SEW=32) but the tuple carries one `eew` and no index-width field (:52,137) — the LDU cannot slice index elements.
+- **M-22** MergeBuffer capacity rationale is the exact category error the set struck for `VecUopEntries`: slots are per-in-flight-uop across all instructions, but `MB:20,281` and `Block:215-239` justify sizes by `uopNum_max` (per-instruction). Parity MB=16 barely covers two 8-uop instructions; minimal 8 covers one. Re-base on in-flight vector uops or declare throughput-knob-with-backpressure. Also `MB:185` "an unmasked uop is never zero-participation" contradicts the mask-independent `vl=0` vacuous case (:108,183).
+
+**Parent/TB hygiene:**
+- **M-23** W-row census stale: `ParentCL:335` claims 48 rows (stops at W35) vs the 51-row table (:63,339) — W36/W37/W38 (`resp_pending` set/clear, `release_amo_hold`) uncovered; the M4 shape-field list omits `field_idx`/`chunk_idx`; TB:167 misattributes `resp_frontier`'s consumers (lists `st_addr_ready`/`drain` consumers); TB:142 says "three obligations" vs four arms (:195). Generate the census from the table (single source of truth).
+
+### 3.2 Low findings (thematic summary)
+
+The set carries a thick layer of stale restatements. Representative, verified examples:
+
+- **Field-ownership residues:** `early_fired` described as LRQ-entry state in `VLQ:186`, `LoadUnit:308`, `Replay:275` after authorship moved to LoadUnit (`LoadUnit:117`); `uop_idx`'s participation-test role retained in `MB:74,227` after W4-F04(b) moved it to `chunk_idx`.
+- **Count/width drift:** VSQ carve fields counted "sixteen"/"fourteen"/"thirteen" at :9/:111/:327; `VLQ:139` instantiates `is_not_before` over `2·VLQSize` after G-33 ruled the safe distance is `2^(m−1)` (wrong at VLQSize=120); `Block:257` calls MaxFlowNum=16 "the biggest tier" (it is parity; VLEN=512 gives 64); `PSQ:429` "typical 3 or 4" vs ruled TLBTxnN=4/16 slots; StoreSet:135 restates sizes against its own no-restatement rule.
+- **Superseded-rule residues:** `StoreSet:61` reads wakeup tid off the LFST entry after W2-F20(a) ruled the call-argument form (:73,122,200); `StoreSet:206` still says the mark takes a single `vsq_id`; `RAR:21,153` one-registration residues (see H-06); `Replay:33` says RAR detects a "younger store"; `LoadUnit:334` status line claims 1 FLAGGED item that G-61 tombstones two lines later; `LQSupport:44,88` cite the superseded "never wrapped" VLQ discipline; `SU:167,341` reference deleted RAW site 2; `SU:244` vector latency row predates the s0a +1 cycle; `MB:261,243` and `VectorLSQ:97` pre-amendment wording.
+- **Citation corruption:** ~10 normative PSQ paragraphs carry stripped ADR names ("(, Decisions 1–2…)", "derived in —", `PSQ:121,179,273,275,318,387,393,450`); raw file:line self-cites drift despite the set's own U-T08 ban (`Block:735,745,80`; `ParentCL:345` cites :369 for an item at :373).
+- **Dangling references:** implementation paths `pymtl3/o3/lsq_v2/*.py` do not exist; `LQCoreCL_SubBlock_Spec.md` called "deleted" (`LoadUnit:217`) but exists; PhysRegFile-side `vrf_partial_write` writer naming PARKED (`MB §8 #14`); W33 `replay_notify` IQ mirror OWED (the one open Parent seam).
+
+**Assessment against the four review axes:**
+- *Consistency:* parameters and key spaces are consistent set-wide; the failures are stale restatements and the six interface seams (§4), plus the two Critical rule bugs.
+- *Clarity:* generally high (edge semantics, single-writer tables, worked examples), degraded by truncated sentences (M-09), undefined counters (M-07), and cells that contradict themselves (M-01).
+- *Self-containedness:* strong by design (Block §0 included by reference; single-home discipline), with the residual gaps listed in M-07/M-10/M-21 and the parked PhysRegFile/IQ-mirror seams.
+- *Logical coherence:* the ordering framework (frontiers + R5/M1 + RAW/RAR repair) is coherent; the incoherences are concentrated at amendment seams (fold formulas, free timing, range predicates, wake delivery).
+
+---
+
+## 4. Cross-file interface consistency matrix
+
+Parameters verified consistent across Block/Parent/sub-blocks: LoadPorts=3, VLoadPorts=1, storeAddrPorts=2, storeDataPorts=2, VStoreAddrPorts=1, VStoreDataPorts=1, DTLBPorts=7 (=3+2+1+1), LoadInsertPorts/StoreInsertPorts=4, DcacheReadPorts=3, DcacheWritePorts=1, VLQSize=120/24, VSQSize=128/32, PSQSize=64/16, LRQSize=120/24, RARSize=96/24, RAWSize=56/12, MergeBufferSize=16/8, NSQSize=MaxThreads×VSQSize, ORBSize=PSQSize/4, PSQCredits init=80/24, MaxFlowNum=VLEN/8, free_width=4, num_w_delay RAR=1/RAW=2, P0Slots=4, MaxThreads=1, P0Slots=4, LQIdW/SQIdW = IdxW+2.
+
+Divergent seams (all need a single ruling + set-wide sweep):
+
+| Seam | Files | Divergence | Finding |
+|---|---|---|---|
+| `mark_committed` element shape | VLQ:38 / LoadUnit:88 / MB:65 | 3-tuple w/ per-elem tid vs 2-tuple; VLQ cell self-contradictory | M-01 |
+| `write_addr` slot tuple | SU:76 / PSQ §1.1 vs PSQ:43,84,136 | element-set leg absent from tuple, present in prose | M-02 |
+| `set_executed` / `uop_drained` rates & arity | VSQ:46-48,56,125 / SU ports / Parent W19,W20 | ≤1/cycle vs 3 lanes; single-id vs vec form | M-03 |
+| `mark_store_addr_ready` producers/bound | StoreSet:28,52,122 / PSQ:316 / SU | one named producer vs two; I5 vs batching | M-04 |
+| `reserve_credits` per-pair tid | PSQ:47 vs PSQ:171 / Block:299 / VSQ | tid present/absent in pair | M-06 |
+| NC head-gate discriminator | TB:141 vs Parent:314 / TB:195 | ¬isCacheable vs PMA side-effect | H-19 |
+| squash snap range predicate | Block:56,639 / VSQ:44 / VLQ cancel_after | pre-own snap + `>` orphans first younger uop | C-01 |
+| `early_fired` home | LoadUnit:117 vs VLQ:186 / LoadUnit:308 / Replay:275 | LoadUnit-owned vs LRQ-entry residues | §3.2 |
+| `lq_free_edge` empty case | VLQ:106,225 / Replay:185 | edge-only delivery, no zero-entry observable | H-10 |
+
+Consistent seams worth noting (verified): W13 fan-out order and key spaces (rob_idx-range to RAR/RAW, lq_snap to LRQ, vsq_snap to VSQ/PSQ/NSQ/StoreSet); `C_RAR`/`C_RAW` wake formulas across RAR/RAW/LRQ; frontier→consumer map (Block §3.6 ↔ Parent §3.4 ↔ LRQ §3.2) except TB:167's misattribution; `visibility_frontier` single home (PSQ §3.8); mb_index/entry_id conventions (entry_id = lq_idx = full LQIdW age key) across LoadUnit/MB/VLQ; credit five-mutator conservation across Block/PSQ/Parent/TB.
+
+---
+
+## 5. Hardware implementation friendliness
+
+The specs are written for a cycle-level model, and several "bounded in-cycle iteration" rationales wave through paths that are timing-critical in RTL:
+
+1. **Single-cycle cross-structure chains (StoreUnit, ST-08):** scalar STD accept does VSQ `link_head` read → PSQ chain walk (≤2) → element-set read → byte-lane shaping → ≤2 `write_data` calls in one cycle; AMO resolution does PSQ buffer read + VSQ `amo_op` read + `f(old,rs2)` + `write_data` in the arrival cycle; `sc_eval` polls an unbounded rob_idx CAM over live SC records. *Recommend:* declared 1-cycle skid stages with latency rows; pass `vsq_id` (not rob_idx) to `sc_eval` to kill the CAM.
+2. **CAM fan-in:** PSQ forwarding is 64 entries × LoadPorts queries × (64-bit subset match + VSQ age-matrix youngest-select) per cycle — the worst path in the set; RAR/RAW hashed CAMs run release-marking and query scans as separate full-table passes; the 128×128 VSQ age matrix is O(n²) state. *Recommend:* bank the forwarding CAM or prefilter on a coarse line tag; state true CAM read-port budgets; consider hierarchical age counters as an alternative to the full matrix.
+3. **Six frontier folds:** naive per-cycle full walks over 128–512 VSQ entries with PSQ link-list fact gathering. *Recommend:* require incremental advance-only maintenance with event-driven min-rule rebase and a stated per-cycle step bound (Block-level obligation, currently absent).
+4. **Wide broadcasts/scans:** `kill_cflow` presents up to LRQSize=120 elements in one call; LRQ selection runs alongside stale-popcount, TLBI mark, squash-range and breaker scans each cycle; MB completion arbitration is a wrap-aware oldest-select over a queue up to VLQSize plus faulted-slot preemption. *Recommend:* kill bitmap + paced drain (mirror the free-mask drain); bank/precompute per-thread ready masks; age-ordered insertion for the MB queue.
+5. **Dispatch-critical StoreSet:** combinational `check_inst` (hash→SSIT→LFST→owner-compare) sits on dispatch. *Recommend:* registered LFST with a same-cycle alloc bypass (same-cycle loads are already excluded by §3.1 #5).
+6. **SMT machinery at MaxThreads=1:** owner-tid fields/comparators on every scan are degenerate at the ruled parity. *Recommend:* generate them out (TidW=0) with a re-derivation obligation when SMT returns.
+
+Queue sizing is otherwise conservative and backpressure-safe (no corruption from undersizing), but see §6 items 2/7/9 for capacity levers.
+
+---
+
+## 6. Performance and hardware-cost improvement suggestions
+
+Ordered by expected leverage; each is an architectural suggestion with its tradeoff, not a spec defect.
+
+1. **Decouple the LoadUnit s3 park from pipeline occupancy.** A parked pass (D-Cache wait, RAR-slot hold, gate hold) blocks its whole instance (s0/s1 stall). The recorded `C_DM` ninth-cause fallback or a small shared wait-buffer restores instance throughput. *Tradeoff:* LRQ occupancy + replay latency vs stuck-pipe cycles. Highest-leverage change given TB latency variance.
+2. **Export a true completion frontier from VLQ.** `amo_hold`/G-48-held entries are *completed* but stall `ld_wb_ptr`, inflating RAR registrations and delaying `C_RAR` unblocks; one unresolved AMO also blocks the entire younger completed prefix from freeing (dispatch pressure). A second pointer skipping completed-but-held entries is cheap scan logic. *Tradeoff:* one extra pointer vs systematic over-registration.
+3. **RAR: store the full line PA instead of the 16-bit hash, and add query scan ports.** Hash aliases cause false `flushAfter` squashes — the most expensive repair in this design; a full line tag (+6 bits × 96 entries) eliminates cross-line false flushes. The ≤1/cycle query scan serializes multi-cflow vector detection into s3 parks; 2–3 scan ports (XS had 3 CAM read ports) answer a whole call at N+1 and simplify the overflow proof (also resolves M-13). *Tradeoff:* modest CAM area vs fewer nukes and shorter load-to-use.
+4. **Bank/prefilter the PSQ forwarding CAM** (§5.2). The registered N+1 response already buys a stage; a 2–4-bank line-hash prefilter cuts comparator fan-in. *Tradeoff:* bank-conflict rechecks vs timing.
+5. **Raise `DcacheWritePorts` (K) above 1 or scale with VLENB.** A maximal vector store uop drains in 16 cycles at parity, 64 at VLEN=512, serializing the head and (via AMO-DRAIN/fences) the pipeline. K=2–4 cuts the dominant vector-store drain latency; the tag pool already decouples outstanding beats. *Tradeoff:* bank write-port arbitration.
+6. **Relax AMO-DRAIN to RVWMO-minimal ordering for cacheable atomics.** Holding every atomic's load half until *all* older stores drain is far stricter than RVWMO requires; waiting only on older stores to the same line (plus aq/rl) preserves semantics — the forwarding CAM already exists for the line compare. Keep full drain for NC/MMIO and explicit fences. *Tradeoff:* one line-address compare at the C_ST gate.
+7. **Reclaim scalar store over-reservation earlier.** Every aligned scalar store holds 2 credits until STA s1 releases 1. Fire the release at s0 when alignment is decided (one cycle earlier, no interface change); or reserve 1 credit with a dispatch-time low-bits alignment hint and a cross-line fallback replay (~2× effective store credit). *Tradeoff:* a small dispatch adder + rare replay path vs credit pressure.
+8. **Decouple vector coalesce from STA occupancy.** s0a forms 1 cflow/cycle and the uop then holds the single shared vector STA for `psLsElem` cycles — an indexed scatter blocks both threads for up to MaxFlowNum cycles. A small cflow FIFO between s0a and STA (or 2 cflows/cycle for UNIT_STRIDE) recovers most throughput at modest area. *Tradeoff:* buffer + control vs vector store bandwidth.
+9. **Right-size MergeBuffer/VStd against in-flight uops; trim per-slot context.** Size from in-flight vector load uops (not `uopNum_max`); consider recycling MB slots at last-cflow-arrival (the completion queue already decouples fire) and streaming `old_vd` through a shared first-arrival init engine instead of 2×VLEN bits per slot (~2 KB at VLEN=512×16 slots). *Tradeoff:* an arbitration point at first arrival vs substantial area.
+10. **Recovery-drain and dead-state hygiene.** Scale FreeList `free_width` with squash width or add per-tid drain quotas (a 120-entry burst takes 30 cycles at width 4 and forward-only allocation turns that into dispatch backpressure); offer 2/cycle LRQ reissue (per-thread or banked) to halve post-squash drain; delete dead state — RAW `datavalid` bit and store-tuple `rob_idx`, LRQ `tlb_hint_id` (definitionally `lrq_idx`); replace the 120-wide `kill_cflow` broadcast with a bitmap + paced drain. *Tradeoff:* pop-count/write-port area and duplicated selection vs recovery time.
+11. **Incremental frontier folds + registered StoreSet LFST** (§5.3/§5.5) — the largest recurring combinational costs in the parent and dispatch.
+12. **Exempt retired stores from TLBI re-translation** (fixes H-02 and is also cheaper: removes stale-mark/re-translate traffic for the drain backlog).
+
+---
+
+## 7. Recommended action order
+
+1. **Correctness gate (block cutover):** C-01, C-02; then H-01..H-06 (ordering/recovery), H-07..H-14 (liveness/wake/free), H-15..H-18 (RVV). Each with the directed negative test named above.
+2. **Interface gate:** rule and sweep the nine seams in §4 (one ruling per seam, set-wide grep for residues); close M-07's undefined homes (`eorn`/`IORN`/`W`/U-F16) and restore M-09's truncated sentences.
+3. **Verification gate:** H-19/H-20; regenerate the W-row census from the table (M-23); add a MaxThreads=2 tier (shared-pool admission, per-owner head priority, cross-tid squash isolation are specified but untested at parity); add the plain-NC and two-producer StoreSet tests.
+4. **Mechanical hygiene sweep:** the §3.2 residue classes (ownership, counts, superseded rules, corrupted citations, dangling paths) — scriptable greps against the ruling registers; date or retire the undated "green" banners (`Block:34`).
+5. **Performance/cost pass:** §6 items, after the correctness fixes land (several suggestions double as fixes: #2/#3/#12).
+
+---
+
+## Appendix: coverage ledger
+
+| Cluster | Files (lines read in full) | Finding prefixes |
+|---|---|---|
+| Block | LSQv2_Block_Spec.md (915) | C-01, H-03, H-07, M-10, M-20, M-22 |
+| Load core | LoadUnit (341), VirtualLoadQueue (227), LQSupport (194) | H-10, H-11, H-14, M-01, M-11..M-17 |
+| Ordering/replay | LoadQueueRAR (216), LoadQueueRAW (242), LoadQueueReplay (307) | C-02, H-06, H-08, H-09, M-13, M-15, M-16 |
+| Store execute | StoreUnit (369), VirtualStoreQueue (384) | C-01, H-04, H-05, H-12, H-13, M-02, M-03, M-09, M-14, M-18 |
+| Store body/predictor | PhysicalStoreQueue (479), StoreSetCL (266) | H-01, H-02, H-07, M-04..M-06, M-18, M-19 |
+| Integration/TB | LSQParentCL (375), TestbenchInjection (214) | H-19, H-20, M-07, M-08, M-23 |
+| Vector | VectorLSQ (272), MergeBuffer (290) | H-15..H-18, M-21, M-22 |
+
+*End of report.*
