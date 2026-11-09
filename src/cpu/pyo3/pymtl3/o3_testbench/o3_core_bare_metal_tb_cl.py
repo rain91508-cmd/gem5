@@ -147,6 +147,14 @@ class O3CoreBareMetalTbCL(Component):
         # ------------------------------------------------------------------
         # TLB agent — functional Sv39 3-level walker (DECISION 1, 2026-08-13)
         # ------------------------------------------------------------------
+        # Q28(a) (ruled 2026-11-09): this TB-side MMU is PERMANENT and
+        # intentional — the bare-metal TB is NOT the MMU-integrated TB (the
+        # cachehier TB is) and translates entirely through up_tlb_resp /
+        # _sv39_walk / _two_stage_walk / _sv39_walk_fetch here.  These entry
+        # points are this TB's translation source, not pending-dead-code;
+        # the "zero live call sites" exit gate is scoped to the cachehier
+        # TB path only.  Its 1-tick dtlb_resp harness-contract rows stand.
+        # ------------------------------------------------------------------
         # The MMU is OUTSIDE the core and EMULATED HERE in the testbench.
         # Intercept s.core.lsq_dtlb_req (CallerIfcCL) by replacing its
         # .method with our handler.  The handler buffers the per-request

@@ -35,6 +35,16 @@ Composition (the ruled mechanism):
     D-side responders are disconnected exactly like the I-responder (their
     handlers are never registered again, their buffers stay empty, their
     update blocks idle).
+  - D-side TRANSLATION (Q28(a) ruled 2026-11-09): the ``dtlb_req`` /
+    ``dtlb_resp`` producer is the in-core MMU -- ``lsq_dtlb_req`` is
+    re-pointed at a TranslateReq tap into ``mmu.translate_req`` and
+    ``mmu.translate_result`` bridges back to ``core.dtlb_resp``.  This is
+    the MMU-INTEGRATED TB: both sides get every translation from the
+    in-core MMU and the inherited TB walk path (``up_tlb_resp`` /
+    ``_sv39_walk`` / ``_sv39_walk_fetch`` / ``_two_stage_walk``) is never
+    consulted (its walk methods are overridden to assert).  The bare-metal
+    TB permanently keeps its TB-side MMU (Q28(a)); the "zero live call
+    sites" exit gate is scoped to THIS TB's path.
   - ``L1DCacheCL`` connects to a real ``PL2CacheCL`` through registered
     1-entry channel stubs (``RegChannel``, the proven recipe from
     test_l1dcache_peek.py): direct ``//=`` between the two blocks does not
@@ -66,10 +76,11 @@ accepted stores, byte-lane accurate -- the ``_dcache_fwd_probe`` mechanism)
 -> ``l1d.peek_line`` -> ``pl2.peek_line`` -> ``mem_read``.  L1D BEFORE PL2
 (an in-flight write-through window makes L1D fresher; at rest they agree).
 Words are extracted from the 512-bit line ints (byte i at bits [8i+7:8i]).
-``_dcache_fwd_probe`` is overridden to the same composition so the inherited
-DTLB walker's PTE reads (``_sv39_walk``/``_two_stage_walk``) see cache-resident
-stores too -- bare-metal kept TB memory fresh on every store, a write-back
-hierarchy does not, so a peek-less PTE read would go stale.
+``_dcache_fwd_probe`` is overridden to the same composition (post-Q28(a)
+the inherited DTLB walkers are never consulted here; the override is the
+ruled freshness chain for any PTE-store-visible reader) -- bare-metal kept
+TB memory fresh on every store, a write-back hierarchy does not, so a
+peek-less PTE read would go stale.
 
 Selection: env ``PYO3_TB=cachehier`` picks this TB in the runner entry points;
 unset/anything else keeps ``O3CoreBareMetalTbCL`` (the default, untouched).
@@ -122,7 +133,14 @@ from o3.interfaces.l1d_pl2_ifc import (
     PL2RefillPush,
 )
 from o3.itlb_cl import ITLBCL
-from o3.interfaces.mmu_ifc import MMUADWrite, MMUPL2Req
+from o3.interfaces.mmu_ifc import (
+    CMD_LD,
+    CMD_ST,
+    MMUADWrite,
+    MMUPL2Req,
+    TranslateReq,
+    TranslateResult,
+)
 from o3.mmu_cl import MMUCL
 from o3.l1dcache_cl import L1DCacheCL
 from o3.params import O3Params as P
@@ -375,6 +393,92 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         )
 
         # ------------------------------------------------------------------
+        # D-side translation bridge (Q28(a) ruled 2026-11-09): this TB is
+        # the MMU-INTEGRATED TB — the dtlb_req/dtlb_resp producer is the
+        # in-core MMU on BOTH sides.  The core's lsq_dtlb_req handler
+        # (registered in wire_handlers) converts the DTLBProbe wire shape
+        # (LSQToDTLBReq, per-request VM context) to TranslateReq and taps
+        # it here; up_d_tlb_to_mmu drains the tap into mmu.translate_req
+        # (one accept per cycle, §1.1 stall-not-drop), and the MMU's
+        # translate_result is bridged straight back to core.dtlb_resp with
+        # miss=False (the MMU answers exactly once per request — never a
+        # miss/NAK, §1.2).  The inherited bare-metal TB walk path
+        # (up_tlb_resp -> _sv39_walk/_two_stage_walk) is NEVER consulted on
+        # this TB; its walk methods are overridden to assert below.
+        # ------------------------------------------------------------------
+        s._d_tlb_req_q = []  # list of TranslateReq (tap queue)
+
+        def _d_dtlb_req_to_mmu(
+            tag,
+            vaddr,
+            tid,
+            is_load,
+            size=0,
+            cur_priv=3,
+            mprv=0,
+            mpp=0,
+            sum=0,
+            mxr=0,
+            v=0,
+            force_virt=0,
+            satp=0,
+            vsatp=0,
+            hgatp=0,
+            hade_m=0,
+            hade_h=0,
+        ):
+            s._d_tlb_req_q.append(
+                TranslateReq(
+                    tag=tag,
+                    vaddr=vaddr,
+                    tid=tid,
+                    cmd=CMD_LD if is_load else CMD_ST,
+                    epoch=0,
+                    tlb_hint=0,
+                    force_virt=bool(force_virt),
+                    size=size,
+                    cur_priv=cur_priv,
+                    mprv=bool(mprv),
+                    mpp=mpp,
+                    sum=bool(sum),
+                    mxr=bool(mxr),
+                    v=bool(v),
+                    satp=satp,
+                    vsatp=vsatp,
+                    hgatp=hgatp,
+                    hade_m=bool(hade_m),
+                    hade_h=bool(hade_h),
+                )
+            )
+
+        s._d_dtlb_req_to_mmu = _d_dtlb_req_to_mmu
+
+        def _d_mmu_result_to_core(result):
+            s.core.dtlb_resp(
+                result.tag, result.paddr, result.fault, False
+            )
+
+        s._d_mmu_result_to_core = _d_mmu_result_to_core
+
+        @update_once
+        def up_d_tlb_to_mmu():
+            if s._d_tlb_req_q and s.mmu.translate_req.rdy():
+                s.mmu.translate_req(s._d_tlb_req_q.pop(0))
+
+        s.up_d_tlb_to_mmu = up_d_tlb_to_mmu
+
+        # Same-cycle ordering: the DTLBProbe fires lsq_dtlb_req from
+        # up_process; land the tapped request in the MMU before its
+        # request-path block runs this tick (MMU-harness convention).
+        # NOTE: the response side is deliberately UNCONSTRAINED (the MMUCL
+        # up_send note, mmu_cl.py:3020): constraining it would close a
+        # same-cycle loop through the connected consumer chain.
+        s.add_constraints(
+            U(s.core.iew.lsq.dtlb_probe.up_process) < U(s.up_d_tlb_to_mmu),
+            U(s.up_d_tlb_to_mmu) < U(s.mmu.up_process_requests),
+        )
+
+        # ------------------------------------------------------------------
         # I-side line-fill memory responder (ICacheMemReq -> TB memory ->
         # ICacheMemResp with PYO3_IC_MEM_LAT countdown latency)
         # ------------------------------------------------------------------
@@ -595,6 +699,7 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
                 s._d_store_q.clear()
                 s._d_load_q.clear()
                 s._d_probe_q.clear()
+                s._d_tlb_req_q.clear()
 
         s.up_d_tick = up_d_tick
 
@@ -691,15 +796,44 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
                     )
         return val & ((1 << 64) - 1)
 
+    # ------------------------------------------------------------------
+    # Q28(a) (ruled 2026-11-09): the inherited bare-metal TB walk path is
+    # RETIRED on this TB — it is the MMU-INTEGRATED TB and every
+    # translation (both sides) comes from the in-core MMU.  The walk
+    # methods below are hard overrides: any consultation is a wiring
+    # regression (the lsq_dtlb_req / icache_req handlers must keep the
+    # walk buffers empty).  The bare-metal TB keeps its TB-MMU permanently
+    # (ADR 0057 §5 / Q28(a)); these overrides apply to THIS class only.
+    # ------------------------------------------------------------------
+
+    def _sv39_walk(s, req):
+        raise AssertionError(
+            "Q28(a): _sv39_walk consulted on the cachehier TB — the "
+            "in-core MMU is its only translation source"
+        )
+
+    def _sv39_walk_fetch(s, req):
+        raise AssertionError(
+            "Q28(a): _sv39_walk_fetch consulted on the cachehier TB — "
+            "the in-core MMU is its only translation source"
+        )
+
+    def _two_stage_walk(s, req):
+        raise AssertionError(
+            "Q28(a): _two_stage_walk consulted on the cachehier TB — "
+            "the in-core MMU is its only translation source"
+        )
+
     def _dcache_fwd_probe(s, pte_addr):
         """Store-forwarding probe: the ruled freshness chain.
 
         Extended from the bare-metal overlay-only contract (whose caller fell
-        back to TB memory) to the full overlay -> l1d -> pl2 -> mem chain:
-        the inherited DTLB walkers' PTE reads call this and then mem_read, and
-        a write-back hierarchy keeps PTE stores out of TB memory, so a
-        peek-less fallback would read stale PTEs.  Never returns None (mem is
-        the final base), which every caller accepts.
+        back to TB memory) to the full overlay -> l1d -> pl2 -> mem chain.
+        Post-Q28(a) the inherited DTLB walkers are never consulted on this
+        TB (their PTE reads would have called this and then mem_read); the
+        override is kept as the ruled freshness-chain composition for any
+        future PTE-store-visible reader.  Never returns None (mem is the
+        final base), which every caller accepts.
         """
         return s._d_fresh_word(pte_addr)
 
@@ -877,6 +1011,15 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         # D-side: core request ports -> L1D tap queues (accept-always, the
         # bare-metal handlers' rdy semantics; the SQ's M5 backpressure check
         # and the LQ's port budget are honored through the queues).
+        # Q28(a): the D-side TRANSLATION source is the in-core MMU —
+        # re-point lsq_dtlb_req at the TranslateReq bridge (overriding the
+        # inherited TB-walker handler, which is never consulted here) and
+        # bridge the MMU's translate_result back to core.dtlb_resp.
+        s.core.lsq_dtlb_req.method = s._d_dtlb_req_to_mmu
+        s.core.lsq_dtlb_req.rdy.method = lambda: True
+        s.mmu.translate_result.method = s._d_mmu_result_to_core
+        s.mmu.translate_result.rdy.method = lambda: True
+
         s.core.lsq_dcache_load_pa_req.method = s._d_load_req_to_l1d
         s.core.lsq_dcache_load_pa_req.rdy.method = lambda: True
         s.core.lsq_dcache_store_pa_req.method = s._d_store_tap
