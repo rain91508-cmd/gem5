@@ -34,9 +34,11 @@ if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
+    Bits1,
     CalleeIfcCL,
     CallerIfcCL,
     Component,
+    InPort,
     M,
     U,
     update_ff,
@@ -347,6 +349,12 @@ class LSQParentCL(Component):
         # child's force_complete CalleeIfcCL (mirrors parent_lq_force_complete).
         s.parent_sq_force_complete = CallerIfcCL()
         s.parent_sq_force_complete //= s.sq_store.force_complete
+        # Pair-atomicity of AMOs (2026-11-08, lrsc-deadlock fix; spec note in
+        # SQStoreCL_SubBlock_Spec.md §3.12): pair-kill hook — when the LQ half
+        # takes the C6 squashed-bypass, the paired SQ half resolves the same
+        # way (all-or-nothing AMO).
+        s.parent_sq_pair_kill = CallerIfcCL()
+        s.parent_sq_pair_kill //= s.sq_store.pair_kill
         # P1 class B: nonSpecInstReady release routed through the child's
         # non_spec_release CalleeIfcCL (CAM search + non_spec clear + SC
         # canWB + storesToWB increment all owned by SQStoreCL).
@@ -1473,6 +1481,26 @@ class LSQParentCL(Component):
                     # direct write to state_lq[idx]["completed"]=True would be
                     # overwritten by insert's completed=False reset.
                     s.parent_lq_force_complete(lq_idx)
+                    # Pair-atomicity of AMOs (2026-11-08, lrsc-deadlock fix;
+                    # spec note in LQCoreCL_SubBlock_Spec.md §3.12): an AMO is
+                    # ONE instruction with an LQ half and an SQ half sharing
+                    # one ROB entry — a squashed AMO is all-or-nothing.  This
+                    # bypass skips the AMO RMW (set_amo_data will never fire),
+                    # so the paired SQ half must resolve the same way: no
+                    # memory effect, no writeback, entry released, storesToWB
+                    # credited back (SQStoreCL.pair_kill).  Identity = the
+                    # paired SQ slot (LQ entry sq_idx, set at dispatch; the
+                    # live-entry seqnum match is the recycle guard).
+                    _pair_lq_e = s.lq_core.state_lq[lq_idx]
+                    if _pair_lq_e["is_atomic"]:
+                        _psq_idx = _pair_lq_e["sq_idx"]
+                        if 0 <= _psq_idx < s.sq_store.cfg_sq_size:
+                            _psq_e = s.sq_store.state_sq[_psq_idx]
+                            if (
+                                _psq_e["valid"]
+                                and _psq_e["seqnum"] == load_seqnum
+                            ):
+                                s.parent_sq_pair_kill(_psq_idx)
                     slot["processed"] = True
                 elif slot.get(
                     "predicated"
@@ -2513,6 +2541,15 @@ class LSQParentCL(Component):
         # -------------------------------------------------------------------
         s.bc_contribution = CallerIfcCL(Type=BackwardCtrlBus)
 
+        # ADR 0045 (PSQ §3.5 amendment): the L1D-sourced fence-gate term.
+        # L1D §1.17 `sbuf_empty` reaches the aggregation here on
+        # stores_pending_ext (tie-off 0 = nothing buffered, so harnesses
+        # without a real L1D are unchanged): has_stores_to_wb = (SQ not
+        # empty) OR (Sbuffer not empty) — without it a fence could retire
+        # over absorbed-but-undrained buffered writes.  Consumed by
+        # up_bc_contribute below (Commit §1.7 usage unchanged).
+        s.stores_pending_ext = InPort(Bits1)
+
         # R32: local helper wrapping external @dataclass constructor.
         # cl_check: const_func
         def _make_backward_bus():
@@ -2528,8 +2565,11 @@ class LSQParentCL(Component):
             for _t in range(s.cfg_max_threads):
                 bus.bc_free_lq_entries[_t] = s.free_lq_entries(_t)
                 bus.bc_free_sq_entries[_t] = s.free_sq_entries(_t)
+            # PSQ §3.5 ADR-0045 amendment: (SQ not empty) OR (Sbuffer not
+            # empty) — the sbuf term rides stores_pending_ext (L1D §1.17).
+            sbuf_busy = int(s.stores_pending_ext) != 0
             bus.bc_iew_has_stores_to_wb = [
-                s.has_stores_to_wb()
+                s.has_stores_to_wb() or sbuf_busy
             ] * s.cfg_max_threads
             s.bc_contribution(bus)
 

@@ -606,6 +606,8 @@ def up_ff_store_complete():
 
 > **ADR 0024 (gap C6 — Squashed-bypass path, 2026-07-07):** when the IQ issues a store with `squashed=True` (detected at issue time per lazy squash — pyisa ADR 0002), the LSQ skips ALL memory access (DTLB, CAM, D-Cache, AMO RMW, LR/SC) and short-circuits to completion. The `squashed` flag is carried on the execute-time `execute(sq_idx, ..., squashed=True)` interface (§1.1a) and persisted on the SQ entry (§2). See "Squashed-bypass path" in CONTEXT.md (LSQ Round 10).
 
+> **Pair-atomicity of AMOs (2026-11-08, lrsc-deadlock fix — normative; twin text in [LQCoreCL_SubBlock_Spec.md](LQCoreCL_SubBlock_Spec.md) §3.12):** an AMO is ONE instruction with an LQ half and an SQ half sharing one ROB entry. (a) For `is_atomic` entries, the writeback-eligibility self-notification ("store executed" / `create_store_bypass`) MUST NOT fire before the RMW handshake (`set_amo_data` → `amo_data_ready`) has landed — an AMO never self-reports executed prematurely, and its ROB entry must not retire on such a notification. (b) If the paired LQ half takes the squashed-bypass path (§3.12 C6), the SQ half resolves **the same way**: no memory effect, no writeback, entry released, `storesToWB` credited back. (c) Wedge invariant: every surviving `is_atomic` SQ entry reaches `amo_data_ready` **exactly once** (handshake or pair-kill), so the writeback engine's `is_atomic and not amo_data_ready` gate (the `continue` wait) can never wait forever. **Fork guard (stop-rule):** `squashed=True ⇔ dead` (pyisa ADR 0002); a dead entry surviving the ROB walkback or a LIVE entry carrying `squashed=True` is a different defect — stop and report.
+
 **Trigger:** `execute(sq_idx, ..., squashed=True)` — the `squashed` arg is True.
 
 **Flow:**

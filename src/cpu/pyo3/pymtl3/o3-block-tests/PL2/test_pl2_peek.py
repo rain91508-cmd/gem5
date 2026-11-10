@@ -43,15 +43,22 @@ class TestPL2Peek:
         assert dut.peek_line(la + 4) == data  # any byte addr in the line
 
     def test_pl2_peek_pending_merge_visible(self):
+        # REWRITTEN onto the drain-write form (dead-path deletion
+        # 2026-11-08, ruling Q3): the staged-merge visibility property
+        # (§1.12) survives on the §3.5 kind-1 masked cacheline merge;
+        # scalar NONE/ZERO store beats are a protocol violation now
+        # (§3.5 step 4).
         h = make_pl2_harness(mem_latency=3, **small_cfg())
         base = _pat(0x22)
         la = 0x40
         preload_line(h, la, base, dirty=False, way=0)
+        mask = 0xF << (8 * 8)  # line bytes 8..11
         h.inject_store(
-            phys_addr=la + 8, size=4, data=0xAABBCCDD, idx=1
+            phys_addr=la, size=64, data=0,
+            line_data=0xAABBCCDD << (8 * 8), line_mask=mask,
         )
         run(h, 1)  # accepted; merge staged, not yet committed
-        expect = _merged(base, la + 8, 4, 0xAABBCCDD)
+        expect = h.dut._merge_masked(base, mask, 0xAABBCCDD << (8 * 8))
         assert h.dut.peek_line(la) == expect  # pending merge visible
         index = h.dut._index_of(la)
         assert h.dut._state_data[index][0] == base  # commit still pending
@@ -66,19 +73,26 @@ class TestPL2Peek:
         dut._state_valid[index][0] = True
         dut._state_tag[index][0] = dut._tag_of(la)
         dut._state_data[index][0] = base
-        # Accepted-but-unprocessed store in the intake slot (gray-box).
+        # Accepted-but-unprocessed drain write in the intake slot
+        # (gray-box; REWRITTEN onto the §3.5 kind-1 form — scalar store
+        # beats are a protocol violation now, §3.5 step 4).
+        mask = 0xF << (4 * 8)  # line bytes 4..7
         dut._pending_store_reqs[0] = L1DPL2StoreReq(
-            phys_addr=la + 4, size=4, data=0x11223344
+            phys_addr=la, size=64, data=0,
+            line_data=0x11223344 << (4 * 8), line_mask=mask,
         )
-        assert dut.peek_line(la) == _merged(base, la + 4, 4, 0x11223344)
+        assert dut.peek_line(la) == dut._merge_masked(
+            base, mask, 0x11223344 << (4 * 8)
+        )
         # A maintenance op in the slot carries no store bytes: no overlay.
         dut._pending_store_reqs[0] = L1DPL2StoreReq(
             phys_addr=la + 4, size=4, data=0x11223344, cbo_type=1
         )
         assert dut.peek_line(la) == base
-        # A store for another line does not touch this one.
+        # A drain write for another line does not touch this one.
         dut._pending_store_reqs[0] = L1DPL2StoreReq(
-            phys_addr=la + 64, size=4, data=0x55667788
+            phys_addr=la + 64, size=64, data=0,
+            line_data=0x55667788, line_mask=0xF,
         )
         assert dut.peek_line(la) == base
 

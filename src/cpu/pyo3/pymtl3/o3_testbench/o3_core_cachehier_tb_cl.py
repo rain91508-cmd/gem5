@@ -154,10 +154,12 @@ from o3_testbench.o3_core_bare_metal_tb_cl import (
     read_elf_entry,
 )
 from pymtl3 import (
+    Bits1,
     CalleeIfcCL,
     CallerIfcCL,
     Component,
     U,
+    Wire,
     update_ff,
     update_once,
 )
@@ -310,6 +312,9 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
             # at construct.  See the module docstring "Speculative wake".
             cfg_l1_shift_depth_override=0,
             cfg_l2_shift_depth_override=0,
+            # ADR 0045: this TB wires the real L1D sbuf_empty term into
+            # core.stores_pending_ext below — opt out of the base tie-off.
+            cfg_stores_pending_ext_external=True,
         )
 
         # ------------------------------------------------------------------
@@ -586,6 +591,21 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         s.cctrl.cache_ctrl_cmd_pl2 //= s.pl2.cache_ctrl_cmd
         s.l1d.cache_ctrl_ack //= s.cctrl.cache_ctrl_ack_l1d
         s.pl2.cache_ctrl_ack //= s.cctrl.cache_ctrl_ack_pl2
+
+        # ADR 0045 (PSQ §3.5 amendment) fence-gate term: the L1D §1.17
+        # sbuf_empty status feeds the core's has_stores_to_wb aggregation —
+        # has_stores_to_wb = (SQ not empty) OR (Sbuffer not empty).  The
+        # core input stores_pending_ext is the term's busy polarity (tie-off
+        # 0 = nothing buffered), i.e. NOT sbuf_empty.  Without this wire a
+        # fence could retire over absorbed-but-undrained writes.
+        s.sbuf_busy = Wire(Bits1)
+
+        @update_once
+        def up_sbuf_busy():
+            s.sbuf_busy @= 0 if int(s.l1d.sbuf_empty) == 1 else 1
+
+        s.up_sbuf_busy = up_sbuf_busy
+        s.core.stores_pending_ext //= s.sbuf_busy
 
         # ------------------------------------------------------------------
         # D-side tap queues (accept-always toward the core, exactly the

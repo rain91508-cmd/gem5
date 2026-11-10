@@ -29,9 +29,11 @@ if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
+    Bits1,
     CalleeIfcCL,
     CallerIfcCL,
     Component,
+    InPort,
     M,
     U,
     update_ff,
@@ -249,6 +251,16 @@ class IEWCL(Component):
         # be a sibling Component (not a bare lambda .method or a self-port //=).
         s.violation_sink = ViolationSink()
         s.lsq.violation_signal //= s.violation_sink.violation_signal
+        # ADR 0045 (PSQ §3.5 amendment): L1D §1.17 sbuf_empty term routed to
+        # the LSQ's has_stores_to_wb aggregation.  Real InPort per level with
+        # a parent->child connection (pymtl3 case-3 inport->inport) — the
+        # former Python alias of the LSQ signal registered ONE Signal under
+        # two host attributes and broke check_top_level_inports whenever
+        # IEW is the top of its block tests.  Tie-off 0 = nothing buffered
+        # (an unwired top-level input reads 0), so default harnesses are
+        # unchanged; the cachehier TB drives it from the real L1D.
+        s.stores_pending_ext = InPort(Bits1)
+        s.lsq.stores_pending_ext //= s.stores_pending_ext
         s.dispatch = DispatchCL(  # cl_check: allow=R30
             cfg_max_threads=cfg_max_threads,
             cfg_dispatch_width=cfg_dispatch_width,

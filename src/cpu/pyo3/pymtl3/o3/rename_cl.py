@@ -1370,6 +1370,15 @@ class RenameCL(Component):
                             ckpt_req.rmap_ckpt_restore_rob_idx = _p8_B
                             ckpt_req.rmap_ckpt_restore_alloc_ptr = _p8_A
                             ckpt_req.rmap_ckpt_restore_gen = _p8_gen
+                            # ADR 0010 occupancy-aware age law: thread the
+                            # live-entry count (rob_size - free, the same
+                            # expression CommitCL._p7_boundary_pos gates its
+                            # conditional 0->max_e remap on) so RenameMap's
+                            # boundary rank applies the remap only when the
+                            # ring is full (boundary live).
+                            ckpt_req.rmap_ckpt_restore_live_entries = (
+                                s._cfg_rob_size - bc.bc_free_rob_entries[tid]
+                            )
                             assert (
                                 s.call_rename_map_ckpt_restore.rdy.method
                                 is not None

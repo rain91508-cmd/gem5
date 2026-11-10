@@ -122,7 +122,11 @@ class RenameMapCheckpointRestoreReq:
       - ``rmap_ckpt_restore_alloc_ptr``: the thread's ROB alloc pointer
         A at squash time,
       - ``rmap_ckpt_restore_gen``: the ROB's current 2-bit window
-        generation.
+        generation,
+      - ``rmap_ckpt_restore_live_entries``: the thread's live ROB entry
+        count (occupancy for the ADR 0010 boundary-rank law: the 0->M
+        remap applies only when the ring is full, i.e. the boundary is a
+        live entry; a non-live age-0 boundary keeps age 0).
     """
 
     rmap_ckpt_restore_valid: bool = False
@@ -134,6 +138,9 @@ class RenameMapCheckpointRestoreReq:
     rmap_ckpt_restore_rob_idx: int = 0  # Boundary rob_idx B (restore CAM key)
     rmap_ckpt_restore_alloc_ptr: int = 0  # ROB alloc pointer A (restore CAM)
     rmap_ckpt_restore_gen: int = 0  # 2-bit - current window generation
+    rmap_ckpt_restore_live_entries: int = (
+        0  # Live ROB entry count (ADR 0010 full-ring gate)
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -146,6 +153,9 @@ class RenameMapCheckpointRestoreReq:
                 self.rmap_ckpt_restore_alloc_ptr
             ),
             "rmap_ckpt_restore_gen": int(self.rmap_ckpt_restore_gen) & 0x3,
+            "rmap_ckpt_restore_live_entries": int(
+                self.rmap_ckpt_restore_live_entries
+            ),
         }
 
     @classmethod
@@ -160,6 +170,9 @@ class RenameMapCheckpointRestoreReq:
                 "rmap_ckpt_restore_alloc_ptr", 0
             ),
             rmap_ckpt_restore_gen=d.get("rmap_ckpt_restore_gen", 0),
+            rmap_ckpt_restore_live_entries=d.get(
+                "rmap_ckpt_restore_live_entries", 0
+            ),
         )
 
 

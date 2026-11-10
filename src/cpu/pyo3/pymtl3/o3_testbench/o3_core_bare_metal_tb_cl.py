@@ -24,6 +24,7 @@ from o3.o3_core_cl import O3CoreCL
 from o3.params import O3Params as P
 from pyisa.riscv.riscv_isa import RiscvISA
 from pymtl3 import (
+    Bits1,
     CalleeIfcCL,
     CallerIfcCL,
     Component,
@@ -99,6 +100,12 @@ class O3CoreBareMetalTbCL(Component):
         # LSQParentCL -> LQCoreCL; -1 keeps the derived wake-chain depth.
         cfg_l1_shift_depth_override=-1,
         cfg_l2_shift_depth_override=-1,
+        # ADR 0045 (PSQ §3.5 amendment): the L1D §1.17 Sbuffer fence-gate
+        # term crosses into the core on stores_pending_ext.  Its net needs
+        # one writer; this TB has no Sbuffer (D-side stores complete in the
+        # TB responder) so the term is tied to 0 unless the subclass wires
+        # the real L1D status (cachehier TB passes True here).
+        cfg_stores_pending_ext_external=False,
     ):
         s._cfg_exit_addr = exit_addr
         s._cfg_max_threads = max_threads
@@ -119,6 +126,12 @@ class O3CoreBareMetalTbCL(Component):
             cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
             cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
         )  # cl_check: allow=R30
+        # ADR 0045 (PSQ §3.5 amendment): net writer for the stores_pending_ext
+        # chain (core -> IEW -> LSQParent).  Without one pymtl3 raises
+        # NoWriterError on the InPort-only net; the bare D-side has no
+        # Sbuffer so the term ties to 0 (nothing buffered).
+        if not cfg_stores_pending_ext_external:
+            s.core.stores_pending_ext //= Bits1(0)
         # Batch 5: DTLB response port width (multi-port DTLBProbeCL)
         s._cfg_dtlb_ports = s.core.iew.lsq.dtlb_probe.cfg_DTLBPorts
 

@@ -250,7 +250,7 @@ class TestP26CboReactions:
         _accept_store(
             h, rec,
             phys_addr=0x1000, size=8, cbo_type=FLUSH, idx=2,
-            memory_type=MemoryType.CACHEABLE.value, want_refill=False,
+            memory_type=MemoryType.CACHEABLE.value,
         )
         rec.until(lambda r: len(r.store) == 1)
         rec.tick(4)
@@ -323,20 +323,11 @@ class TestP29Timing:
         assert rec.load[0][0] == a + L2
         assert a + L2 > fill_tick + 1
 
-    def test_p2_9c_store_resp_waits_for_push_accept(self):
-        h = make_pl2_harness(mem_latency=3, **small_cfg())
-        h.push_sink.rdy_en = False
-        rec = Recorder(h)
-        a = _accept_store(
-            h, rec,
-            phys_addr=0x2000, size=8, idx=5, want_refill=True,
-        )
-        rec.tick(L2 + 3)
-        assert rec.store == [], "store completion gated on push (§4.2)"
-        h.push_sink.rdy_en = True
-        rec.until(lambda r: len(r.push) == 1 and len(r.store) == 1)
-        assert rec.store[0][0] >= rec.push[0][0]
-        assert rec.store[0][0] >= a + L2
+    # test_p2_9c DELETED (dead-path deletion 2026-11-08, ruling Q3): its
+    # property — a scalar-store completion gated on refill-push accept (P3)
+    # — died with P3 (§3.4: store waiters retired; drain writes are
+    # fire-and-forget with no response, §1.4; scalar completions are kind
+    # 2/3 only and ride their own paths, test_p2_6x/test_p2_7c).
 
     def test_p2_9d_construct_enforces_lat_invariant(self):
         """I7 construct check: L2_HIT_LAT >= L1_HIT_LAT (§7.1)."""
@@ -526,19 +517,11 @@ class TestP212Faults:
                 assert v is False
         rec.until(lambda r: not mshrs_in_use(h), maxn=30)
 
-    def test_p2_12b_fill_error_faults_store_waiter(self):
-        h = make_pl2_harness(mem_latency=3, **small_cfg())
-        rec = Recorder(h)
-        h.mem.fail_next = 1
-        _accept_store(
-            h, rec,
-            phys_addr=0x2000, size=8, idx=7, want_refill=True,
-        )
-        rec.until(lambda r: len(r.store) == 1, maxn=60)
-        assert rec.store[0][1].fault == 1
-        assert rec.push == []
-        rec.tick(3)
-        assert push_q_in_use(h) == []
+    # test_p2_12b DELETED (dead-path deletion 2026-11-08, ruling Q3): a
+    # scalar-store waiter's fill-error fault response died with P3 (§3.4:
+    # store waiters retired).  The surviving fill-error shape for store-
+    # class fetch-merges is the sticky debug flag with no install and no
+    # response — superseded by test_p2_17e (§3.5 kind 1 / §3.9).
 
     def test_p2_12c_nc_error_faults_single_response(self):
         h = make_pl2_harness(mem_latency=3, **small_cfg())
@@ -550,7 +533,7 @@ class TestP212Faults:
         assert rec.load[0][1].fault == 1 and rec.load[0][1].data == 0
         h.mem.fail_next = 1
         _accept_store(h, rec, phys_addr=0x4040, size=8, idx=2,
-                      memory_type=MemoryType.IO.value, want_refill=False)
+                      memory_type=MemoryType.IO.value)
         rec.until(lambda r: len(r.store) == 1)
         assert rec.store[0][1].fault == 1
 
@@ -640,3 +623,46 @@ class TestP213ResetValidation:
         dut.apply(DefaultPassGroup())
         dut.sim_reset()
         assert dut._cfg_num_sets == 1024
+
+
+# ======================================================================
+# Gap G3 (acceptance-round ruling Q2a; plan-set §Test-plan item 8,
+# PL2 §3.5 kind 1 / §3.7 FLUSH, I1): N drain writes merged into ONE line
+# make it dirty ONCE — on its departure (cbo.flush) exactly ONE 64B
+# writeback memory request leaves, carrying all N merged stores' bytes.
+# ======================================================================
+
+
+class TestGapG3MergedDrainWriteback:
+    def test_gap_g3_n_drain_writes_one_line_single_writeback(self):
+        h = make_pl2_harness(mem_latency=3, **small_cfg())
+        way = preload_line(h, 0x1000, _pat(h, 0x1000), dirty=False, way=0)
+        preload_line(h, 0x1040, _pat(h, 0x1040), dirty=False, way=1)
+        rec = Recorder(h)
+        # N = 3 drain writes (merged stores) to ONE line, disjoint bytes.
+        merged = _pat(h, 0x1000)
+        for i in range(3):
+            mask = 0xFF << (8 * (2 * i))  # bytes 2i..2i+1
+            data = ((0xA0 + i) << (8 * (2 * i))) | (
+                (0xB0 + i) << (8 * (2 * i + 1))
+            )
+            _accept_store(
+                h, rec,
+                phys_addr=0x1000, size=64, data=0,
+                line_data=data, line_mask=mask,
+            )
+            merged = h.dut._merge_masked(merged, mask, data)
+        rec.tick()
+        idx = h.dut._index_of(0x1000)
+        assert h.dut._state_dirty[idx][way] is True, "merged once, dirty once"
+        assert h.dut._state_data[idx][way] == merged
+        assert mem_reqs(h) == [], "drain-write hits issue no memory traffic"
+        # cbo.flush: exactly ONE 64B writeback for the N stores.
+        _accept_ctrl(h, rec, op=FLUSH, line_addr=0x1000, tag=7)
+        rec.until(lambda r: len(r.ack) == 1, maxn=40)
+        wbs = [x for x in mem_reqs(h) if x[1].is_write]
+        assert len(wbs) == 1, "exactly ONE writeback for N merged stores (I1)"
+        (_wt, wb) = wbs[0]
+        assert wb.paddr == 0x1000 and wb.size == 64
+        assert wb.data == merged, "the writeback carries all N merged stores"
+        assert len(mem_reqs(h)) == 1, "no fetch and no second writeback"

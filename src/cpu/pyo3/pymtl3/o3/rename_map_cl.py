@@ -1193,13 +1193,17 @@ class RenameMapCL(Component):
             signed value: genDelta counts the alloc-pointer wraps since
             the tag was allocated, so genDelta*M + (A-e) is the EXACT
             program-order rank (a mod on the age term would double-count
-            the wrap the mod itself folds in).  The boundary B is a live
-            ROB entry (never more than one window old), so its exact rank
-            is the mod form ext(B) = (A - B) mod M, disambiguated at the
-            full-ring alias by the occupancy-aware law (ADR 0010
-            amendment): ext(B) = ((A - B - 1) mod M) + 1 (domain [1..M];
-            equals the mod form everywhere except the aliased 0, which is
-            M).  ext is an extended
+            the wrap the mod itself folds in).  The boundary B is normally a
+            live ROB entry (never more than one window old), so its exact
+            rank is the mod form ext(B) = (A - B) mod M, with the
+            occupancy-aware 0->M remap applied ONLY when the boundary is a
+            live entry (ADR 0010 amendment: "when the raw age is 0 and
+            count == max_entries", domain [1..M] for live entries) — i.e.
+            when the ring is full, per
+            req.rmap_ckpt_restore_live_entries.  At a NON-live boundary
+            (the boot squash: ROB empty, B clamped to 0) the true age is 0
+            and the boot checkpoint qualifies with ext 0 >= 0 (plan-set
+            2026-10-26 "As built" part 4).  ext is an extended
             OLDNESS rank; genDelta = 0 tags rank in [0, A) and
             genDelta = 1 tags in (M, M + A], so an out-of-window tag can
             never outrank an in-window one (the wrap-alias fix).
@@ -1250,11 +1254,20 @@ class RenameMapCL(Component):
             _p8_M = s._cfg_rob_max_entries
             # P8 boundary rank, occupancy-aware age (ADR 0010 amendment):
             # the raw mod form (A - B) mod M aliases to 0 when the boundary
-            # is the oldest live entry of a full ring (true age M).  The
-            # domain-[1..M] form ((A - B - 1) mod M) + 1 is the same
-            # occupancy-aware law without needing the live count; it differs
-            # from the mod form only at the aliased 0, where it yields M.
-            _p8_ext_b = ((_p8_A - _p8_B - 1) % _p8_M) + 1
+            # is the oldest live entry of a full ring (true age M), so the
+            # 0 -> M remap is CONDITIONAL on the ring actually being full /
+            # the boundary being a live entry (ADR 0010: raw age 0 AND
+            # count == max_entries; the domain-[1..M] law is for LIVE
+            # entries).  A non-live age-0 boundary (boot squash: ROB
+            # empty, B clamped to 0) keeps age 0 so the boot checkpoint
+            # qualifies (ext 0 >= 0; plan-set 2026-10-26 "As built"
+            # part 4).  Mirrors CommitCL._p7_boundary_pos.
+            _p8_ext_b = (_p8_A - _p8_B) % _p8_M
+            if (
+                _p8_ext_b == 0
+                and req.rmap_ckpt_restore_live_entries == _p8_M
+            ):
+                _p8_ext_b = _p8_M
             found_slot = -1
             best_ext = -1
             for slot in range(s._cfg_num_checkpoints):

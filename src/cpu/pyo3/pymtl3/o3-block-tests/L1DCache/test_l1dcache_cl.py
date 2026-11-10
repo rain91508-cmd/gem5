@@ -116,22 +116,32 @@ class TestLD2LoadMiss:
         assert q.cflow_hint == 9
         assert h.sink_load.count() == 0
 
-    def test_ld_202_miss_response_relayed_verbatim(self):
+    def test_ld_202_miss_response_relayed_with_span_echo(self):
         h = make_harness()
         h.src_load.pending = make_load_req(
             paddr=0x204, size=4, idx=3, cflow_hint=9
         )
         tick(h, 1)
-        # PL2 answers with a distinctive echo (proves relay, not re-stamp).
+        # PL2 answers with a distinctive echo (proves relay, not re-stamp)
+        # and echoes the request span (G-span ruling 2026-11-08, §1.9) —
+        # the overlay span source for §3.5.  With an empty Sbuffer the
+        # freshest-view overlay is the identity on the payload.
         h.pl2.out_load_resp.append(
-            make_pl2_load_resp(idx=3, data=0xDEAD, fault=3, cflow_hint=17)
+            make_pl2_load_resp(
+                idx=3,
+                data=0xDEAD,
+                fault=3,
+                cflow_hint=17,
+                phys_addr=0x204,
+                size=4,
+            )
         )
         tick(h, 1)  # PL2 resp accepted + relayed
         assert h.sink_load.count() == 0  # delivery is resp accept + 1
         tick(h, 1)
         r = h.sink_load.pop_all()[0]
         assert r.idx == 3
-        assert r.data == 0xDEAD  # miss data relayed verbatim
+        assert r.data == 0xDEAD  # §3.5: payload overlaid (empty buffer)
         assert r.fault == 3  # I7 fault pass-through
         assert r.cflow_hint == 17  # G-41 echo from PL2
 
@@ -188,39 +198,46 @@ class TestLD2LoadMiss:
 
 
 # ======================================================================
-# LD-3x: store hit write-through (§5.3, P1, I1/I5)
+# LD-3x: store absorb-completion (§5.3, P1, I1/I5) — §9 T3
 # ======================================================================
 
 
 class TestLD3StoreHit:
-    def test_ld_301_store_hit_forwarded_unconditionally(self):
+    def test_ld_301_store_absorbed_completion_before_pl2_traffic(self):
+        # §9 T3 (§5.3, P1, I1/I5): lsq_dcache_store_resp at accept+1,
+        # BEFORE any PL2 traffic; no array write at absorb (I5).
         h = make_harness()
         fill_line(h.dut, 0x300, _pattern_line(0x70), way=0)
         h.src_store.pending = make_store_req(
             phys_addr=0x304, size=4, data=0xAABBCCDD, idx=8, cbo_type=0
         )
+        tick(h, 1)  # accept cycle: absorb staged + completion enqueued
+        assert h.pl2.store_reqs == []  # P1: absorb sends no PL2 beat
+        assert h.sink_store.count() == 0  # delivery is accept + 1
+        assert h.dut.sbuf_empty == 0  # §1.17: absorbed, not yet drained
+        idx = h.dut._extract_index(0x300)
+        assert h.dut.state_data[idx][0] == _pattern_line(0x70)  # I5
         tick(h, 1)
-        assert len(h.pl2.store_reqs) == 1  # P1: hit or miss, always
-        q = h.pl2.store_reqs[0]
-        assert q.phys_addr == 0x304
-        assert q.size == 4
-        assert q.data == 0xAABBCCDD
-        assert q.cbo_type == 0
-        assert q.idx == 8
-        assert q.want_refill is False  # hit => no push requested
+        r = h.sink_store.pop_all()[0]
+        assert r.idx == 8
+        assert r.is_frag1 is False
+        assert r.fault == 0  # I7: absorb-completed stores carry fault 0
 
-    def test_ld_302_store_hit_local_merge_exact_bytes(self):
+    def test_ld_302_load_hit_sees_freshest_view(self):
+        # §9 T5/I9 (§3.9 (f)): read paths return the freshest view — the
+        # arrays overlaid with the buffered bytes (buffer wins where
+        # masked; arrays fill the rest).
         h = make_harness()
         data = _pattern_line(0x80)
         fill_line(h.dut, 0x300, data, way=0)
         h.src_store.pending = make_store_req(
             phys_addr=0x304, size=4, data=0xCAFEBABE, idx=8
         )
-        tick(h, 2)  # accept + merge commit
+        tick(h, 2)  # accept + absorb commit
         h.src_load.pending = make_load_req(paddr=0x304, size=4, idx=1)
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == 0xCAFEBABE
-        # Only the addressed bytes changed (I5).
+        # Only the addressed bytes differ from the array line (§3.9 (f)).
         h.src_load.pending = make_load_req(paddr=0x300, size=4, idx=2)
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == _bytes_at(data, 0x300, 4)
@@ -228,79 +245,95 @@ class TestLD3StoreHit:
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == _bytes_at(data, 0x308, 4)
 
-    def test_ld_303_store_completes_only_after_pl2_resp(self):
+    def test_ld_303_store_completes_at_absorb_not_pl2_resp(self):
+        # §9 T3 (superseded: "completes only after PL2 resp" — P1 now
+        # completes at absorb): no PL2 store_resp is scripted at all.
         h = make_harness()
         fill_line(h.dut, 0x300, _pattern_line(0x90), way=0)
-        h.src_store.pending = make_store_req(phys_addr=0x300, size=8, data=1, idx=4)
+        h.src_store.pending = make_store_req(
+            phys_addr=0x300, size=8, data=1, idx=4
+        )
         tick(h, 2)
-        assert h.sink_store.count() == 0  # no early complete on L1 hit
-        h.pl2.out_store_resp.append(make_pl2_store_resp(idx=4, fault=0))
-        tick(h, 1)
-        assert h.sink_store.count() == 0  # resp accept + 1
-        tick(h, 1)
-        r = h.sink_store.pop_all()[0]
+        r = h.sink_store.pop_all()[0]  # absorb-completion at accept + 1
         assert r.idx == 4 and r.fault == 0
+        assert h.pl2.out_store_resp == []  # completion did not wait on PL2
 
 
 # ======================================================================
-# LD-4x: store miss -> post-merge refill allocate (§5.4, P3, I4/I5)
+# LD-4x: absorbed store on a cold line (§5.3/§5.4, P3 retired) — §9 T4
 # ======================================================================
 
 
 class TestLD4StoreMiss:
-    def test_ld_401_store_miss_forwarded_no_array_write(self):
+    def test_ld_401_miss_absorbed_no_array_write_drain_beat(self):
+        # §9 T4 (§5.3/§5.4, P3, I5): absorb writes no array byte and never
+        # allocates; the drain write is one masked cacheline write per
+        # entry (fire-and-forget, no resp).  Hit rule (§3.9 (f)):
+        # entry-partial + arrays-absent => MISS.
         h = make_harness()
         h.src_store.pending = make_store_req(
             phys_addr=0x408, size=4, data=0x12345678, idx=2
         )
         tick(h, 1)
-        q = h.pl2.store_reqs[0]
-        assert q.want_refill is True  # P2/P3
-        # Nothing allocated at the miss (I4/I5).
+        assert h.pl2.store_reqs == []  # P1: no forward at absorb
+        assert h.dut.sbuf_empty == 0
+        # 4 of the 8 word bytes covered, arrays absent => probe MISS.
         h.src_probe_a.pending = make_probe_req(tag=1, vaddr=0x408)
         h.src_probe_b.pending = make_probe_pa(tag=1, paddr=0x408)
         tick(h, 2)
         assert h.sink_probe.pop_all()[0].hit is False
+        # The fire-and-forget drain write carries the merged bytes (§1.10
+        # kind 1) exactly once — no response follows it (I10).
+        drains = [q for q in h.pl2.store_reqs if q.line_mask != 0]
+        assert len(drains) == 1
+        q = drains[0]
+        assert q.phys_addr == 0x400  # line_addr (§1.10 kind 1)
+        assert q.size == 64
+        assert not hasattr(q, "want_refill")  # §1.10: field gone with P3
+        assert q.line_mask == 0xF << 8  # bytes 8..11 of the line
+        assert q.line_data == 0x12345678 << (8 * 8)
+        assert h.pl2.out_store_resp == []  # fire-and-forget (§1.11)
 
-    def test_ld_402_refill_post_merge_line_contains_store(self):
+    def test_ld_402_later_push_cannot_clobber_buffered_bytes(self):
+        # §9 T5 (§5.5, P4, I9): a refill push accepted while the store is
+        # buffered cannot clobber the buffered bytes — the array commit
+        # applies the freshest-view overlay (§3.9 (f), the no-clobber note).
         h = make_harness()
         base = _pattern_line(0xA0)
-        merged = (base & ~(((1 << 32) - 1) << (8 * 8))) | (
-            0x12345678 << (8 * 8)
-        )  # PL2's post-merge content (P3)
+        h.pl2.store_rdy = False  # stall the drain; the entry stays (§3.8)
         h.src_store.pending = make_store_req(
             phys_addr=0x408, size=4, data=0x12345678, idx=2
         )
-        tick(h, 1)
-        assert h.pl2.store_reqs[0].want_refill is True
-        h.pl2.out_refill.append(make_refill(0x400, merged))
-        tick(h, 2)  # staged + committed
+        tick(h, 2)  # absorbed + live (drain stalled)
+        h.pl2.out_refill.append(make_refill(0x400, base))  # stale fill
+        tick(h, 2)  # push staged + committed under the overlay (P4)
         h.src_load.pending = make_load_req(paddr=0x408, size=4, idx=1)
         tick(h, 2)
-        assert h.sink_load.pop_all()[0].data == 0x12345678
+        assert h.sink_load.pop_all()[0].data == 0x12345678  # buffer wins
         h.src_load.pending = make_load_req(paddr=0x400, size=8, idx=3)
         tick(h, 2)
-        assert h.sink_load.pop_all()[0].data == _bytes_at(merged, 0x400, 8)
+        assert h.sink_load.pop_all()[0].data == _bytes_at(base, 0x400, 8)
 
 
 # ======================================================================
-# LD-5x: push vs same-cycle store (§5.5, P4/I9)
+# LD-5x: push vs buffered store (§5.5, P4/I9) — §9 T5
 # ======================================================================
 
 
 class TestLD5PushStoreRace:
-    def test_ld_501_push_same_cycle_store_merges_into_staged(self):
+    def test_ld_501_push_same_cycle_store_overlay_at_commit(self):
+        # §9 T5 (§5.5, P4/I9): the same-cycle store absorbs into the
+        # Sbuffer (the staged-line merge of §3.4 (b) is SUPERSEDED); the
+        # same-cycle read and the commit see/keep the freshest view.
         h = make_harness()
         base = _pattern_line(0xB0)
         h.pl2.out_refill.append(make_refill(0x500, base))
         h.src_store.pending = make_store_req(
             phys_addr=0x508, size=4, data=0xCAFEBABE, idx=2
         )
-        tick(h, 1)
-        # The store classifies as a staged hit and forwards want_refill=False.
-        q = h.pl2.store_reqs[0]
-        assert q.want_refill is False
-        tick(h, 1)  # commit carries the merge
+        tick(h, 1)  # push staged + store absorbed (same cycle)
+        assert h.pl2.store_reqs == []  # P1: absorb is not a PL2 forward
+        tick(h, 1)  # commit keeps the buffered bytes (P4 overlay)
         h.src_load.pending = make_load_req(paddr=0x508, size=4, idx=1)
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == 0xCAFEBABE
@@ -308,7 +341,10 @@ class TestLD5PushStoreRace:
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == _bytes_at(base, 0x500, 8)
 
-    def test_ld_502_push_same_cycle_load_sees_merged_staged_data(self):
+    def test_ld_502_push_same_cycle_load_sees_buffered_bytes(self):
+        # §9 T5 (§4.3 hazard (2)): a same-cycle store's bytes are visible
+        # to the same-cycle read through the freshest-view overlay (§3.9
+        # (f)) — no staged-line merge needed.
         h = make_harness()
         base = _pattern_line(0xC0)
         h.pl2.out_refill.append(make_refill(0x500, base))
@@ -318,7 +354,7 @@ class TestLD5PushStoreRace:
         h.src_load.pending = make_load_req(paddr=0x508, size=4, idx=1)
         tick(h, 2)
         r = h.sink_load.pop_all()[0]
-        assert r.data == 0x11112222  # P4 forwarding: staged, merged
+        assert r.data == 0x11112222  # P4 forwarding: freshest view
 
     def test_ld_503_push_same_cycle_probe_sees_staged_data(self):
         h = make_harness()
@@ -331,27 +367,32 @@ class TestLD5PushStoreRace:
         assert r.hit is True  # staged-refill forwarding (P4/P6)
         assert r.data == _bytes_at(base, 0x508, 8)
 
-    def test_ld_504_store_first_push_later_carries_post_merge(self):
-        # Other ordering: the store misses at N (want_refill=True) and the
-        # push arrives later carrying PL2's post-merge line (P3).
+    def test_ld_504_stale_fill_cannot_bypass_buffered_writes(self):
+        # §9 T5 (§5.5 step 4, no-clobber note): a stale fill pushed after
+        # the store was buffered never bypasses the buffered bytes — the
+        # freshest-view overlay covers the commit and every read.
         h = make_harness()
         base = _pattern_line(0xE0)
+        h.pl2.store_rdy = False  # stall the drain; the entry stays (§3.8)
         h.src_store.pending = make_store_req(
             phys_addr=0x608, size=4, data=0x77778888, idx=2
         )
-        tick(h, 1)
-        assert h.pl2.store_reqs[0].want_refill is True
-        merged = (base & ~(((1 << 32) - 1) << (8 * 8))) | (0x77778888 << (8 * 8))
-        h.pl2.out_refill.append(make_refill(0x600, merged))
-        tick(h, 2)
+        tick(h, 2)  # absorbed + live
+        h.pl2.out_refill.append(make_refill(0x600, base))  # stale fill
+        tick(h, 2)  # push committed under the overlay (P4)
         h.src_load.pending = make_load_req(paddr=0x608, size=4, idx=1)
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == 0x77778888
+        expect = (base & ~(((1 << 32) - 1) << (8 * 8))) | (
+            0x77778888 << (8 * 8)
+        )
+        assert h.dut.peek_line(0x600) == expect  # §1.16 freshest view
 
     def test_ld_505_store_to_victim_line_dies_with_victim(self):
-        # Store hits line A in the PLRU victim way while line C is pushed
-        # into that way: the merge must not corrupt C (it dies with A, whose
-        # store is already at PL2 — P1).
+        # Store absorbed for line A while line C is pushed into A's PLRU
+        # victim way: the local drain merge dies with the victim (§4.3
+        # step 4) — the bytes already rode the fire-and-forget drain
+        # write (§3.9 (b)) — and C is not corrupted.
         h = make_harness()
         line_a = _pattern_line(0x00)
         line_c = _pattern_line(0x22)
@@ -362,13 +403,18 @@ class TestLD5PushStoreRace:
             phys_addr=0x004, size=4, data=0x55555555, idx=6
         )
         tick(h, 1)
-        assert h.pl2.store_reqs[0].want_refill is False  # hit on A
+        assert h.pl2.store_reqs == []  # P1: absorb is not a PL2 forward
         tick(h, 1)  # C commits over way 0 (PLRU victim), A departs
         ev = [e.line_addr for e in h.sink_evict.pop_all()]
         assert ev == [0x000]
         h.src_load.pending = make_load_req(paddr=0x200, size=8, idx=1)
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == _bytes_at(line_c, 0x200, 8)
+        # The absorbed store's bytes still reached PL2 via its drain write.
+        drains = [q for q in h.pl2.store_reqs if q.line_mask != 0]
+        assert len(drains) == 1
+        assert drains[0].phys_addr == 0x000
+        assert drains[0].line_mask == 0xF << 4
 
 
 # ======================================================================
@@ -387,7 +433,10 @@ class TestLD6NCIO:
         assert q.want_refill is False  # P5/I6 forced False
         assert q.memory_type == NC
         h.pl2.out_load_resp.append(
-            make_pl2_load_resp(idx=2, data=0x99, fault=0, cflow_hint=5)
+            make_pl2_load_resp(
+                idx=2, data=0x99, fault=0, cflow_hint=5,
+                phys_addr=0x708, size=4,  # G-span echo (§1.9)
+            )
         )
         tick(h, 2)
         assert h.sink_load.pop_all()[0].data == 0x99
@@ -410,7 +459,7 @@ class TestLD6NCIO:
         )
         tick(h, 1)
         q = h.pl2.store_reqs[0]
-        assert q.want_refill is False
+        assert not hasattr(q, "want_refill")  # §1.10: field gone with P3
         assert q.memory_type == IO
         h.src_probe_a.pending = make_probe_req(tag=6, vaddr=0x800)
         h.src_probe_b.pending = make_probe_pa(tag=6, paddr=0x800)
@@ -517,13 +566,30 @@ class TestLD12Fault:
         tick(h, 2)
         assert h.sink_load.pop_all()[0].fault == 2
 
-    def test_ld_1202_store_fault_verbatim(self):
+    def test_ld_1202_nc_store_fault_verbatim(self):
+        # I7 (§1.7): absorb-completed cacheable stores carry fault 0;
+        # NC/IO and cbo completions relay the PL2 fault verbatim.
         h = make_harness()
-        h.src_store.pending = make_store_req(phys_addr=0xA00, size=8, data=0, idx=9)
-        tick(h, 1)
+        h.src_store.pending = make_store_req(
+            phys_addr=0xA00, size=8, data=0, idx=9, memory_type=NC
+        )
+        tick(h, 1)  # NC one-shot beat issues (Sbuffer empty, §3.9 (d))
+        assert h.pl2.store_reqs[0].memory_type == NC
         h.pl2.out_store_resp.append(make_pl2_store_resp(idx=9, fault=5))
         tick(h, 2)
         assert h.sink_store.pop_all()[0].fault == 5
+
+    def test_ld_1204_cacheable_store_fault_is_zero(self):
+        # I7: an absorb-completed cacheable store carries fault 0 even if
+        # the (fire-and-forget) drain path later reports a PL2 fault —
+        # that lands in PL2's sticky debug flag (I7, §3.9 PL2 pattern).
+        h = make_harness()
+        h.src_store.pending = make_store_req(
+            phys_addr=0xA08, size=4, data=0, idx=9
+        )
+        tick(h, 2)
+        r = h.sink_store.pop_all()[0]
+        assert r.idx == 9 and r.fault == 0
 
     def test_ld_1203_hit_paths_never_fault(self):
         h = make_harness()

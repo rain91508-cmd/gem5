@@ -6,6 +6,104 @@
 
 ***
 
+Last updated: 2026-11-08 (cont. 2) (**BOTH pre-existing red issues FIXED and staged — baseline is now fully green.**
+**(1) rv64ua-p-lrsc cachehier TIMEOUT — NOT a flake, a deterministic AMO pair-tear deadlock** (analyzer:
+hard deadlock in the prologue `amoadd.w`, not an LR/SC loop). Root cause: the AMO's SQ half self-reported
+"store executed" via the `create_store_bypass` notification before its RMW handshake landed — the shared
+ROB entry retired while the LQ half was still `waiting_resp`, `commit_loads` freed the LQ entry, its
+D-Cache response (carrying `set_amo_data`) was dropped, and the SQ half wedged forever at the writeback
+engine's `is_atomic and not amo_data_ready` gate (`storesToWB=1` froze commit + forward-stalled the head).
+Fix (spec-first — "Pair-atomicity of AMOs" normative notes added to LQCoreCL/SQStoreCL §3.12): (a) the
+self-notification is gated on `not is_atomic or amo_data_ready`; (b)+(c) new `pair_kill` hook resolves a
+squashed AMO's SQ half all-or-nothing (`amo_data_ready` exactly once — the wedge gate is unreachable).
+**Repro green @20,458 cycles (was TIMEOUT@60000); rv64ua family 20/20; bare-metal lrsc exactly 17,282
+(baseline preserved).** The old "schedule flake" label is retired — it deadlocked every schedule.
+**(2) O3Control 39/6 `P8/#80 checkpoint CAM miss` — a real regression, NOT stale test expectations**
+(correction of this board's earlier characterization): the ADR-0010 amendment commit (`24f5e28378`)
+applied the 0→M boundary-age remap unconditionally in `rename_map_cl.py`; at the empty-ring boot squash
+the boundary's true age is 0 and the boot checkpoint must qualify (plan-set 2026-10-26 "As built" p4).
+Fix: conditional remap gated on ring-full/live-entry (`rmap_ckpt_restore_live_entries` threaded through
+the restore req; mirrors `commit_cl._p7_boundary_pos`); `_alloc_no_of` audited clean. **O3Control 45/0,
+Rename 94/0 (5 collateral failures cleared); rv64ui-p-ld_st full-ring case still green.**
+Fork guard held (the torn AMO was live; `squashed ⇔ dead` contract intact). Suites all at baseline
+(SQStore 119 / LQCore 127 / LSQParent 265 / IEW 110 / Commit 78 / Testbench 136+1xf / L1DCache 71 / PL2 59);
+cl_checker zero new findings. New latent hazard recorded (out of scope, untouched): `fu_pool_cl.py`'s AMO
+branch fires `fu_complete_lsq_*` without an rdy check and the LSQ exec-slot silently drops a leg when the
+port pool is full. Copies cleaned.)
+
+***
+
+Last updated: 2026-11-08 (cont.) (**ADR 0045 ACCEPTANCE ROUND CLOSED — verdict ACCEPTED.** Grill rulings
+(Q1–Q5, recorded in the plan-set "Acceptance-round rulings"): (1) acceptance gate = full cachehier
+regression + gap tests; (2) all four gap tests landed: G3 merged-drain⇒ONE writeback (PL2), I11
+`canWB` drain-gate tripwire (LSQParent, mutation-verified), G1-remnant out-of-order key-matched load
+responses (PL2), free-drain non-FIFO order (L1DCache); (3) **dead paths DELETED**: PL2 legacy scalar
+store branch + scalar-ZERO form + `L1DPL2StoreReq.want_refill` removed, `line_mask==0` cacheable store
+beat is now a protocol violation (asserted; 6 superseded PL2 tests deleted, 9 rewritten); (4) bounded
+triage: lrsc TIMEOUT signature confirmed pre-existing (2×), O3Control 39/6 CAM baseline confirmed,
+copy-tree IEW artifact recorded as **TRAPS #34**; (5) D7–D9 ratified as implemented + hygiene
+(`ResponseBufferDepth` → 4 in L1D §0.1/§2.5). **Gate results:** PL2 59 / L1DCache 71 / LSQParent 265 /
+ICache 63 / ICacheV2 27 / CacheCtrl 27 / Testbench 136+1xf / IEW 110 / Commit 78; cachehier ui 48/48,
+um 13/13, ua 18/19 (lrsc only), ud 12/12, mi 17/17, si 7/7, uc 1/1; cl_checker zero new findings.
+All changes staged; copies cleaned.)
+
+***
+
+Last updated: 2026-11-08 (**ADR 0045 Sbuffer IMPLEMENTED — 3 verified merges landed, [ADR](superpowers/o3_execute/adr/0045-sbuffer-l1d-write-merge-buffer.md) now Implemented.**
+(1) PL2 drain-write half: `line_data`/`line_mask`/`barrier` interface fields, masked-cacheline drain-write
+processing (mask=all ⇒ no-fetch install; partial ⇒ one fetch-merge MSHR, coalescing; fire-and-forget, no
+resp/push; sticky fill-error flag), legacy scalar path kept bit-for-bit (kind-4 defensive) — PL2 +6 tests.
+(2) L1D Sbuffer: absorb at accept (per-line CAM, program-order later-wins, ZERO ⇒ mask=all), absorb-
+completion (P1), Phase-B2 free/PLRU drain with ORDERED-oldest + NC-gate, freshest-view byte overlay on
+load-hit/probe/peek/array-commits/miss-relay, CBO pre-reactions (INVAL drop / CLEAN·FLUSH drain-first),
+`sbuf_empty`, backpressure; accept-forward/update-on-hit/staged-store-merge machinery retired — L1DCache
+70 tests (16 updated to the new contract, 14 new T14–T18 + `test_l1dcache_sbuf.py`).
+(3) Fence-gate wiring: `sbuf_empty` OutPort → `stores_pending_ext` (real InPort + `//=` chain:
+TB→o3_core→iew→lsq_parent, ORed into `bc_iew_has_stores_to_wb` = SQ-empty ∧ Sbuffer-empty; bare-metal TB
+tie-off via `cfg_stores_pending_ext_external`) + LSQParent gate tests + cachehier end-to-end wiring test.
+**G-span gap ruled 2026-11-08 (user, option 2):** `L1DPL2LoadResp` echoes `phys_addr`/`size` (cflow_hint
+echo pattern) so the §3.5 relay overlay has a span source without L1D miss tracking (I3 intact).
+**Verification:** PL2 61 / L1DCache 70 / ICache 63 / ICacheV2 27 / CacheCtrl 27 / Testbench 136+1xf /
+LSQParent 264 / IEW 110 / Commit 78; O3Control 39/45 (pre-existing stale-expectation baseline unchanged);
+cachehier rv64ui-p 48/48 + add/sb/fence_i smokes + bare-metal smoke; perm seeds 0–2 stable; cl_checker
+zero new violations/waivers. **One regression caught by verification and fixed:** the first wiring attempt
+used a Python alias for `stores_pending_ext` which broke `check_top_level_inports` for IEW-as-top
+(89 failed) — reverted, re-dispatched, replaced with real InPort plumbing; IEW back to 110/110.
+Copy trees cleaned; rv64ua-p-lrsc cachehier TIMEOUT is the documented pre-existing flake.)
+
+***
+
+Last updated: 2026-11-06 (cont.) (**Sbuffer SPEC EDITS LANDED per ADR 0045 — code implementation next.**
+`L1DCache_Block_Spec.md`: P1–P5/P8 rewritten (buffered write-through + absorb-completion + freshest-view
+overlay), I1/I5/I7/I9/I10 amended + **I11 (WAR invariant)** added, §1.5 gains `barrier` census field (v1
+tie-off `False`), §1.10/§1.11 reshaped (masked-line-write drain beats, fire-and-forget), §1.16 peek =
+freshest view, **new §3.9 Sbuffer** (absorb / free-PLRU drain / ORDERED / NC-gate / overlay + hit rule),
+§5.3–5.5 flows rewritten, T3–T5 + T14–T18 tests, §11.2 items 9–12. `PL2_Block_Spec.md`: shared §0 mirrored
+(P1–P5 byte-identical; P6/P7 keep the pre-existing per-spec wording), I8 flipped (fence gate mandatory),
+§1.3/§1.4 three-beat-kind channel (`line_data`/`line_mask`), §3.5 drain-write processing (`mask=all` ⇒
+no-fetch install; partial ⇒ fetch-merge), §5.3/5.4 rewritten, §10 Sbuffer row re-owned to L1D. PSQ spec:
+issue-gate proof re-pointed to Sbuffer ORDERED marks (`resp_frontier` weakened by absorb-completion);
+`has_stores_to_wb = SQ-empty ∧ Sbuffer-empty` (new L1D-sourced `sbuf_empty` term). Commit spec:
+`iew_has_stores_to_wb` aggregation note. New interface surfaces to wire at implementation: `barrier`,
+`line_data`/`line_mask`, `sbuf_empty`. Code + block tests T14–T18 pending.)
+
+***
+
+Last updated: 2026-11-06 (**Cache write-path review + Sbuffer grilling closed.** Review:
+[`reviews/review_2026-11-06-cache-write-path-icache-dcache-pl2.md`](reviews/review_2026-11-06-cache-write-path-icache-dcache-pl2.md)
+(writes complete OoO by design; same-line merge only implicit; resp = merged into PL2+L1D but not memory;
+loads/probes do not bypass accepted writes; F1: R3 overlay WAR-safe only under PSQ retire-gated drain;
+G1–G5 test gaps; suites green PL2 55 / L1DCache 56 / ICacheV2 27 / ICache 63). Grill:
+[ADR 0045 Accepted](superpowers/o3_execute/adr/0045-sbuffer-l1d-write-merge-buffer.md) +
+[plan-set](superpowers/plans/2026-11-06-plan-set-sbuffer-write-merge-buffer.md) — L1D-owned intake Sbuffer:
+absorb-completion (P1 amended; `has_stores_to_wb` += Sbuffer-empty), in-order same-line merge, free/PLRU
+cross-line drain (ORDERED marks for barriers), byte-level overlay forwarding on all 4 read paths (R3 moves
+up from PL2; F1 invariant normative), masked cacheline write drain (P3 store-push retired). CONTEXT.md
+glossary updated. **Sbuffer NOT yet implemented — spec edits land first** (plan-set spec-change table);
+D7–D9 accepted by default.)
+
+***
+
 Last updated: 2026-11-03 (**Cache-block audit fixes LANDED — 0 checker errors in all six in-scope files, PL2's 81
 waivers removed, 13 defects fixed.** Plan-set
 [`2026-11-02-plan-set-cache-audit-fixes.md`](superpowers/plans/2026-11-02-plan-set-cache-audit-fixes.md) (13 grilled

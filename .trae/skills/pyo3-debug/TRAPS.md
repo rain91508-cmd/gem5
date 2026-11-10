@@ -1021,3 +1021,34 @@ artifact. The same session also lost a comparison to a bash bug: `> new_${t}_${b
 inside a loop where `$t_` parses as one name collapses every file to `new__1.log`, so
 every ELF silently overwrites the last — quote or brace-test filenames, and hash each run
 immediately if you cannot rewrite the loop.
+
+## Trap #34 — IEW block tests inside a `sa-*` copy tree fail on a pymtl3 class-identity split (environmental; canonical is clean)
+
+**Symptom (2026-11-08, ADR 0045 integration round).** The IEW suite run from a
+`sa-*-pymtl3` copy fails before any changed code executes: first
+`AttributeError: 'CSRFileCL' object has no attribute 'write'` inside `make_iew` (and in an
+earlier variant, a `MetadataKey` TypeError). The same suite on canonical runs green (110/110),
+and sibling copies with 100% canonical sources fail identically — so the tree content is not
+the variable.
+
+**Cause.** A pymtl3 **class-identity split inside the pytest process**: `o3.csr_file_cl` binds
+one `pymtl3.dsl` class generation while `o3.iew_cl` binds a later one (measured: `NamedObject`
+id mismatch across `__mro__` vs live class). With the split, `NamedObject.__setattr_for_elaborate__`
+silently skips `_construct()` for the mismatched child (the no-attribute symptom). Suspected
+interaction: the tree roots' `pymtl3`-shadow `__init__.py` ("we replace ourselves with the
+installed library in sys.modules") with the venv's editable-pymtl3 finder **under pytest only**.
+Ruled out: stale bytecode, plugins, assertion rewriting, import mode, cwd/PYTHONPATH invocation,
+`sys.modules` deletions, duplicate module files.
+
+**Rules.**
+1. **A copy-tree IEW failure is not evidence about your change.** Characterize it against a
+   copy with pristine sources before believing it (same class as Trap #30's wrong-tree family).
+2. **IEW verification happens on canonical** via a verification sub-agent (the canonical
+   environment is unaffected); in the copy, validate IEW-sensitive edits with a minimal
+   standalone reproduction (instantiate `IEWCL` as top + `sim_tick`) and defer suite counts.
+3. This artifact **masks regressions**: the first ADR 0045 gate wiring broke `check_top_level_inports`
+   for IEW-as-top (89 failed) and the copy artifact hid it for a full round. Any round touching
+   `o3/iew_cl.py`/`o3/o3_core_cl.py` MUST have its IEW count confirmed on canonical.
+
+**See** `o3-block-tests/IEW/conftest.py` (`make_iew`); pymtl3 `PrepareSimPass.lock_in_simulation`
+identity checks; Trap #30 (copy/conftest binding family), Trap #25.

@@ -6,15 +6,15 @@
 > **gem5 reference:** `src/mem/cache/cache.hh`, `src/mem/cache/base.hh`, `src/mem/cache/tags/`, `src/cpu/o3/lsq_unit.hh`
 > **Implementation:** `pymtl3/o3/l1dcache_cl.py` (Next-State Pattern, 5-layer CL)
 > **Interfaces:** `pymtl3/o3/interfaces/lsq_dcache_ifc.py` (frozen), `pymtl3/o3/interfaces/l1d_pl2_ifc.py` (new, future impl), `pymtl3/o3/interfaces/cache_ctrl_ifc.py` (new, future impl)
-> **ADRs:** [ADR 0044 — Adopt the LSQv2 §3.1 D-Cache Request Census in `lsq_dcache_ifc.py` (with v1 Tie-Offs)](../superpowers/o3_execute/adr/0044-adopt-lsqv2-31-dcache-request-census.md) (accepted)
+> **ADRs:** [ADR 0044 — Adopt the LSQv2 §3.1 D-Cache Request Census in `lsq_dcache_ifc.py` (with v1 Tie-Offs)](../superpowers/o3_execute/adr/0044-adopt-lsqv2-31-dcache-request-census.md) (accepted), [ADR 0045 — Sbuffer: L1D-Owned Cacheline Write-Merge Buffer with Read Forwarding](../superpowers/o3_execute/adr/0045-sbuffer-l1d-write-merge-buffer.md) (accepted — P1/P3/P4/I1/I5/I7/I9/I10 amended, I11 added, §3.9 Sbuffer)
 
-L1DCacheCL is the cycle-level L1 data cache between the LSQ (LSQv2) and the private L2 (PL2). It serves the LSQ's two-phase VIPT VA-probe path and the load/store PA-access path, and it is a **write-through, never-dirty** cache: it holds clean line copies only, updates them on store hits, and allocates lines **only** from refill lines that PL2 pushes to it. It owns **no miss tracking** — no MSHRs, no fill-request port; every miss is forwarded to PL2 (which owns all miss tracking) with `want_refill=True`, and PL2 returns the access response on the response channels and pushes the resulting line on the refill channel. It also exposes a small control surface (`cache_ctrl_cmd`/`cache_ctrl_ack`/`evict_notify`) for a future centralized CacheCtrl block that owns cbo fan-out and release coordination; this round the block defines the ports and the local reactions only. **Self-contained:** every rule needed to implement this block is stated here; the paired PL2 spec states the same shared contract (§0.3) and the PL2-owned halves of it.
+L1DCacheCL is the cycle-level L1 data cache between the LSQ (LSQv2) and the private L2 (PL2). It serves the LSQ's two-phase VIPT VA-probe path and the load/store PA-access path, and it is a **buffered write-through, never-dirty** cache ([ADR 0045](../superpowers/o3_execute/adr/0045-sbuffer-l1d-write-merge-buffer.md)): every store is absorbed by the **Sbuffer** — a cacheline write-merge buffer that merges same-cacheline stores in program order, forwards to loads/probes via a byte-level overlay, and drains merged **masked cacheline writes** to PL2. The arrays hold clean line copies only, updated at Sbuffer drain and from the refill lines that PL2 pushes (load-driven). It owns **no miss tracking** — no MSHRs, no fill-request port; every miss is forwarded to PL2 (which owns all miss tracking) with `want_refill=True`, and PL2 returns the access response on the response channels and pushes the resulting line on the refill channel. It also exposes a small control surface (`cache_ctrl_cmd`/`cache_ctrl_ack`/`evict_notify`) for a future centralized CacheCtrl block that owns cbo fan-out and release coordination; this round the block defines the ports and the local reactions only. **Self-contained:** every rule needed to implement this block is stated here; the paired PL2 spec states the same shared contract (§0.3) and the PL2-owned halves of it.
 
 **Deviation from gem5** (design decisions 1–3, fixed at grilling): gem5's L1 caches are write-back, dirty-tracking, MSHR-based, and issue their own fill requests (`src/mem/cache/base.hh` `Cache`/`BaseCache`); L1DCacheCL is write-through with no dirty state, no MSHRs, no fill-request port, and push-only fills. The gem5 C++ is cited for the tag/data array, PLRU replacement, and line-granular storage structure only.
 
 > **Architectural context (cross-cutting rulings, restated normatively):**
 >
-> - **Write-through, never dirty (design decision 1).** L1D never holds dirty state and never generates memory or writeback traffic for its own reasons. Consequence: no dirty bit exists in the tag array (I1); eviction is always a clean drop (P7).
+> - **Write-through, never dirty (design decision 1; buffered since ADR 0045).** L1D never holds dirty state and never generates memory or writeback traffic for its own reasons. Consequence: no dirty bit exists in the tag array (I1); eviction is always a clean drop (P7). Since ADR 0045 the write-through is **buffered**: stores are absorbed by the Sbuffer and drained as masked cacheline writes (P1) — the buffer is write-combining staging, not a coherence owner (I1).
 > - **PL2 owns all miss tracking (design decision 3).** L1D has no MSHRs and no fill-request port; its only fill source is the PL2 refill push (I3). On any cacheable access miss L1D forwards the access to PL2 with `want_refill=True`; PL2 returns the access response and pushes the post-fill/post-merge line.
 > - **The §3.1 request census (ADR 0044).** The LSQ↔D-Cache dataclasses carry the LSQv2 §3.1 census shape — `LoadToDCacheReq(paddr, size, data, bank_map, idx, is_frag1, memory_type, cflow_hint)`, `StoreToDCacheReq(phys_addr, size, data, bank_map, cbo_type, idx, is_frag1, memory_type)`, `VAProbeReq(tag, vaddr, memory_type)` / `VAProbePA(tag, paddr, memory_type)`, `LoadDCacheResp(idx, is_frag1, data, fault, cflow_hint)` — with v1 tie-offs at the LSQ producers (`memory_type=0`, `bank_map=[]`, `cflow_hint=idx`; LSQ v2 not yet implemented, §10). `MemoryType`: `CACHEABLE=0`, `NC=1`, `IO=2`. L1D never allocates or updates its arrays for NC/IO accesses, forces `want_refill=False` on them, and passes them through to PL2 (I6, P5).
 > - **`cflow_hint` end-to-end (ADR 0044, G-41).** The load request carries `cflow_hint := lrq_idx` (v1 tie-off: = `idx`); it rides the L1D↔PL2 load channel both ways (`L1DPL2LoadReq`/`L1DPL2LoadResp` gain `cflow_hint: int = 0`; PL2 echoes it via its MSHR waiter records) and L1D stamps it on `LoadDCacheResp`. L1D keeps **no** per-request tracking for it; the G-16 drop logic is LSQ-side. `bank_map` does NOT ride the PL2 channel (consumed at L1D; §1.4/§1.8).
@@ -30,37 +30,42 @@ L1DCacheCL is the cycle-level L1 data cache between the LSQ (LSQv2) and the priv
 | **No-alias geometry** | `NumSets × CacheBlkSize ≤ 4 KiB` (per-way size ≤ page size). The default 32 KiB / 8-way geometry gives `NumSets = 64`, and `64 × 64 B = 4 KiB` is exactly at the limit. Enforced at construct time (I2, §7.2). |
 | **MemoryType** | ADR 0044 enum carried on the LSQ↔D-Cache request/probe dataclasses (§3.1 census shape): `CACHEABLE=0`, `NC=1` (non-cacheable), `IO=2` (device/MMIO). Only `CACHEABLE` may touch the L1D arrays. On probes the **PA leg's** value is the meaningful one (the VA leg's is don't-care — LSQv2 §3.1 B5). The upstream PMA/PBMT classification is owned by LSQv2 (§5, E2/E3); L1D consumes the reduced 3-value enum. |
 | **CboType** | Cache-maintenance op type carried on `StoreToDCacheReq.cbo_type` (`lsq_dcache_ifc.py`): `NONE=0`, `INVAL=1`, `CLEAN=2`, `FLUSH=3`, `ZERO=4`. Store-channel `cbo_type` and the `cache_ctrl_cmd` channel are **dual triggers of ONE L1D-local reaction table** (§3.6): `INVAL`/`FLUSH` invalidate the line (+ `evict_notify`), `CLEAN` is a no-op (never dirty), `ZERO` is ordinary store data (P3 write-through path). The access is still forwarded to PL2, which applies its own reaction table (P8) from the same dual triggers. `CacheCtrlCmd.op` accepts `INVAL`/`CLEAN`/`FLUSH` only. |
-| **Staged refill** | The single-entry buffer holding a refill line accepted from `pl2_refill_push` in the current cycle, before its commit to the tag/data arrays at the cycle boundary. It is the P4 same-cycle merge target and the forwarding source for probes/loads. Fields: §2.3. |
-| **want_refill** | The flag on a forwarded access telling PL2 to push the post-fill/post-merge line afterwards. Forced `False` for NC/IO (P5) and for cbo maintenance ops (§3.2), and used with value `True` exactly on cacheable access misses (P2). |
+| **Staged refill** | The single-entry buffer holding a refill line accepted from `pl2_refill_push` in the current cycle, before its commit to the tag/data arrays at the cycle boundary. It is a P4 freshest-view base (overlaid by the Sbuffer) and the forwarding source for probes/loads. Fields: §2.3. |
+| **want_refill** | The flag on a forwarded access telling PL2 to push the post-fill/post-merge line afterwards. **Load channel only** since ADR 0045 (the store channel's `want_refill` is deleted — P3 retired). Forced `False` for NC/IO (P5) and for cbo maintenance ops (§3.2), and used with value `True` exactly on cacheable load misses (P2). |
 | **Eviction** | A line leaving L1D: either a PLRU victim dropped at a refill allocation, or a cbo-driven invalidation. L1D victims are always clean (P7). Every eviction fires `evict_notify` — voluntary and involuntary departures are indistinguishable on that port (I8). |
-| **Response FIFO** | The single FIFO (`ResponseBufferDepth = 3`) through which every LSQ-bound response (`VAProbeResp`, `LoadDCacheResp`, `StoreDCacheResp`) transits. Delivery is one cycle after enqueue. Fields: §2.5. |
+| **Response FIFO** | The single FIFO (`ResponseBufferDepth = 4`) through which every LSQ-bound response (`VAProbeResp`, `LoadDCacheResp`, `StoreDCacheResp`) transits. Delivery is one cycle after enqueue. Fields: §2.5. |
+| **Sbuffer** | The L1D-owned intake write-merge buffer ([ADR 0045](../superpowers/o3_execute/adr/0045-sbuffer-l1d-write-merge-buffer.md), §3.9): absorbs every store at accept, merges same-line stores per byte in arrival (program) order (later-wins), and drains merged **drain writes** to PL2. The freshest-write view — all read paths overlay it. `NumSbufLines = 16`. |
+| **Absorb-completion** | The P1 completion point: `lsq_dcache_store_resp` fires at Sbuffer accept (+ the FIFO delivery cycle). Certifies absorption + program-order merge only — NOT array/PL2 presence; durability for fences is "Sbuffer empty". |
+| **Drain write** | The Sbuffer→PL2 unit: masked cacheline write `{line_addr, line_data(512), line_mask(64)}` (§1.10). `mask == all` = full-line overwrite (generalized ZERO form, no memory fetch); partial = byte-merge / one fetch-merge MSHR if PL2 lacks the line. Fire-and-forget (no per-drain response). |
+| **ORDERED entry** | An Sbuffer entry (barrier/release store) marked to drain only when it is the oldest live entry — the successor of the PSQ `resp_frontier` barrier gate (provably weakened by absorb-completion). NC/IO issue takes the same "older drained" gate. |
 | **Fault** | `FaultCodeWidth = 8`-bit code, `0 = no fault`. L1D never generates faults; it passes PL2/memory faults through verbatim (I7). |
 
 ### 0.2 Invariants
 
-- **I1 (write-through, never dirty)** — No dirty state exists: the tag array holds `{valid, tag}` only. Every accepted store is forwarded to PL2 on `l1d_pl2_store_req` unconditionally, in its accept cycle, hit or miss (P1). *Check:* field census (no dirty bit); per-cycle assertion `stores_accepted == stores_forwarded_to_pl2`; no writeback-related port exists (§1 completeness sweep).
+- **I1 (buffered write-through, never dirty — amended by ADR 0045)** — No dirty state exists in the tag array (`{valid, tag}` only) and the Sbuffer is a write-combining staging structure, not a coherence owner (the line's dirty state lives at PL2). Every accepted store is absorbed by the Sbuffer and reaches PL2 exactly once via its drain write (P1), hit or miss. *Check:* field census (no dirty bit anywhere in L1D); per-line counter `stores_absorbed == bytes_covered_by_drains`; no writeback-related port exists (§1 completeness sweep).
 - **I2 (no-alias VIPT)** — `NumSets × CacheBlkSize ≤ 4096` (equivalently `BlockOffsetWidth + IndexWidth ≤ PageOffsetWidth = 12`). Enforced at construct time: the constructor raises on violation (§7.2). *Check:* constructor assertion; unit test T10.
-- **I3 (no MSHR, no fill request)** — L1D exposes no fill-request port and keeps no miss-tracking structure. Its only fill source is `pl2_refill_push` (P2). *Check:* interface census (§1 lists every boundary wire exactly once; no fill-request port appears); data/tag array write-site census (only the refill commit writes tags, and only the refill commit and store update-on-hit write data).
+- **I3 (no MSHR, no fill request)** — L1D exposes no fill-request port and keeps no miss-tracking structure. Its only fill source is `pl2_refill_push` (P2). *Check:* interface census (§1 lists every boundary wire exactly once; no fill-request port appears); data/tag array write-site census (only the refill commit writes tags; only the refill commit and the Sbuffer drain merge write data — I5).
 - **I4 (push-only fills, allocate-via-refill)** — A cacheable access miss never allocates; it is forwarded with `want_refill=True` and the line is allocated only when PL2 pushes it. *Check:* assertion "no tag write in the access-classification path"; directed test T4.
-- **I5 (update-on-hit)** — A store hit writes only the addressed `size` bytes of the hit line (local merge); a store miss writes no array byte at all. *Check:* assertion on data-array write events vs store size/offset; directed tests T3/T4.
+- **I5 (drain-merge only — amended by ADR 0045)** — The data array is written only by (a) refill commit and (b) the Sbuffer drain merge into an **already-valid** line (masked bytes only, §3.9). A store absorb writes no array byte; a drain merge never allocates a line. *Check:* assertion on data-array write events (site ∈ {refill commit, drain merge}, drain merge ⇒ line valid); directed tests T3/T4.
 - **I6 (NC/IO exclusion)** — For `memory_type ≠ CACHEABLE`: no array read-miss→push (`want_refill` is forced `False` on the forwarded access), no array write, and no allocation ever; a VA probe of an NC/IO region can never hit (the arrays never hold such lines). *Check:* assertion `want_refill == False` whenever `memory_type != CACHEABLE`; assertion "no array write event names an NC/IO access"; directed tests T6/T11.
-- **I7 (fault pass-through)** — `LoadDCacheResp.fault` equals the fault on the corresponding `L1DPL2LoadResp` (or `0` on a hit); `StoreDCacheResp.fault` equals the fault on the corresponding `L1DPL2StoreResp`. L1D never synthesizes a non-zero fault. *Check:* field equality on the relay path; assertion "hit response ⇒ fault == 0"; directed test T12.
+- **I7 (fault pass-through — amended by ADR 0045)** — `LoadDCacheResp.fault` equals the fault on the corresponding `L1DPL2LoadResp` (or `0` on a hit). `StoreDCacheResp.fault` equals the fault on the corresponding `L1DPL2StoreResp` for **NC/IO and cbo completions**; absorb-completed cacheable stores carry `fault = 0` (their drain write is fire-and-forget — a later drain-path fault has no architectural consumer and lands in PL2's sticky debug flag, PL2 §3.9). L1D never synthesizes a non-zero fault. *Check:* field equality on the relay path; assertion "hit response ⇒ fault == 0"; directed test T12.
 - **I8 (clean-drop eviction + notify completeness)** — Every line departure (PLRU victim at refill allocation, cbo INVAL, cbo FLUSH) fires exactly one `evict_notify{line_addr}`, and no memory traffic of any kind leaves L1D because of a departure. *Check:* count `evict_notify` calls == count of departures; interface census (no writeback port); directed tests T7/T8.
-- **I9 (P4 same-cycle ordering)** — Within a cycle, refill accept is ordered before access classification: an access naming a line whose refill is accepted in the same cycle classifies as a hit against the staged content, and a same-cycle store merges into the staged line data, which commits with the merge. *Check:* directed test T5 (push + same-cycle store to the same line ⇒ allocated line contains the store bytes).
-- **I10 (response completeness)** — Every accepted request (load PA, store PA, VA probe) produces exactly one LSQ response, matched by `idx`/`is_frag1` or `tag`. *Check:* accept-vs-respond credit counter in the block tests.
+- **I9 (P4 same-cycle ordering + freshest view — amended by ADR 0045)** — Within a cycle, refill accept is ordered before access classification: an access naming a line whose refill is accepted in the same cycle classifies as a hit against the staged content. Every read (load/probe/peek) and every array-write commit sees/commits the freshest view = arrays/staged content overlaid with live Sbuffer bytes (P4). *Check:* directed test T5 (push + same-cycle store to the same line ⇒ the same-cycle read returns the store bytes and the committed line contains them); overlay matrix test (half-buffer/half-array words).
+- **I10 (response completeness — amended by ADR 0045)** — Every accepted LSQ request (load PA, store PA, VA probe) produces exactly one LSQ response, matched by `idx`/`is_frag1` or `tag`; store responses fire at **absorb** (P1). Sbuffer drain writes are NOT LSQ requests and produce no LSQ response (fire-and-forget, §1.10). *Check:* accept-vs-respond credit counter in the block tests.
+- **I11 (WAR safety of the freshest-view overlay — ADR 0045, normative)** — Every Sbuffer-resident store entered via the retire-gated PSQ drain (`canWB`, set by the ROB-head retire walk — PSQ §3.4/§3.5) and is therefore **older** than every load whose response is still outstanding; the freshest-wins overlay (P4) can consequently never leak a younger store's bytes to an older load. *Check:* documented invariant + integration-level WAR test. **Void condition:** if store drain ever becomes non-retire-gated (speculative drain, or a differently-fed buffer), the overlay must become age-qualified or loads must replay — re-design required, not a patch.
 
 ### 0.3 Shared protocol rules (normative; identical text in [PL2_Block_Spec.md](PL2_Block_Spec.md) §0)
 
-- **P1 (write-through invariant)** — Every accepted store is forwarded to PL2 unconditionally (hit or miss); `lsq_dcache_store_resp` completes only after PL2's store completion (uniform completion = PL2 merge). Early-complete-on-L1-hit is a documented future optimization, not built (§10).
-- **P2 (fill ownership)** — L1D's only fill source is `pl2_refill_push`; access misses are forwarded with `want_refill=True`; PL2 returns access data on the resp channels.
-- **P3 (store allocate)** — The refill pushed after a store miss carries the POST-merge line, so the allocated line includes the store. (Generalized form used by L1D: every pushed line carries PL2's post-merge content as of the push call, including every store PL2 accepted before it — this closes the store-vs-refill race on the PL2 side; P4 closes the L1D side. See §11.2.)
-- **P4 (same-cycle ordering)** — Refill accept is ordered BEFORE access classification within a cycle; a load/store/probe to a line whose refill is accepted the same cycle sees the line; a same-cycle store merges into the staged (pending) refill content, which commits with the merge. The staged refill is readable by probes/loads (forwarding).
-- **P5 (NC/IO)** — Never in L1D arrays; `want_refill=False`; probe fires regardless (CG-1) but cannot hit.
+- **P1 (buffered write-through, absorb-completion — amended by [ADR 0045](../superpowers/o3_execute/adr/0045-sbuffer-l1d-write-merge-buffer.md))** — Every store is ABSORBED by the L1D-owned Sbuffer at its accept cycle (hit or miss) and byte-merged into its line entry in arrival (program) order (later-wins per overlapping byte). `lsq_dcache_store_resp` completes at **absorb** (accept + the FIFO delivery cycle) and certifies absorption + program-order merge only — NOT presence in the arrays or PL2. Every absorbed store reaches PL2 exactly once through the Sbuffer's merged masked cacheline drain write; durability for fences is "Sbuffer empty" (`has_stores_to_wb` = SQ-empty ∧ Sbuffer-empty). *(Supersedes the former "uniform completion = PL2 merge"; the former early-complete-on-L1-hit future optimization is subsumed — §10.)*
+- **P2 (fill ownership)** — L1D's only fill source is `pl2_refill_push`; access misses are forwarded with `want_refill=True`; PL2 returns access data on the resp channels. Pushes are **load-driven only** (store-driven pushes retired with P3).
+- **P3 (store-allocate via push) — RETIRED by ADR 0045** — Absorbed stores never allocate at PL2 and never drive a refill push. The Sbuffer drains a **masked cacheline write** `{line_addr, line_data(512), line_mask(64)}` (§1.10): `mask == all` is a full-line overwrite at PL2 (generalized ZERO form — install dirty, NO memory fetch); a partial mask byte-merges on hit and uses ONE STORE-class fetch-merge MSHR when PL2 lacks the line. At drain the L1D also merges the entry's masked bytes into its own copy **if the line is valid** (never allocates). The drain write carries the post-merge content by construction, subsuming the former post-merge-push guarantee.
+- **P4 (same-cycle ordering + freshest-view overlay — amended by ADR 0045)** — Refill accept is ordered BEFORE access classification within a cycle (staged-refill visibility unchanged: a load/store/probe to a line whose refill is accepted the same cycle sees the line). The former same-cycle staged-refill store-merge is SUPERSEDED by the Sbuffer **byte-level overlay** (§3.9): every read (load-hit extraction, load-miss response relay, VAProbe word, `peek_line`) and every array-write commit returns/commits the freshest view = arrays/staged content overlaid with live Sbuffer entry bytes (buffer wins where masked; arrays fill the rest). No push accepted after a drain write can clobber drained bytes (PL2 computes push content at send time — R3 — and pre-drain pushes commit before the drain-merge edge).
+- **P5 (NC/IO)** — Never in L1D arrays and never in the Sbuffer; `want_refill=False`; probe fires regardless (CG-1) but cannot hit. An NC/IO store is one-shot to memory and issues only after all older live Sbuffer entries have drained (device-visible order).
 - **P6 (VAProbe two-phase)** — Index by vaddr bits (VIPT), tag compare on the `VAProbePA` paddr; `hit` requires a tag match (against the arrays or via staged-refill forwarding), and NC/IO can never hit (P5: never cached). The PA leg's `memory_type` is the meaningful one (the VA leg's is don't-care — LSQv2 §3.1 B5). Response carries `(tag, hit, data)`.
 - **P7 (eviction)** — L1D victim is always clean → drop + `evict_notify`; no memory traffic from L1D.
-- **P8 (PL2 cbo reactions — owned by the PL2 spec, listed for cross-reference only)** — INVAL → drop incl. dirty; CLEAN → wb-if-dirty keep valid; FLUSH → wb-if-dirty + invalidate; pending refill pushes of an invalidated line suppressed.
+- **P8 (PL2 cbo reactions — owned by the PL2 spec, listed for cross-reference only; Sbuffer pre-reaction added by ADR 0045)** — INVAL → drop incl. dirty; CLEAN → wb-if-dirty keep valid; FLUSH → wb-if-dirty + invalidate; pending refill pushes of an invalidated line suppressed. **Sbuffer pre-reaction (L1D-owned):** CLEAN/FLUSH drain the target line's entry FIRST (buffered bytes must survive the writeback); INVAL drops the entry (Zicbom-legal discard); ZERO absorbs as a full-line entry (`mask=all`, data 0) and drains normally.
 
-> **TB peek freshness order (normative; shared text — identical in [PL2_Block_Spec.md](PL2_Block_Spec.md) §0):** out-of-band TB reads (icache line fills, ITLB PTE walks) use the `peek_line` observation API (L1D §1.16, PL2 §1.12) and **check L1D BEFORE PL2**: an in-flight write-through window (a store accepted at L1D but not yet accepted at PL2) makes L1D's peek fresher than PL2's; at rest the two peeks agree. The rule is sound because every store originates at L1D and travels down through PL2 (write-through, P1), so for any line both blocks know, L1D's copy is never older than PL2's.
+> **TB peek freshness order (normative; shared text — identical in [PL2_Block_Spec.md](PL2_Block_Spec.md) §0):** out-of-band TB reads (icache line fills, ITLB PTE walks) use the `peek_line` observation API (L1D §1.16, PL2 §1.12) and **check L1D BEFORE PL2**: L1D's peek includes the **Sbuffer overlay** (the freshest write view in the system — ADR 0045), and an in-flight write-through window (a drain write accepted at L1D but not yet merged at PL2) makes L1D's peek fresher than PL2's; at rest the two peeks agree. The rule is sound because every store originates at the L1D Sbuffer and travels down through PL2 (buffered write-through, P1), so for any line both blocks know, L1D's copy is never older than PL2's.
 
 ## 1. Interfaces and Signals
 
@@ -131,20 +136,21 @@ Physical load request from the LSQ drain (LSQv2 §3.1 s2 PA-read issue). Accept 
 
 ### 1.5 LSQ → L1D: `lsq_dcache_store_pa_req` (CalleeIfcCL, `StoreToDCacheReq`, Registered intake)
 
-Physical store request from the SQ/PSQ drain (LSQv2 §3.5 drain engine; PSQ-resident cflows only). Accept width `N_wr = DcacheWritePorts = 1` per cycle (store width is the TSO issue cap). Field list is the LSQv2 §3.1 census (ADR 0044).
+Physical store request from the SQ/PSQ drain (LSQv2 §3.5 drain engine; PSQ-resident cflows only). Accept width `N_wr = DcacheWritePorts = 1` per cycle. **The accept is an Sbuffer absorb (P1, ADR 0045):** the store byte-merges into its line entry in arrival (program) order and completes at absorb. Field list is the LSQv2 §3.1 census (ADR 0044) **extended by `barrier` (ADR 0045)**.
 
 | Signal / Field | Width | Description |
 |--------|-------|-------------|
 | `phys_addr` | `AddrWidth` | Physical address (as 1.4; the store req field name is `phys_addr`, literally per §3.1). |
-| `size` | `SizeWidth` | Bytes, 1..8; the low `size` bits of `data` are stored at `phys_addr`. |
+| `size` | `SizeWidth` | Bytes, 1..8; the low `size` bits of `data` are absorbed at `phys_addr`. |
 | `data` | `DataWidth` | Store data, right-justified. |
-| `bank_map` | `List[int]` | Per-beat-byte bank-address key set (encoding as 1.4). Empty = scalar contiguous (the tested case); consumed at L1D for array routing only and NOT forwarded on the PL2 channel (§1.10). Non-empty (vector beats) = follow-up (§10). |
-| `cbo_type` | 3 (int ∈ 0..4) | `CboType` value (0=NONE, 1=INVAL, 2=CLEAN, 3=FLUSH, 4=ZERO). **Dual trigger of the L1D-local reaction table** (§3.6) together with `cache_ctrl_cmd`: INVAL/FLUSH invalidate the line (+ `evict_notify`), CLEAN is a local no-op (never dirty, I1), ZERO is ordinary store data (P3). The access is still forwarded to PL2 (§1.10), which applies its own reaction table (P8) from the same trigger. |
+| `bank_map` | `List[int]` | Per-beat-byte bank-address key set (encoding as 1.4). Empty = scalar contiguous (the tested case); consumed at L1D for Sbuffer merge placement only and NOT forwarded on the PL2 channel (§1.10). Non-empty (vector beats) = follow-up (§10). |
+| `cbo_type` | 3 (int ∈ 0..4) | `CboType` value (0=NONE, 1=INVAL, 2=CLEAN, 3=FLUSH, 4=ZERO). **Dual trigger of the L1D-local reaction table** (§3.6) together with `cache_ctrl_cmd`, with the **Sbuffer pre-reaction** (P8): INVAL drops any buffered bytes for the line (+ `evict_notify` on the arrays), CLEAN/FLUSH drain the line's entry first, ZERO absorbs as a full-line entry (`mask=all`, data 0). The reaction's PL2 half is reached via the drain path / a maintenance beat (§1.10), which applies PL2's reaction table (P8). |
+| `barrier` | 1 | **Census extension (ADR 0045).** Set for barrier/release stores (the LSQv2 VSQ entry's `barrier` field — PSQ §3.5 issue gates); marks the Sbuffer entry **ORDERED** (§3.9). v1 tie-off: `False` (v1 drains at commit — strictly stronger ordering). |
 | `idx` | SQ entry index | Matching key echoed on `StoreDCacheResp`. |
 | `is_frag1` | 1 | Second fragment of a split store. |
-| `memory_type` | 2 | §3.1 census field (as 1.4). NC/IO stores update no array byte and force `want_refill=False`. |
+| `memory_type` | 2 | §3.1 census field (as 1.4). NC/IO stores never enter the Sbuffer (P5): one-shot pass-through, completion at memory response, issued only after all older live Sbuffer entries have drained. |
 
-> **Latency rationale:** registered intake, one accept slot (`N_wr = 1`); the store is classified and forwarded to PL2 in its accept cycle (P1), and completion is delivered only after PL2's merge (P1) — see §1.11/§1.7.
+> **Latency rationale:** registered intake, one accept slot (`N_wr = 1`); the accept is the absorb and the completion point (P1): `StoreDCacheResp` is enqueued in the accept cycle and delivered one cycle later (§1.7). The absorb is unconditional and cheap — it never waits on PL2, the arrays, or the drain.
 
 ### 1.6 L1D → LSQ: `lsq_dcache_load_resp` (CallerIfcCL, `LoadDCacheResp`, Registered delivery)
 
@@ -154,7 +160,7 @@ Load completion. Issued from the response FIFO drain `@update_once` (up to `N_rd
 |--------|-------|-------------|
 | `idx` | LQ entry index | Echo of the request. |
 | `is_frag1` | 1 | Echo of the request. |
-| `data` | `DataWidth` | The `size` bytes at `paddr`, right-justified, upper bits zero. Hit: extracted from the hit way or staged refill. Miss: relayed verbatim from `L1DPL2LoadResp.data`. Populated by L1D (the request's `data` is unpopulated, F4-20). |
+| `data` | `DataWidth` | The `size` bytes at `paddr`, right-justified, upper bits zero. Hit: extracted from the **freshest view** (§3.9 (f)). Miss: relayed from `L1DPL2LoadResp.data`, **overlaid with the freshest view** over the echoed `phys_addr`/`size` span (§3.5; span echo — ADR 0045, ruled 2026-11-08). Populated by L1D (the request's `data` is unpopulated, F4-20). |
 | `fault` | `FaultCodeWidth` | `0` on a hit; verbatim PL2/memory fault on the miss path (I7). L1D never generates faults. |
 | `cflow_hint` | key-width int | Echo of the request's `cflow_hint` (G-41 per-cflow attribution). Hit: stamped from the request; miss: relayed from `L1DPL2LoadResp.cflow_hint` (PL2 echoes via its MSHR waiter records). L1D keeps no per-request tracking for it; the G-16 drop logic is LSQ-side. |
 
@@ -162,15 +168,15 @@ Load completion. Issued from the response FIFO drain `@update_once` (up to `N_rd
 
 ### 1.7 L1D → LSQ: `lsq_dcache_store_resp` (CallerIfcCL, `StoreDCacheResp`, Registered delivery)
 
-Store completion. Issued from the response FIFO drain `@update_once` (at most `N_wr = 1` call per cycle, guarded by `rdy()`). Fires only after PL2's store completion (P1: uniform completion = PL2 merge).
+Store completion (**absorb-completion — P1, ADR 0045**). Issued from the response FIFO drain `@update_once` (at most `N_wr = 1` call per cycle, guarded by `rdy()`). For cacheable stores it fires at **absorb** and certifies absorption + program-order merge only — NOT array/PL2 presence (durability for fences is "Sbuffer empty", `has_stores_to_wb`). For NC/IO and cbo store-channel completions it fires after PL2's one-shot/maintenance completion (relayed as before).
 
 | Signal / Field | Width | Description |
 |--------|-------|-------------|
 | `idx` | SQ entry index | Echo of the request. |
 | `is_frag1` | 1 | Echo of the request. |
-| `fault` | `FaultCodeWidth` | Verbatim `L1DPL2StoreResp.fault` (I7); `0` = no fault. |
+| `fault` | `FaultCodeWidth` | `0` for absorb-completed cacheable stores (I7). Verbatim `L1DPL2StoreResp.fault` for NC/IO and cbo completions (I7). |
 
-> **Latency rationale:** P1 fixes completion at PL2 merge; the FIFO adds the uniform delivery cycle and provides the backpressure point (a full FIFO holds off the PL2 response channel, §2.8).
+> **Latency rationale:** absorb at accept + 1 FIFO delivery cycle (uniform §2.5 transit). The FIFO remains the backpressure point for the PL2-response relay path (§2.8).
 
 ### 1.8 L1D → PL2: `l1d_pl2_load_req` (CallerIfcCL, `L1DPL2LoadReq`, combinational issue from `@update_once`)
 
@@ -196,6 +202,8 @@ Load access response from PL2. Buffered (Layer 1) and relayed into the response 
 |--------|-------|-------------|
 | `idx` | LQ entry index | Matches the forwarded request (no seqnum; ADR 0022). |
 | `is_frag1` | 1 | Echo identity. |
+| `phys_addr` | `AddrWidth` | **Echo of the request's `phys_addr` (ADR 0045 span echo — ruled 2026-11-08).** The span source for the freshest-view overlay on the miss-response relay (§3.5/§3.9 (f)) — rides the response (the `cflow_hint` echo pattern), so L1D keeps no per-request tracking (I3). |
+| `size` | `SizeWidth` | Echo of the request's access size (same ruling/source). |
 | `data` | `DataWidth` | The `size` bytes at `phys_addr`, right-justified (same extraction as §1.6). |
 | `fault` | `FaultCodeWidth` | PL2/memory fault, relayed verbatim (I7). |
 | `cflow_hint` | key-width int | Echo of `L1DPL2LoadReq.cflow_hint` (PL2 MSHR waiter record); relayed verbatim into `LoadDCacheResp.cflow_hint` (§1.6). |
@@ -204,36 +212,40 @@ Load access response from PL2. Buffered (Layer 1) and relayed into the response 
 
 ### 1.10 L1D → PL2: `l1d_pl2_store_req` (CallerIfcCL, `L1DPL2StoreReq`, combinational issue from `@update_once`)
 
-Forwarded store — unconditional, hit or miss (P1). Issued in the store's accept cycle.
+The downward write channel — **re-shaped by ADR 0045**. It carries three beat kinds:
+
+1. **Sbuffer drain write (masked cacheline write — the dominant kind, P3):** `{phys_addr = line_addr, size = CacheBlkSize, line_data, line_mask, cbo_type = NONE, memory_type = CACHEABLE}`, issued from the drain `@update_once` when the Sbuffer victim is drainable. **Fire-and-forget: no response is produced** (I10; the entry frees at the PL2 `rdy()` accept + the local merge commit). `mask == all` is a full-line overwrite at PL2 (generalized ZERO form — no fetch); a partial mask byte-merges / fetch-merges (PL2 §3.5).
+2. **Cbo maintenance beat** (store-channel `cbo_type` trigger, ADR 0018): scalar form, `data` unused for INVAL/CLEAN/FLUSH; completes via `l1d_pl2_store_resp` (§1.11). Emitted after the Sbuffer pre-reaction (P8).
+3. **NC/IO one-shot** (P5): scalar form, exactly one beat, completes via `l1d_pl2_store_resp`; issued only after all older live Sbuffer entries have drained.
 
 | Signal / Field | Width | Description |
 |--------|-------|-------------|
-| `phys_addr` | `AddrWidth` | As received. |
-| `size` | `SizeWidth` | As received. |
-| `data` | `DataWidth` | As received. |
-| `cbo_type` | 3 | Verbatim `CboType` value (including ZERO's memory-write semantics — owned by PL2, P8). |
-| `idx` | SQ entry index | Echo identity. |
-| `is_frag1` | 1 | Echo identity. |
-| `memory_type` | 2 | Verbatim (ADR 0044). |
-| `want_refill` | 1 | `True` iff `memory_type == CACHEABLE` and the store missed (P2/P3: PL2 then pushes the post-merge line); forced `False` for NC/IO (P5). |
+| `phys_addr` | `AddrWidth` | Drain write: the 64B-aligned `line_addr`. Scalar beats: as received. |
+| `size` | `SizeWidth` | Drain write: `CacheBlkSize` (64). Scalar beats: as received (1..8). |
+| `data` | `DataWidth` | Scalar beats only: as received. Unused on drain writes (the payload is `line_data`). |
+| `line_data` | `LineDataWidth` (512) | **New (ADR 0045).** Drain-write payload: the merged line bytes (masked by `line_mask`). `0` on scalar beats. |
+| `line_mask` | `CacheBlkSize` (64) | **New (ADR 0045).** Byte-valid mask of `line_data`; `0` = scalar beat, `~0` = full-line overwrite. |
+| `cbo_type` | 3 | Scalar beats: verbatim `CboType` value (ZERO's memory-write semantics — owned by PL2, P8). Drain writes: `NONE`. |
+| `idx` / `is_frag1` | index / 1 | Scalar beats: echo identity. Unused on drain writes (not an LSQ request). |
+| `memory_type` | 2 | Verbatim (ADR 0044). Drain writes are always `CACHEABLE`. |
 
-> **Latency rationale:** combinational issue in the accept cycle is what makes "write-through" unconditional (I1): there is no later window in which a hit store could skip the forwarding.
+> **Latency rationale:** drain writes issue combinationally from the drain `@update_once` at 1 per cycle (matching PL2's store-accept width); scalar beats issue in their accept/trigger cycle as before. Fire-and-forget means the drain never couples to PL2's response pipeline — only to its `rdy()`.
 
 ### 1.11 PL2 → L1D: `l1d_pl2_store_resp` (CalleeIfcCL, `L1DPL2StoreResp`, Registered intake)
 
-Store completion from PL2 (the merge point — P1's uniform completion). Buffered and relayed into the response FIFO.
+Completion for **scalar beats only** (NC/IO one-shots and cbo maintenance beats — ADR 0045). Sbuffer drain writes are fire-and-forget and produce **no** response on this channel (§1.10; I10). Buffered and relayed into the response FIFO.
 
 | Signal / Field | Width | Description |
 |--------|-------|-------------|
-| `idx` | SQ entry index | Matches the forwarded request. |
+| `idx` | SQ entry index | Matches the scalar beat. |
 | `is_frag1` | 1 | Echo identity. |
 | `fault` | `FaultCodeWidth` | Relayed verbatim into `StoreDCacheResp.fault` (I7). |
 
-> **Latency rationale:** registered intake + FIFO delivery; the completion cannot be produced earlier than this response (P1 — early-complete-on-L1-hit is a future optimization, §10).
+> **Latency rationale:** registered intake + FIFO delivery for the scalar kinds, unchanged. Cacheable store completion no longer transits this channel at all (P1 absorb-completion).
 
 ### 1.12 PL2 → L1D: `pl2_refill_push` (CalleeIfcCL, `PL2RefillPush`, Registered intake, `rdy()` backpressure)
 
-The ONLY fill source of L1D (I3). Full 64 B line, one push per cycle accepted. `rdy()` = staged-refill slot free (§2.3); when deasserted PL2 holds the push. The push carries PL2's post-fill/post-merge content (P3).
+The ONLY fill source of L1D (I3). Full 64 B line, one push per cycle accepted. `rdy()` = staged-refill slot free (§2.3); when deasserted PL2 holds the push. The push carries PL2's post-fill/post-merge content (I3/R3 — **load-driven only** since ADR 0045 retired store pushes, P2/P3).
 
 | Signal / Field | Width | Description |
 |--------|-------|-------------|
@@ -276,18 +288,26 @@ Completion of the local reaction to the matching `cache_ctrl_cmd`, issued on the
 
 ### 1.16 TB peek (observation API): `peek_line(s, line_addr) -> Optional[int]`
 
-A CL **method call, NOT a port** — the TB's read-through visibility hook (§10 "TB wiring" visibility sub-item). Returns the full 512-bit line (Python `int`, byte *i* at bits `[8i+7:8i]`) if the block currently knows that line's content, else `None`. Read-only: no PLRU touch, no state change. The TB checks L1D BEFORE PL2 (§0 freshness note).
+A CL **method call, NOT a port** — the TB's read-through visibility hook (§10 "TB wiring" visibility sub-item). Returns the full 512-bit line (Python `int`, byte *i* at bits `[8i+7:8i]`) if the block currently knows that line's content, else `None`. Read-only: no PLRU touch, no state change. The TB checks L1D BEFORE PL2 (§0 freshness note). **Returns the P4 freshest view (ADR 0045): arrays/staged content overlaid with live Sbuffer bytes.**
 
 | Returned content | When |
 |--------|-------|
-| Valid array line, **post update-on-hit** | A valid way's tag matches `line_addr` (any byte address in the line maps to the line); staged update-on-hit store merges are included. |
-| Staged refill, **post the same-cycle merge** | `pending_refill` names the line (P4): the post-merge staged content (`next_refill_line_data`) wins over the arrays. |
-| Accepted-but-unmerged store bytes | Store bytes in the intake slot or staged but uncommitted are overlaid — the freshest content the block will commit (the write-through in-flight window of the §0 note). |
-| `None` | The block does not know the line (no valid way, no staged refill). Pending maintenance (cbo) ops are not reflected — peek reports content knowledge, not validity futures. |
+| Valid array line, **freshest-view overlaid** | A valid way's tag matches `line_addr` (any byte address in the line maps to the line); overlaid with live Sbuffer entry bytes (buffer wins where masked) and any same-cycle intake store bytes. |
+| Staged refill, **freshest-view overlaid** | `pending_refill` names the line (P4): the staged content wins over the arrays, still overlaid with Sbuffer/intake bytes. |
+| Sbuffer-only content | The arrays/staged do not hold the line but the Sbuffer covers part of it: the covered bytes are returned over a zero/unspecified base (readers needing the full span use the hit rule — §3.9). |
+| `None` | The block does not know the line (no valid way, no staged refill, no Sbuffer entry). Pending maintenance (cbo) ops are not reflected — peek reports content knowledge, not validity futures. |
 
 > **Latency rationale:** combinational method read of committed + staged state — the TB observes the between-tick state exactly; it is not a port precisely so it cannot perturb the schedule (and cannot close the L1D↔PL2 scheduling loop).
 
-**Completeness sweep:** the port census above is the complete L1D boundary — 7 LSQ ports (frozen), 5 PL2 ports (new), 3 control ports (new), plus the §1.16 observation method (not a port). There is no fill-request port (I3), no writeback port (I1/P7), no MSHR-status port, and no probe-skip decision port (CG-1 struck probe-skip: the probe fires regardless, P5).
+### 1.17 Status output: `sbuf_empty` (combinational)
+
+The ADR 0045 fence-gate term (P1 durability): `1` iff `state_sbuf` holds no live entry. Feeds the `has_stores_to_wb` aggregation (`has_stores_to_wb = (SQ not empty) OR (Sbuffer not empty)` — PSQ §3.5 ADR-0045 amendment, Commit §1.7). Observation-grade combinational signal (like `peek_line`, it must not close a scheduling loop).
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `sbuf_empty` | 1 | `1` iff no Sbuffer entry is live (absorbed-but-undrained stores exist ⇔ `0`). |
+
+**Completeness sweep:** the port census above is the complete L1D boundary — 7 LSQ ports (frozen), 5 PL2 ports (new), 3 control ports (new), the §1.16 observation method (not a port), and the §1.17 `sbuf_empty` status output. There is no fill-request port (I3), no writeback port (I1/P7), no MSHR-status port, and no probe-skip decision port (CG-1 struck probe-skip: the probe fires regardless, P5).
 
 ## 2. Internal Data Structures
 
@@ -305,6 +325,8 @@ A CL **method call, NOT a port** — the TB's read-through visibility hook (§10
 | `pending_resp_fifo` | FIFO, depth `D_resp = 3` | The response FIFO (§2.5). |
 | `state_ctrl_commit` | FF (1 entry) | Committed ack/evict staging for a cbo command: `{valid, tag, evict_valid, evict_line_addr}` (§2.6). |
 | `state_evict` | FF (1 entry) | Committed eviction staging for a PLRU victim: `{valid, line_addr}` (§2.6). |
+| `state_sbuf[NumSbufLines]` | FF array (CAM on `line_addr`) | The **Sbuffer** ([ADR 0045](../superpowers/o3_execute/adr/0045-sbuffer-l1d-write-merge-buffer.md), §3.9): `{valid, line_addr, line_data(512), line_mask(64), ordered, stamp}` per entry. Written at absorb (per-byte merge in arrival order); read by the forwarding overlay on every read path and by the drain. |
+| `state_sbuf_sel` | FF | Drain-selection state: creation stamps + the ORDERED-oldest gate + the free/PLRU victim choice among drainable entries (§3.9). |
 | `next_*` | wire | Layer 2–4 next-state staging computed by the single classification `@update_once`; consumed and cleared by `@update_ff`. |
 
 ### 2.1 Tag / Data Array Geometry
@@ -340,7 +362,7 @@ Tree PLRU: `Assoc − 1` bits per set; `plru_walk(set)` returns the victim way; 
 
 Phase B reads the arrays/staged refill at `index` and compares the paddr tag; the entry frees when the response is enqueued. A `VAProbePA` whose key matches no valid entry is a protocol violation (asserted).
 
-### 2.5 Response FIFO (`pending_resp_fifo`, depth `D_resp = ResponseBufferDepth = 3`)
+### 2.5 Response FIFO (`pending_resp_fifo`, depth `D_resp = ResponseBufferDepth = 4`)
 
 | Entry Field | Width | Description |
 |-------|-------|-------------|
@@ -382,8 +404,8 @@ Ordering follows the pipeline events: intake → classify → forward/relay → 
 1. Layer 1 `recv` buffers the request into a free `pending_load_req` slot (`rdy()` = slot free).
 2. Classification `@update_once` (accept cycle, after refill staging — P4):
    a. If `memory_type != CACHEABLE` (NC/IO): no array access. Forward via `l1d_pl2_load_req` with `want_refill=False` (P5, I6). Skip to step 4.
-   b. Extract `index`, `ptag` from `paddr`. Compare `ptag` against `state_tag[index][*]` valid ways; also compare against `pending_refill` (staged hit — P4): hit iff `pending_refill.valid and pending_refill.line_addr == line_addr(paddr)`. (`bank_map` is empty in the tested scalar case — §1.4/§10.)
-   c. Hit → extract `size` bytes at the request offset from the hit way (or `pending_refill.line_data` on a staged hit, with any same-cycle merged store bytes — §3.4); `plru_touch(index, hit_way)` (skip for a staged hit — the allocation touches at commit); enqueue `{chan=LOAD, key=idx, is_frag1, data, fault=0, cflow_hint}` (I7: hit ⇒ fault 0; `cflow_hint` stamped from the request, G-41).
+   b. Extract `index`, `ptag` from `paddr`. Compare `ptag` against `state_tag[index][*]` valid ways; also compare against `pending_refill` (staged hit — P4): hit iff `pending_refill.valid and pending_refill.line_addr == line_addr(paddr)`, **OR the Sbuffer covers the whole queried `size`-byte span** (§3.9 (f) hit rule). (`bank_map` is empty in the tested scalar case — §1.4/§10.)
+   c. Hit → extract `size` bytes at the request offset from the **freshest view** (hit way or `pending_refill.line_data` on a staged hit, overlaid with live Sbuffer + same-cycle intake bytes — P4, §3.9 (f)); `plru_touch(index, hit_way)` (skip for a staged hit — the allocation touches at commit); enqueue `{chan=LOAD, key=idx, is_frag1, data, fault=0, cflow_hint}` (I7: hit ⇒ fault 0; `cflow_hint` stamped from the request, G-41).
    d. Miss → forward via `l1d_pl2_load_req` with `want_refill=True` (P2, I4). No allocation, no array write (I4).
 3. Layer 5 commits the PLRU touch.
 4. Miss completion: `l1d_pl2_load_resp.recv` (§3.5) enqueues `{chan=LOAD, key=idx, is_frag1, data, fault, cflow_hint}` (fault relayed verbatim, I7; `cflow_hint` = PL2's echo, G-41).
@@ -421,20 +443,18 @@ for slot in range(N_rd):                    # R23: bounded
 s.state_plru[...] = apply(s.next_plru_touch); consume/clear next_* ; reset branch (§6.4)
 ```
 
-### 3.2 `lsq_dcache_store_pa_req` handling — write-through, update-on-hit, miss→forward
+### 3.2 `lsq_dcache_store_pa_req` handling — Sbuffer absorb (P1, ADR 0045)
 
 1. Layer 1 `recv` buffers into `pending_store_req[0]` (`rdy()` = slot free).
-2. Classification `@update_once` (accept cycle; after refill staging — P4):
-   a. NC/IO (`memory_type != CACHEABLE`): no array access of any kind. Forward with `want_refill=False` (P5).
-   b. Cacheable: lookup as §3.1 step 2b (including staged-refill hit).
-   c. Hit → **update-on-hit** (I5) for store data (`cbo_type ∈ {NONE, ZERO}`): merge the low `size` bytes of `data` at the request offset into the hit way's line (staged hit: merge into `pending_refill.line_data` — P4's same-cycle merge, which commits with the refill). The `ZERO` **block form** (`size == CacheBlkSize`) merges zeros over the whole containing block instead (see 2e). `plru_touch` (committed way only). No response yet.
-   d. Miss → **no array write** (I5). Do not allocate (I4).
-   e. **Store-channel cbo (`cbo_type != NONE`) — dual trigger of the §3.6 local reaction table:** `INVAL`/`FLUSH` invalidate the addressed line if present and valid (+ `evict_notify`, I8); `CLEAN` is a local no-op (never dirty, I1); `ZERO` is store data (steps 2b–2d + the P3 write-through path) with **block semantics pinned (amended 2026-11-01)**: at scalar size (`size ∈ {1,2,4,8}`) it is an ordinary byte merge of its payload; at `size == CacheBlkSize` (64 B — the v1 `cbo.zero` sender shape) it **zeroes the CacheBlkSize block CONTAINING `phys_addr`** (base = `phys_addr & ~(CacheBlkSize-1)`; the payload is ignored and the merge covers the full block). Write-through rules are unchanged: L1D zeroes its copy if present and forwards to PL2, which zeroes its line and issues the memory effect per its rules. The step-2c merge applies to `NONE`/`ZERO` only (INVAL/CLEAN/FLUSH consume no `data` payload). **R3 ruling 2026-11-01:** the `size == CacheBlkSize` `ZERO` form is a **full-line overwrite** — PL2 allocates/updates the line as zeros (dirty) with NO memory fetch (PL2_Block_Spec §3.5/§3.7), and PL2 waiter responses / refill-push content reflect store-merge state at response time (merges win over in-flight fill data, PL2 §5.1).
-   f. **Forward unconditionally** (P1, I1): `l1d_pl2_store_req(...)` with `want_refill = (cbo_type ∈ {NONE, ZERO} and memory_type == CACHEABLE and miss)` (a cbo maintenance op never requests a push). PL2 applies its own reaction table (P8) from the same `cbo_type` trigger. On a cacheable store miss PL2 merges and then pushes the POST-merge line (P3) — the store's bytes are in the allocated line by construction.
-3. Layer 5 commits the line merge (hit) and PLRU touch.
-4. Completion (P1): `l1d_pl2_store_resp.recv` (§3.5) enqueues `{chan=STORE, key=idx, is_frag1, fault}`; `lsq_dcache_store_resp` fires from the FIFO drain. Completion is never produced earlier than PL2's store response (§10 for the future optimization).
+2. Classification `@update_once` (accept cycle):
+   a. NC/IO (`memory_type != CACHEABLE`): **no Sbuffer, no array access** (P5). Join the one-shot path (§3.9 (e)): issue one scalar `l1d_pl2_store_req` beat when every older live Sbuffer entry has drained; completion via the §3.5 relay. DONE.
+   b. Cacheable `NONE`/`ZERO` (store data): **absorb into the Sbuffer** (§3.9 (a)). CAM `line_addr`: an existing entry byte-merges the low `size` bytes of `data` at the request offset (later-wins in arrival order — the arrival order IS program order, §3.9 (a)); no entry ⇒ allocate a free one (never replace a live entry) with `{line_addr, masked bytes, ordered = req.barrier, stamp}`. The `ZERO` block form (`size == CacheBlkSize`) absorbs as `mask = all`, data 0 (payload ignored — the R3 full-line form, PL2 §3.5/§3.7). **Enqueue `{chan=STORE, key=idx, is_frag1, fault=0}` into the response FIFO — the absorb-completion response (P1).** No array write (I5), no PL2 traffic this cycle, no `plru_touch`.
+   c. **Store-channel cbo (`cbo_type != NONE`) — dual trigger of the §3.6 table WITH the Sbuffer pre-reaction (P8):** `INVAL` ⇒ drop the line's Sbuffer entry (if any; Zicbom-legal discard) then the local invalidation (+ `evict_notify`, I8); `CLEAN`/`FLUSH` ⇒ drain the line's entry FIRST (§3.9 (c) — buffered bytes must survive the writeback), then the local reaction (`FLUSH` invalidates; `CLEAN` is a local no-op — never dirty, I1); `ZERO` ⇒ step 2b. The PL2 half rides §1.10 (maintenance beat) after the pre-reaction and completes via the §3.5 relay — **cbo store-channel completions are NOT absorb-completed** (I7: their `fault` is the PL2 fault).
+3. Layer 5 commits the Sbuffer entry merge (and any staged reactions).
+4. **Drain (§3.9 (b))** runs continuously: one fire-and-forget drain write per cycle; the entry frees at PL2 accept + local merge commit.
+5. NC/IO and cbo completions: `l1d_pl2_store_resp.recv` (§3.5) enqueues `{chan=STORE, key=idx, is_frag1, fault}` as before.
 
-> Called by: LSQv2 PSQ drain engine (PSQ-resident cflows only — ORB-resident cflows have no D-Cache path, LSQv2 §3.5). `cbo_type != NONE` rides the same path to PL2 **and** dual-triggers the §3.6 local reaction table (ZERO's memory write is PL2's, P8).
+> Called by: LSQv2 PSQ drain engine (PSQ-resident cflows only — ORB-resident cflows have no D-Cache path, LSQv2 §3.5). `barrier=1` marks the entry ORDERED (§3.9 (d)); `cbo_type != NONE` takes the pre-reaction + maintenance-beat path above and dual-triggers PL2's reaction table (P8).
 
 ```text
 # Layer 1 — CalleeIfcCL method (buffers only)
@@ -442,31 +462,35 @@ def store_pa_req_recv(s, msg):
     assert s.pending_store_req[0] is None   # R20 rdy guard
     s.pending_store_req[0] = msg
 
-# Layer 2-4 — up_once_classify
+# Layer 2-4 — up_once_absorb
 req = s.pending_store_req[0]
 if req is not None:
-    store_data = req.cbo_type in (NONE, ZERO)   # ZERO = ordinary store data (P3)
-    cacheable = (req.memory_type == CACHEABLE)
-    hit, way = lookup(req.phys_addr) if cacheable else (False, -1)
-    if cacheable and hit and store_data:
-        merge_bytes(s, req, way)            # way == STAGED ⇒ into pending_refill.line_data (P4)
-        s.next_plru_touch = (index(req), way) if way != STAGED else None
-    if req.cbo_type in (INVAL, FLUSH):
-        s.next_ctrl_commit = invalidate(line_addr(req.phys_addr))   # §3.6 table (dual trigger)
-    # CLEAN: local no-op (never dirty, I1)
-    s.l1d_pl2_store_req(req.phys_addr, req.size, req.data, req.cbo_type,
-                        req.idx, req.is_frag1, req.memory_type,
-                        want_refill = store_data and cacheable and not hit)   # P1 unconditional, P2/P3/P5
+    if req.memory_type != CACHEABLE:
+        try_issue_nc_oneshot(req)               # §3.9(e): gated on the drain frontier
+    elif req.cbo_type in (INVAL, CLEAN, FLUSH):
+        sbuf_pre_react(req)                     # P8: drop (INVAL) / drain-first (CLEAN/FLUSH)
+        stage_maintenance_beat(req)             # §1.10 kind 2; completes via §3.5 relay
+    else:                                       # NONE / ZERO — absorb-completion (P1)
+        e = sbuf_cam(line_addr_of(req))         # merge into live entry or allocate (§3.9(a))
+        e.merge_bytes(req)                      # later-wins per byte; ZERO block ⇒ mask=all, data 0
+        e.ordered |= req.barrier
+        s.pending_resp_fifo.push(STORE, req.idx, req.is_frag1, data=0, fault=0)
     s.pending_store_req[0] = None
 
-# Layer 5 — up_ff_commit: merge into state_data / commit staged refill with merge
+# Layer 2-4 — up_once_sbuf_drain (§3.9(b)): choose a drainable victim
+#   (ORDERED only when oldest; else free/PLRU) and fire the fire-and-forget beat:
+#   s.l1d_pl2_store_req(line_addr, size=64, data=0, line_data, line_mask, cbo_type=NONE,
+#                       idx=0, is_frag1=0, memory_type=CACHEABLE)
+
+# Layer 5 — up_ff_commit: Sbuffer merge/allocation; drain merge into state_data
+#   (valid line only, masked bytes — I5); entry free at PL2 accept + merge commit
 ```
 
 ### 3.3 `lsq_dcache_va_probe_req` / `lsq_dcache_va_probe_pa` — two-phase VIPT probe (P6)
 
 1. Phase A (`va_probe_req.recv`, Layer 1): buffer `{tag, index=vaddr[Index-extract]}` into a free `pending_probe` entry. `rdy()` = entry free.
 2. Phase B (`va_probe_pa.recv`, Layer 1): buffer the `{tag, paddr}`.
-3. Classification `@update_once` (accept cycle of Phase B; ordered after refill staging — P4): match `tag` to the track entry; compare `paddr` tag against `state_tag[index][*]` and `pending_refill` (staged-refill forwarding — P6/P4). Compute `hit`, and on hit extract the 64-bit word containing the probed address (§1.3) from the hit way or `pending_refill.line_data`.
+3. Classification `@update_once` (accept cycle of Phase B; ordered after refill staging — P4): match `tag` to the track entry; compare `paddr` tag against `state_tag[index][*]` and `pending_refill` (staged-refill forwarding — P6/P4). Compute `hit` per the **§3.9 (f) hit rule** (arrays-hit OR Sbuffer-covers-the-whole-64-bit-word; NC/IO never hit), and on hit extract the 64-bit word containing the probed address (§1.3) from the **freshest view** (arrays/staged overlaid with live Sbuffer + intake bytes — P4).
 4. Enqueue `{chan=PROBE, key=tag, data, aux=hit}`; the FIFO delivers `lsq_dcache_va_probe_resp` at Phase B + 1 (L1_HIT_LAT = 1).
 5. NC/IO: no special casing is needed — such lines are never in the arrays and never staged, so the probe misses (P5, CG-1: the probe fires regardless). PLRU is not touched by probe hits (§11.2).
 6. **Probe-pair completion contract (amended 2026-11-01):** every accepted `VAProbeReq` is completed by exactly one `VAProbePA`, even on fault/cancel. The producer (DTLBProbe) must send the PA leg to complete the pair even when the probe is cancelled (translation fault result or DTLB-miss recovery); the two-phase pairing (§2.4, I10 — req+PA matched by tag, both clear together) parks the track entry forever otherwise. A cancelled probe's late response is ignored by the producer on its cancel path.
@@ -484,9 +508,9 @@ s.pending_refill = {valid: True, line_addr: msg.line_addr, line_data: msg.line_d
 #   (a) decide allocate vs refresh: matching valid way? victim_way := that way (refresh),
 #       else victim_way := plru_walk(index); evict_valid := tag[index][victim_way].valid
 #       and evict_line_addr := that victim's line_addr  (captured BEFORE the overwrite)
-#   (b) same-cycle store merge (P4): any pending_store_req naming this line merges its
-#       bytes into pending_refill.line_data here (the classify pass then sees the merged
-#       content and classifies the store as a staged hit)
+#   (b) [SUPERSEDED by the Sbuffer overlay — ADR 0045] same-cycle stores absorb into the
+#       Sbuffer; the freshest-view overlay (§3.9 (f)) provides their same-cycle visibility
+#       and array commits apply the overlay (P4) — no staged-line store merge remains
 #   (c) if a pending cbo (store-channel `cbo_type` or `cache_ctrl_cmd`, §3.6) invalidates
 #       this line (same-cycle cbo), suppress the commit of the invalidated line — the cbo
 #       reaction wins (§3.6 priority)
@@ -505,8 +529,8 @@ Rules: a push whose line is already valid **refreshes** that way (data overwrite
 ### 3.5 `l1d_pl2_load_resp` / `l1d_pl2_store_resp` — relay
 
 1. Layer 1 `recv` buffers into `pending_pl2_load_resp` / `pending_pl2_store_resp` (`rdy()` = slot free **and** response FIFO not full — §2.8).
-2. `@update_once`: push `{chan=LOAD/STORE, key=idx, is_frag1, data, fault, cflow_hint}` into the response FIFO (fault verbatim, I7; `cflow_hint` = the PL2 echo on LOAD, `0` on STORE — G-41). Clear the pending slot (last consumer).
-3. The FIFO drain delivers `lsq_dcache_load_resp` / `lsq_dcache_store_resp` one cycle later (§2.5). For stores this is the P1 completion point (after PL2's merge).
+2. `@update_once`: push `{chan=LOAD/STORE, key=idx, is_frag1, data, fault, cflow_hint}` into the response FIFO (fault verbatim, I7; `cflow_hint` = the PL2 echo on LOAD, `0` on STORE — G-41). **Load `data` is relayed as the freshest view: the PL2 payload is overlaid with live Sbuffer + intake bytes for the line before enqueue (P4 — since ADR 0045 the R3 merges-win overlay lives at L1D, so a stale fill can never bypass buffered writes). The overlay span comes from the echoed `phys_addr`/`size` (§1.9 — the span-echo ruling 2026-11-08; the `cflow_hint` echo pattern), keeping I3 intact (no per-request tracking at L1D).** Clear the pending slot (last consumer).
+3. The FIFO drain delivers `lsq_dcache_load_resp` / `lsq_dcache_store_resp` one cycle later (§2.5). For scalar store beats (NC/IO one-shots, cbo maintenance) this is their completion point (I7); absorb-completed cacheable stores completed at absorb (P1) and never transit this relay.
 
 ### 3.6 Cbo local reactions — dual triggers, ONE reaction table (store-channel `cbo_type` + `cache_ctrl_cmd`)
 
@@ -514,10 +538,10 @@ The store channel's `cbo_type` and the `cache_ctrl_cmd` channel are **dual trigg
 
 | `op` | L1D local reaction |
 |------|--------------------|
-| `INVAL` | Invalidate the named line if present and valid (+ `evict_notify{line_addr}`); complete. |
-| `CLEAN` | **No-op** — L1D is never dirty (I1); complete. |
-| `FLUSH` | Invalidate if present and valid (+ `evict_notify{line_addr}`); complete. |
-| `ZERO` | Store data with block semantics — the P3 write-through path (§3.2 steps 2b–2d); no invalidation. Scalar size = ordinary byte merge; at `size == CacheBlkSize` the op zeroes the CacheBlkSize block CONTAINING `phys_addr` (base = `phys_addr & ~(CacheBlkSize-1)`, payload ignored). (Store-channel only; not a valid `CacheCtrlCmd.op`.) |
+| `INVAL` | Drop the named line's Sbuffer entry first (P8 pre-reaction; Zicbom-legal discard), then invalidate the named line if present and valid (+ `evict_notify{line_addr}`); complete. |
+| `CLEAN` | **Drain the line's Sbuffer entry first** (P8; buffered bytes must survive the writeback); local array effect is a no-op (L1D is never dirty, I1); complete. |
+| `FLUSH` | **Drain the line's Sbuffer entry first** (P8), then invalidate if present and valid (+ `evict_notify{line_addr}`); complete. |
+| `ZERO` | Store data with block semantics — the Sbuffer absorb path (§3.2 step 2b): scalar size = ordinary byte merge into the entry; at `size == CacheBlkSize` the entry absorbs as `mask = all`, data 0 (block containing `phys_addr`). Drains normally (§3.9). (Store-channel only; not a valid `CacheCtrlCmd.op`.) |
 
 Trigger-specific completion: the `cache_ctrl_cmd` trigger completes with `cache_ctrl_ack{tag}`; the store-channel trigger completes with the ordinary `lsq_dcache_store_resp` (P1 — after PL2's completion) and issues **no** ack. `evict_notify` fires identically for both triggers (I8). L1D still forwards every store-channel access — including cbo ops — to PL2 (P1), which applies its own reaction table (P8) from the same `cbo_type` trigger.
 
@@ -539,12 +563,31 @@ Trigger-specific completion: the `cache_ctrl_cmd` trigger completes with `cache_
 |----------------|--------|
 | `pending_load_req` full | `lsq_dcache_load_pa_req.rdy()` deasserts; LSQ holds (valid/ready handshake). |
 | `pending_store_req` full | `lsq_dcache_store_pa_req.rdy()` deasserts. |
+| Sbuffer full (no free entry and no mergeable entry for the arriving line) | `lsq_dcache_store_pa_req.rdy()` deasserts (ADR 0045) — backpressure, never a drop. |
+| Sbuffer drain write backpressured (PL2 `rdy()` low) | the victim entry stays live and the drain retries next cycle; absorb continues until the buffer fills. |
+| NC/IO one-shot waiting on older live Sbuffer entries | the scalar beat holds in the intake slot (§3.9 (d)); `rdy()` deasserts once the slot is occupied. |
 | `pending_probe` full | `lsq_dcache_va_probe_req.rdy()` deasserts. |
 | `pending_refill` occupied | `pl2_refill_push.rdy()` deasserts; PL2 holds the push. |
 | Response FIFO full | `l1d_pl2_load_resp.rdy()` / `l1d_pl2_store_resp.rdy()` deassert (PL2 holds); and — because a new accept would need a FIFO entry — accept `rdy()`s deassert once staging would overflow the FIFO (admission control: an access is admitted only if a response entry is reserved or available). |
 | LSQ resp ports not ready | FIFO holds; drain retries each cycle (`rdy()`-guarded calls). |
 
 No request is ever dropped; every accepted request completes exactly once (I10).
+
+### 3.9 Sbuffer — absorb, drain, forwarding (ADR 0045)
+
+The Sbuffer is the L1D's single write-merge structure and the freshest-write view of the D-side.
+
+**(a) Absorb and merge order.** One entry per `line_addr` (CAM). A store either merges into the live entry for its line or allocates a **free** entry (a live entry is never replaced). Entries merge per byte in **arrival order = program order** (the PSQ drain issues strictly in VSQ program order at `N_wr = 1`), so overlapping byte lanes resolve later-wins — a program-order merge by construction. Entry: `{valid, line_addr, line_data(512), line_mask(64), ordered, stamp}`; `stamp` is a creation-order tag.
+
+**(b) Drain.** Work-conserving, one drain write per cycle (§1.10 kind 1). An entry is **drainable** iff it is non-ORDERED, or ORDERED and the **oldest live entry** (§3.9 (d)). Among drainable entries the victim is chosen free/PLRU — **cross-line drain order is deliberately NOT program order** (the D4 TSO relaxation; per-line order is preserved by single-entry merging, and the ordering duties are carried by (d) and the NC/IO gate). The entry frees when the PL2 `rdy()` accept has happened **and** the local merge has committed: the merge writes the entry's masked bytes into the line **if it is valid in the arrays** (I5 — never allocates). *No-clobber note:* a push accepted after the drain write cannot clobber the drained bytes (PL2 computes push content at send time — R3 — so such pushes already carry them), and a push accepted earlier commits before the drain-merge edge (1-cycle push commit); array commits additionally apply the (f) overlay.
+
+**(c) CMO pre-reaction (P8).** `INVAL` drops the line's entry (legal discard); `CLEAN`/`FLUSH` mark the entry drain-priority and issue the maintenance beat only after the entry's drain-write accept (buffered bytes must survive the writeback); `ZERO` absorbs (§3.2). See the §3.6 table.
+
+**(d) ORDERED entries and the NC/IO gate.** A store with `barrier = 1` (§1.5) marks its entry ORDERED; an ORDERED entry drains only when it is the oldest live entry — this preserves "the release store cannot become visible before the older stores it covers" (PSQ §3.5 issue gates), whose `resp_frontier` proof is void under absorb-completion. An NC/IO one-shot (§3.2 step 2a) issues only when **no older live entry remains** — the drain frontier has passed everything older (device-visible order). Fences need no buffer-side mechanism: durability is "Sbuffer empty" via `has_stores_to_wb` (P1).
+
+**(e) NC/IO never enter the buffer** (P5). Their classification, one-shot beat, and completion path are unchanged apart from the (d) gate.
+
+**(f) Byte-level overlay and the hit rule.** The **freshest view** of line L is `arrays/staged content for L` overlaid with L's live entry bytes (`line_mask` wins where set; arrays fill the rest — a word may be half-buffer/half-array) and any same-cycle intake store bytes for L. It is returned by load-hit extraction (§3.1), probe words (§3.3), and `peek_line` (§1.16), relayed on the load-miss response path (§3.5 — the R3 overlay moved up from PL2), and applied at every array-write commit (P4). **Hit rule:** a read hits iff the arrays/staged hold the line OR the entry covers the **whole queried span** (loads: their `size` bytes; probes: the 64-bit word); entry-partial + arrays-absent ⇒ **miss** (the overlay lands when the response relays). WAR safety of freshest-wins is I11.
 
 ## 4. Timing
 
@@ -566,7 +609,9 @@ Ordering constraints (same-tick combinational data flow): `M(recv) < U(up_once_s
 |-----------|---------|-------|
 | Load/store/probe accept → classification (hit/miss known) | Combinational within the accept cycle | Classification runs in the accept cycle's `@update_once`; hit/miss is known to L1D at accept. |
 | Accept → LSQ response delivery (hit or probe) | 1 cycle (`L1_HIT_LAT = DCACHE_HIT_CYCLES = 1`) | FIFO delivery = enqueue + 1. The ADR-0033 wakeup shift register (`issue + L1_HIT_LAT − ISS_LAT`) assumes this value. |
-| Load/store miss → PL2 request issue | Same cycle as accept (combinational forwarding) | PL2's `L2_HIT_LAT = 10` budget starts at the accept edge. |
+| Load miss → PL2 request issue | Same cycle as accept (combinational forwarding) | PL2's `L2_HIT_LAT = 10` budget starts at the accept edge. |
+| Store accept → absorb-completion | 1 cycle (FIFO delivery) | P1 absorb-completion (ADR 0045): independent of PL2 and the arrays. |
+| Sbuffer entry → drain write issued | ≤ 1 cycle after the entry is drainable (work-conserving) | One drain write per cycle; the entry frees at PL2 accept + local merge commit. |
 | PL2 resp → LSQ response delivery | 1 cycle | Uniform FIFO (miss adds +1 to PL2's latency — §11.2). |
 | `pl2_refill_push` accept → arrays committed | 1 cycle (staged → `@update_ff`) | Visible to same-cycle accesses via staging (P4). |
 | `cache_ctrl_cmd` accept → ack / `evict_notify` | 1 cycle (accept+1 = commit cycle) | Pipelined, 1 cmd/cycle. |
@@ -583,22 +628,27 @@ tick N:
     2. notification queues: pops first, then this cycle's staged pushes (evict depth 4, ack depth 1)
     3. cbo invalidations (next_ctrl_inval -> tag invalidate) — BEFORE the refill commit, so a refill
        victim way survives the edge (§6.2 priority 1)
-    4. store update-on-hit merges (next_store_merge) — also before the refill commit: a merge into a
-       victim way dies with the victim (the store is already at PL2 — P1)
+    4. Sbuffer commit (absorb merges/allocation + drain merges into valid lines — the freshest-view
+       overlay applies at commit, P4; a drain merge into a victim way dies with the victim — its bytes
+       already rode the fire-and-forget drain write to PL2)
     5. PLRU touches
     6. refill commit (pending_refill tag/data write at (index, victim_way), evict staging)
     7. reset branch when s.reset
   @update_once:
     Phase A — up_once_stage_refill:      (P4: refill accept ordered BEFORE classification)
       accept pending_refill; choose victim/refresh; capture evict_line_addr;
-      apply same-cycle store merge into pending_refill.line_data;
       suppress staging content invalidated by a same-cycle pending_ctrl_cmd
-    Phase B — up_once_classify:          (access classification)
-      for each pending_load_req / pending_store_req / pending_probe entry:
-        classify against state_* arrays + pending_refill (staged forwarding);
-        hit  -> extract/merge data; enqueue response; stage PLRU touch
+      (no staged store merge — the Sbuffer overlay covers stores, ADR 0045)
+    Phase B — up_once_classify:          (access classification + store absorb)
+      for each pending_load_req / pending_probe entry:
+        classify against state_* arrays + pending_refill + Sbuffer overlay (freshest view, §3.9(f));
+        hit  -> extract data from the freshest view; enqueue response; stage PLRU touch
         miss -> CallerIfcCL forward to PL2 (want_refill per P2/P5)
-      relay pending_pl2_*_resp into the FIFO; stage cbo reactions (§3.6)
+      for pending_store_req: absorb into the Sbuffer + absorb-completion enqueue (§3.2),
+        or the cbo pre-reaction / NC one-shot path
+      relay pending_pl2_*_resp into the FIFO (loads overlaid per §3.5); stage cbo reactions (§3.6)
+    Phase B2 — up_once_sbuf_drain:       (§3.9(b): one fire-and-forget drain write)
+      pick the drainable victim (ORDERED-oldest gate; free/PLRU otherwise); call l1d_pl2_store_req
     Phase C — up_once_drain:             (response delivery + notifications)
       drain FIFO entries into lsq_dcache_{va_probe,load,store}_resp (rdy-guarded);
       issue cache_ctrl_ack / evict_notify from the ack/evict staging queues
@@ -613,7 +663,7 @@ caller keeps its `pending_*` slot and retries next cycle (I10: nothing is droppe
 (producer block before the rdy guard) is a combinational loop in hardware (`recv -> pending -> classify ->
 staged count -> rdy -> recv`) and must not be reintroduced.
 
-Same-cycle hazard rules: (1) an access in Phase B sees a refill accepted in Phase A (P4/I9); (2) a same-cycle store's merge lands in `pending_refill.line_data` in Phase A and is visible to Phase B (the store classifies as a staged hit) and to the commit (P4); (3) the FIFO enqueue (Phase B) is never drained before the next cycle (delivery = enqueue + 1; the drain phase reads committed FIFO state); (4) arbitration when several Phase-B events name one line in one cycle: refill-staged content > committed arrays (the staged line is newer); a same-cycle cbo cmd suppresses the refill commit (cmd wins) and invalidates; two stores to one line cannot occur (accept width `N_wr = 1`).
+Same-cycle hazard rules: (1) an access in Phase B sees a refill accepted in Phase A (P4/I9); (2) a same-cycle store absorbs into the Sbuffer in Phase B and is visible to same-cycle and later reads through the freshest-view overlay (P4, §3.9 (f)) and to array commits by the commit overlay; (3) the FIFO enqueue (Phase B) is never drained before the next cycle (delivery = enqueue + 1; the drain phase reads committed FIFO state); (4) arbitration when several events name one line in one cycle: the freshest view wins (staged content > committed arrays, overlaid with Sbuffer/intake bytes); a same-cycle cbo cmd suppresses the refill commit (cmd wins) and invalidates; two stores to one line cannot occur (accept width `N_wr = 1`), and a store + a drain write to one line in one cycle is ordered (absorb-then-may-drain — the victim chosen in Phase B2 postdates the Phase-B absorb).
 
 ### 4.4 Critical Paths
 
@@ -634,29 +684,29 @@ Cycle numbers use accept cycle = N. PL2 latency `L2 = L2_HIT_LAT = 10` (typical 
 ### 5.2 Load miss → PL2 relay
 
 1. `lsq_dcache_load_pa_req` @N → classify miss @N → `l1d_pl2_load_req{..., want_refill=True}` @N (P2).
-2. PL2 serves (`L2 = 10`): `l1d_pl2_load_resp{idx, is_frag1, data, fault, cflow_hint}` @N+10 (§1.9; `cflow_hint` = the echoed G-41 id) → FIFO enqueue @N+10.
-3. `lsq_dcache_load_resp` @N+11 (I7: fault relayed).
+2. PL2 serves (`L2 = 10`): `l1d_pl2_load_resp{idx, is_frag1, phys_addr, size, data, fault, cflow_hint}` @N+10 (§1.9; `cflow_hint` = the echoed G-41 id; `phys_addr`/`size` = the echoed span — ADR 0045) → FIFO enqueue @N+10.
+3. `lsq_dcache_load_resp` @N+11 — **relayed as the freshest view**: the payload is overlaid with live Sbuffer/intake bytes over the echoed span (§3.5/§3.9 (f)); I7: fault relayed.
 4. Separately, `pl2_refill_push{line_addr, line_data}` @N+10 (post-fill, P2/P3) → staged @N+10 → arrays committed at the N+11 edge (§3.4). Later accesses hit from the N+11 classification onward.
 
-### 5.3 Store hit (write-through)
+### 5.3 Store absorb → drain (the common write flow — ADR 0045)
 
-1. `lsq_dcache_store_pa_req` @N → classify hit @N: local merge of `size` bytes (committed at the N+1 edge) + `l1d_pl2_store_req{..., want_refill=False}` @N (P1, I1/I5).
-2. PL2 merges (`L2`): `l1d_pl2_store_resp{idx, is_frag1, fault}` @N+10 → FIFO @N+10.
-3. `lsq_dcache_store_resp` @N+11 — **completion = PL2 merge** (P1; no early complete).
+1. `lsq_dcache_store_pa_req` @N → Sbuffer absorb @N (byte-merge into the line entry or allocate a free entry; `barrier=1` marks it ORDERED) + `{chan=STORE, key=idx, is_frag1, fault=0}` enqueued @N (§3.2).
+2. `lsq_dcache_store_resp` @N+1 — **absorb-completion** (P1). The SQ/ROB treat the store as done; durability = Sbuffer-empty via `has_stores_to_wb`.
+3. Drain @M (M ≥ N, work-conserving, §3.9 (b)): `l1d_pl2_store_req{line_addr, size=64, line_data, line_mask, …}` (fire-and-forget) + the local masked merge into the line **if valid** in the arrays; the entry frees at the PL2 accept + merge commit.
+4. PL2 byte-merges the masked line write (hit) — no response, no push (P3 retired). The line goes dirty at PL2 (I1's ownership half).
 
-### 5.4 Store miss → refill allocate (post-merge line)
+### 5.4 Drain write of a cold line (PL2-side merge)
 
-1. `lsq_dcache_store_pa_req` @N → classify miss @N: **no array write** (I5) → `l1d_pl2_store_req{..., want_refill=True}` @N (P1/P2).
-2. PL2 merges the store and pushes: `pl2_refill_push` @N+10 carries the **POST-merge** line (P3) — the allocated line includes the store.
-3. `l1d_pl2_store_resp` @N+10 → `lsq_dcache_store_resp` @N+11 (P1).
-4. Refill staged @N+10 → allocated at the N+11 edge (PLRU victim; `evict_notify` @N+11 if the victim was valid — §5.8).
+1. Drain write @M with a partial `line_mask` and the line absent from PL2: PL2 allocates ONE STORE-class fetch-merge MSHR (the former per-store miss machinery, now once per LINE), fetches the line, merges the masked bytes at install, `dirty=1` (PL2 §3.5).
+2. The L1D arrays do not hold the line: the local merge is skipped (I5 — never allocates). Later loads miss and fill normally (load-driven push, P2).
+3. `line_mask == all` (e.g. `cbo.zero` absorbed as a full-line entry): PL2 installs the line as a **full-line overwrite with NO fetch** (the generalized R3 ZERO form).
 
-### 5.5 Refill push racing a same-cycle store (P4)
+### 5.5 Refill push racing buffered writes (P4)
 
-1. `pl2_refill_push{X, D}` accepted @N → staged (§2.3). `lsq_dcache_store_pa_req` to X @N.
-2. `up_once_stage_refill` @N: the store's bytes merge into `pending_refill.line_data` (P4).
-3. `up_once_classify` @N: the store classifies as a **staged hit** (sees the line, P4/I9) and is still forwarded to PL2 (P1) with `want_refill=False`.
-4. Commit at the N+1 edge writes the merged content; the allocated line contains the store. (A load/probe to X @N likewise returns the staged, merged data — P4 forwarding.)
+1. `pl2_refill_push{X, D}` accepted @N → staged (§2.3); one or more Sbuffer entries for X may be live (absorbed earlier, not yet drained).
+2. Reads of X return the **freshest view**: staged `D` overlaid with the live entry bytes (§3.9 (f)) — buffered writes win where masked; the arrays' uncovered bytes come from `D`.
+3. Commit at the N+1 edge applies the same overlay (P4) — the staged line can never clobber buffered bytes.
+4. When the entry drains (fire-and-forget write carrying its bytes to PL2) and frees, its bytes are in the arrays (or the line was never allocatable — §5.4); no later push can clobber them (§3.9 (b) no-clobber note). A same-cycle store @N merely absorbs (§3.2) — its visibility is the overlay, not a staged merge.
 
 ### 5.6 NC/IO pass-through
 
@@ -712,10 +762,11 @@ A `VAProbePA` with no matching `PHASE_A` entry is a protocol violation (asserted
 
 ### 6.2 Transition Priority (Same-Cycle Arbitration)
 
-1. Cbo reaction (invalidate/suppress; either trigger — store-channel `cbo_type` or `cache_ctrl_cmd`, §3.6) — wins over a same-cycle refill of the same line and over same-cycle access classification effects on that line's validity at the commit edge.
-2. Refill accept/staging (incl. same-cycle store merge into the staged line) — ordered before access classification (P4).
-3. Access classification (load/store/probe) — sees staged content; stores merge into staged content.
-4. Response drain and notifications (`cache_ctrl_ack`, `evict_notify`).
+1. Cbo reaction (invalidate/suppress; either trigger — store-channel `cbo_type` or `cache_ctrl_cmd`, §3.6) — wins over a same-cycle refill of the same line and over same-cycle access classification effects on that line's validity at the commit edge. The Sbuffer pre-reaction (drop / drain-first) precedes it (P8).
+2. Refill accept/staging — ordered before access classification (P4).
+3. Store absorb + access classification (load/probe) — reads see the freshest view (staged > arrays, Sbuffer overlay on top); stores absorb into the Sbuffer (§3.2).
+4. Sbuffer drain (Phase B2) — one fire-and-forget drain write per cycle; the victim postdates the Phase-B absorb of the same cycle.
+5. Response drain and notifications (`cache_ctrl_ack`, `evict_notify`).
 
 Loser behavior: the suppressed refill push is acknowledged to PL2 (the push was accepted; its commit is dropped — PL2 is the coherence owner and a later push refreshes); access classification against a line whose invalidation commits at the same edge may still report `hit=True` for the accept cycle (§3.6 step 5, §11.2).
 
@@ -749,10 +800,11 @@ Reset is synchronous (`@update_ff` `s.reset` branch; R17). First cycle after res
 | `DcacheReadPorts` | 3 | Load/probe accept width; load-response drain cap. |
 | `DcacheWritePorts` | 1 | Store accept width; store-response drain cap (W-wide TSO issue cap). **Only 1 is implemented**: the construct asserts `cfg_write_ports == 1`; a multi-port store datapath is a TODO, not a silent no-op. |
 | `ResponseBufferDepth` | 4 | Response FIFO depth (independent parameter; power of two so the ring wrap is a mask — plan-set 2026-11-02 R11). |
+| `NumSbufLines` | 16 | Sbuffer entries ([ADR 0045](../superpowers/o3_execute/adr/0045-sbuffer-l1d-write-merge-buffer.md), §3.9). Work-conserving free/PLRU drain; full ⇒ store-accept backpressure (never drop). |
 | `AddrWidth` / `DataWidth` / `SizeWidth` / `FaultCodeWidth` | 64 / 64 / 4 / 8 | From `O3Params`. |
 | `LineDataWidth` | `CacheBlkSize × 8` = 512 | Line data as Python int. |
 
-**Storage size (default config):** data 32 KiB; tags 64 sets × 8 ways × (52 + 1) bits ≈ 3.3 KiB; PLRU 64 × 7 bits = 56 B. Total ≈ 35.4 KiB. Banking guidance: tag compare 8-way parallel; data array 1 read + 1 write port (the single writer is `up_ff_commit`).
+**Storage size (default config):** data 32 KiB; tags 64 sets × 8 ways × (52 + 1) bits ≈ 3.3 KiB; PLRU 64 × 7 bits = 56 B; Sbuffer 16 × (512 + 64 + tag + ctrl) bits ≈ 1.3 KiB (ADR 0045). Total ≈ 36.7 KiB. Banking guidance: tag compare 8-way parallel; data array 1 read + 1 write port (the single writer is `up_ff_commit`); the Sbuffer CAM (16 line-key compares) rides the classification path.
 
 ### 7.1 Validation Constraints (construct-time / config-sweep)
 
@@ -787,17 +839,22 @@ Block tests (`pymtl3/o3-block-tests/L1DCache/`, per the repo convention) **stub 
 |------|--------|------------|
 | T1 load hit | §5.1, I10 | Response at accept+1; `fault=0`; PLRU touched. |
 | T2 load miss relay + refill | §5.2, P2, I3/I4 | `l1d_pl2_load_req.want_refill=True`; resp relayed (fault verbatim, I7); push allocates; subsequent access hits. |
-| T3 store hit write-through | §5.3, P1, I1/I5 | `l1d_pl2_store_req` fired **regardless of hit**; local bytes merged; `lsq_dcache_store_resp` **only after** `l1d_pl2_store_resp` (no early complete). |
-| T4 store miss allocate | §5.4, P3, I4/I5 | No array write at miss; push carries post-merge content (allocated line includes the store). |
-| T5 push + same-cycle store | §5.5, P4, I9 | Staged hit; merged bytes present at commit; staged forwarding visible to a same-cycle load/probe. |
+| T3 store absorb-completion | §5.3, P1, I1/I5 | `lsq_dcache_store_resp` at accept+1 (BEFORE any PL2 traffic); same-line stores byte-merge into ONE entry (later-wins on overlap, program order); no array write at absorb. |
+| T4 drain write | §5.3/§5.4, P3, I5 | one masked cacheline write per drained entry (fire-and-forget, no resp); local merge only for valid lines (never allocates); `mask==all` ⇒ PL2 no-fetch install; partial ⇒ one fetch-merge. |
+| T5 push + buffered writes | §5.5, P4, I9 | freshest-view overlay: the same-cycle read returns the buffer bytes; the commit keeps them; a later push cannot clobber (no-clobber note). |
 | T6 NC/IO pass-through | §5.6, P5, I6 | `want_refill==False`; no array write; no push; subsequent probe misses. |
-| T7 cbo INVAL/CLEAN/FLUSH | §5.7, §3.6 dual triggers, I8 | Drive **both triggers** (store-channel `cbo_type` and `cache_ctrl_cmd`). INVAL/FLUSH: line invalid + `evict_notify` (+ `ack{tag}` on the cmd trigger / `lsq_dcache_store_resp` on the store trigger); CLEAN: no-op (ack/resp only), no notify, no array change; ZERO: ordinary store data (P3). |
+| T7 cbo INVAL/CLEAN/FLUSH | §5.7, §3.6 dual triggers, I8 | Drive **both triggers** (store-channel `cbo_type` and `cache_ctrl_cmd`). INVAL: Sbuffer entry dropped + line invalid + `evict_notify` (+ `ack{tag}` on the cmd trigger / `lsq_dcache_store_resp` on the store trigger); CLEAN/FLUSH: **Sbuffer entry drained first** (bytes survive), then the P8 reaction; ZERO: Sbuffer absorb (full-line at `size==64`). |
 | T8 PLRU eviction | §5.8, P7, I8 | Victim dropped clean; exactly one `evict_notify`; zero memory traffic. |
 | T9 backpressure | §3.8 | FIFO full → PL2 resp `rdy()` deassert; accept `rdy()` deassert; no request lost (I10 credit check). |
 | T10 geometry check | I2, §7.1 | Constructor raises when `NumSets × CacheBlkSize > 4096`; `L2_HIT_LAT < L1_HIT_LAT` raises. |
 | T11 probe two-phase | §5.x probe, P6 | Phase A/B pairing; staged-refill forwarding; NC probe always `hit=False` (CG-1); probe key mismatch asserted. |
 | T12 fault pass-through | I7 | PL2 fault appears verbatim on `LoadDCacheResp.fault`/`StoreDCacheResp.fault`; hit path always 0. |
 | T13 invariant probes | I1–I10 | Runtime assertions of the "Check" clauses in §0.2 (store-forwarding counter, array write-site census, notify==departures counter). |
+| T14 Sbuffer merge order | §3.9 (a), P1 | N same-line stores ⇒ 1 entry, per-store absorb-completion; overlapping bytes later-wins in program order; a live entry is never replaced. |
+| T15 Sbuffer forwarding matrix | §3.9 (f), I11 | half-buffer/half-array words on load-hit; load-miss response overlay over a stale fill; probe word overlay; `peek_line` overlay; hit-rule matrix (span-covered ⇒ hit, partial+absent ⇒ miss). |
+| T16 ORDERED + NC/IO gate | §3.9 (d)–(e), P5 | a barrier store's entry drains only when oldest; an NC/IO one-shot issues only after all older live entries drained. |
+| T17 CMO pre-reaction | §3.6, P8 | INVAL drops the entry (no writeback of dropped bytes); CLEAN/FLUSH drain-first (buffered bytes survive the writeback); ZERO absorbs as a full-line entry. |
+| T18 Sbuffer backpressure | §3.8 | full ⇒ `lsq_dcache_store_pa_req.rdy()` deasserts (never drop); PL2 `rdy()` low stalls the drain only. |
 
 ## 10. Open Questions and Out of Scope (with re-entry triggers)
 
@@ -807,8 +864,8 @@ Block tests (`pymtl3/o3-block-tests/L1DCache/`, per the repo convention) **stub 
 | **Store-channel `cbo_type` ↔ `cache_ctrl_cmd` orchestration** | Resolved (2026-10-31 ruling): the two are **dual triggers of ONE L1D-local reaction table** (§3.6) — INVAL/FLUSH invalidate + `evict_notify`, CLEAN is a no-op (never dirty), ZERO is ordinary store data (P3) — and L1D still forwards the access to PL2, which applies its own reaction table (P8) from the same triggers. CacheCtrl remains the orchestrator (icache/LSQ fan-out; the store-channel trigger stays at the caches — CacheCtrl spec §10). | — (must stay reconciled against PL2 P8). |
 | **TB wiring** (`O3CoreBareMetalTbCL`) | Out of scope; the TB keeps its D$ responder stub. **Visibility sub-item discharged:** the `peek_line` read-through (§1.16) is implemented (same in PL2 §1.12), with the L1D-before-PL2 freshness order (§0). The `release` edge is TB-sink until LSQv2 (§10 row 1). | TB rewire milestone (LSQv2 §3.7 (ii): O3↔PL2 wiring, signatures unchanged per E3). |
 | **gem5 bridge** | Out of scope. | gem5 cosim integration scheduled. |
-| **Sbuffer (store buffer)** | Not built; P1's uniform completion (PL2 merge) is the contract. | Store-buffering reintroduction — would amend P1 and the store completion path. |
-| **Early-complete-on-L1-hit store response** | Documented future optimization, **not built** (P1). Interface unchanged if built. | Store completion latency measured as a bottleneck. |
+| **Sbuffer (write merge buffer)** | **Decided and specified — [ADR 0045](../superpowers/o3_execute/adr/0045-sbuffer-l1d-write-merge-buffer.md)**: L1D-owned intake Sbuffer (§3.9); P1 amended to absorb-completion; `has_stores_to_wb` += Sbuffer-empty (PSQ/Commit specs carry the gate). Code implementation is the next round. | — (re-entry notes live in the ADR's Consequences) |
+| **Early-complete-on-L1-hit store response** | **Subsumed by ADR 0045** — absorb-completion fires even earlier (at accept), before any array/PL2 work. | — |
 | **Vector / VLEN data width + non-empty `bank_map` routing** | This round the data fields are scalar `DataWidth = 64` and `bank_map` is always empty (scalar contiguous — the tested case, §1.4/§1.5). `bank_map` is consumed at L1D for array routing only and does NOT ride the PL2 channel (PL2 sees contiguous scalar accesses). The **vector bank-conflict-split beat** case (non-empty `bank_map`; bytes at unrelated line offsets) requires per-beat-byte routing across the banked arrays and is the documented follow-up; the LSQv2 E5 reshape (VLEN-wide beats) is a future consequence (LSQv2 §3.4). | Vector memory wiring (ADR 0043 §14 G-2/E5); re-entry when a producer emits non-empty `bank_map` (banked-array routing work). |
 | **LSQ v1 tie-offs on the census fields (ADR 0044 §3)** | LSQ v2 is not implemented yet (the v1 trio serves the pipeline; cutover pending), so the v1 producers tie the census extras: `memory_type = 0` (`CACHEABLE` — no PMA exists yet, preserving today's behavior), `bank_map = []` (scalar contiguous), `cflow_hint = idx` (the v1 LQ entry index plays the `lrq_idx` role). L1D is written against the full §3.1 shape and treats these as ordinary data. | LSQ v2 cutover — producers drive real PMA types, vector bank maps, and true `lrq_idx`-keyed `cflow_hint`. |
 | **Fetch-side integration (ifetch)** | Out of scope; owned by [ICache_Block_Spec.md](ICache_Block_Spec.md). | — |
@@ -830,8 +887,12 @@ Block tests (`pymtl3/o3-block-tests/L1DCache/`, per the repo convention) **stub 
 4. **`evict_notify` fires on the commit cycle** (the cycle whose edge dropped the line), not the decision cycle — "notify ⇒ departed" stays exact. Early firing would be conservative but imprecise for RAR `released`.
 5. **Cbo cmd latency = 1 (ack on commit cycle), 1 cmd/cycle pipelined.**
 6. **Store-channel `cbo_type` and `cache_ctrl_cmd` are dual triggers of ONE local reaction table** (§3.6; the 2026-10-31 ruling — supersedes the earlier "no store-channel local reaction" reading). The store-channel trigger completes via `lsq_dcache_store_resp` (no `cache_ctrl_ack`); `evict_notify` fires identically for both triggers (I8). CacheCtrl remains the future orchestrator (icache/LSQ fan-out). Reversible by routing all reactions behind CacheCtrl (the §10 orchestration trigger).
-7. **P3 generalization:** every pushed line carries PL2's post-merge content as of the push call, including stores PL2 accepted earlier — this is the PL2-side half of the store-vs-refill race; P4 is the L1D-side half. The fixed P3 wording covers the store-miss case; this generalization is what makes cross-cycle races (older push vs newer store) unreachable. Must be stated identically in the PL2 spec (§11.1 deviation check).
+7. **P3 generalization:** every pushed line carries PL2's post-merge content as of the push call, including stores PL2 accepted earlier — this is the PL2-side half of the store-vs-refill race; P4 is the L1D-side half. The fixed P3 wording covers the store-miss case; this generalization is what makes cross-cycle races (older push vs newer store) unreachable. Must be stated identically in the PL2 spec (§11.1 deviation check). *(Scoped by ADR 0045: P3 is retired for stores — absorbed stores ride the drain write — so the generalization now covers **load-driven pushes only**; its race-closing duty for writes is taken over by the §3.9 (b) no-clobber note.)*
 8. **Accesses are line-contained** (no straddling requests; split loads/stores arrive as `is_frag1` fragments) — asserted at intake. **Size law (R1 ruling 2026-11-01): 1–8 bytes, line-contained (v1 misaligned splits produce non-scalar pieces)** — this supersedes the scalar-era "1/2/4/8" assumption: the v1 2-frag line split yields non-scalar pieces (e.g. `lw@+61` → 3+1), and the byte-granular data paths accept any such piece. Only the scalar-size validation assert was relaxed; the line-containment assert is unchanged.
+9. **Absorb-completion (ADR 0045, D3).** `lsq_dcache_store_resp` fires at Sbuffer accept; the fence durability point moves to `has_stores_to_wb` (SQ-empty ∧ Sbuffer-empty). Alternative rejected: complete at drain-to-PL2 — forfeits early completion and re-stalls the SQ behind drain latency.
+10. **Free/PLRU cross-line drain (ADR 0045, D4 — the TSO relaxation).** Per-line program order is preserved by single-entry merging, but cross-line visibility order to PL2 is NOT program order; ordering duties move to the ORDERED marks (§3.9 (d)) and the NC/IO gate. Alternative rejected: strict FIFO drain — HOL blocking on a stalled line.
+11. **Fire-and-forget drain writes (ADR 0045, D8).** No `l1d_pl2_store_resp` for drain writes; entry free = PL2 accept + local merge commit; a drain-path fetch-merge fault lands in PL2's sticky debug flag (§3.9 PL2 pattern) because the store completed at absorb. Alternative rejected: per-drain ack — couples the drain to PL2's response pipeline for no architectural consumer.
+12. **`barrier` census field (ADR 0045).** `StoreToDCacheReq` gains `barrier: 1` (v1 tie-off `False`) to mark ORDERED entries; without it the release-store ordering of the PSQ issue gates cannot be preserved under absorb-completion + free drain.
 
 ### 11.3 Cross-Reference Table
 

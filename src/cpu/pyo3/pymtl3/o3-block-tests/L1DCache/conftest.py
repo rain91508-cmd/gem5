@@ -172,7 +172,9 @@ class StubPL2(Component):
       ``s.out_load_resp`` / ``s.out_store_resp`` / ``s.out_refill``; the
       source drains one entry per cycle per port, rdy()-guarded (so the
       DUT's pl2_refill_push backpressure is naturally exercised).
-    - ``s.req_rdy`` gates the two request channels (backpressure knob).
+    - ``s.req_rdy`` gates the two request channels (backpressure knob);
+      ``s.store_rdy`` gates only the store channel (scripted drain-write
+      stalls, §3.8 — the load channel keeps flowing).
     """
 
     def construct(s):
@@ -182,6 +184,7 @@ class StubPL2(Component):
         s.out_store_resp = []
         s.out_refill = []
         s.req_rdy = True
+        s.store_rdy = True
 
         def _load_req_recv(msg: L1DPL2LoadReq):
             s.load_reqs.append(msg)
@@ -193,7 +196,9 @@ class StubPL2(Component):
             method=_load_req_recv, rdy=lambda: s.req_rdy, Type=L1DPL2LoadReq
         )
         s.store_req = CalleeIfcCL(
-            method=_store_req_recv, rdy=lambda: s.req_rdy, Type=L1DPL2StoreReq
+            method=_store_req_recv,
+            rdy=lambda: s.req_rdy and s.store_rdy,
+            Type=L1DPL2StoreReq,
         )
 
         s.load_resp_send = CallerIfcCL(Type=L1DPL2LoadResp)

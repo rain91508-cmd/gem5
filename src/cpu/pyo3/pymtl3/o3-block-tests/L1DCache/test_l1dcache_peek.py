@@ -1,12 +1,13 @@
 """L1DCacheCL TB peek (observation API) tests — spec §1.16.
 
 `peek_line(s, line_addr) -> Optional[int]` is a CL method call, NOT a
-port: it returns the freshest 512-bit line content the block will commit
-(post update-on-hit / post same-cycle merge / accepted-but-unmerged store
-bytes) or None, with no PLRU touch and no state change.  The TB checks
-L1D BEFORE PL2 (§0 note): an in-flight write-through window makes L1D
-fresher than PL2; at rest they agree (freshness-order test below wires
-the real L1D against the real PL2 through registered channel stubs).
+port: it returns the P4 freshest view (arrays/staged content overlaid
+with the line's live Sbuffer entry bytes and same-cycle intake store
+bytes — §3.9 (f)) or None, with no PLRU touch and no state change.  The
+TB checks L1D BEFORE PL2 (§0 note): an in-flight write-through window
+makes L1D fresher than PL2; at rest they agree (freshness-order test
+below wires the real L1D against the real PL2 through registered channel
+stubs).
 """
 
 from pymtl3 import (
@@ -258,32 +259,39 @@ class TestL1DPeek:
         assert h.dut.next_refill_target is None
         assert h.dut.peek_line(0x40) == data
 
-    def test_peek_staged_refill_same_cycle_store_merge(self):
+    def test_peek_staged_refill_same_cycle_store_overlay(self):
+        # §9 T5 (P4, §5.5): the staged-line store merge of §3.4 (b) is
+        # SUPERSEDED — the freshest-view overlay (§3.9 (f)) makes the
+        # same-cycle store's bytes visible over the staged line and keeps
+        # them through the commit.
         h = make_harness()
         data = line_from_bytes([0x33] * 64)
         h.pl2.out_refill.append(make_refill(0x40, data))
         h.src_store.pending = make_store_req(
             phys_addr=0x40, size=8, data=0xDEADBEEF, idx=1
         )
-        tick(h, 1)  # refill staged + same-cycle store merged (P4, §5.5)
+        tick(h, 1)  # refill staged + store absorbed; overlay = freshest
         expect = _merged(data, 0x40, 8, 0xDEADBEEF)
         assert h.dut.peek_line(0x40) == expect
         tick(h, 1)
         assert h.dut.peek_line(0x40) == expect  # commit keeps the content
 
-    def test_peek_update_on_hit_incl_staged_merge(self):
+    def test_peek_absorb_writes_no_array_until_drain(self):
+        # §1.16 freshest view (§3.9 (f)): the store bytes overlay the
+        # array line at peek time, but absorb writes no array byte (I5) —
+        # the array merge lands only with the Sbuffer drain commit.
         h = make_harness()
         base = line_from_bytes([0x44] * 64)
         fill_line(h.dut, 0x40, base, way=0)
         h.src_store.pending = make_store_req(
             phys_addr=0x48, size=4, data=0xAABBCCDD, idx=2
         )
-        tick(h, 1)  # store hit: merge staged, arrays not yet written
+        tick(h, 1)  # store absorbed (staged); arrays untouched (I5)
         expect = _merged(base, 0x48, 4, 0xAABBCCDD)
-        assert h.dut.peek_line(0x40) == expect  # post update-on-hit view
+        assert h.dut.peek_line(0x40) == expect  # freshest view (§1.16)
         idx = h.dut._extract_index(0x40)
-        assert h.dut.state_data[idx][0] == base  # commit is still pending
-        tick(h, 1)  # commit
+        assert h.dut.state_data[idx][0] == base  # no array write at absorb
+        tick(h, 1)  # drain write + local merge commit (§3.9 (b))
         assert h.dut.peek_line(0x40) == expect
 
     def test_peek_is_read_only(self):
@@ -320,11 +328,11 @@ class TestL1DPeek:
         h.src_store.pending = make_store_req(
             phys_addr=X, size=8, data=0x1122334455667788, idx=1
         )
-        tick(h, 1)  # L1D accepts + merges (update-on-hit); req in flight
+        tick(h, 1)  # L1D accepts + absorbs (Sbuffer); drain not yet done
         # In-flight write-through window: L1D is fresher than PL2.
         assert h.l1d.peek_line(X) == expect
         assert h.pl2.peek_line(X) == base
-        tick(h, 2)  # registered channel delivers; PL2 merges
+        tick(h, 2)  # drain write rides the registered channel; PL2 merges
         # At rest they agree.
         assert h.l1d.peek_line(X) == expect
         assert h.pl2.peek_line(X) == expect

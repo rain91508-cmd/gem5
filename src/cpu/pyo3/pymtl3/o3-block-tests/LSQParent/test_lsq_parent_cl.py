@@ -1180,6 +1180,81 @@ class TestTwoStageStoreWriteback:
         assert req.phys_addr == 0x2000
         assert req.data == 0xDEAD
 
+    def test_i11_drain_gate_tripwire_no_beat_before_retire_mark(self):
+        """I11 void-condition tripwire (acceptance-round ruling Q2b;
+        L1D §0.2 I11's `canWB`/retire-mark consult, PSQ §3.4/§3.5 —
+        "drain consults the retire mark, never commit"): the store drain
+        NEVER issues a beat for an entry whose retire gate is not yet
+        set.  The gated entry's beat is pending (translated + data) and
+        provably does NOT issue before the gate, then does after.
+        `beats-issued-with-unset-gate == 0` is checked per beat: if the
+        gate consult were removed from the drain engine, the pending
+        beat would fire early and this tripwire fails."""
+        dut = make_lsq_parent()
+        beats = []
+        gate_violations = []
+
+        def _capture(req):
+            e = dut.sq_store.state_sq[0]
+            if not (e["canWB"] or e.get("sc_released", False)):
+                gate_violations.append(req)  # beat with unset gate!
+            beats.append(req)
+
+        dut.dcache_store_pa_req.method = _capture
+        self._setup_store(dut, seqnum=1, vaddr=0x2000, data=0xDEAD)
+        dut.sq_store.state_sq[0]["store_data"] = 0xDEAD
+        # Pre-gate: the beat is pending (entry ready) but the retire mark
+        # is NOT set — the drain must stay silent.
+        assert dut.sq_store.state_sq[0]["canWB"] is False
+        for _ in range(6):
+            dut.sim_tick()
+        assert beats == [], "no beat may issue before the retire gate (I11)"
+        assert gate_violations == [], "beats-issued-with-unset-gate == 0"
+        # Stage 1: commit_stores sets canWB -> the pending beat issues.
+        dut.commit_stores(tid=0, youngest_seqnum=1)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.sq_store.state_sq[0]["canWB"] is True
+        assert len(beats) == 1, "the pending beat issues once the gate is set"
+        assert gate_violations == [], "beats-issued-with-unset-gate == 0"
+
+        # Phase 2 (tripwire teeth for the ENTRY-LEVEL consult): the gated
+        # entry sits at the writeback cursor while the scan is ACTIVE —
+        # a younger sibling already carries the mark (white-box fixture
+        # precondition, the post-squash shape the engine's own skip rule
+        # names: storesToWB > 0 while WBIt lands on a canWB=False entry;
+        # storesToWB is recomputed from eligibility each @update_ff).
+        # If the eligibility consult (canWB / sc_released) were removed
+        # from up_once_writeback_stores, the scan would fire the gated
+        # entry's beat with its gate unset and viol2 would catch it.
+        dut2 = make_lsq_parent()
+        beats2 = []
+        viol2 = []
+
+        def _capture2(req):
+            e = dut2.sq_store.state_sq[req.idx]
+            if not (e["canWB"] or e.get("sc_released", False)):
+                viol2.append(req)  # beat with unset gate!
+            beats2.append(req)
+
+        dut2.dcache_store_pa_req.method = _capture2
+        self._setup_store(dut2, seqnum=1, vaddr=0x2000, data=0xDEAD)
+        dut2.sq_store.state_sq[0]["store_data"] = 0xDEAD
+        assert dut2.sq_store.state_sq[0]["canWB"] is False
+        # Younger sibling already marked (eligibility -> scan active).
+        sib = dut2.sq_store.state_sq[1]
+        sib["valid"] = True
+        sib["size"] = 4
+        sib["canWB"] = True
+        sib["completed"] = False
+        sib["issued"] = False
+        for _ in range(6):
+            dut2.sim_tick()
+        assert viol2 == [], "beats-issued-with-unset-gate == 0"
+        assert all(req.idx != 0 for req in beats2), (
+            "an active scan must not beat a gated entry (I11 consult)"
+        )
+
 
 class TestVaddrPropagation:
     """G1: Parent must pass vaddr to LQ/SQ insert (ADR 0021 C3 prerequisite).
