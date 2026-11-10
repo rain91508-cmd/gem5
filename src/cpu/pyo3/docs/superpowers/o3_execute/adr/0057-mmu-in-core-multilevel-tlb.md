@@ -1,11 +1,13 @@
 # ADR 0057: In-Core Multilevel TLB/MMU — One MMU, Shared L2 TLB, Shared Walker Pool
 
-> **Status:** Proposed
+> **Status:** Accepted (2026-11-10)
 > **Date:** 2026-11-05
 > **Related:** [ADR 0039](0039-mmu-interface-outside-core.md) (superseded for walker/TLB placement — see §1), [ADR 0043](0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md) §20 G-6/G-11/G-16/G-29 (D-side interface consumers, unchanged), C-C09 (two-stage walk, 2026-10-24), [MMU_Block_Spec.md](../../../block_spec_cl/MMU_Block_Spec.md) (normative home — created by this landing, uncommitted), Arm Cortex-X/A TLB research `~/workspace/research_notes/arm-cortex-x-a-tlb-mmu-20261102-1702/report.md` (rationale only, not normative)
 > **Baseline:** repo `~/workspace/gem5`, branch `pycpu`, HEAD `6dbcb1366a` (2026-11-05). All tree claims below were verified against that baseline. No code has been changed under this ADR; no spec file other than the new MMU spec has been edited under it.
 
-## Status: Proposed — not accepted
+## Status: Accepted — 2026-11-10
+
+Accepted by the architect on 2026-11-10. The design in §2 (Decisions 1–18, ruled Q1–Q18) together with the amendment chain recorded in §4 (Q20(a)–Q31(b)) is landed and gold-verified: MMU_Test_Plan increments 0–9 executed TDD, Spike gold traces zero-mismatch across the full walk surface (single-stage, nested two-stage, guest faults, Svadu), the frozen W0 ports contract green, and the cachehier TB serving both sides through the in-core MMU (Q28(a)). The follow-up-work disposition in §5 stands as the record of what this ADR superseded and what remains routed. Original acceptance conditions follow.
 
 All eighteen design decisions in §2 are ruled by the architect (TLB/MMU Q1–Q18, 2026-11-02 – 2026-11-04, recorded in `~/MEMORY.md`). This ADR records them. It does not by itself authorize any spec edit beyond the new MMU spec it accompanies, and it does not authorize any code change: the TB walker retirement, the DTLBProbe re-homing, and the ITLB extension are follow-up work listed in §5.
 
