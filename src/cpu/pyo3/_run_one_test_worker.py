@@ -39,13 +39,18 @@ ISA_DIR = os.path.join(_HERE, "riscv-tests", "isa")
 
 # PYO3_TB=cachehier selects the cache-hierarchy testbench (plan-set
 # 2026-10-31 section 5.3); unset/anything else keeps the bare-metal TB.
-_TB_NAME = os.environ.get("PYO3_TB", "")
-if _TB_NAME == "cachehier":
+_TB_ENV = os.environ.get("PYO3_TB", "")
+if _TB_ENV == "cachehier":
+    _TB_NAME = "cachehier"
     from o3_testbench.o3_core_cachehier_tb_cl import (  # noqa: E402
         O3CoreCachehierTbCL as _TbCL,
         read_elf_entry,
     )
 else:
+    # The RESULT line must name the TB actually used: an unrecognised PYO3_TB
+    # silently runs the bare-metal TB, so it is labelled `tb=default` rather
+    # than echoed back as if it had been honoured.
+    _TB_NAME = "default" if _TB_ENV else ""
     from o3_testbench.o3_core_bare_metal_tb_cl import (  # noqa: E402
         O3CoreBareMetalTbCL as _TbCL,
         read_elf_entry,

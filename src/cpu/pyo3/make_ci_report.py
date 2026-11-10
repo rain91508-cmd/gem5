@@ -39,7 +39,7 @@ LINE = re.compile(
     r"(?P<rest>.*)$"
 )
 HEADER = re.compile(
-    r"^#\s*(?P<key>suite|shard|tests|base_seed|gem5_sha|gem5_ref)\s*=\s*(?P<val>.*?)\s*$"
+    r"^#\s*(?P<key>suite|shard|tests|base_seed|gem5_sha|gem5_ref|tb)\s*=\s*(?P<val>.*?)\s*$"
 )
 STATUSES = ("PASS", "FAIL", "TIMEOUT", "TIMEOUT-ERR", "ERROR", "MISSING")
 
@@ -68,7 +68,7 @@ def perf_to_map(text):
 
 def parse_file(path):
     """Return (metadata, [row dict]) for one runner result file."""
-    meta = {"suite": os.path.basename(path), "shard": "none"}
+    meta = {"suite": os.path.basename(path), "shard": "none", "tb": "default"}
     rows = []
     with open(path, errors="replace") as fh:
         for raw in fh:
@@ -82,16 +82,23 @@ def parse_file(path):
                 continue
             rest = m.group("rest")
             perf = perf_to_map(rest)
-            # Drop the trailing `perf=`/`perm=` tokens so they never leak into
-            # detail. \bperm= (not bare perm=) so the model's `itlb_resp_perm=`
-            # signal token is not stripped/matched.
-            rest_clean = re.sub(r"\s*\b(?:perf|perm)=\S+", "", rest)
+            # The TB a row ran on: its own trailing `tb=` token (runner rows
+            # and raw worker RESULTs carry one for the non-default TB), else
+            # the file's `# tb=` header. An unlabelled row IS a default-TB
+            # row, so a cachehier sweep never mixes silently into the
+            # default-TB baseline.
+            tb = grab(r"\btb=(\S+)", rest) or meta["tb"]
+            # Drop the trailing `perf=`/`perm=`/`tb=` tokens so they never
+            # leak into detail. \bperm= (not bare perm=) so the model's
+            # `itlb_resp_perm=` signal token is not stripped/matched.
+            rest_clean = re.sub(r"\s*\b(?:perf|perm|tb)=\S+", "", rest)
             rows.append(
                 {
                     "test": m.group("name"),
                     "status": m.group("status"),
                     "suite": meta["suite"],
                     "shard": meta["shard"],
+                    "tb": tb,
                     "wall_s": grab(r"\((\d+)s\)", rest),
                     "cycles": grab(r"cyc=(\d+)", rest)
                     or grab(r"cycles=(\d+)", rest),
@@ -131,7 +138,7 @@ def parse_junit(path):
         if stem.endswith(suffix):
             stem = stem[: -len(suffix)]
             break
-    meta = {"suite": stem, "shard": "none"}
+    meta = {"suite": stem, "shard": "none", "tb": "default"}
     rows = []
     tree = ET.parse(path)
     for case in tree.iter("testcase"):
@@ -159,6 +166,7 @@ def parse_junit(path):
                 "status": status,
                 "suite": meta["suite"],
                 "shard": meta["shard"],
+                "tb": meta["tb"],
                 "wall_s": wall,
                 "cycles": "",
                 "exit": "",
@@ -208,21 +216,28 @@ def build_markdown(rows, meta, appendix=True):
             ["Commit", meta["commit"]],
             ["Triggered by", meta["actor"]],
             ["Base seed", meta["base_seed"]],
+            [
+                "Testbench",
+                ", ".join(sorted({r["tb"] for r in rows})) or "default",
+            ],
             ["Generated", meta["generated"]],
         ],
     )
     L += ["", "## Suites", ""]
 
+    # Group by (suite, shard, tb): a cachehier sweep must never share a row
+    # with a default-TB baseline.
     suites = {}
     for r in rows:
-        suites.setdefault((r["suite"], r["shard"]), []).append(r)
+        suites.setdefault((r["suite"], r["shard"], r["tb"]), []).append(r)
     body = []
-    for (suite, shard), rs in sorted(suites.items()):
+    for (suite, shard, tb), rs in sorted(suites.items()):
         c = counts(rs)
         body.append(
             [
                 suite,
                 shard,
+                tb,
                 c["PASS"],
                 c["FAIL"],
                 f"{c['TIMEOUT']}+{c['TIMEOUT-ERR']}",
@@ -235,6 +250,7 @@ def build_markdown(rows, meta, appendix=True):
     body.append(
         [
             "**all**",
+            "",
             "",
             total["PASS"],
             total["FAIL"],
@@ -249,6 +265,7 @@ def build_markdown(rows, meta, appendix=True):
         [
             "Suite",
             "Shard",
+            "TB",
             "PASS",
             "FAIL",
             "TIMEOUT",
@@ -269,6 +286,7 @@ def build_markdown(rows, meta, appendix=True):
             [
                 "Test",
                 "Suite",
+                "TB",
                 "Status",
                 "exit",
                 "cycles",
@@ -280,6 +298,7 @@ def build_markdown(rows, meta, appendix=True):
                 [
                     f"`{r['test']}`",
                     r["suite"],
+                    r["tb"],
                     r["status"],
                     r["exit"] or "-",
                     r["cycles"] or "-",
@@ -291,7 +310,9 @@ def build_markdown(rows, meta, appendix=True):
                         else (r["detail"] or "-")
                     ),
                 ]
-                for r in sorted(bad, key=lambda r: (r["suite"], r["test"]))
+                for r in sorted(
+                    bad, key=lambda r: (r["suite"], r["test"], r["tb"])
+                )
             ],
         )
 
@@ -304,17 +325,18 @@ def build_markdown(rows, meta, appendix=True):
             f"<summary>Full per-test table</summary>",
             "",
             *md_table(
-                ["Test", "Suite", "Status", "cycles", "wall"],
+                ["Test", "Suite", "TB", "Status", "cycles", "wall"],
                 [
                     [
                         r["test"],
                         r["suite"],
+                        r["tb"],
                         r["status"],
                         r["cycles"] or "-",
                         r["wall_s"] or "-",
                     ]
                     for r in sorted(
-                        rows, key=lambda r: (r["suite"], r["test"])
+                        rows, key=lambda r: (r["suite"], r["test"], r["tb"])
                     )
                 ],
             ),
@@ -333,6 +355,8 @@ def build_markdown(rows, meta, appendix=True):
 
 
 def build_tsv(rows):
+    # `tb` is appended at the END so the positional columns (the CI gate reads
+    # column 2 = status) keep their pre-change indices.
     cols = [
         "test",
         "status",
@@ -343,6 +367,7 @@ def build_tsv(rows):
         "wall_s",
         "perm",
         "detail",
+        "tb",
     ]
     return (
         "\n".join(
@@ -378,19 +403,22 @@ def perf_rows(rows):
 def build_perf_tsv(rows):
     """Write a dedicated perf TSV: one counter per column, only O3-core rows.
 
-    The main result TSV keeps its fixed 8 columns; this is a separate,
+    The main result TSV keeps its fixed columns; this is a separate,
     registry-driven table (new counters appear as new columns automatically).
     """
     names = perf_names(rows)
-    base = ["test", "suite", "shard", "cycles"]
+    base = ["test", "suite", "shard", "tb", "cycles"]
     cols = base + names
     body = []
-    for r in sorted(perf_rows(rows), key=lambda r: (r["suite"], r["test"])):
+    for r in sorted(
+        perf_rows(rows), key=lambda r: (r["suite"], r["test"], r["tb"])
+    ):
         p = r["perf"] or {}
         cells = [
             r["test"],
             r["suite"],
             r["shard"],
+            r["tb"],
             r["cycles"] or "",
         ] + [(str(p[k]) if k in p else "") for k in names]
         body.append("\t".join(c.replace("\t", " ") for c in cells))
@@ -406,7 +434,7 @@ def build_markdown_perf(rows):
     pr = perf_rows(rows)
     if not names or not pr:
         return ""
-    header = ["Test", "Suite", "Shard", "cycles"] + list(names)
+    header = ["Test", "Suite", "Shard", "TB", "cycles"] + list(names)
     L = ["", "## Performance counters", ""]
     L += md_table(
         header,
@@ -415,6 +443,7 @@ def build_markdown_perf(rows):
                 f"`{r['test']}`",
                 r["suite"],
                 r["shard"],
+                r["tb"],
                 r["cycles"] or "-",
             ]
             + [
@@ -425,7 +454,9 @@ def build_markdown_perf(rows):
                 )
                 for k in names
             ]
-            for r in sorted(pr, key=lambda r: (r["suite"], r["test"]))
+            for r in sorted(
+                pr, key=lambda r: (r["suite"], r["test"], r["tb"])
+            )
         ],
     )
     L += [""]
