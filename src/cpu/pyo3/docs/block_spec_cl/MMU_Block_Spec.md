@@ -59,7 +59,7 @@
 
 | Signal | Description |
 |--------|-------------|
-| `mmu_pl2_resp` | `(id, data, fault)` — the 8-byte PTE (or the fault, if the PTE read itself faults: access fault on a PMA/PMP-violating PTE address). Matched to the walker slot by `id`. The response latency is the PL2 hit contract (`L2_HIT_LAT = 10` at defaults, PL2 §4.2) when the line is in PL2, longer on a PL2 miss; the walker does not assume a fixed latency. |
+| `mmu_pl2_resp` | `(id, data, fault)` — the 8-byte PTE (or the fault, if the PTE read itself faults: access fault on a PMA/PMP-violating PTE address). Matched to the walker slot by `id`. The response latency is the PL2 hit contract (`L2_HIT_LAT = 10` at defaults, PL2 §4.2) when the line is in PL2, longer on a PL2 miss; the walker does not assume a fixed latency. **Any latency including a same-cycle response is legal (ruled Q29(a), 2026-11-10):** an unclaimed response is **held** until the issuing walker can claim it — a response is never dropped, and the latency contract does not license the walker to require a minimum latency. |
 
 ### 1.7 MMU → PL2: A/D Update Write (CallerIfcCL)
 
