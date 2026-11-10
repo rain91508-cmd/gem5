@@ -96,6 +96,16 @@ spike-install/bin/spike \
 ```
 
 - `--isa=rv64gc` — RV64 with G/C extensions (what `rv64ui-p-*` targets).
+  ISA-string selection per test family:
+  - `rv64gc` — the `*-p-*` / `*-v-*` riscv-tests families (bare and Sv39).
+  - `rv64gch` — the `hypervisor-p-*` two-stage tests (H extension).
+  - `rv64gch_svadu` — the `hypervisor-svadu-*` tests. The `_svadu` suffix is
+    REQUIRED: Spike gates the `menvcfg`/`henvcfg` ADUE bits on the Svadu
+    extension (`riscv/csr_init.cc`, `EXT_SVADU`), and without it the A/D
+    hardware-update path is dead — the gold then silently diverges from the
+    test's expectation (early guest fault, `mtinst` 0x3000 instead of the
+    store pseudoinstruction 0x3020). Generate the svadu gold with
+    `--isa=rv64gch_svadu`.
 - `-l --log-commits` — emit a commit log (one line per retired instruction).
 - `--log=<file>` — write the trace to the file instead of stdout.
 - `riscv-tests/isa/rv64ui-p-add` — the bare-metal ELF (note: no `.elf`

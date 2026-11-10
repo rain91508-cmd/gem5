@@ -117,13 +117,43 @@ def main():
     cl = parse_cl(args.cl)
     print(f"Spike instructions: {len(sp)}")
     print(f"CL instructions:   {len(cl)}")
-    n = min(len(sp), len(cl))
-    for i in range(n):
-        sp_pc, sp_wb = sp[i]
-        cl_pc, cl_wb = cl[i]
+
+    def _same(a, b):
+        """Same PC and same writeback set (order-insensitive)."""
+        return a[0] == b[0] and dict(a[1]) == dict(b[1])
+
+    def _realigns(sp_at, cl_at):
+        """The shifted streams agree now and one entry on (2-entry check)
+        — accept a one-entry shift ONLY then, never past a real divergence."""
+        if not _same(sp[sp_at], cl[cl_at]):
+            return False
+        if sp_at + 1 >= len(sp) or cl_at + 1 >= len(cl):
+            return True
+        return _same(sp[sp_at + 1], cl[cl_at + 1])
+
+    trap_skips = []
+    si = ci = 0
+    while si < len(sp) and ci < len(cl):
+        if not _same(sp[si], cl[ci]):
+            # Known commit_log artifact: a trap-taking instruction RETIRES
+            # in the CL ROB log but is absent from Spike's commit log (Spike
+            # logs the trap, not the instruction), so the streams shift by
+            # one entry per trap.  Align the shift ONLY when the streams
+            # realign immediately — anything else is a real divergence and
+            # is reported below.  Skipped entries are printed at the end.
+            if ci + 1 < len(cl) and _realigns(si, ci + 1):
+                trap_skips.append(cl[ci])
+                ci += 1
+                continue
+            if si + 1 < len(sp) and _realigns(si + 1, ci):
+                trap_skips.append(sp[si])
+                si += 1
+                continue
+        sp_pc, sp_wb = sp[si]
+        cl_pc, cl_wb = cl[ci]
         if sp_pc != cl_pc:
-            prev_sp = sp[i - 1][0] if i > 0 else None
-            print(f"\n*** DIVERGENCE at instruction #{i+1}: PC mismatch ***")
+            prev_sp = sp[si - 1][0] if si > 0 else None
+            print(f"\n*** DIVERGENCE at instruction #{si+1}: PC mismatch ***")
             print(
                 f"  prev PC = 0x{prev_sp:08x}"
                 if prev_sp is not None
@@ -132,12 +162,12 @@ def main():
             print(f"  Spike PC = 0x{sp_pc:08x}  wb={sp_wb}")
             print(f"  CL    PC = 0x{cl_pc:08x}  wb={cl_wb}")
             print("  --- context (Spike) ---")
-            for j in range(max(0, i - 3), min(len(sp), i + 3)):
-                mark = " >>" if j == i else ""
+            for j in range(max(0, si - 3), min(len(sp), si + 3)):
+                mark = " >>" if j == si else ""
                 print(f"    [{j+1}] 0x{sp[j][0]:08x} wb={sp[j][1]}{mark}")
             print("  --- context (CL) ---")
-            for j in range(max(0, i - 3), min(len(cl), i + 3)):
-                mark = " >>" if j == i else ""
+            for j in range(max(0, ci - 3), min(len(cl), ci + 3)):
+                mark = " >>" if j == ci else ""
                 print(f"    [{j+1}] 0x{cl[j][0]:08x} wb={cl[j][1]}{mark}")
             return
         # same PC: compare writebacks
@@ -152,7 +182,7 @@ def main():
                 diffs.append((r, sv, cv))
         if diffs:
             print(
-                f"\n*** DIVERGENCE at instruction #{i+1}: "
+                f"\n*** DIVERGENCE at instruction #{si+1}: "
                 f"PC=0x{sp_pc:08x} reg value mismatch ***"
             )
             for r, sv, cv in diffs:
@@ -160,19 +190,30 @@ def main():
                 cs = f"0x{cv:x}" if cv is not None else "MISSING"
                 print(f"  x{r}: spike={ss}  cl={cs}")
             print("  --- context (Spike wb) ---")
-            for j in range(max(0, i - 3), min(len(sp), i + 3)):
-                mark = " >>" if j == i else ""
+            for j in range(max(0, si - 3), min(len(sp), si + 3)):
+                mark = " >>" if j == si else ""
                 print(f"    [{j+1}] 0x{sp[j][0]:08x} wb={sp[j][1]}{mark}")
             print("  --- context (CL wb) ---")
-            for j in range(max(0, i - 3), min(len(cl), i + 3)):
-                mark = " >>" if j == i else ""
+            for j in range(max(0, ci - 3), min(len(cl), ci + 3)):
+                mark = " >>" if j == ci else ""
                 print(f"    [{j+1}] 0x{cl[j][0]:08x} wb={cl[j][1]}{mark}")
             return
+        si += 1
+        ci += 1
 
     print(
-        f"\nNo divergence in first {n} instructions. "
-        f"(lengths: spike={len(sp)} cl={len(cl)})"
+        f"\nNo divergence in first {min(si, ci)} instructions. "
+        f"(lengths: spike={len(sp)} cl={len(cl)}; compared {si}/{ci} "
+        f"after artifact alignment)"
     )
+    if trap_skips:
+        print(
+            f"trap-retire artifact: {len(trap_skips)} entr"
+            f"{'y' if len(trap_skips) == 1 else 'ies'} aligned away "
+            f"(commit_log logs trap-taking retirements Spike omits):"
+        )
+        for pc, wb in trap_skips:
+            print(f"  [artifact] 0x{pc:08x} wb={wb}")
 
 
 if __name__ == "__main__":

@@ -1389,6 +1389,18 @@ class MMUCL(Component):
                 s._next_walkers = list(s._state_walkers)
             s._next_walkers[idx] = nxt
 
+        def _claim_walk(widx):
+            """Q29(a) claim view of a walker slot: the STAGED slot when one
+            exists (up_walk stages the whole pool each tick, and this block
+            stages its own updates before later arms consult it), else the
+            committed state.  A same-cycle PL2 response is claimable from
+            the staged ``wait_resp``/``wait_ad`` the issue set THIS tick —
+            those bits commit only at the clock edge, so consulting the
+            committed state alone would refuse a legal same-cycle claim."""
+            if s._next_walkers is not None:
+                return s._next_walkers[widx]
+            return s._state_walkers[widx]
+
         # ==================================================================
         # Layer 2: request processing (§3.1 lookup / §3.2 identity)
         # ==================================================================
@@ -2294,17 +2306,24 @@ class MMUCL(Component):
 
         @update_once
         def up_pl2_collect():
-            pool = s._state_walkers
             # Per-walker completion lists are staged here (up_walk cleared
             # them earlier this cycle; this block appends).  Drain the WHOLE
             # response FIFOs: with the pool, several walkers complete per
             # cycle and a single-response pass would strand the others.
+            # Q29(a): delivery is stage-aware and pop-only-when-deliverable
+            # — an unclaimed response is HELD in its FIFO (never dropped)
+            # until the issuing walker can claim it; the claim consults the
+            # staged walker state (_claim_walk) because a same-cycle serve
+            # lands in the tick the issue staged wait_resp/wait_ad, which
+            # commits only at the clock edge.
+            held_ad = []
+            held = []
 
             # ---- A/D compare-and-set completions (§3.7 steps 2-4) ----
             while s._pending_ad_resps:
                 ad_resp = s._pending_ad_resps.pop(0)
                 widx = ad_resp.id & (s._cfg_num_walkers - 1)
-                st = pool[widx]
+                st = _claim_walk(widx)
                 if st.active and st.wait_ad:
                     nxt = _copy_walk(st)
                     if ad_resp.fault:
@@ -2380,12 +2399,15 @@ class MMUCL(Component):
                             nxt.ad_reread = True
                             nxt.ad_reread_g = nxt.ad_target == "g"
                     _stage_walker(widx, nxt)
+                else:
+                    held_ad.append(ad_resp)  # Q29(a) held until claimable
+            s._pending_ad_resps[:] = held_ad
 
             # ---- PTE read responses (§3.5 steps 3-4), id = walker slot ----
             while s._pending_pl2_resps:
                 resp = s._pending_pl2_resps.pop(0)
                 widx = resp.id & (s._cfg_num_walkers - 1)
-                st = pool[widx]
+                st = _claim_walk(widx)
                 if st.active and st.wait_resp:
                     nxt = _copy_walk(st)
                     if resp.fault != 0:
@@ -2625,6 +2647,9 @@ class MMUCL(Component):
                         continue
                     # Required bits already set → straight to fill.
                     _finish_walk_into(widx, nxt)
+                else:
+                    held.append(resp)  # Q29(a) held until claimable
+            s._pending_pl2_resps[:] = held
 
         def _copy_walk(st):
             return _make_walk_state(
