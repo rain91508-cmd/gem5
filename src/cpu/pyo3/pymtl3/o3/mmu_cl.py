@@ -101,6 +101,13 @@ _WALK_TABLE = 0
 _WALK_LEAF = 1
 _WALK_FAULT = 2
 
+# §3.8 step 1 fixed pseudoinstructions (ruled Q30(a), 2026-11-10) for the
+# two implicit VS-page-table accesses, derived from the implicit-access
+# DIRECTION alone (never the request cmd): the implicit PTE fetch is a
+# load (0x3000), the Svadu A/D write-back is a store (0x3020).
+_TINST_VS_PTE_FETCH = 0x3000
+_TINST_AD_WRITEBACK = 0x3020
+
 # Page-size encodings carried in L1 entries (§2.1 ``size`` field)
 _PAGE_4K = 0
 _PAGE_2M = 1
@@ -368,6 +375,12 @@ class _WalkState:
     leaf_need_ad: bool = False  # VS leaf's A/D shortfall (two-stage deferred)
     vs_hpa: int = 0  # G-translated host address of the current VS PTE read
     vs_hpa_ready: bool = False  # issue the VS PTE read at vs_hpa
+    # Q30(a): the CURRENT VS PTE read's own G-stage context — its GPA and
+    # the G leaf's permissions that translated it (the implicit access's
+    # stage-2 view: the AD write-back is a store to this GPA, the PTE
+    # fetch a load from it).
+    vs_pte_gpa: int = 0  # GPA of the current/last VS PTE read (AD target)
+    vs_pte_g_perm: int = 0  # G leaf perm that translated vs_pte_gpa
     resp_kind: str = "s"  # in-flight read: "s"/"vs"/"g"/"ad_vs"/"ad_g"
     ad_targets: tuple = ()  # pending A/D CAS targets ("vs"/"g")
     ad_target: str = ""  # the CAS currently in flight
@@ -518,12 +531,13 @@ class MMUCL(Component):
             )
 
         # cl_check: const_func
-        def _make_fault_info(valid=False, code=0, addr=0, addr2=0):
+        def _make_fault_info(valid=False, code=0, addr=0, addr2=0, inst=0):
             return FaultInfo(
                 fault_valid=valid,
                 fault_code=code,
                 fault_addr=addr,
                 fault_addr2=addr2,
+                fault_inst=inst,
             )
 
         # cl_check: const_func
@@ -556,6 +570,8 @@ class MMUCL(Component):
             itlb_resp_perm=0,
             itlb_resp_fault=ITLB_FAULT_NONE,
             itlb_resp_fault_addr=0,
+            itlb_resp_fault_addr2=0,
+            itlb_resp_fault_inst=0,
         ):
             return ITLBResp(
                 itlb_resp_valid=itlb_resp_valid,
@@ -564,6 +580,8 @@ class MMUCL(Component):
                 itlb_resp_perm=itlb_resp_perm,
                 itlb_resp_fault=itlb_resp_fault,
                 itlb_resp_fault_addr=itlb_resp_fault_addr,
+                itlb_resp_fault_addr2=itlb_resp_fault_addr2,
+                itlb_resp_fault_inst=itlb_resp_fault_inst,
             )
 
         def _ring_next(idx, size):
@@ -1258,10 +1276,10 @@ class MMUCL(Component):
                 tag=req.tag, paddr=req.vaddr, epoch=req.epoch, tlb_hint=req.tlb_hint
             )
 
-        def _d_fault(req, code, addr2=0):
+        def _d_fault(req, code, addr2=0, inst=0):
             return _make_translate_result(
                 tag=req.tag,
-                fault=_make_fault_info(True, code, req.vaddr, addr2),
+                fault=_make_fault_info(True, code, req.vaddr, addr2, inst),
                 epoch=req.epoch,
                 tlb_hint=req.tlb_hint,
             )
@@ -1286,7 +1304,7 @@ class MMUCL(Component):
                 itlb_resp_fault_addr=0,
             )
 
-        def _i_fault(req, code=ITLB_FAULT_INSTR_PAGE_FAULT):
+        def _i_fault(req, code=ITLB_FAULT_INSTR_PAGE_FAULT, addr2=0, inst=0):
             return _make_itlb_resp(
                 itlb_resp_valid=True,
                 itlb_resp_txn_id=req.itlb_req_txn_id,
@@ -1294,6 +1312,8 @@ class MMUCL(Component):
                 itlb_resp_perm=0,
                 itlb_resp_fault=code,
                 itlb_resp_fault_addr=req.itlb_req_vaddr,
+                itlb_resp_fault_addr2=addr2,
+                itlb_resp_fault_inst=inst,
             )
 
         def _i_hit_resp(req, e):
@@ -1748,8 +1768,26 @@ class MMUCL(Component):
                                 _start_leaf_g(wi, nxt)
                                 pool[wi] = nxt
                                 continue
+                            # Q30(a): remember THIS VS PTE read's own GPA —
+                            # its fetch is an implicit G-stage load and its
+                            # A/D write-back an implicit G-stage store.
+                            nxt.vs_pte_gpa = pte_paddr
                             gsi, gway = _g_l2_lookup(pte_paddr, vmid)
                             if gway >= 0:
+                                row_perm = s._state_l2_perm[gsi][gway]
+                                if not (row_perm & ITLB_PERM_R):
+                                    # Q30(a): the implicit PTE fetch is a
+                                    # LOAD at the G stage; a G leaf with no
+                                    # R denies it -> walk fault with
+                                    # fault_inst = 0x3000 (§3.8 step 1).
+                                    _finish_walk_fault_into(
+                                        wi, nxt,
+                                        addr2=pte_paddr >> 2,
+                                        inst=_TINST_VS_PTE_FETCH,
+                                    )
+                                    pool[wi] = nxt
+                                    continue
+                                nxt.vs_pte_g_perm = row_perm
                                 nxt.vs_hpa = _g_row_hpa(gsi, gway, pte_paddr)
                                 nxt.vs_hpa_ready = True
                                 nxt.timer = 0
@@ -2105,7 +2143,9 @@ class MMUCL(Component):
             nxt.ad_reread = False
             _stage_walker(widx, nxt)
 
-        def _finish_walk_fault_into(widx, nxt, mem_fault=False, addr2=0):
+        def _finish_walk_fault_into(
+            widx, nxt, mem_fault=False, addr2=0, inst=0
+        ):
             """§3.8 for walker slot widx: fault as a response under the
             waiter's own key — the walker's own request AND every coalesced
             waiter (§3.6 step 4: no waiter left unanswered).  No fill
@@ -2119,8 +2159,13 @@ class MMUCL(Component):
                 the wire's fault value;
               - page faults: 12/13/15 single-stage, 0x14/0x15/0x17 the
                 two-stage guest family.
-            ``addr2`` (D-side only) is the faulting-PTE GPA >> 2 on a
-            G-stage fail, 0 on a VS-stage fail (§3.8 step 1)."""
+            ``addr2`` (D-side and I-side) is the faulting-PTE GPA >> 2 on a
+            G-stage fail, 0 on a VS-stage fail (§3.8 step 1).
+            ``inst`` (ruled Q30(a), 2026-11-10) is the §3.8 step 1
+            pseudoinstruction of the IMPLICIT access whose G-stage
+            translation failed: 0x3000 (implicit VS-PTE fetch), 0x3020
+            (Svadu A/D write-back), 0 otherwise (VS-stage fail, final-access
+            G fail, single-stage)."""
 
             def _resp_code(req, is_i):
                 if mem_fault:
@@ -2131,18 +2176,20 @@ class MMUCL(Component):
 
             if nxt.req is not None:
                 s._next_d_resp_walk.append(
-                    _d_fault(nxt.req, _resp_code(nxt.req, False), addr2)
+                    _d_fault(nxt.req, _resp_code(nxt.req, False), addr2, inst)
                 )
             else:
-                s._next_i_resp_walk.append(_i_fault(nxt.ireq, _resp_code(None, True)))
+                s._next_i_resp_walk.append(
+                    _i_fault(nxt.ireq, _resp_code(None, True), addr2, inst)
+                )
             for att in nxt.waiters:
                 if att.is_i:
                     s._next_i_resp_walk.append(
-                        _i_fault(att.ireq, _resp_code(None, True))
+                        _i_fault(att.ireq, _resp_code(None, True), addr2, inst)
                     )
                 else:
                     s._next_d_resp_walk.append(
-                        _d_fault(att.dreq, _resp_code(att.dreq, False), addr2)
+                        _d_fault(att.dreq, _resp_code(att.dreq, False), addr2, inst)
                     )
             nxt.active = False
             nxt.wait_resp = False
@@ -2284,6 +2331,23 @@ class MMUCL(Component):
             leaf-only atomic CAS through PL2 as a STORE-class write."""
             tgt = nxt.ad_targets[0]
             if tgt == "vs":
+                if nxt.two_stage and not (
+                    nxt.hgatp_bare or (nxt.vs_pte_g_perm & ITLB_PERM_W)
+                ):
+                    # §3.7 step 2 (ruled Q30(a), 2026-11-10): on a two-stage
+                    # walk the A/D write-back is an implicit STORE to the VS
+                    # page table and is permission-checked as one — G-stage
+                    # WRITE permission for the VS-page-table GPA the PTE
+                    # fetch was translated through.  Denial = walk fault
+                    # (no fill, §3.8 step 2) with the guest code of the
+                    # original access, fault_addr2 = the AD-target VS-PTE
+                    # GPA >> 2, fault_inst = 0x3020.
+                    _finish_walk_fault_into(
+                        widx, nxt,
+                        addr2=nxt.vs_pte_gpa >> 2,
+                        inst=_TINST_AD_WRITEBACK,
+                    )
+                    return
                 pte_paddr, pte = nxt.leaf_pte_paddr, nxt.leaf_pte
             else:
                 pte_paddr, pte = nxt.g_pte_paddr, nxt.g_leaf_pte
@@ -2430,9 +2494,19 @@ class MMUCL(Component):
                         if kind == _WALK_FAULT:
                             # G-stage fail (§3.8 step 1): fault_addr2 is the
                             # faulting-PTE GPA >> 2; the faulting G pointer
-                            # is never cached (§3.8 step 2).
+                            # is never cached (§3.8 step 2).  fault_inst
+                            # (Q30(a) taxonomy) keys on the implicit-access
+                            # direction: 0x3000 when the G fail was on an
+                            # implicit VS-PTE fetch, 0 on the final-access
+                            # G translation.
                             _finish_walk_fault_into(
-                                widx, nxt, addr2=nxt.g_gpa >> 2
+                                widx, nxt,
+                                addr2=nxt.g_gpa >> 2,
+                                inst=(
+                                    _TINST_VS_PTE_FETCH
+                                    if not nxt.g_for_leaf
+                                    else 0
+                                ),
                             )
                             continue
                         _asid, vmid, _vs, _hg = _walk_ctx(nxt)
@@ -2500,6 +2574,23 @@ class MMUCL(Component):
                         if nxt.g_for_leaf:
                             _two_stage_update_ad(widx, nxt)
                         else:
+                            if not (perm & ITLB_PERM_R):
+                                # Q30(a): the implicit PTE fetch is a LOAD
+                                # at the G stage; a G leaf with no R denies
+                                # it -> walk fault, fault_addr2 = the
+                                # fetch's GPA >> 2, fault_inst = 0x3000.
+                                # The G sub-walk completed (§3.8 step 2 /
+                                # Q27(a): its leaf fill above stands) —
+                                # only the faulting translation fills
+                                # nothing.
+                                _finish_walk_fault_into(
+                                    widx, nxt,
+                                    addr2=nxt.g_gpa >> 2,
+                                    inst=_TINST_VS_PTE_FETCH,
+                                )
+                                _stage_walker(widx, nxt)
+                                continue
+                            nxt.vs_pte_g_perm = perm
                             # the G translation of a guest-table read's GPA
                             # is done: issue the VS PTE read at the host PA.
                             nxt.vs_hpa = paddr
@@ -2701,6 +2792,8 @@ class MMUCL(Component):
                 leaf_need_ad=st.leaf_need_ad,
                 vs_hpa=st.vs_hpa,
                 vs_hpa_ready=st.vs_hpa_ready,
+                vs_pte_gpa=st.vs_pte_gpa,
+                vs_pte_g_perm=st.vs_pte_g_perm,
                 resp_kind=st.resp_kind,
                 ad_targets=st.ad_targets,
                 ad_target=st.ad_target,

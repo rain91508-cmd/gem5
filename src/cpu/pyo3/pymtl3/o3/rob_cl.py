@@ -3180,6 +3180,11 @@ class ROBCL(Component):
                     "ri_inst_fault_addr", inst.get("fault_addr", 0)
                 )
                 or entry.pc,
+                # Q31(b): the full descriptor tails (mtval2/mtinst) of an
+                # I-side two-stage fault ride the fetch fault path here
+                # (0/0 on single-stage / synthesized faults).
+                fault_addr2=inst.get("ri_inst_fault_addr2", 0),
+                fault_inst=inst.get("ri_inst_fault_inst", 0),
             )
         entry.branch_type = inst.get(
             "ri_inst_branch_type", inst.get("branch_type", 0)

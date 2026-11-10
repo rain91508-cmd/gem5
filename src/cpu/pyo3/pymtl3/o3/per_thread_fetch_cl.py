@@ -405,6 +405,13 @@ class PerThreadFetchCL(Component):
         s._pending_next_icache_buf_fault_addr = [
             0
         ] * s._cfg_num_icache_buf_slots
+        # Q31(b): full descriptor tails of a line's translation fault.
+        s._pending_next_icache_buf_fault_addr2 = [
+            0
+        ] * s._cfg_num_icache_buf_slots
+        s._pending_next_icache_buf_fault_inst = [
+            0
+        ] * s._cfg_num_icache_buf_slots
         s._pending_next_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
         s._pending_next_icache_buf_next = [
             0
@@ -438,6 +445,9 @@ class PerThreadFetchCL(Component):
         s._state_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
         s._state_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
         s._state_icache_buf_fault_addr = [0] * s._cfg_num_icache_buf_slots
+        # Q31(b): full descriptor tails of a line's translation fault.
+        s._state_icache_buf_fault_addr2 = [0] * s._cfg_num_icache_buf_slots
+        s._state_icache_buf_fault_inst = [0] * s._cfg_num_icache_buf_slots
         s._state_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
         s._state_icache_buf_next = [
             0
@@ -500,6 +510,9 @@ class PerThreadFetchCL(Component):
         s._state_fault_pending_data = 0
         # DECISION 1 (F3): faulting VA carried with a deferred fetch fault.
         s._state_fault_pending_data_addr = 0
+        # Q31(b): full descriptor tails of the deferred fault.
+        s._state_fault_pending_data_addr2 = 0
+        s._state_fault_pending_data_inst = 0
         # ADR-0052 D17: THE ASSEMBLY SEAL. A synchronous fault DynInst is an EXIT: the
         # cycle that surfaces or delivers one seals the thread, so the main walk does not
         # run and no stage motion can seat the pointer on the stale, also-faulted
@@ -603,10 +616,16 @@ class PerThreadFetchCL(Component):
         s._state_perf_straddle_waited = 0
         s._pending_fetch_buf_fault = [0, 0]
         s._pending_fetch_buf_fault_addr = [0, 0]
+        # Q31(b): full descriptor tails of a deferred fetch fault.
+        s._pending_fetch_buf_fault_addr2 = [0, 0]
+        s._pending_fetch_buf_fault_inst = [0, 0]
         s._pending_delayed_commit = False
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
         s._pending_fault_pending_data_addr = 0
+        # Q31(b): full descriptor tails of the deferred fault.
+        s._pending_fault_pending_data_addr2 = 0
+        s._pending_fault_pending_data_inst = 0
         # ADR-0052 D16 deletes the per-cycle `_pending_redirected` flag with the four
         # PC-valued assignments it existed to protect: the walk now mutates the pointer in
         # place, so there is no post-loop commit that could clobber a deliberate jump.
@@ -696,6 +715,9 @@ class PerThreadFetchCL(Component):
                 s._state_fault_pending_valid = False
                 s._state_fault_pending_data = 0
                 s._state_fault_pending_data_addr = 0
+                # Q31(b): full descriptor tails of the deferred fault.
+                s._state_fault_pending_data_addr2 = 0
+                s._state_fault_pending_data_inst = 0
                 # Reset fetch queue ring buffer. R17: match construct init
                 # (whole-array assignment with [val] * cfg_N).
                 s._state_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
@@ -723,6 +745,9 @@ class PerThreadFetchCL(Component):
                 s._state_perf_stage_unstamped = 0
                 s._pending_fetch_buf_fault = [0, 0]
                 s._pending_fetch_buf_fault_addr = [0, 0]
+                # Q31(b): full descriptor tails of a deferred fetch fault.
+                s._pending_fetch_buf_fault_addr2 = [0, 0]
+                s._pending_fetch_buf_fault_inst = [0, 0]
                 s._pending_perf_straddle_emitted = 0
                 s._pending_perf_straddle_waited = 0
                 s._pending_perf_pair_pop_undelivered = 0
@@ -731,6 +756,9 @@ class PerThreadFetchCL(Component):
                 s._pending_fault_pending_valid = False
                 s._pending_fault_pending_data = 0
                 s._pending_fault_pending_data_addr = 0
+                # Q31(b): full descriptor tails of the deferred fault.
+                s._pending_fault_pending_data_addr2 = 0
+                s._pending_fault_pending_data_inst = 0
                 # R17: match construct init (whole-array assignment).
                 s._pending_fetch_queue_entries = [
                     None
@@ -755,6 +783,12 @@ class PerThreadFetchCL(Component):
                     0
                 ] * s._cfg_num_icache_buf_slots
                 s._pending_next_icache_buf_fault_addr = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_fault_addr2 = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_fault_inst = [
                     0
                 ] * s._cfg_num_icache_buf_slots
                 s._pending_next_icache_buf_state = [
@@ -790,6 +824,12 @@ class PerThreadFetchCL(Component):
                 s._state_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
                 s._state_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
                 s._state_icache_buf_fault_addr = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
+                s._state_icache_buf_fault_addr2 = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
+                s._state_icache_buf_fault_inst = [
                     0
                 ] * s._cfg_num_icache_buf_slots
                 s._state_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
@@ -902,6 +942,12 @@ class PerThreadFetchCL(Component):
                 s._state_fault_pending_data_addr = (
                     s._pending_fault_pending_data_addr
                 )
+                s._state_fault_pending_data_addr2 = (
+                    s._pending_fault_pending_data_addr2
+                )
+                s._state_fault_pending_data_inst = (
+                    s._pending_fault_pending_data_inst
+                )
                 s._state_interrupt_pending = s._pending_interrupt_pending
                 s._state_trap_pending = s._pending_trap_pending
 
@@ -930,6 +976,12 @@ class PerThreadFetchCL(Component):
                 )
                 s._state_icache_buf_fault_addr = list(
                     s._pending_next_icache_buf_fault_addr
+                )
+                s._state_icache_buf_fault_addr2 = list(
+                    s._pending_next_icache_buf_fault_addr2
+                )
+                s._state_icache_buf_fault_inst = list(
+                    s._pending_next_icache_buf_fault_inst
                 )
                 s._state_icache_buf_state = list(
                     s._pending_next_icache_buf_state
@@ -1335,9 +1387,15 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_fault = [0, 0]
         s._pending_fetch_buf_fault_addr = [0, 0]
+        # Q31(b): full descriptor tails of a deferred fetch fault.
+        s._pending_fetch_buf_fault_addr2 = [0, 0]
+        s._pending_fetch_buf_fault_inst = [0, 0]
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
         s._pending_fault_pending_data_addr = 0
+        # Q31(b): full descriptor tails of the deferred fault.
+        s._pending_fault_pending_data_addr2 = 0
+        s._pending_fault_pending_data_inst = 0
         # ADR-0052 D9.4: both stages go, `_AB1` with them. Its bytes belong to the
         # successor of a target that no longer exists, and the redirected path's next
         # fetch target is not that one — a stage that survives a squash is a byte
@@ -1411,6 +1469,8 @@ class PerThreadFetchCL(Component):
                 next_pc=fault_pc + s._cfg_inst_size,
                 fault=s._pending_fault_pending_data,
                 fault_addr=s._pending_fault_pending_data_addr,
+                fault_addr2=s._pending_fault_pending_data_addr2,
+                fault_inst_val=s._pending_fault_pending_data_inst,
                 **s._stage_ftq_kwargs(_AB0),
             )
             if s._pending_fetch_buf_valid[_AB0]:
@@ -2017,6 +2077,12 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_fault_addr[dst] = s._pending_fetch_buf_fault_addr[
             src
         ]
+        s._pending_fetch_buf_fault_addr2[dst] = s._pending_fetch_buf_fault_addr2[
+            src
+        ]
+        s._pending_fetch_buf_fault_inst[dst] = s._pending_fetch_buf_fault_inst[
+            src
+        ]
         s._pending_fetch_buf_valid[dst] = True
         s._invalidate_stage(src)
 
@@ -2033,6 +2099,8 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_pc[stage] = 0
         s._pending_fetch_buf_fault[stage] = 0
         s._pending_fetch_buf_fault_addr[stage] = 0
+        s._pending_fetch_buf_fault_addr2[stage] = 0
+        s._pending_fetch_buf_fault_inst[stage] = 0
 
     def _process_cache_completion(s, icache_resp):
         """Process I-cache response.
@@ -2082,6 +2150,14 @@ class PerThreadFetchCL(Component):
         _fault_addr = 0
         if hasattr(icache_resp, "icache_resp_fault_addr"):
             _fault_addr = icache_resp.icache_resp_fault_addr or 0
+        # Q31(b): the full descriptor tails (mtval2/mtinst) ride the fetch
+        # fault path to the redirect/trap chain (0/0 on older responses).
+        _fault_addr2 = 0
+        if hasattr(icache_resp, "icache_resp_fault_addr2"):
+            _fault_addr2 = icache_resp.icache_resp_fault_addr2 or 0
+        _fault_inst_val = 0
+        if hasattr(icache_resp, "icache_resp_fault_inst"):
+            _fault_inst_val = icache_resp.icache_resp_fault_inst or 0
         if _fault_addr == 0:
             # ADR0018 / Spike parity (Spike translates each insn parcel): the
             # faulting address is the REQUESTED line's VA (e.g. the straddle
@@ -2103,6 +2179,8 @@ class PerThreadFetchCL(Component):
             # peek over-fetch past the end of loaded code from faulting the
             # CURRENT (valid) instruction.
             s._pending_next_icache_buf_fault_addr[idx] = _fault_addr
+            s._pending_next_icache_buf_fault_addr2[idx] = _fault_addr2
+            s._pending_next_icache_buf_fault_inst[idx] = _fault_inst_val
             s._icache_buf_write_response(idx, 0, resp_fault)
             return
 
@@ -2280,6 +2358,8 @@ class PerThreadFetchCL(Component):
         next_pc,
         fault=None,
         fault_addr=0,
+        fault_addr2=0,
+        fault_inst_val=0,
         stamp_is_branch=False,
         stamp_term_kind=int(TermKind.NO_TERMINAL),
         stamp_term_slot=-1,
@@ -2497,6 +2577,8 @@ class PerThreadFetchCL(Component):
             fd_inst_branch_type=int(branch_type),
             fd_inst_fault=fault if fault is not None else 0,
             fd_inst_fault_addr=fault_addr,
+            fd_inst_fault_addr2=fault_addr2,
+            fd_inst_fault_inst=fault_inst_val,
             fd_inst_fetch_tick=0,  # carried at 0; no producer (G10b)
             fd_inst_size=inst_size,
         )
@@ -2560,6 +2642,13 @@ class PerThreadFetchCL(Component):
             s._pending_fault_pending_data_addr = (
                 s._pending_fetch_buf_fault_addr[active]
             )
+            # Q31(b): the descriptor tails ride the deferred fault too.
+            s._pending_fault_pending_data_addr2 = (
+                s._pending_fetch_buf_fault_addr2[active]
+            )
+            s._pending_fault_pending_data_inst = (
+                s._pending_fetch_buf_fault_inst[active]
+            )
             # ADR-0052 D14 rule 2: a fault DynInst retired from this slot finishes
             # with its target whether the fault is emitted now or parked, so the
             # slot is USED.  It is not forced empty here: that is the clock edge's
@@ -2572,6 +2661,8 @@ class PerThreadFetchCL(Component):
             next_pc=current_pc + inst_size,
             fault=s._pending_fetch_buf_fault[active],
             fault_addr=s._pending_fetch_buf_fault_addr[active],
+            fault_addr2=s._pending_fetch_buf_fault_addr2[active],
+            fault_inst_val=s._pending_fetch_buf_fault_inst[active],
             stamp_is_branch=s._pending_stamp_is_branch,
             stamp_term_kind=s._pending_stamp_term_kind,
             stamp_term_slot=s._pending_stamp_term_slot,
@@ -2645,6 +2736,8 @@ class PerThreadFetchCL(Component):
         s._pending_next_icache_buf_data[idx] = 0
         s._pending_next_icache_buf_fault[idx] = 0
         s._pending_next_icache_buf_fault_addr[idx] = 0
+        s._pending_next_icache_buf_fault_addr2[idx] = 0
+        s._pending_next_icache_buf_fault_inst[idx] = 0
         s._pending_next_icache_buf_ft[idx] = ft
         # Plan-set 2026-08-28 (v3, kept): the allocated transaction-buffer
         # index IS the txn_id (user-directed index-as-txn_id).  Unique by
@@ -2757,6 +2850,12 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_fault_addr[stage] = (
             s._pending_next_icache_buf_fault_addr[head_idx]
         )
+        s._pending_fetch_buf_fault_addr2[stage] = (
+            s._pending_next_icache_buf_fault_addr2[head_idx]
+        )
+        s._pending_fetch_buf_fault_inst[stage] = (
+            s._pending_next_icache_buf_fault_inst[head_idx]
+        )
         # The stamp travels with the bytes (ADR-0052 D9): the entry names the fetch
         # target its request was made FOR, so a filled stage can say which target it
         # holds -- and after this cycle it is the ONLY thing that can, because the
@@ -2850,6 +2949,12 @@ class PerThreadFetchCL(Component):
             fault=_fault,
             fault_addr=(
                 s._pending_fetch_buf_fault_addr[_AB1] if _fault else 0
+            ),
+            fault_addr2=(
+                s._pending_fetch_buf_fault_addr2[_AB1] if _fault else 0
+            ),
+            fault_inst_val=(
+                s._pending_fetch_buf_fault_inst[_AB1] if _fault else 0
             ),
             stamp_is_branch=ab1.is_branch,
             stamp_term_kind=ab1.term_kind,
@@ -3245,10 +3350,16 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_ft = [None, None]
         s._pending_fetch_buf_fault = [0, 0]
         s._pending_fetch_buf_fault_addr = [0, 0]
+        # Q31(b): full descriptor tails of a deferred fetch fault.
+        s._pending_fetch_buf_fault_addr2 = [0, 0]
+        s._pending_fetch_buf_fault_inst = [0, 0]
         s._pending_delayed_commit = False
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
         s._pending_fault_pending_data_addr = 0
+        # Q31(b): full descriptor tails of the deferred fault.
+        s._pending_fault_pending_data_addr2 = 0
+        s._pending_fault_pending_data_inst = 0
 
         # Reset fetch queue ring buffer
         _fq_next_clear(s)
@@ -3298,6 +3409,9 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_ft = [None, None]
         s._pending_fetch_buf_fault = [0, 0]
         s._pending_fetch_buf_fault_addr = [0, 0]
+        # Q31(b): full descriptor tails of a deferred fetch fault.
+        s._pending_fetch_buf_fault_addr2 = [0, 0]
+        s._pending_fetch_buf_fault_inst = [0, 0]
         s._pending_fetch_buf = [0, 0]
 
         # Reset I-cache linked buffer

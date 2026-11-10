@@ -128,8 +128,16 @@ class ITLBResp:
       - itlb_resp_paddr: Translated physical address
       - itlb_resp_perm: Page permissions (R/W/X bits)
       - itlb_resp_fault: Fault code as an mcause value (0 = none;
-        12 = instruction page fault; 0x14–0x17 guest faults reserved)
+        12 = instruction page fault; 0x14–0x17 guest faults in two-stage)
       - itlb_resp_fault_addr: mtval = faulting VA/GVA (0 when no fault)
+      - itlb_resp_fault_addr2: mtval2 = faulting-PTE GPA >> 2 on a G-stage
+        fail, 0 on a VS-stage fail / single-stage (0 when no fault)
+      - itlb_resp_fault_inst: htinst/mtinst virtualized encoding — 0x3000
+        (implicit VS-PTE fetch) / 0x3020 (A/D write-back) / 0 otherwise
+
+    Census extended by ruling Q31(b), 2026-11-10: a fault response carries
+    the FULL FaultInfo descriptor (fault_code/fault_addr/fault_addr2/
+    fault_inst), not the bare code+addr pair (MMU spec §1.4).
     """
 
     itlb_resp_valid: bool = False
@@ -139,6 +147,8 @@ class ITLBResp:
     itlb_resp_perm: int = 0
     itlb_resp_fault: int = ITLB_FAULT_NONE
     itlb_resp_fault_addr: int = 0
+    itlb_resp_fault_addr2: int = 0
+    itlb_resp_fault_inst: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -149,6 +159,8 @@ class ITLBResp:
             "itlb_resp_perm": self.itlb_resp_perm,
             "itlb_resp_fault": _u16(self.itlb_resp_fault),
             "itlb_resp_fault_addr": _u64(self.itlb_resp_fault_addr),
+            "itlb_resp_fault_addr2": _u64(self.itlb_resp_fault_addr2),
+            "itlb_resp_fault_inst": _u64(self.itlb_resp_fault_inst),
         }
 
     @classmethod
@@ -161,4 +173,6 @@ class ITLBResp:
             itlb_resp_perm=d.get("itlb_resp_perm", 0),
             itlb_resp_fault=d.get("itlb_resp_fault", ITLB_FAULT_NONE),
             itlb_resp_fault_addr=d.get("itlb_resp_fault_addr", 0),
+            itlb_resp_fault_addr2=d.get("itlb_resp_fault_addr2", 0),
+            itlb_resp_fault_inst=d.get("itlb_resp_fault_inst", 0),
         )

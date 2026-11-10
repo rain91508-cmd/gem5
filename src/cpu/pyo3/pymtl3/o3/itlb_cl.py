@@ -319,8 +319,13 @@ class ITLBCL(Component):
             itlb_resp_perm=0,
             itlb_resp_fault=ITLB_FAULT_NONE,
             itlb_resp_fault_addr=0,
+            itlb_resp_fault_addr2=0,
+            itlb_resp_fault_inst=0,
         ):
             # Construct-local ITLBResp factory (R32: no external ctor).
+            # Q31(b): the fault response carries the FULL descriptor —
+            # this ITLBCL is single-stage, so its own faults keep the
+            # addr2/inst tails at 0 (§3.8 step 1 taxonomy).
             return ITLBResp(
                 itlb_resp_valid=itlb_resp_valid,
                 itlb_resp_txn_id=itlb_resp_txn_id,
@@ -328,6 +333,8 @@ class ITLBCL(Component):
                 itlb_resp_perm=itlb_resp_perm,
                 itlb_resp_fault=itlb_resp_fault,
                 itlb_resp_fault_addr=itlb_resp_fault_addr,
+                itlb_resp_fault_addr2=itlb_resp_fault_addr2,
+                itlb_resp_fault_inst=itlb_resp_fault_inst,
             )
 
         # cl_check: const_func

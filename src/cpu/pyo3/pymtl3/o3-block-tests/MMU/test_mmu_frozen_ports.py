@@ -80,6 +80,14 @@ EXPECTED = [
         "(txn_id, paddr, perm, fault, fault_addr)",
         [
             "txn_id-keyed, late/out-of-order",
+            # Q31(b) (ruled 2026-11-10, AUTHORIZED census change): the I-side
+            # fault response carries the FULL FaultInfo descriptor
+            # (fault_code/fault_addr/fault_addr2/fault_inst), not the bare
+            # code+addr pair.  The args tuple above stays the spec's wire
+            # signature; the census is EXTENDED by the two descriptor tails
+            # (itlb_resp_fault_addr2 / itlb_resp_fault_inst), pinned in
+            # test_itlb_resp_carries_spec_14_fields_in_order below.
+            "census extended by ruling Q31(b)",
         ],
     ),
     (
@@ -384,7 +392,19 @@ class TestCodeContract:
         from o3.interfaces.itlb_ifc import ITLBResp
 
         resp_fields = [f.name for f in dataclasses.fields(ITLBResp)]
-        expect = ["txn_id", "paddr", "perm", "fault", "fault_addr"]
+        # Q31(b) (ruled 2026-11-10, authorized census change): the bare
+        # code+addr pair is extended to the FULL FaultInfo descriptor —
+        # itlb_resp_fault_addr2 (mtval2) / itlb_resp_fault_inst (mtinst)
+        # ride after the original pair, in descriptor order.
+        expect = [
+            "txn_id",
+            "paddr",
+            "perm",
+            "fault",
+            "fault_addr",
+            "fault_addr2",
+            "fault_inst",
+        ]
         pos = []
         for name in expect:
             full = "itlb_resp_" + name

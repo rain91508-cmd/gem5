@@ -103,6 +103,10 @@ class DynInstRename:
     ri_inst_fault: int = 0  # Fault code
     # DECISION 1 (F3): faulting VA for a fetch fault (mtval no longer 0).
     ri_inst_fault_addr: int = 0
+    # Q31(b) (ruled 2026-11-10): full FaultInfo descriptor tails (mtval2 /
+    # mtinst) forwarded to the redirect/trap chain (0/0 on single-stage).
+    ri_inst_fault_addr2: int = 0
+    ri_inst_fault_inst: int = 0
     # ADR 0034 §4: SRE ID assigned by the ROB at insert time. Threaded
     # through Rename → Dispatch → IQ for the issue-time squash check.
     ri_inst_sre_id: int = 0
@@ -176,6 +180,8 @@ class DynInstRename:
             "ri_inst_size": self.ri_inst_size & 0xFF,
             "ri_inst_fault": self.ri_inst_fault,
             "ri_inst_fault_addr": _u64(self.ri_inst_fault_addr),
+            "ri_inst_fault_addr2": _u64(self.ri_inst_fault_addr2),
+            "ri_inst_fault_inst": _u64(self.ri_inst_fault_inst),
             "ri_inst_sre_id": self.ri_inst_sre_id,
             "ri_inst_rob_idx": self.ri_inst_rob_idx,
             "ri_inst_alloc_no": self.ri_inst_alloc_no,
@@ -256,6 +262,8 @@ class DynInstRename:
             ri_inst_size=d.get("ri_inst_size", 0),
             ri_inst_fault=d.get("ri_inst_fault", 0),
             ri_inst_fault_addr=d.get("ri_inst_fault_addr", 0),
+            ri_inst_fault_addr2=d.get("ri_inst_fault_addr2", 0),
+            ri_inst_fault_inst=d.get("ri_inst_fault_inst", 0),
             ri_inst_sre_id=d.get("ri_inst_sre_id", 0),
             ri_inst_rob_idx=d.get("ri_inst_rob_idx", 0),
             ri_inst_alloc_no=d.get("ri_inst_alloc_no", 0),
