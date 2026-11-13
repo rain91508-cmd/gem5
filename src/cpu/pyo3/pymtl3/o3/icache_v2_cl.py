@@ -951,7 +951,19 @@ class ICacheV2CL(Component):
             stage = s._state_flush_stage
 
             if stage == s._cfg_FLUSH_DONE:
-                if s.flush_ack.rdy():
+                # FENCE.I SERIALIZATION (P4 Q5): the flush must not
+                # complete while any fill is in flight against the
+                # affected lines (all lines for fence.i / type-0).  Gate
+                # the ack on full MSHR drain so post-fence fetches never
+                # coalesce onto stale (pre-fence) MSHRs.  Replaces the
+                # former Q12 fire-and-forget semantics.
+                effective_free = s._state_mshr_free_count
+                if s._next_mshr_free_id != s._cfg_INVALID_MSHR_ID:
+                    effective_free += 1
+                if (
+                    effective_free >= s._cfg_num_mshrs
+                    and s.flush_ack.rdy()
+                ):
                     s.flush_ack(_make_flush_ack())
                     s._next_flush_stage = s._cfg_FLUSH_IDLE
                     s._next_flush_req_sent = False

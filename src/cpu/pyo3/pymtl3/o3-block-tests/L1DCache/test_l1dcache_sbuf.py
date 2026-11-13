@@ -207,9 +207,10 @@ class TestT15Forwarding:
         assert r.hit is False and r.data == 0
 
     def test_t15_peek_overlay_matrix(self):
-        # §9 T15: peek_line returns the freshest view (§1.16): arrays
-        # overlaid with the entry bytes; Sbuffer-only content over a zero
-        # base; None when nothing is known.
+        # §9 T15: peek_line returns (data, cover_mask) (§1.16 per-lane
+        # freshness): arrays overlaid with the entry bytes; Sbuffer-only
+        # content is partial-by-contract (cover_mask = buffered bytes);
+        # None when nothing is known.
         h = make_harness()
         base = _pattern_line(0x80)
         assert h.dut.peek_line(0x100) is None
@@ -218,10 +219,19 @@ class TestT15Forwarding:
             phys_addr=0x108, size=4, data=0xCAFEBABE, idx=1
         )
         tick(h, 2)  # absorbed + live; arrays do not hold the line
-        assert h.dut.peek_line(0x100) == 0xCAFEBABE << (8 * 8)  # zero base
+        res = h.dut.peek_line(0x100)
+        assert res is not None
+        data, cover = res
+        assert data == 0xCAFEBABE << (8 * 8)  # zero base
+        # Partial-by-contract: cover_mask = the 4 buffered bytes (8..11).
+        assert cover == ((1 << 32) - 1) << (8 * 8)
         h.pl2.out_refill.append(make_refill(0x100, base))
         tick(h, 2)  # push committed under the overlay (P4)
-        assert h.dut.peek_line(0x100) == _merged(base, 0x108, 4, 0xCAFEBABE)
+        res2 = h.dut.peek_line(0x100)
+        assert res2 is not None
+        assert res2[0] == _merged(base, 0x108, 4, 0xCAFEBABE)
+        # Arrays now hold the line: full coverage.
+        assert res2[1] == (1 << 512) - 1
         assert h.dut.peek_line(0x140) is None  # unknown line stays None
 
 

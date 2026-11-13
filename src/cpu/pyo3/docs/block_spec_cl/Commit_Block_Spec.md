@@ -513,12 +513,68 @@ Amendment 2026-09-29: ROB-tail-at-squash bound + WriteBack window hold) removes
 the stale population at the source, so these arms observe no events on the
 current test corpus.
 
+### 3.7.2 Armed-window concurrent-squash absorb (serialize-after interlock)
+
+While `commitStatus[tid] == SquashAfterPending` — i.e. from Phase 1 (§3.8)
+until Phase 2 fires, **including the whole `mmu_fence` completion-hold dwell**
+in which Phase 2 has issued the fence and is waiting for it to complete — a
+concurrent squash request from `trapSquash[tid]` (§3.7 item 1) or
+`ic_squash[tid]` (§3.7 item 3) is **ABSORBED** into the pending
+`squashAfter` squash:
+
+1. **No FSM overwrite.** The absorbed request does **not** transition
+   `commitStatus[tid]` to `ROBSquashing`. The thread stays in
+   `SquashAfterPending`; Phase 2 (§3.8) remains the only source that moves
+   this chain to `ROBSquashing`. (The `ROBSquashing`-advance arm only drains
+   residual fence-pending state and never re-fires Phase 2, so overwriting
+   the FSM here permanently strands the fence's own squash/walk.)
+2. **No kill emission.** The absorbed request initiates no ROB squash
+   request and drives no kill-side backward-bus state: no `bc_squash`,
+   `bc_rename_squash`, `bc_iew_squash`, `bc_decode_squash`,
+   `bc_rename_rob_squashing` / `bc_iew_rob_squashing` / `bc_trap_squash`,
+   no `bc_squash_inst` / `bc_done_seqnum`, no `bc_commit_pc` redirect, no
+   `bc_rename_squash_seqnum` / `bc_rename_squash_rob_idx` /
+   `bc_rename_squash_pos` / `bc_rename_squash_tail_pos`, no corrective
+   (`bc_mispredict_inst` / `bc_branch_taken`), and no commit-batch
+   truncation for this request. The request is consumed (it does not
+   re-present on later cycles).
+3. **Superset kill.** This is sound because the Phase-2 walk is a true
+   superset of the absorbed request's kill set: the fence's walk kills every
+   allocation position **> the fence's own position** (§3.8 Phase 2 /
+   `squashAll` boundary at the fence's buffered seqNum). An absorbed IEW
+   request names a boundary instruction that is younger than the
+   already-retired fence (any in-flight instruction is), so its kill range
+   `(boundary, tail]` is contained in the fence walk's `(fence_pos, tail]`;
+   an absorbed `trapSquash`'s `squashAll` kill (head-and-younger) equals the
+   then-un-retired population, which is likewise entirely younger than the
+   retired fence. Phase 2 still completes **in order**: `mmu_fence` done →
+   squash → walk kills adopted-not-retired (incl. SQWALK of adopted entries)
+   → era bump → `fence_pc+4` refetch → post-sweep re-translate.
+4. **Training side-effects are NOT suppressed.** The §3.7.1 resolve
+   assembly is independent of the squash arms and still publishes the
+   resolve (`bc_resolve`) for BPU training on the absorbed request's own
+   message; the §3.7 SRE cancel-test checker statistics are still counted;
+   and an absorbed **memory-ordering-violation** request still fires
+   `violation_ack` (ADR 0008) — the LSQ's sticky violation state is cleared
+   only by that ack, so withholding it would suppress later violation
+   reports. Any other side-effect of the absorbed request that is neither
+   training nor this ack is subsumed by Phase 2 (kill/walk) or by the
+   serialize-after BTB invalidation (ADR-0049) fired at the Phase-2
+   redirect (the corrective's BTB training is moot behind that flush).
+5. **Priority chain unchanged.** §3.7's processing order (trapSquash >
+   squashAfter > ic_squash) is unchanged for requests that are *not*
+   absorbed; the absorb rule only defines the outcome of a request that
+   arrives while the squashAfter chain is armed. The existing IEW-arm
+   `!= TrapPending` guard is unchanged and remains in force; the armed
+   window and `TrapPending` are disjoint states.
+
 ### 3.8 `squashAfter` Two-Phase Handling
 
 When a `SerializeAfter` instruction or drain boundary is detected at the ROB head:
 
 - **Phase 1 (cycle N):** commit the instruction normally, then `commitStatus[tid] = SquashAfterPending` and buffer `(seqNum, PC)` in `squashAfterSeqNum[tid]` / `squashAfterPC[tid]`.
 - **Phase 2 (cycle N+1):** `squashFromSquashAfter(tid)` calls `squashAll(tid)`, drives `bc_squash_inst[tid]` valid from the buffered instruction, and transitions to `ROBSquashing`. `fip_fifo[tid]` is **not** cleared — it is carried across this superseding squash (§3.10).
+- **Armed window:** a concurrent squash request from `trapSquash[tid]` (§3.7 item 1) or `ic_squash[tid]` (§3.7 item 3) that arrives while the chain is armed — Phase 1 through the Phase-2 `mmu_fence` completion hold — is absorbed into the pending `squashAfter` squash (§3.7.2); Phase 2 remains the only source that moves the chain to `ROBSquashing`.
 
 ### 3.9 `emptyROB` Four-Way Conjunction
 

@@ -3093,11 +3093,20 @@ class SQStoreCL(Component):
                 ):
                     if entry.get("force_virt", False):
                         s.translate_req(
-                            idx, entry["vaddr"], entry["tid"], False, True
+                            idx,
+                            entry["vaddr"],
+                            entry["tid"],
+                            False,
+                            True,
+                            ident=entry.get("rob_idx", 0),
                         )
                     else:
                         s.translate_req(
-                            idx, entry["vaddr"], entry["tid"], False
+                            idx,
+                            entry["vaddr"],
+                            entry["tid"],
+                            False,
+                            ident=entry.get("rob_idx", 0),
                         )
                     entry["stale_retranslate_in_flight"] = True
 

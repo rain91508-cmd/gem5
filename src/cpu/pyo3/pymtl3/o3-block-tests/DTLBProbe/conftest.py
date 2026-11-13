@@ -63,5 +63,6 @@ def make_dtlb_probe(**kwargs):
     dut.dtlb_req.method = lambda *a, **k: None
     dut.dcache_va_probe_req.method = lambda *a, **k: None
     dut.dcache_va_probe_pa.method = lambda *a, **k: None
+    dut.dcache_va_probe_cancel.method = lambda *a, **k: None
     dut.translate_result.method = lambda *a, **k: None
     return dut

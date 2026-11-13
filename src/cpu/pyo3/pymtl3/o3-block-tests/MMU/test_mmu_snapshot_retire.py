@@ -415,11 +415,11 @@ class TestTBWalkerRetirement:
         _orig_d = dut.core.dtlb_resp.method
         _orig_i = dut.core.icache_resp.method
 
-        def _cap_d(tag, paddr, fault, miss):
+        def _cap_d(tag, paddr, fault, miss, epoch=0, hint=0):
             dtlb_resps.append(
                 (tag, paddr, fault.fault_code, fault.fault_addr, miss)
             )
-            _orig_d(tag, paddr, fault, miss)
+            _orig_d(tag, paddr, fault, miss, epoch, hint)
 
         def _cap_i(resp):
             icache_resps.append(

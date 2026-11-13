@@ -243,9 +243,9 @@ class TestL1DPeek:
         data = line_from_bytes([0x11] * 64)
         assert h.dut.peek_line(0x40) is None  # miss: unknown line
         fill_line(h.dut, 0x40, data, way=0)
-        assert h.dut.peek_line(0x40) == data  # hit: full 512-bit line
+        assert h.dut.peek_line(0x40)[0] == data  # hit: full 512-bit line
         assert h.dut.peek_line(0x80) is None  # other set still unknown
-        assert h.dut.peek_line(0x44) == data  # any byte addr in the line
+        assert h.dut.peek_line(0x44)[0] == data  # any byte addr in the line
 
     def test_peek_staged_refill_visible(self):
         h = make_harness()
@@ -254,10 +254,10 @@ class TestL1DPeek:
         tick(h, 1)  # push accepted, staged (P4); consumer cleared the slot
         assert h.dut.pending_refill is None  # R5: no carry across the edge
         assert h.dut.next_refill_target is not None
-        assert h.dut.peek_line(0x40) == data  # staged content visible
+        assert h.dut.peek_line(0x40)[0] == data  # staged content visible
         tick(h, 1)  # committed into the arrays
         assert h.dut.next_refill_target is None
-        assert h.dut.peek_line(0x40) == data
+        assert h.dut.peek_line(0x40)[0] == data
 
     def test_peek_staged_refill_same_cycle_store_overlay(self):
         # §9 T5 (P4, §5.5): the staged-line store merge of §3.4 (b) is
@@ -272,9 +272,9 @@ class TestL1DPeek:
         )
         tick(h, 1)  # refill staged + store absorbed; overlay = freshest
         expect = _merged(data, 0x40, 8, 0xDEADBEEF)
-        assert h.dut.peek_line(0x40) == expect
+        assert h.dut.peek_line(0x40)[0] == expect
         tick(h, 1)
-        assert h.dut.peek_line(0x40) == expect  # commit keeps the content
+        assert h.dut.peek_line(0x40)[0] == expect  # commit keeps the content
 
     def test_peek_absorb_writes_no_array_until_drain(self):
         # §1.16 freshest view (§3.9 (f)): the store bytes overlay the
@@ -288,11 +288,11 @@ class TestL1DPeek:
         )
         tick(h, 1)  # store absorbed (staged); arrays untouched (I5)
         expect = _merged(base, 0x48, 4, 0xAABBCCDD)
-        assert h.dut.peek_line(0x40) == expect  # freshest view (§1.16)
+        assert h.dut.peek_line(0x40)[0] == expect  # freshest view (§1.16)
         idx = h.dut._extract_index(0x40)
         assert h.dut.state_data[idx][0] == base  # no array write at absorb
         tick(h, 1)  # drain write + local merge commit (§3.9 (b))
-        assert h.dut.peek_line(0x40) == expect
+        assert h.dut.peek_line(0x40)[0] == expect
 
     def test_peek_is_read_only(self):
         h = make_harness()
@@ -305,7 +305,7 @@ class TestL1DPeek:
             h.dut._state_repl_bits[:],
         )
         for _ in range(3):
-            assert h.dut.peek_line(0x40) == base
+            assert h.dut.peek_line(0x40)[0] == base
             assert h.dut.peek_line(0x9999) is None
         after = (
             [row[:] for row in h.dut.state_tag_valid],
@@ -330,10 +330,10 @@ class TestL1DPeek:
         )
         tick(h, 1)  # L1D accepts + absorbs (Sbuffer); drain not yet done
         # In-flight write-through window: L1D is fresher than PL2.
-        assert h.l1d.peek_line(X) == expect
+        assert h.l1d.peek_line(X)[0] == expect
         assert h.pl2.peek_line(X) == base
         tick(h, 2)  # drain write rides the registered channel; PL2 merges
         # At rest they agree.
-        assert h.l1d.peek_line(X) == expect
+        assert h.l1d.peek_line(X)[0] == expect
         assert h.pl2.peek_line(X) == expect
-        assert h.l1d.peek_line(X) == h.pl2.peek_line(X)
+        assert h.l1d.peek_line(X)[0] == h.pl2.peek_line(X)

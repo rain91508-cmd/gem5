@@ -129,6 +129,7 @@ def seed_entry(h, vmid, region, asid=1, global_=False, ppn=None):
                 arr[i] = _TLBEntry(
                     valid=True, vtag=vtag, ppn=ppn, size=0, asid=asid,
                     perm=ITLB_PERM_R, global_=global_, vmid=vmid,
+                    a=True, d=True,  # AD-satisfied fill (Q3-A fixture)
                 )
                 break
         else:
@@ -143,6 +144,8 @@ def seed_entry(h, vmid, region, asid=1, global_=False, ppn=None):
             h.dut._state_l2_size[si][w] = 0
             h.dut._state_l2_ppn[si][w] = ppn
             h.dut._state_l2_perm[si][w] = ITLB_PERM_R
+            h.dut._state_l2_a[si][w] = True  # AD-satisfied fill (Q3-A)
+            h.dut._state_l2_d[si][w] = True
             h.dut._state_l2_user[si][w] = False
             h.dut._state_l2_pbmt[si][w] = 0
             h.dut._state_l2_asid[si][w] = asid

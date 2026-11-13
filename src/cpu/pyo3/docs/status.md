@@ -6,6 +6,10 @@
 
 ***
 
+Last updated: 2026-11-13 (**CI run 42865169163 — FULLY CLOSED: all rounds merged, all known reds GREEN.** P1–P7 + revision P2R/P3R + round-2 Gap1/Gap2 + round-3 Gap3/Gap1b + Gap1c all merged & verified on canonical. Final: -v- assert family green (Gap 3 per-waiter fan-out paddr recomposition + Gap 2 CSR-capture) · rv64si-p-dirty green (Gap 1b armed-window interlock) · rv64si-p-icache-alias green (P3) · rv64ui-p-ma_data green both TBs (Gap 1c single creation-era record, (2b) strictly-older) · LSQParent 268 · all block suites green · p-/v- surfaces clean on both TBs. Deferred plan-gaps (recorded in plan-set, not authorized): TLBI stale-scan creation-era record · probe-track release-on-drop (L1DCache assert-backstopped). Session detail: [session_log.md](session_log.md).)
+
+***
+
 Last updated: 2026-11-08 (cont. 2) (**BOTH pre-existing red issues FIXED and staged — baseline is now fully green.**
 **(1) rv64ua-p-lrsc cachehier TIMEOUT — NOT a flake, a deterministic AMO pair-tear deadlock** (analyzer:
 hard deadlock in the prologue `amoadd.w`, not an LR/SC loop). Root cause: the AMO's SQ half self-reported

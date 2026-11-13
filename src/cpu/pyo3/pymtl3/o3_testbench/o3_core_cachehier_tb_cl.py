@@ -21,9 +21,12 @@ Composition (the ruled mechanism):
     configurable fill latency (env ``PYO3_IC_MEM_LAT``, default
     ``O3Params.L2_IC_LATENCY``, minimum 1 -- a response must cross a register
     edge or the fetch<->cache chain becomes a same-cycle combinational loop).
-  - The core's ``icache_flush`` (the Q12 Commit flush driver, fire-and-forget)
-    wires to ``ICacheV2CL``'s ``flush_req``; ``flush_ack`` is simply consumed
-    (the model side never waits on it).  Q19: a flush raise (including the
+  - The core's ``icache_flush`` (the Q12 Commit flush driver) wires to
+    ``ICacheV2CL``'s ``flush_req``; the flush is SERIALIZED with in-flight
+    fills (P4 ruling): ``flush_ack`` is emitted only after the I-cache
+    MSHRs drain, and stale-epoch fills never install.  The TB consumes
+    ``flush_ack`` here (the model side never waits on it; a commit-side
+    wait is a recorded follow-up).  Q19: a flush raise (including the
     fence.i type-0 raise) is CACHE-LINES-ONLY -- it never touches the MMU.
     The ``itlb_invalidate`` pulse is retired (MMU §1.8/Q9); translation
     caches are invalidated only via ``mmu.mmu_fence`` (the Q8 RISC-V fence
@@ -70,12 +73,20 @@ Composition (the ruled mechanism):
     counted as ``dcache_release_count`` in the perf readout.  CC's aggregated
     ``cache_ctrl_cmd`` intake is drivable through ``cache_ctrl_send``.
 
-Out-of-band read composition (RULED): ``_itlb_walk_mem_read`` and
-``_ic_fill_read`` read per 8-byte word: same-cycle store overlay (not-yet-
-accepted stores, byte-lane accurate -- the ``_dcache_fwd_probe`` mechanism)
--> ``l1d.peek_line`` -> ``pl2.peek_line`` -> ``mem_read``.  L1D BEFORE PL2
-(an in-flight write-through window makes L1D fresher; at rest they agree).
-Words are extracted from the 512-bit line ints (byte i at bits [8i+7:8i]).
+Out-of-band read composition (RULED, per-lane freshness, P3R revision
+round 1 age order): ``_itlb_walk_mem_read`` and ``_ic_fill_read`` read per
+8-byte word composing the freshest source per byte lane, youngest ->
+oldest: tap-queue overlay (core-accepted, not yet at L1D -- FIFO-youngest)
+-> ``l1d.peek_line`` ``(data, cover_mask)`` (intake/Sbuffer/arrays) -> the
+store-req RegChannel drain writes (L1D->PL2 in flight -- OLDER than any
+L1D-side store byte, and line_mask/line_data shaped) -> ``pl2.peek_fresh``
+``(data, cover_mask)`` (arrays + non-resident pending/MSHR store bytes)
+-> ``mem_read``.  Words are extracted from the 512-bit line ints (byte i
+at bits [8i+7:8i]); uncovered lanes fall through to the next-freshest
+source.  A PTE read composed here is never older than any retired store
+to that PTE (point-of-walk-read coherence); the walk PTE read is
+scheduled after the caches' staging blocks so every staged arm is
+this-tick-fresh.
 ``_dcache_fwd_probe`` is overridden to the same composition (post-Q28(a)
 the inherited DTLB walkers are never consulted here; the override is the
 ruled freshness chain for any PTE-store-visible reader) -- bare-metal kept
@@ -392,6 +403,13 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         # Same-cycle ordering: serve PL2 responses after up_walk issues the
         # reads and before up_pl2_collect consumes them (the wire-form
         # restatement of the landed cfg_mem_read combinational discipline).
+        # P3R staging freshness: the walk PTE read also runs AFTER the
+        # caches' staging blocks so the peek composition sees THIS tick's
+        # staged intake/absorb/refill state (a stale staged arm would
+        # re-apply an already-committed merge over fresher bytes) -- the
+        # age-ordered composition in _d_fresh_word is sound only with the
+        # staged arms this-tick-fresh.  Both edges are acyclic: the walk
+        # serve reaches no L1D/PL2 block within the tick.
         s.add_constraints(
             U(s.mmu.up_walk) < U(s.up_mmu_pl2_serve),
             U(s.up_mmu_pl2_serve) < U(s.mmu.up_pl2_collect),
@@ -431,6 +449,8 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
             hgatp=0,
             hade_m=0,
             hade_h=0,
+            token=0,
+            era=0,
         ):
             s._d_tlb_req_q.append(
                 TranslateReq(
@@ -438,8 +458,11 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
                     vaddr=vaddr,
                     tid=tid,
                     cmd=CMD_LD if is_load else CMD_ST,
-                    epoch=0,
-                    tlb_hint=0,
+                    # Gap 1/Gap 2: the DTLBProbe's capture tie — epoch =
+                    # translation era, tlb_hint = ((cgen+1)<<32)|(ident+1).
+                    # The MMU echoes both unchanged on the response (§1.2).
+                    epoch=era,
+                    tlb_hint=token,
                     force_virt=bool(force_virt),
                     size=size,
                     cur_priv=cur_priv,
@@ -459,8 +482,15 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         s._d_dtlb_req_to_mmu = _d_dtlb_req_to_mmu
 
         def _d_mmu_result_to_core(result):
+            # Gap 1/Gap 2: echo the response's epoch/tlb_hint back to the
+            # core's dtlb_resp (the D-side consumer gates on them).
             s.core.dtlb_resp(
-                result.tag, result.paddr, result.fault, False
+                result.tag,
+                result.paddr,
+                result.fault,
+                False,
+                result.epoch,
+                result.tlb_hint,
             )
 
         s._d_mmu_result_to_core = _d_mmu_result_to_core
@@ -592,6 +622,19 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         s.l1d.cache_ctrl_ack //= s.cctrl.cache_ctrl_ack_l1d
         s.pl2.cache_ctrl_ack //= s.cctrl.cache_ctrl_ack_pl2
 
+        # P3R staging freshness (revision round 1): the walk PTE read
+        # runs AFTER the caches' staging blocks so the peek composition
+        # sees THIS tick's staged intake/absorb/refill state (a stale
+        # staged arm would re-apply an already-committed merge over
+        # fresher bytes) -- the age-ordered composition in _d_fresh_word
+        # is sound only with the staged arms this-tick-fresh.  Both edges
+        # are acyclic: the walk serve reaches no L1D/PL2 block within
+        # the tick.  (Declared here, after l1d/pl2 exist.)
+        s.add_constraints(
+            U(s.l1d.up_once_drain) < U(s.up_mmu_pl2_serve),
+            U(s.pl2.up_once_resp) < U(s.up_mmu_pl2_serve),
+        )
+
         # ADR 0045 (PSQ §3.5 amendment) fence-gate term: the L1D §1.17
         # sbuf_empty status feeds the core's has_stores_to_wb aggregation —
         # has_stores_to_wb = (SQ not empty) OR (Sbuffer not empty).  The
@@ -606,6 +649,13 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
 
         s.up_sbuf_busy = up_sbuf_busy
         s.core.stores_pending_ext //= s.sbuf_busy
+
+        # P3: wire the commit-side mmu_fence producer to the MMU's
+        # mmu_fence CalleeIfcCL.  The plan says "TB should NOT need
+        # changes" but the MMU lives in the TB (not inside the core),
+        # so this one-line connection is required for the mechanism
+        # to function.  PLAN-GAP NOTE.
+        s.core.mmu_fence //= s.mmu.mmu_fence
 
         # ------------------------------------------------------------------
         # D-side tap queues (accept-always toward the core, exactly the
@@ -639,10 +689,16 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
                     if not s.l1d.lsq_dcache_va_probe_req.rdy():
                         break
                     s.l1d.lsq_dcache_va_probe_req(msg)
-                else:
+                elif kind == 1:
                     if not s.l1d.lsq_dcache_va_probe_pa.rdy():
                         break
                     s.l1d.lsq_dcache_va_probe_pa(msg)
+                else:
+                    # ADR 0059 cancel leg (kind 2): same FIFO discipline —
+                    # a cancel never passes its own req.
+                    if not s.l1d.lsq_dcache_va_probe_cancel.rdy():
+                        break
+                    s.l1d.lsq_dcache_va_probe_cancel(msg)
                 s._d_probe_q.pop(0)
 
         s.up_d_drain = up_d_drain
@@ -745,36 +801,93 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         )
 
     # ------------------------------------------------------------------
-    # Out-of-band read composition (RULED, see the module docstring):
-    #   same-cycle store overlay -> l1d.peek_line -> pl2.peek_line -> mem
-    # L1D BEFORE PL2; words extracted from the 512-bit line ints (byte i at
-    # bits [8i+7:8i]).  The overlay covers every tapped store between core
-    # accept and PL2 accept (the tap queue + the store-req RegChannel slots);
-    # L1D's peek covers accepted-but-unmerged bytes, PL2's peek the rest.
+    # Out-of-band read composition (RULED, per-lane freshness, see the
+    # module docstring; P3R age order, youngest -> oldest):
+    #   tap-queue overlay -> l1d.peek_line (data, cover_mask)
+    #   -> store-req RegChannel drain writes -> pl2.peek_fresh -> mem
+    # Per-byte-lane: freshest covered source wins.  Words extracted from
+    # the 512-bit line ints (byte i at [8i+7:8i]).  The tap overlay
+    # covers core-accepted-not-yet-at-L1D stores (FIFO-youngest); L1D's
+    # peek covers accepted-but-unmerged bytes per its cover_mask; the
+    # RegChannel layer covers the L1D->PL2 drain window (older than the
+    # L1D-side state, line_mask/line_data shaped); PL2's peek_fresh the
+    # rest INCLUDING non-resident pending/MSHR store bytes; memory the
+    # remainder.
     # ------------------------------------------------------------------
 
     def _d_store_overlay(s, word_lo):
-        """Byte-lane same-cycle store overlay over not-yet-at-PL2 stores.
+        """Byte-lane same-cycle store overlay over tap-queue stores
+        (core-accepted, not yet at L1D).
 
         Returns (overlay, covered): ``overlay`` holds the forwarded byte
         values for lanes whose byte is written by some captured store and
         ``covered`` has bit i set for such lanes (lane 0 = byte at word_lo).
-        Youngest (drain-order) match wins per lane -- the same byte-lane law
-        as the bare-metal ``_dcache_fwd_probe``.  Captured stores are the
-        tap-queue entries (oldest first) then the store-req RegChannel slots
-        (state_pending_out is older than pending_in).  CBO.INVAL/CLEAN/FLUSH
-        write no data; CBO.ZERO zeroes its full block.
+        Youngest (accept-order) match wins per lane -- the same byte-lane
+        law as the bare-metal ``_dcache_fwd_probe``.  The tap queue is
+        FIFO, so EVERY entry here is younger than every store the L1D /
+        RegChannel / PL2 layers hold (P3R age order).  CBO.INVAL/CLEAN/
+        FLUSH write no data; CBO.ZERO zeroes its full block.
         """
         word_hi = word_lo + 8
         overlay = 0
         covered = 0
-        srcs = list(s._d_store_q)
+        for st in s._d_store_q:  # oldest -> youngest, youngest wins/lane
+            if st.cbo_type in (1, 2, 3):
+                continue  # CBO.INVAL/CLEAN/FLUSH hint: no data write
+            if st.cbo_type == 4:
+                lo = s._norm_addr(st.phys_addr) & ~(st.size - 1)
+                data = 0  # CBO.ZERO: zero the full block
+            else:
+                lo = s._norm_addr(st.phys_addr)
+                data = st.data
+            hi = lo + st.size
+            for b in range(max(lo, word_lo), min(hi, word_hi)):
+                shift = (b - word_lo) * 8
+                byte = (data >> ((b - lo) * 8)) & 0xFF
+                overlay = (overlay & ~(0xFF << shift)) | (byte << shift)
+                covered |= 1 << (b - word_lo)
+        return overlay, covered
+
+    def _d_reg_store_overlay(s, word_lo):
+        """Byte-lane overlay of the store-req RegChannel drain writes
+        (L1D->PL2 in flight).
+
+        These stores are OLDER than every store the L1D-side state holds
+        (they are drained Sbuffer entries) and older than tap-queue
+        stores (core-accepted earlier -- the tap is FIFO), so this layer
+        composes BELOW L1D in ``_d_fresh_word`` (P3R age order).  Two
+        message shapes ride the channel:
+          - drain writes (``line_mask != 0``): masked cacheline bytes,
+            byte *i* of ``line_data`` at bits [8i+7:8i];
+          - scalar beats (kind 2 cbo / kind 3 NC/IO): ``data``/``size``
+            at ``phys_addr``; cbo maintenance writes no data.
+        ``state_out`` (the older slot) is applied before ``pending_in``
+        (the younger) so the freshest wins per lane within the channel.
+        """
+        word_hi = word_lo + 8
+        overlay = 0
+        covered = 0
         ch = s.ch_d_store_req
+        srcs = []
         if ch.state_out is not None:
             srcs.append(ch.state_out)
         if ch.pending_in is not None:
             srcs.append(ch.pending_in)
-        for st in srcs:  # oldest -> youngest, youngest wins per lane
+        for st in srcs:  # older slot first, younger wins per lane
+            if st.line_mask != 0:
+                # S1.10 kind-1 drain write: masked cacheline bytes.
+                la = s._norm_addr(st.phys_addr) & ~(P.CacheBlkSize - 1)
+                for i in range(P.CacheBlkSize):
+                    if not ((st.line_mask >> i) & 1):
+                        continue
+                    b = la + i
+                    if b < word_lo or b >= word_hi:
+                        continue
+                    shift = (b - word_lo) * 8
+                    byte = (st.line_data >> (8 * i)) & 0xFF
+                    overlay = (overlay & ~(0xFF << shift)) | (byte << shift)
+                    covered |= 1 << (b - word_lo)
+                continue
             if st.cbo_type in (1, 2, 3):
                 continue  # CBO.INVAL/CLEAN/FLUSH hint: no data write
             if st.cbo_type == 4:
@@ -794,26 +907,56 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
     def _d_fresh_word(s, paddr):
         """The ruled freshness chain for one 8-byte word at ``paddr``.
 
-        overlay (same-cycle stores) -> l1d.peek_line -> pl2.peek_line ->
-        mem_read; the freshest source wins per byte lane.
+        Per-lane composition (freshest source wins per byte lane),
+        age-ordered youngest -> oldest (P3R revision round 1):
+        tap-queue overlay (core-accepted, not yet at L1D -- the
+        FIFO-youngest layer) -> l1d.peek_line (data, cover_mask:
+        intake/Sbuffer/arrays) -> the store-req RegChannel drain writes
+        (L1D->PL2 in flight -- OLDER than any L1D-side store byte)
+        -> pl2.peek_fresh (arrays + pending/MSHR store bytes, per-lane
+        cover) -> mem_read.  A PTE read composed here is never older
+        than any retired store to that PTE (point-of-walk-read
+        coherence).
         """
         word_lo = paddr & ~0x7
         line_addr = word_lo & ~(P.CacheBlkSize - 1)
-        line = s.l1d.peek_line(line_addr)
-        if line is None:
-            line = s.pl2.peek_line(line_addr)
-        if line is not None:
-            val = (line >> ((word_lo - line_addr) * 8)) & ((1 << 64) - 1)
-        else:
-            val = s.mem_read(word_lo, 8) & ((1 << 64) - 1)
+        lane_shift = (word_lo - line_addr) * 8
+
+        # Base: memory
+        val = s.mem_read(word_lo, 8) & ((1 << 64) - 1)
+
+        # PL2 overlay: per-lane (peek_fresh covers non-resident pending
+        # store bytes -- the Sbuffer-drain/MSHR window the old
+        # whole-line peek_line None-return hid).
+        pl2_res = s.pl2.peek_fresh(line_addr)
+        if pl2_res is not None:
+            p_data, p_cover = pl2_res
+            d = (p_data >> lane_shift) & ((1 << 64) - 1)
+            m = (p_cover >> lane_shift) & ((1 << 64) - 1)
+            val = (val & ~m) | (d & m)
+
+        # RegChannel drain-write overlay: in-flight L1D->PL2 store bytes
+        # -- older than the L1D-side state below, so they sit UNDER the
+        # L1D layer (a newer Sbuffer/intake/tap byte is never clobbered
+        # by an older drain write).
+        reg_overlay, reg_cover = s._d_reg_store_overlay(word_lo)
+        if reg_cover:
+            val = (val & ~reg_cover) | (reg_overlay & reg_cover)
+
+        # L1D overlay: per-lane, only lanes where cover_mask is set
+        l1d_res = s.l1d.peek_line(line_addr)
+        if l1d_res is not None:
+            l1d_data, l1d_cover = l1d_res
+            d = (l1d_data >> lane_shift) & ((1 << 64) - 1)
+            m = (l1d_cover >> lane_shift) & ((1 << 64) - 1)
+            val = (val & ~m) | (d & m)
+
+        # Tap-queue overlay (youngest: FIFO guarantees these stores are
+        # newer than every store the layers below hold).
         overlay, covered = s._d_store_overlay(word_lo)
         if covered:
-            for lane in range(8):
-                if (covered >> lane) & 1:
-                    shift = lane * 8
-                    val = (val & ~(0xFF << shift)) | (
-                        ((overlay >> shift) & 0xFF) << shift
-                    )
+            val = (val & ~covered) | (overlay & covered)
+
         return val & ((1 << 64) - 1)
 
     # ------------------------------------------------------------------
@@ -910,7 +1053,9 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         return s.icache.flush_req.rdy()
 
     def _ic_flush_ack_sink(s, ack):
-        # Fire-and-forget (Q12): the model side never waits on flush_ack.
+        # P4 serialization: flush_ack now means "flush done, MSHRs drained"
+        # (emitted by ICacheV2's FLUSH_DONE gate).  Consumed here; the model
+        # side never waits on it (a commit-side wait is a recorded follow-up).
         return None
 
     # ------------------------------------------------------------------
@@ -955,6 +1100,9 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
 
     def _d_probe_pa_to_l1d(s, msg):
         s._d_probe_q.append((1, msg))
+
+    def _d_probe_cancel_to_l1d(s, msg):
+        s._d_probe_q.append((2, msg))
 
     def _d_load_resp_to_core(s, resp):
         s.core.lsq_dcache_load_resp(resp)
@@ -1048,6 +1196,8 @@ class O3CoreCachehierTbCL(O3CoreBareMetalTbCL):
         s.core.lsq_dcache_va_probe_req.rdy.method = lambda: True
         s.core.lsq_dcache_va_probe_pa.method = s._d_probe_pa_to_l1d
         s.core.lsq_dcache_va_probe_pa.rdy.method = lambda: True
+        s.core.lsq_dcache_va_probe_cancel.method = s._d_probe_cancel_to_l1d
+        s.core.lsq_dcache_va_probe_cancel.rdy.method = lambda: True
 
         # L1D response callers -> core (mirror _ic_resp_to_fetch/_ic_resp_rdy).
         s.l1d.lsq_dcache_load_resp.method = s._d_load_resp_to_core

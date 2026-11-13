@@ -179,6 +179,14 @@ class VMContext:
     hade_m: bool = False
     hade_h: bool = False
     size: int = 0
+    # Gap 2 (plan-set 2026-11-11 revision round 2): translation-CSR
+    # generation at capture time.  read_vm_context stamps the CSRFile's
+    # translation-affecting write generation (bumped when a write to
+    # mstatus/sstatus/satp/vsatp/hgatp/menvcfg/henvcfg/hstatus or the
+    # privilege key lands).  A fault computed under a capture whose gen
+    # has since advanced is a STALE-capture fault and must not be
+    # architected (MMU_Block_Spec delta: CSR-capture contract).
+    tcsr_gen: int = 0
 
 
 def fault_code_of(f) -> int:

@@ -21,7 +21,8 @@ def _make_rename_req(insts, thread_id=0):
 
 def _make_inst_dict(seqnum=42, tid=0, op_class='INT_ALU_RR',
                     phys_src=None, phys_dest=None, ready_idx=None,
-                    is_load=False, is_store=False, alloc_no=None):
+                    is_load=False, is_store=False, alloc_no=None,
+                    static_opcode=0):
     d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
     # P7: rename stamps the instruction's allocation position (the squash
     # range key).  Fixture convention: identity mapping position ≡ seqnum.
@@ -34,6 +35,15 @@ def _make_inst_dict(seqnum=42, tid=0, op_class='INT_ALU_RR',
     d["IsLoad"] = is_load
     d["IsStore"] = is_store
     d["pc"] = 0x1000
+    # Real pipeline loads/stores always carry the machInst (ri_inst_static_
+    # opcode); dispatch derives mem_size from it and gates malformed sizes
+    # (value-range gate, plan-set 2026-11-11 P5).  Memory fixtures must
+    # provide a legal-size encoding so the mock mirrors the real pipeline.
+    # dr_inst_static_opcode = the test-harness Decode-format key consulted
+    # by up_process's mem_size derivation (bare "static_opcode" is only
+    # read by _build_iq_req's re-decode fallback).
+    if static_opcode:
+        d["dr_inst_static_opcode"] = static_opcode
     return d
 
 
@@ -105,7 +115,8 @@ class TestDispatchToLSQ:
         dut.lsq_insert_load.method = mock_insert_load
 
         req = _make_rename_req([_make_inst_dict(
-            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD'
+            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD',
+            static_opcode=0x00013083,  # ld x1, 0(x2) — legal mem_size 8
         )])
         dut.rename_to_iew(req)
         dut.sim_tick()
@@ -121,7 +132,8 @@ class TestDispatchToLSQ:
         dut.lsq_insert_store.method = mock_insert_store
 
         req = _make_rename_req([_make_inst_dict(
-            seqnum=42, tid=0, is_store=True, op_class='LSU_INT_STORE'
+            seqnum=42, tid=0, is_store=True, op_class='LSU_INT_STORE',
+            static_opcode=0x00313023,  # sd x3, 0(x2) — legal mem_size 8
         )])
         dut.rename_to_iew(req)
         dut.sim_tick()
@@ -139,7 +151,8 @@ class TestDispatchToLSQ:
 
         # Load: should get lq_idx=7
         req_load = _make_rename_req([_make_inst_dict(
-            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD'
+            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD',
+            static_opcode=0x00013083,  # ld x1, 0(x2) — legal mem_size 8
         )])
         dut.rename_to_iew(req_load)
         dut.sim_tick()
@@ -150,7 +163,8 @@ class TestDispatchToLSQ:
         # Store: should get sq_idx=13
         iq_calls.clear()
         req_store = _make_rename_req([_make_inst_dict(
-            seqnum=43, tid=0, is_store=True, op_class='LSU_INT_STORE'
+            seqnum=43, tid=0, is_store=True, op_class='LSU_INT_STORE',
+            static_opcode=0x00313023,  # sd x3, 0(x2) — legal mem_size 8
         )])
         dut.rename_to_iew(req_store)
         dut.sim_tick()
@@ -228,7 +242,8 @@ class TestBackpressure:
         dut.lsq_insert_load.rdy = lambda: False
 
         req = _make_rename_req([_make_inst_dict(
-            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD'
+            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD',
+            static_opcode=0x00013083,  # ld x1, 0(x2) — legal mem_size 8
         )])
         dut.rename_to_iew(req)
         dut.sim_tick()
@@ -255,7 +270,8 @@ class TestBackpressure:
         dut.lsq_insert_store.rdy = lambda: False
 
         req = _make_rename_req([_make_inst_dict(
-            seqnum=42, tid=0, is_store=True, op_class='LSU_INT_STORE'
+            seqnum=42, tid=0, is_store=True, op_class='LSU_INT_STORE',
+            static_opcode=0x00313023,  # sd x3, 0(x2) — legal mem_size 8
         )])
         dut.rename_to_iew(req)
         dut.sim_tick()
@@ -278,7 +294,8 @@ class TestBackpressure:
         dut.lsq_insert_load.method = lambda *a, **k: load_calls.append(a) or 7
 
         req = _make_rename_req([_make_inst_dict(
-            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD'
+            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD',
+            static_opcode=0x00013083,  # ld x1, 0(x2) — legal mem_size 8
         )])
         dut.rename_to_iew(req)
         dut.sim_tick()
@@ -294,7 +311,8 @@ class TestBackpressure:
         dut.lsq_insert_store.method = lambda *a, **k: store_calls.append(a) or 13
 
         req = _make_rename_req([_make_inst_dict(
-            seqnum=42, tid=0, is_store=True, op_class='LSU_INT_STORE'
+            seqnum=42, tid=0, is_store=True, op_class='LSU_INT_STORE',
+            static_opcode=0x00313023,  # sd x3, 0(x2) — legal mem_size 8
         )])
         dut.rename_to_iew(req)
         dut.sim_tick()
@@ -541,3 +559,111 @@ class TestDispatchInstField:
         assert hasattr(inst, 'phys_src_reg')
         assert len(inst.phys_src_reg) == 1
         assert inst.phys_src_reg[0].flat_index == 5
+
+
+class TestMemSizeValueRangeGate:
+    """Memory-op value-range gate (plan-set 2026-11-11 P5, ruling Q6).
+
+    A memory-classified op (is_load/is_store) whose derived size is
+    malformed (outside {1,2,4,8,64}) must NOT reach the LSQ — it takes
+    the illegal-instruction path instead (fault stamped for ReadOperand's
+    pre-exec fault short-circuit).  CBO ops (size 64) are legal and pass
+    the gate.
+    """
+
+    def test_malformed_size_load_no_lsq_illegal_path(self):
+        """Memory-classified op with derived size 0 → illegal-instruction
+        path: no lsq_insert_load request, inst carries
+        FAULT_TYPE_ILLEGAL_INSTRUCTION."""
+        from pyisa.riscv.riscv_isa import RiscvISA
+
+        dut = make_dispatch(cfg_dispatch_width=4)
+        load_calls = []
+        iq_calls = []
+        dut.lsq_insert_load.method = (
+            lambda *a, **k: load_calls.append((a, k)) or 0
+        )
+        dut.lsq_insert_store.method = (
+            lambda *a, **k: load_calls.append((a, k)) or 0
+        )
+        dut.iq_dispatch.method = (
+            lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
+        )
+
+        # ADDI encoding (0x00000093) derives mem_size 0 — malformed for a
+        # memory-classified op.  (Standard RVC encoding from a failing
+        # ELF's speculative garbage would do the same before the cop=1
+        # decode fix; any size-0 derivation trips the gate.)
+        req = _make_rename_req([_make_inst_dict(
+            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD',
+            static_opcode=0x00000093,
+        )])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert len(load_calls) == 0, (
+            "malformed-size load must not emit an LSQ request"
+        )
+        # Still dispatched to the IQ — completing there as an illegal trap.
+        assert len(iq_calls) == 1
+        assert getattr(iq_calls[0].inst, "fault", None) == (
+            RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+        )
+
+    def test_malformed_size_store_no_lsq_illegal_path(self):
+        from pyisa.riscv.riscv_isa import RiscvISA
+
+        dut = make_dispatch(cfg_dispatch_width=4)
+        store_calls = []
+        iq_calls = []
+        dut.lsq_insert_load.method = (
+            lambda *a, **k: store_calls.append((a, k)) or 0
+        )
+        dut.lsq_insert_store.method = (
+            lambda *a, **k: store_calls.append((a, k)) or 0
+        )
+        dut.iq_dispatch.method = (
+            lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
+        )
+
+        req = _make_rename_req([_make_inst_dict(
+            seqnum=43, tid=0, is_store=True, op_class='LSU_INT_STORE',
+            static_opcode=0x00000093,  # ADDI — derives mem_size 0
+        )])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert len(store_calls) == 0, (
+            "malformed-size store must not emit an LSQ request"
+        )
+        assert len(iq_calls) == 1
+        assert getattr(iq_calls[0].inst, "fault", None) == (
+            RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+        )
+
+    def test_cbo_size_64_passes_gate(self):
+        """CBO (cbo.zero, mem_size 64) is legal — the gate must not fire
+        and the store request reaches the LSQ with size 64."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        store_calls = []
+        iq_calls = []
+        dut.lsq_insert_store.method = (
+            lambda *a, **k: store_calls.append(k) or 0
+        )
+        dut.iq_dispatch.method = (
+            lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
+        )
+
+        req = _make_rename_req([_make_inst_dict(
+            seqnum=44, tid=0, is_store=True, op_class='LSU_INT_STORE',
+            static_opcode=0x0040200F,  # cbo.zero x0, (x0) — mem_size 64
+        )])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert len(store_calls) == 1, "CBO (size 64) must pass the gate"
+        assert store_calls[0].get("mem_size") == 64
+        assert len(iq_calls) == 1
+        assert getattr(iq_calls[0].inst, "fault", None) in (None, 0), (
+            "CBO must not be stamped illegal"
+        )

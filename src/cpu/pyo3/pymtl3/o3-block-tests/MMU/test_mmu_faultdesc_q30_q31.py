@@ -313,6 +313,8 @@ class TestQ30TaxonomyZeros:
             asid=t.asid,
             vmid=t.vmid,
             perm=ITLB_PERM_R | ITLB_PERM_X,
+            a=True,  # AD-satisfied fill (Q3-A fixture)
+            d=True,
             combined=True,
         )
         r = translate_d(h, two_stage_req(t, cmd=CMD_ST))

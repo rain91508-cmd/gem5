@@ -24,6 +24,19 @@
 # 1800s / 20000 cycles are unchanged. Rows carry a `tb=` token only for the
 # non-default TB, exactly like the worker's RESULT lines.
 #
+# Q15 xfail(NOTRUN) class (plan-set 2026-11-11 P6, ruling Q7): under the
+# cachehier TB, rv64uziccid-p-ziccid is NOT spawned -- without fence.i the
+# Ziccid eventuality spin can never see the patched instruction through a
+# real I$ (stale fetch is CORRECT behavior, Q15 2026-11-01), so the test is
+# ruled xfail(NOTRUN) there (status.md: "cachehier 202/204 (ziccid
+# xfail(NOTRUN) per Q15)"). One result row is emitted instead (0 wall cost),
+# the run_cosim_all.sh "SKIPPED, reported, never run" precedent. Under the
+# default TB the test still runs normally (it PASSes there).
+#
+# TEST_DISCOVERY_ONLY=1 (validation aid, test-infra mechanics): dry-run of
+# the dispatch path -- each test prints what WOULD run (or its xfail row)
+# and no worker process is spawned.
+#
 # Usage: ./run_regression_status.sh [timeout_per_test] [max_cycles_default] [-j N] [-t <tb>]
 cd "$(dirname "$0")"
 PYO3="$(pwd)"
@@ -149,6 +162,27 @@ fi
 
 run_one() {
   local name="$1"
+  # Q15 xfail(NOTRUN) class (plan-set 2026-11-11 P6 / ruling Q7): on the
+  # cachehier TB this test is reported but NEVER run -- stale I$ fetch
+  # without fence.i is CORRECT (Q15), so a run can only ever TIMEOUT and
+  # burn the wall cap. Emit the result row here, at the dispatch point, so
+  # no worker process is spawned (0 wall cost) and exactly one row per test
+  # flows through the tee below (run_cosim_all.sh "reported, never run"
+  # precedent). The default TB still runs it (it PASSes there).
+  if [ "$TB_NAME" = "cachehier" ]; then
+    case "$name" in
+      rv64uziccid-p-ziccid)
+        printf "%-30s XFAIL-NOTRUN (0s)%s\n" "$name" "$TBTOK"
+        return 0
+        ;;
+    esac
+  fi
+  # TEST_DISCOVERY_ONLY=1: dispatch dry-run (validation aid -- test-infra
+  # mechanics). Print what would be spawned; never start the worker.
+  if [ -n "${TEST_DISCOVERY_ONLY:-}" ]; then
+    printf "%-30s WOULD-RUN%s\n" "$name" "$TBTOK"
+    return 0
+  fi
   local elf="$ISA_DIR/$name"
   if [ ! -f "$elf" ]; then printf "%-30s MISSING%s\n" "$name" "$TBTOK"; return 0; fi
   local cap="$MAX_CYCLES"
@@ -248,6 +282,14 @@ trap 'rm -f "$TMP_RESULTS"' EXIT
 printf "%s\n" "${TESTS[@]}" \
   | xargs -P "$JOBS" -n 1 bash -c 'run_one "$1"' _ 2>&1 | tee "$TMP_RESULTS"
 
+# Dry-run: the lines above are dispatch markers, not results -- skip the
+# summary arithmetic and the results persist.
+if [ -n "${TEST_DISCOVERY_ONLY:-}" ]; then
+  echo ""
+  echo "(TEST_DISCOVERY_ONLY=1: dispatch dry-run, no summary)"
+  exit 0
+fi
+
 echo ""
 echo "=== SUMMARY ==="
 
@@ -256,12 +298,15 @@ NTIME=$(grep -cE "TIMEOUT(-ERR)? \(" "$TMP_RESULTS")
 NTE=$(grep -c "TIMEOUT-ERR (" "$TMP_RESULTS")
 NERR=$(grep -c "ERROR (" "$TMP_RESULTS")
 NMISS=$(grep -c "MISSING" "$TMP_RESULTS")
-NFAIL=$(( $((${#TESTS[@]}+0)) - NPASS - NTIME - NERR - NMISS ))
+NXFAIL=$(grep -c "XFAIL-NOTRUN (" "$TMP_RESULTS")
+# xfail(NOTRUN) rows count as NEITHER pass NOR failure (Q15): subtract them
+# like MISSING so they never land in NFAIL, and keep them out of FAIL_LIST.
+NFAIL=$(( $((${#TESTS[@]}+0)) - NPASS - NTIME - NERR - NMISS - NXFAIL ))
 [ "$NFAIL" -lt 0 ] && NFAIL=0
 
-FAIL_LIST=$(grep -vE " PASS \(|MISSING" "$TMP_RESULTS" | awk '{printf "%s ", $1}')
+FAIL_LIST=$(grep -vE " PASS \(|MISSING|XFAIL-NOTRUN \(" "$TMP_RESULTS" | awk '{printf "%s ", $1}')
 
-echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $((NTIME-NTE)) cycle + $NTE wall (TIMEOUT-ERR)  ERROR: $NERR  MISSING: $NMISS  (total=$((${#TESTS[@]}+0)))"
+echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $((NTIME-NTE)) cycle + $NTE wall (TIMEOUT-ERR)  ERROR: $NERR  MISSING: $NMISS  XFAIL-NOTRUN: $NXFAIL  (total=$((${#TESTS[@]}+0)))"
 echo ""
 echo "FAIL/TIME/ERR: $FAIL_LIST"
 

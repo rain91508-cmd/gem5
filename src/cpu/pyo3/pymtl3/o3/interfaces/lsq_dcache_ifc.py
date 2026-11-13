@@ -286,6 +286,33 @@ class VAProbePA:
 
 
 @dataclass
+class VAProbeCancel:
+    """LSQ → L1 D-Cache probe cancellation (dcache_va_probe_cancel).
+
+    ADR 0059 cancel leg: the producer (DTLBProbe) cancels a parked probe
+    whose translation will never land as a live PA (translation fault
+    result, or DTLB-miss recovery).  The L1D frees the probe-track entry
+    for `tag` and synthesizes the §3.3 abort response (`VAProbeResp(tag,
+    hit=False, data=0)`) — exactly one response per accepted probe is
+    preserved.  Exactly one completion per accepted `VAProbeReq`: either
+    `VAProbePA` (live) or `VAProbeCancel` (cancelled), never both.
+    """
+
+    tag: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "tag": self.tag,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "VAProbeCancel":
+        return cls(
+            tag=d.get("tag", 0),
+        )
+
+
+@dataclass
 class VAProbeResp:
     """L1 D-Cache → LSQ VA probe response (dcache_va_probe_resp), §3.1."""
 

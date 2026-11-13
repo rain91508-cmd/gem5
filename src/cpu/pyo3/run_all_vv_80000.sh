@@ -63,6 +63,13 @@ VV_CYCLES=200000
 # correctly (full 512-word loop) and PASSes @~261,593 (was TO@220K before the
 # fix's truncation bug was removed). Raise only this test's cap; the rest stay
 # at VV_CYCLES. Plan-set 2026-09-08-plan-set-vv-timeout-family.md.
+# Q15 xfail(NOTRUN) class (plan-set 2026-11-11 P6, ruling Q7): under the
+# cachehier TB (PYO3_TB=cachehier) rv64uziccid-v-ziccid is NOT spawned --
+# without fence.i the Ziccid eventuality spin can never see the patched
+# instruction through a real I$ (stale fetch is CORRECT, Q15) -- one
+# XFAIL-NOTRUN result row is emitted instead (0 wall cost), the
+# run_cosim_all.sh "SKIPPED, reported, never run" precedent. Under the
+# default TB it still runs (PASSes, cap below).
 ZICCID_CYCLES=270000
 
 TESTS=(
@@ -172,6 +179,25 @@ TMP_RESULTS="$(mktemp "$PYO3/.vv_results.XXXXXX")"
 
 run_one() {
   local name="$1"
+  # Q15 xfail(NOTRUN) class (plan-set 2026-11-11 P6 / ruling Q7): on the
+  # cachehier TB this test is reported but NEVER run (stale I$ fetch without
+  # fence.i is CORRECT, Q15 -- a run can only TIMEOUT and burn the wall cap).
+  # Emit the result row at the dispatch point: no worker spawned, 0 wall
+  # cost, exactly one row per test through the tee below. Default TB runs it.
+  if [ "${PYO3_TB:-}" = "cachehier" ]; then
+    case "$name" in
+      rv64uziccid-v-ziccid)
+        printf "%-30s XFAIL-NOTRUN (0s)\n" "$name"
+        return 0
+        ;;
+    esac
+  fi
+  # TEST_DISCOVERY_ONLY=1: dispatch dry-run (validation aid -- test-infra
+  # mechanics). Print what would be spawned; never start the worker.
+  if [ -n "${TEST_DISCOVERY_ONLY:-}" ]; then
+    printf "%-30s WOULD-RUN\n" "$name"
+    return 0
+  fi
   local elf="$ISA_DIR/$name"
   if [ ! -f "$elf" ]; then
     printf "%-30s MISSING\n" "$name"
@@ -249,6 +275,15 @@ export WORKER ISA_DIR VV_CYCLES ZICCID_CYCLES TIMEOUT PYMTL3_SEED PYTHONHASHSEED
 # tee streams results to stdout (progressive) AND captures them for the summary.
 printf "%s\n" "${TESTS[@]}" | xargs -P "$JOBS" -n 1 bash -c 'run_one "$1"' _ 2>&1 | tee "$TMP_RESULTS"
 
+# Dry-run: the lines above are dispatch markers, not results -- skip the
+# summary arithmetic and the results persist.
+if [ -n "${TEST_DISCOVERY_ONLY:-}" ]; then
+  echo ""
+  echo "(TEST_DISCOVERY_ONLY=1: dispatch dry-run, no summary)"
+  rm -f "$TMP_RESULTS"
+  exit 0
+fi
+
 echo ""
 echo "=== SUMMARY ==="
 
@@ -261,11 +296,14 @@ NTIME=$(grep -cE "TIMEOUT(-ERR)? \(" "$TMP_RESULTS")
 NTE=$(grep -c "TIMEOUT-ERR (" "$TMP_RESULTS")
 NMISS=$(grep -c "MISSING" "$TMP_RESULTS")
 NERR=$(grep -c "ERROR (" "$TMP_RESULTS")
+# xfail(NOTRUN) rows (Q15): reported but never run -- count neither pass nor
+# failure; they match no fail pattern above and stay out of the lists below.
+NXFAIL=$(grep -c "XFAIL-NOTRUN (" "$TMP_RESULTS")
 
 FAIL_LIST=$(awk '/FAIL \(|ERROR \(/ {printf "%s ", $1}' "$TMP_RESULTS")
 TIME_LIST=$(awk '/TIMEOUT(-ERR)? \(/ {printf "%s ", $1}' "$TMP_RESULTS")
 
-echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $((NTIME-NTE)) cycle + $NTE wall (TIMEOUT-ERR)  ERROR: $NERR  MISSING: $NMISS"
+echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $((NTIME-NTE)) cycle + $NTE wall (TIMEOUT-ERR)  ERROR: $NERR  MISSING: $NMISS  XFAIL-NOTRUN: $NXFAIL"
 echo ""
 [ -n "$FAIL_LIST" ] && echo "FAIL: $FAIL_LIST"
 [ -n "$TIME_LIST" ] && echo "TIME: $TIME_LIST"

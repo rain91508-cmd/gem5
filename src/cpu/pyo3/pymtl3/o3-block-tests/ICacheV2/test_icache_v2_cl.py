@@ -577,7 +577,11 @@ class TestFlushVsInFlightFill:
     def test_fill_that_predates_a_flush_answers_but_never_installs(self):
         """A memory fetch issued before `fence.i` must not re-validate the
         line it was fetching: its waiter is answered (it was accepted
-        pre-fence) but the tag/valid/data install is skipped (Spec 3.8)."""
+        pre-fence) but the tag/valid/data install is skipped (Spec 3.8).
+
+        With the fence.i serialization (P4 Q5), the flush waits for
+        in-flight fills to drain before acknowledging: the fill response
+        is injected while the flush is in its MSHR-drain wait."""
         h = make_icache_v2_harness(translate_fn=_map_translate({0x1000: 0x5000}))
         line = distinct_line()
 
@@ -587,20 +591,26 @@ class TestFlushVsInFlightFill:
         assert h.dut._state_mshr[0].valid
         epoch_at_alloc = h.dut._state_mshr[0].epoch
 
-        # fence.i lands while the fetch is in flight.
-        ack = _flush(h, flush_req_type=0)
-        assert ack.flush_ack is True
+        # fence.i lands while the fetch is in flight.  The flush enters
+        # FLUSH_DONE and waits for the MSHR to drain (serialization).
+        h.flush_src.pending = make_flush_req(flush_req_valid=True, flush_req_type=0)
+        run(h, 2)  # flush starts: epoch bump, FLUSH_DONE waiting for MSHR
         assert h.dut._state_flush_epoch == epoch_at_alloc + 1, (
             "the flush did not bump the flush epoch"
         )
 
+        # Inject the fill response during the flush's MSHR-drain wait.
         inject_mem_resp(h, mshr_id=0, data=line)
         r = await_resp(h, 1)
         assert r.icache_resp_fault == 0
         assert r.icache_resp_data == line, (
             "the pre-fence fill did not answer its pre-fence waiter"
         )
-        run(h, 2)  # let the (skipped) install commit
+        run(h, 2)  # let the (skipped) install commit + MSHR free
+
+        # The flush should now acknowledge (MSHR drained).
+        acks = h.flush_sink.pop_all()
+        assert acks and acks[0].flush_ack is True
 
         # The line must NOT be cached: refetching it misses to memory again.
         inject_fetch(h, txn_id=2, vaddr=0x1000)

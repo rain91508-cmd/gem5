@@ -31,6 +31,7 @@ from pymtl3 import (
 )
 
 from .interfaces.lsq_dcache_ifc import (
+    VAProbeCancel,
     VAProbePA,
     VAProbeReq,
     VAProbeResp,
@@ -86,11 +87,30 @@ class DTLBProbeCL(Component):
                     "dtlb_done": False,
                     "result_sent": False,
                     "l1_cancelled": False,
+                    # Gap 2: requesting instruction identity (rob_idx,
+                    # no-seqnum rule) — the tie the response's echoed
+                    # tlb_hint is checked against.
+                    "ident": 0,
                 }
             return result
 
         s.state_in_flight = _make_in_flight()
         s.next_in_flight = _make_in_flight()
+
+        # Gap 1 (plan-set 2026-11-11 revision round 2): translation-epoch
+        # counter per thread (the D-side "which era" stamp, MMU_Block_Spec
+        # §3.9 step 5).  Bumped on every squash that reaches the LSQ
+        # (serialize-after squash / fence chains included — the ic_squash
+        # broadcast does not discriminate squash sources, so the trigger is
+        # every squash; a non-serialization squash's extra re-translation is
+        # functionally identical, only slower).  Requests are stamped at
+        # dtlb_req emit; the MMU echoes the stamp unchanged
+        # (TranslateReq.epoch -> TranslateResult.epoch); consumers discard
+        # responses whose stamp is older than the counter and re-translate.
+        # Starts at 1 so 0 is the "unstamped" legacy sentinel.  Written by
+        # the epoch_bump CalleeIfcCL method (pending_* discipline) and read
+        # by up_process (emit stamp + stale evaluation).
+        s.pending_trans_epoch = [1] * s.cfg_max_threads
 
         # R32/R_FV08: construct-local wrappers for the external FaultInfo /
         # VMContext / as_fault_info helpers (interfaces/types.py).  Fresh
@@ -136,6 +156,10 @@ class DTLBProbeCL(Component):
         s.dtlb_req = CallerIfcCL()
         s.dcache_va_probe_req = CallerIfcCL()
         s.dcache_va_probe_pa = CallerIfcCL()
+        # ADR 0059 cancel leg: non-PA probe-pair completion for cancelled
+        # probes (fault arm / miss-recovery arm).  Scoped to LSQ v1 / the
+        # current implementation; LSQ v2 may redesign it.
+        s.dcache_va_probe_cancel = CallerIfcCL()
         s.translate_result = CallerIfcCL()
         # DECISION 1: per-request VM context read (wired to CSRFileCL
         # read_vm_context in IEWCL).  Read at request-emit time so the
@@ -145,7 +169,20 @@ class DTLBProbeCL(Component):
 
         # Layer 1: translate_req CalleeIfcCL -- Batch 5: unbounded dict queue
         def _translate_req_method():
-            def method(tag, vaddr, tid, is_load, force_virt=False):
+            # Gap 2: ident (the requesting instruction's rob_idx, no-seqnum
+            # rule) rides the request; stored on the in-flight entry at
+            # emit and echoed back per-response via the tlb_hint token.
+            # Gap 1 single-generation record (plan-set 2026-11-14): era is
+            # the request's CREATION-time translation-epoch stamp (the same
+            # statement that writes the consumer's trans_req_era record) and
+            # rides the request payload; dequeue stamps THIS value into the
+            # MMU request unchanged — never re-read at issue.  era=None is
+            # the untracked legacy/TLBI contract: those requests keep the
+            # historical dequeue-time stamp (the TLBI stale-scan path has
+            # no creation record — plan-gap note in _docs_delta).
+            def method(
+                tag, vaddr, tid, is_load, force_virt=False, ident=0, era=None
+            ):
                 s.pending_translate_reqs.append(
                     {
                         "tag": tag,
@@ -153,6 +190,8 @@ class DTLBProbeCL(Component):
                         "tid": tid,
                         "is_load": is_load,
                         "force_virt": force_virt,
+                        "ident": ident,
+                        "era": era,
                     }
                 )
 
@@ -163,17 +202,39 @@ class DTLBProbeCL(Component):
             rdy=lambda: True,
         )
 
+        # Gap 1: epoch_bump CalleeIfcCL — the LSQParent's ic_squash handler
+        # calls this at every squash so pre-squash in-flight translation
+        # responses become stale-epoch responses (consumers discard + the
+        # access re-translates).
+        def _epoch_bump_method():
+            def method(tid=0):
+                if 0 <= tid < s.cfg_max_threads:
+                    s.pending_trans_epoch[tid] = s.pending_trans_epoch[tid] + 1
+
+            return method
+
+        s.epoch_bump = CalleeIfcCL(
+            method=_epoch_bump_method(),
+            rdy=lambda: True,
+        )
+
         # Layer 1: dtlb_resp CalleeIfcCL -- Batch 5: dict queue
         def _dtlb_resp_method():
             # DECISION 1: fault is a FaultInfo descriptor; legacy ints (block
             # tests, identity TLB) normalized via as_fault_info.
-            def method(tag, paddr, fault, miss):
+            # Gap 1/Gap 2: the response echoes the request's epoch (era
+            # stamp) and tlb_hint token ((cgen+1)<<44 | pagefold<<12 |
+            # ident+1) unchanged (MMU §1.2).  Legacy 4-arg callers leave
+            # both at 0 ("unstamped" — the discipline checks are skipped).
+            def method(tag, paddr, fault, miss, epoch=0, hint=0):
                 s.pending_dtlb_resps.append(
                     {
                         "tag": tag,
                         "paddr": paddr,
                         "fault": as_fault_info(fault),
                         "miss": miss,
+                        "epoch": epoch,
+                        "hint": hint,
                     }
                 )
 
@@ -268,6 +329,10 @@ class DTLBProbeCL(Component):
                 entry["dtlb_done"] = False
                 entry["result_sent"] = False
                 entry["l1_cancelled"] = False  # reset for tag reuse (ADR 0015)
+                # Gap 2: record the requesting instruction identity on the
+                # in-flight entry (the response's echoed tlb_hint is checked
+                # against it).
+                entry["ident"] = nr.get("ident", 0)
 
                 # DECISION 1: read the per-request VM context from the
                 # committed CSR state at request-emit time and carry it on
@@ -292,6 +357,36 @@ class DTLBProbeCL(Component):
                 if nr["force_virt"]:
                     ctx.force_virt = True
                 # Send DTLB request (per-request self-contained context)
+                # Gap 1/Gap 2: the request carries the capture tie —
+                # tlb_hint token = ((cgen+1)<<44) | ((vaddr>>12)<<12) |
+                # (ident+1) (the capture's translation-CSR generation tied
+                # to the requesting instruction identity AND its page —
+                # rob_idx alone recycles over a long run, so the page fold
+                # closes the temporal alias; +1 encoding so 0 stays the
+                # unstamped legacy sentinel) and epoch = the current
+                # translation era.  The MMU echoes both unchanged on the
+                # response (§1.2).
+                _token = (
+                    ((ctx.tcsr_gen + 1) << 44)
+                    | (((nr["vaddr"] >> 12) & 0xFFFFFFFF) << 12)
+                    | (((nr.get("ident", 0) + 1) & 0xFFF))
+                )
+                # Gap 1 single-generation record (plan-set 2026-11-14):
+                # the issue-era is the request's CREATION-time value carried
+                # on the payload — stamped into the MMU request unchanged
+                # (never re-read here; the pre-fix dequeue-time re-read
+                # broke the (2b) pairing when an ic_squash bump landed in
+                # the queue hold window).  Untracked legacy/TLBI requests
+                # (era=None) keep the historical dequeue-time stamp.
+                _era = nr.get("era", None)
+                if _era is None:
+                    _era = s.pending_trans_epoch[nr["tid"]]
+                # Gap 1: the activation's era — a response whose echoed
+                # epoch is strictly older than this belongs to a prior
+                # incarnation's request (the slot was re-issued across a
+                # squash) and must not be adopted against the current
+                # activation.
+                entry["req_era"] = _era
                 s.dtlb_req(
                     tag,
                     nr["vaddr"],
@@ -310,6 +405,8 @@ class DTLBProbeCL(Component):
                     ctx.hgatp,
                     ctx.hade_m,
                     ctx.hade_h,
+                    _token,
+                    _era,
                 )
                 # Send speculative L1 probe
                 s.dcache_va_probe_req(
@@ -328,6 +425,69 @@ class DTLBProbeCL(Component):
                 entry = s.next_in_flight[tag]
                 if not entry["active"]:
                     continue
+                # Gap 1 request-generation filter (plan-set 2026-11-14:
+                # narrowed to STRICTLY-OLDER generations only): a response
+                # whose echoed epoch is strictly older than the current
+                # activation's creation-time req_era answers a PRIOR
+                # incarnation's request (re-issued across a squash,
+                # rob_idx may alias).  Drop it untouched — the slot stays
+                # live for the current request's own response (equal/newer
+                # echoes are never dropped here; the stale_epoch stamp
+                # downstream keeps its discard+re-translate pairing).
+                _resp_epoch = resp.get("epoch", 0)
+                if (
+                    _resp_epoch != 0
+                    and _resp_epoch < entry.get("req_era", 0)
+                ):
+                    continue
+                # Gap 2 identity tie: a response carrying a stamped tlb_hint
+                # must match the in-flight entry's requesting instruction
+                # identity (rob_idx) AND its page-fold (rob_idx recycles over
+                # a long run; the page fold closes the temporal alias).  A
+                # mismatch = the response answers a dead incarnation whose
+                # in-flight slot was reused — drop it without touching the
+                # entry (the live occupant's own request is in flight or
+                # already answered).
+                _hint = resp.get("hint", 0)
+                if _hint != 0:
+                    _ident_echo = (_hint & 0xFFF) - 1
+                    _page_echo = (_hint >> 12) & 0xFFFFFFFF
+                    if (
+                        entry.get("ident", 0) != _ident_echo
+                        or ((entry.get("vaddr", 0) >> 12) & 0xFFFFFFFF)
+                        != _page_echo
+                    ):
+                        continue
+                # Gap 1/Gap 2 result stamps (carried to the consumer):
+                # epoch = the echoed request era; stale_epoch = the era
+                # advanced (a squash/fence) since the request was emitted;
+                # capture_stale = the capture's translation-CSR generation
+                # advanced since the request was emitted (a stale-capture
+                # fault must not be architected).
+                _epoch = resp.get("epoch", 0)
+                _stale_epoch = (
+                    _epoch != 0 and _epoch != s.pending_trans_epoch[entry["tid"]]
+                )
+                _capture_stale = False
+                if _hint != 0:
+                    _cur_cgen = 0
+                    if (
+                        s.vm_context_read.rdy.method is not None
+                        and s.vm_context_read.rdy()
+                    ):
+                        try:
+                            _cur_cgen = s.vm_context_read(
+                                entry["tid"]
+                            ).tcsr_gen
+                        except Exception:
+                            _cur_cgen = 0
+                    _capture_stale = ((_hint >> 44) - 1) != _cur_cgen
+                # Stash the stamps for the L1-arm result composition (the
+                # combined result is composed when the probe response lands).
+                entry["resp_epoch"] = _epoch
+                entry["resp_hint"] = _hint
+                entry["resp_stale_epoch"] = _stale_epoch
+                entry["resp_capture_stale"] = _capture_stale
                 entry["paddr"] = resp["paddr"]
                 # Keep the in-flight fault as the int mcause (block-test
                 # contract); the full descriptor lives in the response.
@@ -337,18 +497,18 @@ class DTLBProbeCL(Component):
                     # If fault, send result immediately
                     if resp["fault"].fault_code != 0:
                         entry["l1_cancelled"] = True
-                        # Probe-pair completion (L1D spec 3.3 contract:
-                        # every accepted VAProbeReq is completed by exactly
-                        # one VAProbePA, even on fault/cancel).  The REQ was
-                        # already sent; L1D's two-phase pairing parks it
-                        # until the tag-matched PA arrives.  Send the PA to
-                        # complete the pair even though the probe is
-                        # cancelled -- the late L1 response is ignored below
-                        # (l1_cancelled early-continue).
+                        # Probe-pair completion via the ADR 0059 cancel
+                        # leg: a cancelled probe gets NO PA ever (spec
+                        # §3.3/§3.4) — send dcache_va_probe_cancel so L1D
+                        # frees the parked probe-track entry and synthesizes
+                        # the hit=False abort response.  That abort is
+                        # consumed in order and discarded below
+                        # (l1_cancelled early-continue); every accepted
+                        # VAProbeReq still completes exactly once.
                         if entry["l1_probed"]:
-                            s.dcache_va_probe_pa(
+                            s.dcache_va_probe_cancel(
                                 # cl_check: allow=R32 -- message-dataclass constructor
-                                VAProbePA(tag=tag, paddr=resp["paddr"])
+                                VAProbeCancel(tag=tag)
                             )
                         s.pending_result_queue.append(
                             {
@@ -357,23 +517,27 @@ class DTLBProbeCL(Component):
                                 "fault": resp["fault"],
                                 "l1_hit": False,
                                 "l1_data": 0,
+                                "epoch": _epoch,
+                                "hint": _hint,
+                                "stale_epoch": _stale_epoch,
+                                "capture_stale": _capture_stale,
                             }
                         )
                         entry["result_sent"] = True
                     elif entry["l1_cancelled"]:
                         # DTLB miss recovery (spec 3.4): speculative L1
                         # probe was cancelled -- send translate_result
-                        # with l1_hit=False immediately; parent re-issues
-                        # via dcache_load_pa_req.  Still send
-                        # dcache_va_probe_pa to complete the parked probe
-                        # pair (L1D spec 3.3: every accepted VAProbeReq is
-                        # completed by exactly one VAProbePA, even on
-                        # fault/cancel); the late L1 response is ignored
+                        # with l1_hit=False immediately (§3.4 step 4; parent
+                        # re-issues via dcache_pa_req).  Complete the parked
+                        # probe pair via the ADR 0059 cancel leg (NO PA —
+                        # spec §3.3/§3.4: a cancelled probe never gets a
+                        # PA): L1D frees the probe-track entry and
+                        # synthesizes the hit=False abort, which is ignored
                         # via l1_cancelled.
                         if entry["l1_probed"]:
-                            s.dcache_va_probe_pa(
+                            s.dcache_va_probe_cancel(
                                 # cl_check: allow=R32 -- message-dataclass constructor
-                                VAProbePA(tag=tag, paddr=resp["paddr"])
+                                VAProbeCancel(tag=tag)
                             )
                         s.pending_result_queue.append(
                             {
@@ -382,6 +546,10 @@ class DTLBProbeCL(Component):
                                 "fault": _make_fault_info(),
                                 "l1_hit": False,
                                 "l1_data": 0,
+                                "epoch": _epoch,
+                                "hint": _hint,
+                                "stale_epoch": _stale_epoch,
+                                "capture_stale": _capture_stale,
                             }
                         )
                         entry["result_sent"] = True
@@ -424,6 +592,14 @@ class DTLBProbeCL(Component):
                             "fault": _as_fault_info(entry["fault"]),
                             "l1_hit": resp["hit"],
                             "l1_data": resp["data"],
+                            "epoch": entry.get("resp_epoch", 0),
+                            "hint": entry.get("resp_hint", 0),
+                            "stale_epoch": entry.get(
+                                "resp_stale_epoch", False
+                            ),
+                            "capture_stale": entry.get(
+                                "resp_capture_stale", False
+                            ),
                         }
                     )
                     entry["result_sent"] = True
@@ -442,12 +618,26 @@ class DTLBProbeCL(Component):
         def up_fire_result():
             _n = min(s.cfg_DTLBPorts, len(s.state_result_queue))
             for _r in s.state_result_queue[:_n]:
+                # Gap 1/Gap 2 stamps ride the call as kwargs ONLY when the
+                # response is stamped — legacy/unstamped results keep the
+                # 5-arg shape so the block-test mocks (strict 5-positional
+                # captures) stay green.
+                _stamp_kw = {}
+                if _r.get("epoch", 0):
+                    _stamp_kw["epoch"] = _r["epoch"]
+                if _r.get("hint", 0):
+                    _stamp_kw["hint"] = _r["hint"]
+                if _r.get("stale_epoch", False):
+                    _stamp_kw["stale_epoch"] = True
+                if _r.get("capture_stale", False):
+                    _stamp_kw["capture_stale"] = True
                 s.translate_result(
                     _r["tag"],
                     _r["paddr"],
                     _r["fault"],
                     _r["l1_hit"],
                     _r["l1_data"],
+                    **_stamp_kw,
                 )
             s.pending_fire_count = _n
 
@@ -467,6 +657,10 @@ class DTLBProbeCL(Component):
             M(s.dtlb_resp.rdy) < U(up_process),
             M(s.dcache_va_probe_resp) < U(up_process),
             M(s.dcache_va_probe_resp.rdy) < U(up_process),
+            # Gap 1: the epoch bump (from the LSQ's ic_squash handler) must
+            # land before up_process so same-tick stale responses see it.
+            M(s.epoch_bump) < U(up_process),
+            M(s.epoch_bump.rdy) < U(up_process),
             # 5-layer: next_in_flight mirrored at top of up_process.
         )
 
@@ -482,6 +676,9 @@ class DTLBProbeCL(Component):
                 s.pending_result_queue = []
                 s.state_result_queue = []
                 s.pending_fire_count = 0
+                # Gap 1: reset the translation-epoch counters (R17: match
+                # construct init — start at 1, 0 = unstamped).
+                s.pending_trans_epoch = [1] * s.cfg_max_threads
             else:
                 # commit previous tick's next_in_flight (written by up_process)
                 s.state_in_flight = s.next_in_flight

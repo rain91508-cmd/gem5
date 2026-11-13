@@ -618,6 +618,11 @@ class TestTwoStageFaultShapes:
 
 
 def _seed_dtlb(h, idx, **kwargs):
+    # A real filled entry carries the leaf's A/D bits (Q3-A); the fixture
+    # default represents an A/D-satisfied fill so the §3.1 step-4 A/D rule
+    # does not divert seeded fixtures into walks.
+    kwargs.setdefault("a", True)
+    kwargs.setdefault("d", True)
     h.dut._state_dtlb[idx] = _TLBEntry(valid=True, **kwargs)
 
 
@@ -727,6 +732,8 @@ def _seed_l2(h, si, way, vtag, ppn, size, asid, vmid):
     h.dut._state_l2_size[si][way] = size
     h.dut._state_l2_ppn[si][way] = ppn
     h.dut._state_l2_perm[si][way] = ITLB_PERM_R
+    h.dut._state_l2_a[si][way] = True  # AD-satisfied fill (Q3-A fixture)
+    h.dut._state_l2_d[si][way] = True
     h.dut._state_l2_user[si][way] = False
     h.dut._state_l2_pbmt[si][way] = 0
     h.dut._state_l2_asid[si][way] = asid

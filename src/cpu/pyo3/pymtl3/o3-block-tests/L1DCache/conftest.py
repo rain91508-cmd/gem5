@@ -81,6 +81,7 @@ from o3.interfaces.lsq_dcache_ifc import (  # noqa: E402
     MemoryType,
     StoreDCacheResp,
     StoreToDCacheReq,
+    VAProbeCancel,
     VAProbePA,
     VAProbeReq,
     VAProbeResp,
@@ -230,6 +231,7 @@ class L1DTestHarness(Component):
         s.src_store = InputSource(Type=StoreToDCacheReq)
         s.src_probe_a = InputSource(Type=VAProbeReq)
         s.src_probe_b = InputSource(Type=VAProbePA)
+        s.src_probe_cancel = InputSource(Type=VAProbeCancel)
         s.src_ctrl = InputSource(Type=CacheCtrlCmd)
 
         s.sink_load = RespSink(Type=LoadDCacheResp)
@@ -243,6 +245,7 @@ class L1DTestHarness(Component):
         s.src_store.send //= s.dut.lsq_dcache_store_pa_req
         s.src_probe_a.send //= s.dut.lsq_dcache_va_probe_req
         s.src_probe_b.send //= s.dut.lsq_dcache_va_probe_pa
+        s.src_probe_cancel.send //= s.dut.lsq_dcache_va_probe_cancel
         s.src_ctrl.send //= s.dut.cache_ctrl_cmd
         s.pl2.load_resp_send //= s.dut.l1d_pl2_load_resp
         s.pl2.store_resp_send //= s.dut.l1d_pl2_store_resp
@@ -263,10 +266,13 @@ class L1DTestHarness(Component):
             U(s.src_store.up_drive) < U(s.dut.up_once_stage_refill),
             U(s.src_probe_a.up_drive) < U(s.dut.up_once_stage_refill),
             U(s.src_probe_b.up_drive) < U(s.dut.up_once_stage_refill),
+            U(s.src_probe_cancel.up_drive) < U(s.dut.up_once_stage_refill),
             U(s.src_ctrl.up_drive) < U(s.dut.up_once_stage_refill),
             U(s.pl2.up_drive) < U(s.dut.up_once_stage_refill),
             # Probe Phase A is buffered before Phase B matches its key.
             U(s.src_probe_a.up_drive) < U(s.src_probe_b.up_drive),
+            # A cancel never passes its own req (same pairing rule).
+            U(s.src_probe_a.up_drive) < U(s.src_probe_cancel.up_drive),
         )
 
 
@@ -317,6 +323,10 @@ def make_probe_req(**kwargs):
 
 def make_probe_pa(**kwargs):
     return VAProbePA(**kwargs)
+
+
+def make_probe_cancel(**kwargs):
+    return VAProbeCancel(**kwargs)
 
 
 def make_pl2_load_resp(**kwargs):

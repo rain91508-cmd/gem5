@@ -4,6 +4,80 @@ This file holds the historical session-by-session log entries previously
 inlined in `status.md`. It is a reference archive; for current status,
 open issues, and active TODOs, see [status.md](status.md).
 
+## 2026-11-13 — CI run 42865169163: rounds 2–3 closed, ALL KNOWN REDS GREEN
+
+Plan-set: [2026-11-11-plan-set-ci-run-42865169163.md](superpowers/plans/2026-11-11-plan-set-ci-run-42865169163.md)
+(rounds 2–3 + Gap 1c). Merged & verified, staged as checkpoint.
+
+- **Gap 2** (CSR capture vs speculative translation race + sstatus XS/SD):
+  capture-at-issue tied to instruction identity, stale-capture faults not
+  architected (re-translate + fault re-verification), XS/SD aligned to Spike.
+- **Gap 1** (translation-response epoch discipline): responses carry epoch;
+  post-squash stale-epoch responses discarded + re-translated.
+- **Gap 3** (v-mass family root cause): _finish_walk_into coalesced-waiter
+  fan-out copied the PRIMARY request's PA to every waiter — recomposed per
+  waiter (page base | own offset), I and D sides (D-side latent face was the
+  PA-shaped EA observation). Wrong-PA -> wrong icache line -> poisoned EAs.
+- **Gap 1b** (dirty TESTNUM 4): serialize-after Phase-2 squash silently
+  overwritten by concurrent squashes in the armed window — option-A interlock
+  (absorb; fence walk is a superset) in commit_cl.
+- **Gap 1c** (ma_data cachehier TIMEOUT, round-2 regression): (2b) generation
+  tie compared creation-time vs dequeue-time epoch readings (double-read);
+  bump in between dropped the request's OWN response without re-translate.
+  Single creation-time era record carried through the pipeline; (2b) narrowed
+  to strictly-older. Plus state_trans_epoch MaxThreads sizing slip (LSQParent
+  multi-thread smoke IndexError).
+- Deferred plan-gaps: TLBI stale-scan creation-era record; probe-track
+  release-on-drop (assert-backstopped).
+- Result matrix: -v- family green (slliw 14406), dirty PASS (2543),
+  icache-alias both TBs, ma_data both TBs (9597/9390), LSQParent 268,
+  all suites green.
+
+## 2026-11-11 — CI run 42865169163 regression failures (pyo3-debug two-phase, 7+2 problems)
+
+Plan-set: [2026-11-11-plan-set-ci-run-42865169163.md](superpowers/plans/2026-11-11-plan-set-ci-run-42865169163.md)
+(grill Q1–Q8 + revision round 1). Merged & verified, staged as checkpoint.
+
+- **P1** block-DTLBProbe `test_dtlb_miss_recovery_does_not_send_va_probe_pa` regression
+  (commit 24f5e28378 sent a completing PA on the cancel path, contradicting
+  DTLBProbe §3.3/§3.4): fixed per ADR 0059 **explicit cancel leg** (`VAProbeCancel`),
+  L1D synthesizes the hit=False abort; scoped to LSQ v1. Spec reconcile:
+  DTLBProbe §1.4/§3.2–§3.4 + L1D §1.2a/§2.4/§3.3(6)/§6.1 + ADR 0044 census.
+- **P2+P2R** MMU hit-path A/D (Svade) + §3.7 per-waiter split release: A/D-deficient
+  hit ⇒ miss ⇒ walk; A-shortage faults each waiter by its own cause, D-shortage
+  faults only store/AMO. Fixed rv64si-p-dirty TESTNUM 2/3 and the wrong-cause
+  fan-out (lw wrongly mcause=13).
+- **P3+P3R** sfence.vma→`mmu_fence` producer (commit serialize-after, all/all) +
+  completion handshake + store→walk-read visibility gate (pl2 `peek_fresh`,
+  RegChannel drain overlay). Fixed rv64si-p-icache-alias; mmu_fence previously
+  had NO producer (Inc 5 retired itlb_invalidate).
+- **P4** cachehier out-of-band read per-lane freshness (`peek_line`→(data,cover_mask);
+  `_d_fresh_word` composes overlay→L1D→PL2→mem) + fence.i flush MSHR-drain
+  serialization (replaces Q12 fire-and-forget). Removed the v-{ld_st,st_ld,fence_i}
+  exit=841 garbage-fetch signature.
+- **P5** decode RVC cop=1 (C.FLD/C.FLDSP→8) + dispatch value-range gate
+  (malformed mem size ⇒ illegal instruction). Removed the 5 worker-ERROR crashes.
+  Note: `_extract_mem_size` is hand-written and shadows generated pyisa mem_size
+  semantics — generator-emitted size table recorded as follow-up.
+- **P6** ziccid TIMEOUT = Q15 exclusion never landed in CI: runners now emit
+  `XFAIL-NOTRUN` under PYO3_TB=cachehier (0 wall cost); make_ci_report vocabulary
+  + gate arithmetic extended. Q15 stands (no store-snoop).
+- **P7** make_ci_report.py `fnmatch` module-vs-callable crash + smoke case
+  (tools/test_make_ci_report_smoke.py).
+- Root-cause note: the CI "-v- mass exit=0x0101000000000041" was the v-env
+  Svade handler assert `!(pt[3][..]&0x080) && cause==0xf` putchar stream, not
+  TESTNUM codes (841 = v-env `wtf()`).
+- **ESCALATION (revision cap reached):** two NEW-mechanism gaps remain on
+  cachehier — (1) stale in-flight translation responses survive the
+  serialize-after squash (dirty TESTNUM 4; needs the spec'd-but-unimplemented
+  §3.9 step-5 epoch plumbing); (2) CSR-write vs speculative-translation race
+  (stale sstatus.SUM capture) — root of the remaining -v- family. Awaiting
+  user decision. Secondary: csr sstatus XS/SD vs Spike hard-wired XS=0 (recorded).
+- Verification: 16/16 block suites green (DTLBProbe 32, L1DCache 73, LSQParent 265,
+  IEW 110, ICache 63, ICacheV2 27, PL2 60, Decode 126, Dispatch 50, MMU 103,
+  Commit 78, Testbench 136+1x, TlbiController 11, SQStore 119, LQCore 127,
+  CSRFile 30); p- smoke green both TBs; tooling smoke green.
+
 Original status.md header (at time of split):
 > Last updated: 2026-07-25 (session: PendingVarCheckPass real-issue triage + constraint fixes)
 

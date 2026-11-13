@@ -21,6 +21,7 @@ from conftest import (
     make_load_req,
     make_pl2_load_resp,
     make_pl2_store_resp,
+    make_probe_cancel,
     make_probe_pa,
     make_probe_req,
     make_refill,
@@ -386,7 +387,7 @@ class TestLD5PushStoreRace:
         expect = (base & ~(((1 << 32) - 1) << (8 * 8))) | (
             0x77778888 << (8 * 8)
         )
-        assert h.dut.peek_line(0x600) == expect  # §1.16 freshest view
+        assert h.dut.peek_line(0x600)[0] == expect  # §1.16 freshest view
 
     def test_ld_505_store_to_victim_line_dies_with_victim(self):
         # Store absorbed for line A while line C is pushed into A's PLRU
@@ -548,6 +549,58 @@ class TestLD11Probe:
         tick(h, 2)
         ev = [e.line_addr for e in h.sink_evict.pop_all()]
         assert ev == [0x000]
+
+    def test_ld_1107_cancel_frees_track_and_synthesizes_abort(self):
+        # ADR 0059 cancel leg: a cancelled probe frees its parked track
+        # entry and completes with the synthesized hit=False abort —
+        # exactly one response per accepted probe (§3.3 abort semantics).
+        h = make_harness()
+        h.src_probe_a.pending = make_probe_req(tag=1, vaddr=0x100)
+        tick(h, 1)  # Phase A parked
+        assert h.dut.pending_probe_req[0] is not None
+        h.src_probe_cancel.pending = make_probe_cancel(tag=1)
+        tick(h, 2)  # cancel accept + abort delivery
+        rs = h.sink_probe.pop_all()
+        assert len(rs) == 1  # exactly one response for the accepted probe
+        assert rs[0].tag == 1
+        assert rs[0].hit is False  # synthesized abort
+        assert rs[0].data == 0
+        # Track entry released (both intake legs empty).
+        assert all(e is None for e in h.dut.pending_probe_req)
+        assert all(e is None for e in h.dut.pending_probe_cancel)
+        tick(h, 2)
+        assert h.sink_probe.pop_all() == []  # nothing further
+        # The freed key is reusable: a fresh probe pair completes normally.
+        h.src_probe_a.pending = make_probe_req(tag=1, vaddr=0x100)
+        h.src_probe_b.pending = make_probe_pa(tag=1, paddr=0x100)
+        tick(h, 2)
+        r2 = h.sink_probe.pop_all()[0]
+        assert r2.tag == 1
+        assert r2.hit is False  # empty arrays — plain miss, not an abort
+
+    def test_ld_1108_cancel_releases_probe_track_slot(self):
+        # The probe track is N_rd wide (§2.4): a full track blocks new
+        # probes; a cancel frees its slot and its synthesized abort keeps
+        # the response stream synchronized.
+        h = make_harness()
+        for tag in (1, 2, 3):
+            h.src_probe_a.pending = make_probe_req(tag=tag, vaddr=0x100 * tag)
+            tick(h, 1)  # park one track slot per probe
+        assert all(e is not None for e in h.dut.pending_probe_req)
+        # 4th probe cannot park — held at the source.
+        h.src_probe_a.pending = make_probe_req(tag=4, vaddr=0x400)
+        tick(h, 1)
+        assert h.src_probe_a.pending is not None
+        # Cancel tag=2: slot released, held probe parks; abort synthesized.
+        h.src_probe_cancel.pending = make_probe_cancel(tag=2)
+        tick(h, 2)
+        assert h.src_probe_a.pending is None  # tag=4 accepted into the slot
+        rs = h.sink_probe.pop_all()
+        assert len(rs) == 1
+        assert rs[0].tag == 2 and rs[0].hit is False
+        # No PA for the cancelled key is accepted — the pair is complete.
+        # (A PA here would be a protocol violation; the missing-key assert
+        # is the same hard error the §1.2 contract states.)
 
 
 # ======================================================================

@@ -8,6 +8,7 @@ Every runner writes one line per test, plus an optional `# suite=` header:
     rv64uc-v-rvc                   TIMEOUT (1035s) perm=...
     rv64uc-v-rvc                   TIMEOUT-ERR (1800s) perm=...   # WALL-kill, not a cycle-cap deadlock
     hypervisor-p-2-stage_translation MISSING
+    rv64uziccid-p-ziccid           XFAIL-NOTRUN (0s) tb=cachehier  # Q15: reported, never run
 
 Point this at a directory of such files (one per job/shard) and it merges them
 into a single markdown report -- for the job step summary and the pyo3-ci-report
@@ -35,13 +36,17 @@ JUNIT_STATUS = {"failure": "FAIL", "error": "ERROR", "skipped": "PASS"}
 
 LINE = re.compile(
     r"^(?P<name>\S+)\s+"
-    r"(?P<status>TIMEOUT-ERR|TIMEOUT|PASS|FAIL|ERROR|MISSING)\b"
+    r"(?P<status>TIMEOUT-ERR|TIMEOUT|PASS|FAIL|ERROR|MISSING|XFAIL-NOTRUN)\b"
     r"(?P<rest>.*)$"
 )
 HEADER = re.compile(
     r"^#\s*(?P<key>suite|shard|tests|base_seed|gem5_sha|gem5_ref|tb)\s*=\s*(?P<val>.*?)\s*$"
 )
-STATUSES = ("PASS", "FAIL", "TIMEOUT", "TIMEOUT-ERR", "ERROR", "MISSING")
+STATUSES = ("PASS", "FAIL", "TIMEOUT", "TIMEOUT-ERR", "ERROR", "MISSING", "XFAIL-NOTRUN")
+# Q15 xfail(NOTRUN) rows (plan-set 2026-11-11 P6 / ruling Q7) are NEUTRAL in
+# the gate arithmetic: counted as NEITHER pass NOR failure -- they leave the
+# 'bad' set and NOTPASS untouched (status.md "cachehier 202/204" footing).
+NEUTRAL_STATUSES = ("PASS", "XFAIL-NOTRUN")
 
 
 def grab(pattern, text):
@@ -183,7 +188,9 @@ def counts(rows):
     for r in rows:
         c[r["status"]] = c.get(r["status"], 0) + 1
     c["TOTAL"] = len(rows)
-    c["NOTPASS"] = len(rows) - c["PASS"]
+    # xfail(NOTRUN) is neither pass nor failure (Q15): keep it out of NOTPASS
+    # so a suite whose only non-passes are xfail rows still gates green.
+    c["NOTPASS"] = len(rows) - sum(c.get(s, 0) for s in NEUTRAL_STATUSES)
     return c
 
 
@@ -243,6 +250,7 @@ def build_markdown(rows, meta, appendix=True):
                 f"{c['TIMEOUT']}+{c['TIMEOUT-ERR']}",
                 c["ERROR"],
                 c["MISSING"],
+                c["XFAIL-NOTRUN"],
                 c["TOTAL"],
                 "PASS" if c["NOTPASS"] == 0 else "FAIL",
             ]
@@ -257,6 +265,7 @@ def build_markdown(rows, meta, appendix=True):
             f"{total['TIMEOUT']}+{total['TIMEOUT-ERR']}",
             total["ERROR"],
             total["MISSING"],
+            total["XFAIL-NOTRUN"],
             total["TOTAL"],
             "PASS" if ok else "FAIL",
         ]
@@ -271,13 +280,16 @@ def build_markdown(rows, meta, appendix=True):
             "TIMEOUT",
             "ERROR",
             "MISSING",
+            "XFAIL-NOTRUN",
             "Total",
             "Status",
         ],
         body,
     )
 
-    bad = [r for r in rows if r["status"] != "PASS"]
+    # The 'bad' count: xfail(NOTRUN) rows are excluded alongside PASS (Q15 --
+    # they are expected non-runs, not failures).
+    bad = [r for r in rows if r["status"] not in NEUTRAL_STATUSES]
     L += ["", "## Failures", ""]
     if not bad:
         L.append("None.")
@@ -487,7 +499,8 @@ def main():
     ap.add_argument(
         "--github-annotations",
         action="store_true",
-        help="emit ::error:: workflow commands for each non-PASS test",
+        help="emit ::error:: workflow commands for each failing test "
+        "(PASS and XFAIL-NOTRUN rows are not annotated)",
     )
     ap.add_argument(
         "--warn-suites",
@@ -612,6 +625,7 @@ def main():
         f"PASS: {total['PASS']}  FAIL: {total['FAIL']}  "
         f"TIMEOUT: {total['TIMEOUT']}+{total['TIMEOUT-ERR']}  "
         f"ERROR: {total['ERROR']}  MISSING: {total['MISSING']}  "
+        f"XFAIL-NOTRUN: {total['XFAIL-NOTRUN']}  "
         f"(total={total['TOTAL']})"
     )
 
@@ -624,12 +638,14 @@ def main():
 
         def _is_warn(row):
             return any(
-                row["suite"].startswith(p) or fnmatch(row["suite"], p)
+                row["suite"].startswith(p) or fnmatch.fnmatch(row["suite"], p)
                 for p in warn_suites
             )
 
+        # Annotate the 'bad' set only: xfail(NOTRUN) rows are NEUTRAL (Q15) --
+        # neither error-annotated nor counted as pass.
         bad = sorted(
-            (r for r in rows if r["status"] != "PASS"),
+            (r for r in rows if r["status"] not in NEUTRAL_STATUSES),
             key=lambda r: (r["suite"], r["test"]),
         )
         for r in bad[: args.max_annotations]:

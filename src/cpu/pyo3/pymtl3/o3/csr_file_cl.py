@@ -100,6 +100,27 @@ TRAP_WRITE_KEYS = (
 # R_FV02 forces the loop bound to the literal 12; keep table/bound in sync.
 assert len(TRAP_WRITE_KEYS) == 12
 
+# Gap 2 (plan-set 2026-11-11 revision round 2): CSR keys whose writes
+# affect TRANSLATION and therefore bump the translation-CSR generation
+# (_state_tcsr_gen).  mstatus/sstatus (SUM/MXR/MPRV/MPP), satp/vsatp/hgatp
+# (roots), menvcfg/henvcfg (Svadu ADUE), hstatus (V/SPVP), and the
+# privilege key.  A superset is safe: a spurious bump only costs one
+# re-translation of a still-in-flight request whose capture is re-taken
+# fresh.  Module level (checker: not component variables).
+TRANS_CSR_KEYS = frozenset(
+    (
+        0x100,  # sstatus (folds into mstatus at the write method)
+        0x300,  # mstatus
+        0x180,  # satp
+        0x280,  # vsatp
+        0x680,  # hgatp
+        0x30A,  # menvcfg
+        0x60A,  # henvcfg
+        0x600,  # hstatus
+        MISCREG_PRV_KEY,  # privilege
+    )
+)
+
 
 # ---------------------------------------------------------------------------
 # Trigger module (RISC-V debug spec §5; Spike trigger_count=4).
@@ -195,6 +216,19 @@ class CSRFileCL(Component):
             return result
 
         s._state_csr = _make_csr_storage()
+
+        # Gap 2 (plan-set 2026-11-11 revision round 2): translation-CSR
+        # generation counter per thread.  Bumped (at the @update_ff commit
+        # of a write) whenever a TRANSLATION-AFFECTING CSR write lands:
+        # mstatus/sstatus (0x300/0x100), satp (0x180), vsatp (0x280),
+        # hgatp (0x680), menvcfg (0x30A), henvcfg (0x60A), hstatus (0x600),
+        # or the privilege key (MISCREG_PRV_KEY).  read_vm_context stamps
+        # the current value onto every VMContext capture; a translation
+        # fault computed under a capture whose gen has since advanced is a
+        # STALE-capture fault (the capture predates a retired CSR write)
+        # and must not be architected (MMU_Block_Spec delta: CSR-capture
+        # contract).  Starts at 1 so 0 is the "unstamped" legacy sentinel.
+        s._state_tcsr_gen = [1] * s._cfg_max_threads
 
         # D9: physical fflags SRAM — _state_fflags[phys_idx] holds the
         # speculative 8-bit fcsr composite. Index 0 is the initial mapping
@@ -372,6 +406,22 @@ class CSRFileCL(Component):
                 return s._state_fflags[_phys_idx] & 0xFF
             return 0
 
+        # R32: construct-local helper for the mstatus/sstatus read view.
+        # Gap 2 #3 (plan-set 2026-11-11 revision round 2): sstatus XS/SD
+        # derivation aligned with Spike.  Spike hard-wires XS=0 (no custom
+        # extensions -> SSTATUS_XS is not writable and reads 0) and derives
+        # SD at read/write time (base_status_csr_t::adjust_sd): SD = 1 iff
+        # FS == Dirty(3)  [XS is 0 and this model keeps VS unused, so the
+        # FS term is the whole derivation].  The old CL derivation echoed
+        # the raw stored bits 63 (SD) and 16:15 (XS), diverging from Spike
+        # whenever software wrote them.
+        def _derive_status_view(val):
+            v = val & ~0x18000  # XS hard-wired 0 (read-only-zero)
+            v &= ~(1 << 63)  # SD is derived, never architecturally stored
+            if (v & 0x6000) == 0x6000:  # FS == Dirty
+                v |= 1 << 63
+            return v
+
         def _read_method(tid=0, csr_num=0):
             # Return committed CSR value only (no write-forwarding).
             # CSR instructions are non-speculative (IsNonSpeculative=True,
@@ -409,7 +459,11 @@ class CSRFileCL(Component):
             # from mstatus on the fly. Without this, `csrr a0, sstatus`
             # reads absent key -> 0 instead of UXL=2 (rv64si-p-csr test_18).
             if csr_num == 0x100:
-                return s._state_csr[tid].get(0x300, 0) & 0x80000003000DE122
+                # Gap 2 #3: XS hard-wired 0 / SD derived (Spike adjust_sd) —
+                # applied to the S-mode view after the field mask.
+                return _derive_status_view(
+                    s._state_csr[tid].get(0x300, 0) & 0x80000003000DE122
+                )
             # G-E (plan-set 2026-08-25): sip (0x144) is the S-mode view of
             # mip (0x344) — reads reflect the folded view (S-mode writable
             # subset 0x222), same idiom as the sstatus read above. No 0x144
@@ -420,6 +474,10 @@ class CSRFileCL(Component):
             # reflect the folded view (0x222 subset).
             if csr_num == 0x104:
                 return s._state_csr[tid].get(0x304, 0) & 0x222
+            # Gap 2 #3: mstatus carries the same XS/SD derivation as the
+            # sstatus view (Spike: XS hard-wired 0, SD derived from FS).
+            if csr_num == 0x300:
+                return _derive_status_view(_val)
             return _val
 
         s.read = CalleeIfcCL(
@@ -448,7 +506,7 @@ class CSRFileCL(Component):
         # DTLBProbe caller mutates ctx.force_virt on the returned object, so
         # a shared pre-allocated struct would alias (same idiom as
         # decode_cl's _make_* helpers).
-        def _build_vm_context(_state, _mstatus):
+        def _build_vm_context(_state, _mstatus, _tcsr_gen=0):
             return VMContext(
                 cur_priv=_state.get(MISCREG_PRV_KEY, 3),
                 mprv=bool((_mstatus >> 17) & 0x1),
@@ -468,12 +526,17 @@ class CSRFileCL(Component):
                 hade_m=bool((_state.get(0x30A, 0) >> 61) & 0x1),  # menvcfg
                 hade_h=bool((_state.get(0x60A, 0) >> 61) & 0x1),  # henvcfg
                 size=0,
+                # Gap 2: the capture's translation-CSR generation (the tie
+                # used by the stale-capture fault gate downstream).
+                tcsr_gen=_tcsr_gen,
             )
 
         def _read_vm_context_method(tid=0):
             _state = s._state_csr[tid]
             _mstatus = _state.get(0x300, 0)
-            return _build_vm_context(_state, _mstatus)
+            return _build_vm_context(
+                _state, _mstatus, s._state_tcsr_gen[tid]
+            )
 
         s.read_vm_context = CalleeIfcCL(
             method=_read_vm_context_method,
@@ -506,11 +569,13 @@ class CSRFileCL(Component):
                 # sstatus (0x100) is the S-mode view of mstatus (0x300) —
                 # RISC-V privileged spec §4.1.1. Writes fold into mstatus;
                 # no 0x100 key is ever created. RV64 sstatus RW mask
-                # 0x3000DE122 (the RO SD bit 63 is excluded); then apply
-                # the same UXL/SXL WARL preservation as the mstatus write
-                # below so a `csrw sstatus, x0` cannot wipe UXL/SXL.
+                # 0x3000C6122 (the RO SD bit 63 is excluded; Gap 2 #3:
+                # XS [16:15] is hard-wired 0 per Spike — not writable);
+                # then apply the same UXL/SXL WARL preservation as the
+                # mstatus write below so a `csrw sstatus, x0` cannot wipe
+                # UXL/SXL.
                 cur = s._state_csr[tid].get(0x300, 0)
-                value = (cur & ~0x3000DE122) | (value & 0x3000DE122)
+                value = (cur & ~0x3000C6122) | (value & 0x3000C6122)
                 value = (value & ~0xA00000000) | (cur & 0xA00000000)
                 csr_num = 0x300
             elif csr_num == 0x144:
@@ -543,8 +608,13 @@ class CSRFileCL(Component):
                 # Grill-approved (2026-08-12): write-side masking — OR the
                 # current WARL bits back into the incoming value so no
                 # csrwi/csrs/csrrc/csrrw can destroy them.
+                # Gap 2 #3: SD (63) and XS (16:15) are read-only — SD is
+                # derived at read time (Spike adjust_sd), XS is hard-wired
+                # 0 (Spike: not writable without custom extensions).  Mask
+                # them out of every write.
                 cur = s._state_csr[tid].get(0x300, 0)
                 value = (value & ~0xA00000000) | (cur & 0xA00000000)
+                value &= ~0x8000000000018000
             elif csr_num == TRIGGER_TSELECT:
                 # tselect: WARL — only indices below TRIGGER_COUNT stick
                 # (Spike tselect_csr_t: `(val < TM.count()) ? val : read()`).
@@ -610,9 +680,11 @@ class CSRFileCL(Component):
                     # mstatus: preserve the WARL UXL[33:32]/SXL[35:34]
                     # fields (same idiom as _write_method 0x300 case) — the
                     # CSR SFU's trap/return mstatus RMW must not destroy
-                    # them (rv64mi-p-csr reads UXL back).
+                    # them (rv64mi-p-csr reads UXL back).  Gap 2 #3: SD/XS
+                    # are read-only (SD derived at read, XS hard-wired 0).
                     _cur = s._state_csr[tid].get(0x300, 0)
                     _val = (_val & ~0xA00000000) | (_cur & 0xA00000000)
+                    _val &= ~0x8000000000018000
                 _clean[_csr_num] = _val
             s._pending_trap_write = (tid, _clean)
 
@@ -733,6 +805,9 @@ class CSRFileCL(Component):
                 # all slots disabled type=15). Match construct init (R17).
                 s._state_tselect = _make_tselect_state()
                 s._state_triggers = _make_triggers_state()
+                # Gap 2: reset the translation-CSR generation counters
+                # (R17: match construct init — start at 1, 0 = unstamped).
+                s._state_tcsr_gen = [1] * s._cfg_max_threads
                 for tid in range(s._cfg_max_threads):
                     s._state_csr[tid] = {
                         0x301: MISA_DEFAULT,  # misa
@@ -783,6 +858,13 @@ class CSRFileCL(Component):
                             s._state_csr[_ttid][_csr_num] = (
                                 _updates[_csr_num]
                             )
+                            # Gap 2: translation-affecting trap/return
+                            # updates (mstatus, privilege) bump the
+                            # translation-CSR generation.
+                            if _csr_num in TRANS_CSR_KEYS:
+                                s._state_tcsr_gen[_ttid] = (
+                                    s._state_tcsr_gen[_ttid] + 1
+                                )
                     s._pending_trap_write = None
                 if s._pending_write is not None:
                     tid, csr_num, value = s._pending_write
@@ -805,6 +887,13 @@ class CSRFileCL(Component):
                             s._state_triggers[tid][_slot]["tdata3"] = value
                     else:
                         s._state_csr[tid][csr_num] = value
+                        # Gap 2: translation-affecting CSR writes bump the
+                        # translation-CSR generation at the landing edge
+                        # (the write is architecturally visible from here).
+                        if csr_num in TRANS_CSR_KEYS:
+                            s._state_tcsr_gen[tid] = (
+                                s._state_tcsr_gen[tid] + 1
+                            )
                     s._pending_write = None
 
         # read() returns only committed _state_csr (no write-forwarding from

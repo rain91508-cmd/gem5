@@ -44,6 +44,14 @@ spec §2.1 field list so the §3.1 step-4 hit-time permission check can
 re-evaluate the request's cur_priv/sum/mxr regime against the SAME rules
 the walk applied (a hit re-check with fewer rules would let a hit succeed
 where a walk would fault).  The frozen wire forms are untouched.
+
+A/D note (plan-set 2026-11-11 P2, ruling Q3-A): ``_TLBEntry`` also
+carries the leaf ``a``/``d`` bits captured at fill, and the §3.1 step-4
+hit check applies the A/D rule — a store/AMO requires d=1, ANY access
+requires a=1; a failing hit is treated as a MISS and walked (§3.7
+decides: Svadu CAS where ADUE=1, page fault where ADUE=0).  The AD
+step's access class is the command UNION of the walker's request and
+every coalesced waiter.  See _docs_delta/MMU_Block_Spec_delta.md.
 """
 
 import os
@@ -143,6 +151,16 @@ def _guest_fault_code(req):
     if req is None:
         return 0x14
     return 0x17 if req.cmd in (CMD_ST, CMD_ATOM_W) else 0x15
+
+
+def _ad_hit_ok(a, d, is_store):
+    """The §3.1 step-4 A/D rule (plan-set 2026-11-11 P2, ruling Q3-A):
+    a store/AMO command requires d=1; ANY access requires a=1.  Failure
+    at any answer path (L1 hit, L2-hit refill answer, walker release)
+    treats the translation as a MISS — the walk applies §3.7 (Svadu CAS
+    where ADUE=1, page fault where ADUE=0).  Hit-time Svadu CAS is NOT
+    this round (see the spec delta appendix)."""
+    return a and (d or not is_store)
 
 
 def _sv39_parse_pte(pte, level, vaddr, cmd, is_dside, sum_, mxr, cur_priv):
@@ -296,6 +314,12 @@ class _TLBEntry:
     asid: int = 0
     vmid: int = 0
     perm: int = 0
+    # Leaf A/D bits captured at fill (§2.1/§2.2 a/d fields, plan-set
+    # 2026-11-11 P2 / ruling Q3-A): the §3.1 step-4 hit check consults
+    # them (a store/AMO requires d=1; ANY access requires a=1) — an
+    # A/D-deficient hit is treated as a MISS and walked (§3.7).
+    a: bool = False
+    d: bool = False
     global_: bool = False
     user: bool = False
     pbmt: int = 0
@@ -346,6 +370,11 @@ class _WalkState:
     leaf_size: int = _PAGE_4K
     leaf_pbmt: int = 0
     leaf_user: bool = False
+    # Leaf A/D bits as currently in hand (Q3-A): captured at every leaf
+    # parse/re-parse; the fill writes them into the entry and the release
+    # gate re-checks them against the AD-step command union.
+    leaf_a: bool = False
+    leaf_d: bool = False
     ad_retries: int = 0
     waiters: tuple = ()  # coalesced _QueuedMiss entries (§3.6)
     gen: int = 0  # fence generation at acceptance (§3.9; stamped Inc 5)
@@ -370,6 +399,8 @@ class _WalkState:
     g_leaf_size: int = _PAGE_4K
     g_leaf_pbmt: int = 0
     g_leaf_user: bool = False
+    g_leaf_a: bool = False  # G leaf A/D bits (Q3-A, fold for combined)
+    g_leaf_d: bool = False
     g_leaf_need_ad: bool = False
     g_leaf_level: int = 0  # G level the G leaf was found at (re-parse)
     leaf_need_ad: bool = False  # VS leaf's A/D shortfall (two-stage deferred)
@@ -385,6 +416,15 @@ class _WalkState:
     ad_targets: tuple = ()  # pending A/D CAS targets ("vs"/"g")
     ad_target: str = ""  # the CAS currently in flight
     ad_reread_g: bool = False  # ad_reread re-reads the G leaf PTE
+    # P2R (revision round 1, per-waiter split release): set at the §3.7
+    # release gate when the ADUE=0 shortfall is D-only (leaf A set, D
+    # clear, store/AMO in the command union) and at least one requester
+    # is a load/fetch.  The fill + fan-out then fault every store/AMO
+    # requester with ITS page-fault code (15 / guest 0x17) and release
+    # the load/fetch requesters normally with the filled (a=1, d=0)
+    # entry.  An A shortfall never splits (every access requires A) and
+    # a pure-store D-only walk keeps MMU-T15 (fault, no fill).
+    split_release: bool = False
 
 
 @dataclass
@@ -491,6 +531,8 @@ class MMUCL(Component):
             asid=0,
             vmid=0,
             perm=0,
+            a=False,
+            d=False,
             global_=False,
             user=False,
             pbmt=0,
@@ -504,6 +546,8 @@ class MMUCL(Component):
                 asid=asid,
                 vmid=vmid,
                 perm=perm,
+                a=a,
+                d=d,
                 global_=global_,
                 user=user,
                 pbmt=pbmt,
@@ -625,6 +669,9 @@ class MMUCL(Component):
         s._state_l2_asid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
         s._state_l2_vmid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
         s._state_l2_global = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        # Leaf A/D bits per row (Q3-A, §2.3 as §2.1): captured at fill.
+        s._state_l2_a = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+        s._state_l2_d = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
         # Row FLAVOR (Inc 7): 0 = single-stage VA->PA, 1 = combined VA->PA
         # (D13), 2 = G-stage GPA->PA (the nested G walk's own leaf, §3.5).
         # A G row answers only G-walk lookups; request lookups skip it.
@@ -1099,6 +1146,8 @@ class MMUCL(Component):
                 asid=s._state_l2_asid[si][way],
                 vmid=s._state_l2_vmid[si][way],
                 perm=s._state_l2_perm[si][way],
+                a=s._state_l2_a[si][way],
+                d=s._state_l2_d[si][way],
                 global_=s._state_l2_global[si][way],
                 user=s._state_l2_user[si][way],
                 pbmt=s._state_l2_pbmt[si][way],
@@ -1469,36 +1518,52 @@ class MMUCL(Component):
                     hit = _l1_lookup(
                         s._state_dtlb, s._cfg_dtlb_size, vaddr, asid, req_vmid
                     )
-                    if hit >= 0:
-                        if _resp_room_d():
-                            e = s._state_dtlb[hit]
-                            # §3.1 step 4: hit-time permission check against
-                            # the request's cmd/cur_priv/sum/mxr regime.
-                            eff = _d_eff_priv(req)
-                            s_mode = eff == 1
-                            if e.user and s_mode and not req.sum:
-                                s._next_d_resp_req = _d_fault(req, pcode)
-                            elif not e.user and eff == 0:
-                                s._next_d_resp_req = _d_fault(req, pcode)
-                            elif req.cmd == CMD_LD and not (
-                                (e.perm & ITLB_PERM_R)
-                                or (req.mxr and (e.perm & ITLB_PERM_X))
-                            ):
-                                s._next_d_resp_req = _d_fault(req, pcode)
-                            elif req.cmd in (CMD_ST, CMD_ATOM_W) and not (
-                                e.perm & ITLB_PERM_W
-                            ):
-                                s._next_d_resp_req = _d_fault(req, pcode)
-                            else:
-                                s._next_d_resp_req = _d_hit_resp(req, e)
-                                s._next_dtlb_touch_req = hit
+                    is_store = req.cmd in (CMD_ST, CMD_ATOM_W)
+                    walk_it = hit < 0
+                    if hit >= 0 and _resp_room_d():
+                        e = s._state_dtlb[hit]
+                        # §3.1 step 4: hit-time permission check against
+                        # the request's cmd/cur_priv/sum/mxr regime.
+                        eff = _d_eff_priv(req)
+                        s_mode = eff == 1
+                        if e.user and s_mode and not req.sum:
+                            s._next_d_resp_req = _d_fault(req, pcode)
                             s._pending_dreq = None
-                    else:
-                        # §3.3 step 3: L1 miss → the shared L2 is probed.
+                        elif not e.user and eff == 0:
+                            s._next_d_resp_req = _d_fault(req, pcode)
+                            s._pending_dreq = None
+                        elif req.cmd == CMD_LD and not (
+                            (e.perm & ITLB_PERM_R)
+                            or (req.mxr and (e.perm & ITLB_PERM_X))
+                        ):
+                            s._next_d_resp_req = _d_fault(req, pcode)
+                            s._pending_dreq = None
+                        elif is_store and not (e.perm & ITLB_PERM_W):
+                            s._next_d_resp_req = _d_fault(req, pcode)
+                            s._pending_dreq = None
+                        elif not _ad_hit_ok(e.a, e.d, is_store):
+                            # §3.1 step-4 A/D rule (Q3-A): an A/D-deficient
+                            # hit is treated as a MISS — the walk applies
+                            # §3.7 (Svadu CAS where ADUE=1, page fault
+                            # where ADUE=0).  Not consumed here: the miss
+                            # path below takes it.
+                            walk_it = True
+                        else:
+                            s._next_d_resp_req = _d_hit_resp(req, e)
+                            s._next_dtlb_touch_req = hit
+                            s._pending_dreq = None
+                    elif hit >= 0:
+                        # Answer slot full: hold the request in place and
+                        # retry next cycle (unchanged behavior).
+                        walk_it = False
+                    if walk_it:
+                        # §3.3 step 3: L1 miss (or A/D-deficient hit
+                        # degraded to a miss) → the shared L2 is probed.
                         # A hit REFILLS the requesting L1 and answers from
                         # the refilled entry (zero PTE reads, l1_hit=False
                         # — an L2 hit is not a DTLB hit, §1.2).
                         si, way = _l2_probe(vaddr, asid, req_vmid)
+                        l2_walk = way < 0
                         if way >= 0 and _resp_room_d():
                             e2 = _l2_row_entry(si, way)
                             # Hit-time permission re-check (same rules the
@@ -1507,17 +1572,23 @@ class MMUCL(Component):
                             s_mode = eff == 1
                             if e2.user and s_mode and not req.sum:
                                 s._next_d_resp_req = _d_fault(req, pcode)
+                                s._pending_dreq = None
                             elif not e2.user and eff == 0:
                                 s._next_d_resp_req = _d_fault(req, pcode)
+                                s._pending_dreq = None
                             elif req.cmd == CMD_LD and not (
                                 (e2.perm & ITLB_PERM_R)
                                 or (req.mxr and (e2.perm & ITLB_PERM_X))
                             ):
                                 s._next_d_resp_req = _d_fault(req, pcode)
-                            elif req.cmd in (CMD_ST, CMD_ATOM_W) and not (
-                                e2.perm & ITLB_PERM_W
-                            ):
+                                s._pending_dreq = None
+                            elif is_store and not (e2.perm & ITLB_PERM_W):
                                 s._next_d_resp_req = _d_fault(req, pcode)
+                                s._pending_dreq = None
+                            elif not _ad_hit_ok(e2.a, e2.d, is_store):
+                                # Q3-A: the same A/D rule covers the
+                                # L2-hit refill answer → walk.
+                                l2_walk = True
                             else:
                                 dvictim = _lru_victim(
                                     s._state_dtlb, s._state_dtlb_recency,
@@ -1534,8 +1605,10 @@ class MMUCL(Component):
                                     epoch=req.epoch,
                                     tlb_hint=req.tlb_hint,
                                 )
-                            s._pending_dreq = None
-                        else:
+                                s._pending_dreq = None
+                        elif way >= 0:
+                            l2_walk = True  # answer slot full: walk (as before)
+                        if l2_walk:
                             # §2.6: miss → miss queue; a full queue holds the
                             # request in place (never dropped).  Coalescing
                             # (§3.6) is evaluated at the GRANT point in
@@ -1577,30 +1650,43 @@ class MMUCL(Component):
                     hit = _l1_lookup(
                         s._state_itlb, s._cfg_itlb_size, vaddr, asid, req_vmid
                     )
-                    if hit >= 0:
-                        if _resp_room_i():
-                            e = s._state_itlb[hit]
-                            # Hit-time U/S fetch re-check (F5).
-                            if (e.user and ireq.itlb_req_cur_priv == 1) or (
-                                not e.user and ireq.itlb_req_cur_priv == 0
-                            ):
-                                s._next_i_resp_req = _i_fault(ireq, pcode)
-                            else:
-                                s._next_i_resp_req = _i_hit_resp(ireq, e)
-                                s._next_itlb_touch_req = hit
+                    walk_it = hit < 0
+                    if hit >= 0 and _resp_room_i():
+                        e = s._state_itlb[hit]
+                        # Hit-time U/S fetch re-check (F5).
+                        if (e.user and ireq.itlb_req_cur_priv == 1) or (
+                            not e.user and ireq.itlb_req_cur_priv == 0
+                        ):
+                            s._next_i_resp_req = _i_fault(ireq, pcode)
                             s._pending_ireq = None
-                    else:
+                        elif not _ad_hit_ok(e.a, e.d, False):
+                            # Q3-A: ANY access requires a=1 — an A=0 hit
+                            # is treated as a MISS and walked (§3.7).
+                            walk_it = True
+                        else:
+                            s._next_i_resp_req = _i_hit_resp(ireq, e)
+                            s._next_itlb_touch_req = hit
+                            s._pending_ireq = None
+                    elif hit >= 0:
+                        walk_it = False  # answer slot full: hold and retry
+                    if walk_it:
                         # §3.3 step 3: I-side L2 probe — a hit refills the
                         # ITLB and answers (l1_hit=False on the D wire is
                         # the D-side counterpart; I-side responses carry no
                         # l1_hit field — the I-cache re-runs its lookup).
                         si, way = _l2_probe(vaddr, asid, req_vmid)
+                        l2_walk = way < 0
                         if way >= 0 and _resp_room_i():
                             e2 = _l2_row_entry(si, way)
                             if (e2.user and ireq.itlb_req_cur_priv == 1) or (
                                 not e2.user and ireq.itlb_req_cur_priv == 0
                             ):
                                 s._next_i_resp_req = _i_fault(ireq, pcode)
+                                s._pending_ireq = None
+                            elif not _ad_hit_ok(e2.a, e2.d, False):
+                                # Q3-A: the same A/D rule covers the
+                                # L2-hit refill answer → walk.
+                                l2_walk = True
                             else:
                                 ivictim = _lru_victim(
                                     s._state_itlb, s._state_itlb_recency,
@@ -1619,8 +1705,10 @@ class MMUCL(Component):
                                     itlb_resp_fault=ITLB_FAULT_NONE,
                                     itlb_resp_fault_addr=0,
                                 )
-                            s._pending_ireq = None
-                        else:
+                                s._pending_ireq = None
+                        elif way >= 0:
+                            l2_walk = True  # answer slot full: walk (as before)
+                        if l2_walk:
                             # §2.6 (I-side form); coalescing at the grant
                             # point (see the D-side note above).
                             if s._state_missq_i_count < s._cfg_missq_size:
@@ -1946,6 +2034,11 @@ class MMUCL(Component):
                 nw.timer = s._cfg_walk_level_latency
                 nw.ad_retries = 0
                 nw.waiters = ()
+                # P2R: the split-release marker is walk-scoped state — a
+                # stale carry-over through _copy_walk would partition the
+                # NEXT walk's fan-out (a clean store walk would answer its
+                # own request with a fault).
+                nw.split_release = False
                 nw.gen = grant.gen  # §2.5: fence generation at acceptance
                 # Inc 7 (§3.5, D13): the two-stage regime and its roots ride
                 # the walk.  The VS walk starts at the vsatp root — a GPA,
@@ -2017,7 +2110,81 @@ class MMUCL(Component):
             (§3.6 step 2), and answer the walker's own request with
             l1_hit=False (§1.2).  ``combined`` marks the one combined
             VA->PA entry of D13 (tagged (ASID, VMID), permissions folded by
-            the caller)."""
+            the caller).
+
+            Release gate (Q3-A + P2R): the fill and the fan-out release
+            only when the leaf satisfies the AD step's command UNION —
+            the walker's own request plus EVERY coalesced waiter's
+            command.  A waiter may coalesce after the AD CAS was issued
+            (the walk stays active across the CAS flight), so the union is
+            re-evaluated HERE, at the release point; an unsatisfied union
+            re-enters the AD step (Svadu CAS where ADUE=1).  Where ADUE=0
+            the release is PER-WAITER (P2R, revision round 1): an A
+            shortfall faults every requester by ITS access type; a
+            D-only shortfall faults only the store/AMO requesters (cause
+            15) and releases the load/fetch requesters with the filled
+            (a=1, d=0) entry (pure-store keeps MMU-T15 — fault, no fill).
+            A load-walk-filled entry must not release a store waiter when
+            d=0."""
+            store_u = _ad_need_store(nxt)
+            # Folded entry A/D (§2.1 a/d fields): both stages' bits for a
+            # combined entry (the intersection form used for perm).
+            ent_a = nxt.leaf_a and (nxt.g_leaf_a if combined else True)
+            ent_d = nxt.leaf_d and (nxt.g_leaf_d if combined else True)
+            # P2R: a set split_release re-enters here (two-stage mixed
+            # case — one leaf's CAS ran after the split was classified)
+            # and skips the gate: the fill + split fan-out below proceed
+            # with the leaf's own (a=1, d=0).
+            if not nxt.split_release and not _ad_hit_ok(
+                ent_a, ent_d, store_u
+            ):
+                if combined:
+                    nxt.leaf_need_ad = (not nxt.leaf_a) or (
+                        store_u and not nxt.leaf_d
+                    )
+                    nxt.g_leaf_need_ad = (not nxt.g_leaf_a) or (
+                        store_u and not nxt.g_leaf_d
+                    )
+                    _two_stage_update_ad(widx, nxt)
+                    return
+                is_dside = nxt.req is not None
+                hade = nxt.req.hade_m if is_dside else nxt.ireq.itlb_req_hade_m
+                if not hade:
+                    # P2R (revision round 1) split release.  An A
+                    # shortfall (ANY access requires A) faults every
+                    # requester by ITS access type (12 instr / 13 load /
+                    # 15 store-AMO); a D-only shortfall splits the
+                    # release — store/AMO requesters fault (cause 15 /
+                    # guest 0x17), load/fetch requesters release
+                    # normally with the filled (a=1, d=0) entry.  A
+                    # pure-store D-only walk keeps MMU-T15: fault, no
+                    # fill.
+                    if (not nxt.leaf_a) or _all_store_requesters(nxt):
+                        _finish_walk_fault_into(widx, nxt)
+                        return
+                    nxt.split_release = True
+                else:
+                    # Svadu leaf-only CAS through PL2 (§3.7 step 2) under the
+                    # current union, as a STORE-class write.
+                    pte = nxt.leaf_pte
+                    new_pte = pte
+                    if not (pte & _PTE_A):
+                        new_pte |= _PTE_A
+                    if store_u and not (pte & _PTE_D):
+                        new_pte |= _PTE_D
+                    nxt.leaf_new_pte = new_pte
+                    nxt.wait_ad = True
+                    nxt.ad_target = "vs"
+                    s.mmu_pl2_ad_write(
+                        MMUADWrite(
+                            paddr=nxt.leaf_pte_paddr,
+                            expected_pte=pte,
+                            new_pte=new_pte,
+                            id=widx,
+                        )
+                    )
+                    _stage_walker(widx, nxt)
+                    return
             vaddr = _walk_req_vaddr(nxt)
             is_dside = nxt.req is not None
             asid, _vmid, _vs, _hg = _walk_ctx(nxt)
@@ -2030,6 +2197,8 @@ class MMUCL(Component):
                     asid=asid,
                     vmid=vmid,
                     perm=nxt.leaf_perm,
+                    a=ent_a,
+                    d=ent_d,
                     global_=nxt.leaf_global,
                     user=nxt.leaf_user,
                     pbmt=nxt.leaf_pbmt,
@@ -2040,14 +2209,23 @@ class MMUCL(Component):
                 )
                 s._next_dtlb_fill.append((victim, entry))
                 s._next_dtlb_touch_walk.append(victim)
-                s._next_d_resp_walk.append(_make_translate_result(
-                    tag=nxt.req.tag,
-                    paddr=nxt.leaf_paddr,
-                    memory_type=_classify(nxt.leaf_pbmt),
-                    l1_hit=False,
-                    epoch=nxt.req.epoch,
-                    tlb_hint=nxt.req.tlb_hint,
-                ))
+                if nxt.split_release and nxt.req.cmd in (
+                    CMD_ST, CMD_ATOM_W
+                ):
+                    # P2R split: the owner's own store/AMO demand takes
+                    # its page fault under its own key (cause 15).
+                    s._next_d_resp_walk.append(_d_fault(
+                        nxt.req, _split_fault_code(nxt, nxt.req)
+                    ))
+                else:
+                    s._next_d_resp_walk.append(_make_translate_result(
+                        tag=nxt.req.tag,
+                        paddr=nxt.leaf_paddr,
+                        memory_type=_classify(nxt.leaf_pbmt),
+                        l1_hit=False,
+                        epoch=nxt.req.epoch,
+                        tlb_hint=nxt.req.tlb_hint,
+                    ))
             else:
                 entry = _make_entry(
                     valid=True,
@@ -2057,6 +2235,8 @@ class MMUCL(Component):
                     asid=asid,
                     vmid=vmid,
                     perm=nxt.leaf_perm,
+                    a=ent_a,
+                    d=ent_d,
                     global_=nxt.leaf_global,
                     user=nxt.leaf_user,
                     pbmt=nxt.leaf_pbmt,
@@ -2079,20 +2259,36 @@ class MMUCL(Component):
             # answered under ITS OWN key — its own echoed epoch/tlb_hint
             # (D-side) or txn_id (I-side).  A faulting walk answers its
             # waiters with the fault (handled in _finish_walk_fault_into).
+            # P2R split release: a store/AMO waiter takes its page fault
+            # (cause 15 / guest 0x17) while load/fetch waiters release
+            # normally with the filled (a=1, d=0) entry.
+            # Payload recomposition (Gap 3, revision round 3): each
+            # waiter's response paddr is recomposed from THAT waiter's
+            # vaddr against the just-filled entry (page base of
+            # nxt.leaf_paddr per nxt.leaf_size | the waiter's own page
+            # offset within the leaf) — never the primary request's whole
+            # leaf_paddr.  _l1_hit_paddr(entry, waiter_vaddr) is exactly
+            # (leaf_paddr & ~(leaf_size-1)) | (vaddr_i & (leaf_size-1)).
             for att in nxt.waiters:
                 if att.is_i:
                     s._next_i_resp_walk.append(_make_itlb_resp(
                         itlb_resp_valid=True,
                         itlb_resp_txn_id=att.ireq.itlb_req_txn_id,
-                        itlb_resp_paddr=nxt.leaf_paddr,
+                        itlb_resp_paddr=_l1_hit_paddr(
+                            entry, att.ireq.itlb_req_vaddr
+                        ),
                         itlb_resp_perm=nxt.leaf_perm,
                         itlb_resp_fault=ITLB_FAULT_NONE,
                         itlb_resp_fault_addr=0,
                     ))
+                elif nxt.split_release and _req_is_store(att):
+                    s._next_d_resp_walk.append(_d_fault(
+                        att.dreq, _split_fault_code(nxt, att.dreq)
+                    ))
                 else:
                     s._next_d_resp_walk.append(_make_translate_result(
                         tag=att.dreq.tag,
-                        paddr=nxt.leaf_paddr,
+                        paddr=_l1_hit_paddr(entry, att.dreq.vaddr),
                         memory_type=_classify(nxt.leaf_pbmt),
                         l1_hit=False,
                         epoch=att.dreq.epoch,
@@ -2115,12 +2311,6 @@ class MMUCL(Component):
             si, way, evict = _l2_plan_fill(
                 vaddr, l2_size, asid, vmid=vmid, combined=combined
             )
-            if os.environ.get("PYO3_MMU_SPY"):
-                print(
-                    "  FILL w%d set=%d way=%d base=%#x size=%d ppn=%#x vaddr=%#x leaf_size=%d waiters=%d"
-                    % (widx, si, way, l2_base, l2_size, l2_ppn, vaddr,
-                       nxt.leaf_size, len(nxt.waiters))
-                )
             s._next_l2_fill.append(dict(
                 set=si,
                 way=way,
@@ -2128,6 +2318,8 @@ class MMUCL(Component):
                 size=l2_size,
                 ppn=l2_ppn,
                 perm=nxt.leaf_perm,
+                a=ent_a,
+                d=ent_d,
                 user=nxt.leaf_user,
                 pbmt=nxt.leaf_pbmt,
                 asid=asid,
@@ -2233,6 +2425,55 @@ class MMUCL(Component):
         def _is_store(nxt):
             return nxt.req is not None and nxt.req.cmd in (CMD_ST, CMD_ATOM_W)
 
+        def _ad_need_store(nxt):
+            """The AD-step command UNION (§3.7, Q3-A): the A/D requirement
+            is evaluated against the union of the walker's own request and
+            EVERY coalesced waiter's command — a load-walk-filled entry
+            must not release a store waiter when d=0.  (Coalescing is
+            side-restricted, so waiters carry the primary's side; I-side
+            waiters are fetches and never demand D.)"""
+            if _is_store(nxt):
+                return True
+            for att in nxt.waiters:
+                if (
+                    not att.is_i
+                    and att.dreq is not None
+                    and att.dreq.cmd in (CMD_ST, CMD_ATOM_W)
+                ):
+                    return True
+            return False
+
+        def _split_fault_code(nxt, req):
+            """P2R split-release fault code: the page-fault family of the
+            REQUESTER's own access type (§3.8 step 1 — 15 store/AMO
+            single-stage, 0x17 the two-stage guest family; never a
+            memory-fault code)."""
+            if nxt.two_stage:
+                return _guest_fault_code(req)
+            return _page_fault_code(req)
+
+        def _req_is_store(att):
+            """True for a store/AMO coalesced waiter (P2R partition)."""
+            return (
+                not att.is_i
+                and att.dreq is not None
+                and att.dreq.cmd in (CMD_ST, CMD_ATOM_W)
+            )
+
+        def _all_store_requesters(nxt):
+            """P2R MMU-T15 preservation: every requester (the walker's own
+            request + every coalesced waiter) is a store/AMO — there is no
+            load/fetch side to release normally, so the D-shortage walk
+            faults outright (§6.2 MMU-T15: fault response, no fill)."""
+            if nxt.ireq is not None:
+                return False
+            if nxt.req is None or nxt.req.cmd not in (CMD_ST, CMD_ATOM_W):
+                return False
+            for att in nxt.waiters:
+                if not _req_is_store(att):
+                    return False
+            return True
+
         def _start_leaf_g(widx, nxt):
             """The guest leaf is reached: G-translate its GPA (§3.5: "the
             leaf guest entry gives a GPA; the stage-2 leaf gives the host
@@ -2249,6 +2490,9 @@ class MMUCL(Component):
                 nxt.leaf_pbmt = 0
                 nxt.leaf_user = True
                 nxt.leaf_need_ad = False
+                # Identity leaves carry no A/D constraint (Q3-A).
+                nxt.leaf_a = True
+                nxt.leaf_d = True
             gpa = nxt.leaf_paddr & ((1 << 64) - 1)
             _asid, vmid, _vs, _hg = _walk_ctx(nxt)
             if nxt.hgatp_bare:
@@ -2260,23 +2504,36 @@ class MMUCL(Component):
                 nxt.g_leaf_pbmt = 0
                 nxt.g_leaf_user = True
                 nxt.g_leaf_need_ad = False
+                nxt.g_leaf_a = True  # identity: no A/D constraint (Q3-A)
+                nxt.g_leaf_d = True
                 nxt.in_g = False
                 _two_stage_update_ad(widx, nxt)
                 return
             gsi, gway = _g_l2_lookup(gpa, vmid)
             if gway >= 0:
-                # §3.5: the G walk consults the L2 for the GPA->PA leaf.
-                nxt.g_hpa = _g_row_hpa(gsi, gway, gpa)
-                nxt.g_leaf_perm = s._state_l2_perm[gsi][gway]
-                nxt.g_leaf_size = s._state_l2_size[gsi][gway]
-                nxt.g_leaf_global = s._state_l2_global[gsi][gway]
-                nxt.g_leaf_pbmt = s._state_l2_pbmt[gsi][gway]
-                nxt.g_leaf_user = s._state_l2_user[gsi][gway]
-                nxt.g_leaf_need_ad = False  # its A/D already ran
-                nxt.in_g = False
-                s._next_l2_touches.append((gsi, gway))
-                _two_stage_update_ad(widx, nxt)
-                return
+                # Q3-A: the same A/D rule covers this answer path — an
+                # A/D-deficient G row is treated as a MISS and walked, so
+                # the §3.7 AD step runs at a real PTE read (a row hit is
+                # a shortcut; the walk can always walk).
+                store_u = _ad_need_store(nxt)
+                row_a = s._state_l2_a[gsi][gway]
+                row_d = s._state_l2_d[gsi][gway]
+                if _ad_hit_ok(row_a, row_d, store_u):
+                    # §3.5: the G walk consults the L2 for the GPA->PA leaf.
+                    nxt.g_hpa = _g_row_hpa(gsi, gway, gpa)
+                    nxt.g_leaf_perm = s._state_l2_perm[gsi][gway]
+                    nxt.g_leaf_size = s._state_l2_size[gsi][gway]
+                    nxt.g_leaf_global = s._state_l2_global[gsi][gway]
+                    nxt.g_leaf_pbmt = s._state_l2_pbmt[gsi][gway]
+                    nxt.g_leaf_user = s._state_l2_user[gsi][gway]
+                    nxt.g_leaf_a = row_a
+                    nxt.g_leaf_d = row_d
+                    nxt.g_leaf_need_ad = False  # its A/D already ran
+                    nxt.in_g = False
+                    s._next_l2_touches.append((gsi, gway))
+                    _two_stage_update_ad(widx, nxt)
+                    return
+                # A/D-deficient row hit → fall through to the G walk.
             nxt.g_gpa = gpa
             nxt.g_for_leaf = True
             nxt.g_level = 2
@@ -2303,22 +2560,37 @@ class MMUCL(Component):
             """§3.5 step 4 / §3.7 before the combined fill: each stage's
             leaf runs the A/D step under ITS ADUE (hade_h = henvcfg bit 61
             for the VS leaf, hade_m = menvcfg bit 61 for the G leaf);
-            ADUE = 0 with a clear required bit faults (§3.7 step 5)."""
+            ADUE = 0 with a clear required bit faults (§3.7 step 5).
+
+            P2R (revision round 1) at the ADUE=0 arms: an A shortfall
+            still faults every requester (every access requires A); a
+            D-only shortfall splits the release instead (store/AMO
+            requesters fault, load/fetch requesters release with the
+            filled (a=1, d=0) entry) — the shortfall leaf is dropped
+            from the CAS queue and the split rides the walk state to the
+            fan-out.  A pure-store D-only walk keeps MMU-T15 (fault)."""
             if nxt.req is not None:
                 adue_vs, adue_g = nxt.req.hade_h, nxt.req.hade_m
             else:
                 adue_vs = nxt.ireq.itlb_req_hade_h
                 adue_g = nxt.ireq.itlb_req_hade_m
-            if nxt.leaf_need_ad and not adue_vs:
+            vs_fault = nxt.leaf_need_ad and not adue_vs
+            g_fault = nxt.g_leaf_need_ad and not adue_g
+            a_fault = (vs_fault and not nxt.leaf_a) or (
+                g_fault and not nxt.g_leaf_a
+            )
+            d_fault = (vs_fault and nxt.leaf_a) or (
+                g_fault and nxt.g_leaf_a
+            )
+            if a_fault or (d_fault and _all_store_requesters(nxt)):
                 _finish_walk_fault_into(widx, nxt)
                 return
-            if nxt.g_leaf_need_ad and not adue_g:
-                _finish_walk_fault_into(widx, nxt)
-                return
+            if d_fault:
+                nxt.split_release = True
             targets = []
-            if nxt.leaf_need_ad:
+            if nxt.leaf_need_ad and adue_vs:
                 targets.append("vs")
-            if nxt.g_leaf_need_ad:
+            if nxt.g_leaf_need_ad and adue_g:
                 targets.append("g")
             if not targets:
                 _two_stage_fill(widx, nxt)
@@ -2354,7 +2626,7 @@ class MMUCL(Component):
             new_pte = pte
             if not (pte & _PTE_A):
                 new_pte |= _PTE_A
-            if _is_store(nxt) and not (pte & _PTE_D):
+            if _ad_need_store(nxt) and not (pte & _PTE_D):
                 new_pte |= _PTE_D
             if tgt == "vs":
                 nxt.leaf_new_pte = new_pte
@@ -2421,7 +2693,9 @@ class MMUCL(Component):
                         else:
                             # Re-parse the UPDATED PTE (the CAS wrote the
                             # required bits); the leaf result is now final
-                            # (need_ad clears).
+                            # (need_ad clears).  leaf_pte tracks the PTE
+                            # as currently in memory (a later gate re-CAS
+                            # must compare against THIS value).
                             kind, a, b = _parse_leaf_with_req(
                                 nxt, nxt.leaf_new_pte
                             )
@@ -2440,6 +2714,9 @@ class MMUCL(Component):
                             nxt.leaf_size = size
                             nxt.leaf_pbmt = pbmt
                             nxt.leaf_user = user
+                            nxt.leaf_pte = nxt.leaf_new_pte
+                            nxt.leaf_a = bool(nxt.leaf_new_pte & _PTE_A)
+                            nxt.leaf_d = bool(nxt.leaf_new_pte & _PTE_D)
                             _finish_walk_into(widx, nxt)
                     else:
                         # CAS mismatch (§3.7 step 4): re-read the leaf and
@@ -2548,7 +2825,14 @@ class MMUCL(Component):
                         nxt.g_leaf_size = size
                         nxt.g_leaf_pbmt = pbmt
                         nxt.g_leaf_user = user
-                        nxt.g_leaf_need_ad = need_ad if nxt.g_for_leaf else False
+                        nxt.g_leaf_a = bool(pte & _PTE_A)
+                        nxt.g_leaf_d = bool(pte & _PTE_D)
+                        # Q3-A: the AD requirement is the command UNION
+                        # (the walker's request + every coalesced waiter).
+                        nxt.g_leaf_need_ad = (
+                            (not nxt.g_leaf_a)
+                            or (_ad_need_store(nxt) and not nxt.g_leaf_d)
+                        ) if nxt.g_for_leaf else False
                         nxt.g_leaf_level = nxt.g_level
                         gsi, gway, gevict = _l2_plan_fill(
                             nxt.g_gpa, size, 0, vmid=vmid, gstage=True
@@ -2560,6 +2844,8 @@ class MMUCL(Component):
                             size=size,
                             ppn=paddr >> s._cfg_page_offset_width,
                             perm=perm,
+                            a=nxt.g_leaf_a,
+                            d=nxt.g_leaf_d,
                             user=user,
                             pbmt=pbmt,
                             asid=0,
@@ -2601,6 +2887,7 @@ class MMUCL(Component):
                     if nxt.two_stage and nxt.resp_kind in ("ad_vs", "ad_g"):
                         # Svadu step-7 re-read of ONE two-stage leaf lands:
                         # re-parse that leaf and re-run its A/D step.
+                        store_u = _ad_need_store(nxt)
                         if nxt.resp_kind == "ad_vs":
                             kind, a, b = _parse_leaf_with_req(nxt, pte)
                             if kind != _WALK_LEAF:
@@ -2614,7 +2901,11 @@ class MMUCL(Component):
                             nxt.leaf_size = size
                             nxt.leaf_pbmt = pbmt
                             nxt.leaf_user = user
-                            nxt.leaf_need_ad = need_ad
+                            nxt.leaf_a = bool(pte & _PTE_A)
+                            nxt.leaf_d = bool(pte & _PTE_D)
+                            nxt.leaf_need_ad = (not nxt.leaf_a) or (
+                                store_u and not nxt.leaf_d
+                            )
                         else:
                             kind, a, b = _gstage_parse_pte(
                                 pte, nxt.g_leaf_level, nxt.g_gpa, _is_store(nxt)
@@ -2631,7 +2922,11 @@ class MMUCL(Component):
                             nxt.g_leaf_size = size
                             nxt.g_leaf_pbmt = pbmt
                             nxt.g_leaf_user = user
-                            nxt.g_leaf_need_ad = need_ad
+                            nxt.g_leaf_a = bool(pte & _PTE_A)
+                            nxt.g_leaf_d = bool(pte & _PTE_D)
+                            nxt.g_leaf_need_ad = (not nxt.g_leaf_a) or (
+                                store_u and not nxt.g_leaf_d
+                            )
                         nxt.wait_resp = False
                         _two_stage_update_ad(widx, nxt)
                         _stage_walker(widx, nxt)
@@ -2696,7 +2991,15 @@ class MMUCL(Component):
                     nxt.leaf_size = size
                     nxt.leaf_pbmt = pbmt
                     nxt.leaf_user = user
-                    nxt.leaf_need_ad = need_ad
+                    nxt.leaf_a = bool(pte & _PTE_A)
+                    nxt.leaf_d = bool(pte & _PTE_D)
+                    # Q3-A: the AD requirement is the command UNION (the
+                    # walker's own request + every coalesced waiter) — a
+                    # load-walk-filled entry must not release a store
+                    # waiter when d=0.
+                    nxt.leaf_need_ad = (not nxt.leaf_a) or (
+                        _ad_need_store(nxt) and not nxt.leaf_d
+                    )
                     if nxt.two_stage:
                         # The guest leaf gives a GPA; the stage-2 leaf gives
                         # the host PA (§3.5) — the A/D step and the combined
@@ -2705,38 +3008,10 @@ class MMUCL(Component):
                         _start_leaf_g(widx, nxt)
                         _stage_walker(widx, nxt)
                         continue
-                    if need_ad:
-                        # ADUE gate (§3.7 step 5): the request's hade_m.
-                        if is_dside:
-                            hade = nxt.req.hade_m
-                        else:
-                            hade = nxt.ireq.itlb_req_hade_m
-                        if not hade:
-                            _finish_walk_fault_into(widx, nxt)
-                            continue
-                        # Svadu leaf-only CAS through PL2 (§3.7 step 2), as
-                        # a STORE-class write; the fill waits for the resp.
-                        new_pte = pte
-                        if not (pte & _PTE_A):
-                            new_pte |= _PTE_A
-                        if is_dside and cmd in (CMD_ST, CMD_ATOM_W) and not (
-                            pte & _PTE_D
-                        ):
-                            new_pte |= _PTE_D
-                        nxt.leaf_new_pte = new_pte
-                        nxt.wait_ad = True
-                        nxt.ad_target = "vs"
-                        s.mmu_pl2_ad_write(
-                            MMUADWrite(
-                                paddr=nxt.leaf_pte_paddr,
-                                expected_pte=pte,
-                                new_pte=new_pte,
-                                id=widx,
-                            )
-                        )
-                        _stage_walker(widx, nxt)
-                        continue
-                    # Required bits already set → straight to fill.
+                    # The release gate inside _finish_walk_into runs the
+                    # §3.7 AD step (Svadu CAS where ADUE=1, page fault
+                    # where ADUE=0) under the command union, then fills
+                    # and fans out.
                     _finish_walk_into(widx, nxt)
                 else:
                     held.append(resp)  # Q29(a) held until claimable
@@ -2765,6 +3040,8 @@ class MMUCL(Component):
                 leaf_size=st.leaf_size,
                 leaf_pbmt=st.leaf_pbmt,
                 leaf_user=st.leaf_user,
+                leaf_a=st.leaf_a,
+                leaf_d=st.leaf_d,
                 ad_retries=st.ad_retries,
                 waiters=st.waiters,
                 gen=st.gen,
@@ -2787,6 +3064,8 @@ class MMUCL(Component):
                 g_leaf_size=st.g_leaf_size,
                 g_leaf_pbmt=st.g_leaf_pbmt,
                 g_leaf_user=st.g_leaf_user,
+                g_leaf_a=st.g_leaf_a,
+                g_leaf_d=st.g_leaf_d,
                 g_leaf_need_ad=st.g_leaf_need_ad,
                 g_leaf_level=st.g_leaf_level,
                 leaf_need_ad=st.leaf_need_ad,
@@ -2798,6 +3077,7 @@ class MMUCL(Component):
                 ad_targets=st.ad_targets,
                 ad_target=st.ad_target,
                 ad_reread_g=st.ad_reread_g,
+                split_release=st.split_release,
             )
 
         # ==================================================================
@@ -2849,6 +3129,8 @@ class MMUCL(Component):
                 s._state_l2_asid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_vmid = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_global = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_a = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
+                s._state_l2_d = [[False] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_kind = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_repl = [_zero] * s._cfg_l2_sets
                 s._state_walkers = [_make_walk_state() for _ in range(s._cfg_num_walkers)]
@@ -3014,6 +3296,8 @@ class MMUCL(Component):
                     s._state_l2_size[si][way] = f["size"]
                     s._state_l2_ppn[si][way] = f["ppn"]
                     s._state_l2_perm[si][way] = f["perm"]
+                    s._state_l2_a[si][way] = f.get("a", False)
+                    s._state_l2_d[si][way] = f.get("d", False)
                     s._state_l2_user[si][way] = f["user"]
                     s._state_l2_pbmt[si][way] = f["pbmt"]
                     s._state_l2_asid[si][way] = f["asid"]

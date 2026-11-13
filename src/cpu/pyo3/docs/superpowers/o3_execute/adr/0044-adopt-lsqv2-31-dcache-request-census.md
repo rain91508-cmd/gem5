@@ -63,6 +63,25 @@ and tie the additional signals at the LSQ v1 call sites where v1 lacks them.**
    end-to-end (PL2 echoes it in its load response so L1D needs no per-request tracking);
    `bank_map` is consumed at L1D and does NOT ride the PL2 channel (scalar accesses are
    contiguous downstream; vector beat splitting is the follow-up).
+5. **Probe-cancellation leg (ADR 0059, ruled 2026-11-11).** The census gains
+   one probe row beside the `VAProbeReq`/`VAProbePA` pair:
+   - **Port:** `dcache_va_probe_cancel` (out, CallerIfcCL — DTLBProbe → L1D
+     `lsq_dcache_va_probe_cancel`, CalleeIfcCL, registered intake).
+   - **Shape:** `VAProbeCancel(tag)` — `tag` is the probe txn key, the same
+     key the `VAProbeReq`/`VAProbePA` legs carry (matched exactly against the
+     in-flight Phase-A track; missing key = hard protocol error).
+   - **Semantics:** completes a cancelled probe's pair (translation fault or
+     DTLB-miss recovery) without a PA; L1D frees the track entry and
+     synthesizes the §3.3 `hit=False` abort response. Exactly one completion
+     per accepted `VAProbeReq`: `VAProbePA` XOR `VAProbeCancel`.
+   - **Census-form note:** unlike the two data legs, the cancel carries no
+     `memory_type` — there is no access to classify on a cancelled probe
+     (B5's PA-leg-carries-the-type rule leaves the control leg type-free).
+   - **v1 tie-offs:** none — the producer (DTLBProbe) always knows when a
+     probe is cancelled; no tied fields.
+
+   **Scoping: the cancel leg is scoped to LSQ v1 / the current implementation;
+   LSQ v2 may redesign it** (ADR 0059).
 
 ## Consequences
 
@@ -74,3 +93,17 @@ and tie the additional signals at the LSQ v1 call sites where v1 lacks them.**
 3. W0 is unaffected (spec-text test; the spec was ahead of code, not behind).
 4. NC/IO are structurally unable to enter L1D: `want_refill` is forced false for them and
    PL2 never pushes their lines (L1DCache/PL2 block specs §0).
+5. `lsq_dcache_ifc.py`: new `VAProbeCancel(tag)` dataclass (with
+   `to_dict`/`from_dict`) beside `VAProbeReq`/`VAProbePA`; `l1dcache_cl.py`
+   gains the `lsq_dcache_va_probe_cancel` intake (N_rd slots, same pairing
+   contract as §1.2).
+6. LSQv2_Block_Spec §3.1 (the W0-pinned frozen census) gains the
+   `dcache_va_probe_cancel` row — expected form:
+
+   `| `dcache_va_probe_cancel` | out | CallerIfcCL | `VAProbeCancel(tag)` — ADR 0059 cancel leg: completes a cancelled probe's pair without a PA; L1D frees the track entry and synthesizes the hit=False abort (exactly one completion per accepted probe — VAProbePA XOR VAProbeCancel) | same LQ/SQ probe groups as the req/PA legs — DTLBProbeCL §3.4 (ADR 0059) |`
+
+   **W0 note (`test_w0_frozen_ports.py`):** the test is spec-text (reads the
+   canonical §3.1; asserts nothing about model code). It is unaffected until
+   the canonical §3.1 row above is added at merge — at which point the W0
+   `EXPECTED_ROWS` table gains the matching entry in the same change. Until
+   then W0 stays green against the unchanged canonical spec.
