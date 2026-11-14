@@ -204,9 +204,9 @@ class TestIdentityTLB:
         responses = []
         _orig = dut.core.dtlb_resp.method
 
-        def _cap(tag, paddr, fault, miss):
-            responses.append((tag, paddr, fault, miss))
-            _orig(tag, paddr, fault, miss)
+        def _cap(tag, paddr, fault, miss, epoch=0, hint=0):
+            responses.append((tag, paddr, fault, miss, epoch, hint))
+            _orig(tag, paddr, fault, miss, epoch, hint)
 
         dut.core.dtlb_resp.method = _cap
         # Drive a DTLB request with vaddr=0xABCD
@@ -216,7 +216,7 @@ class TestIdentityTLB:
         assert (
             len(responses) == 1
         ), f"Expected 1 response, got {len(responses)}"
-        tag, paddr, fault, miss = responses[0]
+        tag, paddr, fault, miss, epoch, hint = responses[0]
         assert tag == 7, f"Expected tag=7, got {tag}"
         assert (
             paddr == 0xABCD
@@ -224,6 +224,10 @@ class TestIdentityTLB:
         # DECISION 1 (2026-08-13): fault is a FaultInfo descriptor.
         assert fault.fault_code == 0, f"Expected fault=0, got {fault}"
         assert miss is False, f"Expected miss=False, got {miss}"
+        assert epoch == 0 and hint == 0, (
+            f"Expected unstamped sentinel (epoch=0, hint=0), "
+            f"got epoch={epoch}, hint={hint}"
+        )
 
 
 class TestConfigurableLatency:
@@ -241,9 +245,9 @@ class TestConfigurableLatency:
         responses = []
         _orig = dut.core.dtlb_resp.method
 
-        def _cap(tag, paddr, fault, miss):
-            responses.append((tag, paddr, fault, miss))
-            _orig(tag, paddr, fault, miss)
+        def _cap(tag, paddr, fault, miss, epoch=0, hint=0):
+            responses.append((tag, paddr, fault, miss, epoch, hint))
+            _orig(tag, paddr, fault, miss, epoch, hint)
 
         dut.core.dtlb_resp.method = _cap
         # Cycle 0: fire request
@@ -260,6 +264,11 @@ class TestConfigurableLatency:
         assert (
             len(responses) == 1
         ), f"Expected response after 3 ticks, got {len(responses)}"
+        tag, paddr, fault, miss, epoch, hint = responses[0]
+        assert epoch == 0 and hint == 0, (
+            f"Expected unstamped sentinel (epoch=0, hint=0), "
+            f"got epoch={epoch}, hint={hint}"
+        )
 
     def test_tlb_latency_1_default_delays_response_by_1_cycle(self):
         """tlb_latency=1: response fires 1 tick after request (2 sim_ticks total)."""
@@ -267,9 +276,9 @@ class TestConfigurableLatency:
         responses = []
         _orig = dut.core.dtlb_resp.method
 
-        def _cap(tag, paddr, fault, miss):
-            responses.append((tag, paddr, fault, miss))
-            _orig(tag, paddr, fault, miss)
+        def _cap(tag, paddr, fault, miss, epoch=0, hint=0):
+            responses.append((tag, paddr, fault, miss, epoch, hint))
+            _orig(tag, paddr, fault, miss, epoch, hint)
 
         dut.core.dtlb_resp.method = _cap
         dut.core.lsq_dtlb_req(0, 0x2000, 0, True)
@@ -279,6 +288,11 @@ class TestConfigurableLatency:
         assert (
             len(responses) == 1
         ), f"Expected response after 2 ticks, got {len(responses)}"
+        tag, paddr, fault, miss, epoch, hint = responses[0]
+        assert epoch == 0 and hint == 0, (
+            f"Expected unstamped sentinel (epoch=0, hint=0), "
+            f"got epoch={epoch}, hint={hint}"
+        )
 
     def test_mem_latency_2_delays_dcache_load_by_2_cycles(self):
         """mem_latency=2: D-Cache load response fires 2 ticks after request."""

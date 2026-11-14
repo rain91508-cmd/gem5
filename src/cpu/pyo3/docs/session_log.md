@@ -4,6 +4,41 @@ This file holds the historical session-by-session log entries previously
 inlined in `status.md`. It is a reference archive; for current status,
 open issues, and active TODOs, see [status.md](status.md).
 
+## 2026-11-14/15 — CI run 43526599602 closed: block-tests hook-arity failures (tests-only fix)
+
+Plan-set: [2026-11-14-plan-set-ci-run-43526599602.md](superpowers/plans/2026-11-14-plan-set-ci-run-43526599602.md).
+CI Tests #35 @ a090212a03 (pyo3-ci 664e2b8a): functional surfaces ALL GREEN;
+only `block-level unit tests` failed — 4 deterministic elaborate-time
+TypeErrors, all test-local capture hooks vs method interfaces widened by
+a090212a03 (Gap 1 epoch/ident echo + Gap 2 tlb_hint capture-tie token).
+
+- **P1** LQCore `TestTLBIStaleRetranslation::test_stale_entry_triggers_translate_req`:
+  stale `capture(tag, vaddr, tid, is_load)` hook vs callee
+  `(tag, vaddr, tid, is_load, force_virt=False, ident=0, era=None)`
+  (dtlb_probe_cl.py). Spec-sanctioned model call (MMU §1.1 + ADR 0057);
+  hook widened + ident recorded + `rob_idx=42` sentinel echo assertion.
+- **P2** Testbench TestIdentityTLB + TestConfigurableLatency ×2: stale
+  `_cap(tag, paddr, fault, miss)` hooks vs callee
+  `(…, epoch=0, hint=0)` (dtlb_probe_cl.py, widened in a090212a03; TB
+  responder fires 6 positional at o3_core_bare_metal_tb_cl.py:277/:305).
+  Hooks widened + unstamped-sentinel assertions (`epoch==0 ∧ hint==0`).
+- **Q3 doc lag** fixed in lockstep: LQCoreCL_SubBlock_Spec §1.11
+  translate_req row + identity/era contract note; MMU_Block_Spec §1.9 +
+  DTLBProbeCL_SubBlock_Spec §1.3 dtlb_resp rows gain the `epoch` echo field;
+  **MMU frozen-port guard synced** (`test_mmu_frozen_ports.py` frozen string
+  → 6-arg form) — the guard caught the doc edit exactly as designed.
+- Verdict both problems: STALE TEST HOOKS, no production model changes, no
+  spec gaps, no cross-fix conflicts (disjoint files; parallel implementers on
+  copies `sa-tlbi-stale-ident-pymtl3` / `sa-tb-dtlb-cap-arity-pymtl3`).
+- Verification on canonical (sub-agents): LQCore 127/127 · Testbench 136+1xf
+  · MMU 105/105 (exit 0) · the 4 originally-failing tests 4/4 PASS.
+  (MMU baseline is 105 tests, not 272 — earlier briefing figure corrected.)
+- Note: the original Testbench-side analyzer and both implementer passes hit
+  the 20-minute sub-agent runtime cap mid-validation; R2 re-dispatches
+  completed on shared copies (copy-clean discipline held throughout).
+- Deferred (unchanged): TLBI stale-scan creation-era record; probe-track
+  release-on-drop.
+
 ## 2026-11-13 — CI run 42865169163: rounds 2–3 closed, ALL KNOWN REDS GREEN
 
 Plan-set: [2026-11-11-plan-set-ci-run-42865169163.md](superpowers/plans/2026-11-11-plan-set-ci-run-42865169163.md)

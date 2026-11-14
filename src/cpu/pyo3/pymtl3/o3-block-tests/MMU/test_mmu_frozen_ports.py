@@ -140,7 +140,7 @@ EXPECTED = [
         "1.9",
         "dtlb_resp",
         None,
-        "dtlb_resp(tag, paddr, fault, miss, tlb_hint)",
+        "dtlb_resp(tag, paddr, fault, miss, epoch, tlb_hint)",
         [
             "at most one dtlb_resp per cycle",
         ],

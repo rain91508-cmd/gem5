@@ -84,7 +84,7 @@
 | Signal | Description |
 |--------|-------------|
 | `dtlb_req(tag, vaddr, tid, cmd, tlb_hint, force_virt)` | DTLBProbe §1.2's row, restated: the probe forwards the request to the MMU with the per-request VM context attached (ADR 0039). The MMU neither interprets nor stores `tlb_hint` beyond the response it answers. |
-| `dtlb_resp(tag, paddr, fault, miss, tlb_hint)` | DTLBProbe §1.3's row, restated: `tlb_hint` echoed unchanged (C-C01); `miss = True` → page walk in progress; `fault` is a `FaultInfo` descriptor. The MMU emits at most one `dtlb_resp` per cycle on this leg (the DTLBProbe pending buffer is single-slot). |
+| `dtlb_resp(tag, paddr, fault, miss, epoch, tlb_hint)` | DTLBProbe §1.3's row, restated: `tlb_hint` echoed unchanged (C-C01); the response also echoes the request's translation-epoch stamp `epoch` unchanged (Gap 1, ADR 0057 / §1.2 — `epoch=0` is the sanctioned unstamped-legacy sentinel, §3.9 step 4); `miss = True` → page walk in progress; `fault` is a `FaultInfo` descriptor. The MMU emits at most one `dtlb_resp` per cycle on this leg (the DTLBProbe pending buffer is single-slot). |
 
 ---
 
