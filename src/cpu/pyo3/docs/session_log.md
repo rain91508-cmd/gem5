@@ -188,6 +188,24 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+### 2026-11-18 (cont.) — CI run 44135186418: apt root cause named, v3 pushed
+
+pyo3-ci @ e546e56, gem5 pycpu @ 1a857ee07e, enable_cosim=true.
+- build + all block suites green again (646s block job).
+- 19/19 shards failed setup in 23-49s with the v2 annotation finally carrying the
+  apt truth: `E: Unable to locate package dtc`. Diagnosis: the targeted
+  ubuntu-main refresh assumed deb822 `sources.list.d/ubuntu.sources`, which the
+  runner image does not use ⇒ refresh was a no-op; and apt-get update exits 100
+  when any third-party source fails even though ubuntu indexes landed — every
+  prior scheme ('&&' chains, retries, targeted refresh) kept discarding the
+  usable indexes.
+- apt v3 (pyo3-ci a37ffa1): tolerate update's exit, install from landed indexes
+  with Acquire::Retries=3, one full retry, tails-in-annotations preserved.
+- Integrity gate behaved correctly: report-and-gate failed at 49s because the
+  pinned-mode run had dead p/v groups — no more green-on-partial.
+- Release hygiene held (P3): assets published, empty perf TSV skipped with warning.
+
+
 ### 2026-11-18 — CI run 44126892201 round (cosim dispatch #2)
 
 Dispatched by the user with enable_cosim=true at pyo3-ci@32f027e / gem5 pycpu@30d6030754.
