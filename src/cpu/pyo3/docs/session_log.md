@@ -188,6 +188,22 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+### 2026-11-18 (cont. 2) — CI run 44179403109: root cause = package name, not infra
+
+pyo3-ci @ a37ffa1 (apt v3), gem5 pycpu @ 569b33e260, enable_cosim=true.
+- Decisive negative evidence: NO v3 'apt update partial' warning in any failing
+  job — apt-get update exited 0 — and install still failed with
+  'E: Unable to locate package dtc'. Update-success + locate-failure kills the
+  403/runner-image theory for THIS failure mode.
+- Launchpad archive API cross-check: binary package 'dtc' → 0 published entries on
+  noble/amd64 AND jammy/amd64; 'device-tree-compiler' → Published noble/amd64 main
+  (source device-tree-compiler 1.7.0-2build1). 'dtc' is the command, not the package.
+- apt v4 (pyo3-ci 6bfa434): pkgs line corrected to device-tree-compiler; v3
+  hardening retained.
+- Also green this run: build (78s), block suites (645s, P1 still green); integrity
+  gate failed report-and-gate at 27s on dead p/v groups (as designed).
+
+
 ### 2026-11-18 (cont.) — CI run 44135186418: apt root cause named, v3 pushed
 
 pyo3-ci @ e546e56, gem5 pycpu @ 1a857ee07e, enable_cosim=true.
