@@ -188,6 +188,24 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+### 2026-11-18 (cont. 4) — CI run 44196144966: boost stub root cause, apt v5
+
+pyo3-ci @ cfeb782 (stage instrumentation), gem5 pycpu @ 49e2f24e45, cosim=true.
+- The stage annotation paid off immediately: 'spike configure failed -- tail:
+  ... configure: error: Could not find a version of the Boost::Asio library!'
+  with 'checking for boostlib >= 1.53 ... yes' and 'Boost::ASIO available ... yes'
+  just before — the compile probe passes, the LINK probe finds no
+  libboost_system* to name BOOST_ASIO_LIB.
+- Local cross-check (jammy box): /usr/include/boost/asio.hpp owned by
+  libboost1.74-dev; libboost_system.so.1.74.0 present. Launchpad noble:
+  libboost-dev = 1.83.0.1ubuntu2 header stub; libboost1.83-dev main/Updates
+  Published; libboost-system-dev universe (boost-defaults) — Packages file
+  confirms universe membership.
+- apt v5 (pyo3-ci 4e68c8d): device-tree-compiler + libboost1.83-dev +
+  libboost-system-dev + libboost-regex-dev + python3-dev.
+- Also: build/block green again this run; gate fail on dead p/v as designed.
+
+
 ### 2026-11-18 (cont. 3) — CI run 44184265341: apt cleared, spike stage now the suspect
 
 pyo3-ci @ 6bfa434 (apt v4), gem5 pycpu @ 4f42f1cbeb, enable_cosim=true.
