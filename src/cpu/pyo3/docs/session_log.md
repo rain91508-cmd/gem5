@@ -4,6 +4,76 @@ This file holds the historical session-by-session log entries previously
 inlined in `status.md`. It is a reference archive; for current status,
 open issues, and active TODOs, see [status.md](status.md).
 
+# 2026-11-17 — dhry2 dhrystone bare-metal cosim debug run: 2 real findings fixed, dhry2 cosim GREEN
+
+Session: pyo3-debug two-phase flow (user: debug-run Dhrystone on the bare-metal core
+testbench, main loop limited to 2, Spike cosim enabled; all commands in WSL).
+
+## Build (test-infra only; riscv-tests submodule pristine)
+
+`src/cpu/pyo3/dhry-dbg/` — dhry2.riscv built with riscv64-linux-gnu-gcc (rv64gc/lp64d,
+test.ld): minimal crt.S (glibc start files need no FP-init block; XLEN-check loop dropped)
++ util_min.c (tohost/fromhost, exit, handle_trap, mem/str fns, minimal _init) + patched
+dhrystone_main.c/dhrystone.h: Number_Of_Runs 500->2, printf->debug_printf stub (the bare
+TB never services fromhost; D7), Start/Stop_Timer -> constants (CL mcycle reads 0 via
+dict-default; cosim D9 excludes timing CSRs — honest rdcycle would hang the Too_Small_Time
+retry and mismatch cosim on the rd value). Spike gold run: tohost=1 (PASS), no console
+syscalls, ~1830 insns. pyspike_cosim .so rebuilt for py3.10 venv; spike-build/libriscv.so
+rebuilt (fork cosim hooks were missing from the stale Jul-20 .so; submodule pointer
+unchanged at ea9682ca, recorded == HEAD).
+
+## Findings (cosim run 1: commits 0..33 match, then 2 mismatches)
+
+- **F-A csr300 @ commit 34** (`csrs mstatus,t0`, pc=0x80000068): CL raw storage
+  0x0000000a00007e00 vs Spike 0x8000000a00006000. Deltas SD(63)/VS(10:9)/MPP(12:11).
+  Root cause (analyzer, sa-mstatus-csrs-pymtl3): CL legalizes mstatus only partially in
+  RAW storage (no VS raze, no SD derive-at-write, reset MPP=M) while cosim M11 compares
+  raw `_state_csr[0x300]`; read-side `_derive_status_view` is invisible to the compare.
+  First-ever cosim compare of a VS/XS-setting `csrs mstatus` (D22 bar never exercises it).
+- **F-B lost commit sn=189 @ commit 39** (pc=0x80000080 `auipc tp,0x3`): core exonerated
+  (analyzer instrumented a 2-wide batch retire sn188+189, tail advances
+  `_last_committed_seqnum` per Commit spec 3.4; standalone commit_log.py shows seq=189
+  once). OBSERVER bug: cosim captured only the pre-tick ROB HEAD per tick — the D13
+  "commit_log.py pattern" citation predated the pattern's own task-#53 batch fix.
+
+## Fix (grill Q1-Q5 approved; plan-set docs/superpowers/plans/2026-11-17-plan-set-dhry2-cosim.md)
+
+- **P1** (o3/csr_file_cl.py + o3/fu_pool_cl.py): module-level pure `legalize_mstatus_storage`
+  (UXL/SXL preserve -> SD/XS clear -> VS raze config-derived from MISA_DEFAULT -> MPP
+  legalize_privilege analog -> SD derive-at-write FS==3|=1<<63) applied at FOUR sites
+  (write 0x300, sstatus 0x100 fold, trap_write 0x300, FUPool CSR-SFU SRET/MRET
+  trap_updates) + reset seed MPP M->U (0xA00001800->0xA00000000, alias 0x1800->0x0000).
+  G1 MPP=U approved (Spike parity); G2 SD storage-resident approved.
+- **P2** (o3_testbench/cosim_cl_readout.py + tools/cosim/cosim.py): pre-tick RETIRE-WINDOW
+  snapshot (`capture_retire_window`, commit_log.py slot walk, per-entry fields incl.
+  pre-tick PRF values) + driver emits one record per batch member prev_cmt<sn<=cmt in
+  seqnum order (Spike steps once per record; D11/D12 absorb unchanged; count=1 degenerate);
+  stale docstring fixed + raw-storage compare contract comment; diagnostic counter
+  multi_retire_spy_ticks (0 on dhry2). ADR-0013 D13 refresh note appended by main agent.
+- Implementation: parallel implementers on copies, first-cycle pass, no plan gaps.
+
+## Verification (sub-agent, canonical, PYO3_PYMTL3_COPY unset)
+
+- py_compile 4 files OK; dhry2 cosim **GREEN** (1766 commits, 5787 cycles, halted=True,
+  exit CL raw=1 = Spike (0<<1)|1; 4088 store lanes matched; zero mismatches).
+- D22 seed set: signature byte-identical pre-existing red (all 5 trap.tval @ mnstatus 0x744
+  — the F1/F2/F3/F4 candidates already recorded; out of scope).
+- ELF regression 7/7 PASS via _run_one_test_worker.py on canonical: rv64ui-p-add,
+  rv64si-p-csr, rv64mi-p-csr (G1 mret/MPP surface cleared), rv64mi-p-ma_fetch,
+  rv64mi-p-illegal, rv64mi-p-sbreak, rv64mi-p-scall. Note: canonical
+  test_riscv_tests_isa.py parametrizes only rv64ui-p-* — rv64si/mi coverage runs ELF-level.
+- commit_log.py dhry2 stream unchanged (seq=189 once, in order).
+- cl_checker --fv-strict: 0 errors (1 pre-existing R29 + 3 new R32 style warnings for the
+  shared module-level legalizer — deliberate factoring).
+
+## State
+
+All 6 files staged (git diff --cached). Copies cleaned (this session's 3). The 14 legacy
+sa-* copies from prior sessions remain untouched. Reopens: none. Deferred: D22 bar red
+(mnstatus F1 mtval / F2 writeback-survives / F3 FS-Dirty / F4 misaligned-lh) — future grill;
+dhry2 performance measurement (timers are constant in this debug build by design).
+
+
 ## 2026-11-14/15 — CI run 43526599602 closed: block-tests hook-arity failures (tests-only fix)
 
 Plan-set: [2026-11-14-plan-set-ci-run-43526599602.md](superpowers/plans/2026-11-14-plan-set-ci-run-43526599602.md).

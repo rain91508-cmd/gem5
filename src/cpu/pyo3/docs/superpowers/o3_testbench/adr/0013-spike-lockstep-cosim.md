@@ -108,6 +108,18 @@ These are the crux — each is a place where "just compare" is wrong:
 - **D21 Default-off** (`PYO3_COSIM`), so the CL regression is byte-identical to
   today; **D22 v1 is a debug lens**, green required only on a named `-p-` seed set.
 
+- **D13 refresh (2026-11-17, grill G4 — dhry2 lost-commit finding):** the "proven
+  `commit_log.py` pattern" citation tracks the pattern AS OF 2026-09-11. The pattern was
+  later fixed for N-wide batch commit (task #53: snapshot EVERY live ROB entry pre-tick,
+  not just the head) after plan-set 2026-09-26 Rev 3 (HD-1..HD-8) made the normal retire
+  path an up-to-commitWidth batch, but the cosim driver/readout never absorbed that fix —
+  a batch tail member was retired by the core yet never captured (dhry2 sn=189
+  `absorbed-record-not-NOP`). The driver now uses the same retire-window snapshot
+  (`capture_retire_window`) and emits one compare record per batch member in seqnum order;
+  per-record Spike stepping and D11/D12 absorb are unchanged. Decision records: plan-set
+  `docs/superpowers/plans/2026-11-17-plan-set-dhry2-cosim.md` (P2, grill G4).
+
+
 ## Consequences
 
 - Catches — per-instruction, with the exact mismatched field and both sides'

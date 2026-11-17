@@ -21,8 +21,11 @@ Compare pipeline (the order is the order the decisions are realized)
 -------------------------------------------------------------------
 per CL retirement::
 
-  1  capture_head() BEFORE sim_tick() (dest values + priv ride the snapshot;
-     read_committed_write_set() assembles AFTER), detector AFTER   (D14/D16)
+  1  capture_retire_window() BEFORE sim_tick() — EVERY live ROB entry keyed
+     by seqnum (batch commit retires up to commitWidth entries in ONE tick;
+     head-only capture loses the younger batch members).  dest values + priv
+     ride each snapshot; read_committed_write_set() assembles per entry
+     AFTER, detector AFTER   (D14/D16)
   2  SC (D19, revised 2026-09-12): DEFAULT = leave Spike's own reservation in
      charge (nothing armed = natural), then let the generic int-write compare
      CHECK its rd against the CL's.  Opt-in diagnostic sources arm
@@ -456,6 +459,7 @@ class CosimResult:
     exit_spike: int | None = None
     cl_halted: bool = False
     cl_cycles: int = 0
+    multi_retire_spy_ticks: int = 0
     wall_s: float = 0.0
     report: str = ""
 
@@ -642,20 +646,25 @@ class CosimDriver:
                     self.res.cl_halted = True
                     break
                 self.cur_cycle = cycle
-                head = ro.capture_head()  # (1) pre-tick snapshot, D14
+                # (1) pre-tick snapshot of EVERY live ROB entry, D14.  Batch
+                # commit (plan-set 2026-09-26 Rev 3) retires up to
+                # commitWidth entries per tick; the old head-only capture
+                # dropped the younger batch members (the sn=189 lost-commit
+                # bug).
+                window = ro.capture_retire_window()
                 tb.sim_tick()
                 cycle += 1
                 self._drain_cl_stores()  # store events land during the tick
                 cmt = ro.last_committed_seqnum()
                 retired = cmt != prev_cmt
                 if retired:
-                    if head is None:
+                    if not window:
                         raise self._fail(
                             [
                                 FieldDiff(
                                     "retire-detector",
-                                    "last_committed advanced but the ROB head was "
-                                    "EMPTY at pre-tick capture",
+                                    "last_committed advanced but the retire "
+                                    "window was EMPTY at pre-tick capture",
                                     "-",
                                     "the driver cannot attribute this commit; "
                                     "commit_log.py's assumption is broken",
@@ -665,8 +674,46 @@ class CosimDriver:
                             None,
                             cycle,
                         )
-                    rec = ro.read_committed_write_set(head)  # (1) post-tick
-                    self.on_commit(rec)
+                    # Batch members retired this tick: seqnum in
+                    # (prev_cmt, cmt], emitted in increasing seqnum order =
+                    # program order.  count=1 ticks degenerate to the old
+                    # single-record behavior.
+                    batch = sorted(
+                        sn for sn in window if prev_cmt < sn <= cmt
+                    )
+                    if not batch:
+                        raise self._fail(
+                            [
+                                FieldDiff(
+                                    "retire-detector",
+                                    f"last_committed advanced "
+                                    f"{prev_cmt}->{cmt} but no window seqnum "
+                                    "falls in the batch range",
+                                    "-",
+                                    "the driver cannot attribute this commit; "
+                                    "commit_log.py's assumption is broken",
+                                )
+                            ],
+                            None,
+                            None,
+                            cycle,
+                        )
+                    if len(batch) > 1 and self.ro.csr_events[
+                        self.ro._csr_drain_at :
+                    ]:
+                        # DIAGNOSTIC (not a failure): a CSR-write spy event
+                        # fired inside a multi-record tick's window — its
+                        # per-record attribution would be ambiguous.  Non-spec
+                        # CSR instructions are always single-member batches
+                        # (an un-executed non-spec candidate stops the batch)
+                        # and their wb_write fires before their own retire
+                        # tick, so this should stay 0 in practice.
+                        self.res.multi_retire_spy_ticks += 1
+                    for sn in batch:
+                        rec = ro.read_committed_write_set(
+                            window[sn]
+                        )  # (1) post-tick, per entry snapshot
+                        self.on_commit(rec)  # Spike steps ONCE per record
                 else:
                     # keep the store streams matched even between commits
                     self.match_stores(strict=False)
@@ -1794,6 +1841,9 @@ class CosimDriver:
                 f"--- verdict            : {r.verdict}{extra}",
                 f"--- commits compared   : {r.commits_compared}",
                 f"--- CL cycles          : {r.cl_cycles} (halted={r.cl_halted})",
+                f"--- multi-retire ticks : {r.multi_retire_spy_ticks} ticks "
+                "retired >1 insn while CSR-spy events sat in a per-record "
+                "window (diagnostic, no failure)",
                 f"--- Spike steps        : {r.spike_steps} retired-record steps; "
                 f"{r.spike_serialize_absorbed} serialize/WFI absorbs internal to "
                 "step_one() (D12)",

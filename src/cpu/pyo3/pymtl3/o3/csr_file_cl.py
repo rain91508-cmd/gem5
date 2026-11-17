@@ -49,6 +49,57 @@ from .params import O3Params as P
 # it exactly as Spike does.
 MISA_DEFAULT = 0x800000000014112D
 
+# ---------------------------------------------------------------------------
+# P1 (plan-set 2026-11-17, grill G1/G2/G3): STORAGE-RESIDENT mstatus WARL
+# legalization — the raw stored _state_csr[0x300] must equal Spike's
+# mstatus_csr_t::val for this config (rv64gc, no V / no custom ext),
+# because the cosim harness read_committed_csrs compares RAW storage
+# (the read-side _derive_status_view is invisible to that compare).
+#
+# Config-derived masks (Spike sstatus_write_mask / legalize_privilege
+# analogs); MISA_DEFAULT is the single source of truth for extension
+# presence.  mstatus has NO MXL field on RV64 (bit 63 is SD; MXL lives in
+# misa 0x301) — never derive "MXL" bits into mstatus.
+# Module-level pure function (no component state) so the FUPool CSR-SFU
+# trap_updates path in fu_pool_cl.py can apply the IDENTICAL legalization.
+_MSTATUS_HAS_S = bool((MISA_DEFAULT >> 18) & 0x1)  # misa.S
+_MSTATUS_HAS_U = bool((MISA_DEFAULT >> 20) & 0x1)  # misa.U
+_MSTATUS_HAS_V = bool((MISA_DEFAULT >> 21) & 0x1)  # misa.V
+_MSTATUS_VS_RAZE_MASK = 0x0 if _MSTATUS_HAS_V else 0x600  # VS = bits 10:9
+
+
+def legalize_mstatus_storage(cur, value):
+    """Legalize a mstatus value the way Spike STORES it (RV64).
+
+    Applied IDENTICALLY at all four P1 sites (write 0x300, sstatus 0x100
+    fold, trap_write 0x300, FUPool trap_updates construction), in order:
+      1. UXL[33:32]/SXL[35:34] WARL preservation (OR cur's bits back —
+         no CSR write can destroy them; rv64mi-p-csr test_18).
+      2. SD (63) / XS (16:15) read-only clear (XS hard-wired 0 without
+         custom extensions; SD is re-derived below).
+      3. VS (10:9) raze when MISA lacks V (Spike write mask omits VS).
+      4. MPP (12:11) legalize_privilege analog: fold to the highest
+         supported mode when unsupported (U absent -> M; HS -> U;
+         S without S ext -> U).  With U/S/M all present in this config
+         any written MPP stays legal.
+      5. SD derive-AT-WRITE (grill G2): FS == Dirty(3) -> store SD=1
+         (bit 63).  VS/XS are hard-0 after (2)/(3), so the FS term is
+         the whole Spike adjust_sd derivation.
+    `cur` is the committed storage value (UXL/SXL preservation source).
+    """
+    value = (value & ~0xA00000000) | (cur & 0xA00000000)  # UXL/SXL WARL
+    value &= ~0x8000000000018000  # SD + XS read-only
+    value &= ~_MSTATUS_VS_RAZE_MASK  # VS raze (no V ext)
+    _mpp = (value >> 11) & 0x3
+    if not _MSTATUS_HAS_U:
+        _mpp = 0x3
+    elif _mpp == 0x2 or (_mpp == 0x1 and not _MSTATUS_HAS_S):
+        _mpp = 0x0
+    value = (value & ~0x1800) | (_mpp << 11)
+    if (value & 0x6000) == 0x6000:  # FS == Dirty
+        value |= 1 << 63  # SD derive-at-write (G2)
+    return value
+
 # MISCREG_PRV storage key in the CSRFile dict.
 #
 # The CSRFile read/write interface passes a single integer key that is
@@ -576,7 +627,11 @@ class CSRFileCL(Component):
                 # UXL/SXL.
                 cur = s._state_csr[tid].get(0x300, 0)
                 value = (cur & ~0x3000C6122) | (value & 0x3000C6122)
-                value = (value & ~0xA00000000) | (cur & 0xA00000000)
+                # P1 (plan-set 2026-11-17, grill G2): same storage-resident
+                # legalization as the 0x300 branch — the sstatus fold lands
+                # in the same storage key (includes the UXL/SXL WARL
+                # preservation this branch previously did inline).
+                value = legalize_mstatus_storage(cur, value)
                 csr_num = 0x300
             elif csr_num == 0x144:
                 # G-E (plan-set 2026-08-25): sip (0x144) is the S-mode view
@@ -613,8 +668,12 @@ class CSRFileCL(Component):
                 # 0 (Spike: not writable without custom extensions).  Mask
                 # them out of every write.
                 cur = s._state_csr[tid].get(0x300, 0)
-                value = (value & ~0xA00000000) | (cur & 0xA00000000)
-                value &= ~0x8000000000018000
+                # P1 (plan-set 2026-11-17, grill G2): legalization is
+                # STORAGE-RESIDENT — the full Spike mstatus_csr_t analog
+                # (UXL/SXL preserve + SD/XS clear + VS raze + MPP
+                # legalize_privilege + SD derive-at-write) applied to the
+                # value that lands in raw _state_csr[0x300].
+                value = legalize_mstatus_storage(cur, value)
             elif csr_num == TRIGGER_TSELECT:
                 # tselect: WARL — only indices below TRIGGER_COUNT stick
                 # (Spike tselect_csr_t: `(val < TM.count()) ? val : read()`).
@@ -677,14 +736,15 @@ class CSRFileCL(Component):
                     continue
                 _val = updates[_csr_num] & 0xFFFFFFFFFFFFFFFF
                 if _csr_num == 0x300:
-                    # mstatus: preserve the WARL UXL[33:32]/SXL[35:34]
-                    # fields (same idiom as _write_method 0x300 case) — the
-                    # CSR SFU's trap/return mstatus RMW must not destroy
-                    # them (rv64mi-p-csr reads UXL back).  Gap 2 #3: SD/XS
-                    # are read-only (SD derived at read, XS hard-wired 0).
+                    # mstatus: P1 (plan-set 2026-11-17, grill G3) — the
+                    # trap/return APPLICATION path (Commit trap_write; the
+                    # FUPool CSR-SFU return dict {PRV, 0x300} flows through
+                    # here) runs the IDENTICAL storage-resident legalization
+                    # as the _write_method 0x300 case (UXL/SXL preserve +
+                    # SD/XS clear + VS raze + MPP legalize + SD
+                    # derive-at-write), so stored trap state is legal too.
                     _cur = s._state_csr[tid].get(0x300, 0)
-                    _val = (_val & ~0xA00000000) | (_cur & 0xA00000000)
-                    _val &= ~0x8000000000018000
+                    _val = legalize_mstatus_storage(_cur, _val)
                 _clean[_csr_num] = _val
             s._pending_trap_write = (tid, _clean)
 
@@ -815,7 +875,7 @@ class CSRFileCL(Component):
                         # MISCREG_PRV is stored at MISCREG_PRV_KEY, NOT key 1
                         # (key 1 = fflags 0x001, owned by the FP CSRs below).
                         MISCREG_PRV_KEY: 3,  # MISCREG_PRV = M-mode
-                        2: 0x1800,  # MISCREG_STATUS: MPP=M
+                        2: 0x0000,  # MISCREG_STATUS: MPP=U (G1)
                         # Note: key 3 (MISCREG_MEPC) is intentionally absent —
                         # key 0x003 is now owned by the FP CSR composite
                         # (fcsr/fflags/frm, initialized to 0). mepc is read
@@ -825,7 +885,10 @@ class CSRFileCL(Component):
                         16: 0,  # MISCREG_MTVEC
                         # Standard RISC-V CSR numbers (used by CSR
                         # instructions via wb_csr_write):
-                        0x300: 0xA00001800,  # mstatus: UXL=2,SXL=2,MPP=M
+                        # G1 (plan-set 2026-11-17): MPP reset M->U — the new
+                        # seed is the old 0xA00001800 with ONLY the MPP field
+                        # bits (12:11) cleared; every other bit unchanged.
+                        0x300: 0xA00000000,  # mstatus: UXL=2,SXL=2,MPP=U
                         0x341: 0,  # mepc
                         0x342: 0,  # mcause
                         0x305: 0,  # mtvec
