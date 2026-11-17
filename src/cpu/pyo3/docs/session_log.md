@@ -188,6 +188,40 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+### 2026-11-17 — CI run 44041587852 closed (stale CSRFile sstatus test + cosim CI hardening)
+
+Run: pyo3-ci#44041587852 @ gem5 pycpu `69c84c1b72`, workflow_dispatch, **enable_cosim=true —
+the first cosim-enabled dispatch ever** (every prior run skipped the Spike steps).
+Flow: pyo3-debug two-phase (2 analyzers → plan-set → grill Q1/Q2/Q3 → implementer R2 →
+verifier R2). Evidence from public surfaces only (jobs JSON, check-run annotations,
+reports/latest git tree); per-job logs are admin-gated.
+
+- **P1 (model-adjacent, test-only)**: block-CSRFile 1/3392 —
+  `TestSStatusAlias::test_write_sstatus_zero_preserves_uxl_sxl`. Root cause: 69c84c1b72
+  landed grill G1 (reset seed MPP M→U; Spike parity verified at
+  `riscv-isa-sim/riscv/csrs.cc:723` `compute_mstatus_initial_value`) but not the
+  8ce8f595ad-era test asserting `(mst & 0x1800) == 0x1800`. Verdict STALE TEST; write
+  path exonerated on copy (`write(0x100,0)` never touches MPP). Fix: reset anchor
+  0xA00001800→0xA00000000 in docstrings + assert `== 0x0000` with G1/Spike-parity
+  comment. Blast radius zero (Commit:1639 hit is comment-only; Testbench conftest
+  reset-agnostic). Q2: refreshed the Commit comment too.
+- **P2 (CI infra, pyo3-ci repo)**: all 19 -p-/-v- shards failed setup-pyo3 with apt
+  exit code 100 ~19s in (the `build_spike` apt block: dtc/libboost-dev/
+  libboost-regex-dev/python3-dev); jobs without build_spike succeeded; no GitHub
+  incident. Fix: 3-attempt/30s retry loop — pyo3-ci commit `32f027e` (pushed).
+- **P3 (CI infra, gem5)**: report-and-gate step 7 failed AFTER deleting the rolling
+  release: this run's perf TSV is 0 bytes (`build_perf_tsv` returns "" with no
+  perf rows — shards dead, block JUnit carries none) and `gh release create`
+  rejects empty assets → repo left with 0 releases. Fix in `publish_ci_report.sh`:
+  build the asset list from non-empty files only (::warning per skipped asset;
+  no-assets → hard error; delete-then-create kept).
+- Verification (canonical, sub-agent): CSRFile 30/30, Commit 78/78, grep
+  0xA00001800 = 0 in the CSRFile test, exactly 2 modified test files.
+- Copies cleaned: sa-sstatus-mpp-pymtl3. Deferred unchanged: D22 mnstatus 0x744
+  seed-set red (out of scope). Next: user re-dispatches CI (enable_cosim=true) —
+  workflow is dispatch-only, no token on this box to trigger it programmatically.
+
+
 - 2026-10-27: **BAC/BPU close-out — #136/#137 closed no-defect; #56/#24 landed as test/spec pins (no model change).** #136's premise was reversed by measurement: memcpy's 0.179 fetch targets/cycle is demand-limited, not a supply defect. A matched `cfg_hist_depth` A/B (16/32/64, 32 repeated, one copy, only the depth default changed) left cycles and committed streams bit-identical (37,823 / 49,602 / 2,463) while refusals moved memcpy 81.9/81.5/81.2% and median 26.5/7.8/4.2%; the refusals are off the critical path. #137 then explained the arena's occupancy: the first analyzer's "872 FTQ clears vs 224 BPU squashes" was entries-versus-events (224 clear events × 3.893 queued entries; the clear and the BPU `_do_squash` pair 224/224 same-cycle), and a holder probe found 99.685% of the 25.4 "stale" row-cycles in **Rename's input FIFO**, 0 dead rows. The arena is a **pre-rename lookahead window** (28.4 Rename entries on arena-full cycles), not a release leak; the real depth question is the 28–30-entry Rename/Dispatch FIFO, #119/#120. No holder count, discard notification or release watermark is warranted. #56 added the hist catch-up release non-vacuity (4 rows, one commit on the newest → 3→2→1 with `rel_commit == 3`) and the BTB dual-install atomicity pin (L2 update port refused → neither array, `btb_dual_install_queue_full == 1`), plus the BPU §3.3 pre-rename-window note. #24 added BACV2's resolve egress harness and the resolve-while-`Squashing` / slot-refusal-raise pins, and Commit's own-vs-foreign `rob_idx` suppression-key pins (with a `rob_peek` mock). Gate: BPredUnitV2 570 passed + 1 xfailed, BACV2 99, Commit 74, one session per directory; no model file changed, so no ELF-stream or checker gate applies.
 
 - 2026-10-17: **ADR-0052 D12 — the prefetch ledger gets its register back: built, gated, REVERTED (superseded by D13, 2026-10-19).** The question that opened it: "the pop release changed state var in `update_once`? otherwise how can prefetch see the release?" Yes — and it is a modelling violation, not a scheduling one. `per_thread_fetch_cl.py` documented its I-cache linked buffer as a *combinational working copy* mutated by callee methods and read by other consumers in the same phase, with a `_state_icache_buf_*` copy committed every cycle and read by nobody; the per-cycle re-seed that used to sit between them had been deleted in the 2026-09-15 fv-strict rename as "a redundant round-trip". That round-trip **was** the clock boundary. Without it, one cycle contained both the release (freeing the head's entry) and the request decision (asking whether anything covered the head), so the requester re-asked the target its own walk had just consumed and appended it at the TAIL of a chain already holding its successors — the orphan — and the name-keyed in-flight ban, its 2-cycle age, the walk skip and the stale-release exemption were all compensation for the missing edge. Now `_state_icache_buf_*` is written only by `@update_ff`, which applies buffered operations (alloc, write, pop-head, discard-after-head, squash, free, reset) in one fixed order and then **re-derives** `count` and the free list from the entries; same-cycle consumers read the operation buffers (`_lg_names_ft`, `_lg_delivered`). The ban, its age, the countdown and the walk skip are deleted. Gates: committed streams byte-identical on `add` 2455→2457, `rvc` 1670→1669, `structural` 2024→2026, `memcpy` 37856→37849, `ziccid` 7492→**7745 (+253, a real cost)**; `pair_pop_mismatch`/`stale`/`undelivered` 0 everywhere; Fetch suite back to its pre-refactor 61-failure baseline with **no new** failures and 4 new pins in `TestLedgerIsRegisteredState`, one of which fails on a tree differing only by applying the pop inside the update phase. **Blocker:** `median` commits an identical 407-instruction prefix then stops retiring and never halts (120,000 cycles against the baseline's 48,217). Two explanations were built and killed: deferring the pop is not the cause (applying it immediately is *worse* — 25 releases in 60,000 cycles), and delivery latency is not the cause (a same-cycle response→stage bypass still does not halt). **Two further claims of mine were wrong and are withdrawn**: an `LG-ALLOC-DROPPED` count of 2,005 came from a print that re-read an index it never reset (moved inside the branch: 0), and a `PAIR-DIVERGE` sighting did not reproduce. The machine is *not* stalled — it cycles `0x8000203a → 0x80002040 → 0x8000205a → 0x80002060 → Squashing → 0x8000203a` with period exactly 10 while commits freeze at `0x80002040`: a repeating squash with zero retirement, i.e. a younger-than-fetch problem, and the pairing is clean throughout. Cause not yet established; next probe is commit/ROB. The surviving same-cycle coupling is allocation→coverage, and the ledger reads `led=4/5` at the squash where the baseline reads `led=1/2`.)

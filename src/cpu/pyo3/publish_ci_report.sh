@@ -46,7 +46,20 @@ fi
 # DEFAULT branch, which for a local run would be `stable` rather than the commit
 # the report describes.
 TARGET=${GITHUB_SHA:-$(git rev-parse HEAD)}
-gh release create "$TAG" "$FULL" "$TSV" "$PERF_TSV" \
+# CI run 44041587852: a 0-byte perf TSV (no perf-counter rows -- e.g. the
+# shard jobs died in setup) makes `gh release create` fail AFTER the old
+# release was already deleted, taking the rolling report down with it.
+# Upload only non-empty assets; a missing perf TSV is legitimate.
+ASSETS=()
+for f in "$FULL" "$TSV" "$PERF_TSV"; do
+    if [ -s "$f" ]; then
+        ASSETS+=("$f")
+    else
+        echo "::warning::skipping empty report asset: $f"
+    fi
+done
+[ "${#ASSETS[@]}" -gt 0 ] || { echo "::error::no non-empty report assets to publish" >&2; exit 1; }
+gh release create "$TAG" "${ASSETS[@]}" \
     --repo "$REPO" \
     --title "$TITLE" \
     --notes-file "$BODY" \
