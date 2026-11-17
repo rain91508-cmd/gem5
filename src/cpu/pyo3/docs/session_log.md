@@ -188,6 +188,17 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+### 2026-11-18 (cont. 3) — CI run 44184265341: apt cleared, spike stage now the suspect
+
+pyo3-ci @ 6bfa434 (apt v4), gem5 pycpu @ 4f42f1cbeb, enable_cosim=true.
+- apt failure GONE: no apt annotations anywhere; exit code changed 100 -> 1; shard
+  failures now 30-71s (apt ~20-30s + something after it dying fast).
+- Remaining failure unannotated => instrumented (pyo3-ci cfeb782): set -x over the
+  post-apt stages + clone/configure/make/build.sh guards each carrying a log tail
+  into a ::error annotation.
+- build 74s / block 770s green; integrity gate 79s fail on dead p/v (correct).
+
+
 ### 2026-11-18 (cont. 2) — CI run 44179403109: root cause = package name, not infra
 
 pyo3-ci @ a37ffa1 (apt v3), gem5 pycpu @ 569b33e260, enable_cosim=true.
