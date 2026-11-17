@@ -188,6 +188,27 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+### 2026-11-18 — CI run 44126892201 round (cosim dispatch #2)
+
+Dispatched by the user with enable_cosim=true at pyo3-ci@32f027e / gem5 pycpu@30d6030754.
+Evidence: jobs/steps JSON + annotations (public API only).
+
+- GREEN: build job (setup 30s); ALL block suites incl. the fixed
+  TestSStatusAlias::test_write_sstatus_zero_preserves_uxl_sxl (P1 verified on CI);
+  report-and-gate steps 1-8; release rebuilt (id 448921762, 2 assets —
+  'skipping empty report asset: .../pyo3-perf-counters.tsv' warning = P3 working).
+- RED: 19/19 shards, setup-pyo3 apt exit 100 at ~107-122s — v1 retry loop exhausted
+  on every job → DETERMINISTIC failure. Same shape across all jobs + no platform
+  incident ⇒ hosted-runner apt breakage (runner-images #6486/#7067 pattern: baked
+  third-party sources 403 in multi-hour windows; apt-get update fails wholesale).
+- Gate hole found: partial matrix (block-only rows) passed the row-count gate.
+- Fixes (pyo3-ci e546e56): apt v2 (dpkg probe / baked-index install / ubuntu-main-only
+  refresh / apt-tail-in-annotation) + integrity gate (mode-aware: pinned hard-fails
+  partial runs; probes warn+exit 0 per the user's report-only ruling).
+- Note: first integrity-gate version was probe-unaware; caught in self-review and
+  amended before any run used it (force-pushed amend).
+
+
 ### 2026-11-17 — CI run 44041587852 closed (stale CSRFile sstatus test + cosim CI hardening)
 
 Run: pyo3-ci#44041587852 @ gem5 pycpu `69c84c1b72`, workflow_dispatch, **enable_cosim=true —
