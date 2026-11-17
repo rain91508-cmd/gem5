@@ -176,3 +176,19 @@ Completed using strict TDD methodology. Files created/modified:
 4. Remove `s.wb_csr_write = s.iew.wb_csr_write` from `O3CoreCL`.
 5. Tests: `o3-block-tests/CSRFile/` — basic read/write, default values, multi-thread (deferred).
 6. Verify existing IEW tests still pass (CSRFile is additive — no existing test uses CSR).
+
+
+---
+
+## Amendment (2026-11-17): mstatus reset seed under grill G1
+
+The original seed decision above predates grill ruling **G1** (plan-set
+`docs/superpowers/plans/2026-11-17-plan-set-dhry2-cosim.md`, user-approved
+2026-11-17): the CSRFile reset seed of `_state_csr[0x300]` is now
+**0xA00000000 (UXL=2, SXL=2, MPP=U)** — Spike parity per
+`mstatus_csr_t::compute_mstatus_initial_value()` (U ext present ⇒ MPP=PRV_U) —
+not the `0xA00001800` / MPP=M wording in the original decision text. Storage
+legalization is `legalize_mstatus_storage` at the four 0x300/sstatus/trap/FUPool
+sites. CI evidence: run 44041587852 flagged the stale
+`test_write_sstatus_zero_preserves_uxl_sxl` expectation; fixed test-only in
+gem5 `88414b44a5`.
