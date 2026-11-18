@@ -188,6 +188,24 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+### 2026-11-18 (cont. 5) — CI run 44198909122: cosim pipeline GREEN end-to-end; cosim rows = known D22 barrier
+
+pyo3-ci @ 4e68c8d (apt v5), gem5 pycpu @ 6b437e966f, enable_cosim=true. 22/22 jobs success.
+- Gate PASS: 3769/3769 functional (block 3392 incl. CSRFile 30/30, -p- 204, -v- 173).
+  Report brief headline counts cosim rows too ("370 of 4139") — the gate excludes
+  cosim-* per ADR 0013 report-only ruling.
+- cosim-p 198 + cosim-v 172 across 18 shards: ALL fail at the same barrier —
+  commit 38 (p) / 36 (v), pc=0x800000e0/e4 (v: 0x80000094), field=trap.tval,
+  CL 0x0 vs Spike 0x74445073 (= csrwi mnstatus,8 encoding), per-seed order= tokens
+  present. Matches the September F1-F4 findings verbatim (mtval-not-populated,
+  trapping-writeback-survives, FS-Dirty/SD missing, misaligned-lh executes);
+  F1-F4 were explicitly deferred as 'future grill'.
+- Perf TSV flowed for the first time (83,029 bytes, 3-asset release).
+- The five-run debug arc (44041587852 → 44198909122) closed: apt package name →
+  noble boost stub → spike stage instrumentation → all green; every fix
+  annotation-driven (no admin logs needed at any point).
+
+
 ### 2026-11-18 (cont. 4) — CI run 44196144966: boost stub root cause, apt v5
 
 pyo3-ci @ cfeb782 (stage instrumentation), gem5 pycpu @ 49e2f24e45, cosim=true.
