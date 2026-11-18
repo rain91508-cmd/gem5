@@ -995,6 +995,37 @@ class DispatchCL(Component):
                             # helper in decode_cl.py (machInst → mem_size).
                             # cl_check: allow=R32
                             head_mem_size = _extract_mem_size(_mi)
+                    # Value-range gate (plan-set 2026-11-11 P5, ruling Q6):
+                    # a memory-classified op (is_load/is_store) whose derived
+                    # size is malformed (outside the legal domain {1,2,4,8};
+                    # 64 = CBO cache-block width, plan-set DECISION 2
+                    # 2026-08-13) must NOT reach the LSQ/L1D (L1D §11.2
+                    # decision-8 ingest contract: a mem_size=0 request must
+                    # never arrive).  Route it down the illegal-instruction
+                    # path instead of emitting an LSQ request: skip the
+                    # lsq_insert_load/lsq_insert_store calls below and stamp
+                    # FAULT_TYPE_ILLEGAL_INSTRUCTION on the inst so
+                    # ReadOperand's pre-exec fault short-circuit completes it
+                    # as an illegal-instruction trap (mcause=2) — the same
+                    # WriteBack→ROB→Commit trap path the FUPool no-compute
+                    # discriminator and compute()-raised IllegalInstFault
+                    # results take.  Non-memory ops legitimately derive size
+                    # 0 (_extract_mem_size returns 0 for them) and are never
+                    # gated.  A fetch fault already stamped on the inst
+                    # (fc=12, _build_iq_req R2) owns the record — fc=2 must
+                    # not overwrite it (Rob_insert DECISION 1).
+                    _malformed_mem_size = (_is_load or _is_store) and (
+                        head_mem_size not in (1, 2, 4, 8, 64)
+                    )
+                    if _malformed_mem_size:
+                        if _inst is not None and getattr(
+                            _inst, "fault", None
+                        ) in (None, 0):
+                            from pyisa.riscv.riscv_isa import RiscvISA
+
+                            _inst.fault = (
+                                RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+                            )
                     if _is_load and head_mem_size > 0:
                         _mi = head_inst.get(
                             "ri_inst_static_opcode",
@@ -1007,7 +1038,7 @@ class DispatchCL(Component):
                             # helper in decode_cl.py (machInst → is_signed).
                             # cl_check: allow=R32
                             head_is_signed = _extract_is_signed(_mi)
-                    if _is_store:
+                    if _is_store and not _malformed_mem_size:
                         # rv64ua (ADR 0024 D3): AMO is BOTH a load and a store —
                         # the independent `if` (not elif) allocates the LQ+SQ pair.
                         # The SQ is allocated FIRST so the paired LQ can carry
@@ -1084,7 +1115,7 @@ class DispatchCL(Component):
                             barrier=True,
                         )
                         iq_req.sq_idx = sq_idx
-                    if _is_load:
+                    if _is_load and not _malformed_mem_size:
                         # Bug 5: pass dest_phys_reg so LSQ can construct
                         # LSQExecuteRespBundle with correct wbinfo.dest_phys_reg
                         # for WriteBack.  Loads have exactly 1 dest reg (even

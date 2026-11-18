@@ -57,6 +57,7 @@ from .interfaces.commit_rob_ifc import (
     ROBToCommitResp,
 )
 from .interfaces.iew_commit_ifc import IEWToCommitReq
+from .interfaces.mmu_ifc import FENCE_SFENCE_VMA, MMUFence, MMUFenceScope
 from .interfaces.rename_commit_fip_ifc import (
     RenameCommitFIPWriteReq,
     RenameCommitFIPWriteResp,
@@ -316,6 +317,12 @@ class CommitCL(Component):
         # during ROBSquashing (deferred from trap-detection time).
         s._state_trap_retire_sent = [False] * s._cfg_max_threads
         s._next_trap_retire_sent = [False] * s._cfg_max_threads
+        # P3 (plan-set 2026-11-11 P3): mmu_fence completion handshake.
+        # Tracks an in-flight mmu_fence raised by the serialize-after chain.
+        # The ROBSquashing->Running release is gated on this flag clearing
+        # (mmu_fence.rdy() returns after the §3.9 sweep).
+        s._state_mmu_fence_pending = [False] * s._cfg_max_threads
+        s._next_mmu_fence_pending = [False] * s._cfg_max_threads
         # FIP ring buffer (ADR 0002): data + head + tail + count per thread
         s._next_fip_data = _make_fip_data()
         s._next_fip_head = [0] * s._cfg_max_threads
@@ -572,6 +579,11 @@ class CommitCL(Component):
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
+        # P3 (plan-set 2026-11-11 P3): mmu_fence producer — fires at the
+        # serialize-after squash (Phase 2) alongside the icache_flush raise.
+        # v1 form/scope = ALL/ALL (sfence.vma + all-None scope = safe
+        # over-invalidation).  Wired to MMUCL.mmu_fence via O3Control/O3Core.
+        s.mmu_fence = CallerIfcCL(Type=MMUFence)
         # Plan-set 2026-08-24 (head-time trap generator): Commit reads
         # committed CSR state (priv/mstatus/medeleg/mtvec/stvec) at the
         # ROB-head fault-taken point via this new Commit→CSRFile csr_read
@@ -708,6 +720,10 @@ class CommitCL(Component):
                     tid
                 ]
                 s._next_interrupt[tid] = s._state_interrupt[tid]
+                # P3: carry-forward the mmu_fence pending flag.
+                s._next_mmu_fence_pending[tid] = (
+                    s._state_mmu_fence_pending[tid]
+                )
 
             s._next_selected_thread = s._state_selected_thread
             s._next_rr_ptr = s._state_rr_ptr
@@ -985,9 +1001,33 @@ class CommitCL(Component):
                             # _next_trap_retire_sent flag to provide a
                             # 1-cycle delay before checking rob_squash_done.
                             s._next_trap_retire_sent[tid] = True
-                        elif rob_resp.rob_squash_done[tid]:
-                            commit_new_status[tid] = CommitStatus.Running
-                            s._next_trap_retire_sent[tid] = False
+                        else:
+                            # P3: poll mmu_fence completion every cycle
+                            # after the retire-sent delay.  When the fence
+                            # completes (mmu_fence.rdy() returns True after
+                            # the §3.9 sweep), clear the pending flag.
+                            # P3R (revision round 1): completion ALSO
+                            # requires store->walk-read visibility
+                            # (point-of-walk-read coherence, §3.9 step 7
+                            # amendment) — every pre-fence store drained
+                            # out of the SQ/Sbuffer into the walk-read
+                            # coherence domain (the store-buffer positions
+                            # the walker's PTE-read composition covers),
+                            # so a post-release walk PTE read is never
+                            # older than a retired pre-fence store.
+                            if (
+                                s._next_mmu_fence_pending[tid]
+                                and s.mmu_fence.rdy.method is not None
+                                and s.mmu_fence.rdy()
+                                and not iew_has_stores[tid]
+                            ):
+                                s._next_mmu_fence_pending[tid] = False
+                            if (
+                                rob_resp.rob_squash_done[tid]
+                                and not s._next_mmu_fence_pending[tid]
+                            ):
+                                commit_new_status[tid] = CommitStatus.Running
+                                s._next_trap_retire_sent[tid] = False
 
             # --------------------------------------------------------------
             # 4. Process squash sources (Spec Section 3.7)
@@ -1014,6 +1054,33 @@ class CommitCL(Component):
 
                 # trapSquash (Spec Section 3.6)
                 if s._state_trap_squash[tid]:
+                    # OPTION A INTERLOCK (Revision round 3 grill ruling,
+                    # Gap 1b): same absorb as the IEW arm below — while the
+                    # serialize-after is ARMED (SquashAfterPending), a
+                    # concurrent trap squash is absorbed into the pending
+                    # fence squash (fence walk kill set is a superset) and
+                    # must NOT overwrite the FSM (would strand Phase-2).
+                    # The trap request is consumed (absorbed); its kill/walk
+                    # fan-out is subsumed by Phase-2.  NOTE: under the
+                    # current trap-detection paths this arm is UNREACHABLE
+                    # while SquashAfterPending (a trap take requires the
+                    # thread Running and transitions to TrapPending in the
+                    # same cycle, and the only TrapPending exit is this arm),
+                    # so the interlock is defensive; if a future path ever
+                    # arms trap_squash in this window, absorbing here would
+                    # also drop the trap-vector redirect (bc_commit_pc =
+                    # trap_pc), which the fence_pc+4 refetch does NOT cover
+                    # — flagged as a conditional plan gap, not redesigned.
+                    if (
+                        s._state_commit_status[tid]
+                        == CommitStatus.SquashAfterPending
+                    ):
+                        squash_src_txt[tid] = "trap-absorbed"
+                        s._next_trap_squash[tid] = False
+                        s._next_trap_pending[tid] = False
+                        s._next_trap_in_flight[tid] = False
+                        s._next_no_squash_from_tc[tid] = False
+                        continue
                     squash_src_txt[tid] = "trap"
                     s._next_trap_squash[tid] = False
                     s._next_trap_pending[tid] = False
@@ -1122,6 +1189,37 @@ class CommitCL(Component):
                     s._state_commit_status[tid]
                     == CommitStatus.SquashAfterPending
                 ):
+                    # P3: mmu_fence completion handshake.  The squash
+                    # must not fire until the fence completes — otherwise
+                    # the refetch's itlb_req hits stale entries in the
+                    # sweep window (the MMU's fence_block only gates
+                    # walk grants, not the lookup/hit path).
+                    # P3R (revision round 1): completion ALSO requires
+                    # store->walk-read visibility (point-of-walk-read
+                    # coherence, §3.9 step 7 amendment) — pre-fence stores
+                    # drained out of the SQ/Sbuffer into the walk-read
+                    # coherence domain — so the refetch's walks can never
+                    # read a PTE older than a retired pre-fence store.
+                    if s._next_mmu_fence_pending[tid]:
+                        if (
+                            s.mmu_fence.rdy.method is not None
+                            and s.mmu_fence.rdy()
+                            and not iew_has_stores[tid]
+                        ):
+                            s._next_mmu_fence_pending[tid] = False
+                            # Fence done — fall through to fire the squash.
+                        else:
+                            continue  # fence active — stay SquashAfterPending
+                    elif s.mmu_fence.rdy.method is not None:
+                        # First time — fire mmu_fence and wait.
+                        s.mmu_fence(
+                            MMUFence(
+                                form=FENCE_SFENCE_VMA,
+                                scope=MMUFenceScope(),
+                            )
+                        )
+                        s._next_mmu_fence_pending[tid] = True
+                        continue  # wait for fence completion
                     squash_src_txt[tid] = "squashAfter"
                     sq_seqnum = s._state_squash_after_seqnum[tid]
                     commit_squash_seqnum[tid] = sq_seqnum
@@ -1437,6 +1535,50 @@ class CommitCL(Component):
                                 flush=True,
                             )
                         if not _guard_reject:
+                            # OPTION A INTERLOCK (Revision round 3 grill
+                            # ruling, Gap 1b): while the serialize-after is
+                            # ARMED (SquashAfterPending — the mmu_fence hold
+                            # window), a concurrent IEW squash is absorbed
+                            # into the pending fence squash.  The fence walk
+                            # is a true superset of this squash's kill set
+                            # (it kills every alloc > fence_pos, which
+                            # includes the reported path), so the kill/walk
+                            # side-effects are subsumed by Phase-2 (mmu_fence
+                            # done -> squash -> walk incl. SQWALK of adopted
+                            # entries -> era bump -> fence_pc+4 refetch ->
+                            # post-sweep re-translate).  The FSM must NOT be
+                            # overwritten to ROBSquashing here: the
+                            # ROBSquashing-advance arm only drains residual
+                            # _next_mmu_fence_pending and never re-fires
+                            # Phase-2, so an overwrite kills the fence's own
+                            # squash/walk chain (Gap 1b root cause).
+                            # Side-effects that still happen here:
+                            #  * BPU-resolve training — the ADR-0048 P2.4
+                            #    assembly above is not gated on this arm;
+                            #  * probe-B checker stats (counted above);
+                            #  * violation_ack on the memory-violation path:
+                            #    only the ack clears LQCore's sticky
+                            #    state_violation_valid (lq_core_cl), so a
+                            #    dropped ack would swallow later violations.
+                            # Subsumed by Phase-2 (not emitted here): the
+                            # squash kill fan-out below and the corrective
+                            # (bc_mispredict_inst) — its hist-rows kill is
+                            # covered by the fence's Simple-anchor bulk squash
+                            # and its BTB training is moot behind the
+                            # serialize-after BTB flush (ADR-0049) fired at
+                            # the fence redirect.
+                            if (
+                                s._state_commit_status[tid]
+                                == CommitStatus.SquashAfterPending
+                            ):
+                                squash_src_txt[tid] = "iew-absorbed"
+                                if not iew.ic_mispredict_inst:
+                                    if (
+                                        s.violation_ack.rdy.method is not None
+                                        and s.violation_ack.rdy()
+                                    ):
+                                        s.violation_ack(tid)
+                                continue
                             squashed_inst = iew.ic_squash_seqnum[tid]
                             if iew.ic_include_squash_inst[tid]:
                                 squashed_inst -= 1
@@ -3542,6 +3684,8 @@ class CommitCL(Component):
                 s._next_trap_pc = [0] * s._cfg_max_threads
                 s._state_trap_retire_sent = [False] * s._cfg_max_threads
                 s._next_trap_retire_sent = [False] * s._cfg_max_threads
+                s._state_mmu_fence_pending = [False] * s._cfg_max_threads
+                s._next_mmu_fence_pending = [False] * s._cfg_max_threads
                 s._state_perf_loads = 0
                 s._state_perf_lr = 0
                 s._state_perf_stores = 0
@@ -3690,6 +3834,9 @@ class CommitCL(Component):
                     s._state_trap_retire_sent[tid] = s._next_trap_retire_sent[
                         tid
                     ]
+                    s._state_mmu_fence_pending[tid] = (
+                        s._next_mmu_fence_pending[tid]
+                    )
                 s._state_selected_thread = s._next_selected_thread
                 s._state_rr_ptr = s._next_rr_ptr
                 s._state_drain_pending = s._next_drain_pending

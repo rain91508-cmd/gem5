@@ -231,8 +231,7 @@ harness and observing identical responses).
 (Q17, already partially present — the ITLB reads `satp` per request;
 extend to the D-side and to `hgatp`/`vsatp`), TB walker removal, and the
 TB type-0 fan-out re-wired to `mmu_fence`.
-**Exit:** T21 + retirement test green; `grep` for the TB walker entry
-points returns zero live call sites.
+**Exit:** T21 + retirement test green; `grep` for the TB walker entry points returns zero live call sites **on the MMU-integrated cachehier TB path (scoped by ruling Q28(a), 2026-11-09: the bare-metal TB permanently keeps its TB-side MMU as its translation source — its walker entry points and 1-tick `dtlb_resp` contract rows stand unchanged)**.
 
 ## 10. Increment 9 — Integration, Spike gold, full regression
 

@@ -1338,11 +1338,11 @@ class TestTLBIStaleRetranslation:
         dut = make_lq_core()
         translate_calls = []
 
-        def capture(tag, vaddr, tid, is_load):
-            translate_calls.append((tag, vaddr, tid, is_load))
+        def capture(tag, vaddr, tid, is_load, force_virt=False, ident=0, era=None):
+            translate_calls.append((tag, vaddr, tid, is_load, ident))
 
         dut.translate_req.method = capture
-        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000, rob_idx=42)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -1359,6 +1359,7 @@ class TestTLBIStaleRetranslation:
         assert (
             translate_calls[0][3] is True
         )  # is_load (re-translation of a load)
+        assert translate_calls[0][4] == 42  # ident = entry rob_idx (identity-binding)
 
     def test_non_stale_entry_does_not_trigger_translate_req(self):
         """An entry without has_stale_translation does NOT trigger

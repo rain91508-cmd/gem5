@@ -209,6 +209,90 @@ class TestVIPTCancellation:
         dut.sim_tick()
         assert dut.state_in_flight[0]["l1_cancelled"] is False
 
+    def test_cancel_leg_fires_on_miss_recovery(self):
+        """ADR 0059 cancel leg: miss recovery completes the parked probe
+        pair with dcache_va_probe_cancel(tag) — NO VAProbePA (the target
+        invariant: 0 PA calls after miss recovery) and the §3.4 step-4
+        translate_result(l1_hit=False) recovery path unchanged."""
+        dut = make_dtlb_probe()
+        pa_calls = []
+        cancel_calls = []
+
+        def capture_pa(req):
+            pa_calls.append((req.tag, req.paddr))
+
+        def capture_cancel(msg):
+            cancel_calls.append(msg.tag)
+
+        dut.dcache_va_probe_pa.method = capture_pa
+        dut.dcache_va_probe_cancel.method = capture_cancel
+        results = []
+        dut.translate_result.method = lambda tag, paddr, fault, l1_hit, l1_data: results.append(
+            (tag, paddr, fault, l1_hit, l1_data)
+        )
+        dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
+        dut.sim_tick()
+        # DTLB miss — page walk starts; no completion leg fires yet.
+        dut.dtlb_resp(tag=0, paddr=0, fault=0, miss=True)
+        dut.sim_tick()
+        assert cancel_calls == []  # nothing at miss time
+        # Walk completes (miss-recovery arm).
+        dut.dtlb_resp(tag=0, paddr=0x4000, fault=0, miss=False)
+        dut.sim_tick()
+        assert pa_calls == []  # no va_probe_pa after miss recovery
+        assert cancel_calls == [0]  # exactly one cancel, keyed by tag
+        dut.sim_tick()  # registered result queue drains
+        assert len(results) == 1
+        assert results[0][3] is False  # §3.4 step 4: l1_hit=False recovery
+
+    def test_cancel_leg_fires_on_dtlb_fault(self):
+        """ADR 0059 cancel leg: the fault arm completes the parked probe
+        pair with dcache_va_probe_cancel(tag) — NO VAProbePA."""
+        dut = make_dtlb_probe()
+        pa_calls = []
+        cancel_calls = []
+
+        def capture_pa(req):
+            pa_calls.append((req.tag, req.paddr))
+
+        def capture_cancel(msg):
+            cancel_calls.append(msg.tag)
+
+        dut.dcache_va_probe_pa.method = capture_pa
+        dut.dcache_va_probe_cancel.method = capture_cancel
+        dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
+        dut.sim_tick()
+        dut.dtlb_resp(tag=0, paddr=0, fault=5, miss=False)
+        dut.sim_tick()
+        assert pa_calls == []  # a cancelled probe never gets a PA
+        assert cancel_calls == [0]  # exactly one cancel, keyed by tag
+
+    def test_late_real_l1_response_after_cancel_is_dropped(self):
+        """A late real L1 probe response (hit=True) arriving after the
+        fault-arm cancellation is still dropped: l1_hit stays False and no
+        L1-path translate_result is emitted (the l1_cancelled drop path)."""
+        dut = make_dtlb_probe()
+        results = []
+
+        def capture(tag, paddr, fault, l1_hit, l1_data):
+            results.append((tag, paddr, fault, l1_hit, l1_data))
+
+        dut.translate_result.method = capture
+        dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
+        dut.sim_tick()
+        # DTLB fault — probe cancelled (cancel leg fires).
+        dut.dtlb_resp(tag=0, paddr=0, fault=5, miss=False)
+        dut.sim_tick()
+        # Late real L1 probe response with hit=True — must be ignored.
+        dut.dcache_va_probe_resp(VAProbeResp(tag=0, hit=True, data=0xDEAD))
+        dut.sim_tick()
+        dut.sim_tick()  # registered result queue drains
+        assert dut.state_in_flight[0]["l1_hit"] is False  # not updated
+        # Exactly one result: the fault result.  Nothing from the L1 path.
+        assert len(results) == 1
+        assert results[0][2].fault_code == 5
+        assert results[0][3] is False
+
 
 class TestInterfaces:
     def test_caller_ports_exist(self):

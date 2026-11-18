@@ -831,6 +831,8 @@ class RenameCL(Component):
                 ri_inst_size=dr_inst.dr_inst_size,
                 ri_inst_fault=dr_inst.dr_inst_fault,
                 ri_inst_fault_addr=dr_inst.dr_inst_fault_addr,
+                ri_inst_fault_addr2=dr_inst.dr_inst_fault_addr2,
+                ri_inst_fault_inst=dr_inst.dr_inst_fault_inst,
                 # Hypervisor (plan-set 2026-08-13): FORCE_VIRT for hlv/hsv.
                 ri_inst_force_virt=dr_inst.dr_inst_force_virt,
                 ri_inst_branch_type=getattr(dr_inst, "dr_inst_branch_type", 0),

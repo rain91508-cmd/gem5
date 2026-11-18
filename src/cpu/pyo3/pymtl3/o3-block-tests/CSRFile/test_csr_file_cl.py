@@ -197,7 +197,7 @@ class TestSStatusAlias:
     No 0x100 key is ever created. Without this, `csrr a0, sstatus` reads
     absent key -> 0 instead of UXL=2 (rv64si-p-csr test_18).
 
-    mstatus reset value is 0xA00001800 (UXL=2, SXL=2, MPP=M); its sstatus
+    mstatus reset value is 0xA00000000 (UXL=2, SXL=2, MPP=U); its sstatus
     view keeps only UXL bit 33 = 0x200000000 (MPP/SXL are not sstatus
     fields, SD is 0).
     """
@@ -229,8 +229,9 @@ class TestSStatusAlias:
         mst = dut.read(tid=0, csr_num=0x300)
         # UXL[33:32]=2, SXL[35:34]=2 preserved (same as reset high bits).
         assert (mst & 0xA00000000) == 0xA00000000
-        # Non-sstatus fields (MPP 0x1800) untouched by the 0x100 write.
-        assert (mst & 0x1800) == 0x1800
+        # MPP stays at its reset value (PRV_U=0, grill G1 / Spike parity);
+        # the 0x100 write must not perturb it.
+        assert (mst & 0x1800) == 0x0000
 
 
 class TestTriggerCSRs:

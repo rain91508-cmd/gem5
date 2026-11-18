@@ -100,6 +100,7 @@ from pymtl3 import (
 )
 
 from .csr_file_cl import (
+    legalize_mstatus_storage,
     MISCREG_PRV_KEY,
     TRIGGER_TYPE_MCONTROL,
     TRIGGER_TYPE_MCONTROL6,
@@ -1011,6 +1012,14 @@ class FUPoolCL(Component):
                                 _new_mst &= ~(1 << 8)
                                 if _new_prv != RiscvISA.PRV_M:
                                     _new_mst &= ~(1 << 17)
+                                # P1 (plan-set 2026-11-17, grill G3): the
+                                # CSR-SFU trap/return dict carries the same
+                                # storage-resident mstatus legalization as
+                                # the CSRFile write paths (re-applied
+                                # idempotently at the trap_write landing).
+                                _new_mst = legalize_mstatus_storage(
+                                    _mst, _new_mst
+                                )
                                 bundle.trap_updates = {
                                     MISCREG_PRV_KEY: _new_prv,
                                     0x300: _new_mst,
@@ -1029,6 +1038,12 @@ class FUPoolCL(Component):
                                 _new_mst |= RiscvISA.PRV_U << 11
                                 if _mpp != RiscvISA.PRV_M:
                                     _new_mst &= ~(1 << 17)
+                                # P1 (plan-set 2026-11-17, grill G3): same
+                                # storage-resident legalization as the SRET
+                                # site above (identical at all four P1 sites).
+                                _new_mst = legalize_mstatus_storage(
+                                    _mst, _new_mst
+                                )
                                 bundle.trap_updates = {
                                     MISCREG_PRV_KEY: _mpp,
                                     0x300: _new_mst,

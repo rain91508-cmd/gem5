@@ -262,9 +262,15 @@ def _extract_mem_size(machInst):
     Bit 2 of funct3 distinguishes signed/unsigned, not size.
     For compressed (RVC) load/store ops (bits[1:0] != 0b11), the size comes
     from the quadrant + COPCODE field (bits[15:13]):
-      Q0/Q2 COPCODE 2 (C.LW / C.LWSP) -> 4, 3 (C.LD / C.LDSP) -> 8,
-      6 (C.SW / C.SWSP) -> 4, 7 (C.SD / C.SDSP) -> 8,
-      4 (C.FLW / C.FLWSP) -> 4, 5 (C.FLD / C.FLDSP) -> 8.
+      Q0/Q2 COPCODE 1 (C.FLD / C.FLDSP) -> 8,
+      2 (C.LW / C.LWSP) -> 4, 3 (C.LD / C.LDSP) -> 8,
+      4 (C.FLW / C.FLWSP) -> 4, 5 (C.FSD / C.FSDSP) -> 8,
+      6 (C.SW / C.SWSP) -> 4, 7 (C.SD / C.SDSP) -> 8.
+    cop=1 is C.FLD/C.FLDSP (float load, 8B, quadrants 0/2); cop=5 is
+    C.FSD/C.FSDSP (float store, 8B) — NOT C.FLD/C.FLDSP.  This matches
+    standard RVC and the generated pyisa mem_size semantics
+    (pyisa/out/riscv/isa_header.py: C_fld/C_fldsp mem_size=8,
+    C_fsd/C_fsdsp mem_size=8).
     For non-memory instructions, returns 0.
     """
     if (machInst & 0x3) != 0x3:
@@ -274,7 +280,7 @@ def _extract_mem_size(machInst):
             cop = (machInst >> 13) & 0x7
             if cop in (2, 4, 6):  # C.LW/C.FLW/C.SW (+SP forms) -> word
                 return 4
-            if cop in (3, 5, 7):  # C.LD/C.FLD/C.SD (+SP forms) -> dword
+            if cop in (1, 3, 5, 7):  # C.FLD/C.LD/C.FSD/C.SD (+SP) -> dword
                 return 8
         return 0
     opcode = machInst & 0x7F
@@ -1225,6 +1231,8 @@ class DecodeCL(Component):
                 dr_inst_branch_type=inst.fd_inst_branch_type,
                 dr_inst_fault=inst.fd_inst_fault,
                 dr_inst_fault_addr=inst.fd_inst_fault_addr,
+                dr_inst_fault_addr2=inst.fd_inst_fault_addr2,
+                dr_inst_fault_inst=inst.fd_inst_fault_inst,
                 dr_inst_fetch_tick=inst.fd_inst_fetch_tick,
                 dr_inst_size=inst.fd_inst_size,
                 # rv64ua: memory classification (F)-fields carried from Decode.

@@ -79,6 +79,11 @@ class DynInstFetchDecode:
     # (mcause 12) so mtval is no longer 0 (F3).  Carried with fd_inst_fault
     # through Decode → Rename → ROB insert (entry.fault at insert).
     fd_inst_fault_addr: int = 0
+    # Q31(b) (ruled 2026-11-10): the full FaultInfo descriptor rides the
+    # fetch fault path to the redirect/trap chain — mtval2/mtinst tails of
+    # an I-side two-stage fault (0/0 on single-stage/synthesized faults).
+    fd_inst_fault_addr2: int = 0
+    fd_inst_fault_inst: int = 0
     fd_inst_fetch_tick: int = 0
     fd_inst_size: int = 0
     fd_inst_squashed: bool = False
@@ -123,6 +128,8 @@ class DynInstFetchDecode:
             "fd_inst_branch_type": self.fd_inst_branch_type & 0x7,
             "fd_inst_fault": self.fd_inst_fault,
             "fd_inst_fault_addr": _u64(self.fd_inst_fault_addr),
+            "fd_inst_fault_addr2": _u64(self.fd_inst_fault_addr2),
+            "fd_inst_fault_inst": _u64(self.fd_inst_fault_inst),
             "fd_inst_fetch_tick": _u48(self.fd_inst_fetch_tick),
             "fd_inst_size": self.fd_inst_size & 0xFF,
             "fd_inst_squashed": bool(self.fd_inst_squashed),
@@ -177,6 +184,8 @@ class DynInstFetchDecode:
             fd_inst_branch_type=d.get("fd_inst_branch_type", 0),
             fd_inst_fault=d.get("fd_inst_fault", 0),
             fd_inst_fault_addr=d.get("fd_inst_fault_addr", 0),
+            fd_inst_fault_addr2=d.get("fd_inst_fault_addr2", 0),
+            fd_inst_fault_inst=d.get("fd_inst_fault_inst", 0),
             fd_inst_fetch_tick=d.get("fd_inst_fetch_tick", 0),
             fd_inst_size=d.get("fd_inst_size", 0),
             fd_inst_squashed=d.get("fd_inst_squashed", False),

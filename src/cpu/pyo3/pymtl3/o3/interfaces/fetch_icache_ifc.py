@@ -97,6 +97,10 @@ class ICacheToFetchResp:
 
     Plan-set DECISION 1 (2026-08-13): `icache_resp_fault_addr` added so a
     fetch translation fault (mcause 12) carries mtval = the faulting VA.
+    Q31(b) (ruled 2026-11-10): the fetch fault path forwards the FULL
+    FaultInfo descriptor to the redirect/trap chain — `icache_resp_fault_
+    addr2` (mtval2) and `icache_resp_fault_inst` (mtinst) ride alongside
+    the existing code+addr pair (0/0 tails on synthesized faults).
     """
 
     icache_resp_valid: bool = False
@@ -104,6 +108,8 @@ class ICacheToFetchResp:
     icache_resp_txn_id: int = 0
     icache_resp_fault: int = 0
     icache_resp_fault_addr: int = 0
+    icache_resp_fault_addr2: int = 0
+    icache_resp_fault_inst: int = 0
     icache_resp_ready: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
@@ -113,6 +119,8 @@ class ICacheToFetchResp:
             "icache_resp_txn_id": _u16(self.icache_resp_txn_id),
             "icache_resp_fault": _u16(self.icache_resp_fault),
             "icache_resp_fault_addr": _u64(self.icache_resp_fault_addr),
+            "icache_resp_fault_addr2": _u64(self.icache_resp_fault_addr2),
+            "icache_resp_fault_inst": _u64(self.icache_resp_fault_inst),
             "icache_resp_ready": bool(self.icache_resp_ready),
         }
 
@@ -124,5 +132,7 @@ class ICacheToFetchResp:
             icache_resp_txn_id=d.get("icache_resp_txn_id", 0),
             icache_resp_fault=d.get("icache_resp_fault", 0),
             icache_resp_fault_addr=d.get("icache_resp_fault_addr", 0),
+            icache_resp_fault_addr2=d.get("icache_resp_fault_addr2", 0),
+            icache_resp_fault_inst=d.get("icache_resp_fault_inst", 0),
             icache_resp_ready=d.get("icache_resp_ready", True),
         )

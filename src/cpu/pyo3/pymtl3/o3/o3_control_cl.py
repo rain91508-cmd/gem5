@@ -206,6 +206,8 @@ class O3ControlCL(Component):
 
         # cpu_trap: aliased from Commit
         s.cpu_trap = s.commit.cpu_trap
+        # P3: mmu_fence producer, aliased from Commit (serialize-after chain).
+        s.mmu_fence = s.commit.mmu_fence
         # Plan-set 2026-08-24 (head-time trap generator): Commit's
         # csr_read CallerIfcCL (ROB-head committed-CSR read for the
         # exception dict) exposed at O3Control → wired to IEW's CSRFile

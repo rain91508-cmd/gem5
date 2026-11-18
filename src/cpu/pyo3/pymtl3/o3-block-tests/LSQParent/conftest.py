@@ -69,6 +69,7 @@ def make_lsq_parent(**kwargs):
     dut.dtlb_req.method = lambda *a, **k: None
     dut.dcache_va_probe_req.method = lambda *a, **k: None
     dut.dcache_va_probe_pa.method = lambda *a, **k: None
+    dut.dcache_va_probe_cancel.method = lambda *a, **k: None
     # forward_query is internal cross-component wiring (lq_core //= sq_store).
     # Do NOT mock — let the real CAM run. Empty SQ naturally returns miss;
     # tests with real stores in SQ get forwarding hits. E2E tests must use

@@ -657,6 +657,78 @@ is_true_nop =
 > ROB scans, `bc_done_seqnum` "≤ N" semantics, gap-tolerant squash walk). A
 > `nop` with a non-x0 dest is **not** dropped (it renames and writes back).
 
+### 3.9 Memory-Attribute Derivation (`mem_size`)
+
+#### mem_size derivation ownership
+
+**The decode layer owns mem_size derivation and derives it from the
+instruction encoding.** `mem_size` is a (D)-class, encoding-derived field
+(same family as `dr_inst_is_load` / `dr_inst_is_store`, §3.7): the Decode
+block computes it from `machInst` at populate time and it rides the
+decode → rename → dispatch record. Downstream blocks (Dispatch, LSQ, L1D)
+consume it; they never re-derive or reinterpret the access width from the
+raw encoding.
+
+The hand-written helper `o3/decode_cl.py::_extract_mem_size(machInst)` is
+the current decode-time derivation site.
+
+#### Legal value domain
+
+The legal mem_size domain is **{1, 2, 4, 8, 64}**:
+
+| value | width | who produces it |
+|-------|-------|-----------------|
+| 1 | byte | lb/lbu/sb, hlv.b/hsv.b, RVC — none |
+| 2 | halfword | lh/lhu/sh, hlv.h/hsv.h |
+| 4 | word | lw/lwu/sw, flw/fsw, C.LW/C.LWSP/C.SW/C.SWSP, C.FLW/C.FLWSP (RV32), hlv.w/hsv.w |
+| 8 | doubleword | ld/sd, fld/fsd, C.LD/C.LDSP/C.SD/C.SDSP, C.FLD/C.FLDSP/C.FSD/C.FSDSP, hlv.d/hsv.d |
+| 64 | full cache block | CBO ops (cbo.zero/cbo.inval/cbo.clean/cbo.flush — plan-set DECISION 2, 2026-08-13) |
+
+Notes:
+
+- Hypervisor widths (hlv/hsv) are 1/2/4/8 only.
+- 64 is legal **only** with CBO (`cache_maintenance`/`cbo_type != 0`); it is
+  the cache-block access width for the cache-maintenance ops.
+- For NON-memory instructions `_extract_mem_size` legitimately returns 0 —
+  0 on a non-memory op is **not** malformed and carries no meaning; only a
+  memory-classified op (is_load / is_store, encoding-derived §3.7 items 5)
+  requires a legal-domain value.
+- RVC COPCODE (quadrants 0/2, bits[15:13]) size mapping (standard RVC; see
+  the follow-up note below): cop=1 → 8 (C.FLD/C.FLDSP), cop=2 → 4,
+  cop=3 → 8, cop=4 → 4 (C.FLW/C.FLWSP, RV32), cop=5 → 8 (C.FSD/C.FSDSP),
+  cop=6 → 4, cop=7 → 8.
+
+#### Reserved-encoding boundary rule (value-range gate)
+
+**Malformed size ⇒ illegal instruction.** A memory-classified instruction
+whose derived mem_size is outside the legal domain {1,2,4,8,64} — including
+the size-0 gap case — must NOT emit a request to the LSQ/L1D:
+
+- Dispatch MUST NOT call `lsq_insert_load` / `lsq_insert_store` for it (no
+  LQ/SQ entry, no downstream cache request; the L1D §11.2 decision-8 ingest
+  contract assertion that a mem_size=0 request must never reach L1D stays
+  as-is and remains the last-line invariant).
+- The instruction takes **the illegal-instruction path**: it completes with
+  `FAULT_TYPE_ILLEGAL_INSTRUCTION` (mcause=2 trap at Commit via the
+  WriteBack → ROB FaultInfo route — the same trap path as the FUPool
+  no-compute discriminator and compute()-raised `IllegalInstFault`).
+  Implementation note (Dispatch value-range gate): the fault is stamped on
+  the inst so ReadOperand's pre-exec fault short-circuit delivers it; a
+  fetch fault already on the record (fc=12) is never overwritten (fc=2,
+  Rob_insert DECISION 1).
+
+This is a reserved-encoding boundary rule: an encoding the size decoder
+cannot map to a legal width is treated as an illegal instruction, not as a
+zero-width or unspecified-width access.
+
+#### Follow-up (out of scope this round)
+
+The hand-written `_extract_mem_size` shadows the generated pyisa
+`compute()` mem_size semantics (`pyisa/out/riscv/isa_header.py`, e.g. the
+generated `C_fld`/`C_fldsp`/`C_fsd`/`C_fsdsp` classes carry `mem_size = 8`);
+a generator-emitted decode-time size table should become the single source
+of truth — out of scope this round.
+
 ---
 
 ## 4. Timing
@@ -865,6 +937,10 @@ statistics-only observation.
 | Illegal encoding → Execute illegal-instruction | plan-set (Part B discriminator) |
 | Flat `decode_to_rename` bundle | Rename §1.1; `o3_core_cl.py` wiring |
 | `bb_idx` `None` sentinel | plan-set 2026-09-22 Fix 3 (I6) |
+| RVC cop=1 → 8 (C.FLD/C.FLDSP), cop=5 = C.FSD/C.FSDSP label fix | plan-set 2026-11-11 P5, ruling Q6 |
+| Legal domain {1,2,4,8,64-with-CBO} | plan-set 2026-11-11 P5, ruling Q6; CBO width: plan-set DECISION 2 2026-08-13 |
+| Malformed ⇒ illegal instruction (no LSQ request) | plan-set 2026-11-11 P5, ruling Q6 |
+| Illegal-trap convention (fault-flags → mcause=2) | FUPool §2.4 / ADR 0012 + pyisa ADR 0002 (unchanged) |
 
 **Open items (NOT ruled — flagged still-open by the 2026-10-28 review):**
 

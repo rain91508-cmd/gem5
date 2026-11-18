@@ -121,7 +121,7 @@ ITLB may answer out of order and late (on an ITLB miss the shared MMU walks firs
 | `itlb_resp_txn_id` | TxnIdWidth | Transaction ID (matches request) |
 | `itlb_resp_paddr` | AddrWidth | Translated physical address |
 | `itlb_resp_perm` | 3 | Page permissions (R/W/X bits) |
-| `itlb_resp_fault` | FaultWidth | Fault code as an mcause value (0 = none; 12 = instruction page fault; 0x14–0x17 guest faults in two-stage) |
+| `itlb_resp_fault` | FaultWidth | Fault code as an mcause value (0 = none; 12 = instruction page fault; 0x14–0x17 guest faults in two-stage) (census extended Q31(b)) |
 | `itlb_resp_fault_addr` | AddrWidth | `mtval` — the faulting VA / GVA (0 when no fault) |
 
 ### 1.7 Flush/Invalidate Control

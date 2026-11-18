@@ -138,7 +138,7 @@ Judgment calls on spec ambiguities (each also listed in the task report):
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from pymtl3 import (
     CalleeIfcCL,
@@ -1082,6 +1082,8 @@ class PL2CacheCL(Component):
                 if i >= s._next_mshr_coalesce_count:
                     break
                 (ck, cw, _cb) = s._next_mshr_coalesce[i]
+                if cw.is_load:
+                    continue
                 if s._state_mshr[ck].line_addr != line_addr:
                     continue
                 if cw.drain_mask != 0:
@@ -2940,3 +2942,108 @@ class PL2CacheCL(Component):
                 if w.drain_mask != 0:
                     line = s._merge_masked(line, w.drain_mask, w.data)
         return line
+
+    def peek_fresh(s, line_addr: int) -> Optional[Tuple[int, int]]:
+        """Return ``(data, cover_mask)`` — the per-byte-lane freshest view
+        of `line_addr` (byte *i* at bits [8i+7:8i]) INCLUDING
+        non-resident pending-store bytes (P3R point-of-walk-read
+        composition contract, revision round 1).
+
+        Unlike ``peek_line`` (which answers None for a line the arrays do
+        not hold), this view covers every store byte the block holds:
+        STORE-class MSHR waiters (committed + this tick's staged
+        coalesces), store requests still in the intake slots, and this
+        tick's staged intake hit merges — on a non-resident line as a
+        PARTIAL cover over a zero base (the uncovered lanes fall through
+        to the next-freshest source, memory in the walker's PTE-read
+        chain).  ``cover_mask`` has bits 8i..8i+7 set for every byte lane
+        whose ``data`` byte is authoritative.  Returns None when the
+        block holds zero knowledge of the line.
+
+        Pending-store bytes apply in AGE order (oldest first, freshest
+        wins per lane): MSHR waiters -> intake slots -> staged merges.
+        Callers order this block's ``up_once_intake`` before the peek so
+        the staged arms are this-tick-fresh and the age order is sound
+        (the same U-ordering rule the walker's peek chain declares).
+        """
+        la = line_addr & ~(s._cfg_cache_line_width - 1)
+        index = (la >> s._cfg_block_offset_width) & (
+            (1 << s._cfg_index_width) - 1
+        )
+        tag = la >> (s._cfg_block_offset_width + s._cfg_index_width)
+        line = None
+        way = -1
+        # Staged fill install supersedes the arrays (freshest commit) —
+        # same base rule as peek_line.
+        if s._next_arr_install is not None:
+            (inst_i, inst_w, inst_tag, inst_data, _inst_dirty) = (
+                s._next_arr_install
+            )
+            if inst_i == index and inst_tag == tag:
+                line = inst_data
+                way = inst_w
+        if line is None:
+            for w in range(s._cfg_assoc):
+                if (
+                    s._state_valid[index][w]
+                    and s._state_tag[index][w] == tag
+                ):
+                    line = s._state_data[index][w]
+                    way = w
+                    break
+        full = (1 << (s._cfg_cache_line_width * 8)) - 1
+        data = line if line is not None else 0
+        cover = full if line is not None else 0
+
+        def _apply(byte_mask, line_data):
+            nonlocal data, cover
+            if byte_mask == 0:
+                return
+            bits = s._line_mask_to_bits(byte_mask)
+            data = (data & ~bits) | (line_data & bits)
+            cover |= bits
+
+        # (c) STORE-class MSHR waiters (accepted; merged at install) —
+        # the OLDEST pending store bytes; later sources win per lane.
+        for k in range(s._cfg_num_mshrs):
+            m = s._state_mshr[k]
+            if (
+                not m.valid
+                or m.line_addr != la
+                or m.access_class != CLS_STORE
+            ):
+                continue
+            for wi in range(s._cfg_max_waiters):
+                if wi >= m.num_waiters:
+                    break
+                w = m.waiters[wi]
+                _apply(w.drain_mask, w.data)
+        # (c') this tick's staged coalesces into those waiters.
+        for i in range(s._cfg_intake_slots):
+            if i >= s._next_mshr_coalesce_count:
+                break
+            (ck, cw, _cb) = s._next_mshr_coalesce[i]
+            if cw.is_load:
+                continue
+            if s._state_mshr[ck].line_addr != la:
+                continue
+            _apply(cw.drain_mask, cw.data)
+        # (b) store requests accepted into the intake slots, unprocessed.
+        for k in range(s._cfg_write_ports):
+            req = s._pending_store_reqs[k]
+            if req is None or req.memory_type != MemoryType.CACHEABLE.value:
+                continue
+            if req.line_mask != 0 and (
+                req.phys_addr & ~(s._cfg_cache_line_width - 1)
+            ) == la:
+                _apply(req.line_mask, req.line_data)
+        # (a) this tick's staged intake hit merges — the NEWEST bytes.
+        if way >= 0:
+            for i in range(s._cfg_intake_slots):
+                if i >= s._next_merge_count:
+                    break
+                (mi, mw, mask, value) = s._next_merge[i]
+                if mi == index and mw == way:
+                    data = (data & ~mask) | value
+                    cover |= mask
+        return (data, cover) if cover else None

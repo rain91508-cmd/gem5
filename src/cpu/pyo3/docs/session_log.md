@@ -4,10 +4,325 @@ This file holds the historical session-by-session log entries previously
 inlined in `status.md`. It is a reference archive; for current status,
 open issues, and active TODOs, see [status.md](status.md).
 
+# 2026-11-17 — dhry2 dhrystone bare-metal cosim debug run: 2 real findings fixed, dhry2 cosim GREEN
+
+Session: pyo3-debug two-phase flow (user: debug-run Dhrystone on the bare-metal core
+testbench, main loop limited to 2, Spike cosim enabled; all commands in WSL).
+
+## Build (test-infra only; riscv-tests submodule pristine)
+
+`src/cpu/pyo3/dhry-dbg/` — dhry2.riscv built with riscv64-linux-gnu-gcc (rv64gc/lp64d,
+test.ld): minimal crt.S (glibc start files need no FP-init block; XLEN-check loop dropped)
++ util_min.c (tohost/fromhost, exit, handle_trap, mem/str fns, minimal _init) + patched
+dhrystone_main.c/dhrystone.h: Number_Of_Runs 500->2, printf->debug_printf stub (the bare
+TB never services fromhost; D7), Start/Stop_Timer -> constants (CL mcycle reads 0 via
+dict-default; cosim D9 excludes timing CSRs — honest rdcycle would hang the Too_Small_Time
+retry and mismatch cosim on the rd value). Spike gold run: tohost=1 (PASS), no console
+syscalls, ~1830 insns. pyspike_cosim .so rebuilt for py3.10 venv; spike-build/libriscv.so
+rebuilt (fork cosim hooks were missing from the stale Jul-20 .so; submodule pointer
+unchanged at ea9682ca, recorded == HEAD).
+
+## Findings (cosim run 1: commits 0..33 match, then 2 mismatches)
+
+- **F-A csr300 @ commit 34** (`csrs mstatus,t0`, pc=0x80000068): CL raw storage
+  0x0000000a00007e00 vs Spike 0x8000000a00006000. Deltas SD(63)/VS(10:9)/MPP(12:11).
+  Root cause (analyzer, sa-mstatus-csrs-pymtl3): CL legalizes mstatus only partially in
+  RAW storage (no VS raze, no SD derive-at-write, reset MPP=M) while cosim M11 compares
+  raw `_state_csr[0x300]`; read-side `_derive_status_view` is invisible to the compare.
+  First-ever cosim compare of a VS/XS-setting `csrs mstatus` (D22 bar never exercises it).
+- **F-B lost commit sn=189 @ commit 39** (pc=0x80000080 `auipc tp,0x3`): core exonerated
+  (analyzer instrumented a 2-wide batch retire sn188+189, tail advances
+  `_last_committed_seqnum` per Commit spec 3.4; standalone commit_log.py shows seq=189
+  once). OBSERVER bug: cosim captured only the pre-tick ROB HEAD per tick — the D13
+  "commit_log.py pattern" citation predated the pattern's own task-#53 batch fix.
+
+## Fix (grill Q1-Q5 approved; plan-set docs/superpowers/plans/2026-11-17-plan-set-dhry2-cosim.md)
+
+- **P1** (o3/csr_file_cl.py + o3/fu_pool_cl.py): module-level pure `legalize_mstatus_storage`
+  (UXL/SXL preserve -> SD/XS clear -> VS raze config-derived from MISA_DEFAULT -> MPP
+  legalize_privilege analog -> SD derive-at-write FS==3|=1<<63) applied at FOUR sites
+  (write 0x300, sstatus 0x100 fold, trap_write 0x300, FUPool CSR-SFU SRET/MRET
+  trap_updates) + reset seed MPP M->U (0xA00001800->0xA00000000, alias 0x1800->0x0000).
+  G1 MPP=U approved (Spike parity); G2 SD storage-resident approved.
+- **P2** (o3_testbench/cosim_cl_readout.py + tools/cosim/cosim.py): pre-tick RETIRE-WINDOW
+  snapshot (`capture_retire_window`, commit_log.py slot walk, per-entry fields incl.
+  pre-tick PRF values) + driver emits one record per batch member prev_cmt<sn<=cmt in
+  seqnum order (Spike steps once per record; D11/D12 absorb unchanged; count=1 degenerate);
+  stale docstring fixed + raw-storage compare contract comment; diagnostic counter
+  multi_retire_spy_ticks (0 on dhry2). ADR-0013 D13 refresh note appended by main agent.
+- Implementation: parallel implementers on copies, first-cycle pass, no plan gaps.
+
+## Verification (sub-agent, canonical, PYO3_PYMTL3_COPY unset)
+
+- py_compile 4 files OK; dhry2 cosim **GREEN** (1766 commits, 5787 cycles, halted=True,
+  exit CL raw=1 = Spike (0<<1)|1; 4088 store lanes matched; zero mismatches).
+- D22 seed set: signature byte-identical pre-existing red (all 5 trap.tval @ mnstatus 0x744
+  — the F1/F2/F3/F4 candidates already recorded; out of scope).
+- ELF regression 7/7 PASS via _run_one_test_worker.py on canonical: rv64ui-p-add,
+  rv64si-p-csr, rv64mi-p-csr (G1 mret/MPP surface cleared), rv64mi-p-ma_fetch,
+  rv64mi-p-illegal, rv64mi-p-sbreak, rv64mi-p-scall. Note: canonical
+  test_riscv_tests_isa.py parametrizes only rv64ui-p-* — rv64si/mi coverage runs ELF-level.
+- commit_log.py dhry2 stream unchanged (seq=189 once, in order).
+- cl_checker --fv-strict: 0 errors (1 pre-existing R29 + 3 new R32 style warnings for the
+  shared module-level legalizer — deliberate factoring).
+
+## State
+
+All 6 files staged (git diff --cached). Copies cleaned (this session's 3). The 14 legacy
+sa-* copies from prior sessions remain untouched. Reopens: none. Deferred: D22 bar red
+(mnstatus F1 mtval / F2 writeback-survives / F3 FS-Dirty / F4 misaligned-lh) — future grill;
+dhry2 performance measurement (timers are constant in this debug build by design).
+
+
+## 2026-11-14/15 — CI run 43526599602 closed: block-tests hook-arity failures (tests-only fix)
+
+Plan-set: [2026-11-14-plan-set-ci-run-43526599602.md](superpowers/plans/2026-11-14-plan-set-ci-run-43526599602.md).
+CI Tests #35 @ a090212a03 (pyo3-ci 664e2b8a): functional surfaces ALL GREEN;
+only `block-level unit tests` failed — 4 deterministic elaborate-time
+TypeErrors, all test-local capture hooks vs method interfaces widened by
+a090212a03 (Gap 1 epoch/ident echo + Gap 2 tlb_hint capture-tie token).
+
+- **P1** LQCore `TestTLBIStaleRetranslation::test_stale_entry_triggers_translate_req`:
+  stale `capture(tag, vaddr, tid, is_load)` hook vs callee
+  `(tag, vaddr, tid, is_load, force_virt=False, ident=0, era=None)`
+  (dtlb_probe_cl.py). Spec-sanctioned model call (MMU §1.1 + ADR 0057);
+  hook widened + ident recorded + `rob_idx=42` sentinel echo assertion.
+- **P2** Testbench TestIdentityTLB + TestConfigurableLatency ×2: stale
+  `_cap(tag, paddr, fault, miss)` hooks vs callee
+  `(…, epoch=0, hint=0)` (dtlb_probe_cl.py, widened in a090212a03; TB
+  responder fires 6 positional at o3_core_bare_metal_tb_cl.py:277/:305).
+  Hooks widened + unstamped-sentinel assertions (`epoch==0 ∧ hint==0`).
+- **Q3 doc lag** fixed in lockstep: LQCoreCL_SubBlock_Spec §1.11
+  translate_req row + identity/era contract note; MMU_Block_Spec §1.9 +
+  DTLBProbeCL_SubBlock_Spec §1.3 dtlb_resp rows gain the `epoch` echo field;
+  **MMU frozen-port guard synced** (`test_mmu_frozen_ports.py` frozen string
+  → 6-arg form) — the guard caught the doc edit exactly as designed.
+- Verdict both problems: STALE TEST HOOKS, no production model changes, no
+  spec gaps, no cross-fix conflicts (disjoint files; parallel implementers on
+  copies `sa-tlbi-stale-ident-pymtl3` / `sa-tb-dtlb-cap-arity-pymtl3`).
+- Verification on canonical (sub-agents): LQCore 127/127 · Testbench 136+1xf
+  · MMU 105/105 (exit 0) · the 4 originally-failing tests 4/4 PASS.
+  (MMU baseline is 105 tests, not 272 — earlier briefing figure corrected.)
+- Note: the original Testbench-side analyzer and both implementer passes hit
+  the 20-minute sub-agent runtime cap mid-validation; R2 re-dispatches
+  completed on shared copies (copy-clean discipline held throughout).
+- Deferred (unchanged): TLBI stale-scan creation-era record; probe-track
+  release-on-drop.
+
+## 2026-11-13 — CI run 42865169163: rounds 2–3 closed, ALL KNOWN REDS GREEN
+
+Plan-set: [2026-11-11-plan-set-ci-run-42865169163.md](superpowers/plans/2026-11-11-plan-set-ci-run-42865169163.md)
+(rounds 2–3 + Gap 1c). Merged & verified, staged as checkpoint.
+
+- **Gap 2** (CSR capture vs speculative translation race + sstatus XS/SD):
+  capture-at-issue tied to instruction identity, stale-capture faults not
+  architected (re-translate + fault re-verification), XS/SD aligned to Spike.
+- **Gap 1** (translation-response epoch discipline): responses carry epoch;
+  post-squash stale-epoch responses discarded + re-translated.
+- **Gap 3** (v-mass family root cause): _finish_walk_into coalesced-waiter
+  fan-out copied the PRIMARY request's PA to every waiter — recomposed per
+  waiter (page base | own offset), I and D sides (D-side latent face was the
+  PA-shaped EA observation). Wrong-PA -> wrong icache line -> poisoned EAs.
+- **Gap 1b** (dirty TESTNUM 4): serialize-after Phase-2 squash silently
+  overwritten by concurrent squashes in the armed window — option-A interlock
+  (absorb; fence walk is a superset) in commit_cl.
+- **Gap 1c** (ma_data cachehier TIMEOUT, round-2 regression): (2b) generation
+  tie compared creation-time vs dequeue-time epoch readings (double-read);
+  bump in between dropped the request's OWN response without re-translate.
+  Single creation-time era record carried through the pipeline; (2b) narrowed
+  to strictly-older. Plus state_trans_epoch MaxThreads sizing slip (LSQParent
+  multi-thread smoke IndexError).
+- Deferred plan-gaps: TLBI stale-scan creation-era record; probe-track
+  release-on-drop (assert-backstopped).
+- Result matrix: -v- family green (slliw 14406), dirty PASS (2543),
+  icache-alias both TBs, ma_data both TBs (9597/9390), LSQParent 268,
+  all suites green.
+
+## 2026-11-11 — CI run 42865169163 regression failures (pyo3-debug two-phase, 7+2 problems)
+
+Plan-set: [2026-11-11-plan-set-ci-run-42865169163.md](superpowers/plans/2026-11-11-plan-set-ci-run-42865169163.md)
+(grill Q1–Q8 + revision round 1). Merged & verified, staged as checkpoint.
+
+- **P1** block-DTLBProbe `test_dtlb_miss_recovery_does_not_send_va_probe_pa` regression
+  (commit 24f5e28378 sent a completing PA on the cancel path, contradicting
+  DTLBProbe §3.3/§3.4): fixed per ADR 0059 **explicit cancel leg** (`VAProbeCancel`),
+  L1D synthesizes the hit=False abort; scoped to LSQ v1. Spec reconcile:
+  DTLBProbe §1.4/§3.2–§3.4 + L1D §1.2a/§2.4/§3.3(6)/§6.1 + ADR 0044 census.
+- **P2+P2R** MMU hit-path A/D (Svade) + §3.7 per-waiter split release: A/D-deficient
+  hit ⇒ miss ⇒ walk; A-shortage faults each waiter by its own cause, D-shortage
+  faults only store/AMO. Fixed rv64si-p-dirty TESTNUM 2/3 and the wrong-cause
+  fan-out (lw wrongly mcause=13).
+- **P3+P3R** sfence.vma→`mmu_fence` producer (commit serialize-after, all/all) +
+  completion handshake + store→walk-read visibility gate (pl2 `peek_fresh`,
+  RegChannel drain overlay). Fixed rv64si-p-icache-alias; mmu_fence previously
+  had NO producer (Inc 5 retired itlb_invalidate).
+- **P4** cachehier out-of-band read per-lane freshness (`peek_line`→(data,cover_mask);
+  `_d_fresh_word` composes overlay→L1D→PL2→mem) + fence.i flush MSHR-drain
+  serialization (replaces Q12 fire-and-forget). Removed the v-{ld_st,st_ld,fence_i}
+  exit=841 garbage-fetch signature.
+- **P5** decode RVC cop=1 (C.FLD/C.FLDSP→8) + dispatch value-range gate
+  (malformed mem size ⇒ illegal instruction). Removed the 5 worker-ERROR crashes.
+  Note: `_extract_mem_size` is hand-written and shadows generated pyisa mem_size
+  semantics — generator-emitted size table recorded as follow-up.
+- **P6** ziccid TIMEOUT = Q15 exclusion never landed in CI: runners now emit
+  `XFAIL-NOTRUN` under PYO3_TB=cachehier (0 wall cost); make_ci_report vocabulary
+  + gate arithmetic extended. Q15 stands (no store-snoop).
+- **P7** make_ci_report.py `fnmatch` module-vs-callable crash + smoke case
+  (tools/test_make_ci_report_smoke.py).
+- Root-cause note: the CI "-v- mass exit=0x0101000000000041" was the v-env
+  Svade handler assert `!(pt[3][..]&0x080) && cause==0xf` putchar stream, not
+  TESTNUM codes (841 = v-env `wtf()`).
+- **ESCALATION (revision cap reached):** two NEW-mechanism gaps remain on
+  cachehier — (1) stale in-flight translation responses survive the
+  serialize-after squash (dirty TESTNUM 4; needs the spec'd-but-unimplemented
+  §3.9 step-5 epoch plumbing); (2) CSR-write vs speculative-translation race
+  (stale sstatus.SUM capture) — root of the remaining -v- family. Awaiting
+  user decision. Secondary: csr sstatus XS/SD vs Spike hard-wired XS=0 (recorded).
+- Verification: 16/16 block suites green (DTLBProbe 32, L1DCache 73, LSQParent 265,
+  IEW 110, ICache 63, ICacheV2 27, PL2 60, Decode 126, Dispatch 50, MMU 103,
+  Commit 78, Testbench 136+1x, TlbiController 11, SQStore 119, LQCore 127,
+  CSRFile 30); p- smoke green both TBs; tooling smoke green.
+
 Original status.md header (at time of split):
 > Last updated: 2026-07-25 (session: PendingVarCheckPass real-issue triage + constraint fixes)
 
 ## Historical Session Entries
+
+### 2026-11-18 (cont. 5) — CI run 44198909122: cosim pipeline GREEN end-to-end; cosim rows = known D22 barrier
+
+pyo3-ci @ 4e68c8d (apt v5), gem5 pycpu @ 6b437e966f, enable_cosim=true. 22/22 jobs success.
+- Gate PASS: 3769/3769 functional (block 3392 incl. CSRFile 30/30, -p- 204, -v- 173).
+  Report brief headline counts cosim rows too ("370 of 4139") — the gate excludes
+  cosim-* per ADR 0013 report-only ruling.
+- cosim-p 198 + cosim-v 172 across 18 shards: ALL fail at the same barrier —
+  commit 38 (p) / 36 (v), pc=0x800000e0/e4 (v: 0x80000094), field=trap.tval,
+  CL 0x0 vs Spike 0x74445073 (= csrwi mnstatus,8 encoding), per-seed order= tokens
+  present. Matches the September F1-F4 findings verbatim (mtval-not-populated,
+  trapping-writeback-survives, FS-Dirty/SD missing, misaligned-lh executes);
+  F1-F4 were explicitly deferred as 'future grill'.
+- Perf TSV flowed for the first time (83,029 bytes, 3-asset release).
+- The five-run debug arc (44041587852 → 44198909122) closed: apt package name →
+  noble boost stub → spike stage instrumentation → all green; every fix
+  annotation-driven (no admin logs needed at any point).
+
+
+### 2026-11-18 (cont. 4) — CI run 44196144966: boost stub root cause, apt v5
+
+pyo3-ci @ cfeb782 (stage instrumentation), gem5 pycpu @ 49e2f24e45, cosim=true.
+- The stage annotation paid off immediately: 'spike configure failed -- tail:
+  ... configure: error: Could not find a version of the Boost::Asio library!'
+  with 'checking for boostlib >= 1.53 ... yes' and 'Boost::ASIO available ... yes'
+  just before — the compile probe passes, the LINK probe finds no
+  libboost_system* to name BOOST_ASIO_LIB.
+- Local cross-check (jammy box): /usr/include/boost/asio.hpp owned by
+  libboost1.74-dev; libboost_system.so.1.74.0 present. Launchpad noble:
+  libboost-dev = 1.83.0.1ubuntu2 header stub; libboost1.83-dev main/Updates
+  Published; libboost-system-dev universe (boost-defaults) — Packages file
+  confirms universe membership.
+- apt v5 (pyo3-ci 4e68c8d): device-tree-compiler + libboost1.83-dev +
+  libboost-system-dev + libboost-regex-dev + python3-dev.
+- Also: build/block green again this run; gate fail on dead p/v as designed.
+
+
+### 2026-11-18 (cont. 3) — CI run 44184265341: apt cleared, spike stage now the suspect
+
+pyo3-ci @ 6bfa434 (apt v4), gem5 pycpu @ 4f42f1cbeb, enable_cosim=true.
+- apt failure GONE: no apt annotations anywhere; exit code changed 100 -> 1; shard
+  failures now 30-71s (apt ~20-30s + something after it dying fast).
+- Remaining failure unannotated => instrumented (pyo3-ci cfeb782): set -x over the
+  post-apt stages + clone/configure/make/build.sh guards each carrying a log tail
+  into a ::error annotation.
+- build 74s / block 770s green; integrity gate 79s fail on dead p/v (correct).
+
+
+### 2026-11-18 (cont. 2) — CI run 44179403109: root cause = package name, not infra
+
+pyo3-ci @ a37ffa1 (apt v3), gem5 pycpu @ 569b33e260, enable_cosim=true.
+- Decisive negative evidence: NO v3 'apt update partial' warning in any failing
+  job — apt-get update exited 0 — and install still failed with
+  'E: Unable to locate package dtc'. Update-success + locate-failure kills the
+  403/runner-image theory for THIS failure mode.
+- Launchpad archive API cross-check: binary package 'dtc' → 0 published entries on
+  noble/amd64 AND jammy/amd64; 'device-tree-compiler' → Published noble/amd64 main
+  (source device-tree-compiler 1.7.0-2build1). 'dtc' is the command, not the package.
+- apt v4 (pyo3-ci 6bfa434): pkgs line corrected to device-tree-compiler; v3
+  hardening retained.
+- Also green this run: build (78s), block suites (645s, P1 still green); integrity
+  gate failed report-and-gate at 27s on dead p/v groups (as designed).
+
+
+### 2026-11-18 (cont.) — CI run 44135186418: apt root cause named, v3 pushed
+
+pyo3-ci @ e546e56, gem5 pycpu @ 1a857ee07e, enable_cosim=true.
+- build + all block suites green again (646s block job).
+- 19/19 shards failed setup in 23-49s with the v2 annotation finally carrying the
+  apt truth: `E: Unable to locate package dtc`. Diagnosis: the targeted
+  ubuntu-main refresh assumed deb822 `sources.list.d/ubuntu.sources`, which the
+  runner image does not use ⇒ refresh was a no-op; and apt-get update exits 100
+  when any third-party source fails even though ubuntu indexes landed — every
+  prior scheme ('&&' chains, retries, targeted refresh) kept discarding the
+  usable indexes.
+- apt v3 (pyo3-ci a37ffa1): tolerate update's exit, install from landed indexes
+  with Acquire::Retries=3, one full retry, tails-in-annotations preserved.
+- Integrity gate behaved correctly: report-and-gate failed at 49s because the
+  pinned-mode run had dead p/v groups — no more green-on-partial.
+- Release hygiene held (P3): assets published, empty perf TSV skipped with warning.
+
+
+### 2026-11-18 — CI run 44126892201 round (cosim dispatch #2)
+
+Dispatched by the user with enable_cosim=true at pyo3-ci@32f027e / gem5 pycpu@30d6030754.
+Evidence: jobs/steps JSON + annotations (public API only).
+
+- GREEN: build job (setup 30s); ALL block suites incl. the fixed
+  TestSStatusAlias::test_write_sstatus_zero_preserves_uxl_sxl (P1 verified on CI);
+  report-and-gate steps 1-8; release rebuilt (id 448921762, 2 assets —
+  'skipping empty report asset: .../pyo3-perf-counters.tsv' warning = P3 working).
+- RED: 19/19 shards, setup-pyo3 apt exit 100 at ~107-122s — v1 retry loop exhausted
+  on every job → DETERMINISTIC failure. Same shape across all jobs + no platform
+  incident ⇒ hosted-runner apt breakage (runner-images #6486/#7067 pattern: baked
+  third-party sources 403 in multi-hour windows; apt-get update fails wholesale).
+- Gate hole found: partial matrix (block-only rows) passed the row-count gate.
+- Fixes (pyo3-ci e546e56): apt v2 (dpkg probe / baked-index install / ubuntu-main-only
+  refresh / apt-tail-in-annotation) + integrity gate (mode-aware: pinned hard-fails
+  partial runs; probes warn+exit 0 per the user's report-only ruling).
+- Note: first integrity-gate version was probe-unaware; caught in self-review and
+  amended before any run used it (force-pushed amend).
+
+
+### 2026-11-17 — CI run 44041587852 closed (stale CSRFile sstatus test + cosim CI hardening)
+
+Run: pyo3-ci#44041587852 @ gem5 pycpu `69c84c1b72`, workflow_dispatch, **enable_cosim=true —
+the first cosim-enabled dispatch ever** (every prior run skipped the Spike steps).
+Flow: pyo3-debug two-phase (2 analyzers → plan-set → grill Q1/Q2/Q3 → implementer R2 →
+verifier R2). Evidence from public surfaces only (jobs JSON, check-run annotations,
+reports/latest git tree); per-job logs are admin-gated.
+
+- **P1 (model-adjacent, test-only)**: block-CSRFile 1/3392 —
+  `TestSStatusAlias::test_write_sstatus_zero_preserves_uxl_sxl`. Root cause: 69c84c1b72
+  landed grill G1 (reset seed MPP M→U; Spike parity verified at
+  `riscv-isa-sim/riscv/csrs.cc:723` `compute_mstatus_initial_value`) but not the
+  8ce8f595ad-era test asserting `(mst & 0x1800) == 0x1800`. Verdict STALE TEST; write
+  path exonerated on copy (`write(0x100,0)` never touches MPP). Fix: reset anchor
+  0xA00001800→0xA00000000 in docstrings + assert `== 0x0000` with G1/Spike-parity
+  comment. Blast radius zero (Commit:1639 hit is comment-only; Testbench conftest
+  reset-agnostic). Q2: refreshed the Commit comment too.
+- **P2 (CI infra, pyo3-ci repo)**: all 19 -p-/-v- shards failed setup-pyo3 with apt
+  exit code 100 ~19s in (the `build_spike` apt block: dtc/libboost-dev/
+  libboost-regex-dev/python3-dev); jobs without build_spike succeeded; no GitHub
+  incident. Fix: 3-attempt/30s retry loop — pyo3-ci commit `32f027e` (pushed).
+- **P3 (CI infra, gem5)**: report-and-gate step 7 failed AFTER deleting the rolling
+  release: this run's perf TSV is 0 bytes (`build_perf_tsv` returns "" with no
+  perf rows — shards dead, block JUnit carries none) and `gh release create`
+  rejects empty assets → repo left with 0 releases. Fix in `publish_ci_report.sh`:
+  build the asset list from non-empty files only (::warning per skipped asset;
+  no-assets → hard error; delete-then-create kept).
+- Verification (canonical, sub-agent): CSRFile 30/30, Commit 78/78, grep
+  0xA00001800 = 0 in the CSRFile test, exactly 2 modified test files.
+- Copies cleaned: sa-sstatus-mpp-pymtl3. Deferred unchanged: D22 mnstatus 0x744
+  seed-set red (out of scope). Next: user re-dispatches CI (enable_cosim=true) —
+  workflow is dispatch-only, no token on this box to trigger it programmatically.
+
 
 - 2026-10-27: **BAC/BPU close-out — #136/#137 closed no-defect; #56/#24 landed as test/spec pins (no model change).** #136's premise was reversed by measurement: memcpy's 0.179 fetch targets/cycle is demand-limited, not a supply defect. A matched `cfg_hist_depth` A/B (16/32/64, 32 repeated, one copy, only the depth default changed) left cycles and committed streams bit-identical (37,823 / 49,602 / 2,463) while refusals moved memcpy 81.9/81.5/81.2% and median 26.5/7.8/4.2%; the refusals are off the critical path. #137 then explained the arena's occupancy: the first analyzer's "872 FTQ clears vs 224 BPU squashes" was entries-versus-events (224 clear events × 3.893 queued entries; the clear and the BPU `_do_squash` pair 224/224 same-cycle), and a holder probe found 99.685% of the 25.4 "stale" row-cycles in **Rename's input FIFO**, 0 dead rows. The arena is a **pre-rename lookahead window** (28.4 Rename entries on arena-full cycles), not a release leak; the real depth question is the 28–30-entry Rename/Dispatch FIFO, #119/#120. No holder count, discard notification or release watermark is warranted. #56 added the hist catch-up release non-vacuity (4 rows, one commit on the newest → 3→2→1 with `rel_commit == 3`) and the BTB dual-install atomicity pin (L2 update port refused → neither array, `btb_dual_install_queue_full == 1`), plus the BPU §3.3 pre-rename-window note. #24 added BACV2's resolve egress harness and the resolve-while-`Squashing` / slot-refusal-raise pins, and Commit's own-vs-foreign `rob_idx` suppression-key pins (with a `rob_peek` mock). Gate: BPredUnitV2 570 passed + 1 xfailed, BACV2 99, Commit 74, one session per directory; no model file changed, so no ELF-stream or checker gate applies.
 

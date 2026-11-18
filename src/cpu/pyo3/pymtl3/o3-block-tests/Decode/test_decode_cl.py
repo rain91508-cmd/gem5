@@ -2333,3 +2333,52 @@ class TestDecodeErrorHandling:
         dut.sim_tick()
         # Manual extraction computes target = 0x1008 != 0x2000 → squash.
         assert dut.get_status(0) == DecodeStatus.Squashing
+
+
+class TestExtractMemSizeRVC:
+    """_extract_mem_size RVC COPCODE mapping (plan-set 2026-11-11 P5, Q6).
+
+    cop=1 is C.FLD/C.FLDSP (8B, quadrants 0/2); cop=5 is C.FSD/C.FSDSP
+    (8B) — the float-store counterpart, NOT C.FLD.  Encodings are
+    standard RVC forms, cross-checked against the generated pyisa
+    decoder (C_fld/C_fldsp/C_fsd/C_fsdsp all carry mem_size=8 in
+    pyisa/out/riscv/isa_header.py).
+    """
+
+    @staticmethod
+    def _decode_mnemonic(enc):
+        from riscv.decoder import Decoder
+
+        return Decoder().decode_inst(enc).mnemonic
+
+    def test_c_fld_is_8(self):
+        from o3.decode_cl import _extract_mem_size
+
+        enc = 0x2188  # c.fld fa0, 0(a1) — cop=1, quadrant 0
+        assert self._decode_mnemonic(enc) == "c_fld"
+        assert _extract_mem_size(enc) == 8
+
+    def test_c_fldsp_is_8(self):
+        from o3.decode_cl import _extract_mem_size
+
+        enc = 0x2102  # c.fldsp fa0, 0(sp) — cop=1, quadrant 2
+        assert self._decode_mnemonic(enc) == "c_fldsp"
+        assert _extract_mem_size(enc) == 8
+
+    def test_c_fsd_c_fsdsp_are_8(self):
+        """cop=5 label fix (same ruling): C.FSD/C.FSDSP, 8B stores."""
+        from o3.decode_cl import _extract_mem_size
+
+        enc = 0xA188  # c.fsd fa0, 0(a1) — cop=5, quadrant 0
+        assert self._decode_mnemonic(enc) == "c_fsd"
+        assert _extract_mem_size(enc) == 8
+        enc2 = 0xA102  # c.fsdsp fa0, 0(sp) — cop=5, quadrant 2
+        assert self._decode_mnemonic(enc2) == "c_fsdsp"
+        assert _extract_mem_size(enc2) == 8
+
+    def test_non_memory_rvc_returns_0(self):
+        """cop=0 (C.ADDI group) is non-memory — 0 is legitimate here."""
+        from o3.decode_cl import _extract_mem_size
+
+        assert self._decode_mnemonic(0x0001) == "c_addi"
+        assert _extract_mem_size(0x0001) == 0

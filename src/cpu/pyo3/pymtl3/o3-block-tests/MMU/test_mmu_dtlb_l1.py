@@ -16,10 +16,11 @@ Inc-1 implementation-contract pins (green only after o3/mmu_cl.py lands):
                    exactly the oldest, others survive.
   R4   (§1.1/1.2)  tlb_hint/epoch echoed unchanged; one response per
                    outstanding request.
-  —    (§1.8)      the retired itlb_invalidate pulse stays live through
-                   Inc 8 (TBwalker retirement re-wires it to mmu_fence):
-                   cachehier still drives it, so a pulse invalidates all
-                   DTLB entries for now (transitional behavior, flagged).
+  —    (§1.8)      the itlb_invalidate pulse is RETIRED (Inc 5): the
+                   transitional "pulse still works" pin asserted retired
+                   behavior and was replaced by a retirement pin (the port
+                   is gone); fence invalidation is mmu_fence drain-then-
+                   sweep, pinned in test_mmu_fences.py.
 
 DTLB entry LRU timestamps are read via h.dut._state_dtlb (the harness
 introspection convention of the ITLB tests).
@@ -295,45 +296,16 @@ class TestEchoContract:
 
 
 # ---------------------------------------------------------------------------
-# Transitional: the retired itlb_invalidate pulse still works (Inc 8
-# re-wires cachehier to mmu_fence; until then the pulse must not die).
+# The itlb_invalidate pulse is RETIRED (§1.8, Inc 5).
 # ---------------------------------------------------------------------------
 
 
 class TestTransitionalInvalidatePulse:
-    def test_invalidate_pulse_clears_dtlb_entries(self):
+    def test_pulse_retired_port_is_gone(self):
+        """The transitional pulse pin asserted retired behavior ("the pulse
+        clears the DTLB") and is replaced by this retirement pin (MMU
+        §1.8/Q9: drain-then-sweep replaces the pulse — its landed ordering
+        contradicted Q9).  Fence behavior is pinned by test_mmu_fences.py."""
         h, mem, pl2 = make_mmu_harness()
-        root = mem.alloc_page()
-        map_page(mem, root, 0x10000, leaf_ppn=0x11, level=0, r=1, w=1, a=1, d=1)
-        satp = mk_satp(mode=8, asid=1, ppn=root >> 12)
-
-        resp = translate_d(
-            h,
-            make_translate_req(tag=1, vaddr=0x10000, cmd=CMD_LD, satp=satp, cur_priv=1),
-        )
-        assert resp.paddr == 0x11000
-        assert resp.l1_hit is False  # walked (cold)
-        assert any(e.valid for e in h.dut._state_dtlb)
-
-        h.dut.itlb_invalidate()
-        h.sim_tick()
-
-        assert not any(e.valid for e in h.dut._state_dtlb), (
-            "transitional behavior: the retired pulse still clears the DTLB"
-        )
-
-        # After the pulse the same request re-walks (l1_hit=False per §1.2)
-        # and re-fills; a third request then hits the refilled entry.
-        resp2 = translate_d(
-            h,
-            make_translate_req(tag=2, vaddr=0x10000, cmd=CMD_LD, satp=satp, cur_priv=1),
-        )
-        assert resp2.paddr == 0x11000
-        assert resp2.l1_hit is False, "post-pulse request re-walks"
-
-        resp3 = translate_d(
-            h,
-            make_translate_req(tag=3, vaddr=0x10000, cmd=CMD_LD, satp=satp, cur_priv=1),
-        )
-        assert resp3.paddr == 0x11000
-        assert resp3.l1_hit is True, "the re-filled entry hits"
+        assert not hasattr(h.dut, "itlb_invalidate")
+        assert not hasattr(h.dut, "_pending_invalidate")

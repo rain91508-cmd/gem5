@@ -266,6 +266,12 @@ class LSQParentCL(Component):
         s.parent_translate_req = CallerIfcCL()
         s.parent_translate_req //= s.dtlb_probe.translate_req
 
+        # Gap 1: translation-epoch bump (serialize-after squash / fence) —
+        # fired from the ic_squash handler so pre-squash in-flight
+        # translation responses become stale-epoch responses.
+        s.dtlb_epoch_bump = CallerIfcCL(Type=None)
+        s.dtlb_epoch_bump //= s.dtlb_probe.epoch_bump
+
         s.parent_lq_insert = CallerIfcCL()
         s.parent_lq_insert //= s.lq_core.insert
 
@@ -384,6 +390,11 @@ class LSQParentCL(Component):
         s.dcache_va_probe_pa = (
             s.dtlb_probe.dcache_va_probe_pa
         )  # → L1 PA for tag compare
+        # ADR 0059 cancel leg (scoped to LSQ v1 / current implementation):
+        # cancelled-probe pair completion (non-PA) → L1D.
+        s.dcache_va_probe_cancel = (
+            s.dtlb_probe.dcache_va_probe_cancel
+        )  # → L1 probe cancellation
         # CalleeIfcCL inputs: direct-forward methods defined below (Layer 1).
         # dtlb_resp, dcache_va_probe_resp — see Layer 1 section.
         # LSQP-1: VIPT speculative L1 path now complete parent→DTLBProbe→external.
@@ -587,6 +598,19 @@ class LSQParentCL(Component):
         # DTLBProbe result FIFO.  ADR 0033 §12 Q15: l1_hit=False triggers
         # fu_nack to undo the speculative fu_early_complete.
         s.pending_translate_results = []
+        # Gap 2 (revision round 2): per-tag record of the last discarded
+        # fault's capture stamp ((ident, cgen) echoed on the request's
+        # tlb_hint) — the fault re-validation loop's progress key.  Written
+        # by up_process's translate_result gate; reset in up_clear.
+        s.pending_fault_retry = {}
+        # Gap 1 (revision round 2): per-thread era mirror (bumped in
+        # lockstep with the DTLBProbe counter at ic_squash) and the per-tag
+        # issue-era record.  A response is dropped when its echoed epoch
+        # does not match the era the entry's CURRENT request was issued
+        # under — that response answers a prior incarnation's request
+        # (rob_idx aliases across a squash; the era does not).
+        s.state_trans_epoch = [1] * s.cfg_max_threads
+        s.trans_req_era = {}
 
         # --- Layer 1: execute_load CalleeIfcCL (ADR 0024 D1 refined) ---
         # Refined signature: takes lq_idx (dispatch-allocated by insert_load)
@@ -1017,6 +1041,16 @@ class LSQParentCL(Component):
                 s.pending_squash_num = squashed_num
                 s.pending_squash_pos = boundary_pos
                 s.pending_squash_tid = tid
+                # Gap 1 (plan-set 2026-11-11 revision round 2): bump the
+                # translation epoch for this thread — every in-flight
+                # translation response issued before this squash is now a
+                # stale-epoch response and is discarded + re-translated by
+                # the consumers (serialize-after squash / fence included;
+                # the squash broadcast carries no source discriminator so
+                # every squash bumps — a safe superset).
+                s.dtlb_epoch_bump(tid)
+                if 0 <= tid < s.cfg_max_threads:
+                    s.state_trans_epoch[tid] = s.state_trans_epoch[tid] + 1
                 # C2: StoreSet squash — separate pending flag (see comment
                 # at pending_store_set_squash declaration above).
                 # up_squash_walk reads this and calls s.ss_squash() with the
@@ -1110,7 +1144,22 @@ class LSQParentCL(Component):
             # DECISION 1: fault is a FaultInfo descriptor (legacy ints from
             # block tests normalized via as_fault_info).  Batch 5: append to
             # the dict queue.
-            def method(tag, paddr, fault, l1_hit, l1_data):
+            # Gap 1/Gap 2: the trailing stamps (epoch / hint / stale_epoch /
+            # capture_stale) ride every real response (DTLBProbe composes
+            # them from the echoed request stamps); legacy 5-arg block-test
+            # injections leave them at their defaults (0/False = unstamped,
+            # discipline checks skipped).
+            def method(
+                tag,
+                paddr,
+                fault,
+                l1_hit,
+                l1_data,
+                epoch=0,
+                hint=0,
+                stale_epoch=False,
+                capture_stale=False,
+            ):
                 s.pending_translate_results.append(
                     {
                         "tag": tag,
@@ -1118,6 +1167,10 @@ class LSQParentCL(Component):
                         "fault": as_fault_info(fault),
                         "l1_hit": l1_hit,
                         "l1_data": l1_data,
+                        "epoch": epoch,
+                        "hint": hint,
+                        "stale_epoch": stale_epoch,
+                        "capture_stale": capture_stale,
                     }
                 )
 
@@ -1181,6 +1234,57 @@ class LSQParentCL(Component):
         # P1 R30: CallerIfcCL pass-through to LQCoreCL.snoop_inv.
         s.snoop_inv = CallerIfcCL()
         s.snoop_inv //= s.lq_core.snoop_inv
+
+        # --- Gap 1/Gap 2: stale-result re-translation helper ---
+        # R32: construct-local helper called from up_process's translate_result
+        # loop.  Re-issues ONE translation request for a discarded (stale-
+        # epoch / stale-capture) result, mirroring the execute-path request
+        # shape for that fragment.  The fresh request re-captures fresh CSR
+        # state at DTLBProbe emit (Gap 2) and carries the current epoch
+        # (Gap 1); its response goes through the same consumer gates.
+        def _retranslate_stale(tag, actual_idx, is_frag1, is_sq):
+            if is_sq:
+                entry = s.sq_store.state_sq[actual_idx]
+                is_load = False
+            else:
+                entry = s.lq_core.state_lq[actual_idx]
+                is_load = True
+            if not entry["valid"]:
+                return
+            vaddr = entry["vaddr"]
+            if is_frag1:
+                sp = entry.get("split")
+                if sp is None:
+                    return  # frag1 result on a non-split entry: no-op
+                vaddr = sp.get("frag1_vaddr", vaddr)
+            force_virt = entry.get("force_virt", False)
+            ident = entry.get("rob_idx", 0)
+            # Gap 1: the re-issue starts a NEW request generation for the
+            # tag — record its era so late responses of the discarded
+            # request drop at the (2b) tie.
+            s.trans_req_era[tag] = s.state_trans_epoch[entry["tid"]]
+            # Gap 1 single-generation record: the record value rides the
+            # request payload (era kwarg) — DTLBProbe stamps it into the
+            # MMU request unchanged (never re-read at issue).
+            if force_virt:
+                s.parent_translate_req(
+                    tag,
+                    vaddr,
+                    entry["tid"],
+                    is_load,
+                    True,
+                    ident,
+                    era=s.trans_req_era[tag],
+                )
+            else:
+                s.parent_translate_req(
+                    tag,
+                    vaddr,
+                    entry["tid"],
+                    is_load,
+                    ident=ident,
+                    era=s.trans_req_era[tag],
+                )
 
         # --- Layer 2-4: @update_once — forward to sub-blocks ---
         @update_once
@@ -1590,6 +1694,13 @@ class LSQParentCL(Component):
                     line_offset = vaddr & (P.CacheBlkSize - 1)
                     is_split = (line_offset + size) > P.CacheBlkSize
                     split_dict = None
+                    # Gap 2: ident = the requesting instruction's rob_idx
+                    # (kwarg on translate_req — invisible to positional-
+                    # capture block-test mocks).
+                    _rid = entry.get("rob_idx", 0)
+                    # Gap 1: per-tag issue-era record (request-generation
+                    # tie for the stale-epoch discard).
+                    s.trans_req_era[tag] = s.state_trans_epoch[tid]
                     if is_split:
                         frag0_size = P.CacheBlkSize - line_offset
                         frag1_size = size - frag0_size
@@ -1611,25 +1722,70 @@ class LSQParentCL(Component):
                         # frag1 uses tag=(1<<N)|lq_idx (is_sq=0, is_frag1=1).
                         # FORCE_VIRT (5th arg) is passed only for hlv/hsv so
                         # the block-test mocks (4-arg capture) keep working.
+                        # Gap 1 single-generation record: era= carries the
+                        # creation-time record value written just above.
                         if force_virt:
-                            s.parent_translate_req(tag, vaddr, tid, True, True)
-                            frag1_tag = (1 << s.cfg_tag_n) | tag
                             s.parent_translate_req(
-                                frag1_tag, frag1_vaddr, tid, True, True
+                                tag,
+                                vaddr,
+                                tid,
+                                True,
+                                True,
+                                ident=_rid,
+                                era=s.trans_req_era[tag],
+                            )
+                            frag1_tag = (1 << s.cfg_tag_n) | tag
+                            s.trans_req_era[frag1_tag] = s.state_trans_epoch[tid]
+                            s.parent_translate_req(
+                                frag1_tag,
+                                frag1_vaddr,
+                                tid,
+                                True,
+                                True,
+                                ident=_rid,
+                                era=s.trans_req_era[frag1_tag],
                             )
                         else:
-                            s.parent_translate_req(tag, vaddr, tid, True)
-                            frag1_tag = (1 << s.cfg_tag_n) | tag
                             s.parent_translate_req(
-                                frag1_tag, frag1_vaddr, tid, True
+                                tag,
+                                vaddr,
+                                tid,
+                                True,
+                                ident=_rid,
+                                era=s.trans_req_era[tag],
+                            )
+                            frag1_tag = (1 << s.cfg_tag_n) | tag
+                            s.trans_req_era[frag1_tag] = s.state_trans_epoch[tid]
+                            s.parent_translate_req(
+                                frag1_tag,
+                                frag1_vaddr,
+                                tid,
+                                True,
+                                ident=_rid,
+                                era=s.trans_req_era[frag1_tag],
                             )
                     else:
                         # Single DTLB translate_req (split field cleared via
                         # set_execute_fields split=None).
                         if force_virt:
-                            s.parent_translate_req(tag, vaddr, tid, True, True)
+                            s.parent_translate_req(
+                                tag,
+                                vaddr,
+                                tid,
+                                True,
+                                True,
+                                ident=_rid,
+                                era=s.trans_req_era[tag],
+                            )
                         else:
-                            s.parent_translate_req(tag, vaddr, tid, True)
+                            s.parent_translate_req(
+                                tag,
+                                vaddr,
+                                tid,
+                                True,
+                                ident=_rid,
+                                era=s.trans_req_era[tag],
+                            )
                     # P1 class F/G: vaddr + mem-IQ identity + split routed
                     # through the child's set_execute_fields (buffered,
                     # applied in the child's up_process to next_lq_A).
@@ -1785,6 +1941,14 @@ class LSQParentCL(Component):
                             and (line_offset + size) > P.CacheBlkSize
                         )
                         split_dict = None
+                        # Gap 2: ident = the requesting instruction's rob_idx
+                        # (kwarg on translate_req — invisible to positional-
+                        # capture block-test mocks).
+                        _sq_rid = sq_entry.get("rob_idx", 0)
+                        # Gap 1: per-tag issue-era record.
+                        s.trans_req_era[
+                            (1 << (s.cfg_tag_n + 1)) | tag
+                        ] = s.state_trans_epoch[tid]
                         if is_split:
                             frag0_size = P.CacheBlkSize - line_offset
                             frag1_size = size - frag0_size
@@ -1804,32 +1968,68 @@ class LSQParentCL(Component):
                                 "frag1_done": False,
                             }
                             sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
+                            # Gap 1 single-generation record: era= carries
+                            # the creation-time record value written above.
                             if force_virt:
                                 s.parent_translate_req(
-                                    sq_tag, vaddr, tid, False, True
+                                    sq_tag,
+                                    vaddr,
+                                    tid,
+                                    False,
+                                    True,
+                                    ident=_sq_rid,
+                                    era=s.trans_req_era[sq_tag],
                                 )
                             else:
                                 s.parent_translate_req(
-                                    sq_tag, vaddr, tid, False
+                                    sq_tag,
+                                    vaddr,
+                                    tid,
+                                    False,
+                                    ident=_sq_rid,
+                                    era=s.trans_req_era[sq_tag],
                                 )
                             frag1_tag = sq_tag | (1 << s.cfg_tag_n)
+                            s.trans_req_era[frag1_tag] = s.state_trans_epoch[tid]
                             if force_virt:
                                 s.parent_translate_req(
-                                    frag1_tag, frag1_vaddr, tid, False, True
+                                    frag1_tag,
+                                    frag1_vaddr,
+                                    tid,
+                                    False,
+                                    True,
+                                    ident=_sq_rid,
+                                    era=s.trans_req_era[frag1_tag],
                                 )
                             else:
                                 s.parent_translate_req(
-                                    frag1_tag, frag1_vaddr, tid, False
+                                    frag1_tag,
+                                    frag1_vaddr,
+                                    tid,
+                                    False,
+                                    ident=_sq_rid,
+                                    era=s.trans_req_era[frag1_tag],
                                 )
                         else:
                             sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
                             if force_virt:
                                 s.parent_translate_req(
-                                    sq_tag, vaddr, tid, False, True
+                                    sq_tag,
+                                    vaddr,
+                                    tid,
+                                    False,
+                                    True,
+                                    ident=_sq_rid,
+                                    era=s.trans_req_era[sq_tag],
                                 )
                             else:
                                 s.parent_translate_req(
-                                    sq_tag, vaddr, tid, False
+                                    sq_tag,
+                                    vaddr,
+                                    tid,
+                                    False,
+                                    ident=_sq_rid,
+                                    era=s.trans_req_era[sq_tag],
                                 )
                         s.parent_sq_set_execute_fields(
                             sq_idx,
@@ -1864,6 +2064,99 @@ class LSQParentCL(Component):
                 actual_idx = tag & idx_mask
                 is_frag1 = (tag >> N) & 1
                 is_sq = (tag >> (N + 1)) & 1
+
+                # ---- Gap 1/Gap 2 consumer gates (plan-set 2026-11-11
+                # revision round 2; translation-response discipline) ----
+                # (1) Identity tie (Gap 2 #1): a stamped response must
+                # belong to the entry's CURRENT occupant (the request
+                # carries the requesting instruction's rob_idx — the
+                # no-seqnum identity — echoed unchanged through the MMU's
+                # tlb_hint).  Mismatch = dead incarnation (recycled entry):
+                # discard silently — the occupant's own request is in
+                # flight or already answered, so no re-issue.
+                _hint = _res.get("hint", 0)
+                if _hint != 0:
+                    _ident_echo = (_hint & 0xFFF) - 1
+                    _page_echo = (_hint >> 12) & 0xFFFFFFFF
+                    if is_sq:
+                        _epeek = s.sq_store.state_sq[actual_idx]
+                    else:
+                        _epeek = s.lq_core.state_lq[actual_idx]
+                    # Expected fragment vaddr for the page-fold tie (rob_idx
+                    # alone recycles over a long run; the page fold closes
+                    # the temporal alias).
+                    if is_frag1:
+                        _sp = _epeek.get("split")
+                        _exp_va = (
+                            _sp.get("frag1_vaddr", 0)
+                            if _sp is not None
+                            else 0
+                        )
+                    else:
+                        _exp_va = _epeek.get("vaddr", 0)
+                    if (
+                        not _epeek["valid"]
+                        or _epeek.get("rob_idx", -1) != _ident_echo
+                        or ((_exp_va >> 12) & 0xFFFFFFFF) != _page_echo
+                    ):
+                        continue
+                # (2) Epoch discipline (Gap 1, MMU_Block_Spec §3.9 step 5):
+                # a response carrying a stale epoch (issued before the last
+                # squash / serialize-after fence) is DISCARDED and the
+                # access re-translates with fresh state.
+                # (2b) Request-generation tie (plan-set 2026-11-14:
+                # narrowed to STRICTLY-OLDER generations only): a response
+                # whose echoed epoch is strictly older than the era the
+                # entry's CURRENT request was created under answers a PRIOR
+                # incarnation's request (rob_idx aliases across a squash;
+                # the era does not).  Drop it — the occupant's own request
+                # is in flight or already answered.  Equal/newer echoes are
+                # NEVER dropped here (the pre-fix != comparison silently
+                # dropped the request's own response when an ic_squash bump
+                # landed between creation and issue — split-frag LQ wedge);
+                # the stale_epoch gate below keeps its discard+re-translate
+                # pairing for bumped generations.
+                _res_epoch = _res.get("epoch", 0)
+                _exp_epoch = s.trans_req_era.get(tag, None)
+                if (
+                    _res_epoch != 0
+                    and _exp_epoch is not None
+                    and _res_epoch < _exp_epoch
+                ):
+                    continue
+                # (3) Stale-capture fault gate (Gap 2 #2): a fault raised
+                # from a capture that predates a retired translation-CSR
+                # write must NOT be architected — discard + re-translate
+                # with fresh CSR state.
+                # (3b) Fault re-validation (Gap 2 #2, the ruling's
+                # "discard it and re-issue/re-translate with fresh CSR
+                # state"): a STAMPED translation fault is re-translated
+                # until its capture identity+gen is stable across two
+                # attempts.  The first delivery is always discarded — the
+                # capture may predate a translation-affecting CSR write
+                # that has not yet retired/architected at delivery time
+                # (the write lands between the response and the trap), and
+                # the re-translation re-captures fresh CSR state.  A fault
+                # that persists with an UNCHANGED capture stamp is
+                # architected.  Unstamped (legacy block-test) faults keep
+                # the old one-shot behavior.
+                _retrans = bool(_res.get("stale_epoch", False))
+                if (
+                    not _retrans
+                    and _res.get("capture_stale", False)
+                    and fault.fault_code != 0
+                ):
+                    _retrans = True
+                if not _retrans and fault.fault_code != 0 and _hint != 0:
+                    # The raw hint uniquely identifies the capture
+                    # incarnation (cgen/page/ident composite).
+                    if s.pending_fault_retry.get(tag) != _hint:
+                        s.pending_fault_retry[tag] = _hint
+                        _retrans = True
+                if _retrans:
+                    _retranslate_stale(tag, actual_idx, is_frag1, is_sq)
+                    continue
+                # ---- end Gap 1/Gap 2 consumer gates -------------------
 
                 if is_sq:
                     # SQ entry (is_sq=1).  P1 class J: the split-frag / fault /
@@ -2411,6 +2704,9 @@ class LSQParentCL(Component):
                 s.pending_lq_alloc_next = 0
                 s.pending_sq_alloc_next = 0
                 s.pending_translate_results = []
+                s.pending_fault_retry = {}
+                s.state_trans_epoch = [1] * s.cfg_max_threads
+                s.trans_req_era = {}
                 s.pending_squash = False
                 s.pending_squash_num = 0
                 s.pending_squash_tid = 0

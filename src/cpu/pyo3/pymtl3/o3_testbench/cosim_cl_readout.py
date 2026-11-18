@@ -430,6 +430,137 @@ def capture_head(tb, tid: int = 0) -> Optional[CLHeadSnapshot]:
     return snap
 
 
+def _snapshot_rob_entry(tb, entry, tid: int) -> CLHeadSnapshot:
+    """One raw ``rob._state_rob_entries`` slot -> CLHeadSnapshot.
+
+    Copies exactly the fields ``capture_head`` copies, from the ROBEntry
+    object instead of the ``rob_read_head`` bundle.  Per-entry fault and
+    trap_updates come from the entry itself (rob_cl.py stores WB's fault
+    + trap dict on every entry); the shared per-thread fault-slot merge
+    only ever applies to the HEAD, which ``capture_retire_window`` has
+    already snapshotted through the public read port.
+    """
+    prf = tb.core.iew.phys_reg_file
+    flat_dest = []
+    phys_dest = []
+    dest_values: List[Optional[int]] = []
+    has_fflags = False
+    # Same array + same index capture_head reads (pr.index, NOT
+    # pr.flat_index); the PRE-tick WHEN is what keeps the value right.
+    for d in range(int(entry.num_dests)):
+        fr = entry.flat_dest_reg[d]
+        pr = entry.phys_dest_reg[d]
+        flat_dest.append((int(fr.reg_class), int(fr.index)))
+        phys_dest.append(
+            (int(pr.reg_class), int(pr.index), int(pr.flat_index))
+        )
+        val: Optional[int] = None
+        try:
+            if fr.reg_class == REG_CLASS_INT:
+                val = int(prf.state_int[pr.index]) & U64
+            elif fr.reg_class == REG_CLASS_FLOAT:
+                val = int(prf.state_float[pr.index]) & U64
+        except (AttributeError, IndexError, KeyError, TypeError):
+            val = None  # -> read_committed_write_set falls back post-tick
+        dest_values.append(val)
+        if fr.reg_class == REG_CLASS_FFLAGS:
+            has_fflags = True
+    try:
+        priv_pre: Optional[int] = int(
+            tb.core.iew.csr_file._state_csr[tid].get(MISCREG_PRV_KEY, 3)
+        )
+    except (AttributeError, KeyError, IndexError, TypeError):
+        priv_pre = None
+    fault = entry.fault
+    return CLHeadSnapshot(
+        valid=True,
+        tid=tid,
+        seqnum=int(entry.seqnum),
+        pc=int(entry.pc) & U64,
+        inst_size=int(entry.inst_size),
+        inst_word=int(entry.inst_word) & U64,
+        num_dests=int(entry.num_dests),
+        flat_dest=flat_dest,
+        phys_dest=phys_dest,
+        dest_values=dest_values,
+        priv=priv_pre,
+        is_store=bool(entry.is_store),
+        is_load=bool(entry.is_load),
+        is_lr=bool(entry.is_lr),
+        is_store_conditional=bool(entry.is_store_conditional),
+        is_atomic=bool(entry.is_atomic),
+        fault_valid=bool(fault.fault_valid),
+        fault_code=int(fault.fault_code),
+        fault_addr=int(fault.fault_addr) & U64,
+        fault_addr2=int(fault.fault_addr2) & U64,
+        fault_inst=int(fault.fault_inst) & U64,
+        trap_updates=(
+            dict(entry.trap_updates) if entry.trap_updates else None
+        ),
+        dest_fflags_val=int(entry.dest_fflags_val) & 0xFF,
+        has_fflags_dest=has_fflags,
+    )
+
+
+def capture_retire_window(tb, tid: int = 0) -> Dict[int, CLHeadSnapshot]:
+    """Pre-``sim_tick()`` snapshot of EVERY live ROB entry, keyed by
+    seqnum (the proven ``tools/diag/commit_log.py`` / ``run_o3_trace.py``
+    discipline, task #53).
+
+    Batch commit (plan-set 2026-09-26 Rev 3, commitWidth=8) retires up to
+    commitWidth entries in ONE tick; sampling only the ROB head loses every
+    younger batch member (the sn=189 lost-commit bug this window fixes).
+    The entries that retire this tick are all live in the window BEFORE the
+    tick, and retire frees every batch member's phys dests during that same
+    tick — so the PRE-tick capture is MANDATORY for EVERY window member,
+    not just the head (same rule as capture_head, applied N-wide).
+
+    Slot walk: ``(head_ptr + i) % max_entries`` for ``i < count`` —
+    identical to commit_log.py (under the default Dynamic policy
+    ``max_entries == _cfg_rob_size``, but ``max_entries`` is what the ROB
+    itself modulo-reduces pointers through).  The head entry is captured
+    through the public ``rob_read_head`` port (fault-slot merge + SMT
+    physical-slot mapping stay the model's own logic); the remaining
+    window members are read from the raw entries.
+
+    D13/D14 no-perturbation discipline: pure Python reads of public
+    ``_state_*`` committed state + the existing combinational read port;
+    no CL source edits, no @update_once, no schedule change.
+    """
+    rob = tb.core.control.rob
+    window: Dict[int, CLHeadSnapshot] = {}
+    try:
+        count = int(rob._state_count[tid])
+        head_ptr = int(rob._state_head_ptr[tid])
+        max_entries = int(rob._state_max_entries[tid])
+        if max_entries <= 0:
+            max_entries = int(rob._cfg_rob_size)
+        prf = tb.core.iew.phys_reg_file  # noqa: F841 (documented access)
+    except (AttributeError, IndexError, TypeError):
+        return window
+    if count <= 0:
+        return window
+    # Head first, via the public read port (merge semantics), so the rest
+    # of the window can skip the slot it came from.
+    try:
+        head_snap = capture_head(tb, tid)
+        if head_snap is not None and head_snap.valid:
+            window[head_snap.seqnum] = head_snap
+    except Exception:
+        pass  # window members below still cover the head slot
+    for i in range(count):
+        slot = (head_ptr + i) % max_entries
+        try:
+            phys_idx = rob._phys_index(tid, slot)
+            entry = rob._state_rob_entries[phys_idx]
+        except (AttributeError, IndexError, TypeError):
+            continue
+        if entry is None or int(entry.seqnum) in window:
+            continue
+        window[int(entry.seqnum)] = _snapshot_rob_entry(tb, entry, tid)
+    return window
+
+
 # ---------------------------------------------------------------------------
 # Write-set assembly (post-tick) — module-level form named per the task
 # ---------------------------------------------------------------------------
@@ -578,9 +709,14 @@ def last_committed_seqnum(tb, tid: int = 0) -> int:
     """Retire detector (plan-set §1.4): the committed per-thread value.
 
     Read AFTER sim_tick() and compare with the value captured BEFORE the
-    tick: a change means the pre-tick ROB head retired (commit is 1
-    instruction/cycle on the retire path; the commit_width-wide site is a
-    squashed-only drain that does NOT advance this).
+    tick: a change means at least one entry retired.  Since plan-set
+    2026-09-26 Rev 3 (HD-1..HD-8) the NORMAL retire path is an N-wide
+    batch (up to commitWidth=8 instructions in ONE tick): the advance
+    moves to the batch TAIL seqnum, so the caller must emit every
+    pre-tick snapshot with prev < seqnum <= new (see
+    ``capture_retire_window`` / ``tools/diag/commit_log.py``).  The old
+    "commit is 1 instruction/cycle" claim was stale.  A squashed-only
+    drain (the full-width squashed path) still does NOT advance this.
     """
     return int(tb.core.control.commit._state_last_committed_seqnum[tid])
 
@@ -591,6 +727,13 @@ def read_committed_csrs(tb, tid: int = 0) -> Dict[int, int]:
     Keys include the non-architectural MISCREG_PRV_KEY (0x80000001) for
     privilege.  Trap writes become visible in this dict one clock edge
     after the retire tick (registered pending slot).
+
+    RAW-STORAGE COMPARE CONTRACT (P1 dependency note, 2026-11-17):
+    ``read_committed_csrs`` compares RAW ``_state_csr`` storage (M11), so
+    every CSR the harness compares must be STORAGE-RESIDENT in the CSR
+    file — e.g. the mstatus WARL legalization (SD/VS/MPP) must be applied
+    at WRITE time into ``_state_csr[0x300]``, not only in the read-side
+    ``_derive_status_view``, or the compare sees the unlegalized word.
 
     NOTE (CSR-FILE BEHAVIOUR, observer does not change it): key 0x002 is the
     architectural CSR number for frm, yet this model stores 0x1800 there --
@@ -820,6 +963,11 @@ class CosimClReadout:
     # -- capture / assemble -------------------------------------------
     def capture_head(self, tid: Optional[int] = None):
         return capture_head(self.tb, self.tid if tid is None else tid)
+
+    def capture_retire_window(self, tid: Optional[int] = None):
+        return capture_retire_window(
+            self.tb, self.tid if tid is None else tid
+        )
 
     def last_committed_seqnum(self, tid: Optional[int] = None) -> int:
         return last_committed_seqnum(self.tb, self.tid if tid is None else tid)

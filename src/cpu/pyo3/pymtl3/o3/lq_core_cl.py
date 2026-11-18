@@ -2819,13 +2819,25 @@ class LQCoreCL(Component):
                     continue
                 # Eager re-translation: re-issue DTLB with stored vaddr.
                 # FORCE_VIRT (5th arg) only for hlv/hsv (block-test mocks
-                # capture 4 args).
+                # capture 4 args).  Gap 2: ident = the entry's rob_idx
+                # (kwarg — invisible to positional-capture mocks).
                 if entry.get("force_virt", False):
                     s.translate_req(
-                        idx, entry["vaddr"], entry["tid"], True, True
+                        idx,
+                        entry["vaddr"],
+                        entry["tid"],
+                        True,
+                        True,
+                        ident=entry.get("rob_idx", 0),
                     )
                 else:
-                    s.translate_req(idx, entry["vaddr"], entry["tid"], True)
+                    s.translate_req(
+                        idx,
+                        entry["vaddr"],
+                        entry["tid"],
+                        True,
+                        ident=entry.get("rob_idx", 0),
+                    )
 
         s.up_once_tlbi_stale_scan = up_once_tlbi_stale_scan
 

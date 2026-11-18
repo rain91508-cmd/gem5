@@ -210,6 +210,7 @@ def _mock_lsq_externals(lsq):
     lsq.dtlb_probe.dtlb_req.method = lambda *a, **k: None
     lsq.dtlb_probe.dcache_va_probe_req.method = lambda req: None
     lsq.dtlb_probe.dcache_va_probe_pa.method = lambda req: None
+    lsq.dtlb_probe.dcache_va_probe_cancel.method = lambda req: None
     lsq.lq_core.violation_signal.method = lambda *a, **k: None
     if hasattr(lsq.lq_core, "translate_req"):
         lsq.lq_core.translate_req.method = lambda *a, **k: None

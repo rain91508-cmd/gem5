@@ -164,6 +164,15 @@ class MemModel:
             val |= self.mem.get(paddr + i, 0) << (8 * i)
         return val
 
+    def peek(self, paddr):
+        """Non-counting read: test observation only, does not bump
+        read_count (the MMU-T14/T15 visibility checks must not perturb the
+        walk-read accounting)."""
+        val = 0
+        for i in range(8):
+            val |= self.mem.get(paddr + i, 0) << (8 * i)
+        return val
+
 
 def map_page(mem, root_paddr, vaddr, leaf_ppn, level=0, **flags):
     """Install an Sv39 mapping (ITLB conftest; 0 = 4K, 1 = 2M, 2 = 1G leaf).
@@ -337,25 +346,59 @@ class PL2Stub(Component):
         s._tick = 0
         s.reads_accepted = 0
         s.cas_attempts = 0
+        # Observation logs (test-infra mechanics): reads_log records every
+        # accepted PTE read as (paddr, id); cas_log records every A/D
+        # compare-and-set as (paddr, expected_pte, new_pte, success) at the
+        # tick it became visible in the MemModel.
+        s.reads_log = []
+        s.cas_log = []
+        # Fault-injection hooks (test-infra mechanics, DEFAULT INERT — no
+        # behavior change for tests that do not set them):
+        #   ad_fault     — when nonzero, every A/D compare-and-set responds
+        #                  as a PMA/PMP-FAULTING PTE store (mmu_pl2_ad_resp
+        #                  .fault set, no memory access; §3.7 step 6).
+        #   read_faults  — paddr -> fault code: a PTE read whose paddr is
+        #                  keyed here is served with mmu_pl2_resp.fault set
+        #                  (access fault on the table address itself, §1.6)
+        #                  and no data; the MSHR is still held until served.
+        s.ad_fault = 0
+        s.read_faults = {}
 
         def _pl2_req(req):
             assert s.mshrs_free > 0, "PL2Stub: req accepted with no free MSHR"
             assert req.size == 8, "walker PTE reads are 8-byte (spec 1.5)"
             s.mshrs_free -= 1
             s.reads_accepted += 1
-            data = s._mem.read(req.paddr)
-            s._pending.append(
-                (s._tick + s._resp_lat - 1, StubPL2Resp(id=req.id, data=data, fault=0))
-            )
+            s.reads_log.append((req.paddr, req.id))
+            if req.paddr in s.read_faults:
+                resp = StubPL2Resp(
+                    id=req.id, data=0, fault=s.read_faults[req.paddr]
+                )
+            else:
+                data = s._mem.read(req.paddr)
+                resp = StubPL2Resp(id=req.id, data=data, fault=0)
+            s._pending.append((s._tick + s._resp_lat - 1, resp))
 
         def _ad_write(req):
             s.cas_attempts += 1
+            if s.ad_fault:
+                # A faulting PTE store: the write never lands (no memory
+                # access) and the result is a FAULT, not a CAS mismatch.
+                s.cas_log.append((req.paddr, req.expected_pte, req.new_pte, False))
+                s._ad_pending.append(
+                    (
+                        s._tick + s._ad_lat - 1,
+                        StubADResp(id=req.id, success=False, fault=s.ad_fault),
+                    )
+                )
+                return
             cur = s._mem.read(req.paddr)
             if cur == req.expected_pte:
                 s._mem.write(req.paddr, req.new_pte)
                 succ = True
             else:
                 succ = False
+            s.cas_log.append((req.paddr, req.expected_pte, req.new_pte, succ))
             s._ad_pending.append(
                 (s._tick + s._ad_lat - 1, StubADResp(id=req.id, success=succ, fault=0))
             )
@@ -410,7 +453,7 @@ def make_pl2_stub(mem, **kwargs):
 class MMUTestHarness(Component):
     """MMUCL DUT + test models, both wire forms (plan Increment 0)."""
 
-    def construct(s, mem, pl2, **mmu_kwargs):
+    def construct(s, mem, pl2, same_cycle_serve=False, **mmu_kwargs):
         from o3.mmu_cl import MMUCL
         from o3.interfaces.itlb_ifc import ITLBReq, ITLBResp
         from o3.interfaces.mmu_ifc import TranslateReq, TranslateResult
@@ -439,15 +482,38 @@ class MMUTestHarness(Component):
 
         # Sources drive before the DUT processes; the stub serves responses
         # before the DUT advances.  (Block names pinned when MMUCL lands.)
-        s.add_constraints(
-            U(s.d_req_src.up_drive) < U(s.dut.up_process_requests),
-            U(s.i_req_src.up_drive) < U(s.dut.up_process_requests),
-            U(pl2.up_serve) < U(s.dut.up_process_requests),
-        )
+        if same_cycle_serve:
+            # Q29(a) pin rig: the stub serves the response in the SAME tick
+            # the walker issues the read -- hard-constrained between the
+            # issue and the collector (up_walk < serve < up_pl2_collect),
+            # the exact shape of the cachehier TB's ruled serve tap.  The
+            # default serve-before-processing constraint is REPLACED (the
+            # two together would close a cycle through up_process_requests
+            # < up_walk).
+            s.add_constraints(
+                U(s.d_req_src.up_drive) < U(s.dut.up_process_requests),
+                U(s.i_req_src.up_drive) < U(s.dut.up_process_requests),
+                U(s.dut.up_walk) < U(pl2.up_serve),
+                U(pl2.up_serve) < U(s.dut.up_pl2_collect),
+            )
+        else:
+            s.add_constraints(
+                U(s.d_req_src.up_drive) < U(s.dut.up_process_requests),
+                U(s.i_req_src.up_drive) < U(s.dut.up_process_requests),
+                U(pl2.up_serve) < U(s.dut.up_process_requests),
+            )
 
 
-def make_mmu_harness(mem=None, pl2_num_mshrs=16, pl2_resp_lat=1, **mmu_kwargs):
+def make_mmu_harness(
+    mem=None, pl2_num_mshrs=16, pl2_resp_lat=1, same_cycle_serve=False, **mmu_kwargs
+):
     """Build the MMU harness.  Returns (harness, mem, pl2).
+
+    ``same_cycle_serve=True`` (Q29(a) pin rig) schedules the stub's serve
+    between the DUT's walk issue and the response collector so a PTE-read
+    response lands in the SAME tick the walker issues it (pair it with
+    ``pl2_resp_lat=1``, whose due tick is the issue tick).  The default
+    keeps the serve before the DUT's request processing.
 
     Raises ModuleNotFoundError until o3.mmu_cl.MMUCL lands (Increment 1) --
     the expected "no MMU" red of Increment 0.
@@ -462,7 +528,9 @@ def make_mmu_harness(mem=None, pl2_num_mshrs=16, pl2_resp_lat=1, **mmu_kwargs):
     if mem is None:
         mem = MemModel()
     pl2 = PL2Stub(mem, num_mshrs=pl2_num_mshrs, resp_lat=pl2_resp_lat)
-    harness = MMUTestHarness(mem, pl2, **mmu_kwargs)
+    harness = MMUTestHarness(
+        mem, pl2, same_cycle_serve=same_cycle_serve, **mmu_kwargs
+    )
     harness.apply(DefaultPassGroup())
     harness.sim_reset()
     return harness, mem, pl2

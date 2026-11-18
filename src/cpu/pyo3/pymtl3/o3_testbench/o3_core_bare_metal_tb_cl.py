@@ -160,6 +160,14 @@ class O3CoreBareMetalTbCL(Component):
         # ------------------------------------------------------------------
         # TLB agent — functional Sv39 3-level walker (DECISION 1, 2026-08-13)
         # ------------------------------------------------------------------
+        # Q28(a) (ruled 2026-11-09): this TB-side MMU is PERMANENT and
+        # intentional — the bare-metal TB is NOT the MMU-integrated TB (the
+        # cachehier TB is) and translates entirely through up_tlb_resp /
+        # _sv39_walk / _two_stage_walk / _sv39_walk_fetch here.  These entry
+        # points are this TB's translation source, not pending-dead-code;
+        # the "zero live call sites" exit gate is scoped to the cachehier
+        # TB path only.  Its 1-tick dtlb_resp harness-contract rows stand.
+        # ------------------------------------------------------------------
         # The MMU is OUTSIDE the core and EMULATED HERE in the testbench.
         # Intercept s.core.lsq_dtlb_req (CallerIfcCL) by replacing its
         # .method with our handler.  The handler buffers the per-request
@@ -201,27 +209,36 @@ class O3CoreBareMetalTbCL(Component):
             hgatp=0,
             hade_m=0,
             hade_h=0,
+            token=0,
+            era=0,
         ):
+            # Gap 1/Gap 2: token (the capture tie) and era (the translation
+            # epoch) ride the request and are echoed unchanged on the
+            # response (the D-side consumer gates on them).
             s._tlb_pending.append(
-                LSQToDTLBReq(
-                    dtlb_req_valid=True,
-                    dtlb_req_tag=tag,
-                    dtlb_req_vaddr=vaddr,
-                    dtlb_req_tid=tid,
-                    dtlb_req_is_load=is_load,
-                    dtlb_req_size=size,
-                    dtlb_req_cur_priv=cur_priv,
-                    dtlb_req_mprv=bool(mprv),
-                    dtlb_req_mpp=mpp,
-                    dtlb_req_sum=bool(sum),
-                    dtlb_req_mxr=bool(mxr),
-                    dtlb_req_v=bool(v),
-                    dtlb_req_force_virt=bool(force_virt),
-                    dtlb_req_satp=satp,
-                    dtlb_req_vsatp=vsatp,
-                    dtlb_req_hgatp=hgatp,
-                    dtlb_req_hade_m=bool(hade_m),
-                    dtlb_req_hade_h=bool(hade_h),
+                (
+                    LSQToDTLBReq(
+                        dtlb_req_valid=True,
+                        dtlb_req_tag=tag,
+                        dtlb_req_vaddr=vaddr,
+                        dtlb_req_tid=tid,
+                        dtlb_req_is_load=is_load,
+                        dtlb_req_size=size,
+                        dtlb_req_cur_priv=cur_priv,
+                        dtlb_req_mprv=bool(mprv),
+                        dtlb_req_mpp=mpp,
+                        dtlb_req_sum=bool(sum),
+                        dtlb_req_mxr=bool(mxr),
+                        dtlb_req_v=bool(v),
+                        dtlb_req_force_virt=bool(force_virt),
+                        dtlb_req_satp=satp,
+                        dtlb_req_vsatp=vsatp,
+                        dtlb_req_hgatp=hgatp,
+                        dtlb_req_hade_m=bool(hade_m),
+                        dtlb_req_hade_h=bool(hade_h),
+                    ),
+                    token,
+                    era,
                 )
             )
 
@@ -239,7 +256,10 @@ class O3CoreBareMetalTbCL(Component):
             # block held the rest back.  That throttle is gone.)
             fired = 0
             held = []
-            for req in s._tlb_pending:
+            for _pend in s._tlb_pending:
+                # Gap 1/Gap 2: pending entries are (req, token, era) triples
+                # — the capture tie is echoed unchanged on the response.
+                req, _token, _era = _pend
                 if fired < s._cfg_dtlb_ports:
                     paddr, fault_info = s._sv39_walk(req)
                     # G10-5 wave-2: build the response through the
@@ -259,12 +279,16 @@ class O3CoreBareMetalTbCL(Component):
                             resp.dtlb_resp_paddr,
                             resp.dtlb_resp_fault,
                             resp.dtlb_resp_miss,
+                            _era,
+                            _token,
                         )
                     else:
-                        s._tlb_resp_fifo.append([resp, s._cfg_tlb_latency])
+                        s._tlb_resp_fifo.append(
+                            [resp, s._cfg_tlb_latency, _token, _era]
+                        )
                     fired += 1
                 else:
-                    held.append(req)
+                    held.append(_pend)
             s._tlb_pending = held
             # Fire responses whose countdown reached 0 (fifo path).  Batch
             # 5: multiple requests can be injected in the same cycle now,
@@ -283,6 +307,8 @@ class O3CoreBareMetalTbCL(Component):
                             r.dtlb_resp_paddr,
                             r.dtlb_resp_fault,
                             r.dtlb_resp_miss,
+                            entry[3],
+                            entry[2],
                         )
                         budget -= 1
                     else:
@@ -604,8 +630,18 @@ class O3CoreBareMetalTbCL(Component):
                     entry["has_pa"] = True
                     break
 
+        def _va_probe_cancel_method(cancel):
+            # ADR 0059 cancel leg: informational in this TB model.  The
+            # coordinator already self-completes a PA-less probe with the
+            # hit=False abort at its 3-cycle slot (see
+            # test_va_probe_miss_when_no_pa_arrives), which is exactly the
+            # synthesized-abort semantics the real L1D gets from the cancel
+            # — so the pair completes once without any action here.
+            pass
+
         s._va_probe_req_method = _va_probe_req_method
         s._va_probe_pa_method = _va_probe_pa_method
+        s._va_probe_cancel_method = _va_probe_cancel_method
 
         @update_once
         def up_va_probe_resp():
@@ -1524,6 +1560,8 @@ class O3CoreBareMetalTbCL(Component):
         s.core.lsq_dcache_va_probe_req.rdy.method = lambda: True
         s.core.lsq_dcache_va_probe_pa.method = s._va_probe_pa_method
         s.core.lsq_dcache_va_probe_pa.rdy.method = lambda: True
+        s.core.lsq_dcache_va_probe_cancel.method = s._va_probe_cancel_method
+        s.core.lsq_dcache_va_probe_cancel.rdy.method = lambda: True
 
     def line_trace(s):
         return f"TB[halted={s.halted} exit={s.exit_code}]"

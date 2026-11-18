@@ -1636,7 +1636,7 @@ class TestADR0005BugFixes:
         h, c, _, _, _, trap = make_commit(trap_latency=1)
         # robhi_status==3 → noCapableFU MCE path (CL-model convention).
         # Committed CSR state: mtvec (0x305) = 0x80000004 (direct mode),
-        # PRV = M (MISCREG_PRV_KEY), mstatus (0x300) = 0xA00001800.
+        # PRV = M (MISCREG_PRV_KEY), mstatus (0x300) = 0xA00000000 (MPP=U, grill G1 / Spike parity).
         h.csr_read_mock.values[0x305] = 0x80000004
         head = make_head_inst(
             seqnum=5,

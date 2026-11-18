@@ -210,6 +210,113 @@ class TestT04Coalescing:
             "coalescing must not issue a second walk (reads: %d)" % mem.read_count
         )
 
+    def test_d_waiter_paddr_recomposes_own_page_offset(self):
+        # §3.6 step 2 (Gap 3, revision round 3): each coalesced waiter's
+        # translate_result.paddr is recomposed from THAT waiter's vaddr
+        # against the filled entry — never the primary's whole leaf_paddr.
+        # Same 4K page (same coalescing key), different page offsets.
+        h, mem, pl2 = make_mmu_harness(pl2_resp_lat=3)
+        root = mem.alloc_page()
+        va1 = 0x10000  # offset 0x000
+        va2 = 0x10048  # offset 0x048, same 4K page
+        map_page(mem, root, va1, leaf_ppn=0x11, level=0, r=1, w=1, a=1, d=1)
+        satp = mk_satp(mode=8, asid=1, ppn=root >> 12)
+
+        drive_d(
+            h,
+            make_translate_req(
+                tag=1, vaddr=va1, cmd=CMD_LD, satp=satp, cur_priv=1,
+                epoch=0xB, tlb_hint=0xA,
+            ),
+        )
+        h.sim_tick()
+        h.sim_tick()
+        drive_d(
+            h,
+            make_translate_req(
+                tag=2, vaddr=va2, cmd=CMD_LD, satp=satp, cur_priv=1,
+                epoch=0xD, tlb_hint=0xC,
+            ),
+        )
+        h.sim_tick()
+        h.sim_tick()
+        h.sim_tick()
+
+        assert walkers_active(h) == 1, "same page key: one walk"
+        assert missq_total(h) == 0
+        assert len(waiters_of(h, 0)) == 1, "the offset-different miss coalesces"
+
+        got = []
+        for _ in range(120):
+            h.sim_tick()
+            got.extend(collect_d(h))
+            if len(got) == 2:
+                break
+        assert len(got) == 2
+        by_tag = {r.tag: r for r in got}
+        # Per-waiter recomposition: page base 0x11000 + EACH requester's
+        # own page offset — the waiter must NOT inherit the primary's PA.
+        assert by_tag[1].paddr == 0x11000, hex(by_tag[1].paddr)
+        assert by_tag[2].paddr == 0x11048, hex(by_tag[2].paddr)
+        assert by_tag[1].epoch == 0xB and by_tag[1].tlb_hint == 0xA
+        assert by_tag[2].epoch == 0xD and by_tag[2].tlb_hint == 0xC
+        # ONE walk: exactly 3 PTE reads, the waiter added none.
+        assert mem.read_count == 3, (
+            "coalescing must not issue a second walk (reads: %d)" % mem.read_count
+        )
+
+    def test_i_waiter_paddr_recomposes_own_page_offset(self):
+        # §3.6 step 2 (Gap 3): the I-side itlb_resp fan-out recomposes the
+        # waiter's itlb_resp_paddr from the waiter's own itlb_req_vaddr.
+        h, mem, pl2 = make_mmu_harness(pl2_resp_lat=3)
+        root = mem.alloc_page()
+        va1 = 0x10000  # offset 0x000
+        va2 = 0x10088  # offset 0x088, same 4K page
+        map_page(mem, root, va1, leaf_ppn=0x22, level=0, r=1, x=1, a=1)
+        satp = mk_satp(mode=8, asid=1, ppn=root >> 12)
+
+        drive_i(
+            h,
+            make_itlb_req(
+                itlb_req_txn_id=4, itlb_req_vaddr=va1,
+                itlb_req_cur_priv=1, itlb_req_satp=satp,
+            ),
+        )
+        h.sim_tick()
+        h.sim_tick()
+        drive_i(
+            h,
+            make_itlb_req(
+                itlb_req_txn_id=5, itlb_req_vaddr=va2,
+                itlb_req_cur_priv=1, itlb_req_satp=satp,
+            ),
+        )
+        h.sim_tick()
+        h.sim_tick()
+        h.sim_tick()
+
+        assert walkers_active(h) == 1, "same page key: one walk"
+        assert missq_total(h) == 0
+        assert len(waiters_of(h, 0)) == 1, "the offset-different miss coalesces"
+
+        got = []
+        for _ in range(120):
+            h.sim_tick()
+            got.extend(collect_i(h))
+            if len(got) == 2:
+                break
+        assert len(got) == 2
+        by_txn = {r.itlb_resp_txn_id: r for r in got}
+        # Per-waiter recomposition: page base 0x22000 + EACH requester's
+        # own page offset.
+        assert by_txn[4].itlb_resp_paddr == 0x22000, hex(by_txn[4].itlb_resp_paddr)
+        assert by_txn[5].itlb_resp_paddr == 0x22088, hex(by_txn[5].itlb_resp_paddr)
+        assert by_txn[4].itlb_resp_fault == ITLB_FAULT_NONE
+        assert by_txn[5].itlb_resp_fault == ITLB_FAULT_NONE
+        assert mem.read_count == 3, (
+            "coalescing must not issue a second walk (reads: %d)" % mem.read_count
+        )
+
     def test_different_asid_same_va_walks_separately(self):
         # §3.6 step 3: a different latched context is a DIFFERENT key.
         h, mem, pl2 = make_mmu_harness(pl2_resp_lat=3)

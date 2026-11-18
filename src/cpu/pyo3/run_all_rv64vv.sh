@@ -5,6 +5,12 @@
 # mispredicts every iteration (mid-block-branch bpred gap, DEFERRED TODO), so
 # each test needs ~35K-40K cycles. VV_CYCLES raises the cap (lrsc precedent);
 # a future bpred fix will drop this to the standard cap.
+# Q15 xfail(NOTRUN) class (plan-set 2026-11-11 P6, ruling Q7): under the
+# cachehier TB (PYO3_TB=cachehier) rv64uziccid-v-ziccid is reported but NEVER
+# run -- without fence.i the Ziccid eventuality spin can never see the
+# patched instruction through a real I$ (stale fetch is CORRECT, Q15) -- one
+# XFAIL-NOTRUN row, 0 wall cost (run_cosim_all.sh "reported, never run"
+# precedent). Default TB still runs it (PASSes).
 # Usage: ./run_all_rv64vv.sh [timeout_per_test] [max_cycles_default]
 cd "$(dirname "$0")"
 PYO3="$(pwd)"
@@ -82,6 +88,7 @@ NTIME=0
 NTE=0
 NERR=0
 NMISS=0
+NXFAIL=0
 PASS_LIST=()
 FAIL_LIST=()
 TIME_LIST=()
@@ -108,6 +115,24 @@ echo "timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} (vv=${VV_CYCLES})"
 echo "tests: ${#TESTS[@]}"
 
 for name in "${TESTS[@]}"; do
+  # Q15 xfail(NOTRUN) class (plan-set 2026-11-11 P6 / ruling Q7): on the
+  # cachehier TB report without running (0 wall cost) -- stale I$ fetch
+  # without fence.i is CORRECT, so a run can only TIMEOUT. Default TB runs it.
+  if [ "${PYO3_TB:-}" = "cachehier" ]; then
+    case "$name" in
+      rv64uziccid-v-ziccid)
+        printf "%-25s XFAIL-NOTRUN (0s)\n" "$name"
+        NXFAIL=$((NXFAIL+1))
+        continue
+        ;;
+    esac
+  fi
+  # TEST_DISCOVERY_ONLY=1: dispatch dry-run (validation aid -- test-infra
+  # mechanics). Print what would be spawned; never start the worker.
+  if [ -n "${TEST_DISCOVERY_ONLY:-}" ]; then
+    printf "%-25s WOULD-RUN\n" "$name"
+    continue
+  fi
   elf="$ISA_DIR/$name"
   if [ ! -f "$elf" ]; then
     printf "%-25s MISSING\n" "$name"
@@ -171,9 +196,17 @@ for name in "${TESTS[@]}"; do
   fi
 done
 
+# Dry-run: the lines above are dispatch markers, not results -- skip the
+# summary arithmetic.
+if [ -n "${TEST_DISCOVERY_ONLY:-}" ]; then
+  echo ""
+  echo "(TEST_DISCOVERY_ONLY=1: dispatch dry-run, no summary)"
+  exit 0
+fi
+
 echo ""
 echo "=== SUMMARY ==="
-echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $NTIME cycle + $NTE wall (TIMEOUT-ERR)  ERROR: $NERR  MISSING: $NMISS"
+echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $NTIME cycle + $NTE wall (TIMEOUT-ERR)  ERROR: $NERR  MISSING: $NMISS  XFAIL-NOTRUN: $NXFAIL"
 echo ""
 echo "FAIL: ${FAIL_LIST[*]}"
 echo "TIME: ${TIME_LIST[*]}"

@@ -17,11 +17,11 @@ Pairs and homes:
     and the Svadu leaf-PTE atomic compare-and-set (``MMUADWrite``/
     ``MMUADResp``, a PL2 STORE-class write).
   - Fence — Section 1.8: ``MMUFence`` / ``MMUFenceScope`` freeze the wire
-    TYPE now; the ``mmu_fence`` CalleeIfcCL port lands with the fence
-    increment (MMU_Test_Plan.md Inc 5).  The old ``tlbi_inv`` and the
-    landed ``itlb_invalidate`` pulse are retired by the spec — the pulse
-    stays live on MMUCL transitionally until the TB-walker-retirement
-    increment re-wires cachehier onto ``mmu_fence``.
+    TYPE; the ``mmu_fence`` CalleeIfcCL port landed with MMU_Test_Plan.md
+    Inc 5 (drain-then-sweep, §3.9).  The old ``tlbi_inv`` and the landed
+    ``itlb_invalidate`` pulse are retired by the spec — and by the code
+    since Inc 5 (Q19: a fence.i flush raise is cache-lines-only; the pulse's
+    landed ordering contradicted Q9's drain-then-sweep).
 
 ``memory_type`` carries LSQv2 Block §5's ``classify()`` result (0=CACHEABLE,
 1=NC, 2=IO); the MMU returns it, it does not restate the encoding.

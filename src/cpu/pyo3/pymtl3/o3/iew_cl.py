@@ -670,6 +670,10 @@ class IEWCL(Component):
         s.lsq_dcache_va_probe_pa = (
             s.lsq.dcache_va_probe_pa
         )  # → external L1 D-Cache PA tag compare
+        # ADR 0059 cancel leg (scoped to LSQ v1 / current implementation)
+        s.lsq_dcache_va_probe_cancel = (
+            s.lsq.dcache_va_probe_cancel
+        )  # → external L1 D-Cache probe cancellation
         # R30 (1-level alias rule): each LSQ response path below is a
         # spec'd pass-through alias (ADR 0008 pattern — sub-block's
         # CalleeIfcCL exposed at parent level as the same object). The R30

@@ -421,7 +421,7 @@ class TestSplitUnaligned:
         # Track translate_req calls
         translate_calls = []
 
-        def capture_translate(tag, vaddr, tid, is_load):
+        def capture_translate(tag, vaddr, tid, is_load, **_k):
             translate_calls.append((tag, vaddr, tid, is_load))
 
         dut.parent_translate_req.method = capture_translate
@@ -441,7 +441,7 @@ class TestSplitUnaligned:
         dut = make_lsq_parent()
         translate_calls = []
 
-        def capture_translate(tag, vaddr, tid, is_load):
+        def capture_translate(tag, vaddr, tid, is_load, **_k):
             translate_calls.append((tag, vaddr, tid, is_load))
 
         dut.parent_translate_req.method = capture_translate
@@ -584,7 +584,7 @@ class TestSplitStore:
         dut = make_lsq_parent()
         translate_calls = []
 
-        def capture_translate(tag, vaddr, tid, is_load):
+        def capture_translate(tag, vaddr, tid, is_load, **_k):
             translate_calls.append((tag, vaddr, tid, is_load))
 
         dut.parent_translate_req.method = capture_translate
@@ -6279,3 +6279,142 @@ class TestADR0041BarrierPlaceholder:
         assert not hasattr(dut, "state_loadBarrierSNs")
         assert not hasattr(dut, "state_storeBarrierSNs")
         assert not hasattr(dut, "insert_fence")
+
+
+class TestGap1SingleGenerationRecord:
+    """Gap 1 single-generation record + strictly-older (2b) tie (plan-set
+    2026-11-14, in-spec extension of Gap 1).  The issue-era is fixed at
+    request CREATION and carried through dequeue unchanged (never re-read
+    at issue); the request-generation tie drops only STRICTLY-OLDER
+    generations (a true prior-incarnation response).  Equal/newer echoes
+    are never dropped by the tie — the stale-epoch gate keeps its
+    discard-and-re-translate pairing."""
+
+    def test_split_frag_squash_interleave_keeps_creation_era(self):
+        """Split-frag x squash interleave: the squash bump lands between
+        request creation and issue; the issued stamp must still be the
+        creation-era record (single generation record), and the request's
+        own response must not be silently dropped — it is stale-gated and
+        the access re-translates to completion.
+        (Pre-fix: the dequeue-time re-read stamped the bumped era and the
+        (2b) != tie dropped the request's own response with no re-issue ->
+        permanent split-frag LQ wedge.)"""
+        dut = make_lsq_parent()
+        dtlb_calls = []
+
+        def cap_dtlb(*a, **_k):
+            dtlb_calls.append(a)
+
+        dut.dtlb_req.method = cap_dtlb
+
+        # Phase 1 — creation: capture translate_req WITHOUT forwarding so
+        # the requests deterministically wait across the squash bump.
+        captured = []
+
+        def only_capture(*a, **k):
+            captured.append((a, k))
+
+        orig_forward = dut.parent_translate_req.method
+        dut.parent_translate_req.method = only_capture
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick
+        dut.execute_load(lq_idx, vaddr=0xFFE, tid=0)  # cross-line split
+        dut.sim_tick()  # creation: records written, reqs captured
+        assert len(captured) == 2
+        frag0_tag = 0
+        frag1_tag = 1 << dut.cfg_tag_n
+        rec0 = dut.trans_req_era[frag0_tag]
+        rec1 = dut.trans_req_era[frag1_tag]
+
+        # Phase 2 — squash bump lands in the creation/issue window
+        # (squashed_num=1: our seqnum-1 load survives; the epoch bumps).
+        dut.ic_squash(squashed_num=1, tid=0)
+        dut.sim_tick()
+        assert dut.state_trans_epoch[0] == rec0 + 1
+
+        # Phase 3 — issue: forward the captured requests now, and restore
+        # the real wire so gen-2 re-translations flow normally.
+        for _a, _k in captured:
+            dut.dtlb_probe.translate_req(*_a, **_k)
+        dut.parent_translate_req.method = orig_forward
+        dut.sim_tick()
+        dut.sim_tick()
+        assert len(dtlb_calls) == 2
+        stamps = {a[0]: a[-1] for a in dtlb_calls}
+        # THE single-record pin: the issue stamp is the creation-era value,
+        # not a re-read of the bumped counter.
+        assert stamps[frag0_tag] == rec0
+        assert stamps[frag1_tag] == rec1
+
+        # Phase 4 — the responses echo the issue stamps; each must NOT be
+        # silently dropped: stale-gated (echo != current counter) and the
+        # access re-translates (discard <-> re-translate pairing).
+        for tag, paddr in ((frag0_tag, 0xFFE), (frag1_tag, 0x1000)):
+            dut.dtlb_resp(tag, paddr, 0, False, epoch=stamps[tag], hint=0)
+            dut.sim_tick()
+            dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=True, data=0))
+            dut.sim_tick()
+        dut.sim_tick()
+        dut.sim_tick()
+        # Gen-2 re-translation fired for BOTH fragments (pre-fix these
+        # responses were dropped by the (2b) != tie and nothing re-issued).
+        assert len(dtlb_calls) == 4
+
+        # Phase 5 — answer gen-2 (echo == current counter -> adopted).
+        stamps2 = {a[0]: a[-1] for a in dtlb_calls[2:]}
+        assert stamps2[frag0_tag] == dut.state_trans_epoch[0]
+        assert stamps2[frag1_tag] == dut.state_trans_epoch[0]
+        for tag, paddr in ((frag0_tag, 0xFFE), (frag1_tag, 0x1000)):
+            dut.dtlb_resp(tag, paddr, 0, False, epoch=stamps2[tag], hint=0)
+            dut.sim_tick()
+            dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=True, data=0))
+            dut.sim_tick()
+        dut.sim_tick()
+        dut.sim_tick()
+        entry = dut.lq_core.state_lq[0]
+        assert entry["split"]["frag0_valid"] is True
+        assert entry["split"]["frag1_valid"] is True
+        assert entry["eff_addr_valid"] is True
+
+    def test_newer_echo_not_dropped_by_generation_tie(self):
+        """(2b) narrowed to strictly-older: a response whose echoed era is
+        NEWER than the creation record (the pre-fix wedge echo shape — the
+        dequeue re-read's stamp) is never dropped by the generation tie;
+        it is the current request's own response and is adopted."""
+        dut = make_lsq_parent()
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        rec = dut.trans_req_era[0]
+        dut.ic_squash(squashed_num=1, tid=0)  # bump -> counter = rec + 1
+        dut.sim_tick()
+        # Echo the bumped (newer) era — exactly the pre-fix wedge echo.
+        dut.translate_result(0, 0x1000, 0, False, 0, epoch=rec + 1)
+        dut.sim_tick()
+        dut.sim_tick()
+        entry = dut.lq_core.state_lq[0]
+        assert entry["eff_addr_valid"] is True
+
+    def test_strictly_older_echo_dropped_untouched(self):
+        """A response whose echoed era is strictly older than the creation
+        record is a true prior-incarnation response: dropped untouched by
+        (2b), no re-issue (the occupant's own request is in flight or
+        already answered)."""
+        dut = make_lsq_parent()
+        dut.ic_squash(squashed_num=1, tid=0)  # counter = 2 first
+        dut.sim_tick()
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        rec = dut.trans_req_era[0]
+        assert rec == dut.state_trans_epoch[0]  # created after the bump
+        # Prior-incarnation response (echo strictly older than record).
+        dut.translate_result(0, 0x1000, 0, False, 0, epoch=rec - 1)
+        dut.sim_tick()
+        dut.sim_tick()
+        entry = dut.lq_core.state_lq[0]
+        assert entry["eff_addr_valid"] is False

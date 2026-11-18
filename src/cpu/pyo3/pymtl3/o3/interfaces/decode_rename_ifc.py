@@ -67,6 +67,10 @@ class DynInstDecodeRename:
     dr_inst_fault: int = 0
     # DECISION 1 (F3): faulting VA for a fetch fault (mtval no longer 0).
     dr_inst_fault_addr: int = 0
+    # Q31(b): full FaultInfo descriptor tails (mtval2/mtinst) forwarded to
+    # the redirect/trap chain (0/0 on single-stage faults).
+    dr_inst_fault_addr2: int = 0
+    dr_inst_fault_inst: int = 0
     dr_inst_fetch_tick: int = 0
     dr_inst_size: int = 0
 
@@ -115,6 +119,8 @@ class DynInstDecodeRename:
             "dr_inst_branch_type": self.dr_inst_branch_type & 0x7,
             "dr_inst_fault": self.dr_inst_fault,
             "dr_inst_fault_addr": _u64(self.dr_inst_fault_addr),
+            "dr_inst_fault_addr2": _u64(self.dr_inst_fault_addr2),
+            "dr_inst_fault_inst": _u64(self.dr_inst_fault_inst),
             "dr_inst_fetch_tick": _u48(self.dr_inst_fetch_tick),
             "dr_inst_size": self.dr_inst_size & 0xFF,
         }
@@ -170,6 +176,8 @@ class DynInstDecodeRename:
             dr_inst_branch_type=d.get("dr_inst_branch_type", 0),
             dr_inst_fault=d.get("dr_inst_fault", 0),
             dr_inst_fault_addr=d.get("dr_inst_fault_addr", 0),
+            dr_inst_fault_addr2=d.get("dr_inst_fault_addr2", 0),
+            dr_inst_fault_inst=d.get("dr_inst_fault_inst", 0),
             dr_inst_fetch_tick=d.get("dr_inst_fetch_tick", 0),
             dr_inst_size=d.get("dr_inst_size", 0),
         )

@@ -119,7 +119,7 @@ note; the constant-bound guard form above needs none.
 """
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 from pymtl3 import *
 
@@ -142,6 +142,7 @@ from .interfaces.lsq_dcache_ifc import (
     MemoryType,
     StoreDCacheResp,
     StoreToDCacheReq,
+    VAProbeCancel,
     VAProbePA,
     VAProbeReq,
     VAProbeResp,
@@ -632,6 +633,10 @@ class L1DCacheCL(Component):
         s.pending_refill = None
         s.pending_probe_req = _make_probe_slots()
         s.pending_probe_pa = _make_probe_slots()
+        # ADR 0059 cancel leg: N_rd intake slots for probe cancellations
+        # (consumed by up_once_classify — frees the track entry and stages
+        # the synthesized hit=False abort).
+        s.pending_probe_cancel = _make_probe_slots()
         s.pending_load_req = _make_load_slots()
         s.pending_store_req = _make_store_slots()
         s.pending_pl2_load_resp = None
@@ -798,16 +803,23 @@ class L1DCacheCL(Component):
                 m = ((1 << (a.size * 8)) - 1) << (a.offset * 8)
                 data = (data & ~m) | ((a.data << (a.offset * 8)) & m)
                 mask |= m
-            else:
-                st = s.pending_store_req[0] if s._cfg_write_ports == 1 else None
-                if st is not None and _is_absorbable(st) and (
-                    _line_addr_of(st.phys_addr) == line_addr
-                ):
-                    ea, es, ed = _store_effect(st)
-                    off = _byte_offset(ea)
-                    m = ((1 << (es * 8)) - 1) << (off * 8)
-                    data = (data & ~m) | ((ed << (off * 8)) & m)
-                    mask |= m
+            # P3R (revision round 1): the intake arm is NOT conditioned
+            # on the absorb arm.  Pre-classify a stale staged absorb
+            # (already committed into the entry at the previous edge) and
+            # a NEWER request in the intake slot can both be visible; the
+            # intake is the fresher source and must win per lane.
+            # Post-classify the two are mutually exclusive (the staged
+            # absorb consumed the slot), so the composition is identical
+            # in the common case.
+            st = s.pending_store_req[0] if s._cfg_write_ports == 1 else None
+            if st is not None and _is_absorbable(st) and (
+                _line_addr_of(st.phys_addr) == line_addr
+            ):
+                ea, es, ed = _store_effect(st)
+                off = _byte_offset(ea)
+                m = ((1 << (es * 8)) - 1) << (off * 8)
+                data = (data & ~m) | ((ed << (off * 8)) & m)
+                mask |= m
             return data, mask
 
         def _sbuf_touch_bits(bits: int, idx: int) -> int:
@@ -1216,6 +1228,40 @@ class L1DCacheCL(Component):
             # the probe response will need (R20, §3.8).
             return _fifo_admit() and any(x is None for x in s.pending_probe_pa)
 
+        def _va_probe_cancel_recv(msg: VAProbeCancel):
+            # ADR 0059 cancel leg: the producer cancels a parked probe
+            # (fault / DTLB-miss recovery) — no PA leg will ever complete
+            # it.  The key must match an in-flight Phase A track entry
+            # (missing key = hard protocol error, like VAProbePA).  One
+            # slot per read port (the producer's outstanding-probe cap
+            # bounds same-cycle cancels by N_rd).
+            for i in range(s._cfg_read_ports):
+                e = s.pending_probe_cancel[i]
+                if e is not None and e.tag == msg.tag:
+                    raise AssertionError(
+                        "duplicate VAProbeCancel for one probe key"
+                    )
+            for i in range(s._cfg_read_ports):
+                e = s.pending_probe_req[i]
+                if e is not None and e.tag == msg.tag:
+                    for j in range(s._cfg_read_ports):
+                        if s.pending_probe_cancel[j] is None:
+                            s.pending_probe_cancel[j] = msg
+                            return
+                    raise AssertionError(
+                        "va_probe_cancel recv without a free slot"
+                    )
+            raise AssertionError(
+                "VAProbeCancel without a matching in-flight VAProbeReq"
+            )
+
+        def _va_probe_cancel_rdy():
+            # Guards the cancel intake slot AND the FIFO entry the
+            # synthesized abort response will need (R20, §3.8).
+            return _fifo_admit() and any(
+                x is None for x in s.pending_probe_cancel
+            )
+
         def _pl2_load_resp_recv(msg: L1DPL2LoadResp):
             s.pending_pl2_load_resp = msg
 
@@ -1294,6 +1340,11 @@ class L1DCacheCL(Component):
             method=_va_probe_pa_recv,
             rdy=_va_probe_pa_rdy,
             Type=VAProbePA,
+        )
+        s.lsq_dcache_va_probe_cancel = CalleeIfcCL(
+            method=_va_probe_cancel_recv,
+            rdy=_va_probe_cancel_rdy,
+            Type=VAProbeCancel,
         )
         s.l1d_pl2_load_resp = CalleeIfcCL(
             method=_pl2_load_resp_recv,
@@ -1642,6 +1693,34 @@ class L1DCacheCL(Component):
                     s.pending_probe_pa[pa_j] = None
                 # Probe hits do not touch PLRU (§11.2 decision 2).
 
+            # ---- probe cancellation (ADR 0059 cancel leg) ----
+            # A cancelled probe (translation fault / DTLB-miss recovery)
+            # frees its parked track entry and completes with a synthesized
+            # hit=False abort through the response FIFO (§3.3 abort
+            # semantics — exactly one response per accepted probe, in
+            # order per probe).  Never dropped: on FIFO push failure the
+            # intake slot and the track entry are kept and retried next
+            # cycle.  Ordered after the merge loop so a double completion
+            # (PA + cancel for one key — a protocol violation) raises
+            # here instead of parking a PA slot forever.
+            for j in range(s._cfg_read_ports):
+                cc = s.pending_probe_cancel[j]
+                if cc is None:
+                    continue
+                idx = -1
+                for i in range(s._cfg_read_ports):
+                    e = s.pending_probe_req[i]
+                    if e is not None and e.tag == cc.tag:
+                        idx = i
+                        break
+                if idx < 0:
+                    raise AssertionError(
+                        "VAProbeCancel without a matching in-flight VAProbeReq"
+                    )
+                if _fifo_push(_CHAN_PROBE, cc.tag, False, 0, False, 0, 0):
+                    s.pending_probe_req[idx] = None
+                    s.pending_probe_cancel[j] = None
+
             # ---- PL2 response relay (§3.5; fault verbatim, I7) ----
             r = s.pending_pl2_load_resp
             if r is not None and _fifo_push(
@@ -1905,6 +1984,7 @@ class L1DCacheCL(Component):
                 s.pending_refill = None
                 s.pending_probe_req = _make_probe_slots()
                 s.pending_probe_pa = _make_probe_slots()
+                s.pending_probe_cancel = _make_probe_slots()
                 s.pending_load_req = _make_load_slots()
                 s.pending_store_req = _make_store_slots()
                 s.pending_pl2_load_resp = None
@@ -2087,6 +2167,7 @@ class L1DCacheCL(Component):
             M(s.lsq_dcache_store_pa_req) < U(up_once_stage_refill),
             M(s.lsq_dcache_va_probe_req) < U(up_once_stage_refill),
             M(s.lsq_dcache_va_probe_pa) < U(up_once_stage_refill),
+            M(s.lsq_dcache_va_probe_cancel) < U(up_once_stage_refill),
             M(s.l1d_pl2_load_resp) < U(up_once_stage_refill),
             M(s.l1d_pl2_store_resp) < U(up_once_stage_refill),
             M(s.pl2_refill_push) < U(up_once_stage_refill),
@@ -2116,6 +2197,7 @@ class L1DCacheCL(Component):
             M(s.lsq_dcache_load_pa_req.rdy) < U(up_once_classify),
             M(s.lsq_dcache_store_pa_req.rdy) < U(up_once_classify),
             M(s.lsq_dcache_va_probe_pa.rdy) < U(up_once_classify),
+            M(s.lsq_dcache_va_probe_cancel.rdy) < U(up_once_classify),
             M(s.l1d_pl2_load_resp.rdy) < U(up_once_classify),
             M(s.l1d_pl2_store_resp.rdy) < U(up_once_classify),
             M(s.pl2_refill_push.rdy) < M(s.evict_notify),
@@ -2130,19 +2212,29 @@ class L1DCacheCL(Component):
     # up_once_sbuf_status, not a method.)
     # ==================================================================
 
-    def peek_line(s, line_addr: int) -> Optional[int]:
-        """Return the freshest 512-bit line content this block will commit
-        for `line_addr` (byte *i* at bits [8i+7:8i]), or None if the block
-        does not currently know the line (spec §1.16).
+    def peek_line(
+        s, line_addr: int
+    ) -> Optional[Tuple[int, int]]:
+        """Return ``(data, cover_mask)`` for the freshest 512-bit line
+        content this block will commit for `line_addr` (byte *i* at bits
+        [8i+7:8i]), or ``None`` if the block has zero knowledge of the
+        line (spec §1.16, per-lane freshness contract).
+
+        ``cover_mask`` (512-bit) has bits 8i..8i+7 set for every byte
+        lane whose ``data`` byte is authoritative (covered by the
+        arrays/staged or the Sbuffer).  Callers compose per byte lane:
+        lanes where ``cover_mask`` is set take ``data``; uncovered lanes
+        fall through to the next-freshest source (PL2 / memory).
 
         Read-only: no PLRU touch, no state change.  Returns the P4
         freshest view: arrays/staged content overlaid with the line's
         live Sbuffer entry bytes and same-cycle intake store bytes
         (§3.9 (f), buffer wins where masked).  Sbuffer-only content is
-        returned over a zero base (the covered bytes).  Pending
-        maintenance ops (cbo) are not reflected — peek reports content
-        knowledge, not validity futures.  The TB checks L1D BEFORE PL2
-        (§0 note).
+        partial-by-contract (``cover_mask`` reflects only the buffered
+        bytes; callers needing the full line must apply the hit rule or
+        compose per lane).  Pending maintenance ops (cbo) are not
+        reflected — peek reports content knowledge, not validity futures.
+        The TB checks L1D BEFORE PL2 (§0 note).
         """
         la = line_addr & ~(s._cfg_cache_line_width - 1)
         line = None
@@ -2164,6 +2256,8 @@ class L1DCacheCL(Component):
                     break
         fd, fm = s._sbuf_fresh(la)  # live entry + staged absorb + intake
         if line is None:
-            # §1.16 Sbuffer-only row: covered bytes over a zero base.
-            return fd if fm else None
-        return (line & ~fm) | (fd & fm)
+            # Sbuffer-only: partial cover (fm) over a zero base.
+            return (fd, fm) if fm else None
+        full = (1 << (s._cfg_cache_line_width * 8)) - 1
+        data = (line & ~fm) | (fd & fm)
+        return data, full

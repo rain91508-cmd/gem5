@@ -9,6 +9,16 @@ on:
     pull_request:
         types: [opened, synchronize, ready_for_review]
     workflow_dispatch:
+        inputs:
+            testbench:
+                description: >-
+                    Testbench for the pyo3 -p- regression (run_regression_status.sh).
+                    `default` = bare-metal gate TB (today's behavior); `cachehier` =
+                    MMU-integrated cache-hierarchy TB (slower per test, runner picks
+                    the bigger cachehier budget defaults).
+                type: choice
+                options: [default, cachehier]
+                default: default
 
 concurrency:
     group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
@@ -389,10 +399,15 @@ jobs:
             # PYO3_RESULTS_FILE makes the runner keep the per-test lines in a
             # file the aggregated-report job can pick up; without it the runner
             # behaves exactly as before.
+            # PYO3_TB threads the workflow_dispatch `testbench` selector down to
+            # the runner (validated there). On pull_request events the input is
+            # empty and the expression falls back to `default`, so the default
+            # path is exactly today's behavior.
             - name: Run the -p- regression
               working-directory: src/cpu/pyo3
               env:
                   PYO3_RESULTS_FILE: ${{ github.workspace }}/results/p-.txt
+                  PYO3_TB: ${{ inputs.testbench || 'default' }}
               run: ./run_regression_status.sh
 
             - name: Upload the -p- results

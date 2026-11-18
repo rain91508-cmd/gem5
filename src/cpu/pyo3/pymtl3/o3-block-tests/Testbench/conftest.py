@@ -217,5 +217,8 @@ def make_testbench(**kwargs):
     dut.core.lsq_dcache_va_probe_req.rdy.method = lambda: True
     dut.core.lsq_dcache_va_probe_pa.method = dut._va_probe_pa_method
     dut.core.lsq_dcache_va_probe_pa.rdy.method = lambda: True
+    # ADR 0059 cancel leg (no-op in the bare-TB probe model).
+    dut.core.lsq_dcache_va_probe_cancel.method = dut._va_probe_cancel_method
+    dut.core.lsq_dcache_va_probe_cancel.rdy.method = lambda: True
 
     return dut

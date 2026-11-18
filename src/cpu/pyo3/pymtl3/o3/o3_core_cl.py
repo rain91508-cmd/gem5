@@ -12,7 +12,7 @@ aliases. External interfaces exposed:
   - I-Cache: icache_req (alias from Frontend), icache_resp (CalleeIfcCL)
   - D-TLB: lsq_dtlb_req (alias from IEW), dtlb_resp (CalleeIfcCL)
   - D-Cache VA probe: lsq_dcache_va_probe_req, lsq_dcache_va_probe_pa,
-    dcache_va_probe_resp
+    lsq_dcache_va_probe_cancel, dcache_va_probe_resp
   - D-Cache PA: lsq_dcache_load_pa_req, lsq_dcache_store_pa_req,
     lsq_dcache_load_resp, lsq_dcache_store_resp
   - Invalidation: tlbi_inv, snoop_inv (CalleeIfcCL inputs, aliased from IEW)
@@ -249,6 +249,7 @@ class O3CoreCL(Component):
 
         s.lsq_dcache_va_probe_req = s.iew.lsq_dcache_va_probe_req
         s.lsq_dcache_va_probe_pa = s.iew.lsq_dcache_va_probe_pa
+        s.lsq_dcache_va_probe_cancel = s.iew.lsq_dcache_va_probe_cancel
         s.dcache_va_probe_resp = s.iew.dcache_va_probe_resp
 
         # ------------------------------------------------------------------
@@ -287,6 +288,10 @@ class O3CoreCL(Component):
 
         # cpu_trap aliased from O3Control → Commit
         s.cpu_trap = s.control.cpu_trap
+
+        # P3: mmu_fence producer aliased from O3Control → Commit.  Exposed
+        # at the core boundary so the TB can wire it to MMUCL.mmu_fence.
+        s.mmu_fence = s.control.mmu_fence
 
         # interrupt_in aliased from O3Control → Commit (plan-set 2026-08-14,
         # Decision 1): external interrupt controller (testbench) → Commit.

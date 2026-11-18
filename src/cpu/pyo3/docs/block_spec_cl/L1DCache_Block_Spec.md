@@ -79,7 +79,7 @@ Notation:
 
 All combinational signals are resolved within one CL cycle (`@update_once` or direct wire). Registered signals are latched at the cycle boundary (`@update_ff`). Every `CalleeIfcCL` port buffers into `pending_*` (Layer 1); every `CallerIfcCL` call is issued from `@update_once` (Layers 2–4) only — never from `@update_ff`. `rdy()` on every callee port checks the target `pending_*` slot availability (R20).
 
-**Frozen-vs-new status:** the seven `lsq_dcache_*` ports use the frozen dataclasses of `pymtl3/o3/interfaces/lsq_dcache_ifc.py` — the LSQv2 §3.1 census shape adopted by ADR 0044 (with v1 tie-offs at the LSQ producers, §10) — and the frozen port names of `o3_core_cl.py`. The five `l1d_pl2_*`/`pl2_refill_push` ports and the three `cache_ctrl_*`/`evict_notify` ports are new (future files `l1d_pl2_ifc.py`, `cache_ctrl_ifc.py`) and defined by this spec and [PL2_Block_Spec.md](PL2_Block_Spec.md) jointly.
+**Frozen-vs-new status:** the eight `lsq_dcache_*` ports use the frozen dataclasses of `pymtl3/o3/interfaces/lsq_dcache_ifc.py` — the LSQv2 §3.1 census shape adopted by ADR 0044 (with v1 tie-offs at the LSQ producers, §10) — and the frozen port names of `o3_core_cl.py`. The five `l1d_pl2_*`/`pl2_refill_push` ports and the three `cache_ctrl_*`/`evict_notify` ports are new (future files `l1d_pl2_ifc.py`, `cache_ctrl_ifc.py`) and defined by this spec and [PL2_Block_Spec.md](PL2_Block_Spec.md) jointly.
 
 ### 1.1 LSQ → L1D: `lsq_dcache_va_probe_req` (CalleeIfcCL, `VAProbeReq`, Registered intake)
 
@@ -104,6 +104,16 @@ Phase B of the probe. Supplies the translated paddr for the tag compare. Per LSQ
 | `memory_type` | 2 (int ∈ 0..2) | §3.1 census field; **the meaningful one** (B5): `MemoryType` of the translated access. NC/IO can never hit (P5/I6). |
 
 > **Latency rationale:** registered intake; the tag compare runs in the classification `@update_once` of the accept cycle, and the response is delivered one cycle later (uniform response FIFO, §2.5).
+
+### 1.2a LSQ → L1D: `lsq_dcache_va_probe_cancel` (CalleeIfcCL, `VAProbeCancel`, Registered intake)
+
+Probe-pair cancellation (ADR 0059). The producer (DTLBProbe) sends it from the fault arm / miss-recovery arm for a parked probe whose translation will never land as a live PA. Exactly one completion per accepted `VAProbeReq`: this leg **XOR** `lsq_dcache_va_probe_pa` (§1.2), never both.
+
+| Signal / Field | Width | Description |
+|--------|-------|-------------|
+| `tag` | probe txn key | Must match an in-flight `VAProbeReq` entry (§2.4, Phase A). A `VAProbeCancel` whose key is absent is a protocol violation (asserted), the same hard-error contract as §1.2. |
+
+> **Latency rationale:** registered intake (single-slot-per-read-port buffer); the cancel is consumed by the classification `@update_once` of the accept cycle, which frees the track entry and stages the synthesized abort (§3.3 step 6); delivery = enqueue + 1 cycle through the uniform response FIFO (§2.5), so the abort keeps the probe stream's one-response-per-probe synchronization exactly as a real probe response does.
 
 ### 1.3 L1D → LSQ: `lsq_dcache_va_probe_resp` (CallerIfcCL, `VAProbeResp`, Registered delivery)
 
@@ -286,9 +296,9 @@ Completion of the local reaction to the matching `cache_ctrl_cmd`, issued on the
 
 > **Latency rationale:** the notification certifies a completed departure, so it fires on the cycle after the departure decision (the cycle whose `@update_ff` edge dropped/invalidated the line), not on the decision cycle (§11.2).
 
-### 1.16 TB peek (observation API): `peek_line(s, line_addr) -> Optional[int]`
+### 1.16 TB peek (observation API): `peek_line(s, line_addr) -> Optional[Tuple[int, int]]`
 
-A CL **method call, NOT a port** — the TB's read-through visibility hook (§10 "TB wiring" visibility sub-item). Returns the full 512-bit line (Python `int`, byte *i* at bits `[8i+7:8i]`) if the block currently knows that line's content, else `None`. Read-only: no PLRU touch, no state change. The TB checks L1D BEFORE PL2 (§0 freshness note). **Returns the P4 freshest view (ADR 0045): arrays/staged content overlaid with live Sbuffer bytes.**
+A CL **method call, NOT a port** — the TB's read-through visibility hook (§10 "TB wiring" visibility sub-item). Returns `(data, cover_mask)` if the block currently knows any of that line's content, else `None`: `data` is the 512-bit line (Python `int`, byte *i* at bits `[8i+7:8i]`) and `cover_mask` has bits `8i..8i+7` set for every byte lane whose `data` byte is authoritative (see the §3.9(f) caller obligation — Sbuffer-only returns are partial-by-contract). Read-only: no PLRU touch, no state change. The TB checks L1D BEFORE PL2 (§0 freshness note). **Returns the P4 freshest view (ADR 0045): arrays/staged content overlaid with live Sbuffer bytes.**
 
 | Returned content | When |
 |--------|-------|
@@ -307,7 +317,7 @@ The ADR 0045 fence-gate term (P1 durability): `1` iff `state_sbuf` holds no live
 |--------|-------|-------------|
 | `sbuf_empty` | 1 | `1` iff no Sbuffer entry is live (absorbed-but-undrained stores exist ⇔ `0`). |
 
-**Completeness sweep:** the port census above is the complete L1D boundary — 7 LSQ ports (frozen), 5 PL2 ports (new), 3 control ports (new), the §1.16 observation method (not a port), and the §1.17 `sbuf_empty` status output. There is no fill-request port (I3), no writeback port (I1/P7), no MSHR-status port, and no probe-skip decision port (CG-1 struck probe-skip: the probe fires regardless, P5).
+**Completeness sweep:** the port census above is the complete L1D boundary — 8 LSQ ports (frozen), 5 PL2 ports (new), 3 control ports (new), the §1.16 observation method (not a port), and the §1.17 `sbuf_empty` status output. There is no fill-request port (I3), no writeback port (I1/P7), no MSHR-status port, and no probe-skip decision port (CG-1 struck probe-skip: the probe fires regardless, P5).
 
 ## 2. Internal Data Structures
 
@@ -361,6 +371,8 @@ Tree PLRU: `Assoc − 1` bits per set; `plru_walk(set)` returns the victim way; 
 | `index` | `IndexWidth` | Set index extracted from `vaddr` at Phase A. |
 
 Phase B reads the arrays/staged refill at `index` and compares the paddr tag; the entry frees when the response is enqueued. A `VAProbePA` whose key matches no valid entry is a protocol violation (asserted).
+
+A `VAProbeCancel` (matching `tag`) frees a Phase-A entry without a PA leg and stages the synthesized abort response (§3.3 step 6); the entry frees when that abort is enqueued. A `VAProbeCancel` whose key matches no valid entry is a protocol violation (asserted).
 
 ### 2.5 Response FIFO (`pending_resp_fifo`, depth `D_resp = ResponseBufferDepth = 4`)
 
@@ -488,12 +500,14 @@ if req is not None:
 
 ### 3.3 `lsq_dcache_va_probe_req` / `lsq_dcache_va_probe_pa` — two-phase VIPT probe (P6)
 
+**Completion invariant (ADR 0059):** every accepted `VAProbeReq` completes exactly once — via `VAProbePA` when the translation lands and the probe is live, via `VAProbeCancel` when the probe is cancelled.
+
 1. Phase A (`va_probe_req.recv`, Layer 1): buffer `{tag, index=vaddr[Index-extract]}` into a free `pending_probe` entry. `rdy()` = entry free.
 2. Phase B (`va_probe_pa.recv`, Layer 1): buffer the `{tag, paddr}`.
 3. Classification `@update_once` (accept cycle of Phase B; ordered after refill staging — P4): match `tag` to the track entry; compare `paddr` tag against `state_tag[index][*]` and `pending_refill` (staged-refill forwarding — P6/P4). Compute `hit` per the **§3.9 (f) hit rule** (arrays-hit OR Sbuffer-covers-the-whole-64-bit-word; NC/IO never hit), and on hit extract the 64-bit word containing the probed address (§1.3) from the **freshest view** (arrays/staged overlaid with live Sbuffer + intake bytes — P4).
 4. Enqueue `{chan=PROBE, key=tag, data, aux=hit}`; the FIFO delivers `lsq_dcache_va_probe_resp` at Phase B + 1 (L1_HIT_LAT = 1).
 5. NC/IO: no special casing is needed — such lines are never in the arrays and never staged, so the probe misses (P5, CG-1: the probe fires regardless). PLRU is not touched by probe hits (§11.2).
-6. **Probe-pair completion contract (amended 2026-11-01):** every accepted `VAProbeReq` is completed by exactly one `VAProbePA`, even on fault/cancel. The producer (DTLBProbe) must send the PA leg to complete the pair even when the probe is cancelled (translation fault result or DTLB-miss recovery); the two-phase pairing (§2.4, I10 — req+PA matched by tag, both clear together) parks the track entry forever otherwise. A cancelled probe's late response is ignored by the producer on its cancel path.
+6. **Probe-pair completion contract (superseded 2026-11-11, ADR 0059 — cancel leg; scoped to LSQ v1 / the current implementation, LSQ v2 may redesign):** every accepted `VAProbeReq` is completed by exactly **one** completion — `VAProbePA` (live probe, steps 2–4) or `VAProbeCancel` (cancelled probe: translation fault or DTLB-miss recovery). The PA-on-cancel practice of the 2026-11-01 amendment is **withdrawn**: a cancelled probe's PA must NOT arrive (it would run a real tag compare for a dead probe — DTLBProbe §3.3/§3.4 give a cancelled probe no PA ever). **Cancel handling:** on `lsq_dcache_va_probe_cancel(tag)`, free the matching Phase-A track entry (§2.4) and **synthesize the abort response** — enqueue `{chan=PROBE, key=tag, data=0, aux=hit=0}` into the response FIFO (§2.5). This preserves the §3.3 abort semantics — in-order per probe, exactly one response per accepted probe — and the producer's cancel path consumes and discards the abort (`l1_cancelled` drop). The two-phase pairing (§2.4, I10) is preserved: req+PA still clear together on the live path; the cancel path clears the req entry at the abort enqueue. The prior clause "A cancelled probe's late response is ignored by the producer on its cancel path" is retained.
 
 > Called by: LSQv2 LoadUnit s0b/s2 probe issue (LSQv2 §3.1, E3). `VAProbeReq`/`VAProbePA`/`VAProbeResp` are the frozen dataclasses (§3.1 census shape: both probe legs carry `memory_type`, but the VA leg's value is don't-care per LSQv2 §3.1 B5 — the meaningful type rides the PA leg).
 
@@ -587,7 +601,7 @@ The Sbuffer is the L1D's single write-merge structure and the freshest-write vie
 
 **(e) NC/IO never enter the buffer** (P5). Their classification, one-shot beat, and completion path are unchanged apart from the (d) gate.
 
-**(f) Byte-level overlay and the hit rule.** The **freshest view** of line L is `arrays/staged content for L` overlaid with L's live entry bytes (`line_mask` wins where set; arrays fill the rest — a word may be half-buffer/half-array) and any same-cycle intake store bytes for L. It is returned by load-hit extraction (§3.1), probe words (§3.3), and `peek_line` (§1.16), relayed on the load-miss response path (§3.5 — the R3 overlay moved up from PL2), and applied at every array-write commit (P4). **Hit rule:** a read hits iff the arrays/staged hold the line OR the entry covers the **whole queried span** (loads: their `size` bytes; probes: the 64-bit word); entry-partial + arrays-absent ⇒ **miss** (the overlay lands when the response relays). WAR safety of freshest-wins is I11.
+**(f) Byte-level overlay and the hit rule.** The **freshest view** of line L is `arrays/staged content for L` overlaid with L's live entry bytes (`line_mask` wins where set; arrays fill the rest — a word may be half-buffer/half-array) and any same-cycle intake store bytes for L. It is returned by load-hit extraction (§3.1), probe words (§3.3), and `peek_line` (§1.16), relayed on the load-miss response path (§3.5 — the R3 overlay moved up from PL2), and applied at every array-write commit (P4). **Hit rule:** a read hits iff the arrays/staged hold the line OR the entry covers the **whole queried span** (loads: their `size` bytes; probes: the 64-bit word); entry-partial + arrays-absent ⇒ **miss** (the overlay lands when the response relays). WAR safety of freshest-wins is I11. **Caller obligation (per-lane freshness).** `peek_line` (§1.16) returns `(data, cover_mask)`: `cover_mask` has bits 8i..8i+7 set for every byte lane whose `data` byte is authoritative (covered by arrays/staged or the Sbuffer). Sbuffer-only returns are **partial-by-contract** (`cover_mask` reflects only the buffered bytes; uncovered lanes are zero/unspecified). Readers needing the full line must apply the hit rule above (treat entry-partial + arrays-absent as a miss) or compose per byte lane from the next-freshest source (PL2 / memory). The former whole-line trust of a Sbuffer-only zero-based return — masking PL2/memory bytes to zero — violates this contract.
 
 ## 4. Timing
 
@@ -757,6 +771,7 @@ The control-command lifecycle is the same shape with `pending_ctrl_cmd` → `sta
 | `FREE` | `va_probe_req.recv` | `PHASE_A` | Buffer `{tag, index}`. |
 | `PHASE_A` | `va_probe_pa.recv` (matching `tag`) | `PHASE_B` | Buffer `{tag, paddr}`. |
 | `PHASE_B` | classification (`up_once_classify`) | `FREE` | Tag compare + staged forwarding; enqueue probe response; entry freed. |
+| `PHASE_A` | `va_probe_cancel.recv` (matching `tag`) | `FREE` | Free the track entry; synthesize the `hit=False` abort response (enqueue `{PROBE, tag, hit=0}`; entry frees at the enqueue — retried next cycle on FIFO-full, never dropped). |
 
 A `VAProbePA` with no matching `PHASE_A` entry is a protocol violation (asserted).
 

@@ -8,6 +8,7 @@ Every runner writes one line per test, plus an optional `# suite=` header:
     rv64uc-v-rvc                   TIMEOUT (1035s) perm=...
     rv64uc-v-rvc                   TIMEOUT-ERR (1800s) perm=...   # WALL-kill, not a cycle-cap deadlock
     hypervisor-p-2-stage_translation MISSING
+    rv64uziccid-p-ziccid           XFAIL-NOTRUN (0s) tb=cachehier  # Q15: reported, never run
 
 Point this at a directory of such files (one per job/shard) and it merges them
 into a single markdown report -- for the job step summary and the pyo3-ci-report
@@ -35,13 +36,17 @@ JUNIT_STATUS = {"failure": "FAIL", "error": "ERROR", "skipped": "PASS"}
 
 LINE = re.compile(
     r"^(?P<name>\S+)\s+"
-    r"(?P<status>TIMEOUT-ERR|TIMEOUT|PASS|FAIL|ERROR|MISSING)\b"
+    r"(?P<status>TIMEOUT-ERR|TIMEOUT|PASS|FAIL|ERROR|MISSING|XFAIL-NOTRUN)\b"
     r"(?P<rest>.*)$"
 )
 HEADER = re.compile(
-    r"^#\s*(?P<key>suite|shard|tests|base_seed|gem5_sha|gem5_ref)\s*=\s*(?P<val>.*?)\s*$"
+    r"^#\s*(?P<key>suite|shard|tests|base_seed|gem5_sha|gem5_ref|tb)\s*=\s*(?P<val>.*?)\s*$"
 )
-STATUSES = ("PASS", "FAIL", "TIMEOUT", "TIMEOUT-ERR", "ERROR", "MISSING")
+STATUSES = ("PASS", "FAIL", "TIMEOUT", "TIMEOUT-ERR", "ERROR", "MISSING", "XFAIL-NOTRUN")
+# Q15 xfail(NOTRUN) rows (plan-set 2026-11-11 P6 / ruling Q7) are NEUTRAL in
+# the gate arithmetic: counted as NEITHER pass NOR failure -- they leave the
+# 'bad' set and NOTPASS untouched (status.md "cachehier 202/204" footing).
+NEUTRAL_STATUSES = ("PASS", "XFAIL-NOTRUN")
 
 
 def grab(pattern, text):
@@ -68,7 +73,7 @@ def perf_to_map(text):
 
 def parse_file(path):
     """Return (metadata, [row dict]) for one runner result file."""
-    meta = {"suite": os.path.basename(path), "shard": "none"}
+    meta = {"suite": os.path.basename(path), "shard": "none", "tb": "default"}
     rows = []
     with open(path, errors="replace") as fh:
         for raw in fh:
@@ -82,16 +87,23 @@ def parse_file(path):
                 continue
             rest = m.group("rest")
             perf = perf_to_map(rest)
-            # Drop the trailing `perf=`/`perm=` tokens so they never leak into
-            # detail. \bperm= (not bare perm=) so the model's `itlb_resp_perm=`
-            # signal token is not stripped/matched.
-            rest_clean = re.sub(r"\s*\b(?:perf|perm)=\S+", "", rest)
+            # The TB a row ran on: its own trailing `tb=` token (runner rows
+            # and raw worker RESULTs carry one for the non-default TB), else
+            # the file's `# tb=` header. An unlabelled row IS a default-TB
+            # row, so a cachehier sweep never mixes silently into the
+            # default-TB baseline.
+            tb = grab(r"\btb=(\S+)", rest) or meta["tb"]
+            # Drop the trailing `perf=`/`perm=`/`tb=` tokens so they never
+            # leak into detail. \bperm= (not bare perm=) so the model's
+            # `itlb_resp_perm=` signal token is not stripped/matched.
+            rest_clean = re.sub(r"\s*\b(?:perf|perm|tb)=\S+", "", rest)
             rows.append(
                 {
                     "test": m.group("name"),
                     "status": m.group("status"),
                     "suite": meta["suite"],
                     "shard": meta["shard"],
+                    "tb": tb,
                     "wall_s": grab(r"\((\d+)s\)", rest),
                     "cycles": grab(r"cyc=(\d+)", rest)
                     or grab(r"cycles=(\d+)", rest),
@@ -131,7 +143,7 @@ def parse_junit(path):
         if stem.endswith(suffix):
             stem = stem[: -len(suffix)]
             break
-    meta = {"suite": stem, "shard": "none"}
+    meta = {"suite": stem, "shard": "none", "tb": "default"}
     rows = []
     tree = ET.parse(path)
     for case in tree.iter("testcase"):
@@ -159,6 +171,7 @@ def parse_junit(path):
                 "status": status,
                 "suite": meta["suite"],
                 "shard": meta["shard"],
+                "tb": meta["tb"],
                 "wall_s": wall,
                 "cycles": "",
                 "exit": "",
@@ -175,7 +188,9 @@ def counts(rows):
     for r in rows:
         c[r["status"]] = c.get(r["status"], 0) + 1
     c["TOTAL"] = len(rows)
-    c["NOTPASS"] = len(rows) - c["PASS"]
+    # xfail(NOTRUN) is neither pass nor failure (Q15): keep it out of NOTPASS
+    # so a suite whose only non-passes are xfail rows still gates green.
+    c["NOTPASS"] = len(rows) - sum(c.get(s, 0) for s in NEUTRAL_STATUSES)
     return c
 
 
@@ -208,26 +223,34 @@ def build_markdown(rows, meta, appendix=True):
             ["Commit", meta["commit"]],
             ["Triggered by", meta["actor"]],
             ["Base seed", meta["base_seed"]],
+            [
+                "Testbench",
+                ", ".join(sorted({r["tb"] for r in rows})) or "default",
+            ],
             ["Generated", meta["generated"]],
         ],
     )
     L += ["", "## Suites", ""]
 
+    # Group by (suite, shard, tb): a cachehier sweep must never share a row
+    # with a default-TB baseline.
     suites = {}
     for r in rows:
-        suites.setdefault((r["suite"], r["shard"]), []).append(r)
+        suites.setdefault((r["suite"], r["shard"], r["tb"]), []).append(r)
     body = []
-    for (suite, shard), rs in sorted(suites.items()):
+    for (suite, shard, tb), rs in sorted(suites.items()):
         c = counts(rs)
         body.append(
             [
                 suite,
                 shard,
+                tb,
                 c["PASS"],
                 c["FAIL"],
                 f"{c['TIMEOUT']}+{c['TIMEOUT-ERR']}",
                 c["ERROR"],
                 c["MISSING"],
+                c["XFAIL-NOTRUN"],
                 c["TOTAL"],
                 "PASS" if c["NOTPASS"] == 0 else "FAIL",
             ]
@@ -236,11 +259,13 @@ def build_markdown(rows, meta, appendix=True):
         [
             "**all**",
             "",
+            "",
             total["PASS"],
             total["FAIL"],
             f"{total['TIMEOUT']}+{total['TIMEOUT-ERR']}",
             total["ERROR"],
             total["MISSING"],
+            total["XFAIL-NOTRUN"],
             total["TOTAL"],
             "PASS" if ok else "FAIL",
         ]
@@ -249,18 +274,22 @@ def build_markdown(rows, meta, appendix=True):
         [
             "Suite",
             "Shard",
+            "TB",
             "PASS",
             "FAIL",
             "TIMEOUT",
             "ERROR",
             "MISSING",
+            "XFAIL-NOTRUN",
             "Total",
             "Status",
         ],
         body,
     )
 
-    bad = [r for r in rows if r["status"] != "PASS"]
+    # The 'bad' count: xfail(NOTRUN) rows are excluded alongside PASS (Q15 --
+    # they are expected non-runs, not failures).
+    bad = [r for r in rows if r["status"] not in NEUTRAL_STATUSES]
     L += ["", "## Failures", ""]
     if not bad:
         L.append("None.")
@@ -269,6 +298,7 @@ def build_markdown(rows, meta, appendix=True):
             [
                 "Test",
                 "Suite",
+                "TB",
                 "Status",
                 "exit",
                 "cycles",
@@ -280,6 +310,7 @@ def build_markdown(rows, meta, appendix=True):
                 [
                     f"`{r['test']}`",
                     r["suite"],
+                    r["tb"],
                     r["status"],
                     r["exit"] or "-",
                     r["cycles"] or "-",
@@ -291,7 +322,9 @@ def build_markdown(rows, meta, appendix=True):
                         else (r["detail"] or "-")
                     ),
                 ]
-                for r in sorted(bad, key=lambda r: (r["suite"], r["test"]))
+                for r in sorted(
+                    bad, key=lambda r: (r["suite"], r["test"], r["tb"])
+                )
             ],
         )
 
@@ -304,17 +337,18 @@ def build_markdown(rows, meta, appendix=True):
             f"<summary>Full per-test table</summary>",
             "",
             *md_table(
-                ["Test", "Suite", "Status", "cycles", "wall"],
+                ["Test", "Suite", "TB", "Status", "cycles", "wall"],
                 [
                     [
                         r["test"],
                         r["suite"],
+                        r["tb"],
                         r["status"],
                         r["cycles"] or "-",
                         r["wall_s"] or "-",
                     ]
                     for r in sorted(
-                        rows, key=lambda r: (r["suite"], r["test"])
+                        rows, key=lambda r: (r["suite"], r["test"], r["tb"])
                     )
                 ],
             ),
@@ -333,6 +367,8 @@ def build_markdown(rows, meta, appendix=True):
 
 
 def build_tsv(rows):
+    # `tb` is appended at the END so the positional columns (the CI gate reads
+    # column 2 = status) keep their pre-change indices.
     cols = [
         "test",
         "status",
@@ -343,6 +379,7 @@ def build_tsv(rows):
         "wall_s",
         "perm",
         "detail",
+        "tb",
     ]
     return (
         "\n".join(
@@ -378,19 +415,22 @@ def perf_rows(rows):
 def build_perf_tsv(rows):
     """Write a dedicated perf TSV: one counter per column, only O3-core rows.
 
-    The main result TSV keeps its fixed 8 columns; this is a separate,
+    The main result TSV keeps its fixed columns; this is a separate,
     registry-driven table (new counters appear as new columns automatically).
     """
     names = perf_names(rows)
-    base = ["test", "suite", "shard", "cycles"]
+    base = ["test", "suite", "shard", "tb", "cycles"]
     cols = base + names
     body = []
-    for r in sorted(perf_rows(rows), key=lambda r: (r["suite"], r["test"])):
+    for r in sorted(
+        perf_rows(rows), key=lambda r: (r["suite"], r["test"], r["tb"])
+    ):
         p = r["perf"] or {}
         cells = [
             r["test"],
             r["suite"],
             r["shard"],
+            r["tb"],
             r["cycles"] or "",
         ] + [(str(p[k]) if k in p else "") for k in names]
         body.append("\t".join(c.replace("\t", " ") for c in cells))
@@ -406,7 +446,7 @@ def build_markdown_perf(rows):
     pr = perf_rows(rows)
     if not names or not pr:
         return ""
-    header = ["Test", "Suite", "Shard", "cycles"] + list(names)
+    header = ["Test", "Suite", "Shard", "TB", "cycles"] + list(names)
     L = ["", "## Performance counters", ""]
     L += md_table(
         header,
@@ -415,6 +455,7 @@ def build_markdown_perf(rows):
                 f"`{r['test']}`",
                 r["suite"],
                 r["shard"],
+                r["tb"],
                 r["cycles"] or "-",
             ]
             + [
@@ -425,7 +466,9 @@ def build_markdown_perf(rows):
                 )
                 for k in names
             ]
-            for r in sorted(pr, key=lambda r: (r["suite"], r["test"]))
+            for r in sorted(
+                pr, key=lambda r: (r["suite"], r["test"], r["tb"])
+            )
         ],
     )
     L += [""]
@@ -456,7 +499,8 @@ def main():
     ap.add_argument(
         "--github-annotations",
         action="store_true",
-        help="emit ::error:: workflow commands for each non-PASS test",
+        help="emit ::error:: workflow commands for each failing test "
+        "(PASS and XFAIL-NOTRUN rows are not annotated)",
     )
     ap.add_argument(
         "--warn-suites",
@@ -581,6 +625,7 @@ def main():
         f"PASS: {total['PASS']}  FAIL: {total['FAIL']}  "
         f"TIMEOUT: {total['TIMEOUT']}+{total['TIMEOUT-ERR']}  "
         f"ERROR: {total['ERROR']}  MISSING: {total['MISSING']}  "
+        f"XFAIL-NOTRUN: {total['XFAIL-NOTRUN']}  "
         f"(total={total['TOTAL']})"
     )
 
@@ -593,12 +638,14 @@ def main():
 
         def _is_warn(row):
             return any(
-                row["suite"].startswith(p) or fnmatch(row["suite"], p)
+                row["suite"].startswith(p) or fnmatch.fnmatch(row["suite"], p)
                 for p in warn_suites
             )
 
+        # Annotate the 'bad' set only: xfail(NOTRUN) rows are NEUTRAL (Q15) --
+        # neither error-annotated nor counted as pass.
         bad = sorted(
-            (r for r in rows if r["status"] != "PASS"),
+            (r for r in rows if r["status"] not in NEUTRAL_STATUSES),
             key=lambda r: (r["suite"], r["test"]),
         )
         for r in bad[: args.max_annotations]:
