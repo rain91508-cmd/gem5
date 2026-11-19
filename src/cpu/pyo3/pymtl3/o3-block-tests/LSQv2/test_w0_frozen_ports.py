@@ -207,8 +207,8 @@ EXPECTED_ROWS = [
         "dir": "in",
         "transport": "CalleeIfcCL",
         "sig": [
-            "LoadDCacheResp(idx, is_frag1, data, fault, cflow_hint)",
-            "StoreDCacheResp(idx, is_frag1, fault)",
+            "LoadDCacheResp(idx, is_frag1, data, fault, cflow_hint, exok)",
+            "StoreDCacheResp(idx, is_frag1, fault, exok)",
             "VAProbeResp(tag, hit, data)",
         ],
     },
@@ -244,7 +244,7 @@ EXPECTED_ROWS = [
         "transport": "CallerIfcCL",
         "sig": [
             "LoadToDCacheReq(paddr, size, data, bank_map, idx, is_frag1, "
-            "memory_type, cflow_hint)",
+            "memory_type, cflow_hint, excl)",
         ],
     },
     {
@@ -253,7 +253,7 @@ EXPECTED_ROWS = [
         "transport": "CallerIfcCL",
         "sig": [
             "StoreToDCacheReq(phys_addr, size, data, bank_map, cbo_type, "
-            "idx, is_frag1, memory_type)",
+            "idx, is_frag1, memory_type, excl)",
         ],
     },
     {
