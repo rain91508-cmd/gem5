@@ -100,6 +100,9 @@ from pymtl3 import (
 )
 
 from .csr_file_cl import (
+    FP_FCSR,
+    FP_FFLAGS,
+    FP_FRM,
     legalize_mstatus_storage,
     MISCREG_PRV_KEY,
     TRIGGER_TYPE_MCONTROL,
@@ -130,7 +133,7 @@ class Cluster(Enum):
 
 
 def _trigger_match_fault(inst, eff_addr, uop_type):
-    """Return mcause for a matched MCONTROL trigger, else 0.
+    """Return (mcause, tval) for a matched MCONTROL trigger, else (0, 0).
 
     plan-set Problem 1 (GRILL DECISION 1): full MCONTROL hardware
     breakpoints. Called at FUPool execute time with the trigger snapshot
@@ -148,11 +151,14 @@ def _trigger_match_fault(inst, eff_addr, uop_type):
         load/store triggers match the LSU effective address (eff_addr),
         gated by the mem uop type (LDA/AMO → load; STA/SC → store).
 
-    Returns RiscvISA.FAULT_TYPE_BREAKPOINT (3) on match, else 0.
+    Returns (RiscvISA.FAULT_TYPE_BREAKPOINT, tval) on match — tval is the
+    F1 tval class-table breakpoint value: fault PC for an execute trigger,
+    EA for a load/store trigger (Spike take_trigger_action's
+    breakpoint_tval) — else (0, 0).
     """
     snapshot = getattr(inst, "trigger_snapshot", None)
     if not snapshot:
-        return 0
+        return 0, 0
     priv = getattr(inst, "priv_mode", RiscvISA.PRV_M)
     pc = getattr(inst, "pc", 0)
     op = None
@@ -181,12 +187,29 @@ def _trigger_match_fault(inst, eff_addr, uop_type):
         load = tdata1 & 1
         tdata2 = slot.get("tdata2", 0)
         if execute and pc == tdata2:
-            return RiscvISA.FAULT_TYPE_BREAKPOINT
+            return RiscvISA.FAULT_TYPE_BREAKPOINT, pc
         if op == "load" and load and eff_addr == tdata2:
-            return RiscvISA.FAULT_TYPE_BREAKPOINT
+            return RiscvISA.FAULT_TYPE_BREAKPOINT, eff_addr
         if op == "store" and store and eff_addr == tdata2:
-            return RiscvISA.FAULT_TYPE_BREAKPOINT
-    return 0
+            return RiscvISA.FAULT_TYPE_BREAKPOINT, eff_addr
+    return 0, 0
+
+
+def _tval_insn_encoding(inst):
+    """F1 tval class table: the illegal-instruction tval — the zero-extended
+    instruction encoding (Spike `insn.bits()`).
+
+    The carried word (ri_inst_static_opcode / machInst) is the 32-bit
+    fetch-window read at the instruction's first byte
+    (per_thread_fetch_cl._extract_inst), so a 16-bit RVC instruction must be
+    masked to its low half — the same normalization the cosim readout
+    applies to .encoding (cosim_cl_readout.mask_encoding). The length rule
+    (low 2 bits != 0b11 ⇒ 2 bytes) is the fetch's own
+    (per_thread_fetch_cl.py: `inst_size = 2 if (hw & 0x3) != 0x3 else 4`)
+    and Spike's.
+    """
+    _w = int(getattr(inst, "machInst", 0)) & 0xFFFFFFFF
+    return _w & (0xFFFF if (_w & 0x3) != 0x3 else 0xFFFFFFFF)
 
 
 def _fsgnj_spec_check(inst_name, fs1_bits, fs2_bits, actual_fd):
@@ -716,6 +739,16 @@ class FUPoolCL(Component):
                 bundle.branch_mispredict = False
                 bundle.actual_target = 0
                 bundle.branch_taken = False
+                # F1 (grill Q2): clear stale fault_info alongside the branch
+                # metadata — pending_compute bundles are REUSED via swap, so
+                # a tval stamped by a previous occupant must never leak into
+                # this use (the stamp below is per-detection).
+                if bundle.fault_info is not None:
+                    bundle.fault_info.fault_valid = False
+                    bundle.fault_info.fault_code = 0
+                    bundle.fault_info.fault_addr = 0
+                    bundle.fault_info.fault_addr2 = 0
+                    bundle.fault_info.fault_inst = 0
 
                 if req.squashed:
                     # Squashed bypass: skip compute, set squashed=True
@@ -841,8 +874,27 @@ class FUPoolCL(Component):
                     # fault_detect -> WB wb_fault -> ROB FaultInfo(2) ->
                     # Commit mtvec mcause=2) handles the trap. Apply only when
                     # compute returned a result carrying fault fields.
+                    # F3 (plan-set 2026-11-18 P4, grill Q4): the check ALSO
+                    # covers fcsr/fflags/frm CSR accesses (0x001/0x002/
+                    # 0x003) with FS=Off — Spike verify_permissions/
+                    # require_fp parity, reads AND writes.  ReadOperandBaseCL
+                    # stamps the same inst.mstatus_fs for CSR-category ops
+                    # (read_operand_base_cl CSR block), so the stamp is
+                    # reused unchanged.  fsw/fsd keep their existing
+                    # IsFloating behavior.
+                    _fs_cat = getattr(req.inst, "category", None)
+                    _fp_csr_access = (
+                        _fs_cat == "CSR"
+                        or (_fs_cat and _fs_cat.startswith("CSR_"))
+                    ) and (
+                        getattr(req.inst, "csr_num", 0)
+                        or getattr(result, "csr_num", 0)
+                    ) in (FP_FFLAGS, FP_FRM, FP_FCSR)
                     if (
-                        getattr(req.inst, "IsFloating", False)
+                        (
+                            getattr(req.inst, "IsFloating", False)
+                            or _fp_csr_access
+                        )
                         and hasattr(result, "fault_detect")
                         and hasattr(result, "fault_type")
                         and getattr(req.inst, "mstatus_fs", 0) == FPUStatus.OFF
@@ -1447,6 +1499,48 @@ class FUPoolCL(Component):
                     bundle.lq_idx = req.lq_idx
                     bundle.sq_idx = req.sq_idx
 
+                # F1 (grill Q2, 2026-11-18) — tval class table ("detector
+                # stamps, Commit writes verbatim"): every execute-time fault
+                # producer's verdict is final at this choke point (post
+                # compute conversions / post-compute legality refinements /
+                # extraction / ma_fetch; the MCONTROL site below overrides
+                # on match), so stamp the ARCHITECTURAL tval per its class
+                # into bundle.fault_info.fault_addr — the FaultInfo
+                # tval-per-class contract. Spike gold semantics (take_trap /
+                # the trap classes' tval, verified against the vendored
+                # fork):
+                #   illegal (2)     -> zero-extended insn encoding
+                #   breakpoint (3)  -> fault PC (EBREAK; the trigger site
+                #                      below stamps PC/EA per matched class)
+                #   misaligned fetch (0/0x100 sentinel) -> misaligned target
+                #   misaligned ld/st (4/6) -> EA
+                #   access/page (1/5/7/12/13/15) -> faulting VA
+                #   ECALL (8/9/11) + interrupts -> 0
+                # Guest faults (0x14-0x17) never reach here — they ride the
+                # LSQ/MMU FaultInfo descriptor (GVA in fault_addr).
+                # fault_type == 0 (return-from-trap) is NOT stamped: the
+                # fault_addr overloading carries the mepc/sepc return target
+                # (WriteBack fallback, kept in place). WriteBack forwards
+                # the stamped tval verbatim to the ROB shared fault slot →
+                # Commit head; Commit writes mtval/stval unconditionally.
+                if (
+                    bundle.fault_detect
+                    and bundle.fault_type != 0
+                    and bundle.fault_info is not None
+                ):
+                    _ft = bundle.fault_type
+                    if _ft == RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION:
+                        _ftval = _tval_insn_encoding(req.inst)
+                    elif _ft == RiscvISA.FAULT_TYPE_BREAKPOINT:
+                        _ftval = getattr(req.inst, "pc", 0)
+                    elif _ft == RiscvISA.FAULT_TYPE_MISALIGNED_FETCH:
+                        _ftval = bundle.actual_target
+                    elif _ft in (1, 4, 5, 6, 7, 12, 13, 15):
+                        _ftval = bundle.eff_addr
+                    else:
+                        _ftval = 0
+                    bundle.fault_info.fault_addr = _ftval & 0xFFFFFFFFFFFFFFFF
+
                 # plan-set Problem 1 (GRILL DECISION 1): MCONTROL trigger
                 # match at execute time. Fires for ANY instruction (both
                 # the normal compute path and the no-compute path above) —
@@ -1456,12 +1550,20 @@ class FUPoolCL(Component):
                 # a faulting branch must NOT also resolve/mispredict: clear
                 # the branch metadata so WriteBack cannot redirect fetch to
                 # the (wrong) branch target — the trap is taken instead.
-                _trig_fault = _trigger_match_fault(
+                _trig_fault, _trig_tval = _trigger_match_fault(
                     req.inst, bundle.eff_addr, bundle.uop_type
                 )
                 if _trig_fault:
                     bundle.fault_detect = True
                     bundle.fault_type = _trig_fault
+                    # F1 (grill Q2): breakpoint class tval — fault PC for an
+                    # execute trigger, EA for a load/store trigger (Spike
+                    # take_trigger_action's breakpoint_tval). Overrides the
+                    # class-table stamp above.
+                    if bundle.fault_info is not None:
+                        bundle.fault_info.fault_addr = (
+                            _trig_tval & 0xFFFFFFFFFFFFFFFF
+                        )
                     bundle.branch_mispredict = False
                     bundle.branch_taken = False
                     bundle.actual_target = 0
@@ -2347,40 +2449,94 @@ class FUPoolCL(Component):
                             # ADR 0033 §9: STA fired fu_real_complete at issue
                             # ADR 0033 §10: STA has no dest reg → no sb_setReg
                     elif bundle.uop_type == MemUopType.AMO:
-                        # rv64ua (D1): AMO combined uop — ONE eff_addr fires
-                        # BOTH the LQ (old-value read) and the SQ (write) via
-                        # ADR 0030. LDA-lifecycle: fu_real_complete + sb_setReg
-                        # are LSQ-owned (fired at LQ completion).
-                        s.fu_complete_lsq_load(
-                            bundle.lq_idx,
-                            bundle.eff_addr,
-                            bundle.tid,
-                            bundle.squashed,
-                            False,
-                            bundle.wbinfo.cluster_id,
-                            bundle.wbinfo.iq_local_id,
-                        )
-                        s.fu_complete_lsq_store(
-                            bundle.sq_idx,
-                            bundle.eff_addr,
-                            bundle.tid,
-                            bundle.squashed,
-                            bundle.wbinfo.cluster_id,
-                            bundle.wbinfo.iq_local_id,
-                        )
+                        if bundle.fault_detect:
+                            # F4 C-9 (plan-set 2026-11-18 grill Q1=B): a
+                            # faulted AMO (misaligned C-9 raise / trigger /
+                            # FS-…) follows the LDA/STA faulted rows — fault
+                            # routing ONLY, NO fu_complete_lsq_*: the
+                            # misaligned AMO must NOT reach the memory system
+                            # (no partial effect, no RMW, no SQ write; ADR
+                            # 0043 §10 C-9, Q1=B). fu_complete carries
+                            # fault_detect/fault_type → WB wb_fault → ROB
+                            # FaultInfo → Commit trap (mtval=EA via F1's tval
+                            # class table). The dispatch-allocated LQ/SQ pair
+                            # is reclaimed by the normal commit_loads/
+                            # commit_stores pops (the trigger-match
+                            # faulted-load path proves this works today).
+                            # AMO has an LDA lifecycle (fu_real_complete +
+                            # sb_setReg are LSQ-owned for normal AMOs), so
+                            # replicate them here like the LDA faulted row.
+                            s.fu_complete(bundle)
+                            if not bundle.squashed:
+                                s.fu_real_complete(
+                                    bundle.wbinfo.cluster_id,
+                                    bundle.wbinfo.iq_local_id,
+                                )
+                                for d in range(s.cfg_max_dest_regs):
+                                    if d >= bundle.dest_count:
+                                        break
+                                    s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
+                        else:
+                            # rv64ua (D1): AMO combined uop — ONE eff_addr
+                            # fires BOTH the LQ (old-value read) and the SQ
+                            # (write) via ADR 0030. LDA-lifecycle:
+                            # fu_real_complete + sb_setReg are LSQ-owned
+                            # (fired at LQ completion).
+                            s.fu_complete_lsq_load(
+                                bundle.lq_idx,
+                                bundle.eff_addr,
+                                bundle.tid,
+                                bundle.squashed,
+                                False,
+                                bundle.wbinfo.cluster_id,
+                                bundle.wbinfo.iq_local_id,
+                            )
+                            s.fu_complete_lsq_store(
+                                bundle.sq_idx,
+                                bundle.eff_addr,
+                                bundle.tid,
+                                bundle.squashed,
+                                bundle.wbinfo.cluster_id,
+                                bundle.wbinfo.iq_local_id,
+                            )
                     elif bundle.uop_type == MemUopType.SC:
-                        # rv64ua: SC persistent uop — fires the store address
-                        # (like STA) but is NOT deallocated at issue (LDA
-                        # lifecycle); the LSQ fires fu_real_complete + sb_setReg
-                        # at the SC result writeback (SC write dependency).
-                        s.fu_complete_lsq_store(
-                            bundle.sq_idx,
-                            bundle.eff_addr,
-                            bundle.tid,
-                            bundle.squashed,
-                            bundle.wbinfo.cluster_id,
-                            bundle.wbinfo.iq_local_id,
-                        )
+                        if bundle.fault_detect:
+                            # F4 C-9 (plan-set 2026-11-18 grill Q1=B): a
+                            # faulted SC follows the LDA/STA faulted rows —
+                            # fault routing ONLY, NO fu_complete_lsq_store
+                            # (the misaligned SC must NOT reach the memory
+                            # system — no reservation check, no partial
+                            # effect; ADR 0043 §10 C-9). SC is NOT
+                            # deallocated at issue (LDA lifecycle; the LSQ
+                            # normally fires fu_real_complete + sb_setReg at
+                            # the SC result writeback — SC write dependency),
+                            # so replicate them here like the LDA faulted
+                            # row. The dispatch-allocated SQ entry is
+                            # reclaimed by the normal commit_stores pop.
+                            s.fu_complete(bundle)
+                            if not bundle.squashed:
+                                s.fu_real_complete(
+                                    bundle.wbinfo.cluster_id,
+                                    bundle.wbinfo.iq_local_id,
+                                )
+                                for d in range(s.cfg_max_dest_regs):
+                                    if d >= bundle.dest_count:
+                                        break
+                                    s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
+                        else:
+                            # rv64ua: SC persistent uop — fires the store
+                            # address (like STA) but is NOT deallocated at
+                            # issue (LDA lifecycle); the LSQ fires
+                            # fu_real_complete + sb_setReg at the SC result
+                            # writeback (SC write dependency).
+                            s.fu_complete_lsq_store(
+                                bundle.sq_idx,
+                                bundle.eff_addr,
+                                bundle.tid,
+                                bundle.squashed,
+                                bundle.wbinfo.cluster_id,
+                                bundle.wbinfo.iq_local_id,
+                            )
                     else:
                         # Non-LDA/STA mem uops (e.g. Zcmp push/pop with
                         # sp update, or STD): fire normal fu_complete for

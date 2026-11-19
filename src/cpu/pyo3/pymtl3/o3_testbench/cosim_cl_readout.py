@@ -860,6 +860,30 @@ class CosimClReadout:
 
         self._wrap_method(commit.trap_write, trap_spy)
 
+        # ---- FS-Dirty side-port spy (F3, plan-set 2026-11-18 P4) -------
+        # commit.fp_dirty(tid) fires in the SAME tick an FP-state-writing
+        # instruction retires (Commit batch walk), so the event lands in
+        # that instruction's own retire-record window.  The CSRFile pending
+        # slot carries the resolved (tid, 0x300, value) tuple computed at
+        # request time — _record_csr maps it to the resolved num/value the
+        # same way the wb_write spy reads _pending_write's 3-tuple.
+        orig_fpdirty = commit.fp_dirty.method
+
+        def fp_dirty_spy(tid=0):
+            r = orig_fpdirty(tid)
+            _slot = csr_file._pending_fp_dirty[tid]
+            _val = _slot[2] if isinstance(_slot, tuple) else 0
+            self._record_csr(
+                "fp_dirty",
+                tid,
+                0x300,
+                _val,
+                pending=_slot,
+            )
+            return r
+
+        self._wrap_method(commit.fp_dirty, fp_dirty_spy)
+
     def detach(self):
         for obj, orig in reversed(self._restore):
             obj.method = orig

@@ -565,6 +565,55 @@ class TestROBUpdate:
         assert update.wb_rob_update_fault[0].fault_code == 3
 
 
+class TestFaultTvalF1:
+    """F1 (grill Q2, 2026-11-18): the WB fallback forwards the producer-
+    stamped tval VERBATIM — the 2026-08-24 "keep fault_addr=0 so the tests'
+    mtvec handlers skip the mtval comparison" accommodation is overturned.
+    The fault_type==0 return-target overloading of fault_addr stays."""
+
+    def test_fupool_fault_forwards_stamped_tval(self):
+        """fault_type>0: fault_info.fault_addr (the execute-time producer's
+        class-tval stamp) reaches the ROB fault slot unchanged."""
+        dut = make_write_back()
+        calls = []
+        dut.wb_rob_update.method = lambda *args: calls.append(args)
+
+        bundle = FUCompleteBundle(
+            valid=True, seqnum=42, tid=0, dest_count=0,
+            fault_detect=True, fault_type=2,
+        )
+        # FUPool producer stamp: illegal-instruction class tval = encoding
+        # (fault_valid stays False — the FU-sourced carrier convention).
+        bundle.fault_info.fault_addr = 0x74445073
+        dut.fu_complete(bundle)
+        dut.sim_tick()
+
+        assert len(calls) == 1
+        update = calls[0][0]
+        assert update.wb_rob_update_fault[0].fault_code == 2
+        assert update.wb_rob_update_fault[0].fault_addr == 0x74445073
+
+    def test_return_target_overloading_stays(self):
+        """fault_type==0 (return-from-trap): fault_addr keeps carrying the
+        mepc/sepc return target (Commit redirects to it)."""
+        dut = make_write_back()
+        calls = []
+        dut.wb_rob_update.method = lambda *args: calls.append(args)
+
+        bundle = FUCompleteBundle(
+            valid=True, seqnum=42, tid=0, dest_count=0,
+            fault_detect=True, fault_type=0,
+        )
+        bundle.actual_target = 0x80002000
+        dut.fu_complete(bundle)
+        dut.sim_tick()
+
+        assert len(calls) == 1
+        update = calls[0][0]
+        assert update.wb_rob_update_fault[0].fault_code == 0
+        assert update.wb_rob_update_fault[0].fault_addr == 0x80002000
+
+
 class TestPendingWBQueue:
     """Pending WB queue (ADR 0014): drain at WritebackWidth per cycle.
 
@@ -1340,6 +1389,181 @@ class TestIndividualParams:
 
         assert arg_counts == [1], (
             f"wb_rob_update should pass 1 WBToROBUpdate object, got {arg_counts}"
+        )
+
+
+class TestFaultSuppressesStateWrites:
+    """F2 (grill ruling Q3, 2026-11-18): trap-at-commit no-commit.
+
+    A faulting completion — EITHER fault carrier (inst.fault != NoFault,
+    i.e. the LSQ/pre-exec FaultInfo carrier, OR fault_detect from FU
+    compute) — must produce ZERO state-writing Phase-C outputs: no
+    wb_csr_write (incl. fcsr-family variants), no rf_write, no
+    fflags_write. The bookkeeping outputs RETAIN unchanged:
+    wb_rob_update (completed + fault → ROB shared fault slot) and
+    wb_fault → Commit. The gate fires ONLY on faulting completions —
+    the non-faulting wb_csr_write / rf_write path must stay live.
+    """
+
+    def test_fault_detect_csr_completion_no_csr_no_rf_write(self):
+        """fault_detect=1 + csr_write_valid=1 → NO wb_csr_write, NO rf_write.
+
+        The prologue-style trapping `csrwi mnstatus,8` (csr=0x744): the
+        FU-compute fault verdict rides fault_detect on the SAME completion
+        bundle as the CSR write — the write must be suppressed.
+        """
+        dut = make_write_back()
+        rf_calls = capture_rf_write(dut)
+        csr_calls = []
+        dut.wb_csr_write.method = lambda *args: csr_calls.append(args)
+
+        w = WBInfo(dest_phys_reg=[7, 0], csr_num=0x744, csr_write_valid=True,
+                   new_csr_val=8)
+        b = FUCompleteBundle(
+            valid=True, seqnum=42, tid=0, dest_count=1,
+            fault_detect=True, fault_type=2, wbinfo=w,
+        )
+        b.result_data[0] = FUDestResult(valid=True, data=0xBEEF)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert csr_calls == [], (
+            "F2: faulting completion must NOT fire wb_csr_write; "
+            f"got {csr_calls}"
+        )
+        assert rf_calls == [], (
+            "F2: faulting completion must NOT fire rf_write; "
+            f"got {rf_calls}"
+        )
+
+    def test_fault_detect_csr_completion_keeps_rob_update_and_wb_fault(self):
+        """fault_detect=1 + csr_write_valid=1 → STILL wb_rob_update + wb_fault.
+
+        The gate suppresses ONLY the state-writing outputs; the ROB
+        shared fault slot (completed + fault) and the wb_fault forwarding
+        to Commit must RETAIN so the trap still happens at the head.
+        """
+        dut = make_write_back()
+        fault_calls = []
+        rob_calls = []
+        dut.wb_fault.method = lambda *args: fault_calls.append(args)
+        dut.wb_rob_update.method = lambda *args: rob_calls.append(args)
+
+        w = WBInfo(dest_phys_reg=[7, 0], csr_num=0x744, csr_write_valid=True,
+                   new_csr_val=8)
+        b = FUCompleteBundle(
+            valid=True, seqnum=42, tid=0, dest_count=1,
+            fault_detect=True, fault_type=2, wbinfo=w,
+        )
+        b.result_data[0] = FUDestResult(valid=True, data=0xBEEF)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert fault_calls == [(42, 0, 2)], (
+            "F2: wb_fault forwarding must RETAIN on faulting completions; "
+            f"got {fault_calls}"
+        )
+        assert len(rob_calls) == 1, (
+            "F2: wb_rob_update must RETAIN on faulting completions; "
+            f"got {rob_calls}"
+        )
+        update = rob_calls[0][0]
+        assert update.wb_rob_update_valid[0] is True
+        assert update.wb_rob_update_set_completed[0] is True
+        assert update.wb_rob_update_fault[0].fault_valid is True
+        assert update.wb_rob_update_fault[0].fault_code == 2
+
+    def test_fault_detect_fcsr_family_no_fflags_write(self):
+        """fcsr-family variant: faulting op must NOT fire fflags_write.
+
+        D9: fcsr-family CSR ops (csr_num ∈ {0x001,0x002,0x003}) write
+        state through the fflags_write port (physical fflags SRAM in
+        CSRFileCL), not wb_csr_write — the gate must cover that variant.
+        """
+        from o3.params import O3Params as P
+
+        dut = make_write_back()
+        csr_calls = []
+        ff_calls = []
+        dut.wb_csr_write.method = lambda *args: csr_calls.append(args)
+        for p in dut.fflags_write:
+            p.method = lambda phys_reg, data: ff_calls.append((phys_reg, data))
+
+        w = WBInfo(dest_phys_reg=[P.FlatIndexBase_FFlags, 0], csr_num=0x001,
+                   csr_write_valid=True, new_csr_val=0x05)
+        b = FUCompleteBundle(
+            valid=True, seqnum=7, tid=0, dest_count=1,
+            fault_detect=True, fault_type=2, wbinfo=w,
+        )
+        b.result_data[0] = FUDestResult(valid=True, data=0x05)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert ff_calls == [], (
+            "F2: faulting fcsr-family completion must NOT fire fflags_write; "
+            f"got {ff_calls}"
+        )
+        assert csr_calls == [], (
+            "F2: faulting fcsr-family completion must NOT fire wb_csr_write; "
+            f"got {csr_calls}"
+        )
+
+    def test_non_faulting_csr_completion_still_writes(self):
+        """The gate fires ONLY on faulting completions.
+
+        Non-faulting csr_write_valid completion → wb_csr_write + rf_write
+        fire as before (the existing wb_csr_write contract).
+        """
+        dut = make_write_back()
+        rf_calls = capture_rf_write(dut)
+        csr_calls = []
+        dut.wb_csr_write.method = lambda *args: csr_calls.append(args)
+
+        w = WBInfo(dest_phys_reg=[7, 0], csr_num=0x305, csr_write_valid=True,
+                   new_csr_val=0xCAFE)
+        b = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
+        b.result_data[0] = FUDestResult(valid=True, data=0xBEEF)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert csr_calls == [(0, 0x305, 0xCAFE)], (
+            f"Non-faulting completion must still fire wb_csr_write; got {csr_calls}"
+        )
+        assert len(rf_calls) == 1, (
+            f"Non-faulting completion must still fire rf_write; got {rf_calls}"
+        )
+
+    def test_lsq_fault_carrier_suppresses_state_writes(self):
+        """Second carrier (inst.fault != NoFault → fault_info) also gates.
+
+        A completion carrying only the LSQ/pre-exec FaultInfo fault (no
+        fault_detect) must equally suppress the state-writing outputs —
+        'any fault is a fault'.
+        """
+        from o3.interfaces.types import FaultInfo
+
+        dut = make_write_back()
+        rf_calls = capture_rf_write(dut)
+        csr_calls = []
+        dut.wb_csr_write.method = lambda *args: csr_calls.append(args)
+
+        w = WBInfo(dest_phys_reg=[7, 0], csr_num=0x305, csr_write_valid=True,
+                   new_csr_val=0xCAFE)
+        b = FUCompleteBundle(
+            valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w,
+            fault_info=FaultInfo(fault_valid=True, fault_code=13),
+        )
+        b.result_data[0] = FUDestResult(valid=True, data=0xBEEF)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert csr_calls == [], (
+            "F2: fault_info-carrier fault must NOT fire wb_csr_write; "
+            f"got {csr_calls}"
+        )
+        assert rf_calls == [], (
+            "F2: fault_info-carrier fault must NOT fire rf_write; "
+            f"got {rf_calls}"
         )
 
 

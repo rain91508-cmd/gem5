@@ -377,3 +377,62 @@ class TestTriggerCSRs:
         snap = dut.read_triggers(tid=0)
         for slot in snap:
             assert slot["tdata1"] == (0xF << 60)
+
+
+class TestFpDirtySideEffect:
+    """F3 (plan-set 2026-11-18 P4, grill Q4): mstatus.FS→Dirty application.
+
+    fp_dirty(tid) buffers a request in the per-thread pending slot (which
+    carries the resolved (tid, 0x300, value) tuple for the cosim port spy);
+    up_csr_write applies legalize_mstatus_storage(cur, cur | 0x6000) at the
+    next edge — FS→DIRTY(3), SD derive-at-write — to RAW storage, preserving
+    the other WARL fields and bumping the translation-CSR generation.
+    """
+
+    def test_fp_dirty_sets_fs_dirty_and_sd_raw_storage(self):
+        dut = make_csr_file()
+        dut.fp_dirty(tid=0)
+        dut.sim_tick()
+        raw = dut._state_csr[0][0x300]
+        assert (raw >> 13) & 0x3 == 3  # FS = Dirty
+        assert (raw >> 63) & 1 == 1  # SD derived at write (raw storage!)
+        # Exact Spike-parity value: UXL=2/SXL=2 + FS=Dirty + SD.
+        assert raw == 0x8000000A00006000
+
+    def test_fp_dirty_preserves_other_fields(self):
+        dut = make_csr_file()
+        # UXL=2/SXL=2, MPP=M(3), MPIE=1, MIE=1, FS=INITIAL(1).
+        seed = 0xA00000000 | (3 << 11) | (1 << 7) | (1 << 3) | (1 << 13)
+        dut._state_csr[0][0x300] = seed
+        dut.fp_dirty(tid=0)
+        dut.sim_tick()
+        raw = dut._state_csr[0][0x300]
+        # Only FS (14:13) and SD (63) move; every other field is preserved.
+        assert raw == seed | 0x6000 | (1 << 63)
+
+    def test_fp_dirty_bumps_tcsr_gen(self):
+        dut = make_csr_file()
+        gen0 = dut._state_tcsr_gen[0]
+        dut.fp_dirty(tid=0)
+        dut.sim_tick()
+        assert dut._state_tcsr_gen[0] == gen0 + 1
+
+    def test_fp_dirty_idempotent(self):
+        dut = make_csr_file()
+        dut.fp_dirty(tid=0)
+        dut.sim_tick()
+        raw1 = dut._state_csr[0][0x300]
+        dut.fp_dirty(tid=0)
+        dut.sim_tick()
+        raw2 = dut._state_csr[0][0x300]
+        assert raw2 == raw1  # already Dirty — the RMW is idempotent
+
+    def test_fp_dirty_pending_slot_carries_resolved_value(self):
+        # Observer contract (cosim_cl_readout fp_dirty spy): the per-thread
+        # pending slot is a (tid, 0x300, resolved_value) 3-tuple computed at
+        # request time — exactly the value up_csr_write will apply.
+        dut = make_csr_file()
+        dut.fp_dirty(tid=0)
+        assert dut._pending_fp_dirty[0] == (0, 0x300, 0x8000000A00006000)
+        dut.sim_tick()
+        assert dut._pending_fp_dirty[0] is None  # consumed at the edge

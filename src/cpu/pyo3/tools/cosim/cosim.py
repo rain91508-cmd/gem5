@@ -354,7 +354,9 @@ MAPPING_TEXT = "\n".join(
 class CosimConfig:
     elf: str
     name: str = ""
-    isa: str = "rv64gc"  # D20: v1 is Spike-supported ISA only (no Ziccid)
+    isa: str = "rv64gc_zicclsm"  # D20 (2026-11-18 amendment, F4 Q1=B): gold is
+    # Spike rv64gc_zicclsm — Zicclsm executes misaligned scalar ld/st (the CL
+    # ADR-0005/0043 execute profile) while misaligned AMO/SC/LR still trap.
     start_pc: int = 0x80000000
     priv: str = ""  # "" => Spike's DEFAULT_PRIV ("MSU")
     exit_addr: int = 0x80001000

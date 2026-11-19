@@ -578,6 +578,9 @@ class SQStoreCL(Component):
         # up_process_insert.
         s.pending_pair_kill_count = 0
         s.pending_pair_kill_idx = [0] * s.cfg_sq_size
+        # P5 trap-carrier release: per-entry credit/kind marker for kills
+        # arriving via trap_release (rides pending_squash_entries).
+        s.pending_trap_credit_flag = [False] * s.cfg_sq_size
         # P1 class I: execute-store ADDR/DATA fields.  Multi-slot (up to
         # cfg_store_ports stores issue per cycle) so concurrent slots don't
         # collide.  Applied in up_process_insert.
@@ -1484,6 +1487,31 @@ class SQStoreCL(Component):
 
         s.pair_kill = CalleeIfcCL(
             method=_pair_kill_method(),
+            rdy=lambda: True,
+        )
+
+        # P5 trap-carrier LSQ release (2026-11-19 grill ruling, option A;
+        # plan-set 2026-11-18 P5): trap_release CalleeIfcCL — the
+        # fault-retire arm's boundary carrier (whose entry the trap squash
+        # deliberately excludes: the boundary is head-1 and the carrier
+        # RETIRES) is released through the squash-kill machinery extended to
+        # the carrier: the kill rides the existing pending_squash_entries
+        # path with FULL storesToWB credit and the §3.12 pair-kill
+        # resolution, regardless of canWB/sc_released/is_squashed.  No
+        # memory effect (the kill's sticky is_squashed + invalidation
+        # guarantee it).  Without this a store-class trap carrier (e.g. the
+        # C-9 misaligned SC) orphans its SQ entry, wedges the writeback
+        # engine and latches iew_has_stores forever (P5 deadlock).
+        def _trap_release_method():
+            def method(idx):
+                if 0 <= idx < s.cfg_sq_size:
+                    s.pending_trap_credit_flag[idx] = True
+                    s.pending_squash_entries.append(idx)
+
+            return method
+
+        s.trap_release = CalleeIfcCL(
+            method=_trap_release_method(),
             rdy=lambda: True,
         )
 
@@ -3477,6 +3505,8 @@ class SQStoreCL(Component):
                 # Pair-atomicity of AMOs (2026-11-08): reset pair_kill buffer.
                 s.pending_pair_kill_count = 0
                 s.pending_pair_kill_idx = [0] * s.cfg_sq_size
+                # P5: reset trap-release credit marker array (R17).
+                s.pending_trap_credit_flag = [False] * s.cfg_sq_size
                 # P1 class H: reset force_complete pending state.
                 s.pending_force_complete = False
                 s.pending_force_complete_idx = 0
@@ -3762,6 +3792,10 @@ class SQStoreCL(Component):
                     if si >= n_squash:
                         break
                     idx = s.pending_squash_entries[si]
+                    _trap_cr = (
+                        0 <= idx < s.cfg_sq_size
+                        and s.pending_trap_credit_flag[idx]
+                    )
                     if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
                         e = s.state_sq[idx]
                         # Fix: decrement storesToWB for committed-but-unwritten
@@ -3771,7 +3805,31 @@ class SQStoreCL(Component):
                         # canWB=False, creating a circular deadlock:
                         # storesToWB>0 -> iew_has_stores -> fence.i blocked ->
                         # can't commit new store -> canWB stays False.
-                        if e.get("canWB", False) and not e.get(
+                        # P5 trap-carrier release (option A, 2026-11-19):
+                        # a trap-released carrier gets FULL storesToWB credit
+                        # regardless of canWB/sc_released/is_squashed — its
+                        # outstanding count (SC release / commit_stores) can
+                        # never be credited by the writeback engine once the
+                        # entry is gone, and leaving it latches
+                        # iew_has_stores forever (P5 deadlock).  The credit
+                        # applies iff the engine has not already processed the
+                        # entry (¬issued ∧ ¬completed); clamped at 0.
+                        if _trap_cr:
+                            if not (
+                                e.get("issued", False)
+                                or e.get("completed", False)
+                            ):
+                                s.state_storesToWB[e["tid"]] = max(
+                                    0, s.state_storesToWB[e["tid"]] - 1
+                                )
+                            # SQStoreCL §3.12 pair-kill for the carrier: the
+                            # kill IS the RMW handshake resolution (the
+                            # set_amo_data handshake is never coming), so
+                            # every is_atomic entry reaches amo_data_ready
+                            # exactly once — handshake OR pair-kill.
+                            e["amo_data_ready"] = True
+                            e["execute_resp_notified"] = True
+                        elif e.get("canWB", False) and not e.get(
                             "completed", False
                         ):
                             s.state_storesToWB[e["tid"]] -= 1
@@ -3807,6 +3865,13 @@ class SQStoreCL(Component):
                                 f"{_sqe.get('sc_released')}) — spec "
                                 "§3.11: squash clears both"
                             )
+                # P5: clear the trap-release credit markers for the
+                # processed indices (fresh markers come only from
+                # trap_release; ordinary squash kills leave them False).
+                for si in range(n_squash):
+                    _sqi2 = s.pending_squash_entries[si]
+                    if 0 <= _sqi2 < s.cfg_sq_size:
+                        s.pending_trap_credit_flag[_sqi2] = False
                 s.pending_squash_entries.clear()
 
                 # G4: Process clear_reservation (Spec §3.7, ADR 0021 C4).

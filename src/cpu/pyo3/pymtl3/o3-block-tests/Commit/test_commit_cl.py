@@ -1664,6 +1664,61 @@ class TestADR0005BugFixes:
         assert c.get_no_squash_from_tc(0) == True
         assert c.get_bc_trap_pending(0) == True
 
+    def test_head_trap_dict_writes_tval_unconditionally(self):
+        """F1 (grill Q2, 2026-11-18): _build_head_trap_dict writes
+        mtval@0x343 VERBATIM from fault_info.fault_addr and mtval2@0x34B /
+        mtinst@0x34A with 0 on non-two-stage entries — UNCONDITIONALLY on
+        every trap entry (Spike take_trap parity; the old `!= 0` /
+        `not _is_int` / fc 0x14-0x17 gates are deleted)."""
+        h, c, _, _, _, _ = make_commit(trap_latency=1)
+        h.csr_read_mock.values[0x305] = 0x80000004
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            fault=make_fault(
+                fault_valid=True, fault_code=2, fault_addr=0x74445073
+            ),
+        )
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert len(h.trap_write_mock.captured_updates) > 0
+        _ttid, _updates = h.trap_write_mock.captured_updates[-1]
+        assert _updates.get(0x342) == 2  # mcause
+        assert _updates.get(0x341) == 0x100  # mepc = faulting PC
+        assert _updates.get(0x343) == 0x74445073  # mtval verbatim
+        # tval=0 classes are WRITTEN with 0 (Spike writes them unconditionally)
+        assert 0x34B in _updates and _updates.get(0x34B) == 0  # mtval2
+        assert 0x34A in _updates and _updates.get(0x34A) == 0  # mtinst
+
+    def test_head_trap_dict_writes_zero_tval_classes(self):
+        """F1: a tval=0 class (ECALL) still WRITES mtval@0x343 with 0 —
+        the `!= 0` gate is gone (Spike writes tval unconditionally)."""
+        h, c, _, _, _, _ = make_commit(trap_latency=1)
+        h.csr_read_mock.values[0x305] = 0x80000004
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            fault=make_fault(fault_valid=True, fault_code=11, fault_addr=0),
+        )
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert len(h.trap_write_mock.captured_updates) > 0
+        _ttid, _updates = h.trap_write_mock.captured_updates[-1]
+        assert _updates.get(0x342) == 11  # mcause (ECALL from M)
+        assert 0x343 in _updates and _updates.get(0x343) == 0  # mtval = 0
+
     def test_rob_retire_ack_semantics(self):
         """Spec Section 3.2: rob_retire_req with rob_retire_count=1
         instructs the ROB to drop the head entry.  Completion is inferred
@@ -1962,4 +2017,166 @@ class TestResolveSuppressionKey:
         assert c._next_bc_resolve[0] is None, (
             "a squash naming a different/older instruction did not suppress "
             "the resolve"
+        )
+
+
+class TestFpDirtySideEffect:
+    """F3 (plan-set 2026-11-18 P4, grill Q4): mstatus.FS→Dirty side-port.
+
+    The batch walk fires commit.fp_dirty(tid) in the retire tick of every
+    instruction carrying a REG_CLASS_FLOAT(1) / REG_CLASS_FFLAGS(7) dest
+    (fpWen‖fflagsWen) and sets the one-cycle fold latch consumed by
+    _build_head_trap_dict.  Squashed and faulting instructions never fire
+    the port (F2: no side effects on non-retire paths).
+    """
+
+    @staticmethod
+    def _retire_one(h, c, head):
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+
+    def test_fp_dest_retire_fires_fp_dirty(self):
+        h, c, _, _, _, _ = make_commit()
+        head = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[make_reg_id(1, 5)],  # REG_CLASS_FLOAT
+            phys_dest_reg=[make_phys_reg(1, 3, 500)],
+            allocated_new=[True],
+        )
+        self._retire_one(h, c, head)
+        assert h.fp_dirty_mock.captured_tids == [0]
+
+    def test_fflags_dest_retire_fires_fp_dirty(self):
+        # D9: the fflags dest (REG_CLASS_FFLAGS=7, e.g. fcvt.w.s or a
+        # fcsr-family CSR op with rd=x0) writes FP state too.
+        h, c, _, _, _, _ = make_commit()
+        head = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[make_reg_id(7, 0)],  # REG_CLASS_FFLAGS
+            phys_dest_reg=[make_phys_reg(7, 0, 896)],
+            allocated_new=[True],
+        )
+        self._retire_one(h, c, head)
+        assert h.fp_dirty_mock.captured_tids == [0]
+
+    def test_int_dest_retire_no_fp_dirty(self):
+        h, c, _, _, _, _ = make_commit()
+        head = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[make_reg_id(0, 5)],  # REG_CLASS_INT
+            phys_dest_reg=[make_phys_reg(0, 10, 10)],
+            allocated_new=[True],
+        )
+        self._retire_one(h, c, head)
+        assert h.fp_dirty_mock.captured_tids == []
+
+    def test_no_dest_retire_no_fp_dirty(self):
+        h, c, _, _, _, _ = make_commit()
+        head = make_head_inst(
+            seqnum=1, pc=0x100, can_commit=True, executed=True, num_dests=0
+        )
+        self._retire_one(h, c, head)
+        assert h.fp_dirty_mock.captured_tids == []
+
+    def test_squashed_fp_op_no_fp_dirty(self):
+        # F2: a squashed FP op never architecturally writes FP state.
+        h, c, rob, _, _, _ = make_commit()
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            squashed=True,
+            num_dests=1,
+            flat_dest_reg=[make_reg_id(1, 5)],
+            phys_dest_reg=[make_phys_reg(1, 3, 500)],
+            allocated_new=[True],
+        )
+        self._retire_one(h, c, head)
+        assert h.fp_dirty_mock.captured_tids == []
+        # The silent retire still happens (Spec 3.2 step 6).
+        assert rob.captured_reqs[-1].rob_retire_req == True
+
+    def test_faulting_head_retire_no_fp_dirty(self):
+        # The fault arm retires the faulting head but must NOT set the
+        # FP-dirty trigger (only retiring batches do).
+        h, c, _, _, _, _ = make_commit(trap_latency=1)
+        h.csr_read_mock.values[0x300] = 0xA00002000  # FS=INITIAL
+        h.csr_read_mock.values[0x305] = 0x80000004
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[make_reg_id(1, 5)],
+            phys_dest_reg=[make_phys_reg(1, 3, 500)],
+            allocated_new=[True],
+            fault=make_fault(fault_valid=True, fault_code=2, fault_addr=0x44),
+        )
+        self._retire_one(h, c, head)
+        assert h.fp_dirty_mock.captured_tids == []
+        # No batch retired an FP op, so the trap dict carries NO FS fold.
+        assert len(h.trap_write_mock.captured_updates) > 0
+        _ttid, _updates = h.trap_write_mock.captured_updates[-1]
+        assert (_updates[0x300] >> 13) & 0x3 == 1  # FS still INITIAL
+
+    def test_fp_op_fault_head_same_window_folds_fs_dirty(self):
+        """Same-tick invariant (grill Q4): batch [older FP op, faulting
+        head] — HD-2 stops the walk BEFORE the faulted entry, so only the
+        FP op retires and fires fp_dirty (fold latch set).  The next tick's
+        fault arm builds the head trap dict while the CSRFile application
+        is still one edge away: the dict's 0x300 MUST fold FS=DIRTY(3),
+        or the trap_write apply would clobber the just-dirtied FS."""
+        h, c, rob, _, _, _ = make_commit(trap_latency=1)
+        h.csr_read_mock.values[0x300] = 0xA00002000  # FS=INITIAL
+        h.csr_read_mock.values[0x305] = 0x80000004
+        fp_head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[make_reg_id(1, 5)],
+            phys_dest_reg=[make_phys_reg(1, 3, 500)],
+            allocated_new=[True],
+        )
+        fault_head = make_head_inst(
+            seqnum=6,
+            pc=0x104,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            fault=make_fault(fault_valid=True, fault_code=2, fault_addr=0x44),
+        )
+        # Tick 1: the N-wide batch carries [FP op, faulting head].
+        rob.next_batch_insts = [fp_head, fault_head]
+        rob.next_batch_valid = [True, True]
+        self._retire_one(h, c, fp_head)
+        assert h.fp_dirty_mock.captured_tids == [0]
+        req = rob.captured_reqs[-1]
+        assert req.rob_retire_req == True
+        assert req.rob_retire_count == 1  # only the FP op retired (HD-2)
+        # Tick 2: the faulting head takes the fault arm.
+        rob.next_batch_insts = None
+        rob.next_batch_valid = None
+        self._retire_one(h, c, fault_head)
+        assert len(h.trap_write_mock.captured_updates) > 0
+        _ttid, _updates = h.trap_write_mock.captured_updates[-1]
+        assert (_updates[0x300] >> 13) & 0x3 == 3, (
+            "the head trap dict must fold the batch's pending FS=Dirty "
+            "before it is consumed"
         )

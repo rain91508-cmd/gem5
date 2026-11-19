@@ -48,6 +48,23 @@ class RiscvISA:
     # so this constant IS the mcause value.
     FAULT_TYPE_BREAKPOINT = 3
 
+    # F4 C-9 (plan-set 2026-11-18 grill Q1=B): access-fault mcause codes
+    # (5 = load access fault, 7 = store/AMO access fault).  Raised by the
+    # misaligned AMO/SC/LR check in the pyisa atomic compute() (ADR 0002:
+    # operand-dependent fault detection is compute()'s job).  Cause per the
+    # cosim gold Spike --isa=rv64gc_zicclsm, probe-verified 2026-11-18
+    # against the vendored fork (riscv-isa-sim/riscv/mmu.cc): with Zicclsm
+    # enabled a misaligned LR throws trap_load_access_fault (5) and a
+    # misaligned SC/AMO throws trap_store_access_fault (7) — the
+    # misaligned-exception route is disabled by Zicclsm (mmu.h
+    # is_misaligned_enabled()) but LR/SC/AMO still require alignment
+    # (load_slow_path `flags.lr` / store_slow_path `require_alignment`).
+    # Without Zicclsm the same accesses raise 4/6 instead (the ma_addr
+    # handler accepts either).  The cpu_trap handler writes fault_type
+    # into mcause, so these constants ARE the mcause values.
+    FAULT_TYPE_LOAD_ACCESS = 5
+    FAULT_TYPE_STORE_ACCESS = 7
+
     # Plan-set 2026-08-14 (SSIP delivery, Decision 3): bit-63 interrupt
     # sentinel. fault_code = (1<<63) | cause_code distinguishes interrupts
     # from exceptions in the ROB FaultInfo → Commit → TB cpu_trap routing

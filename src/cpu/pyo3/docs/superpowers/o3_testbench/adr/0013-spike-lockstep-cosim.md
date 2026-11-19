@@ -132,6 +132,15 @@ These are the crux — each is a place where "just compare" is wrong:
 - It is **not** a cycle/timing checker (D9 excludes counters), **not** an
   atomicity checker on the SC *verdict* (D19 back-annotates it), and **not** a
   full-ISA checker in v1 (D20 excludes custom `Ziccid`; vector deferred).
+- **D20 amendment (2026-11-19, grill Q1=B, plan-set
+  `2026-11-18-plan-set-ci-run-44198909122-f1-f4-cosim.md`):** the cosim gold
+  ISA string is `--isa=rv64gc_zicclsm` (was `rv64gc`). The model keeps the
+  ADR-0005/0043 split-and-EXECUTE profile for misaligned scalar ld/st, so the
+  gold must carry Zicclsm (misaligned ld/st supported) to match; under this
+  gold, misaligned LR/SC/AMO trap as **access faults (mcause 5/7, mtval=EA)**
+  — Zicclsm disables the misaligned-exception route but atomics still require
+  alignment — and the CL raises exactly those (ADR 0043 C-9, FUPool §3.5
+  C-9 row).
 - Spike config is a **standing obligation, not a one-time fix**: any divergence in
   paging / PMP / extension set between Spike and the CL presents as a mismatch and
   must be triaged as *config*, not model. D6 was chosen only after measuring that

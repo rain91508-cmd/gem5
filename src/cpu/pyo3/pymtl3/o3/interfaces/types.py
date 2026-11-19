@@ -112,12 +112,31 @@ class FaultInfo:
         fault_valid:  descriptor is valid (fault present)
         fault_code:   mcause (12 instr page fault / 13 load / 15 store in
                       single-stage; 0x14-0x17 guest faults in two-stage)
-        fault_addr:   mtval — the faulting VA / GVA (single-stage +
-                      VS-stage; F3 fix: no longer always 0)
+        fault_addr:   mtval — the architectural tval (F1 tval-per-class
+                      contract, grill Q2 2026-11-18; Spike take_trap gold):
+                        - illegal instruction (2) → zero-extended insn
+                          encoding (16-bit pattern for RVC)
+                        - breakpoint (3) → fault PC (EBREAK/execute
+                          trigger), EA (load/store trigger)
+                        - misaligned fetch (mcause 0) → misaligned target
+                        - misaligned load/store (4/6) → EA
+                        - access/page faults (1/5/7/12/13/15) → faulting
+                          VA / GVA (single-stage + VS-stage; F3 fix: no
+                          longer always 0)
+                        - ECALL (8/9/11) and interrupts → 0
+                      Every execute-time fault producer stamps its class
+                      tval at detection (fu_pool_cl.py); Commit's head-time
+                      generator writes mtval/stval VERBATIM and
+                      UNCONDITIONALLY on every trap entry.
+                      Overloading: for return-from-trap (fault_code == 0)
+                      fault_addr carries the mepc/sepc return target, not a
+                      tval (untangling out of scope).
         fault_addr2:  mtval2 — faulting-PTE-GPA>>2 on G-stage fail, 0 on
-                      VS-stage fail (two-stage; hypervisor implementer fills)
+                      VS-stage fail (two-stage; hypervisor implementer
+                      fills; written as 0 on non-two-stage trap entries too)
         fault_inst:   htinst/mtinst virtualized encoding (two-stage;
-                      hypervisor implementer fills)
+                      hypervisor implementer fills; written as 0 on
+                      non-two-stage trap entries too)
     """
 
     fault_valid: bool = False

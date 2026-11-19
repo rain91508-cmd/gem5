@@ -536,6 +536,13 @@ for i in 0 .. SquashWidth-1:
   consumed, IQ entry released at issue). This is what makes bare position range checks
   on FU/WB/IQ/LSQ in-flight copies sound **without** `sre_id` epoch binding on issue
   bundles. Any change to the free-on-complete discipline must re-run the stream gate.
+  **Rescan shape pinned (P5 amendment 2026-11-19):** "repeats until every in-range
+  zombie has drained" is implemented as a **full-window rescan** per call — beat
+  selection is folded into the full-window `free_done` scan (emit for
+  `in-range ∧ can_commit ∧ ¬reclaimed`, youngest→oldest per the §3.6.2 default
+  direction); the single-pass `free_ptr` is deleted. A single-pass sweep that advances
+  past not-yet-reclaimable entries is NOT conformant (it stalls drain until an
+  accidental ring wrap or the next squash restarts it — the P5 secondary defect).
 - **Membership predicate (implemented as `ROBCL._in_sre_union(tid, alloc_no)`):** a
   pure, constant-bound scan over `range(cfg_num_sres)` reading only
   `SRE[sid] = {state, youngest_pos, boundary_pos}` (P7/ADR 0010 — the seqnum

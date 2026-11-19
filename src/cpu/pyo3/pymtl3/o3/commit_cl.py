@@ -66,6 +66,8 @@ from .interfaces.types import (
     FaultInfo,
     PhysRegId,
     RegId,
+    REG_CLASS_FFLAGS,
+    REG_CLASS_FLOAT,
 )
 from .params import O3Params as P
 
@@ -317,6 +319,16 @@ class CommitCL(Component):
         # during ROBSquashing (deferred from trap-detection time).
         s._state_trap_retire_sent = [False] * s._cfg_max_threads
         s._next_trap_retire_sent = [False] * s._cfg_max_threads
+        # F3 (plan-set 2026-11-18 P4, grill Q4): mstatus.FS→Dirty side-port
+        # in-flight fold latch.  The batch walk fires the fp_dirty
+        # CallerIfcCL in the SAME tick an FP-state-writing instruction
+        # retires (dest reg_class REG_CLASS_FLOAT/REG_CLASS_FFLAGS) and sets
+        # this one-cycle marker; while it is set, _build_head_trap_dict folds
+        # FS=Dirty into its 0x300 entry (same-tick invariant — the CSRFile's
+        # pending FP-dirty application may not be visible to the head-time
+        # mstatus read yet, and the trap dict must never clobber it).
+        s._state_fp_dirty_req = [False] * s._cfg_max_threads
+        s._next_fp_dirty_req = [False] * s._cfg_max_threads
         # P3 (plan-set 2026-11-11 P3): mmu_fence completion handshake.
         # Tracks an in-flight mmu_fence raised by the serialize-after chain.
         # The ROBSquashing->Running release is gated on this flag clearing
@@ -601,6 +613,19 @@ class CommitCL(Component):
         # from Commit's @update_once up_commit — no same-cycle RAW, no
         # cross-cycle U<U (same SAME-CYCLE rule as cpu_trap/trap_write).
         s.trap_write = CallerIfcCL(Type=None)
+        # F3 (plan-set 2026-11-18 P4, grill Q4): fp_dirty — the mstatus.FS
+        # →Dirty architectural side-effect side-port.  Fired by the batch
+        # walk in the SAME tick an instruction with a REG_CLASS_FLOAT /
+        # REG_CLASS_FFLAGS dest retires (fpWen‖fflagsWen; NOT fsw/fsd/
+        # fmv.x.w/fclass — those carry no such dest).  The CSRFile buffers
+        # the request in its per-thread pending slot and applies the RMW
+        # legalize_mstatus_storage(cur, cur | 0x6000) at its next @update_ff
+        # (same CALLER-side pattern as trap_write — no same-cycle RAW).
+        # Same-tick retirement delivery is LOAD-BEARING for the cosim
+        # observer: a spy-visible port event must land in the retire record
+        # of the instruction that caused it (tools/cosim/cosim.py compares
+        # per-record write sets).
+        s.fp_dirty = CallerIfcCL(Type=None)
 
         # ADR 0008: 5 LSQ pass-through CallerIfcCL outputs.
         # These fire from up_commit at the appropriate commit-stage transitions
@@ -620,6 +645,15 @@ class CommitCL(Component):
         # reaches commit head (ADR 0006: replaces the prior scheduleNonSpec
         # + aliased LSQ nonSpecInstReady pattern).
         s.nonSpecInstReady = CallerIfcCL(Type=None)
+        # P5 trap-carrier LSQ release (option A, 2026-11-19 grill ruling):
+        # trap_release(tid, rob_idx) — fired at the fault-retire so the
+        # carrier's LQ/SQ entries (excluded from the trap-squash kill range,
+        # whose boundary is head-1 while the carrier RETIRES) are released
+        # through the LSQ squash-kill path with FULL storesToWB credit and no
+        # memory effect.  Otherwise a store-class trap carrier (e.g. the C-9
+        # misaligned SC) orphans its SQ entry and latches iew_has_stores
+        # forever (P5 deadlock).
+        s.trap_release = CallerIfcCL(Type=None)
         # ADR 0041: the fence_complete CallerIfcCL declaration (never fired —
         # dead TODO port) is DELETED with the fence_complete chain.
         # violation_ack(tid): fire after processing an IEW squash that was
@@ -724,6 +758,19 @@ class CommitCL(Component):
                 s._next_mmu_fence_pending[tid] = (
                     s._state_mmu_fence_pending[tid]
                 )
+                # F3: carry-forward the FS-Dirty in-flight fold latch.
+                s._next_fp_dirty_req[tid] = s._state_fp_dirty_req[tid]
+
+            # F3: age the FS-Dirty fold latch.  The side-port call already
+            # fired in the batch walk's own retire tick (same-tick delivery
+            # is what puts the spy-visible event in the right cosim retire
+            # record), so the consumer here only CLEARS the one-cycle
+            # in-flight marker.  It runs BEFORE the batch walk so a
+            # same-tick new request (set at batch end below) is never
+            # clobbered by the clear.
+            for tid in range(s._cfg_max_threads):
+                if s._state_fp_dirty_req[tid]:
+                    s._next_fp_dirty_req[tid] = False
 
             s._next_selected_thread = s._state_selected_thread
             s._next_rr_ptr = s._state_rr_ptr
@@ -2592,6 +2639,27 @@ class CommitCL(Component):
                                 rob_req.rob_retire_req = True
                                 rob_req.rob_retire_thread = selected_tid
                                 rob_req.rob_retire_count = 1
+                                # P5 trap-carrier LSQ release (option A,
+                                # 2026-11-19 grill ruling): this retire is
+                                # NOT one of the §3.2 accounting paths — no
+                                # commit_stores/commit_loads walk fires for
+                                # the carrier, and the trap squash excludes
+                                # it (boundary = head-1).  Release its LQ/SQ
+                                # entries through the LSQ squash-kill path
+                                # with FULL storesToWB credit and no memory
+                                # effect, or a store-class carrier (e.g. the
+                                # C-9 misaligned SC) orphans its SQ entry
+                                # and latches iew_has_stores forever (P5
+                                # deadlock).  (Guarded like nonSpecInstReady
+                                # so standalone Commit tests with unconnected
+                                # CallerIfcCL are unaffected.)
+                                if (
+                                    s.trap_release.rdy.method is not None
+                                    and s.trap_release.rdy()
+                                ):
+                                    s.trap_release(
+                                        selected_tid, head.robhi_rob_idx
+                                    )
                                 # Broadcast done_seqnum so the trap head's
                                 # seqnum is known as the last committed
                                 # instruction (used for squash boundary).
@@ -2643,6 +2711,11 @@ class CommitCL(Component):
                                 )
                             _batch_bb = None
                             _batch_count = 0
+                            # F3: any retiring entry with a REG_CLASS_FLOAT /
+                            # REG_CLASS_FFLAGS dest (fpWen‖fflagsWen) marks
+                            # the batch as an FP-state write (see batch-end
+                            # side-port fire below).
+                            _batch_fp_dirty = False
                             # Last RETIRED entry (the loop reassigns `head`
                             # per candidate; on a stop-condition break `head`
                             # names the UNRETired entry — the aggregate must
@@ -2784,6 +2857,28 @@ class CommitCL(Component):
                                     or head.robhi_is_atomic
                                 ):
                                     s._next_perf_stores += 1
+
+                                # F3 (plan-set 2026-11-18 P4, grill Q4):
+                                # FP-dirty trigger = fpWen‖fflagsWen — a
+                                # dest of reg_class REG_CLASS_FLOAT(1) or
+                                # REG_CLASS_FFLAGS(7) (the D9 fflags dest,
+                                # incl. fcsr-family CSR ops that carry one
+                                # even with rd=x0).  NOT fsw/fsd/fmv.x.w/
+                                # fclass: those retire with INT (or no)
+                                # dests and never write FP state.  Only
+                                # RETIRED entries count — a squashed FP op
+                                # never reaches this point (F2).
+                                for d in range(s._cfg_max_dest_regs):
+                                    if d >= head.robhi_num_dests:
+                                        break
+                                    if head.robhi_flat_dest_reg[
+                                        d
+                                    ].reg_class in (
+                                        REG_CLASS_FLOAT,
+                                        REG_CLASS_FFLAGS,
+                                    ):
+                                        _batch_fp_dirty = True
+                                        break
 
                                 _batch_count += 1
                                 _batch_tail = head
@@ -2984,6 +3079,29 @@ class CommitCL(Component):
                                         # (pos-domain pop key).
                                         head.robhi_alloc_no,
                                     )
+
+                                # F3 (plan-set 2026-11-18 P4, grill Q4):
+                                # mstatus.FS→Dirty side-port — fired HERE,
+                                # in the batch's own retire tick (the cosim
+                                # observer attributes a spy-visible port
+                                # event to the retire record built after
+                                # this tick; a deferred fire would land in
+                                # the NEXT instruction's record).  The
+                                # one-cycle _fp_dirty_req latch lets
+                                # _build_head_trap_dict fold FS=Dirty into
+                                # a same-window head-time trap dict (the
+                                # CSRFile's RMW application is still one
+                                # edge away).  Only RETIRED batches fire —
+                                # the fault/interrupt/squashed arms never
+                                # set this (F2: no side effects on
+                                # non-retire paths).
+                                if _batch_fp_dirty:
+                                    s._next_fp_dirty_req[selected_tid] = True
+                                    if (
+                                        s.fp_dirty.rdy.method is not None
+                                        and s.fp_dirty.rdy()
+                                    ):
+                                        s.fp_dirty(selected_tid)
 
                                 # ADR 0050 (D9 revision): the D9-1 architectural
                                 # copy commit write (cmt_csr_write of the retired
@@ -3525,16 +3643,23 @@ class CommitCL(Component):
 
             Mirrors the FUPool exception dict (fu_pool_cl.py:1042-1141):
               - Enter-M dict: mcause@0x342, mepc@0x341 (= fault_pc),
-                mtval@0x343 (if fault_addr), mtval2@0x34B + mtinst@0x34A
-                (fc 0x14-0x17), PRV_M, mstatus RMW (MPP=current_prv,
-                MPIE=old MIE, MIE=0).
+                mtval@0x343, mtval2@0x34B + mtinst@0x34A, PRV_M, mstatus
+                RMW (MPP=current_prv, MPIE=old MIE, MIE=0).
               - medeleg→S-mode delegation: when current_prv != M and the
                 medeleg bit for the fault code is set, REPLACE with the
                 S-mode dict — scause@0x142, sepc@0x141 (= fault_pc),
-                stval@0x143, htval@0x643 + htinst@0x64A (fc 0x14-0x17),
-                sstatus.SPP=current_prv + SPIE=SIE + SIE=0 (plan-set
-                2026-08-25 G-E), PRV_S, `_redirect`→stvec (mode-aware
-                vectored).
+                stval@0x143, htval@0x643 + htinst@0x64A, sstatus.SPP=
+                current_prv + SPIE=SIE + SIE=0 (plan-set 2026-08-25 G-E),
+                PRV_S, `_redirect`→stvec (mode-aware vectored).
+            F1 (grill Q2, 2026-11-18, Spike take_trap parity): mtval/stval
+            are written UNCONDITIONALLY from fault_info.fault_addr on every
+            trap entry (delegation branch included; interrupts carry
+            fault_addr=0 and write 0). mtval2/mtinst (htval/htinst on the
+            delegation branch) are likewise written unconditionally —
+            fault_addr2/fault_inst are 0 on non-two-stage entries, exactly
+            as Spike's take_trap writes them (verified against the vendored
+            fork: processor.cc writes mtval/mtval2/mtinst in the M branch
+            and stval/htval/htinst in the HS branch with no gating).
             Plan-set 2026-08-25 (interrupt path, G-A/G-C): also handles the
             bit-63 interrupt sentinel:
               - _cause = fc & ~(1<<63) is used for the delegation bit test,
@@ -3586,13 +3711,18 @@ class CommitCL(Component):
                 _updates[0x141] = (
                     fault_pc & 0xFFFFFFFFFFFFFFFF
                 )  # sepc = fault PC
-                if not _is_int and fault_info.fault_addr != 0:
-                    _updates[0x143] = fault_info.fault_addr  # stval
-                if _cause in (0x14, 0x15, 0x16, 0x17):
-                    if fault_info.fault_addr2 != 0:
-                        _updates[0x643] = fault_info.fault_addr2  # htval
-                    if fault_info.fault_inst != 0:
-                        _updates[0x64A] = fault_info.fault_inst  # htinst
+                # F1 (grill Q2): stval/htval/htinst written UNCONDITIONALLY
+                # (Spike take_trap parity — the old `!= 0` / `not _is_int`
+                # gates are deleted; interrupts write 0).
+                _updates[0x143] = (
+                    fault_info.fault_addr & 0xFFFFFFFFFFFFFFFF
+                )  # stval
+                _updates[0x643] = (
+                    fault_info.fault_addr2 & 0xFFFFFFFFFFFFFFFF
+                )  # htval
+                _updates[0x64A] = (
+                    fault_info.fault_inst & 0xFFFFFFFFFFFFFFFF
+                )  # htinst
                 _updates[MISCREG_PRV_KEY] = RiscvISA.PRV_S
                 _del_mst = _updates.get(0x300, _new_mst)
                 _del_mst = (_del_mst & ~(0x3 << 8)) | ((_cur_prv & 0x3) << 8)
@@ -3611,14 +3741,19 @@ class CommitCL(Component):
                 else:
                     _updates["_redirect"] = _svec & ~0x3
             else:
-                if not _is_int and fault_info.fault_addr != 0:
-                    _updates[0x343] = fault_info.fault_addr  # mtval
-                if _cause in (0x14, 0x15, 0x16, 0x17):
-                    # Hypervisor two-stage faults: mtval2/mtinst.
-                    if fault_info.fault_addr2 != 0:
-                        _updates[0x34B] = fault_info.fault_addr2
-                    if fault_info.fault_inst != 0:
-                        _updates[0x34A] = fault_info.fault_inst
+                # F1 (grill Q2): mtval/mtval2/mtinst written UNCONDITIONALLY
+                # (Spike take_trap parity — the old `!= 0` / `not _is_int` /
+                # fc 0x14-0x17 gates are deleted; non-two-stage entries carry
+                # fault_addr2/fault_inst = 0 and write 0, as Spike does).
+                _updates[0x343] = (
+                    fault_info.fault_addr & 0xFFFFFFFFFFFFFFFF
+                )  # mtval
+                _updates[0x34B] = (
+                    fault_info.fault_addr2 & 0xFFFFFFFFFFFFFFFF
+                )  # mtval2
+                _updates[0x34A] = (
+                    fault_info.fault_inst & 0xFFFFFFFFFFFFFFFF
+                )  # mtinst
                 # Plan-set 2026-08-25 G-C: M-mode traps now carry `_redirect`
                 # = mode-aware vectored mtvec, computed core-side from the
                 # committed mtvec CSR. The TB cpu_trap no longer owns the
@@ -3630,6 +3765,24 @@ class CommitCL(Component):
                     )
                 else:
                     _updates["_redirect"] = _mvec & ~0x3
+            # F3 (plan-set 2026-11-18 P4, grill Q4 — SAME-TICK INVARIANT,
+            # mandatory): fold the batch's pending FP-dirty into the dict's
+            # mstatus entry before it is consumed.  When the batch retiring
+            # [older FP op, …] and this trap's fault arm share one window,
+            # the FP op's FS→Dirty side-port application is still one CSRFile
+            # clock edge away, so the _mst read above cannot see it; without
+            # this fold the trap_write apply would clobber FS back out of
+            # Dirty (and SD, which derives at trap_write's legalize, would
+            # never set).  The latch is set ONLY by retiring batches (the
+            # FP op really did architecturally write FP state), and expires
+            # after one cycle — once the dirty has landed in _state_csr the
+            # RMW above already preserves FS on its own.  Interrupt/MCE/
+            # fault arms all share this builder, so every trap entry is
+            # covered (a trap entry must never UNDO a committed FS=Dirty).
+            if s._state_fp_dirty_req[tid]:
+                _updates[0x300] = (
+                    _updates.get(0x300, 0) | 0x6000
+                ) & 0xFFFFFFFFFFFFFFFF
             return _updates
 
         # ==================================================================
@@ -3684,6 +3837,9 @@ class CommitCL(Component):
                 s._next_trap_pc = [0] * s._cfg_max_threads
                 s._state_trap_retire_sent = [False] * s._cfg_max_threads
                 s._next_trap_retire_sent = [False] * s._cfg_max_threads
+                # F3: reset the FS-Dirty fold latch (R17: match construct init).
+                s._state_fp_dirty_req = [False] * s._cfg_max_threads
+                s._next_fp_dirty_req = [False] * s._cfg_max_threads
                 s._state_mmu_fence_pending = [False] * s._cfg_max_threads
                 s._next_mmu_fence_pending = [False] * s._cfg_max_threads
                 s._state_perf_loads = 0
@@ -3837,6 +3993,8 @@ class CommitCL(Component):
                     s._state_mmu_fence_pending[tid] = (
                         s._next_mmu_fence_pending[tid]
                     )
+                    # F3: commit the FS-Dirty fold latch.
+                    s._state_fp_dirty_req[tid] = s._next_fp_dirty_req[tid]
                 s._state_selected_thread = s._next_selected_thread
                 s._state_rr_ptr = s._next_rr_ptr
                 s._state_drain_pending = s._next_drain_pending

@@ -404,6 +404,19 @@ class CSRFileCL(Component):
         # flight), so at most one trap update is ever in-flight.
         s._pending_trap_write = None
 
+        # F3 (plan-set 2026-11-18 P4, grill Q4): mstatus.FS→Dirty pending
+        # application slot — one per-thread slot (a repeat request for a
+        # thread that already has one pending is idempotent: the applied
+        # RMW is `cur | FS_DIRTY`).  The slot carries the RESOLVED value
+        # as a (tid, 0x300, value) tuple computed at request time
+        # (legalize_mstatus_storage(cur, cur | 0x6000)) so the cosim
+        # observer's port spy can record the exact value the application
+        # will produce (same idiom as _pending_write's 3-tuple).  Consumed/
+        # cleared by up_csr_write (@update_ff), AFTER trap_write and the
+        # WB single-slot write so a same-edge trap cannot clobber the
+        # dirty (the apply is a fresh RMW against post-trap state).
+        s._pending_fp_dirty = [None] * s._cfg_max_threads
+
         # ------------------------------------------------------------------
         # CalleeIfcCL: read(tid, csr_num) -> int
         # Combinational — returns current CSR value immediately.
@@ -754,6 +767,39 @@ class CSRFileCL(Component):
         )
 
         # ------------------------------------------------------------------
+        # F3 (plan-set 2026-11-18 P4, grill Q4): fp_dirty — the mstatus.FS
+        # →Dirty application request from Commit's retire walk (fired in the
+        # batch's own retire tick for every instruction with a
+        # REG_CLASS_FLOAT/REG_CLASS_FFLAGS dest).  Registered: the request
+        # buffers into the per-thread _pending_fp_dirty slot here and
+        # up_csr_write (@update_ff) applies the RMW
+        #   legalize_mstatus_storage(cur, cur | 0x6000)
+        # (FS→DIRTY(3); SD derive-at-write comes free inside the
+        # legalizer) with the tcsr_gen bump (TRANS superset rule).  The
+        # method RESOLVES the value eagerly at request time and stores the
+        # (tid, 0x300, value) tuple so the cosim port spy records exactly
+        # the value that will land; the apply re-derives the same RMW
+        # against the then-committed cur (identical unless a same-edge
+        # trap_write just moved mstatus — unreachable: one thread is
+        # processed per cycle — in which case the re-derive is the correct,
+        # clobber-free fold).  rdy is always True: a repeat request for a
+        # thread with a pending slot is an idempotent re-set, never an
+        # overflow.
+        # ------------------------------------------------------------------
+
+        def _fp_dirty_method(tid=0):
+            if tid < 0 or tid >= s._cfg_max_threads:
+                return
+            _cur = s._state_csr[tid].get(0x300, 0)
+            _val = legalize_mstatus_storage(_cur, _cur | 0x6000)
+            s._pending_fp_dirty[tid] = (tid, 0x300, _val)
+
+        s.fp_dirty = CalleeIfcCL(
+            method=_fp_dirty_method,
+            rdy=lambda: True,
+        )
+
+        # ------------------------------------------------------------------
         # CalleeIfcCL: read_triggers(tid) -> list of slot dicts
         # Combinational — returns the FULL committed trigger snapshot
         # (tdata1/tdata2/tdata3 per slot) so the FUPool can match MCONTROL
@@ -857,6 +903,8 @@ class CSRFileCL(Component):
                 s._pending_write = None
                 # ADR 0040: clear the CSR SFU trap slot on reset.
                 s._pending_trap_write = None
+                # F3: clear the FS-Dirty pending slots (R17: match construct init).
+                s._pending_fp_dirty = [None] * s._cfg_max_threads
                 # D9: reset the physical fflags SRAM (arch index 0 → 0) and
                 # clear pending fflags writes (R17: match construct init).
                 s._state_fflags = _make_fflags_state()
@@ -958,6 +1006,31 @@ class CSRFileCL(Component):
                                 s._state_tcsr_gen[tid] + 1
                             )
                     s._pending_write = None
+                # F3 (plan-set 2026-11-18 P4, grill Q4): apply the pending
+                # mstatus.FS→Dirty side-effects LAST — after the trap_write
+                # and WB single-slot writes above.  The apply is a fresh RMW
+                # legalize_mstatus_storage(cur, cur | 0x6000) against the
+                # THEN-committed cur, so a same-edge trap/return mstatus
+                # update is preserved and only FS/SD move (the same-tick
+                # fold in Commit._build_head_trap_dict covers the reverse
+                # order too).  SD derives at write inside the legalizer;
+                # mstatus is in TRANS_CSR_KEYS so the bump below is the
+                # superset-safe translation-CSR generation increment.
+                for tid in range(s._cfg_max_threads):
+                    if s._pending_fp_dirty[tid] is not None:
+                        # Local name (not a literal subscript) for the dict
+                        # key — pymtl3's AST read/write extractor encodes a
+                        # literal index concretely and would materialize it
+                        # against the EMPTY construct-time dicts (KeyError);
+                        # the s._state_csr[tid][var] form matches the
+                        # _pending_write arm above.
+                        _fpd_mst = 0x300
+                        _cur = s._state_csr[tid].get(_fpd_mst, 0)
+                        s._state_csr[tid][_fpd_mst] = (
+                            legalize_mstatus_storage(_cur, _cur | 0x6000)
+                        )
+                        s._state_tcsr_gen[tid] = s._state_tcsr_gen[tid] + 1
+                        s._pending_fp_dirty[tid] = None
 
         # read() returns only committed _state_csr (no write-forwarding from
         # _pending_write). CSR instructions are non-speculative and execute

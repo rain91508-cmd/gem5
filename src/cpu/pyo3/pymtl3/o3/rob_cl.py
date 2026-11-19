@@ -359,7 +359,6 @@ class ROBCL(Component):
         s._state_replay_walk_in_progress = [False] * s._cfg_max_threads
         s._state_free_walk_in_progress = [False] * s._cfg_max_threads
         s._state_replay_walk_ptr = [0] * s._cfg_max_threads
-        s._state_free_walk_ptr = [0] * s._cfg_max_threads
         # Save original SQ and ckpt_seqnum from the first walk request
         # so continue walks use the correct bounds (the bridge sends
         # start_seqnum=0 on continue requests).
@@ -597,7 +596,6 @@ class ROBCL(Component):
         s._next_replay_walk_in_progress = [False] * s._cfg_max_threads
         s._next_free_walk_in_progress = [False] * s._cfg_max_threads
         s._next_replay_walk_ptr = [0] * s._cfg_max_threads
-        s._next_free_walk_ptr = [0] * s._cfg_max_threads
         s._next_walk_sq = [0] * s._cfg_max_threads
         s._next_walk_ckpt_seqnum = [0] * s._cfg_max_threads
         s._next_ckpt_seqnum = [0] * s._cfg_max_threads
@@ -1183,7 +1181,7 @@ class ROBCL(Component):
 
             if tid >= s._cfg_max_threads:
                 s._pending_replay_walk = [req, 0, False, True, False]
-                s._pending_free_walk = [req, 0, False, True, False]
+                s._pending_free_walk = [req, False, True, False]
                 resp.rob_replay_walk_done = True
                 resp.rob_free_walk_done = True
                 return resp
@@ -1247,14 +1245,9 @@ class ROBCL(Component):
                     ]
                     s._pending_free_walk = [
                         req,
-                        0,
                         False,
                         True,
                         abort,
-                        SQ,
-                        ckpt_seqnum,
-                        s._state_tail_ptr[tid],
-                        SQ_pos,
                     ]
                     return resp
 
@@ -1287,12 +1280,9 @@ class ROBCL(Component):
                 # regression of the start selection fails loudly here.
                 assert replay_start_found == (s._state_count[tid] > 0)
 
-                # Phase 3 start: youngest entry (tail - 1)
+                # Phase 3 start: P5 rescan — beat selection is folded into the
+                # full-window free_done scan (see below); free_ptr is DELETED.
                 tail = s._state_tail_ptr[tid]
-                if max_e > 0:
-                    free_ptr = (tail - 1) % max_e
-                else:
-                    free_ptr = 0
 
                 if abort:
                     # Abort cycle: re-initialize pointers, no beats
@@ -1309,14 +1299,9 @@ class ROBCL(Component):
                     ]
                     s._pending_free_walk = [
                         req,
-                        free_ptr,
                         True,
                         False,
                         abort,
-                        SQ,
-                        ckpt_seqnum,
-                        s._state_tail_ptr[tid],
-                        SQ_pos,
                     ]
                     return resp
 
@@ -1379,70 +1364,84 @@ class ROBCL(Component):
                     else:
                         replay_ptr = 0
 
-                # Phase 3 beats (youngest->oldest, FIP-limited).  Revision 6j
-                # (USER-AUTHORIZED): apply the 6i free-on-complete logic to the
-                # NEW-walk path too — same range-membership + can_commit gate,
-                # and set `reclaimed` on every processed entry (the CONTINUE
-                # path already does; without it free_done's full-ROB scan hangs
-                # ~30 cycles per squash).
+                # Phase 3 (FIP-limited).  P5 rescan (option iii,
+                # USER-AUTHORIZED 2026-11-19; spec §3.6.2 "a persistent
+                # free-walk repeats until every in-range zombie has drained"):
+                # beat selection is FOLDED into the full-window free_done
+                # scan — each call emits beats for every
+                # in-range ∧ can_commit ∧ ¬reclaimed entry of the live window
+                # and the same scan computes free_done.  The old single-pass
+                # free_ptr sweep is DELETED: it advanced past not-yet-
+                # reclaimable entries and only an accidental ring wrap rescued
+                # them (~24-cycle self-rescuing drain stalls).  Revision 6j
+                # free-on-complete gate (range membership + can_commit +
+                # reclaimed free-once) is unchanged.
                 fip_stall = req.cmt_fip_full  # ADR 0002 (stalls Phase 3 only)
-                if not fip_stall:
-                    for i in range(s._cfg_squash_width):
-                        if free_done:
+                if not fip_stall and not free_done:
+                    _any_pending = False
+                    _cnt = s._state_count[tid]
+                    _max_e = s._state_max_entries[tid]
+                    for _j in range(s._cfg_rob_size):
+                        if _j >= _cnt:
                             break
-                        if beat_idx >= s._cfg_squash_width:
-                            break
-                        phys_idx = s._phys_index(tid, free_ptr)
-                        entry = s._state_rob_entries[phys_idx]
-                        # Ledger membership: entry in some live (bound, tail].
-                        # R5: on the NEW-walk path (req=True) the ledger may
-                        # not yet include this squash (up_rob_ff commits the
-                        # range the cycle after the request, while O3Control
-                        # fires the NEW walk same-cycle).  Treat the current
-                        # squash's coverage (alloc_no > SQ_pos) as in-range
-                        # directly; the ledger handles prior + later squashes.
-                        _in_range = False
-                        if (
-                            req.rob_squash_walk_req
-                            and _alloc_no_of(tid, entry.rob_idx) > SQ_pos
-                        ):
-                            _in_range = True
-                        else:
-                            _in_range = _in_sre_union(
-                                tid, _alloc_no_of(tid, entry.rob_idx)
-                            )
-                        # Stop if we've reached the ROB head (oldest entry).
-                        is_at_head = free_ptr == s._state_head_ptr[tid]
-                        # Free-on-complete: only a WB'd (can_commit) and
-                        # not-yet-reclaimed in-range entry is processed now.
+                        # Youngest→oldest (spec §3.6.2 default walk
+                        # direction): the live window [head, head+count) is
+                        # scanned from its youngest entry down.
+                        _lp = s._state_head_ptr[tid] + (_cnt - 1 - _j)
+                        if _max_e > 0:
+                            _lp = _lp % _max_e
+                        _pe = s._state_rob_entries[s._phys_index(tid, _lp)]
                         # R19/R15: the reclaim bit is read through
                         # _is_reclaimed so this cycle's own buffered stamps are
                         # visible to this very scan.
+                        if _is_reclaimed(tid, _pe.rob_idx):
+                            continue
+                        # Ledger membership: entry in some live (bound, tail].
+                        # R5: on the NEW-walk path (req=True) the SRE may
+                        # not yet include this squash (up_rob_ff commits the
+                        # SRE the cycle after the request, while O3Control
+                        # fires the NEW walk same-cycle).  Treat the current
+                        # squash's coverage (alloc_no > SQ_pos) as in-range
+                        # directly; the SRE union handles prior + later
+                        # squashes.  R5 is applied verbatim (spec §3.6.2).
+                        _in_range = False
                         if (
-                            _in_range
-                            and entry.can_commit
-                            and not _is_reclaimed(tid, entry.rob_idx)
+                            req.rob_squash_walk_req
+                            and _alloc_no_of(tid, _pe.rob_idx) > SQ_pos
+                        ):
+                            _in_range = True
+                        elif _in_sre_union(
+                            tid, _alloc_no_of(tid, _pe.rob_idx)
+                        ):
+                            _in_range = True
+                        if not _in_range:
+                            continue
+                        # Free-on-complete: only a WB'd (can_commit) and
+                        # not-yet-reclaimed in-range entry is emitted now.
+                        if (
+                            _pe.can_commit
+                            and beat_idx < s._cfg_squash_width
                         ):
                             resp.rob_squash_walk_valid[beat_idx] = True
                             resp.rob_squash_walk_seqnum[beat_idx] = (
-                                entry.seqnum
+                                _pe.seqnum
                             )
                             # P7: Phase-3 (free) beat — rename consumes the
                             # phase bit instead of classifying by seqnum.
                             resp.rob_squash_walk_phase[beat_idx] = 1
                             resp.rob_squash_walk_num_dests[beat_idx] = (
-                                entry.num_dests
+                                _pe.num_dests
                             )
                             for d in range(s._cfg_max_dest_regs):
                                 resp.rob_squash_walk_arch_reg[beat_idx][d] = (
-                                    entry.flat_dest_reg[d]
+                                    _pe.flat_dest_reg[d]
                                 )
                                 resp.rob_squash_walk_allocated_new[beat_idx][
                                     d
-                                ] = entry.allocated_new[d]
+                                ] = _pe.allocated_new[d]
                                 resp.rob_squash_walk_new_phys_reg[beat_idx][
                                     d
-                                ] = entry.phys_dest_reg[d]
+                                ] = _pe.phys_dest_reg[d]
                             # ANALYZER-DIAG (env-gated): log Phase-3 free beats
                             # for the double-free victim phys reg.
                             if os.environ.get("DF_TRACE_P175"):
@@ -1453,16 +1452,16 @@ class ROBCL(Component):
                                     s._df_simcycle + 1
                                 )  # cl_check: allow=R19 diag-only (DF_TRACE_P175), also written in up_rob_ff
                                 for _d in range(s._cfg_max_dest_regs):
-                                    if _d >= entry.num_dests:
+                                    if _d >= _pe.num_dests:
                                         break
                                     if (
-                                        entry.phys_dest_reg[_d].flat_index
+                                        _pe.phys_dest_reg[_d].flat_index
                                         == 175
                                     ):
                                         print(
-                                            f"[ROB_FWALK] cyc={s._df_simcycle} P175 beat sn={entry.seqnum} "
-                                            f"is_sq={entry.is_squashed} "
-                                            f"SQ={SQ} free_ptr={free_ptr} "
+                                            f"[ROB_FWALK] cyc={s._df_simcycle} P175 beat sn={_pe.seqnum} "
+                                            f"is_sq={_pe.is_squashed} "
+                                            f"SQ={SQ} "
                                             f"head={s._state_head_ptr[tid]} "
                                             f"rob_status={s._state_rob_status[tid]} "
                                             f"done_sq={s._state_done_squashing[tid]} "
@@ -1474,49 +1473,18 @@ class ROBCL(Component):
                             # Mark reclaimed (free-once across ranges) via the
                             # pending buffer — up_rob_ff applies it to the
                             # entry (R19: callee methods write pending_* only).
-                            _mark_reclaimed(tid, entry.rob_idx)
+                            _mark_reclaimed(tid, _pe.rob_idx)
                             beat_idx += 1
-                        if is_at_head:
-                            break
-                        if max_e > 0:
-                            free_ptr = (free_ptr - 1) % max_e
                         else:
-                            free_ptr = 0
+                            # in-range ∧ ¬reclaimed remains un-drained (not
+                            # yet can_commit, or this call's beat budget is
+                            # exhausted) — the rescan retries next call.
+                            _any_pending = True
                     # free_done: True iff no in-range && !reclaimed entry
                     # remains anywhere in the ROB (retirement-proof: with the
                     # squashed_only-reclaimed gate, squashed entries can't
                     # retire before reclaim, so the scan is correct).
-                    if not free_done:
-                        _any_pending = False
-                        _cnt = s._state_count[tid]
-                        _max_e = s._state_max_entries[tid]
-                        for _j in range(s._cfg_rob_size):
-                            if _j >= _cnt:
-                                break
-                            _lp = s._state_head_ptr[tid] + _j
-                            if _max_e > 0:
-                                _lp = _lp % _max_e
-                            _pe = s._state_rob_entries[s._phys_index(tid, _lp)]
-                            # 6j: an in-range && !reclaimed entry counts as
-                            # pending regardless of is_squashed (Phase 2 stamp
-                            # timing-independent).  NEW-walk path also counts
-                            # entries covered by the current squash (seqnum >
-                            # SQ) before the ledger commits it.  Reclaim read
-                            # via _is_reclaimed (this cycle's stamps included).
-                            if _is_reclaimed(tid, _pe.rob_idx):
-                                continue
-                            if (
-                                req.rob_squash_walk_req
-                                and _alloc_no_of(tid, _pe.rob_idx) > SQ_pos
-                            ):
-                                _any_pending = True
-                                break
-                            if _in_sre_union(
-                                tid, _alloc_no_of(tid, _pe.rob_idx)
-                            ):
-                                _any_pending = True
-                                break
-                        free_done = not _any_pending
+                    free_done = not _any_pending
 
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
@@ -1525,7 +1493,7 @@ class ROBCL(Component):
                     print(
                         f"[WALK_NEW_END] tid={tid} replay_done={replay_done} "
                         f"free_done={free_done} beat_idx={beat_idx} "
-                        f"replay_ptr={replay_ptr} free_ptr={free_ptr}",
+                        f"replay_ptr={replay_ptr} free_rescan=1",
                         flush=True,
                     )
 
@@ -1542,14 +1510,9 @@ class ROBCL(Component):
                 ]
                 s._pending_free_walk = [
                     req,
-                    free_ptr,
                     not free_done,
                     free_done,
                     abort,
-                    SQ,
-                    ckpt_seqnum,
-                    s._state_tail_ptr[tid],
-                    SQ_pos,
                 ]
                 return resp
 
@@ -1566,7 +1529,6 @@ class ROBCL(Component):
                 SQ_pos = s._state_walk_sq_pos[tid]
                 max_e = s._state_max_entries[tid]
                 replay_ptr = s._state_replay_walk_ptr[tid]
-                free_ptr = s._state_free_walk_ptr[tid]
                 replay_done = not s._state_replay_walk_in_progress[tid]
                 free_done = not s._state_free_walk_in_progress[tid]
 
@@ -1574,7 +1536,7 @@ class ROBCL(Component):
                     print(
                         f"[WALK_CONT] tid={tid} SQ={SQ} ckpt={ckpt_seqnum} "
                         f"head={s._state_head_ptr[tid]} tail={s._state_tail_ptr[tid]} "
-                        f"replay_ptr={replay_ptr} free_ptr={free_ptr} "
+                        f"replay_ptr={replay_ptr} free_rescan=1 "
                         f"replay_done={replay_done} free_done={free_done} "
                         f"fip_stall={req.cmt_fip_full}",
                         flush=True,
@@ -1629,98 +1591,80 @@ class ROBCL(Component):
                     else:
                         replay_ptr = 0
 
-                # Phase 3 beats (FIP-limited).  Revision 6i (USER-AUTHORIZED
-                # FINAL): continuous free-on-complete — a squashed entry is
-                # reclaimed exactly once, when it is (1) in a squash range
-                # (range-list), (2) WB'd (can_commit), and (3) not yet
-                # reclaimed.  The per-entry reclaimed bit guarantees free-once
-                # across overlapping/subsumed ranges (no re-free → no
-                # double-free); out-of-order WB is handled because the walk
-                # retries each cycle and only frees can_commit entries.
-                # free_done is True only when NO in-range, not-yet-reclaimed
-                # entry remains (whether or not it is can_commit yet) — the
-                # walk stays alive (O3Control keeps calling) until every
-                # squashed entry has been reclaimed exactly once.
-                if not fip_stall:
-                    for i in range(s._cfg_squash_width):
-                        if free_done:
+                # Phase 3 (FIP-limited).  P5 rescan (option iii,
+                # USER-AUTHORIZED 2026-11-19; spec §3.6.2 "a persistent
+                # free-walk repeats until every in-range zombie has drained"):
+                # beat selection FOLDED into the full-window free_done scan —
+                # each call emits beats for every in-range ∧ can_commit ∧
+                # ¬reclaimed entry of the live window; the same scan computes
+                # free_done (True iff no in-range, not-yet-reclaimed entry
+                # remains, whether or not it is can_commit yet — the walk
+                # stays alive until every squashed entry is reclaimed exactly
+                # once).  The single-pass free_ptr sweep is DELETED.  The
+                # per-entry reclaimed bit still guarantees free-once across
+                # overlapping/subsumed ranges (R7); out-of-order WB is handled
+                # because the rescan retries each call and only frees
+                # can_commit entries (6i free-on-complete unchanged).
+                if not fip_stall and not free_done:
+                    _any_pending = False
+                    _cnt = s._state_count[tid]
+                    _max_e = s._state_max_entries[tid]
+                    for _j in range(s._cfg_rob_size):
+                        if _j >= _cnt:
                             break
-                        if beat_idx >= s._cfg_squash_width:
-                            break
-                        phys_idx = s._phys_index(tid, free_ptr)
-                        entry = s._state_rob_entries[phys_idx]
+                        # Youngest→oldest (spec §3.6.2 default walk
+                        # direction): the live window [head, head+count) is
+                        # scanned from its youngest entry down.
+                        _lp = s._state_head_ptr[tid] + (_cnt - 1 - _j)
+                        if _max_e > 0:
+                            _lp = _lp % _max_e
+                        _pe = s._state_rob_entries[s._phys_index(tid, _lp)]
+                        # 6j: an in-range && !reclaimed entry counts as
+                        # pending regardless of is_squashed (Phase 2 stamp
+                        # timing-independent).  Reclaim read via
+                        # _is_reclaimed (this cycle's stamps included).
+                        if _is_reclaimed(tid, _pe.rob_idx):
+                            continue
                         # SRE-union membership (ADR 0046 §1, spec §3.6.2).
-                        _in_range = _in_sre_union(
-                            tid, _alloc_no_of(tid, entry.rob_idx)
-                        )
-                        # Stop if we've reached the ROB head (oldest entry).
-                        is_at_head = free_ptr == s._state_head_ptr[tid]
-                        # Free-on-complete: only a WB'd (can_commit) and
-                        # not-yet-reclaimed in-range entry is processed now.
-                        # R19/R15: the reclaim bit is read through
-                        # _is_reclaimed so this cycle's own buffered stamps are
-                        # visible to this very scan.
+                        if not _in_sre_union(
+                            tid, _alloc_no_of(tid, _pe.rob_idx)
+                        ):
+                            continue
                         if (
-                            _in_range
-                            and entry.can_commit
-                            and not _is_reclaimed(tid, entry.rob_idx)
+                            _pe.can_commit
+                            and beat_idx < s._cfg_squash_width
                         ):
                             resp.rob_squash_walk_valid[beat_idx] = True
                             resp.rob_squash_walk_seqnum[beat_idx] = (
-                                entry.seqnum
+                                _pe.seqnum
                             )
                             # P7: Phase-3 (free) beat — rename consumes the
                             # phase bit instead of classifying by seqnum.
                             resp.rob_squash_walk_phase[beat_idx] = 1
                             resp.rob_squash_walk_num_dests[beat_idx] = (
-                                entry.num_dests
+                                _pe.num_dests
                             )
                             for d in range(s._cfg_max_dest_regs):
                                 resp.rob_squash_walk_arch_reg[beat_idx][d] = (
-                                    entry.flat_dest_reg[d]
+                                    _pe.flat_dest_reg[d]
                                 )
                                 resp.rob_squash_walk_allocated_new[beat_idx][
                                     d
-                                ] = entry.allocated_new[d]
+                                ] = _pe.allocated_new[d]
                                 resp.rob_squash_walk_new_phys_reg[beat_idx][
                                     d
-                                ] = entry.phys_dest_reg[d]
+                                ] = _pe.phys_dest_reg[d]
                             # Mark reclaimed (a later cycle / another range
                             # must never re-free this entry) via the pending
                             # buffer — up_rob_ff applies it (R19/R15).
-                            _mark_reclaimed(tid, entry.rob_idx)
+                            _mark_reclaimed(tid, _pe.rob_idx)
                             beat_idx += 1
-                        if is_at_head:
-                            break
-                        if max_e > 0:
-                            free_ptr = (free_ptr - 1) % max_e
                         else:
-                            free_ptr = 0
-                    # free_done: True iff no in-range && !reclaimed entry
-                    # remains anywhere in the ROB.
-                    if not free_done:
-                        _any_pending = False
-                        _cnt = s._state_count[tid]
-                        _max_e = s._state_max_entries[tid]
-                        for _j in range(s._cfg_rob_size):
-                            if _j >= _cnt:
-                                break
-                            _lp = s._state_head_ptr[tid] + _j
-                            if _max_e > 0:
-                                _lp = _lp % _max_e
-                            _pe = s._state_rob_entries[s._phys_index(tid, _lp)]
-                            # 6j: an in-range && !reclaimed entry counts as
-                            # pending regardless of is_squashed (Phase 2 stamp
-                            # timing-independent).  Reclaim read via
-                            # _is_reclaimed (this cycle's stamps included).
-                            if _is_reclaimed(tid, _pe.rob_idx):
-                                continue
-                            if _in_sre_union(
-                                tid, _alloc_no_of(tid, _pe.rob_idx)
-                            ):
-                                _any_pending = True
-                                break
-                        free_done = not _any_pending
+                            # in-range ∧ ¬reclaimed remains un-drained (not
+                            # yet can_commit, or beat budget exhausted) —
+                            # the rescan retries next call.
+                            _any_pending = True
+                    free_done = not _any_pending
 
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
@@ -1738,14 +1682,9 @@ class ROBCL(Component):
                 ]
                 s._pending_free_walk = [
                     req,
-                    free_ptr,
                     not free_done,
                     free_done,
                     False,
-                    s._state_walk_sq[tid],
-                    s._state_walk_ckpt_seqnum[tid],
-                    s._state_walk_tail[tid],
-                    s._state_walk_sq_pos[tid],
                 ]
                 return resp
 
@@ -1766,13 +1705,9 @@ class ROBCL(Component):
                 ]
                 s._pending_free_walk = [
                     req,
-                    0,
                     False,
                     True,
                     False,
-                    s._state_walk_sq[tid],
-                    s._state_walk_ckpt_seqnum[tid],
-                    s._state_walk_tail[tid],
                 ]
                 return resp
 
@@ -1903,7 +1838,6 @@ class ROBCL(Component):
                     s._state_free_walk_in_progress[tid]
                 )
                 s._next_replay_walk_ptr[tid] = s._state_replay_walk_ptr[tid]
-                s._next_free_walk_ptr[tid] = s._state_free_walk_ptr[tid]
                 # Note: _next_walk_sq/_next_walk_ckpt_seqnum are NOT copied
                 # from _state_* here — they are saved in the pending entry
                 # by the walk method and committed by up_rob_ff directly.
@@ -2012,7 +1946,6 @@ class ROBCL(Component):
                 s._state_replay_walk_in_progress = [False] * s._cfg_max_threads
                 s._state_free_walk_in_progress = [False] * s._cfg_max_threads
                 s._state_replay_walk_ptr = [0] * s._cfg_max_threads
-                s._state_free_walk_ptr = [0] * s._cfg_max_threads
                 s._state_walk_sq = [0] * s._cfg_max_threads
                 s._state_walk_ckpt_seqnum = [0] * s._cfg_max_threads
                 s._state_walk_tail = [0] * s._cfg_max_threads
@@ -2054,7 +1987,6 @@ class ROBCL(Component):
                 s._next_replay_walk_in_progress = [False] * s._cfg_max_threads
                 s._next_free_walk_in_progress = [False] * s._cfg_max_threads
                 s._next_replay_walk_ptr = [0] * s._cfg_max_threads
-                s._next_free_walk_ptr = [0] * s._cfg_max_threads
                 s._next_walk_sq = [0] * s._cfg_max_threads
                 s._next_walk_ckpt_seqnum = [0] * s._cfg_max_threads
                 # P7: reset the next mirrors of the position-domain state.
@@ -2135,9 +2067,8 @@ class ROBCL(Component):
                 freq = s._pending_free_walk[0]
                 ftid = freq.rob_squash_walk_thread
                 if ftid < s._cfg_max_threads:
-                    s._state_free_walk_ptr[ftid] = s._pending_free_walk[1]
                     s._state_free_walk_in_progress[ftid] = (
-                        s._pending_free_walk[2]
+                        s._pending_free_walk[1]
                     )
                 s._pending_free_walk = None
 

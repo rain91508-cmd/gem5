@@ -188,6 +188,51 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+### 2026-11-18/19 — F1-F4 cosim debug arc CLOSED: D22 seed-set gate GREEN 5/5 (pyo3-debug two-phase)
+
+Trigger: CI run 44198909122 job 134448310504 cosim rows 370/370 FAIL at the D22 mnstatus
+barrier (September findings F1-F4, long deferred). Plan-set:
+[2026-11-18-plan-set-ci-run-44198909122-f1-f4-cosim.md](superpowers/plans/2026-11-18-plan-set-ci-run-44198909122-f1-f4-cosim.md).
+Grill Q1-Q5 + P5 re-grill all user-approved; 5 serialized merges, each verified on
+canonical by a separate verification sub-agent; diagnostics stripped at merge.
+
+- **F2** (merge 1): WriteBack Phase-C filter fault predicate extended to both carriers
+  (`inst.fault != NoFault OR fault_detect`); state writes (rf/fflags/csr) suppressed on
+  faulting completions — trap-at-commit no-commit. +5 WriteBack tests; 2 IEW FP tests
+  were STALE (encoded the bug; harness now enables FS=INITIAL). WriteBack §3.2/§3.3
+  reconciled with §1.10. Revision round 1 = in-spec stale-test verdict, no re-grill.
+- **F1** (merge 2): tval class table ("detector stamps, Commit writes verbatim") —
+  fault producers stamp per-class tval into FaultInfo.fault_addr; `_build_head_trap_dict`
+  writes mtval/stval unconditionally (mtval2/mtinst=0 on non-two-stage). 2026-08-24
+  "keep 0" accommodation OVERTURNED (Commit §3.6 F1 amendment + ADR 0040 amendment).
+  Cosim rv64ui-p-add GREEN past the prologue trap.
+- **F4** (merge 3): grill Q1=B — scalar misaligned ld/st keep EXECUTEing (ADRs 0005/0043
+  live); cosim gold → `rv64gc_zicclsm` (ADR 0013 D20 amendment; gold-verified cause
+  correction: misaligned LR→5, SC/AMO→7 access faults under Zicclsm, mtval=EA). C-9
+  raise in pyisa atomic compute() + FUPool fault-routing rows (never reaches memory).
+  ma_addr + ma_data cosim GREEN.
+- **P5** (unmasked by F4; new mechanism re-grilled 2026-11-19): pre-existing
+  trap-carrier SQ-orphan DEADLOCK (trap-retire skips commit_stores + squash boundary
+  excludes carrier → storesToWB never credited → iew_has_stores latches → Commit
+  non-spec gate deadlocks; analyzer refuted the initial walk-abort suspect chain).
+  Fix A + free-sweep rescan (iii): parent `trap_release(tid, rob_idx)` riding
+  `pending_squash_entries` (no memory effect, full credit, pair-kill per SQStoreCL
+  §3.12) + ROB Phase-3 full-window rescan (free_ptr deleted; ROB §3.6.2 pinned) +
+  rename abort done-flag clear. c9 repro TIMEOUT@60000 → PASS@1714. OPEN recorded:
+  interrupt/MCE arms same-class orphan.
+- **F3** (merge 5): ADR 0060 — FS-Dirty ownership (Commit detects `fpWen‖fflagsWen`
+  at retire → CSRFile side-port RMW `legalize_mstatus_storage(cur|FS_DIRTY)`, SD free,
+  tcsr_gen bump; same-tick trap-dict fold via `_fp_dirty_req` latch; fcsr/fflags/frm
+  access with FS=Off → illegal, Spike verify_permissions parity). fmadd cosim GREEN.
+- **FINAL GATE: D22 v1 bar GREEN on all 5** (add/and/rvc/fmadd/lrsc). ELF 27/27 (all
+  rv64uf/ud-p + mi/si/ui checks). Suites: CSRFile 35 / Commit 87 / FUPool 60 / IEW 110 /
+  WriteBack 96 / ROB 59 / O3Control 45 / Rename 94 / SQStore 119 / LQCore 127 /
+  LSQParent 268. 40 files STAGED (uncommitted — user's commit decision).
+- Process notes: analyzer-vs-implementer split caught 2 stale-test verdicts (F2) and 1
+  refuted suspect chain (P5); gold-first verification corrected the F4 cause numbers
+  (4/6 → 5/7) before coding; the copy-tree `__init__.py` pymtl3-swap idempotence guard
+  fixed a pre-existing copy-only test-infra defect (TRAPS-class).
+
 ### 2026-11-18 (cont. 5) — CI run 44198909122: cosim pipeline GREEN end-to-end; cosim rows = known D22 barrier
 
 pyo3-ci @ 4e68c8d (apt v5), gem5 pycpu @ 6b437e966f, enable_cosim=true. 22/22 jobs success.

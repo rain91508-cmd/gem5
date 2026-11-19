@@ -162,6 +162,27 @@ def make_float_add_instruction(rd=10, rs1=8, rs2=9):
     return inst
 
 
+def make_csr_instruction(csr_num, rs1=1, rd=0, funct3=1):
+    """Create a real pyisa CSRRW-family instruction via Decoder.
+
+    Constructs CSRRW rd, csr, rs1 (opcode=0x73, funct3=1). Returns the
+    Instruction object with category='CSR' and compute() method (which
+    stamps inst.csr_num from the encoding).
+    """
+    from riscv.decoder import Decoder
+
+    encoding = (
+        ((csr_num & 0xFFF) << 20)
+        | (rs1 << 15)
+        | (funct3 << 12)
+        | (rd << 7)
+        | 0x73
+    )
+    decoder = Decoder()
+    inst = decoder.decode_inst(encoding, 1)
+    return inst
+
+
 def make_add_operands(src_val_0=100, src_val_1=200):
     """Create IntAluRROperands for ADD instruction."""
     from pyisa.riscv.phase_dataclasses import IntAluRROperands

@@ -1614,21 +1614,31 @@ class RenameCL(Component):
                     if walk is not None:
                         if not walk.rob_squash_walk_abort:
                             _process_squash_walk(walk, tid)
+                            # ADR 0005: Track Phase 2 and Phase 3 done flags
+                            # separately. Both must be True to exit Squashing.
+                            if walk.rob_replay_walk_done:
+                                s._next_replay_walk_done[tid] = True
+                            if walk.rob_free_walk_done:
+                                s._next_free_walk_done[tid] = True
                         else:
                             # Squash walk aborted: clear speculative rename-map
                             # write buffer (Spec Section 3.8)
                             s.call_rename_map_clear_bypass()
+                            # P5 latent fix (2026-11-19): an abort response
+                            # forces the walk-done latches False — closes the
+                            # stale-latch window where an old-walk response
+                            # lands the same cycle as a superseding squash and
+                            # its done flags would survive the Phase-2 reset
+                            # (Rename would exit Squashing while the NEW walk
+                            # has not produced a single beat).  The empty-ROB
+                            # abort (done=True rides the abort) self-heals on
+                            # the bridge's next continue request.
+                            s._next_replay_walk_done[tid] = False
+                            s._next_free_walk_done[tid] = False
                             # NOTE: freeingInProgress entries accumulated for
                             # this thread are cleared externally by Commit
                             # (Commit spec Section 3.10); Rename does not
                             # clear them.
-
-                        # ADR 0005: Track Phase 2 and Phase 3 done flags
-                        # separately. Both must be True to exit Squashing.
-                        if walk.rob_replay_walk_done:
-                            s._next_replay_walk_done[tid] = True
-                        if walk.rob_free_walk_done:
-                            s._next_free_walk_done[tid] = True
 
                         if (
                             s._next_replay_walk_done[tid]

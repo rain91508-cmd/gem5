@@ -71,8 +71,9 @@ def main():
     ap.add_argument("--elf", default=None, help="explicit ELF path")
     ap.add_argument(
         "--isa",
-        default="rv64gc",
-        help="Spike --isa string (D20: v1 is Spike-supported ISA)",
+        default="rv64gc_zicclsm",
+        help="Spike --isa string (D20 amendment 2026-11-18, F4 Q1=B: "
+        "gold is rv64gc_zicclsm)",
     )
     ap.add_argument("--start-pc", type=lambda x: int(x, 0), default=0x80000000)
     ap.add_argument("--priv", default="", help="'' => Spike default (MSU)")

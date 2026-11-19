@@ -755,6 +755,24 @@ class WriteBackCL(Component):
                     pass
                 else:
                     # Normal: rf_write → CSR/branch/fault/ROB
+                    # F2 (grill ruling Q3, 2026-11-18): "any fault is a
+                    # fault" — the Phase-C writeback-filter fault predicate
+                    # spans BOTH fault carriers: inst.fault != NoFault
+                    # (LSQ/pre-exec-sourced, carried on bundle.fault_info)
+                    # OR fault_detect (FU-compute-sourced). A faulting
+                    # completion has ZERO architectural side effects (the
+                    # trap-at-commit no-commit invariant): every
+                    # state-writing Phase-C output — rf_write, fflags_write,
+                    # wb_csr_write (incl. fcsr-family variants) — is
+                    # write-enabled with `not _is_fault`. RETAINED unchanged
+                    # on faulting completions: wb_rob_update (completed +
+                    # fault → ROB shared fault slot), wb_fault/
+                    # wb_fault_detect forwarding to Commit, wakeup/
+                    # wbOutstanding accounting (processed-slot marking).
+                    _fi_carrier = getattr(bundle, "fault_info", None)
+                    _is_fault = bundle.fault_detect or (
+                        _fi_carrier is not None and _fi_carrier.fault_valid
+                    )
                     # ADR 0033 §10 Primary path: sb_setReg is NO LONGER
                     # fired by WriteBack. FU/LSQ fires sb_setReg directly
                     # at cycle N (the completion cycle). WriteBack only
@@ -773,7 +791,8 @@ class WriteBackCL(Component):
                         # dest writes to the fflags_write ports instead of
                         # rf_write (which has no storage for this class).
                         if (
-                            cls >= 0
+                            not _is_fault
+                            and cls >= 0
                             and s.cfg_write_ports_per_class[cls] > 0
                             and port_alloc[cls]
                             < s.cfg_write_ports_per_class[cls]
@@ -795,7 +814,7 @@ class WriteBackCL(Component):
                                     flush=True,
                                 )
                             port_alloc[cls] += 1
-                    if bundle.wbinfo.csr_write_valid:
+                    if not _is_fault and bundle.wbinfo.csr_write_valid:
                         # D9: fcsr-family CSR ops (csr_num ∈ {0x001, 0x002,
                         # 0x003}) SKIP wb_csr_write — their new value flows
                         # through the physical fflags chain (result_data[1] =
@@ -980,23 +999,30 @@ class WriteBackCL(Component):
                             _fi.fault_inst = _bundle_fi.fault_inst
                         else:
                             # FUPool-computed fault (no LSQ FaultInfo):
-                            # fault_code = fault_type. fault_addr = actual_target
-                            # ONLY for return-from-trap (fault_type==0) — Commit
-                            # redirects to it (mepc/sepc). For exceptions
-                            # (fault_type>0) the fault_addr is NOT a real mtval
-                            # (it is the return target / 0); the head-time trap
-                            # generator in Commit uses it as mtval, so keep it 0
-                            # to match the baseline FUPool exception dict
-                            # (result.fault_addr=0 for illegal/ecall/etc. — the
-                            # tests' mtvec handlers skip the mtval comparison
-                            # when mtval==0). The misaligned-fetch sentinel
-                            # (fault_type=0x100) also carries mtval=0 — accepted
-                            # by rv64mi-p-ma_fetch via the same beqz skip.
+                            # fault_code = fault_type. fault_addr carries the
+                            # ARCHITECTURAL tval.
+                            # F1 (grill Q2, 2026-11-18): the 2026-08-24 "keep
+                            # it 0 so the tests' mtvec handlers skip the mtval
+                            # comparison" accommodation is OVERTURNED (ADR
+                            # 0013 D9 Spike parity — Spike writes tval
+                            # unconditionally). The execute-time fault
+                            # producers (fu_pool_cl.py) stamp the per-class
+                            # tval into bundle.fault_info.fault_addr at
+                            # detection (illegal → insn encoding, breakpoint
+                            # → PC/EA, misaligned fetch → target, ECALL /
+                            # interrupts → 0) and it is forwarded VERBATIM
+                            # here; Commit's head-time generator writes
+                            # mtval/stval unconditionally.
+                            # The fault_type==0 return-target overloading of
+                            # fault_addr STAYS: mret/sret/mnret carry the
+                            # mepc/sepc return target here and Commit
+                            # redirects to it (untangling the overloading is
+                            # out of scope — spec annotation at merge).
                             _fi.fault_code = bundle.fault_type
                             _fi.fault_addr = (
                                 bundle.actual_target
                                 if bundle.fault_type == 0
-                                else 0
+                                else getattr(_bundle_fi, "fault_addr", 0)
                             )
                     _rob_update.wb_rob_update_branch_taken[_wb_slot] = (
                         bundle.branch_taken
