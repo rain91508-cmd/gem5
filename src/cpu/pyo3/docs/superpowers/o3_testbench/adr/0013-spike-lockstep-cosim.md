@@ -141,6 +141,20 @@ These are the crux — each is a place where "just compare" is wrong:
   — Zicclsm disables the misaligned-exception route but atomics still require
   alignment — and the CL raises exactly those (ADR 0043 C-9, FUPool §3.5
   C-9 row).
+- **D8/D12 fetch-trap record amendment (2026-11-20, grill Q2, plan-set
+  `2026-11-20-plan-set-ci-run-44614833754-p6-p7.md` P7/M1+M2):** a trap raised
+  on the instruction-FETCH side (instruction page/access fault, misaligned
+  fetch — no instruction was ever fetched) produces a StepRecord with the
+  FAULT's identity, not the previous instruction's: `pc = trap_epc`,
+  `insn_bits = 0`, `insn_len = 0` (the explicit **no-encoding marker**),
+  `priv` = privilege at the fault, and only the trap's own CSR writes (per-
+  attempt log buffers cleared). The driver suppresses the encoding/len
+  compare for the marker (both sides normalize to 0); pc/priv/trap-composite/
+  CSR-write compares are unchanged, and traps are never NOP-absorbed (D11).
+  Fork capture: riscv-isa-sim `cosim-pycpu` fbc21360. (Before this, the fork
+  built fetch-trap records from the stale previous-instruction identity —
+  the "SRET TRAPPED" false pairing at commit 1053, 2026-11-19 CI run
+  44614833754.)
 - Spike config is a **standing obligation, not a one-time fix**: any divergence in
   paging / PMP / extension set between Spike and the CL presents as a mismatch and
   must be triaged as *config*, not model. D6 was chosen only after measuring that

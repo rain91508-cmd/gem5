@@ -384,14 +384,17 @@ class CommitCL(Component):
         s._next_bc_trap_squash = [False] * s._cfg_max_threads
         s._next_bc_rename_commit_seqnum = [0] * s._cfg_max_threads
         s._next_bc_rename_squash_seqnum = [0] * s._cfg_max_threads
-        # P8 (plan-set 2026-09-25, ruling D7): rob_idx boundary key + ROB
-        # window state export (read by o3_control_cl for the bc bus).
-        s._next_bc_rename_squash_rob_idx = [0] * s._cfg_max_threads
-        # P7: UNOFFSET instruction slot of the boundary + the "boundary =
-        # instr − 1" flag.  The ROB derives the boundary's alloc position
-        # wrap-proof as pos(instr) − prev; bc_rename_squash_rob_idx (P8,
-        # already offset) cannot distinguish the slot-max_e−1 wrap from the
-        # empty-ROB −1 sentinel, so these two carry the raw form.
+        # P8 (plan-set 2026-09-25, ruling D7): ROB window state export
+        # (read by o3_control_cl for the bc bus).
+        # P7/P6 (2026-11-20 Q1): UNOFFSET instruction slot of the boundary
+        # + the "boundary = instr − 1" flag.  The ROB derives the
+        # boundary's alloc position wrap-proof as pos(instr) − prev, and
+        # the RenameMap restore CAM derives its boundary rank by the SAME
+        # law (ext_b = (A − instr) mod M + prev).  The old P8 raw
+        # pre-decremented carrier (bc_rename_squash_rob_idx = slot − 1) is
+        # DELETED with its _p8_inc_off construction sites: its −1
+        # empty-ROB sentinel collides with the slot-0 wrap (2026-11-20
+        # ma_data DOUBLE-ALLOC), so no raw pre-decremented key survives.
         s._next_bc_rename_squash_instr_rob_idx = [-1] * s._cfg_max_threads
         s._next_bc_rename_squash_boundary_prev = [False] * s._cfg_max_threads
         # P7: computed squash-boundary POSITION (fan-out key) + the window
@@ -706,7 +709,6 @@ class CommitCL(Component):
             # 1. Copy state → next, clear per-cycle flags (Spec 3.1)
             # --------------------------------------------------------------
 
-
             for tid in range(s._cfg_max_threads):
                 s._next_commit_status[tid] = s._state_commit_status[tid]
                 s._next_pc[tid] = s._state_pc[tid]
@@ -834,12 +836,12 @@ class CommitCL(Component):
                 s._next_bc_trap_squash[tid] = False
                 s._next_bc_rename_commit_seqnum[tid] = 0
                 s._next_bc_rename_squash_seqnum[tid] = 0
-                # P8 (plan-set 2026-09-25, ruling D7): rob_idx boundary key
-                # and the ROB window state export for the rob_idx-keyed
-                # checkpoint tags.  The boundary is set by whichever squash
-                # source fires this cycle; the window state is refreshed
-                # from rob_resp in Section 7 every cycle.
-                s._next_bc_rename_squash_rob_idx[tid] = 0
+                # P8 (plan-set 2026-09-25, ruling D7): the ROB window state
+                # export for the rob_idx-keyed checkpoint tags.  The
+                # wrap-proof boundary key (instr slot + prev, P7/P6 2026-11-20
+                # Q1) is set by whichever squash source fires this cycle; the
+                # window state is refreshed from rob_resp in Section 7 every
+                # cycle.
                 s._next_bc_rename_squash_instr_rob_idx[tid] = -1
                 s._next_bc_rename_squash_boundary_prev[tid] = False
                 s._next_bc_rename_squash_pos[tid] = -1
@@ -1207,22 +1209,16 @@ class CommitCL(Component):
                     s._next_bc_rename_rob_squashing[tid] = True
                     s._next_bc_iew_rob_squashing[tid] = True
                     s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
-                    # P8 (ruling D7): trap boundary rob_idx.  The faulting
-                    # instruction sits at the ROB head; the seqnum boundary
-                    # is head_sn - 1, so the rob_idx boundary is the head's
-                    # own slot minus one (raw value — the restore CAM's
-                    # (A - B) mod maxE arithmetic is mod-invariant).  With
-                    # no valid head the seqnum boundary is
-                    # lastCommitedSeqNum; no rob_idx naming survives, so
-                    # carry the documented "no anchor" -1 (rename's trap
-                    # path performs arch_map_restore and runs NO restore
-                    # CAM, so this is diagnostic-only today).
-                    if rob_resp is not None and rob_resp.rob_head_valid:
-                        s._next_bc_rename_squash_rob_idx[tid] = (
-                            rob_resp.rob_head_inst.robhi_rob_idx - 1
-                        )
-                    else:
-                        s._next_bc_rename_squash_rob_idx[tid] = -1
+                    # P8 (ruling D7) trap boundary: carried wrap-proof by
+                    # the (instr slot, prev) pair set above — the faulting
+                    # instruction sits at the ROB head, squashed whole
+                    # (prev=True), or the "no anchor" (-1, False) when no
+                    # valid head survives (rename's trap path performs
+                    # arch_map_restore and runs NO restore CAM, so the
+                    # anchor is diagnostic-only today).  The old P8 raw
+                    # pre-decremented key (head_slot − 1) is deleted
+                    # (2026-11-20 P6 Q1: the −1 sentinel collides with the
+                    # slot-0 wrap).
                     s._next_bc_done_seqnum[tid] = sq_seqnum
                     # Drive the trap redirect PC (set by cpu_trap during fault
                     # detection).  For bare-metal, this is the trap vector
@@ -1319,13 +1315,12 @@ class CommitCL(Component):
                     s._next_bc_rename_rob_squashing[tid] = True
                     s._next_bc_iew_rob_squashing[tid] = True
                     s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
-                    # P8 (ruling D7): squashAfter boundary rob_idx — the
+                    # P8 (ruling D7): squashAfter boundary — the
                     # SquashAfter instruction's OWN slot, latched at
                     # Phase-1 set (head was still that instr; at Phase-2
-                    # fire head has advanced past it).
-                    s._next_bc_rename_squash_rob_idx[tid] = (
-                        s._state_squash_after_rob_idx[tid]
-                    )
+                    # fire head has advanced past it).  Carried wrap-proof
+                    # by the (instr slot, prev=False) pair set above
+                    # (2026-11-20 P6 Q1).
                     s._next_bc_done_seqnum[tid] = sq_seqnum
                     # Drive bc_squash_inst from buffered instruction
                     sq_inst = _make_bc_squash_inst()
@@ -1677,18 +1672,23 @@ class CommitCL(Component):
                             s._next_bc_rename_squash_seqnum[tid] = (
                                 squashed_inst
                             )
-                            # P8 (ruling D7): boundary rob_idx.  Default:
-                            # the squashing instruction named by
-                            # ic_squash_rob_idx (memory-ordering violation);
-                            # include=True means the instruction itself is
-                            # squashed, matching the seqnum boundary's -1.
-                            # The branch-mispredict loop below overwrites
-                            # this with ic_misp_rob_idx.
+                            # P8 (ruling D7): boundary — default: the
+                            # squashing instruction named by
+                            # ic_squash_rob_idx (memory-ordering violation),
+                            # carried wrap-proof by the (instr slot, prev)
+                            # pair set above (prev=True means the
+                            # instruction itself is squashed, matching the
+                            # seqnum boundary's -1).  The branch-mispredict
+                            # loop below overwrites the pair with
+                            # ic_misp_rob_idx.  The old P8 raw
+                            # pre-decremented key (ic_squash_rob_idx −
+                            # _p8_inc_off) is deleted (2026-11-20 P6 Q1: a
+                            # slot-0 trigger wrapped the key to −1 and
+                            # aliased the #80 clamp onto the killed
+                            # trigger's own slot); _p8_inc_off survives only
+                            # as the prev-flag derivation.
                             _p8_inc_off = (
                                 1 if iew.ic_include_squash_inst[tid] else 0
-                            )
-                            s._next_bc_rename_squash_rob_idx[tid] = (
-                                iew.ic_squash_rob_idx[tid] - _p8_inc_off
                             )
                             s._next_bc_done_seqnum[tid] = squashed_inst
                             s._next_bc_commit_pc[tid] = iew.ic_next_pc[tid]
@@ -1716,16 +1716,15 @@ class CommitCL(Component):
                                             mp_inst
                                         )
                                         # P8 (ruling D7): branch-mispredict
-                                        # boundary rob_idx.  include=False
-                                        # (keep branch, squash younger), so
-                                        # the boundary IS the branch's slot —
-                                        # matching the seqnum boundary
-                                        # (= the branch's own seqnum).
-                                        s._next_bc_rename_squash_rob_idx[
-                                            tid
-                                        ] = (
-                                            mp.ic_misp_rob_idx - _p8_inc_off
-                                        )
+                                        # boundary — the branch's own slot,
+                                        # carried wrap-proof by the (instr
+                                        # slot, prev) pair below (2026-11-20
+                                        # P6 Q1: the old raw
+                                        # ic_misp_rob_idx − _p8_inc_off key
+                                        # is deleted).  include=False (keep
+                                        # branch, squash younger) matches the
+                                        # seqnum boundary (= the branch's own
+                                        # seqnum).
                                         # P7: boundary = the branch's slot
                                         # (include=False → no −1 in the
                                         # seqnum rule; keep the offset flag
@@ -3723,6 +3722,15 @@ class CommitCL(Component):
                 _updates[0x64A] = (
                     fault_info.fault_inst & 0xFFFFFFFFFFFFFFFF
                 )  # htinst
+                # P7-M3 (grill Q2, 2026-11-20): the delegation branch
+                # REPLACES, not extends — Spike take_trap's HS branch writes
+                # NEITHER mcause NOR mepc on a delegated trap (scause/sepc/
+                # stval/htval/htinst only), so the base-dict entries are
+                # overridden here (the old leak of mcause@0x342/mepc@0x341
+                # into the delegated dict failed the M11 CSR-write check;
+                # ADR 0040 §4 disjoint branch table).
+                del _updates[0x342]  # mcause (enter-M only)
+                del _updates[0x341]  # mepc (enter-M only)
                 _updates[MISCREG_PRV_KEY] = RiscvISA.PRV_S
                 _del_mst = _updates.get(0x300, _new_mst)
                 _del_mst = (_del_mst & ~(0x3 << 8)) | ((_cur_prv & 0x3) << 8)
@@ -3905,8 +3913,8 @@ class CommitCL(Component):
                 s._next_bc_trap_squash = [False] * s._cfg_max_threads
                 s._next_bc_rename_commit_seqnum = [0] * s._cfg_max_threads
                 s._next_bc_rename_squash_seqnum = [0] * s._cfg_max_threads
-                # P8: reset the rob_idx boundary + window state exports.
-                s._next_bc_rename_squash_rob_idx = [0] * s._cfg_max_threads
+                # P8: reset the wrap-proof boundary key (instr slot +
+                # prev, P7/P6 2026-11-20 Q1) + window state exports.
                 s._next_bc_rename_squash_instr_rob_idx = [-1] * s._cfg_max_threads
                 s._next_bc_rename_squash_boundary_prev = (
                     [False] * s._cfg_max_threads

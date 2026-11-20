@@ -1283,7 +1283,16 @@ class LSQParentCL(Component):
                 is_load = False
             else:
                 entry = s.lq_core.state_lq[actual_idx]
-                is_load = True
+                # C3 translate-typing (2026-11-20 cluster ruling): a stale
+                # AMO LQ half re-issues as STORE/AMO (is_load=False, the
+                # v1 wire's store/AMO class — 15/7, W enforced); LR and
+                # plain loads keep the LOAD class (13/5).  Must mirror the
+                # execute-path presentation (up_process) or the re-issue
+                # would re-enter under the wrong access type.
+                is_load = not (
+                    entry.get("is_atomic", False)
+                    and not entry.get("is_lr", False)
+                )
             if not entry["valid"]:
                 return
             vaddr = entry["vaddr"]
@@ -1733,6 +1742,21 @@ class LSQParentCL(Component):
                     # (kwarg on translate_req — invisible to positional-
                     # capture block-test mocks).
                     _rid = entry.get("rob_idx", 0)
+                    # C3 translate-typing (2026-11-20 cluster ruling; MMU
+                    # §3.8 "the REQUESTER's own access type"; LQCoreCL §3.12
+                    # pair-atomicity): an AMO is ONE instruction presented as
+                    # STORE/AMO at translation — its LQ half must NOT ask for
+                    # a LOAD-typed translation (the load-type ask raises
+                    # 13/5 and wins the pair's shared fault slot, while
+                    # Spike's mmu_t::amo is a single store_slow_path
+                    # translation → 15/7 with W enforced, closing the
+                    # read-only-page partial-load hole).  LR stays load-typed
+                    # (13/5); SC is store-typed on the SQ path.  On the v1
+                    # wire the store/AMO access class is is_load=False.
+                    _xlate_is_load = not (
+                        entry.get("is_atomic", False)
+                        and not entry.get("is_lr", False)
+                    )
                     # Gap 1: per-tag issue-era record (request-generation
                     # tie for the stale-epoch discard).
                     s.trans_req_era[tag] = s.state_trans_epoch[tid]
@@ -1764,7 +1788,7 @@ class LSQParentCL(Component):
                                 tag,
                                 vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 True,
                                 ident=_rid,
                                 era=s.trans_req_era[tag],
@@ -1775,7 +1799,7 @@ class LSQParentCL(Component):
                                 frag1_tag,
                                 frag1_vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 True,
                                 ident=_rid,
                                 era=s.trans_req_era[frag1_tag],
@@ -1785,7 +1809,7 @@ class LSQParentCL(Component):
                                 tag,
                                 vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 ident=_rid,
                                 era=s.trans_req_era[tag],
                             )
@@ -1795,7 +1819,7 @@ class LSQParentCL(Component):
                                 frag1_tag,
                                 frag1_vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 ident=_rid,
                                 era=s.trans_req_era[frag1_tag],
                             )
@@ -1807,7 +1831,7 @@ class LSQParentCL(Component):
                                 tag,
                                 vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 True,
                                 ident=_rid,
                                 era=s.trans_req_era[tag],
@@ -1817,7 +1841,7 @@ class LSQParentCL(Component):
                                 tag,
                                 vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 ident=_rid,
                                 era=s.trans_req_era[tag],
                             )

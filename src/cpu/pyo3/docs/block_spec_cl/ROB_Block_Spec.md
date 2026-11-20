@@ -543,6 +543,12 @@ for i in 0 .. SquashWidth-1:
   direction); the single-pass `free_ptr` is deleted. A single-pass sweep that advances
   past not-yet-reclaimable entries is NOT conformant (it stalls drain until an
   accidental ring wrap or the next squash restarts it — the P5 secondary defect).
+  **Boundary-key law shared (P6 amendment 2026-11-20):** the walk's wrap-proof
+  boundary rank `pos(instr_rob_idx) − boundary_prev` is the CANONICAL boundary-key
+  law — RenameMap's checkpoint-restore CAM boundary rank must be identical
+  ("CAM boundary rank ≡ walk boundary rank", RenameMap §4.6); the two must never
+  diverge again (the P6 DOUBLE-ALLOC was a raw non-wrapped key + clamp aliasing a
+  slot-0-wrap boundary to the killed trigger's own checkpoint).
 - **Membership predicate (implemented as `ROBCL._in_sre_union(tid, alloc_no)`):** a
   pure, constant-bound scan over `range(cfg_num_sres)` reading only
   `SRE[sid] = {state, youngest_pos, boundary_pos}` (P7/ADR 0010 — the seqnum

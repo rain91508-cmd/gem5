@@ -354,9 +354,14 @@ MAPPING_TEXT = "\n".join(
 class CosimConfig:
     elf: str
     name: str = ""
-    isa: str = "rv64gc_zicclsm"  # D20 (2026-11-18 amendment, F4 Q1=B): gold is
-    # Spike rv64gc_zicclsm — Zicclsm executes misaligned scalar ld/st (the CL
-    # ADR-0005/0043 execute profile) while misaligned AMO/SC/LR still trap.
+    isa: str = "rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh"  # D20 (2026-11-18
+    # amendment, F4 Q1=B) + C1 (2026-11-20 cluster ruling): gold is the
+    # single all-in superset — Zicclsm executes misaligned scalar ld/st (the
+    # CL ADR-0005/0043 execute profile) while misaligned AMO/SC/LR still
+    # trap, and Zba/Zbb/Zbc/Zbs + Zfh keep Spike from trapping the bit-manip
+    # /clmulr/Zfh-fcvt encodings the CL executes.  Superset-safe: one string
+    # EVERYWHERE (this default, run_cosim.py --isa, run_cosim_all.sh
+    # cosim_isa()) so no family map can silently drop _zicclsm again.
     start_pc: int = 0x80000000
     priv: str = ""  # "" => Spike's DEFAULT_PRIV ("MSU")
     exit_addr: int = 0x80001000
@@ -700,16 +705,15 @@ class CosimDriver:
                             None,
                             cycle,
                         )
-                    if len(batch) > 1 and self.ro.csr_events[
-                        self.ro._csr_drain_at :
-                    ]:
-                        # DIAGNOSTIC (not a failure): a CSR-write spy event
-                        # fired inside a multi-record tick's window — its
-                        # per-record attribution would be ambiguous.  Non-spec
-                        # CSR instructions are always single-member batches
-                        # (an un-executed non-spec candidate stops the batch)
-                        # and their wb_write fires before their own retire
-                        # tick, so this should stay 0 in practice.
+                    if len(batch) > 1 and self.ro.undelivered_csr_events():
+                        # C4 (cluster ruling 2026-11-20): the old
+                        # multi_retire_spy_ticks DIAGNOSTIC is PROMOTED to a
+                        # per-record invariant check — spy events in a
+                        # multi-record tick are attributed by their fire-time
+                        # owner tag and every record verifies strict
+                        # ownership inside read_committed_write_set
+                        # (CosimReadoutInvariant = hard failure).  This
+                        # counter now only sizes those windows in the report.
                         self.res.multi_retire_spy_ticks += 1
                     for sn in batch:
                         rec = ro.read_committed_write_set(
@@ -936,7 +940,20 @@ class CosimDriver:
         # (4) PC / encoding / length
         if self.norm(rec.pc) != self.norm(r.pc):  # unreachable (absorb loop)
             diffs.append(FieldDiff("pc", f"0x{rec.pc:x}", f"0x{r.pc:x}"))
-        if rec.insn_len != r.insn_len:
+        # P7/M2 fetch-trap record contract (ADR-0013 D8/D12 amendment): a
+        # fetch-side trap composite has NO encoding.  Such a trap record
+        # carries the no-encoding marker (insn_len == 0) on both sides —
+        # Spike's fork stamps pc=trap_epc/insn=0/len=0 for a trap with no
+        # stashed attempt (M1), and the CL readout normalizes the fetch-fault
+        # placeholder to len=0 (cosim_cl_readout).  Both sides normalize to
+        # 0, so the encoding/insn_len compare is suppressed for these trap
+        # records; pc/priv/trap-composite/CSR-write compares are unchanged.
+        no_encoding = (rec.trapped and rec.insn_len == 0) or (
+            r.trapped and r.insn_len == 0
+        )
+        if no_encoding:
+            pass
+        elif rec.insn_len != r.insn_len:
             diffs.append(
                 FieldDiff("insn_len", str(rec.insn_len), str(r.insn_len))
             )
@@ -1487,6 +1504,34 @@ class CosimDriver:
     # -- (9) termination ----------------------------------------------
     def finish(self) -> None:
         cfg = self.cfg
+        # C4 (cluster ruling 2026-11-20): end-of-run ownership check — every
+        # CSR-spy event must have been delivered to the record whose seqnum
+        # matches its fire-time owner tag.  Undelivered = HARD failure (no
+        # silent loss of a trap dict / wb write / fp_dirty attribution).
+        undelivered = self.ro.undelivered_csr_events()
+        if undelivered:
+            desc = "; ".join(
+                f"seq={e.seq} src={e.source} tid={e.tid} "
+                f"tag={e.owner_seqnum} cyc={e.cycle}"
+                for e in undelivered[:8]
+            )
+            if len(undelivered) > 8:
+                desc += f" (+{len(undelivered) - 8} more)"
+            raise self._fail(
+                [
+                    FieldDiff(
+                        "csr-event-undelivered",
+                        desc,
+                        "every CSR-spy event delivered to "
+                        "rec.seqnum == owner tag",
+                        "C4: ownership-tagged CSR events never reached their "
+                        "owner's record — attribution lost (hard failure)",
+                    )
+                ],
+                None,
+                None,
+                self.cur_cycle,
+            )
         # Final store-stream tail check: the TB processes the magic store in
         # program order, so every older store's writeback has landed by now.
         self.match_stores(strict=False)
@@ -1844,8 +1889,9 @@ class CosimDriver:
                 f"--- commits compared   : {r.commits_compared}",
                 f"--- CL cycles          : {r.cl_cycles} (halted={r.cl_halted})",
                 f"--- multi-retire ticks : {r.multi_retire_spy_ticks} ticks "
-                "retired >1 insn while CSR-spy events sat in a per-record "
-                "window (diagnostic, no failure)",
+                "retired >1 insn while CSR-spy events awaited their owner "
+                "(C4: per-record owner-tag attribution is invariant-checked, "
+                "violation = hard failure)",
                 f"--- Spike steps        : {r.spike_steps} retired-record steps; "
                 f"{r.spike_serialize_absorbed} serialize/WFI absorbs internal to "
                 "step_one() (D12)",

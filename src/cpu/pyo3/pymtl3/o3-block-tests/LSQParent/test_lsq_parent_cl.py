@@ -1060,6 +1060,131 @@ class TestTranslationFault:
         )
 
 
+class TestC3AmoTranslateTyping:
+    """C3 translate-typing (2026-11-20 cluster ruling; MMU §3.8 "the
+    REQUESTER's own access type"; LQCoreCL §3.12 pair-atomicity).
+
+    The AMO pair PRESENTS as STORE/AMO at translation (page fault 15 /
+    access fault 7, W-permission enforced — Spike mmu_t::amo →
+    store_slow_path parity): the AMO's LQ half must request the
+    STORE/AMO access class, never the LOAD class (a load-typed ask
+    raises 13/5 and wins the pair's shared fault slot).  LR stays
+    load-typed (13/5); SC stays store-typed (15/7).  On the v1 wire the
+    store/AMO class is is_load=False."""
+
+    def test_amo_lq_half_requests_store_amo_translation(self):
+        """The AMO LQ half's translate_req presents is_load=False (the
+        store/AMO access class → 15/7 with W enforced)."""
+        dut = make_lsq_parent()
+        translate_calls = []
+
+        def capture_translate(tag, vaddr, tid, is_load, **_k):
+            translate_calls.append((tag, vaddr, tid, is_load))
+
+        dut.parent_translate_req.method = capture_translate
+        lq_idx = dut.insert_load(
+            seqnum=1, tid=0, pc=0, mem_size=4, is_atomic=True
+        )
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
+        dut.sim_tick()
+        assert len(translate_calls) == 1, (
+            f"expected one translate_req (got {translate_calls})"
+        )
+        assert translate_calls[0][3] is False, (
+            "C3: the AMO LQ half must present the STORE/AMO access type "
+            "(is_load=False) — a load-typed ask raises 13/5 and wins the "
+            "pair's shared fault slot (Spike translates an AMO as a store)"
+        )
+
+    def test_lr_requests_load_translation(self):
+        """LR keeps the LOAD access class (13/5) — C3 keeps LR load-typed."""
+        dut = make_lsq_parent()
+        translate_calls = []
+
+        def capture_translate(tag, vaddr, tid, is_load, **_k):
+            translate_calls.append((tag, vaddr, tid, is_load))
+
+        dut.parent_translate_req.method = capture_translate
+        lq_idx = dut.insert_load(
+            seqnum=1, tid=0, pc=0, mem_size=4, is_lr=True
+        )
+        dut.sim_tick()
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
+        dut.sim_tick()
+        assert len(translate_calls) == 1
+        assert translate_calls[0][3] is True, (
+            "C3: LR must stay load-typed (is_load=True → 13/5)"
+        )
+
+    def test_sc_sta_requests_store_translation(self):
+        """SC keeps the STORE access class (15/7) on the STA path — C3
+        leaves SC store-typed."""
+        dut = make_lsq_parent()
+        translate_calls = []
+
+        def capture_translate(tag, vaddr, tid, is_load, **_k):
+            translate_calls.append((tag, vaddr, tid, is_load))
+
+        dut.parent_translate_req.method = capture_translate
+        sq_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0, mem_size=4, is_sc=True
+        )
+        dut.sim_tick()
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.sim_tick()
+        assert len(translate_calls) == 1, (
+            f"expected one translate_req (got {translate_calls})"
+        )
+        assert translate_calls[0][3] is False, (
+            "C3: SC must stay store-typed (is_load=False → 15/7)"
+        )
+
+    def test_amo_readonly_fault_no_partial_result(self):
+        """AMO on a READ-ONLY page: the STORE/AMO-typed translation of the
+        LQ half faults 15 (W-permission enforced) — NO D-Cache read and NO
+        load result (no partial rd/result).  Closes the read-only-page
+        partial-load hole: before the typing fix the load-typed ask
+        translated successfully and published the old value."""
+        dut = make_lsq_parent()
+        resp_fired = []
+
+        def capture_resp(bundle):
+            resp_fired.append(bundle)
+
+        dut.lq_core.lsq_execute_resp.method = capture_resp
+        dcache_fired = []
+        dut.lq_core.dcache_load_pa_req.method = (
+            lambda req: dcache_fired.append(req)
+        )
+        lq_idx = dut.insert_load(
+            seqnum=7, tid=0, pc=0, mem_size=4, is_atomic=True
+        )
+        dut.sim_tick()
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
+        dut.sim_tick()
+        # Store/AMO page fault 15 = the W-denial response the read-only
+        # leaf produces for the store/AMO-typed request.
+        dut.translate_result(0, 0, fault=15, l1_hit=False, l1_data=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert (
+            len(resp_fired) == 1
+        ), f"expected one fault-carrying execute_resp (got {resp_fired})"
+        assert resp_fired[0].fault_info.fault_code == 15, (
+            f"AMO LQ half must complete with the store/AMO page fault 15 "
+            f"(got {resp_fired[0].fault_info.fault_code})"
+        )
+        assert resp_fired[0].result == 0, (
+            "no partial rd/result: the faulting AMO load half must not "
+            "publish a load value"
+        )
+        assert (
+            len(dcache_fired) == 0
+        ), f"no D-Cache read for a faulted translation (got {dcache_fired})"
+        assert dut.lq_core.state_lq[0]["completed"] is True
+
+
 class TestTwoStageStoreWriteback:
     """C6: Two-stage store writeback wiring fix (ADR 0021 C6, Spec §3.5/§3.6).
 

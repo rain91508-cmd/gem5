@@ -68,15 +68,18 @@ def make_backward_ctrl(tid=0, free_rob=192, free_iq=64, free_lq=32, free_sq=32,
                        rob_empty=True, squash=False, squash_seqnum=0,
                        iew_block=False, iew_unblock=False,
                        rob_alloc_ptr=None, rob_gen=0,
-                       squash_rob_idx=None):
+                       squash_rob_idx=None, squash_boundary_prev=False):
     """Create a BackwardCtrlBus for testing.
 
     P8 (plan-set 2026-09-25, ruling D7): ``rob_alloc_ptr``/``rob_gen``
-    carry the ROB window state export and ``squash_rob_idx`` the restore
-    boundary key.  Defaults build a consistent small-standalone world:
+    carry the ROB window state export.  P6 (2026-11-20 Q1): the restore
+    boundary key is the wrap-proof (unoffset instr slot, prev) pair
+    ``bc_rename_squash_instr_rob_idx``/``bc_rename_squash_boundary_prev``
+    (the raw pre-decremented ``bc_rename_squash_rob_idx`` is deleted).
+    Defaults build a consistent small-standalone world:
     alloc_ptr = squash_seqnum + 1 (just past the boundary; 1 when not
-    squashing) and squash_rob_idx = squash_seqnum (include=False
-    boundary), so the boot-seed tag (rob_idx 0, gen 0) always qualifies
+    squashing) and instr slot = squash_seqnum (include=False boundary),
+    so the boot snapshot (max-oldness sentinel rank) always qualifies
     and selects exactly as under the old seqnum CAM.
     """
     from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus, CommitInfo
@@ -101,7 +104,8 @@ def make_backward_ctrl(tid=0, free_rob=192, free_iq=64, free_lq=32, free_sq=32,
     if squash:
         bc.bc_rename_squash[tid] = True
         bc.bc_rename_squash_seqnum[tid] = squash_seqnum
-        bc.bc_rename_squash_rob_idx[tid] = squash_rob_idx
+        bc.bc_rename_squash_instr_rob_idx[tid] = squash_rob_idx
+        bc.bc_rename_squash_boundary_prev[tid] = squash_boundary_prev
     return bc
 
 

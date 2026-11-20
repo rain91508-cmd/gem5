@@ -106,16 +106,19 @@ def make_ckpt_save_req(slot_id, tid=0, seqnum=0, rob_idx=0, gen=0):
 
 
 def make_ckpt_restore_req(
-    slot_id, tid=0, seqnum=0, rob_idx=0, alloc_ptr=0, gen=0
+    slot_id, tid=0, seqnum=0, rob_idx=0, alloc_ptr=0, gen=0,
+    boundary_prev=False, boot_squash=False,
 ):
     """Create a RenameMapCheckpointRestoreReq.
 
     The seqnum parameter is the squash-point seqnum (SQ); since P8 it is
     diagnostic only (Phase 2/3 classification input).  The CAM key is the
-    boundary rob_idx (``rob_idx``) ranked against the checkpoint tags with
-    the window state (``alloc_ptr`` = A, ``gen`` = current generation).
-    The slot_id is kept for backward compatibility but is ignored by the
-    CAM-based restore.
+    wrap-proof (unoffset instr slot ``rob_idx``, ``boundary_prev``) pair
+    (P6, 2026-11-20 Q1) ranked against the checkpoint tags with the
+    window state (``alloc_ptr`` = A, ``gen`` = current generation).
+    ``boot_squash`` is the DISTINCT empty-ROB/boot request case whose only
+    valid restore is the boot snapshot.  The slot_id is kept for backward
+    compatibility but is ignored by the CAM-based restore.
     """
     from o3.interfaces.renamemap_checkpoint_ifc import RenameMapCheckpointRestoreReq
 
@@ -125,6 +128,8 @@ def make_ckpt_restore_req(
         rmap_ckpt_restore_tid=tid,
         rmap_ckpt_restore_seqnum=seqnum,
         rmap_ckpt_restore_rob_idx=rob_idx,
+        rmap_ckpt_restore_boundary_prev=boundary_prev,
+        rmap_ckpt_restore_boot_squash=boot_squash,
         rmap_ckpt_restore_alloc_ptr=alloc_ptr,
         rmap_ckpt_restore_gen=gen,
     )
@@ -1112,9 +1117,11 @@ class TestP8RobIdxTagCAM:
         rmap.sim_tick()
 
         assert rmap.get_ckpt_next_free() == 0
-        # Boot seed re-established in slot 0 with tag (rob_idx 0, gen 0)
+        # Boot seed re-established in slot 0 with the DISTINCT boot tag
+        # (P6 2026-11-20 Q1 hardening: sentinel rob_idx -1 + boot flag,
+        # never the collidable (rob_idx 0, gen 0))
         assert rmap.is_ckpt_valid(0)
-        assert rmap.get_ckpt_robidx(0) == 0
+        assert rmap.get_ckpt_robidx(0) == -1
         assert rmap.get_ckpt_gen(0) == 0
         assert not rmap.is_ckpt_valid(1)
 
@@ -1133,14 +1140,17 @@ class TestP8RobIdxTagCAM:
     def test_slot0_duplicate_save_exempt(self):
         """Slot 0 is exempt from the duplicate-(tid, tag) save assert.
 
-        The boot seed tag (rob_idx 0, gen 0) legitimately collides with a
-        save of the first instruction after a (re)seed (rob_idx 0 wraps
-        with the alloc pointer).
+        P6 (2026-11-20 Q1 hardening) gave the boot seed a DISTINCT tag
+        (boot flag + sentinel rob_idx -1), so its old (rob_idx 0, gen 0)
+        collision with the first instruction's save is gone by tag; the
+        slot-0 exemption is retained as belt-and-braces and must not
+        reject such a save.
         """
         rmap = make_rename_map()
 
-        # Boot seed in slot 0 holds tag (rob_idx 0, gen 0).  Saving the
-        # same tag into slot 1 must NOT trip the duplicate assert.
+        # Boot seed in slot 0 holds the DISTINCT boot tag (sentinel
+        # rob_idx -1).  Saving a (0, gen 0) real tag into slot 1 must NOT
+        # trip the duplicate assert.
         rmap.checkpoint_save(
             make_ckpt_save_req(1, tid=0, seqnum=0, rob_idx=0, gen=0)
         )
@@ -1169,3 +1179,102 @@ class TestP8RobIdxTagCAM:
                 make_ckpt_save_req(3, tid=0, seqnum=51, rob_idx=50, gen=1)
             )
             rmap.sim_tick()
+
+
+class TestP6WrapProofBoundaryKey:
+    """P6 (2026-11-20, grill Q1): wrap-proof restore-CAM boundary key.
+
+    The boundary rank uses the SAME law as the ROB walk:
+    ``ext_b = (A - instr) mod M + prev`` on the (unoffset instr slot,
+    boundary_prev) pair — the retired #80 ``B_raw < 0 -> clamp to 0``
+    rule aliased a slot-0-wrap boundary onto the killed trigger's own
+    checkpoint (ma_data DOUBLE-ALLOC).  The empty-ROB/boot squash is a
+    DISTINCT request case whose only valid restore is the boot snapshot
+    (max-oldness sentinel rank), never rank-clamped.
+    """
+
+    def test_slot0_wrap_mem_violation_restores_strictly_older(self):
+        """Mem-violation squash with the trigger at ROB slot 0 (ring just
+        wrapped) and a trigger-owned checkpoint present: the restore must
+        pick the strictly-older checkpoint.
+
+        With M=8: the ring just wrapped (cur_gen=1, A=2); the trigger load
+        sits at slot 0 with include_squash_inst=True (prev=1), so the
+        boundary rank is (2 - 0) mod 8 + 1 = 3.  The trigger-owned
+        checkpoint (tag (0, 1), ext 2) is strictly younger than the
+        boundary and must NOT qualify; the strictly-older checkpoint
+        (tag (6, 0), ext 4) must be selected.  Under the retired #80
+        clamp (B=-1 -> 0, ext_b=2) the trigger's own checkpoint won the
+        equality-included tie and was wrongly restored.
+        """
+        rmap = make_rename_map(cfg_rob_max_entries=8)
+
+        # Strictly-older checkpoint (tag rob_idx=6, gen=0) — captures the
+        # initial map (index 0).
+        rmap.checkpoint_save(
+            make_ckpt_save_req(1, tid=0, seqnum=60, rob_idx=6, gen=0)
+        )
+        rmap.sim_tick()
+        # Rename -> index 8; the trigger-owned checkpoint (the interval
+        # save at the trigger) at slot 0/gen 1 (ring just wrapped).
+        _bump_spec_map_int0(rmap, 8)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(2, tid=0, seqnum=2, rob_idx=0, gen=1)
+        )
+        rmap.sim_tick()
+        # Post-trigger rename -> index 9 (must NOT appear after restore).
+        _bump_spec_map_int0(rmap, 9)
+
+        # Mem-violation squash: trigger at slot 0, include_squash_inst=True
+        # -> (instr=0, prev=1), A=2, cur_gen=1.
+        rmap.checkpoint_restore(
+            make_ckpt_restore_req(
+                0, tid=0, seqnum=2, rob_idx=0, alloc_ptr=2, gen=1,
+                boundary_prev=True,
+            )
+        )
+        rmap.sim_tick()
+
+        assert rmap.is_restore_done()
+        # The STRICTLY-OLDER checkpoint's snapshot (index 0), not the
+        # trigger-owned one's (8).
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 0
+
+    def test_empty_rob_boot_squash_restores_boot_snapshot(self):
+        """Empty-ROB boot squash restores the boot snapshot.
+
+        The DISTINCT request case (``boot_squash`` / instr<0 no-anchor
+        sentinel): "squash everything", whose ONLY valid restore is the
+        boot snapshot — even when a valid real checkpoint exists, its
+        trigger has retired and restoring it would revert committed
+        renames.  Qualified at max oldness via the explicit boot tag /
+        sentinel rank; never rank-clamped.
+        """
+        rmap = make_rename_map(cfg_rob_max_entries=8)
+
+        # A stale-but-valid real checkpoint (tag (5, 0)) whose content is
+        # distinguishable from the boot snapshot (initial map).
+        _bump_spec_map_int0(rmap, 8)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(1, tid=0, seqnum=50, rob_idx=5, gen=0)
+        )
+        rmap.sim_tick()
+        _bump_spec_map_int0(rmap, 9)
+
+        # Empty-ROB squash: no live anchor (instr=-1) + explicit
+        # boot-squash flag.
+        rmap.checkpoint_restore(
+            make_ckpt_restore_req(
+                0, tid=0, seqnum=0, rob_idx=-1, alloc_ptr=9, gen=0,
+                boot_squash=True,
+            )
+        )
+        rmap.sim_tick()
+
+        assert rmap.is_restore_done()
+        # The BOOT snapshot (initial map, index 0), not the real
+        # checkpoint's (8).
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 0
+        # The real checkpoint is strictly younger than the boot snapshot
+        # -> invalidated by the restore.
+        assert not rmap.is_ckpt_valid(1)

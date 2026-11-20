@@ -2397,6 +2397,17 @@ class SQStoreCL(Component):
                 if (
                     entry["valid"]
                     and entry["fsm"] == "executed"
+                    # The bypass's own precondition (comment above): "STA +
+                    # STD + DTLB all complete".  The SC's ROB-head
+                    # non_spec_release (Rev 6a-1) forces fsm='executed' while
+                    # its translation may still be in flight (or already
+                    # faulted) — without this gate the bypass consumes the
+                    # execute_resp one-shot BEFORE the translation fault
+                    # arrives and the DECISION 1 F2 fault path below is
+                    # starved ("the store page fault was SILENTLY DROPPED"),
+                    # wedging the faulted SC at the ROB head (C3 targeted
+                    # case (c): SC on an unmapped page must trap 15).
+                    and entry["eff_addr_valid"]
                     and not entry["execute_resp_notified"]
                     # Pair-atomicity of AMOs (2026-11-08, lrsc-deadlock fix;
                     # spec note in SQStoreCL_SubBlock_Spec.md §3.12): an
@@ -2408,6 +2419,20 @@ class SQStoreCL(Component):
                     # still-in-flight LQ half and strands the writeback engine
                     # on the is_atomic amo_data_ready gate).
                     and (not entry["is_atomic"] or entry["amo_data_ready"])
+                    # DECISION 1 F2 (store translation-fault surfacing): a
+                    # FAULTED store never self-reports "executed" — the fault
+                    # must ride the create_store_fault path below (which is
+                    # one-shot on execute_resp_notified).  The SC's ROB-head
+                    # non_spec_release (Rev 6a-1) forces fsm='executed' even
+                    # for a faulted entry, which would otherwise consume the
+                    # one-shot here and SILENTLY DROP the store page fault
+                    # (C3 targeted case (c): SC on an unmapped page must trap
+                    # 15 — Spike's check_load_reservation translates STORE
+                    # before the reservation test).
+                    and not (
+                        entry.get("fault_info") is not None
+                        and entry["fault_info"].fault_code != 0
+                    )
                 ):
                     if os.environ.get("LRSC_DEBUG") and entry["is_sc"]:
                         print(

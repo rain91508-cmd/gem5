@@ -1376,6 +1376,64 @@ class TestTLBIStaleRetranslation:
         dut.sim_tick()
         assert len(translate_calls) == 0
 
+    def test_stale_amo_lq_half_retranslates_store_typed(self):
+        """C3 translate-typing (2026-11-20 cluster ruling): a stale AMO LQ
+        half (is_atomic, not is_lr) re-issues its translation as the
+        STORE/AMO access class (is_load=False → 15/7, W enforced), never
+        as the LOAD class."""
+        dut = make_lq_core()
+        translate_calls = []
+
+        def capture(tag, vaddr, tid, is_load, force_virt=False, ident=0, era=None):
+            translate_calls.append((tag, vaddr, tid, is_load, ident))
+
+        dut.translate_req.method = capture
+        dut.insert(
+            0, seqnum=1, size=4, sq_head=0, vaddr=0x2000, rob_idx=42,
+            is_atomic=True,
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()  # in-flight
+        dut.tlbi_inv(tid=0)
+        dut.sim_tick()
+        dut.sim_tick()  # mark stale
+        translate_calls.clear()
+        dut.sim_tick()  # eager scan should fire translate_req
+        assert len(translate_calls) == 1
+        assert (
+            translate_calls[0][3] is False
+        ), "C3: the AMO LQ half must re-translate as STORE/AMO (is_load=False)"
+
+    def test_stale_lr_retranslates_load_typed(self):
+        """C3: a stale LR entry (is_lr) keeps the LOAD access class
+        (is_load=True → 13/5) on re-translation."""
+        dut = make_lq_core()
+        translate_calls = []
+
+        def capture(tag, vaddr, tid, is_load, force_virt=False, ident=0, era=None):
+            translate_calls.append((tag, vaddr, tid, is_load, ident))
+
+        dut.translate_req.method = capture
+        dut.insert(
+            0, seqnum=1, size=4, sq_head=0, vaddr=0x2000, rob_idx=42,
+            is_lr=True,
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()  # in-flight
+        dut.tlbi_inv(tid=0)
+        dut.sim_tick()
+        dut.sim_tick()  # mark stale
+        translate_calls.clear()
+        dut.sim_tick()  # eager scan should fire translate_req
+        assert len(translate_calls) == 1
+        assert (
+            translate_calls[0][3] is True
+        ), "C3: LR must stay load-typed (is_load=True) on re-translation"
+
     # ----- has_stale sync barrier -----
 
     def test_has_stale_returns_false_when_no_stale_entries(self):

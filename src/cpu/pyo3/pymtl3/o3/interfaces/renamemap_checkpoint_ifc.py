@@ -114,11 +114,27 @@ class RenameMapCheckpointRestoreReq:
     the dual-key transition).
 
     The restore CAM is keyed on rob_idx extended distance (plan-set
-    2026-09-25 P8, ruling D7): the new fields carry the boundary key and
+    2026-09-25 P8, ruling D7; boundary key pinned by the 2026-11-20 P6 Q1
+    ruling to the SAME wrap-proof law as the ROB walk — "CAM boundary
+    rank ≡ walk boundary rank"): the fields carry the boundary key and
     the ROB window state needed to rank checkpoint tags
     ``(rob_idx, gen)`` —
-      - ``rmap_ckpt_restore_rob_idx``: boundary rob_idx B (raw value;
-        the CAM's modular arithmetic is invariant to B + k*maxE),
+      - ``rmap_ckpt_restore_rob_idx``: the boundary's UNOFFSET
+        instruction slot (``bc_rename_squash_instr_rob_idx`` form — NOT
+        a pre-decremented index; a raw ``slot − 1`` cannot distinguish
+        the slot-0 wrap from the empty-ROB ``−1`` sentinel),
+      - ``rmap_ckpt_restore_boundary_prev``: the "boundary = instr − 1"
+        flag (``bc_rename_squash_boundary_prev``); the CAM derives the
+        boundary rank wrap-proof as ``ext_b = (A − instr) mod M + prev``
+        (occupancy-aware age of the instruction slot plus prev — the
+        ROB walk's ``pos(instr) − prev`` in rank domain),
+      - ``rmap_ckpt_restore_boot_squash``: the DISTINCT empty-ROB/boot
+        request case (also implied by ``rob_idx < 0``, the no-anchor
+        sentinel): "squash everything", whose ONLY valid restore is the
+        boot snapshot.  The boot snapshot is qualified at max oldness by
+        its explicit boot tag/sentinel rank — never rank-clamped (the
+        retired #80 ``−1 → 0`` clamp aliased the boundary onto the
+        killed trigger's own slot),
       - ``rmap_ckpt_restore_alloc_ptr``: the thread's ROB alloc pointer
         A at squash time,
       - ``rmap_ckpt_restore_gen``: the ROB's current 2-bit window
@@ -135,7 +151,13 @@ class RenameMapCheckpointRestoreReq:
     )
     rmap_ckpt_restore_tid: int = 0  # ThreadIdWidth - Thread ID
     rmap_ckpt_restore_seqnum: int = 0  # SeqNumWidth - Squash point (diagnostic)
-    rmap_ckpt_restore_rob_idx: int = 0  # Boundary rob_idx B (restore CAM key)
+    rmap_ckpt_restore_rob_idx: int = 0  # UNOFFSET instr slot (CAM key part 1)
+    rmap_ckpt_restore_boundary_prev: bool = (
+        False  # boundary = instr − 1 flag (CAM key part 2)
+    )
+    rmap_ckpt_restore_boot_squash: bool = (
+        False  # empty-ROB/boot squash: boot snapshot is the only restore
+    )
     rmap_ckpt_restore_alloc_ptr: int = 0  # ROB alloc pointer A (restore CAM)
     rmap_ckpt_restore_gen: int = 0  # 2-bit - current window generation
     rmap_ckpt_restore_live_entries: int = (
@@ -149,6 +171,12 @@ class RenameMapCheckpointRestoreReq:
             "rmap_ckpt_restore_tid": int(self.rmap_ckpt_restore_tid) & 0xF,
             "rmap_ckpt_restore_seqnum": _u48(self.rmap_ckpt_restore_seqnum),
             "rmap_ckpt_restore_rob_idx": int(self.rmap_ckpt_restore_rob_idx),
+            "rmap_ckpt_restore_boundary_prev": bool(
+                self.rmap_ckpt_restore_boundary_prev
+            ),
+            "rmap_ckpt_restore_boot_squash": bool(
+                self.rmap_ckpt_restore_boot_squash
+            ),
             "rmap_ckpt_restore_alloc_ptr": int(
                 self.rmap_ckpt_restore_alloc_ptr
             ),
@@ -166,6 +194,12 @@ class RenameMapCheckpointRestoreReq:
             rmap_ckpt_restore_tid=d.get("rmap_ckpt_restore_tid", 0),
             rmap_ckpt_restore_seqnum=d.get("rmap_ckpt_restore_seqnum", 0),
             rmap_ckpt_restore_rob_idx=d.get("rmap_ckpt_restore_rob_idx", 0),
+            rmap_ckpt_restore_boundary_prev=d.get(
+                "rmap_ckpt_restore_boundary_prev", False
+            ),
+            rmap_ckpt_restore_boot_squash=d.get(
+                "rmap_ckpt_restore_boot_squash", False
+            ),
             rmap_ckpt_restore_alloc_ptr=d.get(
                 "rmap_ckpt_restore_alloc_ptr", 0
             ),

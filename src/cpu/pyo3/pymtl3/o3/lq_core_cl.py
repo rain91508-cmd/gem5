@@ -2821,12 +2821,22 @@ class LQCoreCL(Component):
                 # FORCE_VIRT (5th arg) only for hlv/hsv (block-test mocks
                 # capture 4 args).  Gap 2: ident = the entry's rob_idx
                 # (kwarg — invisible to positional-capture mocks).
+                # C3 translate-typing (2026-11-20 cluster ruling; MMU §3.8
+                # "the REQUESTER's own access type"; §3.12 pair-atomicity):
+                # a stale AMO LQ half re-issues as STORE/AMO (is_load=False
+                # — the v1 wire's store/AMO class: 15/7, W enforced); LR and
+                # plain loads keep the LOAD class (13/5).  Mirrors the
+                # parent's execute-path presentation.
+                _xlate_is_load = not (
+                    entry.get("is_atomic", False)
+                    and not entry.get("is_lr", False)
+                )
                 if entry.get("force_virt", False):
                     s.translate_req(
                         idx,
                         entry["vaddr"],
                         entry["tid"],
-                        True,
+                        _xlate_is_load,
                         True,
                         ident=entry.get("rob_idx", 0),
                     )
@@ -2835,7 +2845,7 @@ class LQCoreCL(Component):
                         idx,
                         entry["vaddr"],
                         entry["tid"],
-                        True,
+                        _xlate_is_load,
                         ident=entry.get("rob_idx", 0),
                     )
 

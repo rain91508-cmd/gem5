@@ -328,9 +328,9 @@ class O3ControlCL(Component):
                 bus.bc_trap_squash = [False] * nt
                 bus.bc_rename_commit_seqnum = [0] * nt
                 bus.bc_rename_squash_seqnum = [0] * nt
-                # P8 (ruling D7): resize the rob_idx boundary + window state
-                # export fields for oversized thread counts.
-                bus.bc_rename_squash_rob_idx = [0] * nt
+                # P8 (ruling D7): resize the wrap-proof boundary key
+                # (instr slot + prev) + window state export fields for
+                # oversized thread counts.
                 bus.bc_rename_squash_instr_rob_idx = [-1] * nt
                 bus.bc_rename_squash_boundary_prev = [False] * nt
                 bus.bc_rename_squash_pos = [-1] * nt
@@ -437,12 +437,12 @@ class O3ControlCL(Component):
                 bus.bc_rename_squash_seqnum[tid] = (
                     s.commit._next_bc_rename_squash_seqnum[tid]
                 )
-                # P8 (plan-set 2026-09-25, ruling D7): forward the rob_idx
-                # boundary key and the ROB window state export to Rename.
-                bus.bc_rename_squash_rob_idx[tid] = (
-                    s.commit._next_bc_rename_squash_rob_idx[tid]
-                )
-                # P7: raw (unoffset) boundary instruction slot + prev flag.
+                # P8 (plan-set 2026-09-25, ruling D7): forward the
+                # wrap-proof boundary key and the ROB window state export
+                # to Rename.
+                # P7/P6 (2026-11-20 Q1): raw (unoffset) boundary
+                # instruction slot + prev flag — the one key for both the
+                # ROB walk and the restore CAM.
                 bus.bc_rename_squash_instr_rob_idx[tid] = (
                     s.commit._next_bc_rename_squash_instr_rob_idx[tid]
                 )
