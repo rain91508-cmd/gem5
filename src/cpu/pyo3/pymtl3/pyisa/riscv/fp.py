@@ -1916,3 +1916,28 @@ def float_to_bits_cvt(Fs1_bits, src_sew, dest_sew):
     if dest_sew == 32:
         return (float32_to_bits(fs), flags)
     return (float64_to_bits(fs), flags)
+
+
+def int_to_float_cvt(i, dest_sew):
+    """RISC-V fcvt int->float (RNE) -> (bits, flags).
+
+    Converts the exact mathematical integer ``i`` to the destination
+    format (16/32/64) with a single RNE rounding over the exact Fraction
+    value (ADR 0037 policy — no host-double intermediate). Op->flags matrix
+    (softfloat ``i*_to_f*`` gold): NX iff the rounded result != i; f16
+    overflow (|i| >= 65520, judged on the ROUNDED result; |i| in
+    [65505, 65519] rounds to +-65504 -> NX only) -> OF|NX + +-Inf; f32/f64
+    never overflow on int inputs; never NV/UF/DZ (|i| >= 1 is normal in
+    every format, so no UF path; i == 0 -> +0 exact).
+
+    Args:
+        i: Python int value to convert (signed or unsigned magnitude as
+           decoded from the source operand).
+        dest_sew: destination format width in bits (16, 32, or 64).
+
+    Returns:
+        (bits, flags) — the destination-format bits and the IEEE-754
+        exception-flag bits for the fflags chain.
+    """
+    fmt = {16: _F16_FMT, 32: _F32_FMT, 64: _F64_FMT}[dest_sew]
+    return _ieee_round(Fraction(int(i)), fmt)

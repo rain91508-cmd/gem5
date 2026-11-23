@@ -36,8 +36,9 @@ per CL retirement::
   4  encoding / priv                                   (D1/D10)
   5  trap composite: trapped, cause/tval/tval2/tinst, and the D8 structural
      assertion that the faulting insn has no dest/no store  (D8)
-  6  int writes, FP writes (raw 64-bit), fflags as a SEPARATE write  (D1/D10)
-  7  CSR writes, after the D9 exclusions + the mappings in ``MAPPINGS``  (D9)
+  6  int writes, FP writes (raw 64-bit)                       (D1/D10)
+  7  CSR writes + the fflags composite's M3 three-view reconciliation,
+     after the D9 exclusions + the mappings in ``MAPPINGS``  (D9)
   8  store write sets as two ordered byte-lane streams inside a bounded skew
      window, PA<->PA after norm_pa()               (D3/D16/D17, finding 1)
   9  termination: the CL drives the stop, then Spike must reach the same end
@@ -175,6 +176,11 @@ REG_INT = 0  # Spike kind / CL REG_CLASS_INT
 REG_FP = 1  # Spike kind / CL REG_CLASS_FLOAT
 REG_CSR = 4  # Spike kind (CL CSRs ride csr_writes instead)
 
+# RISC-V unpriv §11.5 — fflags(0x001)/frm(0x002)/fcsr(0x003) are three views
+# of ONE logical FP status register (fcsr = frm[7:5]|fflags[4:0]).  View
+# widths used by M3's three-view reconciliation (P12).
+FP_VIEW_MASKS = {CSR_FFLAGS: 0x1F, CSR_FRM: 0x07, CSR_FCSR: 0xFF}
+
 # D9 — timing/counter CSRs are excluded on BOTH sides.  Task C's
 # EXCLUDED_CSR_NUMS is folded in; the union adds the machine-side counters
 # (mcycle 0xB00 / minstret 0xB02 / mhpmcounter* 0xB03..0xB1F), which a
@@ -212,19 +218,26 @@ MAPPINGS = [
     ),
     (
         "M3",
-        "fflags composite -> Spike's separate fflags write",
+        "fcsr composite -> Spike's separate fflags/frm/fcsr writes",
         "the CL carries fflags in the 8-bit fcsr composite "
         "(frm[7:5]|fflags[4:0]) written to CSR 0x003 with source "
-        "'entry_fflags' (D10). Spike logs the same architectural effect as a "
-        "type-4 CSR write to 0x001, and only on the FP ops that actually "
-        "raise a flag (FP_HANDLE_EXCEPTIONS). So: CL(0x003,composite) maps to "
-        "(0x001, composite & 0x1F). If Spike logged no 0x001 write for this "
-        "record, the CL's value is checked against Spike's *resulting* "
-        "committed fflags (get_csr(0x001)) — an inert same-value write by the "
-        "CL's renamable fflags class (ADR 0007) is not an architectural "
-        "difference, a different value is. The composite's frm bits are not "
-        "compared here (Spike logs frm writes separately as 0x002/0x003 and "
-        "those go through the plain CSR compare).",
+        "'entry_fflags' (D10). Spike logs the same architectural effect as "
+        "type-4 CSR writes to the individual views (0x001 fflags / 0x002 frm "
+        "/ 0x003 fcsr), and only on the ops that actually write them "
+        "(FP_HANDLE_EXCEPTIONS etc.). M3 is FULL THREE-VIEW RECONCILIATION "
+        "(P12): the record's composite c derives fflags=c&0x1F <-> 0x001 "
+        "(existing), frm=(c>>5)&7 <-> 0x002, fcsr=c&0xFF <-> 0x003 "
+        "(if-logged: compared only when Spike logged a 0x003 write), fed "
+        "into the CSR write-set compare as record-attributed CL entries "
+        "(source 'entry_fflags') so Spike's frm/fflags writes become "
+        "two-sided value compares. Untouched views on a view-write settle "
+        "via M3's resulting-state rule: the CL's derived view value must "
+        "equal Spike's *resulting* committed view (get_csr) — an inert "
+        "same-value write by the CL's renamable fflags class (ADR 0007) is "
+        "not an architectural difference, a different value is. The "
+        "pre-P12 'fflags-composite-frm-bits' tripwire is RETIRED: the "
+        "composite's frm[7:5] bits ARE the D9 contract, reconciled as the "
+        "0x002 view above.",
     ),
     (
         "M4",
@@ -298,8 +311,11 @@ MAPPINGS = [
         "'if not _is_int and fault_addr != 0'), while Spike's take_trap "
         "writes them unconditionally, so a same-value (inert) one-sided write "
         "is a representation artifact. The driver therefore reads BOTH "
-        "models' committed CSR state (Spike get_csr(), CL "
-        "csr_file._state_csr via Task C read_committed_csrs) and reports a "
+        "models' committed CSR state (Spike get_csr(), CL via Task C "
+        "read_committed_csrs = csr_file._state_csr RAW storage, EXCEPT the "
+        "FP views 0x001/0x002/0x003 which route through the ADR-0050 mapped "
+        "read csr_file.read(tid,num) — never the raw dict, whose key 0x002 "
+        "is the legacy MISCREG_STATUS reset seed, not frm) and reports a "
         "mismatch unless they agree. Two-sided writes are still compared "
         "value-for-value in the write set, and the trap's own cause/tval "
         "fields are compared directly, so a wrong mtval is still reported "
@@ -354,14 +370,17 @@ MAPPING_TEXT = "\n".join(
 class CosimConfig:
     elf: str
     name: str = ""
-    isa: str = "rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh"  # D20 (2026-11-18
-    # amendment, F4 Q1=B) + C1 (2026-11-20 cluster ruling): gold is the
-    # single all-in superset — Zicclsm executes misaligned scalar ld/st (the
-    # CL ADR-0005/0043 execute profile) while misaligned AMO/SC/LR still
-    # trap, and Zba/Zbb/Zbc/Zbs + Zfh keep Spike from trapping the bit-manip
-    # /clmulr/Zfh-fcvt encodings the CL executes.  Superset-safe: one string
-    # EVERYWHERE (this default, run_cosim.py --isa, run_cosim_all.sh
-    # cosim_isa()) so no family map can silently drop _zicclsm again.
+    isa: str = "rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz"  # D20 (2026-11-18
+    # amendment, F4 Q1=B) + C1 (2026-11-20 cluster ruling) + P14 (2026-11-23):
+    # gold is the single all-in superset — Zicclsm executes misaligned scalar
+    # ld/st (the CL ADR-0005/0043 execute profile) while misaligned AMO/SC/LR
+    # still trap, and Zba/Zbb/Zbc/Zbs + Zfh + Zbkb/Zbkx + Zicond + Zicntr +
+    # Zicboz keep Spike from trapping the bit-manip/clmulr/Zfh-fcvt/brev8-pack/
+    # xperm/czero/rdcycle/cbo.zero encodings the CL executes.  Zicboz, NOT
+    # bare zicbo (the Spike fork rejects `zicbo` hard at startup).  zicbom/
+    # zicbop stay OUT (no coverage).  Superset-safe: one string EVERYWHERE
+    # (this default, run_cosim.py --isa, run_cosim_all.sh cosim_isa()) so no
+    # family map can silently drop _zicclsm again.
     start_pc: int = 0x80000000
     priv: str = ""  # "" => Spike's DEFAULT_PRIV ("MSU")
     exit_addr: int = 0x80001000
@@ -1137,57 +1156,14 @@ class CosimDriver:
             else:
                 self.res.sc_unjudgeable += 1
 
-        # (6b) fflags as a SEPARATE architectural write — D10 + mapping M3
-        cl_fflags = None if rec.fflags is None else (rec.fflags & 0x1F)
-        sp_fflags_writes = [
-            w.val
-            for w in r.reg_writes
-            if w.kind == REG_CSR and w.num == CSR_FFLAGS
-        ]
-        if cl_fflags is not None:
-            if sp_fflags_writes:
-                if cl_fflags != (sp_fflags_writes[0] & 0x1F):
-                    diffs.append(
-                        FieldDiff(
-                            "fflags(write-set)",
-                            f"0x{cl_fflags:x}",
-                            f"0x{sp_fflags_writes[0] & 0x1F:x}",
-                            "M3: CL fcsr composite[4:0] vs Spike's "
-                            "0x001 write",
-                        )
-                    )
-            else:
-                cur = self._spike_csr(CSR_FFLAGS)
-                if cur is not None and cl_fflags != (cur & 0x1F):
-                    diffs.append(
-                        FieldDiff(
-                            "fflags(resulting-state)",
-                            f"0x{cl_fflags:x}",
-                            f"0x{cur & 0x1F:x}",
-                            "M3: Spike logged no fflags write here, so "
-                            "the CL's value is checked against the "
-                            "committed CSR",
-                        )
-                    )
-            if rec.fflags & 0xE0:
-                diffs.append(
-                    FieldDiff(
-                        "fflags-composite-frm-bits",
-                        f"0x{rec.fflags:02x}",
-                        "0x00-0x1f expected",
-                        "the CL's entry_fflags composite carries frm "
-                        "bits; Spike logs frm as its own 0x002 write",
-                    )
-                )
-        elif sp_fflags_writes:
-            diffs.append(
-                FieldDiff(
-                    "fflags(write-set)",
-                    "NO FFLAGS DEST on the CL entry",
-                    f"0x{sp_fflags_writes[0] & 0x1F:x}",
-                    "M3: Spike raised fflags, the CL has no fflags dest",
-                )
-            )
+        # (6b) fflags as a SEPARATE architectural write — D10 + mapping M3.
+        # P12: this standalone compare is superseded by M3's full three-view
+        # reconciliation inside the CSR write-set compare (7) below — the
+        # record's entry_fflags composite is expanded into fflags/frm/fcsr
+        # record-attributed CL entries by _cl_csr_map.  The old
+        # "fflags-composite-frm-bits" tripwire is RETIRED: the composite's
+        # frm[7:5] bits ARE the D9 contract (now reconciled as the 0x002
+        # view).
 
         # (7) CSR writes — D9 + M1/M2/M3/M4
         cl_csrs = self._cl_csr_map(rec, diffs)
@@ -1197,27 +1173,58 @@ class CosimDriver:
                 continue
             if w.num in self.EXCLUDE:  # M1
                 continue
-            if w.num == CSR_FFLAGS:  # handled above by M3
-                continue
             sp_csrs[w.num] = w.val
         for num in sorted(set(cl_csrs) | set(sp_csrs)):
             cv = cl_csrs.get(num)
             sv = sp_csrs.get(num)
             self.res.csr_entries_compared += 1
+            # M3 (P12): source "entry_fflags" = one of the three fcsr views
+            # derived from the record's composite.
+            fp_view = cv is not None and cv[1] == "entry_fflags"
+            mask = FP_VIEW_MASKS.get(num)
             if cv is not None and sv is not None:
-                if cv[0] != sv:  # both wrote: compare the written values
+                sval = (sv & mask) if fp_view else sv
+                if cv[0] != sval:  # both wrote: compare the written values
                     diffs.append(
                         FieldDiff(
                             f"csr{num:03x}",
                             f"0x{cv[0]:x}",
-                            f"0x{sv:x}",
+                            f"0x{sval:x}",
                             f"CL source={cv[1]}",
+                        )
+                    )
+                continue
+            if fp_view:
+                # M3 three-view reconciliation: this entry was derived from
+                # the record's fcsr composite, so it is a CL-side view-write.
+                if num == CSR_FCSR:
+                    # 0x003 is if-logged: compared only in the two-sided
+                    # case above (0x001/0x002 already pin the composite).
+                    continue
+                # Untouched view on a view-write: settle via M3's
+                # resulting-state rule — the CL's derived view value must
+                # equal Spike's *resulting* committed view (an inert
+                # same-value write by the renamable fflags class is not an
+                # architectural difference, a different value is).
+                cur = self._spike_csr(num)
+                if cur is not None and cv[0] != (cur & mask):
+                    diffs.append(
+                        FieldDiff(
+                            f"csr{num:03x}(resulting-state)",
+                            f"0x{cv[0]:x}",
+                            f"0x{cur & mask:x}",
+                            "M3: Spike logged no write of this fcsr view "
+                            "here, so the CL's composite-derived view is "
+                            "checked against the committed CSR",
                         )
                     )
                 continue
             # Exactly one side wrote.  M11: that is only an architectural
             # difference if the two machines' committed CSRs end up different,
-            # so settle it on state — both numbers go into the report.
+            # so settle it on state — both numbers go into the report.  The
+            # CL state comes from read_committed_csrs: ADR-0050 mapped read
+            # for the FP views 0x001/0x002/0x003, raw _state_csr storage
+            # otherwise (P12: never the raw dict for FP views).
             c_state, s_state, c_has = self._committed_csrs(num)
             if s_state is None and not c_has:
                 # M11b: the CSR is not addressable in EITHER machine (Spike
@@ -1269,10 +1276,13 @@ class CosimDriver:
 
         CL side: ``cosim_cl_readout.read_committed_csrs`` = the CSRFile's
         ``_state_csr[tid]``, which the model itself reads with
-        ``.get(csr_num, 0)`` (csr_file_cl.py:359).  A trap record's own
-        trap-write is still one clock edge away from that dict at this point,
-        which is exactly what makes an absent CL write visible as a state
-        difference rather than being papered over.
+        ``.get(csr_num, 0)`` (csr_file_cl.py:359) — EXCEPT the FP views
+        0x001/0x002/0x003 (P12): those route through the ADR-0050 mapped
+        read (``csr_file.read(tid, num)``) and NEVER the raw dict, whose key
+        0x002 is the legacy ``MISCREG_STATUS`` reset seed, not frm.  A trap
+        record's own trap-write is still one clock edge away from that state
+        at this point, which is exactly what makes an absent CL write
+        visible as a state difference rather than being papered over.
         """
         try:
             d = self.mods["read_committed_csrs"](self.tb)
@@ -1285,7 +1295,13 @@ class CosimDriver:
     def _cl_csr_map(
         self, rec, diffs: list[FieldDiff]
     ) -> dict[int, tuple[int, str]]:
-        """CL csr_writes -> {num: (value, source)} after M1/M2/M3/M4."""
+        """CL csr_writes -> {num: (value, source)} after M1/M2/M3/M4.
+
+        M3 (P12) is a THREE-VIEW EXPANSION: the entry_fflags composite is
+        not dropped — it is reconciled into fflags/frm/fcsr entries keyed by
+        the three FP view numbers, all attributed to the record (source
+        "entry_fflags").
+        """
         out: dict[int, tuple[int, str]] = {}
         ro_csr = is_read_only_csr(rec.encoding, rec.insn_len)  # M4
         for w in rec.csr_writes:
@@ -1294,7 +1310,17 @@ class CosimDriver:
                 continue
             if num == self.PRIV_KEY:  # M2 — compared via the priv field
                 continue
-            if num == CSR_FCSR and src == "entry_fflags":  # M3
+            if num == CSR_FCSR and src == "entry_fflags":  # M3 (P12)
+                # Full three-view reconciliation: expand the record's 8-bit
+                # fcsr composite into the three architectural views
+                # (RISC-V unpriv §11.5) and feed them to the CSR write-set
+                # compare as record-attributed CL entries —
+                # fflags=c&0x1F <-> 0x001, frm=(c>>5)&7 <-> 0x002,
+                # fcsr=c <-> 0x003 (if-logged).
+                c = val & 0xFF
+                out[CSR_FFLAGS] = (c & 0x1F, "entry_fflags")
+                out[CSR_FRM] = ((c >> 5) & 0x7, "entry_fflags")
+                out[CSR_FCSR] = (c, "entry_fflags")
                 continue
             if ro_csr is not None and num == ro_csr and src == "wb_write":
                 cur = self._spike_csr(num)  # M4: still value-checked

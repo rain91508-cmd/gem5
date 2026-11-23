@@ -15,9 +15,10 @@
 #   MISMATCH -> FAIL      (first divergence; detail carries commit/pc/field)
 #   cycles cap hit w/o halt -> TIMEOUT;  crash/no-record -> ERROR
 #
-# ISA coverage (D20 + C1 cluster ruling 2026-11-20): one all-in gold ISA
-# string rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh for every family (see
-# cosim_isa() below). KNOWN EXCLUSIONS (skipped
+# ISA coverage (D20 + C1 cluster ruling 2026-11-20 + P14 2026-11-23): one
+# all-in gold ISA string
+# rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz for every
+# family (see cosim_isa() below). KNOWN EXCLUSIONS (skipped
 # with status=SKIPPED, reported, never run): uziccid (custom, Spike has no
 # implementation), hypervisor/svadu (needs the H extension; D20 defers it).
 # A test whose ISA string Spike rejects also lands as SKIPPED, not ERROR.
@@ -115,23 +116,26 @@ cosim_cap() {
 }
 
 # Map the test family to a Spike --isa string (D20; C1 cluster ruling
-# 2026-11-20).  C1: the gold ISA is the SINGLE all-in superset
-# rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh EVERYWHERE — every entry below emits it
+# 2026-11-20; P14 2026-11-23).  C1+P14: the gold ISA is the SINGLE all-in
+# superset rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz
+# EVERYWHERE — every entry below emits it
 # (the old per-family entries dropped _zicclsm and silently re-broke the
 # misaligned profile; the superset is Spike-safe for every family).  The
 # per-family case arms are kept only so the map stays greppable per family.
+# Zicboz, NOT bare zicbo (the Spike fork rejects `zicbo` hard at startup);
+# zicbom/zicbop stay OUT (no coverage).
 # The COSIM_ISA_MAP empty-escape (documented "disable the widening") stays
 # D20-gold rv64gc_zicclsm — it too must keep _zicclsm (C1: all entries).
 cosim_isa() {
   local t="$1"
   if [ -z "${COSIM_ISA_MAP:-1}" ]; then echo rv64gc_zicclsm; return; fi
   case "$t" in
-    *uzba*|*uzbb*|*uzbc*)            echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh ;;
-    *uzbkb*|*uzbkx*)                 echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh ;;
-    *uzicond*)                       echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh ;;
-    *mzicbo*|*zicbo*)                echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh ;;
-    *uzfh*)                          echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh ;;
-    *)                               echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh ;;
+    *uzba*|*uzbb*|*uzbc*)            echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz ;;
+    *uzbkb*|*uzbkx*)                 echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz ;;
+    *uzicond*)                       echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz ;;
+    *mzicbo*|*zicbo*)                echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz ;;
+    *uzfh*)                          echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz ;;
+    *)                               echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz ;;
   esac
 }
 

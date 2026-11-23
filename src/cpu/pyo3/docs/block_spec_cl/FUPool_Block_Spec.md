@@ -322,7 +322,9 @@ On `fu_operand` (Execute cycle), per request:
    - MRET + misa.C==0: actual_target &= ~0x2         # IALIGN mepc[1] mask
    - ma_fetch: target 2-mod-4 with misa.C==0 → fault (FAULT_TYPE_MISALIGNED_FETCH)
 7. Arrayed packaging: result_data[d] = {valid: d<dest_count, data: dest_vals[d]}
-   - NaN-boxing (write side): 32-bit single float dests |= 0xFFFFFFFF00000000 (D8)
+   - NaN-boxing (write side, by DEST FORMAT — D8 width-generalized 2026-11-23):
+     16-bit half float dests |= 0xFFFFFFFFFFFF0000 (Zfh); 32-bit single float
+     dests |= 0xFFFFFFFF00000000; 64-bit double dests untouched
    - fflags dest population + OR-accrual (D9); wbinfo.new_csr_val (+ misa.C WARL guard)
 8. branch_mispredict = (actual_target != inst.pred_target)   # FUPool computes (CONTEXT)
    - suppressed when fault_detect (trap owns the redirect) or trigger match
@@ -391,8 +393,9 @@ type comes from `op_class`, read by Commit (pyisa ADR 0002).
 | ma_fetch fault | control-flow target 2-mod-4 with `misa.C==0` → `FAULT_TYPE_MISALIGNED_FETCH` (mcause=0, mtval=target) | plan-set 2026-08-13 mi-mafetch GRILL DECISION 3 |
 | C-9 misaligned-atomic fault (F4, 2026-11-19) | misaligned **AMO/SC/LR** effective address (`eff_addr % size != 0`, detected in pyisa atomic `compute()`, ADR 0002) → `fault_type=5` (LR, load access fault) / `7` (SC/AMO, store/AMO access fault), mtval=EA (F1 class table). Fault routing only — NO `fu_complete_lsq_*` (the access never reaches the memory system; no partial effect). **Scalar misaligned ld/st do NOT fault** — the ADR-0005/0043 split-and-execute profile is preserved (grill Q1=B); the cosim gold is `rv64gc_zicclsm` (ADR 0013 D20 amendment). Cause numbers per the zicclsm gold: without Zicclsm the same accesses raise 4/6. | plan-set 2026-11-18 grill Q1=B + P5 rulings |
 | Return-from-trap state dict | mret/sret/mnret: FUPool **computes** `bundle.trap_updates = {PRV_KEY: new_prv, 0x300: new_mstatus}` (mirror pyisa `do_mret`/`do_sret`; mstatus_pre snapshot from ReadOperand); Commit **applies** at ROB head. Exceptions: no `trap_updates` — the dict is built at Commit head-time from FaultInfo | ADR 0040 Mechanism 1+2 final design (2026-08-21) + plan-set 2026-08-24 head-time trap generator |
-| NaN-boxing (D8) | 32-bit single reads unbox to canonical qNaN on bad box; 32-bit single float-dest writes re-box (`|= 0xFFFFFFFF00000000`) | plan-set 2026-08-10 fp (D8); load side ADR 0036 |
+| NaN-boxing (D8, width-generalized 2026-11-23) | FP-register reads unbox by FORMAT: 16-bit read of a badly-boxed reg → canonical h-NaN `0x7E00`; 32-bit single read → canonical qNaN on bad box; float-dest writes re-box by dest format: 16-bit `\|= 0xFFFFFFFFFFFF0000`, 32-bit `\|= 0xFFFFFFFF00000000`, 64-bit untouched | plan-set 2026-08-10 fp (D8); plan-set 2026-11-23 zfh-hbox (P10); load side ADR 0036 |
 | fflags dest (D9) | fflags dest populated at FUPool: `od[fflags_src] | (flags & 0x1F)`; fcsr-family CSR ops write `new_csr_val & 0xFF`; forwarded to ROB retire record (no CSRFile commit write) | plan-set 2026-08-10 fp (D9); ADR 0050 (d9-revision) |
+| int→FP convert flags (P11, 2026-11-23) | the pyisa compute bodies raise IEEE flags via golden helper `int_to_float_cvt` (ADR 0037 exact-Fraction single-rounding): NX ⟺ rounded result ≠ i; f16 overflow (judged AFTER rounding: \|i\| ≥ 65520 → OF\|NX + ±inf; 65505–65519 → NX only) → OF\|NX; f32/f64 never overflow on int inputs; never NV/UF/DZ. Applies to `fcvt.{s,d,h}.{w,wu,l,lu}` (RNE regime). `fmv.*`/`fli.*` raise nothing. FP→FP narrowing flags + vector fflags accrual = recorded OPEN gaps | plan-set 2026-11-23 zfh-hbox (P11); ADR 0037 helper policy |
 | misa.C WARL | write clearing misa.C (0x301 bit 2) is ignored when `inst.npc % 4 != 0` | plan-set 2026-08-13 mi-mafetch PRIMARY |
 
 > **Divide-by-zero is NOT a fault** (RISC-V M-extension is non-trapping: div-by-zero →

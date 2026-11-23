@@ -2312,3 +2312,58 @@ class TestDesignBComputeAgeKey:
         assert dut.pending_violation_seqnum == 100, (
             "the far-younger load must still win the re-scan"
         )
+
+
+# ---------------------------------------------------------------------------
+# Plan-set P10 (Zfh) — flh 16-bit NaN-boxing at the load-result boundary
+# ---------------------------------------------------------------------------
+
+
+class TestFlhNaNBox16:
+    """Plan-set P10 (ADR 0036 extension to flh): 16-bit half load boxing.
+
+    A float-dest size==2 load (flh) NaN-boxes with the 48-bit mask in
+    _finalize_load_data; an int dest (lh/lhu) is never boxed.
+    """
+
+    @staticmethod
+    def _run_size2_load(dest_phys_reg):
+        dut = make_lq_core()
+        resp_calls = []
+        dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
+        dut.insert(
+            0,
+            seqnum=1,
+            size=2,
+            is_signed=False,
+            dest_phys_reg=dest_phys_reg,
+            sq_head=0,
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()  # fsm -> translated
+        dut.sim_tick()  # fsm -> waiting_resp
+        dut.dcache_resp(
+            LoadDCacheResp(idx=0, is_frag1=False, data=0xBC66, fault=0)
+        )
+        dut.sim_tick()  # fsm -> complete, lsq_execute_resp fires
+        assert len(resp_calls) == 1
+        return resp_calls[0][0]
+
+    def test_flh_float_dest_nan_boxed(self):
+        """flh into a float reg: resp result carries the 48-bit box.
+
+        Spike gold (rv64uzfh-v-fcvt_w @4510): flh f10 writes
+        0xffffffffffffbc66, not the raw 0xbc66.
+        """
+        from o3.params import O3Params as P
+
+        bundle = self._run_size2_load(P.FlatIndexBase_Float + 8)
+        assert bundle.result == 0xFFFFFFFFFFFFBC66
+
+    def test_lh_int_dest_not_boxed(self):
+        """size==2 to an INT dest (lh/lhu) is sign/zero-extended but never
+        NaN-boxed (the float-dest flat-index gate)."""
+        bundle = self._run_size2_load(8)
+        assert bundle.result == 0xBC66

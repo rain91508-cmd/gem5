@@ -47,6 +47,17 @@ memory-store writes.
 - **D9 CSR scope**: compare architectural CSRs (trap + explicit CSR-instruction
   writes); **exclude `time`/`mcycle`/`minstret`/`cycle`/counters** — the CL is
   cycle-accurate, Spike is CPI=1, so those can never agree.
+  **FP-CSR three-view reconciliation (P12, 2026-11-23):** `fflags`(0x001)/
+  `frm`(0x002)/`fcsr`(0x003) are three views of ONE committed 8-bit register
+  (RISC-V unpriv §11.5; ADR 0038 + D9 extension; ADR 0050 mapped access). The
+  CL commits the composite once (D9 fflags write port); Spike logs per-view
+  writes. The compare is representation-invariant: the driver derives the three
+  view entries from the record's `entry_fflags` composite (`c&0x1F`, `(c>>5)&7`,
+  `c&0xFF`) and feeds them into the CSR write-set compare as record-attributed
+  CL entries, so Spike's view writes are two-sided compares; untouched views on
+  view-writes settle via the resulting-state rule. The one-sided state source
+  for these views is the ADR-0050 mapped read — NEVER the raw `_state_csr` dict
+  (its key 0x002 is a legacy `MISCREG_STATUS` seed).
 - **D10 FP**: compare the **raw 64-bit** FP register value (no NaN-boxing
   canonicalization on either side) and `fflags` as a **separate** architectural
   write, not folded into the FP value. A boxing disagreement is a CL finding, not a
@@ -141,6 +152,16 @@ These are the crux — each is a place where "just compare" is wrong:
   — Zicclsm disables the misaligned-exception route but atomics still require
   alignment — and the CL raises exactly those (ADR 0043 C-9, FUPool §3.5
   C-9 row).
+- **D20 gold-ISA extension notes:** (2026-11-20 C1 cluster ruling) the gold
+  widened to the all-in superset `rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh` (one
+  string for every family). **(P14, 2026-11-23):** extended again to
+  `rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz` — the
+  Zbkb/Zbkx/Zicond/Zicntr/Zicboz families (brev8/pack*/xperm*/czero.*/counter
+  CSRs/cbo.zero) were missing and Spike illegal-instruction-trapped on them
+  (`trapped: CL False | Spike True`) while the CL executed them. Use `zicboz`,
+  not bare `zicbo` (Spike rejects the latter at startup). Superset-safe
+  (z* extensions set no misa bits); same class as the C1 widen; Spike-config
+  standing obligation, triaged as config.
 - **D8/D12 fetch-trap record amendment (2026-11-20, grill Q2, plan-set
   `2026-11-20-plan-set-ci-run-44614833754-p6-p7.md` P7/M1+M2):** a trap raised
   on the instruction-FETCH side (instruction page/access fault, misaligned

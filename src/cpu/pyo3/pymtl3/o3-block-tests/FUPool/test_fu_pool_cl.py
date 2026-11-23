@@ -17,7 +17,9 @@ from conftest import (
     make_add_instruction,
     make_add_operands,
     make_csr_instruction,
+    make_fcvt_h_w_instruction,
     make_float_add_instruction,
+    make_fmv_x_h_instruction,
     make_fupool,
 )
 
@@ -745,3 +747,118 @@ class TestFpCsrAccessFsOff:
         bundle = self._run_csr_access(0x305, FPUStatus.OFF)  # mtvec
         assert bundle.fault_detect is False
         assert bundle.fault_type == 0
+
+
+# ---------------------------------------------------------------------------
+# Plan-set P10 (Zfh) — 16-bit half NaN-boxing at the FUPool boundaries
+# ---------------------------------------------------------------------------
+
+
+class TestZfhHBox16:
+    """Plan-set P10 (D8 width-generalized): 16-bit half NaN-boxing.
+
+    Write side: every architectural write of a 16-bit half into a 64-bit FP
+    physical register is NaN-boxed (|= 0xFFFFFFFFFFFF0000) before result_data.
+    Read side (ADR 0038 D8 mirror): a 16-bit FP-register read whose upper 48
+    bits are not all 1s yields the canonical h-NaN 0x7E00 (Spike
+    defaultNaNF16UI).
+    """
+
+    def test_fcvt_h_w_result_nan_boxed_16bit(self):
+        """fcvt.h.w float-dest result is NaN-boxed with the 48-bit mask.
+
+        Spike gold (rv64uzfh-v-fcvt @4512): fcvt.h.w f10,a0 writes
+        0xffffffffffff4000, not the raw 0x4000.
+        """
+        from o3.interfaces.fu_complete_ifc import WBInfo
+        from o3.interfaces.fu_operand_ifc import FUOperandReq
+        from o3.params import O3Params as P
+        from pyisa.riscv.fp import FPUStatus
+
+        dut = make_fupool()
+        resp = dut.getUnit_float(P.OpClass_FloatCvt)
+        fu_idx = resp.fu_idx
+
+        inst = make_fcvt_h_w_instruction(rd=10, rs1=10)
+        assert inst.category == "FPU_INT_TO_FLOAT"
+        # ReadOperandBaseCL stamps inst.mstatus_fs at Execute time (see
+        # test_end_to_end_fadds_through_fupool): without the stamp the FS=off
+        # illegal-instruction trap fires and no result is packaged.
+        inst.mstatus_fs = FPUStatus.DIRTY
+
+        req = FUOperandReq(
+            valid=True,
+            inst=inst,
+            operands_data=[2, 0, 0, 0],
+            op_class=P.OpClass_FloatCvt,
+            seqnum=1,
+            dest_count=1,
+            fu_idx=fu_idx,
+            squashed=False,
+            wbinfo=WBInfo(dest_phys_reg=[P.FlatIndexBase_Float + 8, 0]),
+        )
+        dut.fu_operand_float(req)
+
+        assert dut.pending_compute_float[fu_idx].valid is True
+        assert (
+            dut.pending_compute_float[fu_idx].fault_detect is False
+        ), "fcvt.h.w should compute cleanly"
+        # fcvt.h.w of 2 -> half 2.0 = 0x4000, boxed |= 0xFFFFFFFFFFFF0000
+        assert (
+            dut.pending_compute_float[fu_idx].result_data[0].data
+            == 0xFFFFFFFFFFFF4000
+        )
+
+    def test_fmv_x_h_read_unbox_bad_box_is_canonical_hnan(self):
+        """ADR 0038 D8 mirror (16-bit): fmv.x.h of a badly-boxed reg yields
+        the canonical h-NaN 0x7E00, not the raw low 16 bits."""
+        from o3.interfaces.fu_complete_ifc import WBInfo
+        from o3.interfaces.fu_operand_ifc import FUOperandReq
+        from o3.params import O3Params as P
+        from pyisa.riscv.fp import FPUStatus
+
+        dut = make_fupool()
+        resp = dut.getUnit_float(P.OpClass_FloatCvt)
+        fu_idx = resp.fu_idx
+
+        inst = make_fmv_x_h_instruction(rd=10, rs1=10)
+        assert inst.category == "FPU_FLOAT_TO_INT"
+        inst.mstatus_fs = FPUStatus.DIRTY
+
+        req = FUOperandReq(
+            valid=True,
+            inst=inst,
+            # raw 0x4000 in the 64-bit reg: NOT a legal 0xffffffffffff box
+            operands_data=[0x0000000000004000, 0, 0, 0],
+            op_class=P.OpClass_FloatCvt,
+            seqnum=1,
+            dest_count=1,
+            fu_idx=fu_idx,
+            squashed=False,
+            # INT dest: the write-side box never applies to x-reg results
+            wbinfo=WBInfo(dest_phys_reg=[8, 0]),
+        )
+        dut.fu_operand_float(req)
+
+        assert dut.pending_compute_float[fu_idx].valid is True
+        assert dut.pending_compute_float[fu_idx].fault_detect is False
+        # read unbox -> canonical h-NaN 0x7E00 (sign-extends to itself)
+        assert dut.pending_compute_float[fu_idx].result_data[0].data == 0x7E00
+
+    def test_nan_box_fp_operand_width_rules(self):
+        """D8 width-parameterized read mirror: 16/32-bit bad box collapses to
+        the canonical NaN (0x7E00 / 0x7FC00000); well-boxed values pass their
+        low bits; 64-bit values pass through untouched."""
+        from o3.fu_pool_cl import _nan_box_fp_operand
+
+        # 16-bit (Zfh): the upper 48 bits must be all 1s
+        assert _nan_box_fp_operand(0x0000000000004000, 16) == 0x7E00
+        assert _nan_box_fp_operand(0xFFFFFFFFFFFF4000, 16) == 0x4000
+        assert _nan_box_fp_operand(0xFFFFFFFFFFFFBC66, 16) == 0xBC66
+        # 32-bit D8 rule unchanged
+        assert _nan_box_fp_operand(0x0000000040800000, 32) == 0x7FC00000
+        assert _nan_box_fp_operand(0xFFFFFFFF40800000, 32) == 0x40800000
+        # 64-bit passes through
+        assert (
+            _nan_box_fp_operand(0x123456789ABCDEF0, 64) == 0x123456789ABCDEF0
+        )

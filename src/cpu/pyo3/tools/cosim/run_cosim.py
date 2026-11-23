@@ -71,10 +71,12 @@ def main():
     ap.add_argument("--elf", default=None, help="explicit ELF path")
     ap.add_argument(
         "--isa",
-        default="rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh",
+        default="rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz",
         help="Spike --isa string (D20 amendment 2026-11-18, F4 Q1=B; "
-        "C1 cluster ruling 2026-11-20: gold is the single all-in "
-        "superset rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh)",
+        "C1 cluster ruling 2026-11-20; P14 2026-11-23: gold is the "
+        "single all-in superset "
+        "rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz "
+        "— zicboz, NOT bare zicbo; zicbom/zicbop out)",
     )
     ap.add_argument("--start-pc", type=lambda x: int(x, 0), default=0x80000000)
     ap.add_argument("--priv", default="", help="'' => Spike default (MSU)")

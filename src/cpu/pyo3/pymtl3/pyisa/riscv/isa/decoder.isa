@@ -3023,55 +3023,79 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x68: decode CONV_SGN {
                     0x0: fcvt_s_w({{
-                        Fd_bits = float32_to_bits(float(Rs1_sw))
+                        _cvt = int_to_float_cvt(Rs1_sw, 32)
+                        Fd_bits = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_s_wu({{
-                        Fd_bits = float32_to_bits(float(Rs1_uw & 0xFFFFFFFF))
+                        _cvt = int_to_float_cvt(Rs1_uw & 0xFFFFFFFF, 32)
+                        Fd_bits = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_s_l({{
-                            Fd_bits = float32_to_bits(float(Rs1_ud))
+                            _cvt = int_to_float_cvt(Rs1_ud, 32)
+                            Fd_bits = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_s_lu({{
-                            Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+                            _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 32)
+                            Fd_bits = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                 }
                 0x69: decode CONV_SGN {
                     0x0: fcvt_d_w({{
-                        Fd_bits = float64_to_bits(float(Rs1_sw))
+                        _cvt = int_to_float_cvt(Rs1_sw, 64)
+                        Fd_bits = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_d_wu({{
-                        Fd_bits = float64_to_bits(float(Rs1_uw & 0xFFFFFFFF))
+                        _cvt = int_to_float_cvt(Rs1_uw & 0xFFFFFFFF, 64)
+                        Fd_bits = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_d_l({{
-                            Fd_bits = float64_to_bits(float(Rs1_sd))
+                            _cvt = int_to_float_cvt(Rs1_sd, 64)
+                            Fd_bits = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_d_lu({{
-                            Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+                            _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 64)
+                            Fd_bits = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                 }
                 0x6a: decode CONV_SGN {
                     0x0: fcvt_h_w({{
-                        Fd_bits = float16_to_bits(float(Rs1_sw))
+                        _cvt = int_to_float_cvt(Rs1_sw, 16)
+                        Fd_bits = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_h_wu({{
-                        Fd_bits = float16_to_bits(float(Rs1_uw & 0xFFFFFFFF))
+                        _cvt = int_to_float_cvt(Rs1_uw & 0xFFFFFFFF, 16)
+                        Fd_bits = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_h_l({{
-                            Fd_bits = float16_to_bits(float(Rs1_ud))
+                            _cvt = int_to_float_cvt(Rs1_ud, 16)
+                            Fd_bits = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_h_lu({{
-                            Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+                            _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 16)
+                            Fd_bits = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                 }

@@ -113,6 +113,7 @@ from .fp import (
     i64_to_f16,
     i64_to_f32,
     i64_to_f64,
+    int_to_float_cvt,
     isNaNF16UI,
     isNaNF32UI,
     isNaNF64UI,

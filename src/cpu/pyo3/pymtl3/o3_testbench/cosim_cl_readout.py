@@ -804,19 +804,31 @@ def read_committed_csrs(tb, tid: int = 0) -> Dict[int, int]:
     after the retire tick (registered pending slot).
 
     RAW-STORAGE COMPARE CONTRACT (P1 dependency note, 2026-11-17):
-    ``read_committed_csrs`` compares RAW ``_state_csr`` storage (M11), so
-    every CSR the harness compares must be STORAGE-RESIDENT in the CSR
-    file — e.g. the mstatus WARL legalization (SD/VS/MPP) must be applied
-    at WRITE time into ``_state_csr[0x300]``, not only in the read-side
-    ``_derive_status_view``, or the compare sees the unlegalized word.
+    ``read_committed_csrs`` compares RAW ``_state_csr`` storage (M11) for
+    every NON-FP CSR, so each such CSR the harness compares must be
+    STORAGE-RESIDENT in the CSR file — e.g. the mstatus WARL legalization
+    (SD/VS/MPP) must be applied at WRITE time into ``_state_csr[0x300]``,
+    not only in the read-side ``_derive_status_view``, or the compare sees
+    the unlegalized word.
 
-    NOTE (CSR-FILE BEHAVIOUR, observer does not change it): key 0x002 is the
-    architectural CSR number for frm, yet this model stores 0x1800 there --
-    not a clean 3-bit frm -- so ``_state_csr[0x002]`` is NOT a usable frm
-    store.  frm must be compared through the 0x003 (fcsr) composite,
-    bits [7:5].
+    FP-CSRVIEWS (P12, post-ADR-0050): fflags(0x001)/frm(0x002)/fcsr(0x003)
+    are three views of ONE logical FP status register
+    (fcsr = frm[7:5]|fflags[4:0], RISC-V unpriv §11.5) and are NOT raw
+    storage keys — the dict's key 0x002 is the legacy ``MISCREG_STATUS``
+    reset seed, NOT frm (and the D9-1 arch copy at key 0x003 is retired by
+    ADR 0050).  Their values therefore come from the ADR-0050 MAPPED READ
+    (``csr_file.read(tid, num)``), which overwrites those three keys here;
+    the raw dict is never consulted for the FP views.
     """
-    return dict(tb.core.iew.csr_file._state_csr[tid])
+    d = dict(tb.core.iew.csr_file._state_csr[tid])
+    # P12 (M11 mapped-read routing): the FP views 0x001/0x002/0x003 come
+    # from the ADR-0050 mapped read — NEVER the raw _state_csr dict (whose
+    # key 0x002 is the legacy MISCREG_STATUS seed).
+    _rd = tb.core.iew.csr_file.read.method
+    d[0x001] = int(_rd(tid, 0x001)) & 0x1F
+    d[0x002] = int(_rd(tid, 0x002)) & 0x07
+    d[0x003] = int(_rd(tid, 0x003)) & 0xFF
+    return d
 
 
 def read_sc_reservation(tb, tid: int = 0) -> Tuple[bool, int]:

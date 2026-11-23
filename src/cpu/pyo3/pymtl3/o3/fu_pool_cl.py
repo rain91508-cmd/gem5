@@ -262,68 +262,101 @@ def _fsgnj_spec_check(inst_name, fs1_bits, fs2_bits, actual_fd):
 # --------------------------------------------------------------------------
 # D8 — RISC-V NaN-boxing (FLEN=64) at the FUPool FU layer.
 #
-# RISC-V unpriv spec §NaN-boxing: a 32-bit single stored in a 64-bit float
-# register is NaN-boxed as 0xffffffff_xxxxxxxx. A 32-bit single READ from a
-# reg whose high 32 bits != 0xffffffff must return the canonical qNaN
-# 0x7fc00000 (not the raw low 32). This is the register-read side of the
-# invariant whose load-result side already lives in lq_core_cl._finalize_load_data.
+# RISC-V unpriv spec §NaN-boxing: a 16-bit half (Zfh) / 32-bit single stored
+# in a 64-bit float register is NaN-boxed as 0xffffffffffff_xxxx /
+# 0xffffffff_xxxxxxxx. A 16/32-bit value READ from a reg whose box bits are
+# not all 1s must return the canonical NaN 0x7e00 / 0x7fc00000 (not the raw
+# low bits). This is the register-read side of the invariant whose
+# load-result side already lives in lq_core_cl._finalize_load_data.
 #
 # The width source is the instruction class: in the FPU clusters this model
 # assigns (FPU_RR/FPU_RI/FPU_COMPARE/FPU_FMA) the class-name suffix `_s`
-# means every float operand is a 32-bit single; `_d`/`_h` mean 64/16-bit.
-# Fmvp_d_x (the only non-suffixed class in those clusters) is a 64-bit op
-# (suffix `_x`) → correctly treated as NOT 32-bit.
+# means every float operand is a 32-bit single; `_h` means a 16-bit half;
+# `_d`/`_x` mean 64-bit. Fmvp_d_x (the only non-suffixed class in those
+# clusters) is a 64-bit op (suffix `_x`) → correctly treated as 64-bit.
 # --------------------------------------------------------------------------
-def _fp_inst_reads_32bit(inst):
-    """True if this FPU op's float sources are 32-bit singles.
+def _fp_inst_read_width(inst):
+    """FP-register READ width of this FPU op's float source: 16/32/64.
 
-    The four FPU categories this model assigns (FPU_RR/RI/COMPARE/FMA) all
-    name their 32-bit variants with a `_s` class suffix; the register file
-    stores every single NaN-boxed in the 64-bit reg, so reads must unbox.
+    The trailing class-name token is the float source format in the FPU
+    categories this model assigns (FPU_RR/RI/COMPARE/FMA/FLOAT_TO_INT):
+    `_s` = 32-bit single, `_h` = 16-bit half (Zfh), anything else = 64-bit.
+    The register file stores every single/half NaN-boxed in the 64-bit reg,
+    so 16/32-bit reads must unbox (fcvt_s_h reads a half, fcvt_h_s a single:
+    the trailing token is the SOURCE format for fcvt too).
     """
-    return type(inst).__name__.endswith("_s")
+    name = type(inst).__name__
+    if name.endswith("_s"):
+        return 32
+    if name.endswith("_h"):
+        return 16
+    return 64
 
 
-def _fp_inst_result_is_32bit(inst):
-    """True if this FPU op PRODUCES a 32-bit single (float-reg dest).
+def _fp_inst_result_width(inst):
+    """FP-register write width of this FPU op's float dest: 16/32/64.
 
-    Covers the `_s`-suffixed RR/RI/FMA/COMPARE classes plus the int→float
-    converters whose class names do NOT end in `_s` but still write a single:
-    fmv.w.x and the fcvt.s.* family (fcvt_s_w, fcvt_s_l, fcvt_s_wu, ...).
+    Covers the `_s`/`_h`-suffixed RR/RI/FMA/COMPARE classes plus the
+    int→float converters whose class names do NOT carry the dest format:
+    fmv.w.x / fmv.h.x and the fcvt.*.* family (fcvt_s_w, fcvt_h_w, ...).
     The dest register class (float vs int) is checked at the call site.
 
     R2-C: fcvt result width is derived from the DEST format (the token right
     after `fcvt_`), NOT the trailing class suffix — fcvt_d_s has class name
     ending `_s` but produces a 64-bit double, and the old suffix check
-    NaN-boxed (clobbered) its 64-bit result. Only a `s` DEST is 32-bit.
+    NaN-boxed (clobbered) its 64-bit result. Only an `s` DEST is 32-bit, an
+    `h` DEST 16-bit (Zfh plan-set P10).
     """
     mnem = getattr(inst, "mnemonic", "")
     if mnem.startswith("fcvt_"):
-        return mnem.split("_", 2)[1] == "s"
-    if type(inst).__name__.endswith("_s"):
-        return True
-    return mnem == "fmv_w_x"
+        dest_tok = mnem.split("_", 2)[1]
+        if dest_tok == "h":
+            return 16
+        return 32 if dest_tok == "s" else 64
+    if mnem == "fmv_w_x":
+        return 32
+    if mnem == "fmv_h_x":
+        return 16
+    name = type(inst).__name__
+    if name.endswith("_s"):
+        return 32
+    if name.endswith("_h"):
+        return 16
+    return 64
 
 
-def _nan_box_fp_operand(val, is_32bit, seq=None):
-    """RISC-V NaN-boxing for a 32-bit single READ from a 64-bit float reg.
+def _nan_box_fp_operand(val, width, seq=None):
+    """RISC-V NaN-boxing for a 16/32-bit float READ from a 64-bit float reg.
 
-    is_32bit=False → pass the 64-bit value through untouched (64-bit double
-    or 16-bit half reads are not NaN-box-unboxed at the FLEN=64 boundary).
-    is_32bit=True → if the high 32 bits are not the 0xffffffff NaN-box,
+    width=64 → pass the 64-bit value through untouched (64-bit double reads
+    are not NaN-box-unboxed at the FLEN=64 boundary).
+    width=32 → if the high 32 bits are not the 0xffffffff NaN-box,
     return the canonical qNaN 0x7fc00000; else return the low 32 bits.
+    width=16 → if the upper 48 bits are not the 0xffffffffffff NaN-box,
+    return the canonical h-NaN 0x7e00 (Spike defaultNaNF16UI); else return
+    the low 16 bits.
     """
-    if not is_32bit:
-        return val
-    if (val >> 32) != 0xFFFFFFFF:
-        if os.environ.get("BGE_DEBUG"):
-            print(
-                f"[NAN_BOX] seq={seq} high32=0x{val >> 32:08x} != 0xffffffff "
-                f"-> canonical qNaN 0x7fc00000",
-                flush=True,
-            )
-        return 0x7FC00000
-    return val & 0xFFFFFFFF
+    if width == 32:
+        if (val >> 32) != 0xFFFFFFFF:
+            if os.environ.get("BGE_DEBUG"):
+                print(
+                    f"[NAN_BOX] seq={seq} high32=0x{val >> 32:08x} != 0xffffffff "
+                    f"-> canonical qNaN 0x7fc00000",
+                    flush=True,
+                )
+            return 0x7FC00000
+        return val & 0xFFFFFFFF
+    if width == 16:
+        if (val >> 16) != 0xFFFFFFFFFFFF:
+            if os.environ.get("BGE_DEBUG"):
+                print(
+                    f"[NAN_BOX] seq={seq} high48=0x{val >> 16:012x} != "
+                    f"0xffffffffffff -> canonical h-NaN 0x7e00",
+                    flush=True,
+                )
+            return 0x7E00
+        return val & 0xFFFF
+    return val
 
 
 class FUPoolCL(Component):
@@ -1246,18 +1279,24 @@ class FUPoolCL(Component):
                     bundle.sq_idx = req.sq_idx
 
                     if extracted is not None:
-                        # D8 (write side): a 32-bit single RESULT written to a
-                        # float reg must be NaN-boxed (high 32 = 0xffffffff) so
-                        # the register file stays consistent with the read-side
-                        # NaN-box check (_nan_box_fp_operand) and the load-side
-                        # boxing (lq_core_cl._finalize_load_data). feq.s etc.
+                        # D8 (write side, width-generalized — Zfh plan-set
+                        # P10): a 16-bit half / 32-bit single RESULT written
+                        # to a float reg must be NaN-boxed (half: high 48 =
+                        # 0xffffffffffff; single: high 32 = 0xffffffff) so
+                        # the register file stays consistent with the
+                        # read-side NaN-box check (_nan_box_fp_operand) and
+                        # the load-side boxing
+                        # (lq_core_cl._finalize_load_data). feq.s etc.
                         # write INT dests — the flat-index class check below
                         # skips them. Gate to FPU categories (some VEC classes
-                        # also end in `_s` but have their own result encoding).
-                        _result_is32 = getattr(
-                            req.inst, "category", ""
-                        ).startswith("FPU") and _fp_inst_result_is_32bit(
-                            req.inst
+                        # also end in `_s`/`_h` but have their own result
+                        # encoding).
+                        _result_width = (
+                            _fp_inst_result_width(req.inst)
+                            if getattr(req.inst, "category", "").startswith(
+                                "FPU"
+                            )
+                            else 0
                         )
                         # Copy dest_vals
                         for d in range(
@@ -1268,14 +1307,17 @@ class FUPoolCL(Component):
                         ):
                             bundle.result_data[d].valid = d < req.dest_count
                             _rd_val = extracted.dest_vals[d]
-                            if _result_is32:
+                            if _result_width in (16, 32):
                                 _flat = bundle.wbinfo.dest_phys_reg[d]
                                 if (
                                     P.FlatIndexBase_Float
                                     <= _flat
                                     < P.FlatIndexBase_Vec
                                 ):
-                                    _rd_val |= 0xFFFFFFFF00000000
+                                    if _result_width == 16:
+                                        _rd_val |= 0xFFFFFFFFFFFF0000
+                                    else:
+                                        _rd_val |= 0xFFFFFFFF00000000
                             bundle.result_data[d].data = _rd_val
                         bundle.eff_addr = extracted.eff_addr
                         bundle.fault_detect = extracted.fault_detect
@@ -1721,47 +1763,48 @@ class FUPoolCL(Component):
 
             # --- Float cluster ---
             elif category == "FPU_RR":
-                # D8: 32-bit single sources are NaN-boxed in the 64-bit reg.
-                _is32 = _fp_inst_reads_32bit(inst)
+                # D8: 32-bit single / 16-bit half sources are NaN-boxed in
+                # the 64-bit reg.
+                _fp_w = _fp_inst_read_width(inst)
                 return FpuRROperands(
                     src_val_0=_nan_box_fp_operand(
-                        od[0] if len(od) > 0 else 0, _is32
+                        od[0] if len(od) > 0 else 0, _fp_w
                     ),
                     src_val_1=_nan_box_fp_operand(
-                        od[1] if len(od) > 1 else 0, _is32
+                        od[1] if len(od) > 1 else 0, _fp_w
                     ),
                 )
             elif category == "FPU_RI":
-                _is32 = _fp_inst_reads_32bit(inst)
+                _fp_w = _fp_inst_read_width(inst)
                 return FpuRIOperands(
                     src_val_0=_nan_box_fp_operand(
-                        od[0] if len(od) > 0 else 0, _is32
+                        od[0] if len(od) > 0 else 0, _fp_w
                     ),
                 )
             elif category == "FPU_FMA":
-                _is32 = _fp_inst_reads_32bit(inst)
+                _fp_w = _fp_inst_read_width(inst)
                 return FpuFMAOperands(
                     src_val_0=_nan_box_fp_operand(
-                        od[0] if len(od) > 0 else 0, _is32
+                        od[0] if len(od) > 0 else 0, _fp_w
                     ),
                     src_val_1=_nan_box_fp_operand(
-                        od[1] if len(od) > 1 else 0, _is32
+                        od[1] if len(od) > 1 else 0, _fp_w
                     ),
                     src_val_2=_nan_box_fp_operand(
-                        od[2] if len(od) > 2 else 0, _is32
+                        od[2] if len(od) > 2 else 0, _fp_w
                     ),
                 )
             elif category == "FPU_COMPARE":
-                _is32 = _fp_inst_reads_32bit(inst)
+                _fp_w = _fp_inst_read_width(inst)
                 return FpuCompareOperands(
                     src_val_0=_nan_box_fp_operand(
                         od[0] if len(od) > 0 else 0,
-                        _is32,
+                        _fp_w,
                         seq=getattr(inst, "seqnum", None),
                     ),
                     src_val_1=_nan_box_fp_operand(
                         od[1] if len(od) > 1 else 0,
-                        _is32,
+                        _fp_w,
                         seq=getattr(inst, "seqnum", None),
                     ),
                 )
@@ -1770,10 +1813,12 @@ class FUPoolCL(Component):
                 # a 32-bit single NaN-boxed in the 64-bit reg -> unbox so the
                 # compute body's bits_to_float32(Fs1_bits) never sees a 64-bit
                 # value (struct 'I' format crash) and honors the canonical-qNaN
-                # rule on a non-0xffffffff box.
+                # rule on a non-0xffffffff box (canonical h-NaN 0x7e00 on a
+                # 16-bit read with a non-0xffffffffffff box — Zfh P10).
                 return FpuFloatToIntOperands(
                     src_val_0=_nan_box_fp_operand(
-                        od[0] if len(od) > 0 else 0, _fp_inst_reads_32bit(inst)
+                        od[0] if len(od) > 0 else 0,
+                        _fp_inst_read_width(inst),
                     ),
                 )
             elif category == "FPU_INT_TO_FLOAT":
