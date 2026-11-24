@@ -58,7 +58,7 @@ MAX_CYCLES=${POSITIONALS[1]:-20000}
 # the CL to its natural halt; a cap below the halt point yields a TIMEOUT row
 # that under-reports coverage, so never shrink these for the cosim).
 FENCE_I_CYCLES=8000
-MA_DATA_CYCLES=10000
+MA_DATA_CYCLES=16000  # rv64ui-p-ma_data @10346 measured 2026-11-24, schedule-insensitive (prior calibrations 8203/9854)
 LRSC_CYCLES=60000
 VV_CYCLES=270000      # -v- long loops incl. the ziccid-v precedent cap
 
