@@ -129,7 +129,7 @@ Commit issues read/retire/clear as combinational operations; squash is a one-cyc
 | `rob_clear_can_commit_seqnum` | SeqNumWidth | Sequence number of the head entry being cleared; used for debug / consistency checks |
 | `rob_sre_query()` | — | Combinational CalleeIfcCL read of the per-thread SRE list: per-thread `{sres: [{state, boundary, boundary_pos}], alloc_count, tail_ptr, max_entries}`, always ready. **Two consumers:** the IQ's issue-time squash shadow (ADR 0034 §6) and, since the IEW-squash guard was re-keyed onto the SRE cancel test, **Commit** (§3.7 of the Commit spec). Commit indexes one SRE by `sre_id` (direct 4:1 lookup, not a scan) to reject a stale squash whose instruction sits above that SRE's `boundary_pos`. Asserts F2 (a SQUASHING SRE's `youngest_pos` is within `2·max_entries` of `alloc_count`). |
 
-**Squash-source agnostic.** All squash types (branch mispredict, memory violation, fault/trap, TC-write, `SquashAfter`, LRQ-full IO/device breaker) arrive via the same `rob_squash_req` interface. The ROB does not distinguish between squash sources — it only processes the boundary (`rob_squash_rob_idx` + `rob_squash_boundary_prev`, P7) and `rob_squash_thread`. Commit drives the appropriate boundary for each source (Commit §3.7).
+**Squash-source agnostic.** All squash types (branch mispredict, memory violation, fault/trap, TC-write, `SquashAfter`, LRQ-full breaker) arrive via the same `rob_squash_req` interface. The ROB does not distinguish between squash sources — it only processes the boundary (`rob_squash_rob_idx` + `rob_squash_boundary_prev`, P7) and `rob_squash_thread`. Commit drives the appropriate boundary for each source (Commit §3.7).
 
 **Why the anchor read is its own port (and not an existing one).** `rob_read_entry_*` exists for exactly one consumer: the §20 G-38 squash emission's read of `rob_entry(anchor).vsq_snap`/`.lq_snap` (Commit §3.7; the entry fields are §2.2's). It is **not** routed through the head read (that returns `head_ptr[tid]`'s entry, §3.2) or through `rob_find_*` (which walks the window from the head): the boundary seqNum is a **diagnostic mirror** of the slot (Commit §1.1's `ic_squash_seqnum` row — it never decides the squash), and §20 G-38 anchors the range on the **slot**, so the frontier read is indexed by `rob_idx`, never by seqnum. No other Commit access needs an arbitrary-index read.
 
@@ -177,7 +177,7 @@ Combinational update bus. The ROB stores completion flags, fault, and misc-regis
 | `wb_rob_update_valid[MaxWidth]` | MaxWidth | Per-instruction update valid |
 | `wb_rob_update_size` | log2(MaxWidth+1) | Number of valid updates on the bus this cycle |
 | `wb_rob_update_seqnum[MaxWidth]` | SeqNumWidth × MaxWidth | Target instruction sequence number |
-| `wb_rob_update_set_completed[MaxWidth]` | MaxWidth | Set `is_executed = 1` and `can_commit = 1` |
+| `wb_rob_update_set_completed[MaxWidth]` | MaxWidth | One uop of the target instruction completed (U-168): decrement the entry's `uops_remaining` counter (§2.2); `is_executed`/`can_commit` set only when the counter reaches 0 (§3.3) |
 | `wb_rob_update_set_can_commit[MaxWidth]` | MaxWidth | Set `can_commit = 1` |
 | `wb_rob_update_fault[MaxWidth]` | FaultWidth × MaxWidth | Execution fault (0 = no fault); stored in entry |
 | `wb_rob_update_branch_taken[MaxWidth]` | MaxWidth | Resolved branch direction; pass-through to IEW/Commit, not stored |
@@ -256,8 +256,9 @@ A single physical entry layout. Fields written by Rename are stable from allocat
 | `bb_idx` | BBIdxWidth | Rename | Fetch-BB row identity (I6: `None` = no known row, never coerced to 0) — carried to Commit's `bc_bb_idx`/`bc_commit_bb_idx` (BPU training, HD-4) |
 | `inst_size` | 3–4 | Rename | Instruction size in bytes (RVC: 2 or 4) — PC advance and corrective BTB training |
 | `is_squashed` | 1 | Rename / Squash | Mirrors top-level `isSquashed`. Set by squash invalidation walk |
-| `is_executed` | 1 | Rename / WB | Mirrors top-level `isExecuted`. Execution complete. Consumed by Commit for non-speculative scheduling and commit eligibility (see Commit_Block_Spec) |
+| `is_executed` | 1 | Rename / WB | Mirrors top-level `isExecuted`. Execution complete. Consumed by Commit for non-speculative scheduling and commit eligibility (see Commit_Block_Spec). Under U-168, WB sets it only at the update that drains `uops_remaining` to 0 (§3.3) — a partial count never sets it |
 | `can_commit` | 1 | Rename / WB / Commit clear | Mirrors top-level `canCommit`. Commit-eligibility gate |
+| `uops_remaining` | log2(uopNum_max+1) | Rename / WB | **U-168 completion counter (RULED 2026-11-22, option (b)) — the XiangShan `uopState` countdown form.** Completions still owed before this instruction counts as executed. Loaded at insert (§3.1) with the instruction's decoded uop count (1 for a single-uop instruction); legal counts run 1–8 under the kind-split ceiling `uopNum_max = 8` (W2-F15, LSQv2 Block §2), so the counter holds 0–8 and the width is 4 bits. Each `wb_rob_update_set_completed` update decrements it by 1, saturating at 0 (§3.3); `is_executed` sets exactly when it reaches 0. A fault latch forces it to 0 (§3.3). Don't-care while `is_squashed` |
 | `status` | 2 | derived | Encoded entry state exported as `robhi_status`: `InROB` (0) if `!is_squashed && !can_commit`, `CanCommit` (1) if `!is_squashed && can_commit`, `Squashed` (2) if `is_squashed` |
 | `fault` | FaultWidth | WB | Execution fault (0 = none) |
 | `num_dests` | log2(MaxDestRegs+1) | Rename | Number of destination registers |
@@ -277,6 +278,7 @@ A single physical entry layout. Fields written by Rename are stable from allocat
 | `branch_type` / `is_uncond` | 8 / 1 | Rename | Branch classification for the resolve-join (ADR-0048 P2.4): `bc_resolve_branch_type`/`is_uncond`/`is_call` derivation |
 | `vsq_snap` | `VSQIdW` = `IdxW(VSQSize) + 2` (VSQ-id age-key space) | Rename | Dispatch-time **VSQ allocation frontier** at this instruction's dispatch position, sampled **after the instruction's own SQ half reserves** — the EXCLUSIVE post-dispatch frontier (U-001, RULED 2026-11-12): the first VSQ id the instruction did not allocate, so the range `≥` it cancels exactly the instruction's younger entries and spares its own. (Formerly the pre-own-reserve frontier — the per-instruction store of the quantity the execute ports carry per-uop as `sq_snap` — SUPERSEDED for this field by U-001; the uop-carried `sq_snap` itself stays pre-dispatch, LSQv2 Block §0.) Read off the boundary entry by the squash emission (note below) |
 | `lq_snap` | `LQIdW` = `IdxW(VLQSize) + 2` (LQ-position age-key space) | Rename | Dispatch-time **VLQ allocation frontier** at this instruction's dispatch position, sampled **after its LQ half reserves** — the load-side counterpart of `vsq_snap`, the exclusive post-dispatch frontier (U-001, RULED 2026-11-12). Same squash-emission read (note below) |
+| `fs_idx` | `IdxW(ROBSize)` | Rename (stamped at dispatch) | The MergeBuffer fault-record index (LSQv2 MergeBuffer §2) of this instruction if it is a vector load — born invalid at insertion; stamped at the instruction's first-sibling dispatch accept with the value the accept's combinational `alloc_slot` return carries (the `vsq_snap` composition class: a dispatch-allocation value carried on the entry to retire/squash), and stable from the stamp. Read at the retire batch (Commit §3.4 step 12) and by the squash walk (§3.6) to free the record exactly once (U-049, RULED 2026-11-23). Invalid for every instruction that is not a vector load. |
 
 > **`vsq_snap`/`lq_snap` — write edge and read edge (ADR 0043 §20 G-38).** The squash boundary is instruction-granular — a **ROB slot** — so these are **two per-entry fields, not a per-uop array** (§20 G-38 rejected the per-uop id array and the ~~`(rob_idx, uop_idx)`~~ pair; the family-wide fan-out contract is LSQParentCL §3.2, the emission Commit §2/§3.7). **Write edge:** both fields ride the `rob_insert_inst` payload (§1.1) and are latched at Rename→ROB insertion (§3.1's payload copy), from the dispatch router's **combinational `enq_alloc` returns** — the VSQ and VLQ both return combinationally (ADR 0024 D1), and the router knows the instruction's own allocation count on the same cycle, so the post-own-reserve (exclusive) frontier is available on the allocation cycle exactly as the pre-own-reserve one was (U-001, RULED 2026-11-12 — the sample is taken at the instruction's dispatch position, AFTER its own SQ/LQ halves reserve). **Read edge:** the squash emission reads the RANGE START off the boundary entry — the ROB slot `ic_squash_rob_idx` names (`rob_entry(anchor).vsq_snap` / `.lq_snap`, Commit §3.7 — or the previous entry's, or the per-thread post-commit register at the head, per §3.7's start selection) — and drives it out alongside it; the fan-out applies `≥` start in both arms (U-001: `ic_include_squash_inst` selects the start source at the emission, and the `≥`/`>` selection survives only in the rob_idx-membership rows) (Commit §1.1/§3.7), and the VSQ/VLQ apply that range against their own indexed pointers — no CAM over `rob_idx`, no `uop_idx` anywhere. Like every Rename-written field the values are stable from allocation; the squash walk (§3.5) modifies only `is_squashed`/`can_commit`, so they survive to the emission.
 
@@ -291,6 +293,8 @@ A single physical entry layout. Fields written by Rename are stable from allocat
 | `Dynamic` | `ROBSize` | `ROBSize - sum(count[tid'])` |
 | `Partitioned` | `ROBSize / numThreads` | `maxEntries[tid] - count[tid]` |
 | `Threshold` | `smtROBThreshold` | `maxEntries[tid] - count[tid]` |
+
+> **REQUIRED FOR LSQ V2 (ADR 0043; LSQv2 Block §2.6).** The stated value of `robPolicy` is `Partitioned` (changed 2026-11-24). Under the stated policy each thread's capacity is the total divided by the number of ENABLED threads — `numActiveThreads` in §6.4's recomputation, the divisor the table above and §2.1's addressing form spell `numThreads` — and the enabled thread count must be a power of two, so the division is exact and each thread's entries occupy a disjoint slice (§2.1). `Dynamic` and `Threshold` remain defined as non-stated alternatives; their definitions, arbitration and full conditions are unchanged. This change stands in the ROB spec because LSQ v2 requires it (neighbor-touch rule, 2026-11-24): LSQv2's two virtual queues are statically partitioned over the same enabled-thread count, and their sizing rule is stated against the ROB's stated policy.
 
 Under `Dynamic`, multiple threads **requesting** insertion in the same cycle are arbitrated round-robin (one thread selected per cycle — the `rob_insert_thread` interface is single-tid per request, see §1.1); an empty thread requesting insertion takes priority over non-empty threads to prevent starvation.
 
@@ -323,6 +327,7 @@ for i where rob_insert_req_valid[i]:
         rob_entry[slot].is_squashed  = 0
         rob_entry[slot].is_executed  = rob_insert_set_executed[i]
         rob_entry[slot].can_commit   = rob_insert_set_can_commit[i]
+        rob_entry[slot].uops_remaining = 0 if rob_insert_set_executed[i] else rob_insert_inst[i].uopNum   // U-168 (§2.2): the decoded uop count; a preset-executed entry owes no WB update, so it loads drained
         rob_entry[slot].reclaimed    = 0                      // 6i: slot-reuse safety
         for d in 0 .. MaxDestRegs-1:
             rob_entry[slot].allocated_new[d] = rob_insert_allocated_new[i][d]
@@ -383,18 +388,44 @@ rob_entries_changed[tid] = (retired > 0)
 For each valid update `i` (where `i < wb_rob_update_size`), locate the entry by **`(wb_rob_update_tid[i], wb_rob_update_rob_idx[i])`** — the P1 identity key: `rob_idx` IS the logical pointer, so this is a **direct index computation** (decode `(tid, rob_idx)` → physical slot), not a CAM; `wb_rob_update_seqnum[i]` is a diagnostic payload (`WB_ROB_LOOKUP_LATENCY` is 0 here) — and write:
 
 ```
-if wb_rob_update_set_completed[i]:
+if wb_rob_update_fault[i] != 0:
+    # U-168 fault rule: a latched fault is the instruction's last word — the
+    # remaining uops are abandoned to the trap squash and never complete, so
+    # the counter is forced to 0 (the XiangShan flush-forces-zero form) and
+    # the entry becomes executed/committable for the trap. WriteBack's fault
+    # arm always pairs the fault with set_completed = 1, so this subsumes
+    # that update's decrement.
+    entry.uops_remaining = 0
     entry.is_executed = 1
     entry.can_commit  = 1
+elif wb_rob_update_set_completed[i]:
+    # U-168: one uop of the instruction completed. Saturating decrement —
+    # a straggler update at an already-drained counter is absorbed at 0,
+    # never wraps. The bits set only when the last owed completion lands.
+    entry.uops_remaining = max(entry.uops_remaining - 1, 0)
+    if entry.uops_remaining == 0:
+        entry.is_executed = 1
+        entry.can_commit  = 1
 if wb_rob_update_set_can_commit[i]:
     entry.can_commit = 1
 entry.fault = wb_rob_update_fault[i]
 entry.dest_misc_reg_val[] = wb_rob_update_misc_reg_val[i]
 ```
 
-Branch direction/mispredict and result data are pass-through and not written into the entry. `status` is derived from `is_squashed`/`can_commit` and exported with `rob_head_inst`. If the target entry already has `is_squashed == 1`, the update is discarded.
+Branch direction/mispredict and result data are pass-through and not written into the entry. `status` is derived from `is_squashed`/`can_commit` and exported with `rob_head_inst`. If the target entry already has `is_squashed == 1`, the update is discarded. **U-168 counter rules:** updates apply lane by lane in index order, so two lanes naming the same entry in one cycle each take their decrement in turn — the counter falls by the number of completing lanes that target the entry that cycle. An update with `set_completed = 0` (WriteBack's not-yet-complete forward, for strictly-ordered loads and deferred SCs) is not a completion and never decrements the counter. Before the counter drains, a completing update changes nothing but the counter — the entry is neither executed nor committable on a partial count. A squashed entry's `uops_remaining` is don't-care: `is_squashed` dominates the derived `status`, and the retire path (§3.2) drains squashed entries on `is_squashed`/`reclaimed`, never on the counter.
 
 Per ADR 0004, WB updates applied in `@update_ff` (cycle N) are visible to Commit reads in cycle N+1 — i.e. WB→commit eligibility latency is 1 cycle (Pure Pending-Process Pattern). See Section 4.1.
+
+**U-168 completion-counter scenarios (test obligations, in the §3.5.1 scenario-table form):**
+
+| # | Scenario | Stimulus | Expected |
+|---|----------|----------|----------|
+| C1 | Multi-uop, out-of-order arrivals | Entry loaded `uops_remaining = 3`; one `set_completed` update per cycle, in any uop order | Counter 3→2→1→0; `is_executed`/`can_commit` stay 0 until the third arrival, then set together |
+| C2 | Two uops complete in one cycle | Two lanes in one cycle both carry `set_completed` for an entry loaded 2 | Both decrements apply in the one pass; the counter reaches 0 and the entry is executed/committable from the next cycle |
+| C3 | Single-uop instruction | Entry loaded 1; one `set_completed` update | Counter 1→0; `is_executed`/`can_commit` set — identical to the pre-U-168 single-bit behaviour |
+| C4 | Fault mid-instruction | Entry loaded 3, counter at 2; an update latches a fault | Counter forced to 0 at the fault latch; `is_executed`/`can_commit` set; the remaining uop is never awaited |
+| C5 | Not-yet-complete forward | Update with `set_completed = 0` (strictly-ordered load / deferred SC) | Counter unchanged; neither bit sets |
+| C6 | Saturating floor | A `set_completed` update reaches an entry whose counter is already 0 (e.g. a post-fault straggler) | Counter stays 0; no wrap, no other state change |
 
 ### 3.4 Clear CanCommit (Non-Speculative Scheduling)
 
@@ -405,7 +436,7 @@ entry = rob_entry[head_ptr[tid]]   // clear always targets the head
 entry.can_commit = 0
 ```
 
-The subsequent WB update re-asserts `can_commit` when execution completes.
+The subsequent WB update re-asserts `can_commit` when execution completes — under U-168 (§3.3), at the update that drains the entry's `uops_remaining` counter to 0; the partial decrements before that do not re-assert it.
 
 ### 3.5 Squash
 
@@ -477,7 +508,7 @@ Scenarios 2 and 3 both arrive via `rob_squash_req`; Commit drives the appropriat
 
 ### 3.6 Squash Recovery Walk — 3-Phase Forward Replay (ADR 0005)
 
-Per ADR 0005, forward replay is the ONLY recovery path (no backward-undo fallback), and checkpoints are MANDATORY for ALL ROB sizes. The recovery consists of two simultaneous walks over disjoint entry regions: Phase 2 (forward replay) re-applies surviving renames to RenameMap; Phase 3 (free collection) pushes squashed physical registers to FIP and marks entries invalid. Both proceed while the squash invalidation walk (Section 3.5, "Phase 1") runs concurrently; the regions are disjoint so no port conflict arises at CL (Pure Pending-Process Pattern).
+Per ADR 0005, forward replay is the ONLY recovery path (no backward-undo fallback), and checkpoints are MANDATORY for ALL ROB sizes. The recovery consists of two simultaneous walks over disjoint entry regions: Phase 2 (forward replay) re-applies surviving renames to RenameMap; Phase 3 (free collection) pushes squashed physical registers to FIP and marks entries invalid. Phase 3 also frees, for every squashed entry whose `fs_idx` is valid — a trap's boundary instruction under a squashAll included — the MergeBuffer fault record that index names, on the `fault_state_free` edge (Parent W46; LSQv2 MergeBuffer §2): the walk is the record's squash-side free, disjoint from the retire batch's (Commit §3.4 step 12), so each record frees exactly once (U-049, RULED 2026-11-23). Both proceed while the squash invalidation walk (Section 3.5, "Phase 1") runs concurrently; the regions are disjoint so no port conflict arises at CL (Pure Pending-Process Pattern).
 
 `slot_of(seqnum)` uses the same seqnum-to-slot lookup as WB updates.
 
@@ -857,7 +888,7 @@ When the active thread set changes, the ROB recomputes `maxEntries[tid]` per Sec
 | `MaxThreads` | 1–4 | Hardware threads |
 | `MaxDestRegs` | 2–4 | Max destination registers per instruction |
 | `MaxMiscRegs` | 0–4 | Max misc-register destinations per instruction |
-| `robPolicy` | Dynamic | SMT sharing policy: `Dynamic`, `Partitioned`, `Threshold` |
+| `robPolicy` | Partitioned | SMT sharing policy: `Dynamic`, `Partitioned`, `Threshold` |
 | `smtROBThreshold` | — | Per-thread cap for `Threshold` policy |
 | `partitionSize` | `ceil(ROBSize / MaxThreads)` | Fixed slice size per thread for `Partitioned` / `Threshold` addressing |
 | `INSERT_FLAG_LATENCY` | 0 | Cycles from IEW producing insert flags to Rename using them. 0 for this combinational CL model |

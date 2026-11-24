@@ -26,9 +26,10 @@ AMBIGUITIES carried literally (per the W0 landing brief — do not fill in):
 - ``write_data``: three forms (per-cflow, caller-only extras, early
   form); all three carried.
 - ``fu_real_complete``: split per F06(a) (2026-11-02) into one §3.1 row
-  per call. The bundle row pins ``(tid, vec[W]: [...])`` (tid per SQ-Q18,
-  no seqnum per Q-6); W = ``iq_completion_port_width``, value TBD, now
-  lives in that row's Bound cell, not its Signature cell.
+  per call. The row's payload was re-formed by U-043 (RULED 2026-11-23):
+  it pins ``mask[IQSize]`` — one ``IQSize``-wide bitmask of global IQ
+  entry IDs per call, tid-less; the former pair bundle and its
+  value-TBD width parameter are struck (Block §2.3's form row).
 - Per-argument scalar types: §3.1 states arity + argument names +
   constructor/structural forms; it does NOT state per-argument scalar
   types (e.g. ``tid: Bits(TidW)`` lives nowhere in §3.1 — the §2 width
@@ -267,12 +268,13 @@ EXPECTED_ROWS = [
     },
     {
         # F06(a) (2026-11-02): the lumped row was split into one row per
-        # call; the bundle carries tid (SQ-Q18) and no seqnum (Q-6).
+        # call. U-043 (RULED 2026-11-23): the payload is the mask form —
+        # mask[IQSize], tid-less; the pair bundle is struck.
         "ports": ["fu_real_complete"],
         "dir": "out",
         "transport": "CallerIfcCL",
         "sig": [
-            "(tid, vec[W]: [{valid, cluster_id, iq_local_id}])",
+            "mask[IQSize]",
             "one call/cycle",
             "F6-4 CONSOLIDATE",
         ],
