@@ -26,7 +26,7 @@ ADR 0042 `dispatch_slot`, P1/P2/P7 position keys, `ic_drain` removal (dead-inter
 
 Dispatch is the **control-plane** sub-block of IEW (ADR 0007) implementing the Dispatch pipeline
 stage. It receives renamed instructions from Rename (`rename_to_iew`), buffers them in per-thread
-FIFOs, round-robin-selects up to `dispatchWidth` instructions per cycle across threads, performs
+FIFOs, round-robin-selects up to `dispatchWidth` uops per cycle across threads (U-167: the dispatch budget counts uops — §2.3), performs
 **check-before-insert** into the IQ (batched `iq_dispatch`) and the LSQ (`insert_load`/
 `insert_store`), and owns the per-thread dispatch FSM and the dispatch-cycle dependency setup
 (producer resolution → `iq_set_dependency` / `sb_set_producer`, ADR 0033 §5–§7). Dispatch owns **no
@@ -64,13 +64,12 @@ ride the bundle.
 One call per non-empty cluster per cycle: `iq_dispatch(reqs: List[IQDispatchReq]) -> List[int]` —
 one **local IQ index** per req (STA index for stores). Dispatch computes
 `global_id = cluster_base + local_idx` in the same `@update_once` and stamps `inst.iq_local_id` /
-`inst.cluster_id`. Contract (ADR 0033 §2): `rdy()` true iff the target cluster has **≥ `len(reqs)`
-free slots counting pending inserts**; on false, the thread blocks and **the same batch is retried**
-next cycle (all-or-nothing). **OPEN (CL divergence):** the CL budgets slots per cluster via a
-free-count probe, partially fulfills, and un-pops on `-1` (per-instruction retry). Companion calls
+`inst.cluster_id`. **Dispatch is per-uop (U-167, RULED 2026-11-22; ADR 0033 §2 as amended):** decode splits an instruction into uops, and each uop takes one dispatch port and is dispatched exactly like a single-uop instruction. Per cycle, Dispatch sends, per cluster, the uops that fit under BOTH limits, in program order (an instruction's uops in uopIdx order): (1) `dispatchWidth` — the total number of uops dispatched in the cycle, across threads and clusters (the §3.1 loop's budget counts uops); and (2) the target cluster's free slots counting pending inserts. The batch is the cycle's sent set for the cluster, and all-or-nothing applies to the sent set only — no whole-instruction atomicity, no whole-cycle-group atomicity: `rdy()` is evaluated against the sent set, so it holds by formation (the sent set is sized by a free-count probe of the cluster) and every sent req receives an index. An instruction whose uops do not all fit is partially dispatched: Dispatch holds the instruction at its FIFO head together with its next-uop position and sends the remaining uops in later cycles; the resident head uops are issuable meanwhile, and the held tail blocks younger dispatch in order, exactly as a single-uop instruction facing a full IQ does. **CLOSED (U-167, 2026-11-22):** the former OPEN CL divergence is closed — the CL's per-cluster free-count probe and partial fulfillment are the ruled formation, not a divergence, and the per-instruction un-pop/retry unit is superseded (the §3.2 `-1` arm is unreachable for a sent req and survives in the CL only as a safety net). Companion calls
 (same cycle, Phase B): `iq_set_dependency(producer_gid, consumer_gid, src_idx)`,
 `sb_set_producer(dest_flat, gid)`, `sb_get_producer(flat) -> (ready, producer_id)` (ADR 0033 §2/§11;
 Scoreboard holds `{ready, producer_id}` per phys reg).
+
+**Entry form (IQ-entry-per-uop, RULED 2026-11-20; landed 2026-11-22):** the reqs this section sends are per-uop — each req allocates its own per-uop IQ entry (IQ §4.1), carrying that uop's own sources and single destination. The form is adopted for LSQv2: the vector load/store program is the driver — its instructions split into independently-tracked uops, and the LSQ's per-uop dispatch→issue state rides the uop's own entry (IQ §3.9).
 
 ### 2.4 Dispatch → LSQ: `insert_load` / `insert_store` (CallerIfcCL, combinational)
 
@@ -109,7 +108,7 @@ M1; widening the LSQ pending slots is a future LSQ change).
 
 ### 2.7 Dependency-setup rules (ADR 0033 §5–§7 + ADR 0027)
 
-For each dispatched instruction, after its IQ allocation returns:
+For each dispatched uop, after its IQ allocation returns:
 1. `global_id = cluster_base + local_idx` (route per IQ §5.1; `SYSTEM_PRIV` → Branch, default Int).
 2. For each source with `ready_src_idx[s] == 0`: resolve the producer — **intra-batch shadow**
    (this batch's earlier dests: `{phys_reg_flat → global_id}`, ADR 0033 §7) first, else
@@ -117,7 +116,7 @@ For each dispatched instruction, after its IQ allocation returns:
 3. **Dedup distinct producers** (ADR 0033 §6 — counting source slots against
    `pending_src_count` deadlocks); fire `iq_set_dependency(producer_gid, my_gid, s_idx)` per source
    (ADR 0027 routes a store's RS2 to its paired STD; AMO/SC dual-register).
-4. Per dest: `sb_set_producer(dest_flat, my_gid)` + record in the shadow.
+4. For the uop's dest — its single pdest, if it has one (dest-less uops skip): `sb_set_producer(dest_flat, my_gid)` + record in the shadow.
 
 ## 3. Functionalities
 
@@ -125,27 +124,35 @@ For each dispatched instruction, after its IQ allocation returns:
 
 Per thread (round-robin; SMT shares `dispatchWidth` in one loop):
 
+**Per-uop reading (U-167, RULED 2026-11-22; §2.3 is the contract):** the loop's dispatch unit is the uop. `dispatched_count` counts uops sent, against the `dispatchWidth` budget; the head FIFO entry is consumed uop by uop in uopIdx order and is popped only when its last uop has been collected into a sent set; the cluster slot check applies per uop, against the target cluster's free slots counting pending inserts and this cycle's sent set; a `block(tid)` raised mid-entry leaves the entry at the head with its next-uop position kept, and the thread's younger entries are not considered this cycle (in-order). The LSQ check-before-insert pre-checks and inserts run on the dispatch cycle of the uop they belong to. The loop below is written in this per-uop form (IQ-entry-per-uop landing, 2026-11-22 — the per-instruction req form it replaced is superseded; seam S1 closed): each uop is its own req, checked against its own target cluster at a cost of one slot — a store's STA and STD are two uops (ADR 0027), so the pair takes two MemIQ slots across its two uop dispatches, never two slots for one req.
+
 ```
 for tid in rr order, while dispatched_count < dispatchWidth:
     skip if FSM ∈ {Idle, Squashing}
     for view_idx in 0..fifo_view_count-1:                  # program order within thread
-        entry = fifo_view[view_idx]
-        if dispatched_count == dispatchWidth: break
-        # flow-control pre-checks (check-before-insert):
-        if load-op and !lsq_insert_load.rdy():  → block(tid); break
-        if store-anchor-op and !lsq_insert_store.rdy(): → block(tid); break
-        if this is the batch's first req and !iq_dispatch.rdy(): → block(tid); break
-        if target-cluster remaining slots < slot_cost:  → block(tid); break
-            # slot_cost = 2 for MemIQ stores (STA+STD, ADR 0027), else 1;
-            # budget tracked per cluster across the batch (batch_cluster_slots)
-        # LSQ inserts FIRST (needs identities for the IQ req):
-        if store-type:  sq_idx = insert_store(...);   if fence/aq-anchor: sq_idx = insert_store(barrier placeholder)
-        if load-type:   lq_idx = insert_load(..., sq_idx=paired/anchor)
-        collect IQDispatchReq(entry, lq_idx, sq_idx, sre_id, rob_idx, alloc_no) into batch
-        dispatched_count++
+        entry = fifo_view[view_idx]                        # head instruction, consumed uop by uop
+        for uop in entry.uops[entry.next_uop:]:            # uopIdx order; next_uop = held position (U-167)
+            if dispatched_count == dispatchWidth: stop
+            # flow-control pre-checks (check-before-insert), per uop:
+            if uop is load and !lsq_insert_load.rdy():  → block(tid); stop
+            if uop takes an SQ slot (STA, or fence/aq anchor) and !lsq_insert_store.rdy(): → block(tid); stop
+            if this is the batch's first req and !iq_dispatch.rdy(): → block(tid); stop
+            if target-cluster remaining slots < 1:  → block(tid); stop
+                # slot cost is 1 per uop (per-uop entry form, IQ §4.1): a store's STA and
+                # STD are two uops (ADR 0027), each its own req on its own dispatch cycle,
+                # so the pair takes two MemIQ slots across two dispatches — never 2 for one
+                # req; budget tracked per cluster across the batch (batch_cluster_slots)
+            # LSQ inserts FIRST (needs identities for the IQ req), on the uop they belong to:
+            if uop is STA:  sq_idx = insert_store(...)
+            if uop is fence/aq anchor:  sq_idx = insert_store(barrier placeholder)
+            if uop is load: lq_idx = insert_load(..., sq_idx=paired/anchor)
+            collect IQDispatchReq(uop, lq_idx, sq_idx, sre_id, rob_idx, alloc_no) into batch
+            entry.next_uop++; dispatched_count++
+        if entry.next_uop < entry.uop_count: stop          # held tail blocks younger dispatch in order
+        pop entry
 ```
 
-`block(tid)` = set FSM `Blocked` (committed `@update_ff`); `bc_iew_block` is a level (§2.2).
+`block(tid)` = set FSM `Blocked` (committed `@update_ff`); `bc_iew_block` is a level (§2.2). `stop` abandons this thread's dispatch for the cycle; the head entry keeps its next-uop position.
 
 ### 3.2 Batched IQ insert + dependency setup (Phase B, same cycle)
 
@@ -153,12 +160,12 @@ for tid in rr order, while dispatched_count < dispatchWidth:
 local_indices = iq_dispatch(reqs)          # one call per non-empty cluster
 for each req i:
     if local_indices[i] < 0:               # ADR-0033 contract says this cannot happen
-        un-pop FIFO entry; block(tid)      # CL safety net (OPEN divergence, §2.3)
+        un-pop FIFO entry; block(tid)      # CL safety net only — the divergence is CLOSED (U-167, §2.3): the sent set is probe-sized, so this arm is unreachable for a sent req
         continue
     gid = cluster_base + local_idx
-    stamp inst.iq_local_id / inst.cluster_id
+    stamp the uop's iq_local_id / cluster_id (per-uop — each uop carries its own pair)
     resolve producers (shadow → sb_get_producer), dedup → per-source iq_set_dependency
-    per dest: sb_set_producer(dest_flat, gid); shadow[dest_flat] = gid
+    for the uop's single dest (pdest), if any: sb_set_producer(dest_flat, gid); shadow[dest_flat] = gid
 ```
 
 NOPs follow the same path (normal IQ insert; the gem5 `recordProducer` bypass is **OPEN** — IQ §3.1).
@@ -189,7 +196,7 @@ commits pops, drain, FSM, `state_rr_tid`). Loop phases: (1) drain pending rename
 (2) squash drain; (3) build per-thread views; (4) round-robin dispatch loop + LSQ inserts (§3.1);
 (5) batched `iq_dispatch` + dependency setup (§3.2); (6) backward-bus contribution. Constraint
 shape: every `M(interface) < U(up_process)` for consumed callees (rename, squash, iq_dispatch,
-lsq inserts, scoreboard calls). Per-cycle throughput: `dispatchWidth` instructions, ≤ 1 load + 1
+lsq inserts, scoreboard calls). Per-cycle throughput: `dispatchWidth` uops (U-167), ≤ 1 load + 1
 store to the LSQ (M1), one batched call per target cluster.
 
 ## 5. Parameters

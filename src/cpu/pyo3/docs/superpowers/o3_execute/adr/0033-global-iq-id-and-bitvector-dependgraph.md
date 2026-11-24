@@ -86,6 +86,8 @@ A single CalleeIfcCL call per cluster per cycle. Dispatch groups its dispatch-wi
 
 **Per-instruction global ID computation:** For each returned `local_index`, Dispatch computes `my_global_id = cluster_base + local_index` in the same `@update_once` and proceeds to §5 step 2 (producer dedup) and step 5 (setProducer on each dest).
 
+**Amendment (U-167, RULED 2026-11-22) — dispatch is per-uop.** The batching ruled above is narrowed as follows, the original text standing as the history. Decode splits an instruction into uops, and dispatch treats each uop exactly like a single-uop instruction: a uop takes one dispatch port and one slot in its target cluster. The batch a cluster receives in a cycle is the set of uops actually sent that cycle, in program order, sized by the two limits — the total number of uops that may be dispatched in the cycle, and the target cluster's free slots counting pending inserts. All-or-nothing applies to that sent set only: an instruction's uops need not travel together, and a cycle's whole group need not stand or fall together. An instruction may therefore be partially dispatched — its earlier uops resident in the queue and issuable while its remaining uops are still held at dispatch and follow in later cycles — and the ready check is evaluated against the sent set. The partial fulfillment the CL already implemented is ratified at uop granularity, and the per-instruction retry it fell back to is superseded.
+
 ### 3. Per-Producer Consumer Mask (collapsed dependGraph)
 
 The dependGraph is **not** a separate per-cluster structure. Instead, each producer IQ entry carries a `consumer_mask: 64-bit` bit-vector directly on the entry:
@@ -97,6 +99,8 @@ state_entries[local_idx].consumer_mask: int  # 64-bit bit-vector
 Bit `k` set means: "the instruction at IQ entry with global ID `k` is a consumer of this producer."
 
 **Storage:** 64 entries × 64 bits = 4096 bits = 4 Kbits total (across all clusters). Identical to a separate dependGraph structure, but eliminates the separate structure, eliminates `local_index_of(p)` ambiguity, and co-locates the mask with the producer's lifecycle.
+
+**Amendment (2026-11-22) — the identifier and mask widths derive from the entry total.** The fixed counts and widths in the original design above are that configuration's evaluation, not the definition. The global identifier width is the index width of the sum of the five cluster entry counts, and each dependency mask carries one bit for every entry in that same sum. With the current cluster sizes the sum is seventy-two, so the identifier width evaluates to seven bits and the masks evaluate to seventy-two bits. If a cluster size changes, the sum changes and both widths are re-derived from it; there is no separate fixed-size entry space.
 
 Dispatch directly updates the producer's `consumer_mask` (intra-cluster if same cluster, else routed via IQ parent). FU/LSQ fires `fu_real_complete` (see §10); the producing cluster reads the `consumer_mask` field from the producer's IQ entry and broadcasts the wakeup via the internal `_wb_wakeup` call.
 

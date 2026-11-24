@@ -389,11 +389,16 @@ renameLoop(tid):
             queue.push_front(inst)
             blockThisCycle = true
             break
-        // Note: under Dynamic SMT, `rob_free_entries` at bundle start may be
-        // sufficient for N inserts, but a same-cycle insert from another thread
-        // can deassert `rob_insert_ack` for later slots. The per-slot ack is
-        // authoritative; break-and-retry-next-cycle is the correct response.
-        // See ROB spec §3.1 (Dynamic policy: `sum(count[tid']) == ROBSize`).
+        // Note: `rob_free_entries` at bundle start may be sufficient for
+        // N inserts, but `rob_insert_ack` can still be deasserted for later
+        // slots — the thread's own slice filling under the stated
+        // Partitioned policy, or a same-cycle insert exhausting the shared
+        // SRE pool. The per-slot ack is authoritative;
+        // break-and-retry-next-cycle is the correct response.
+        // See ROB spec §3.1 (Partitioned full condition:
+        // `count[tid] == maxEntries[tid]`; the Dynamic alternative's full
+        // condition is `sum(count[tid']) == ROBSize`).
+        // (2026-11-24 static-partition conformance)
         toIEW->valid[toIEWIndex] = 1
         toIEWIndex++
 
@@ -779,7 +784,7 @@ Re-queue serializeInst[tid] at front; renameStatus = Running
 | `RenameArbPolicy` | RoundRobin | SMT thread selection policy. Masked by `MaxThreads=1` |
 | `MaxSrcRegs` | 4 | Max source registers per instruction |
 | `MaxDestRegs` | 2 | Max destination registers per instruction |
-| `ROBSize` | 256 | ROB entries per thread |
+| `ROBSize` | 256 | Total ROB entries (ROB spec §7, range 128–512); per-thread capacity = `ROBSize` / `numActiveThreads` under the stated Partitioned policy (2026-11-24 static-partition conformance) |
 | `IQSize` | 64 | IQ entries per thread |
 | `LQSize` / `SQSize` | 32 / 32 | Load / store queue entries per thread |
 | `SeqNumWidth` | 48 | Sequence number width |

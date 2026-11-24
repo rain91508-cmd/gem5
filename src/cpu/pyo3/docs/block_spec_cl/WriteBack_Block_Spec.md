@@ -115,7 +115,7 @@ Phase C PhysRegFile write (per ADR 0001, `rf_write` is in Phase C, not Phase B).
 |--------|-------|-------------|
 | `rf_write_req_valid[class][WritePorts[class]]` | Σ_c WritePorts[class] | Per-class, per-port write request. WriteBack's crossbar router maps each completing instruction's destination register class to one of the `WritePorts[class]` ports for that class |
 | `rf_write_phys_reg[class][WritePorts[class]]` | Σ_c (WritePorts[class] × PhysRegIdWidth) | Destination physical register per (class, port) pair |
-| `rf_write_data[class][WritePorts[class]]` | Σ_c (WritePorts[class] × RegDataWidth) | Result data per (class, port) pair (from `fu_complete_result_data[]`, from `lsq_execute_resp_result`, or — on the vector path — from `create_vec_load.data`, which is `VLEN` bits and routes to `class = VecReg`, §1.2; ADR 0043 §20 G-8) **LSQv2 (§20 G-02(a)): the vector path does NOT ride `create_vec_load.data` (signal-only, don't-care); vector register writes ride the MB's `vrf_partial_write` port. LSQv1: as written.** |
+| `rf_write_data[class][WritePorts[class]]` | Σ_c (WritePorts[class] × RegDataWidth) | Result data per (class, port) pair (from `fu_complete_result_data[]`, from `lsq_execute_resp_result`, or — on the vector path — from `create_vec_load.data`, which is `VLEN` bits and routes to `class = VecReg`, §1.2; ADR 0043 §20 G-8) **LSQv2 (§20 G-02(a)): the vector path does NOT ride `create_vec_load.data` (signal-only, don't-care); vector register writes ride the MB's `vrf_partial_write` port. Scalar split loads (LSQv2, (B-high) (a), RULED 2026-11-19): a split load's `create_load` is signal-only (scalar analog of §20 G-02(a)) — `lsq_execute_resp_result` is don't-care for a split load and WriteBack performs NO Int `rf_write` from it; the data is already in the RF via the LoadUnit's per-half partial writes (LoadUnit §1.2). A non-split scalar load's writeback rides `create_load` as today. LSQv1: as written.** |
 
 > **Per-class WritePorts (ADR 0010, decision B):** `WritePorts[class] = min(WritebackWidth, Σ IssueWidth_c for clusters writing to class)`. The `min(WritebackWidth, ...)` cap ensures no class exceeds the overall writeback bandwidth. Cluster → class mapping (from ADR 0010):
 >
@@ -179,7 +179,7 @@ Up to `WritebackWidth` completions per cycle. Writes completion status, results,
 | `wb_rob_update_dest_reg[WritebackWidth][MaxDestRegs]` | PhysRegIdWidth | Destination physical register indices |
 | `wb_rob_update_result[WritebackWidth][MaxDestRegs]` | RegDataWidth | Execution result data (from `fu_complete_result_data[]` or `lsq_execute_resp_result`) |
 | `wb_rob_update_fault[WritebackWidth]` | FaultWidth | Fault (0 = none) |
-| `wb_rob_update_set_completed[WritebackWidth]` | 1 | Mark execution-complete (ROB auto-sets `can_commit=1` per ROB spec §3.3 — no separate `set_can_commit` signal needed) |
+| `wb_rob_update_set_completed[WritebackWidth]` | 1 | Mark ONE uop of the instruction complete (U-168: the ROB decrements the entry's `uops_remaining` counter per set_completed update and sets `is_executed`/`can_commit` only when the counter reaches 0, per ROB spec §3.3 — no separate `set_can_commit` signal needed) |
 | `wb_rob_update_branch_taken[WritebackWidth]` / `wb_rob_update_branch_mispredict[WritebackWidth]` | 1 / 1 | Branch resolution (for branch instructions) |
 | `wb_rob_update_effective_addr[WritebackWidth]` | AddrWidth | Effective address for load/store |
 | `wb_rob_update_size` | log2(WritebackWidth+1) | Number of valid updates (derivable) |
@@ -419,7 +419,7 @@ writebackInsts():
             # forward to ROB uncompleted, suppress wake/setReg/rf_write, ADVANCE
             wb_rob_update_valid[slot]         = 1
             wb_rob_update_seqnum[slot]        = inst.seqnum
-            wb_rob_update_set_completed[slot] = 0          # NOT complete
+            wb_rob_update_set_completed[slot] = 0          # NOT complete — not a completion; the ROB counter does not decrement (U-168)
             advance_pointer(slot)                          # younger entries proceed next
             continue
 
@@ -428,7 +428,7 @@ writebackInsts():
             wb_rob_update_valid[slot]         = 1
             wb_rob_update_seqnum[slot]        = inst.seqnum
             wb_rob_update_set_completed[slot] = 1
-            wb_rob_update_fault[slot]         = inst.fault
+            wb_rob_update_fault[slot]         = inst.fault   # the ROB fault latch forces the entry's completion counter to 0 (U-168, ROB §3.3)
             advance_pointer(slot)
             continue
 
@@ -460,7 +460,7 @@ writebackInsts():
         # 4. ROB update (not on critical path)
         wb_rob_update_valid[slot]             = 1
         wb_rob_update_seqnum[slot]            = inst.seqnum
-        wb_rob_update_set_completed[slot]     = 1          # ROB auto-sets can_commit
+        wb_rob_update_set_completed[slot]     = 1          # one uop complete; the ROB sets is_executed/can_commit when the entry's counter drains to 0 (U-168)
         wb_rob_update_fault[slot]             = inst.fault
         wb_rob_update_branch_taken[slot]      = inst.branch_taken
         wb_rob_update_branch_mispredict[slot] = inst.branch_mispredict

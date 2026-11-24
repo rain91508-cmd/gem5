@@ -47,7 +47,7 @@ global age comparison across clusters** (the cross-queue age arbiter is eliminat
 
 This is a **cycle-accurate CL model** structured for hardware realization: the dependency relation
 is a fixed-width bitvector (not a CAM or linked list), allocation is a free-slot scan (= free bitmap
-+ priority encoder), squash is an O(1) per-thread range check, and wakeup is a 64-bit mask
++ priority encoder), squash is an O(1) per-thread range check, and wakeup is an `IQSize`-bit mask
 broadcast. The model uses a **registered-select** timing split (§6).
 
 ---
@@ -62,10 +62,10 @@ broadcast. The model uses a **registered-select** timing split (§6).
 | Mem | MemRead, MemWrite (address/data uops) | `MemIQ` | AddressCalcFU | 24 | 12 |
 | Branch | branch, jump, return, call, trap, SYSTEM_PRIV (ADR 0040/0031) | `BranchIQ` | BranchFU, CSR SFU | 36 | 8 |
 | Float | FloatAdd, FloatCmp, FloatMult, FloatDiv, FloatSqrt, FloatCvt | `FloatIQ` | FPMult, FPAdd, FPDiv | 44 | 12 |
-| Vector | VecALU, VecMult, … | `VectorIQ` | VecALU, VecMult | 56 | 8 |
+| Vector | VecALU, VecMult, … | `VectorIQ` | VecALU, VecMult | 56 | 16 |
 
 Entry counts are the CL baseline configuration (`params.py` `IQSize_*`); the global-ID partition
-(§2.3) must track them. `IQSize` (§9) is the total. Memory ops go to `MemIQ`; the `AddressCalcFU`
+(§2.3) must track them. `IQSize` (§9) is the total — `IQSize = IQSize_Int + IQSize_Mem + IQSize_Branch + IQSize_Float + IQSize_Vector` (= 24 + 12 + 8 + 12 + 16 = 72 at the current configuration). Memory ops go to `MemIQ`; the `AddressCalcFU`
 computes effective addresses (ADR 0008/0030) — the access itself is the LSQ's.
 
 ### 2.2 Per-cluster selection — cross-queue age arbiter ELIMINATED
@@ -82,17 +82,17 @@ issue (completion and commit order are the ROB's concern).
 
 ### 2.3 Global IQ ID (ADR 0033 §1)
 
-Every IQ entry has a unique 6-bit **global ID** `global_id = cluster_base + local_index`
-(Int 0–23, Mem 24–35, Branch 36–43, Float 44–55, Vector 56–63). IDs are recycled at deallocation;
+Every IQ entry has a unique **global ID** `global_id = cluster_base + local_index`, carried at width `IdxW(IQSize)` (7 bits at the current total of 72)
+(Int 0–23, Mem 24–35, Branch 36–43, Float 44–55, Vector 56–71). IDs are recycled at deallocation;
 a recycled ID is protected against stale wakeups by the dealloc-time `consumer_mask` clear plus the
 receiver-side `producer_mask`/seqnum filter (§4.1, §5.4). Global IDs are the addressing key for:
 dependency registration (`iq_set_dependency`), wakeup broadcast masks, and the FU/LSQ completion
 pair `{cluster_id, iq_local_id}` (the pair is also carried on the LSQ insert payloads for the
-dispatch echo, §3.9).
+dispatch echo, §3.9). **Derived consequence of the Vector increase (2026-11-22):** the Vector cluster size of 16 (RULED 2026-11-20 — was 8) brings the cluster total to 72, past the 64-entry space the global ID's width and the 64-wide masks of §4.1 span; the size change is landed at its definitional sites (§2.1, §9) and the ID-width and mask-width reconciliation is resolved by the derivation landed 2026-11-22: the global-ID width is `IdxW(IQSize)` and the §4.1 masks are `IQSize`-wide, so both widths follow the cluster entry total rather than a fixed 64-entry space. At the current total (`IQSize = 72`) the ID width evaluates to 7 bits and each mask to 72 bits; a future cluster-size change re-derives both from the same parameters and cannot silently overflow the ID space.
 
 ### 2.4 Wakeup engine (ADR 0033 + P3 round-4)
 
-Dependency tracking is **counter-based**: each producer entry carries a 64-bit `consumer_mask`
+Dependency tracking is **counter-based**: each producer entry carries an `IQSize`-bit `consumer_mask`
 ("global ID k depends on me"); each consumer entry carries `pending_src_count` (number of distinct
 producers it awaits). Producer completion broadcasts `consumer_mask & ~acked_mask` to all clusters;
 each named consumer decrements once. No dependency CAM, no consumer lists, no seqnum lookups on
@@ -109,13 +109,12 @@ no dep-graph cleanup at squash. **The functional range key is the ROB allocation
 
 ### 2.6 STA/STD decomposition (ADR 0027; MemIQ-internal split per Round-8 grilling)
 
-A store is decomposed **inside MemIQ at insert** into **STA** (address uop; RS1 dependency) and
+A store's two uops — **STA** (address uop; RS1 dependency) and
 **STD** (data uop; RS2 dependency) — two MemIQ entries sharing one seqnum/rob_idx, `uop_type`
-`'STA'`/`'STD'`, cross-linked by `paired_idx`. `_Avoid_: "Rename pre-splits memory ops",
+`'STA'`/`'STD'`, cross-linked by `paired_idx`. **Per-uop form (2026-11-22):** the pair is dispatched as two uop reqs (U-167) and occupies two entries, one per uop (§4.1) — ADR 0027's decomposition, the pairing link and the dealloc-at-issue rule below are unchanged; what the per-uop form retires is the single-req formation at insert. `_Avoid_: "Rename pre-splits memory ops",
 "MemIQ sees unified store"` (Round-8 grilling). STA/STD have no phys-reg dest and no consumers
 (`consumer_mask` statically 0); they deallocate at issue (ADR 0033 §9 narrowing of ADR 0020).
-Loads get one **LDA** entry (produces a phys reg). `iq_dispatch` returns the **STA** index for a
-store; ADR 0027's dependency rule is realized by `iq_set_dependency` routing (§3.3).
+Loads get one **LDA** entry (produces a phys reg). Each uop's `iq_dispatch` returns its own index; the STA uop's return is the STA index (the handle §3.3's dependency routing keys on); ADR 0027's dependency rule is realized by `iq_set_dependency` routing (§3.3).
 
 **Paired-atomic slot ownership (ADR 0033 §9 addendum, plan-set 2026-09-07 Problem A):** when the LQ
 (LDA) half and SQ (STA) half of one paired atomic share one mem-IQ identity, exactly one owner
@@ -134,24 +133,24 @@ bodies buffer into `pending_*` (Layer 1); `@update_ff` (Layer 5) commits `state_
 
 | Method (CalleeIfcCL) | Args → Returns | Description |
 |---|---|---|
-| `iq_dispatch` | `reqs: List[IQDispatchReq]` → `List[int]` | **Batched, one call per non-empty cluster per cycle** (ADR 0033 §2; ADR 0043 §20 G-39). Groups by `op_class → cluster`; the cluster method scans free slots combinationally (index order) and returns one **local index** per req (STA index for stores); **no state mutation in the method body** — entries are marked valid in `@update_ff`, the returned indices paired with their reqs in `pending_inserts`. Dispatch computes `global_id = cluster_base + local_idx` in the same cycle. `iq_dispatch.rdy()` is true iff the cluster has **≥ `len(reqs)` free slots counting pending inserts**; on false, Dispatch blocks and **retries the same batch** next cycle (all-or-nothing per ADR 0033 §2). **OPEN (CL divergence):** the CL partially fulfills (returns `-1` per unallocated req; Dispatch un-pops and retries per instruction). |
+| `iq_dispatch` | `reqs: List[IQDispatchReq]` → `List[int]` | **Batched, one call per non-empty cluster per cycle** (ADR 0033 §2; ADR 0043 §20 G-39). **Dispatch is per-uop (U-167, RULED 2026-11-22): decode splits an instruction into uops, and each uop is dispatched exactly like a single-uop instruction — one dispatch port, one slot in its target cluster. The batch is the cycle's sent set for the cluster: the uops Dispatch sends in program order (an instruction's uops in uopIdx order) up to the two limits — (1) the per-cycle dispatch width, the total uops dispatched across clusters (`dispatchWidth`, Dispatch §5), and (2) this cluster's free slots counting pending inserts. An instruction's uops may spread over several cycles: its resident head uops are issuable while its tail is still held at Dispatch, and the held tail blocks younger dispatch in order.** Groups by `op_class → cluster`; the cluster method scans free slots combinationally (index order) and returns one **local index** per req (STA index for stores); **no state mutation in the method body** — entries are marked valid in `@update_ff`, the returned indices paired with their reqs in `pending_inserts`. Dispatch computes `global_id = cluster_base + local_idx` in the same cycle. `iq_dispatch.rdy()` is true iff the cluster has **≥ `len(reqs)` free slots counting pending inserts**; `rdy()` is evaluated against the sent set, so it holds by formation and every sent req receives an index. All-or-nothing applies to the sent set only (ADR 0033 §2, as amended by U-167) — no whole-instruction atomicity, no whole-cycle-group atomicity. **CLOSED (U-167, RULED 2026-11-22):** the former OPEN CL-divergence note is closed — the CL's partial fulfillment is the ruled formation at uop granularity (the sent set is sized by the cluster's free count, pending inserts counted), and the per-instruction un-pop/retry unit it fell back to is superseded. |
 | `iq_set_dependency` | `(producer_global_id, consumer_global_id, src_idx)` | Register one consumer edge (ADR 0033 §11 + ADR 0027): sets bit `consumer_global_id` on the producer's `consumer_mask` and increments the consumer's `pending_src_count` (once per **distinct** producer — dedup is Dispatch's duty, §5.2). `src_idx` routing: RS1 → the consumer entry; RS2 of a store-type → its paired **STD** entry (AMO/SC: dual-register, §3.3). |
 | `recordProducer` | `inst` | **OPEN design item:** the gem5 NOP-with-dest bypass (`inst_queue.hh:306`) is **not part of the current model** — the CL inserts NOPs as ordinary entries (zero-work ops through the normal lifecycle). If a bypass is reinstated, the caller is **Dispatch** (the owner of the gem5 `iew.cc:1058` dispatch path per ADR 0007). |
 
-`IQDispatchReq` carries: the `inst` reference (with `seqnum`, `tid`, `op_class`, `rob_idx`,
-`alloc_no` (P1/P7), `iq_local_id`/`cluster_id` stamped post-allocation), `num_src_regs`,
-`num_dest_regs`, `phys_src_reg[]`, `phys_dest_reg[]`, `ready_src_idx[]`, memory classification
+`IQDispatchReq` carries ONE uop (per-uop entry form, §4.1): the uop's own fields — `seqnum`, `tid`, `op_class`, `rob_idx`,
+`alloc_no` (P1/P7) of its instruction, the uop's own `uop_idx` and `last_uop` flag, `iq_local_id`/`cluster_id` stamped post-allocation), `num_src_regs`,
+the uop's own `phys_src_reg[]`, a SINGLE `phys_dest_reg` (the uop's pdest; absent for dest-less uops), `ready_src_idx[]`, memory classification
 (`is_load`/`is_store`/`is_atomic`/`is_sc`), `is_non_speculative`, and `sre_id` (ADR 0034 §4).
 
 ### 3.2 FU/LSQ → IQ (completion cycle) — ADR 0033 §9–§12
 
 | Method (CalleeIfcCL) | Args | Description |
 |---|---|---|
-| `fu_real_complete` / `fu_real_complete_from_lsq` | `(cluster_id, iq_local_id)` | Real completion: broadcast `consumer_mask & ~acked_mask` (one wakeup event per valid pair — no ORing across producers), then **deallocate the entry** (single-fire per slot per tick — asserted; ADR 0033 round-5 G3). The `_from_lsq` twin exists only for `//=` one-to-one wiring (LSQ-owned LDA completions). |
+| `fu_real_complete` / `fu_real_complete_from_lsq` | FU form: `(cluster_id, iq_local_id)`; LSQ form: **`(mask[IQSize])`** | Real completion. **FU form:** broadcast `consumer_mask & ~acked_mask` (one wakeup event per valid pair — no ORing across producers), then **deallocate the entry** (single-fire per slot per tick — asserted; ADR 0033 round-5 G3). **LSQ form (U-043, RULED 2026-11-23):** the call carries an `IQSize`-wide bitmask of global entry IDs (bit = `cluster_base + iq_local_id`), assembled at the LSQ parent as the OR of all its producers' completions of the cycle; **every set bit settles in the call's cycle** — broadcast that entry's `consumer_mask & ~acked_mask` (the union over the mask's entries is the wakeup set the per-pair events would produce), then **deallocate the entry**; one bit is the entry's one fire, so single-fire per slot per tick holds by construction. The call is tid-less — occupancy is maintained from the entry's own tid at dealloc (§4.5). The `_from_lsq` twin exists only for `//=` one-to-one wiring (LSQ-owned LDA completions). |
 | `fu_early_complete` / `fu_early_complete_from_lsq` | `(cluster_id, iq_local_id, producer_seqnum=None)` | Speculative ack (§5.4): snapshot `last_ack_mask`, set `acked_mask`, broadcast the snapshot. `producer_seqnum` is diagnostic payload (the receiver-side mismatch suppression was proven dead and removed — P3 round-5). |
 | `fu_nack` | `(cluster_id, iq_local_id)` | Undo speculative ack (loads only): broadcast `last_ack_mask`, clear `acked_mask` (§5.4). |
 
-All three route by `cluster_id` to the producing cluster; `rdy()` is always true (bounded pending
+All three route by `cluster_id` to the producing cluster (the LSQ mask's bits route by their cluster ranges); `rdy()` is always true (bounded pending
 buffers). Completion bundles (`FUCompleteBundle`, `LSQExecuteRespBundle`) carry
 `{cluster_id, iq_local_id}` (ADR 0033 §10–§11).
 
@@ -173,8 +172,7 @@ There is **no commit walk of the IQ**; Commit operates on the ROB.
 
 ### 3.5 IQ → ReadOperand (issue cycle)
 
-`iq_issue(IQIssueReq)` — up to `cfg_issue_width` calls per cluster per cycle. `IQIssueReq` carries:
-`inst`, `fu_idx` (**reserved — FU allocation is owned by FUPool at execute (ADR 0006 "FUPool owns
+`iq_issue(IQIssueReq)` — up to `cfg_issue_width` calls per cluster per cycle. `IQIssueReq` carries: the issuing uop (its micro-op bits and `uop_idx` — per-uop entry form, §4.1), `fu_idx` (**reserved — FU allocation is owned by FUPool at execute (ADR 0006 "FUPool owns
 Phase B"; CL baseline sends `fu_idx=0`)**, `squashed`, `rob_idx`, `alloc_no`, `sre_id`; MemIQ adds
 `uop_type` (`NONE`/`STA`/`STD`/`LDA`), `lq_idx`, `sq_idx`. ReadOperand consumes from a 1-cycle
 registered bundle (§6).
@@ -205,7 +203,7 @@ does **not** query the Scoreboard. ADR 0033 §2's `{ready, producer_id}` produce
 
 ### 3.9 Dispatch-echo write edge (ADR 0043 §20 G-5 / G-39) — spec'd contract, OPEN in CL
 
-Three per-uop fields live in the IQ entry, **written by the LSQ's dispatch echo (`iq_dispatch_echo`,
+Three per-uop fields live in the IQ entry (the per-uop entry of §4.1 — one entry per uop under the IQ-entry ruling, RULED 2026-11-20, landed 2026-11-22; adopted for LSQv2, whose vector load/store uops are the fields' consumers), **written by the LSQ's dispatch echo (`iq_dispatch_echo`,
 W1)** whose payload is `{cluster_id, iq_local_id, entry_id, mb_index, dest_vec_reg}`, addressed by
 the same `{cluster_id, iq_local_id}` pair that Dispatch computes from the `iq_dispatch` return and
 puts on the LSQ insert payloads: `entry_id` (the uop's one LSQ-side queue id — `lq_idx`/`vsq_id`),
@@ -224,18 +222,22 @@ per-cluster unless noted.
 
 ### 4.1 Per-entry state (`state_entries[c][local_idx]`)
 
+**Entry form (RULED 2026-11-20; landed 2026-11-22): one entry holds ONE uop** — the XiangShan shape. Each entry carries its own `uop_idx` and `last_uop` flag, its own sources, and a SINGLE physical destination (`pdest`). An instruction with k uops occupies k entries, one per uop, linked only by their shared `rob_idx`; there is no per-instruction record in the IQ (the form this overturns housed the whole instruction in one entry) and none on the LSQ side either (ADR 0043's SQ-Q19 amendment, 2026-11-22) — each uop is tracked independently, and instruction completion is the ROB's job (its per-entry completion counter, U-168). **Adopted for LSQv2:** the vector load/store program is the driver — its instructions split into independently-tracked uops, and the per-uop dispatch→issue state the LSQ's echo writes (§3.9) rides the uop's own entry.
+
 | Field | Width | Description |
 |---|---|---|
 | `valid` | 1 | Entry occupied. Set at insert commit; cleared at deallocation (§5.8). |
-| `inst` | ref | Instruction object reference (`seqnum`, `tid`, `op_class`, phys regs, flags read from it). RTL: micro-op bits in entry SRAM. |
+| `inst` | ref | This uop's own instruction-object reference — one object per uop under the per-uop entry form (see the lead above): `seqnum`, `tid`, `op_class`, this uop's phys regs and flags are read from it. RTL: the uop's micro-op bits in entry SRAM. |
 | `tid`, `seqnum`, `rob_idx`, `alloc_no` | — | Thread, diagnostic seqnum, ROB slot (P1 identity key), allocation position (P7 range key). |
+| `uop_idx`, `last_uop` | — | This uop's index within its instruction, and the final-uop flag (XS shape). Siblings share `rob_idx`; `uop_idx` distinguishes them. |
+| `pdest` | — | The uop's SINGLE physical destination register, read from its `inst` object (absent for dest-less uops — STD, branches, stores' STA). No per-entry dest vector exists. |
 | `src_ready[MaxSrcRegs]`, `all_srcs_ready` | — | Per-source readiness (Rename snapshot + insert-time scoreboard re-check) and the AND. |
 | `is_non_spec` | 1 | Blocks select until `scheduleNonSpec(rob_idx)` (§3.4). |
-| `consumer_mask` | 64 | **Producer side (ADR 0033 §3):** bit k = global-ID-k entry depends on me. Cleared at dealloc. |
+| `consumer_mask` | `IQSize` | **Producer side (ADR 0033 §3):** bit k = global-ID-k entry depends on me. Cleared at dealloc. |
 | `pending_src_count` | ⌈log2(MaxSrcRegs+1)⌉ | **Consumer side (ADR 0033 §4):** distinct producers still awaited. 0 ⇒ eligible. |
-| `producer_mask` | 64 | **Backstop (P3 round-4):** bit k = I depend on producer k — filters stale wakeups from recycled producer GIDs. |
-| `producer_seqnums` | 64×SeqNum | **Backstop:** expected seqnum per producer GID; mismatch ⇒ drop wakeup + set `state_seqnum_mismatch_error` (diagnostic). HW note: the most expensive field — a cheaper encoding (per-slot generation bits) is a possible future ruling; the mechanism itself is ruled design (P3 round-4). |
-| `acked_mask`, `last_ack_mask` | 64 each | Speculative-wakeup bookkeeping (ADR 0033 §12): consumers already acked; snapshot used as the NACK mask. |
+| `producer_mask` | `IQSize` | **Backstop (P3 round-4):** bit k = I depend on producer k — filters stale wakeups from recycled producer GIDs. |
+| `producer_seqnums` | `IQSize`×SeqNum | **Backstop:** expected seqnum per producer GID; mismatch ⇒ drop wakeup + set `state_seqnum_mismatch_error` (diagnostic). HW note: the most expensive field — a cheaper encoding (per-slot generation bits) is a possible future ruling; the mechanism itself is ruled design (P3 round-4). |
+| `acked_mask`, `last_ack_mask` | `IQSize` each | Speculative-wakeup bookkeeping (ADR 0033 §12): consumers already acked; snapshot used as the NACK mask. |
 | `issued` | 1 | Issued to ReadOperand; excluded from selection; entry survives until `fu_real_complete` (ADR 0033 §9). |
 | `sre_id`, `was_squashed` | 2, 1 | Speculation-epoch index (ADR 0034 §4) + sticky wrong-path flag (ADR 0034 §5 race fix: persists after SRE recycle). |
 | `uop_type`, `paired_idx`, `lq_idx`, `sq_idx` | (MemIQ) | STA/STD/LDA type, pair link (§2.6), LSQ identities (P2), ride `IQIssueReq`. |
@@ -285,14 +287,14 @@ the cluster from `op_class` inside `iq_dispatch` so parent and Dispatch always a
 
 ### 5.2 Dispatch insert (ADR 0033 §5) — combinational allocation, edge commit
 
-Per batch (program order), for each req:
+Per batch (program order), for each req — **the batch is the cycle's sent set for the cluster (U-167, §3.1): the uops Dispatch selected under the dispatch-width and free-slot limits, in program order; it may carry a proper prefix of one instruction's uops, the rest following in later cycles' batches:**
 
 1. **Allocate**: the batched `iq_dispatch` free-slot scan returns `local_index` (no state change);
    `global_id = cluster_base + local_index`; the entry is initialized in `@update_ff`
    (`valid=1`, masks 0, `issued=0`, `sre_id` from the req, age-matrix row = youngest).
 2. **Resolve producers** for every source with `ready_src_idx[s] == 0`, in order:
    intra-batch shadow (`phys_reg → global_id` map of this batch's earlier producers, ADR 0033 §7)
-   first, then `sb_get_producer(flat)`; `ready=True` on the scoreboard answer ⇒ override the
+   first, then `sb_get_producer(flat)` — the shadow is this batch's map only, so a producer dispatched in an earlier cycle (including an earlier uop of the same instruction, spread across cycles under U-167) resolves on this leg, its entry having committed at that cycle's edge, exactly as for a dependent instruction dispatched in a different cycle; `ready=True` on the scoreboard answer ⇒ override the
    source to ready (no producer to wait for) and skip. Result: the set of **distinct** producers.
 3. **Dedup** distinct producers (correctness-critical, ADR 0033 §6): `pending_src_count` counts
    distinct producers, not source slots — counting slots when one producer feeds two sources
@@ -300,7 +302,7 @@ Per batch (program order), for each req:
 4. **Register edges**: per distinct producer, `iq_set_dependency(producer_gid, my_global_id, src_idx)`
    (one call per source, routed per §3.3) ⇒ producer `consumer_mask` bit + consumer
    `pending_src_count`/`producer_mask`/`producer_seqnums`.
-5. **setProducer**: per dest reg, `sb_set_producer(dest_flat, my_global_id)` + record in the
+5. **setProducer**: for the uop's single dest reg (its pdest; dest-less uops skip), `sb_set_producer(dest_flat, my_global_id)` + record in the
    intra-batch shadow.
 6. **Ready enqueue** if `pending_src_count == 0` (and not non-spec).
 
@@ -322,7 +324,7 @@ the completing producer's wakeup mask (CL: scan `pending_add_consumers` at fire 
 
 **Real complete** (`fu_real_complete`): the producing cluster broadcasts `(producer_gid,
 producer_seqnum, consumer_mask & ~acked_mask)` to all 5 clusters (parent fan-out; one broadcast per
-valid pair). Each cluster decrements `pending_src_count` for entries whose own-GID bit is set,
+valid pair on the FU form — **on the LSQ mask form (§3.2, U-043, RULED 2026-11-23) the parent decomposes the mask into its set bits and broadcasts each named entry in the same cycle; the union of those broadcasts is the per-pair wakeup set**). Each cluster decrements `pending_src_count` for entries whose own-GID bit is set,
 **filtered by `producer_mask` and the `producer_seqnums` compare** (P3 round-4 backstop; mismatch ⇒
 drop + `state_seqnum_mismatch_error`). On `count == 0 && !issued` the entry becomes ready. Then the
 producer entry is **deallocated** (§5.8).
@@ -453,8 +455,8 @@ back to a not-issued wait (§5.4).
 
 | Parameter | Default | Description |
 |---|---|---|
-| `IQSize` | configurable | Total entries (Σ clusters; global-ID space ≤ 64 per ADR 0033 §1) |
-| `IQSize_{Int,Mem,Branch,Float,Vector}` | 24/12/8/12/8 | Per-cluster entries = cluster_base partition (§2.1) |
+| `IQSize` | configurable | Total entries — `IQSize = IQSize_Int + IQSize_Mem + IQSize_Branch + IQSize_Float + IQSize_Vector` (Σ clusters = 72 at the current configuration); the global-ID width derived from this total is stated in §2.3 |
+| `IQSize_{Int,Mem,Branch,Float,Vector}` | 24/12/8/12/16 | Per-cluster entries = cluster_base partition (§2.1); the Vector value is 16 (RULED 2026-11-20 — was 8) |
 | `VectorLsIqSize` | config fact of the IQ | Vector-LS uop entry bound — **interface the LSQ requires** (ADR 0043 §20 G-5 family, §3.9); LSQv2 admission `LsInstEntries = ceil((VectorLsIqSize + NSQSize)/2)` reads it. One home: this table. **OPEN:** no numeric default until the W1 echo family lands. |
 | `MaxWidth`, `IssueWidth_{c}` | config | Dispatch width; per-cluster issue width (§2.2) |
 | `MaxSrcRegs`, `MaxDestRegs` | arch | Source/dest fan-in |
@@ -481,4 +483,4 @@ Retained only so cross-readers of old revisions/ADRs can map terms. **None of th
 | `squash_boundary[tid]` single-threshold check / D2 max-seqnum / D3 sticky insert flag | §5.10 | SRE range entries — ADR 0034 (+ P7 positions) |
 | `wbOutstanding` + `instsToExecute` drain tracking | §4.9/§5.4/§8.3 | Entry occupancy + drain invariant — ADR 0033 §9 + P3 round-4 |
 | Cross-queue age arbiter / `listOrder` / per-cluster `regScoreboard` mirror | §2.2/§4.2/§4.4 | Per-cluster age matrix (Round-8 grilling); producer tracking (ADR 0033 §2) |
-| Per-slot `insert`/`insertNonSpec`/`insertBarrier` + `insert_ack` partial accept | §3.1 | Batched `iq_dispatch` — ADR 0033 §2 (the CL's partial fulfillment is an OPEN divergence) |
+| Per-slot `insert`/`insertNonSpec`/`insertBarrier` + `insert_ack` partial accept | §3.1 | Batched `iq_dispatch` — ADR 0033 §2 (the CL's partial fulfillment was an OPEN divergence — CLOSED by U-167, RULED 2026-11-22: per-uop partial dispatch is the rule, §3.1) |
