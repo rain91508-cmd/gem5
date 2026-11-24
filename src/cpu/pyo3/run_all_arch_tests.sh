@@ -1,0 +1,217 @@
+#!/bin/bash
+# run_all_arch_tests.sh
+# ---------------------
+# Run the ACT4 (riscv-arch-test) self-checking ELFs on the pyo3 bare-metal
+# testbench — the riscv-arch-test sibling of run_all_rv64ui_p.sh /
+# run_regression_status.sh.
+#
+# Parallelism / isolation: per-test process isolation (no pymtl3 state leaks),
+# fanned out with xargs -P, one RESULT line per test — the same grammar the
+# other runners emit, so make_ci_report.py aggregates these rows untouched.
+#
+# Copy support (same contract as the riscv-tests runners): PYO3_PYMTL3_COPY
+# points the workers at an isolated copy of the model (see
+# tools/make_pymtl3_copy.sh); unset means the canonical pymtl3/ tree.
+#
+# Sharding: PYO3_SHARD="k/n" keeps every n-th test (1-based k), deterministic
+# on the test list only — CI splits one suite across several runners.
+#
+# Suite naming: the results file carries `# suite=arch-test-p`, routing the
+# rows into their own report section. CI passes PYO3_ARCH_GATE=0 while the
+# divergence debugging is open: the workflow's gate step then excludes the
+# arch-test suite from the awk column-2 check (report-only, cosim-*
+# precedent), flipping to PYO3_ARCH_GATE=1 once green.
+#
+# Usage: ./run_all_arch_tests.sh [timeout_per_test] [max_cycles] [-j N]
+cd "$(dirname "$0")"
+PYO3="$(pwd)"
+ELF_DIR="${PYO3_ARCH_ELF_DIR:-$PYO3/riscv-arch-test/work/pyo3-o3cl-rv64/elfs/rv64i}"
+# Forward an isolated-model copy if the caller set one (see make_pymtl3_copy.sh).
+[ -n "${PYO3_PYMTL3_COPY:-}" ] && export PYO3_PYMTL3_COPY
+WORKER="$PYO3/_run_one_test_worker.py"
+TIMEOUT=${1:-1800}
+MAX_CYCLES=${2:-300000}
+JOBS=""
+POSITIONALS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -j)
+      if [ -n "${2:-}" ] && [[ "$2" =~ ^[0-9]+$ ]]; then JOBS="$2"; shift 2; else shift; fi
+      ;;
+    -j*) JOBS="${1#-j}"; shift ;;
+    *) POSITIONALS+=("$1"); shift ;;
+  esac
+done
+[ ${#POSITIONALS[@]} -ge 1 ] && TIMEOUT="${POSITIONALS[0]}"
+[ ${#POSITIONALS[@]} -ge 2 ] && MAX_CYCLES="${POSITIONALS[1]}"
+[ -z "$JOBS" ] && JOBS="${REGRESSION_MAX_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+[ "$JOBS" -lt 1 ] && JOBS=1
+
+export PYMTL3_SEED=0
+export PYTHONHASHSEED=0
+
+# Per-run base seed for the schedule-permutation seed (CI injects
+# PYO3_BASE_SEED=${{ github.run_id }}); identical convention to the -p- runner.
+BASE_SEED="${PYO3_BASE_SEED:-$(date +%s)}"
+perm_seed() {
+  local n="$1" crc
+  crc=$(printf '%s' "$n" | cksum | cut -d' ' -f1)
+  printf '%s\n' $(( (BASE_SEED * 1000003 + crc + ${#n}) % 1000000007 ))
+}
+
+# Discover every *.elf under the elfs dir (ACT4 names them like
+# rv64i/I/I-add-00.elf — flatten to <suite>-<stem> as the test name so the
+# report rows are unique and grep-friendly).
+TESTS=()
+ELFS=()
+while IFS= read -r p; do
+  suite=$(basename "$(dirname "$p")")     # I / M / F / D / ...
+  stem=$(basename "$p" .elf)              # I-add-00
+  TESTS+=("${suite}-${stem}")
+  ELFS+=("$p")
+done < <(find "$ELF_DIR" -name '*.elf' | sort)
+
+# Optional deterministic shard (same arithmetic as run_regression_status.sh).
+if [ -n "${PYO3_SHARD:-}" ]; then
+  SH_K="${PYO3_SHARD%%/*}"; SH_N="${PYO3_SHARD##*/}"
+  if ! [[ "$SH_K" =~ ^[0-9]+$ ]] || ! [[ "$SH_N" =~ ^[0-9]+$ ]] \
+     || [ "$SH_K" -lt 1 ] || [ "$SH_N" -lt 1 ] || [ "$SH_K" -gt "$SH_N" ]; then
+    echo "Invalid PYO3_SHARD='$PYO3_SHARD' (expected k/n with 1 <= k <= n)" >&2
+    exit 2
+  fi
+  T_OUT=(); E_OUT=()
+  for (( i = 0; SH_N * i + SH_K - 1 < ${#TESTS[@]}; i++ )); do
+    idx=$(( SH_N * i + SH_K - 1 ))
+    T_OUT+=("${TESTS[$idx]}"); E_OUT+=("${ELFS[$idx]}")
+  done
+  TESTS=("${T_OUT[@]}"); ELFS=("${E_OUT[@]}")
+fi
+
+run_one() {
+  local name="$1" elf="$2"
+  if [ ! -f "$elf" ]; then printf "%-24s MISSING\n" "$name"; return 0; fi
+  if [ -n "${TEST_DISCOVERY_ONLY:-}" ]; then
+    printf "%-24s WOULD-RUN\n" "$name"; return 0
+  fi
+  local t0 t1 el out rc res perf ext ptok perm permargs
+  t0=$(date +%s)
+  perm=""
+  permargs=(PYMTL3_DETERMINISTIC_SCHED=1)
+  if [ "${PYO3_SCHED_PERM:-1}" != "0" ]; then
+    perm="$(perm_seed "$name")"
+    permargs+=("PYMTL3_SCHED_PERM_SEED=$perm")
+  fi
+  out=$(env "${permargs[@]}" timeout "$TIMEOUT" python3 "$WORKER" "$elf" --max-cycles "$MAX_CYCLES" 2>&1)
+  rc=$?
+  t1=$(date +%s)
+  el=$((t1-t0))
+  res=$(printf '%s\n' "$out" | grep '^RESULT ' | tail -1)
+  perf=$(printf '%s\n' "$out" | grep '^PERF ' | tail -1)
+  ext=""
+  [ -n "$perf" ] && ext=" perf=${perf#PERF }"
+  ptok=""
+  [ -n "$perm" ] && ptok=" perm=$perm"
+  if [ "$rc" -eq 124 ]; then
+    printf "%-24s TIMEOUT-ERR (%ds)%s\n" "$name" "$el" "$ptok"
+  elif printf '%s\n' "$res" | grep -q "status=PASS"; then
+    printf "%-24s PASS (%ds)%s%s\n" "$name" "$el" "$ptok" "$ext"
+  elif printf '%s\n' "$res" | grep -q "status=TIMEOUT"; then
+    printf "%-24s TIMEOUT (%ds)%s\n" "$name" "$el" "$ptok"
+  elif printf '%s\n' "$res" | grep -q "status=ERROR"; then
+    printf "%-24s ERROR (%ds): %s%s\n" "$name" "$el" "$res" "$ptok"
+  elif [ -n "$res" ]; then
+    # ACT4 self-checking tests write tohost=3 on a harness-detected mismatch
+    # (the RESULT line carries exit=3) — plain FAIL.
+    printf "%-24s FAIL (%ds): %s%s%s\n" "$name" "$el" "$res" "$ptok" "$ext"
+  else
+    printf "%-24s FAIL (%ds): %s%s\n" "$name" "$el" "$out" "$ptok"
+  fi
+}
+export -f run_one perm_seed
+export WORKER TIMEOUT MAX_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY BASE_SEED PYO3_SCHED_PERM
+
+echo "=== ACT4 arch-test regression (PYMTL3_SEED=0 PYTHONHASHSEED=0, perm_base=${BASE_SEED}) ==="
+echo "tests=${#TESTS[@]} timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} elf_dir=$ELF_DIR copy=${PYO3_PYMTL3_COPY:-<unset/canonical>}"
+echo ""
+
+# One atomic result line per test: collect per-test lines in per-test temp
+# files under the results dir when CI persistence is on, else stream to
+# stdout only (no mktemp churn on local runs).
+RESULTS_DIR="${PYO3_ARCH_RESULTS_DIR:-}"
+if [ -n "${PYO3_RESULTS_FILE:-}" ] && [ -n "$RESULTS_DIR" ]; then
+  mkdir -p "$RESULTS_DIR"
+fi
+
+run_all() {
+  local i name elf
+  for (( i = 0; i < ${#TESTS[@]}; i++ )); do
+    name="${TESTS[$i]}"; elf="${ELFS[$i]}"
+    if [ -n "$RESULTS_DIR" ]; then
+      run_one "$name" "$elf" > "$RESULTS_DIR/row-$name.txt" 2>&1 &
+    else
+      run_one "$name" "$elf" &
+    fi
+    # throttle to JOBS concurrent workers
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 0.2; done
+  done
+  wait
+}
+run_all
+# When rows went to files, replay them in test order for the summary.
+if [ -n "$RESULTS_DIR" ]; then
+  for (( i = 0; i < ${#TESTS[@]}; i++ )); do
+    cat "$RESULTS_DIR/row-${TESTS[$i]}.txt"
+  done | tee "$PYO3/.arch_results_stream.txt"
+else
+  true
+fi
+
+echo ""
+echo "=== SUMMARY ==="
+
+SRC="$PYO3/.arch_results_stream.txt"
+if [ -z "$RESULTS_DIR" ]; then
+  # stdout-only mode needs a copy of the stream: rerun the tee'd output was
+  # already printed; recompute counts from the results file if present.
+  SRC=""
+fi
+
+if [ -n "$SRC" ] && [ -s "$SRC" ]; then
+  NPASS=$(grep -c "PASS (" "$SRC")
+  NTIME=$(grep -cE "TIMEOUT(-ERR)? \(" "$SRC")
+  NERR=$(grep -c "ERROR (" "$SRC")
+  NMISS=$(grep -c "MISSING" "$SRC")
+  NFAIL=$(( ${#TESTS[@]} - NPASS - NTIME - NERR - NMISS ))
+  [ "$NFAIL" -lt 0 ] && NFAIL=0
+  echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $NTIME  ERROR: $NERR  MISSING: $NMISS  (total=${#TESTS[@]})"
+  echo ""
+  echo "FAIL/TIME/ERR: $(grep -vE ' PASS \(' "$SRC" | awk '{printf "%s ", $1}')"
+else
+  echo "(stream file unavailable in stdout-only mode — see per-test lines above)"
+fi
+
+# CI persist (make_ci_report.py grammar). The suite header routes these rows
+# into their own report section.
+persist_results() {
+  [ -z "${PYO3_RESULTS_FILE:-}" ] || [ -z "$RESULTS_DIR" ] && return 0
+  mkdir -p "$(dirname "$PYO3_RESULTS_FILE")" || return 0
+  GEM5_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+  GEM5_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  {
+    echo "# suite=${PYO3_SUITE_NAME:-arch-test-p}"
+    echo "# sched_mode=${PYO3_SCHED_MODE:-pinned}"
+    echo "# shard=${PYO3_SHARD:-none}"
+    echo "# base_seed=${BASE_SEED}"
+    if [ -n "$GEM5_SHA" ]; then
+      echo "# gem5_sha=${GEM5_SHA}"
+      echo "# gem5_ref=${GEM5_REF:-unknown}"
+    fi
+    for (( i = 0; i < ${#TESTS[@]}; i++ )); do
+      cat "$RESULTS_DIR/row-${TESTS[$i]}.txt" 2>/dev/null
+    done
+  } > "$PYO3_RESULTS_FILE"
+  echo "results written to $PYO3_RESULTS_FILE"
+}
+persist_results
+
+exit 0
