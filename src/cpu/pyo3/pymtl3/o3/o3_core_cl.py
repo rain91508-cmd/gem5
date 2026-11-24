@@ -206,6 +206,9 @@ class O3CoreCL(Component):
         s.control.commit_stores //= s.iew.commit_stores
         s.control.commit_loads //= s.iew.commit_loads
         s.control.nonSpecInstReady //= s.iew.nonSpecInstReady
+        # P5 trap-carrier LSQ release (option A, 2026-11-19): Commit's
+        # fault-retire arm → LSQ parent trap_release(tid, rob_idx).
+        s.control.trap_release //= s.iew.trap_release
         # ADR 0041: the control.fence_complete //= iew.fence_complete wiring
         # is DELETED with the fence_complete chain.
         s.control.violation_ack //= s.iew.violation_ack
@@ -218,6 +221,10 @@ class O3CoreCL(Component):
         # trap/return update dict via CSRFile.trap_write — routed through
         # IEW (which owns the CSRFile instance).
         s.control.trap_write //= s.iew.trap_write
+        # F3 (plan-set 2026-11-18 P4, grill Q4): Commit's fp_dirty
+        # (mstatus.FS→Dirty side-effect at FP-state-write retire) routed
+        # through IEW to the CSRFile's fp_dirty CalleeIfcCL.
+        s.control.fp_dirty //= s.iew.fp_dirty
         # Plan-set 2026-08-24 (head-time trap generator): Commit's
         # csr_read CallerIfcCL (ROB-head committed-CSR read) routed through
         # IEW to the CSRFile's combinational read CalleeIfcCL.

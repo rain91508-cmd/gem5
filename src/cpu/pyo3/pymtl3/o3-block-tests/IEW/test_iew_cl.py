@@ -2120,6 +2120,17 @@ class TestE2EFloatCluster:
         dut.phys_reg_file.state_float[8] = 0xFFFFFFFF3FC00000  # 1.5
         dut.phys_reg_file.state_float[9] = 0xFFFFFFFF40200000  # 2.5
 
+        # F2 revision round 1: enable FS in the harness CSRFile BEFORE issue.
+        # The CSRFile reset seed has FS=Off, so FUPool §3.5 raises the FS=off
+        # illegal trap on the fadd and (post-F2) its state writeback is
+        # suppressed.  ReadOperand overwrites inst.mstatus_fs at Execute, so
+        # the CSRFile poke is the only effective fix point (poking precedent:
+        # the MISCREG_PRV_KEY pokes in this file).  FS=INITIAL, not DIRTY
+        # (F3-safe); nothing is asserted about FS.
+        from pyisa.riscv.fp import FPUStatus
+
+        dut.csr_file._state_csr[0][0x300] |= FPUStatus.INITIAL << 13
+
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         phys_src = [
             PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
@@ -2736,6 +2747,14 @@ class TestInterSubBlockInterfaces:
         caps = _capture_wb_outputs(dut)
         dut.phys_reg_file.state_float[8] = 0xFFFFFFFF3FC00000  # 1.5
         dut.phys_reg_file.state_float[9] = 0xFFFFFFFF40200000  # 2.5
+        # F2 revision round 1: enable FS before issue (FS=Off would make the
+        # fadd trap per FUPool §3.5 and post-F2 suppress its rf_write;
+        # ReadOperand re-stamps mstatus_fs from the CSRFile at Execute).
+        # FS=INITIAL (F3-safe); nothing asserted about FS.
+        from pyisa.riscv.fp import FPUStatus
+
+        dut.csr_file._state_csr[0][0x300] |= FPUStatus.INITIAL << 13
+
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         phys_src = [
             PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
@@ -7797,8 +7816,9 @@ class TestCSRWiringReadOperand:
         """Reading misa (0x301) returns the model's reset default (C=1).
 
         misa reset value is the model's canonical MISA_DEFAULT
-        (0x800000000014112D, C bit set per Fetch_Block_Spec §2.5 GRILL
-        DECISION 3 — RVC-always-on). Assert against the constant so a
+        (0x800000000014112F, C bit set per Fetch_Block_Spec §2.5 GRILL
+        DECISION 3 — RVC-always-on; B set per the D20 gold ISA, P16).
+        Assert against the constant so a
         future GRILL-driven misa change can't strand this test.
         """
         from o3.csr_file_cl import MISA_DEFAULT

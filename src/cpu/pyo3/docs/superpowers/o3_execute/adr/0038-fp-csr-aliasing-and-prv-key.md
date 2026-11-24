@@ -56,3 +56,12 @@ coherent and fixes stale-frm reads (D9-2).
 
 ReadOperand §1.7 + O3_Execution §4.1 amended for the D9 fcsr-family path (ADR
 0007 D9-5). Related: ADR 0036 (flw NaN-box), ADR 0037 (IEEE-754 helpers).
+
+## D8 amendment (2026-11-23, P10 Zfh h-boxing)
+
+D8's register-read NaN-box unbox is width-generalized: a 16-bit (Zfh) FP read
+of a 64-bit reg whose upper 48 bits ≠ `0xffffffffffff` yields the canonical
+h-NaN `0x7E00` (Spike `defaultNaNF16UI`), mirroring the 32-bit rule; the write
+side (FUPool result packaging + ADR 0036 load boundary) is width-generalized
+the same way. Ref: plan-set
+2026-11-23-plan-set-ci-run-44614833754-zfh-hbox.md.

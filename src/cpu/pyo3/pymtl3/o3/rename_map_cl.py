@@ -530,16 +530,24 @@ class RenameMapCL(Component):
         s._state_ckpt_valid = _make_ckpt_valid()
         s._state_ckpt_robidx = [0] * s._cfg_num_checkpoints
         s._state_ckpt_gen = [0] * s._cfg_num_checkpoints
+        # P6 (2026-11-20 Q1 hardening): per-slot BOOT tag flag — the
+        # DISTINCT boot-seed tag, so the seed can never collide with a
+        # save at the slot-0/gen-0 instruction (the old "(rob_idx 0, gen
+        # 0)" seed tag collided with the first instruction's save and
+        # required the slot-0 duplicate-assert exemption).
+        s._state_ckpt_boot = [False] * s._cfg_num_checkpoints
         # Boot checkpoint: seed slot 0 with the reset map (cold-start CAM
         # guarantee, plan-set 2026-08-25).  Mirrors the reset-block seeding.
-        # P8: boot seed tag = (rob_idx 0, gen 0) — queried only before the
+        # P6: boot seed tag = the DISTINCT boot flag + sentinel rob_idx -1
+        # (ranked at max oldness inside the CAM) — queried only before the
         # first post-reseed save.
         _boot_seqnum, _boot_tid, _boot_valid = _seed_boot_ckpt()
         s._state_ckpt_seqnum[0] = _boot_seqnum
         s._state_ckpt_tid[0] = _boot_tid
         s._state_ckpt_valid[0] = _boot_valid
-        s._state_ckpt_robidx[0] = 0
+        s._state_ckpt_robidx[0] = -1
         s._state_ckpt_gen[0] = 0
+        s._state_ckpt_boot[0] = True
         for _c in range(s._cfg_num_renameable_classes):
             for _a in range(s._cfg_max_arch_regs):
                 if _a < s._cfg_num_arch_regs_per_class[_c]:
@@ -1188,29 +1196,50 @@ class RenameMapCL(Component):
               ext(m) = genDelta(m) * M + (A - tag.rob_idx)
               genDelta(m) = (cur_gen - tag.gen) mod 4
             where A = req.rmap_ckpt_restore_alloc_ptr, cur_gen =
-            req.rmap_ckpt_restore_gen, B = req.rmap_ckpt_restore_rob_idx,
-            M = cfg_rob_max_entries.  The (A - e) difference is the RAW
-            signed value: genDelta counts the alloc-pointer wraps since
-            the tag was allocated, so genDelta*M + (A-e) is the EXACT
-            program-order rank (a mod on the age term would double-count
-            the wrap the mod itself folds in).  The boundary B is normally a
-            live ROB entry (never more than one window old), so its exact
-            rank is the mod form ext(B) = (A - B) mod M, with the
-            occupancy-aware 0->M remap applied ONLY when the boundary is a
-            live entry (ADR 0010 amendment: "when the raw age is 0 and
-            count == max_entries", domain [1..M] for live entries) — i.e.
-            when the ring is full, per
-            req.rmap_ckpt_restore_live_entries.  At a NON-live boundary
-            (the boot squash: ROB empty, B clamped to 0) the true age is 0
-            and the boot checkpoint qualifies with ext 0 >= 0 (plan-set
-            2026-10-26 "As built" part 4).  ext is an extended
-            OLDNESS rank; genDelta = 0 tags rank in [0, A) and
-            genDelta = 1 tags in (M, M + A], so an out-of-window tag can
-            never outrank an in-window one (the wrap-alias fix).
-            Qualify ``valid AND tid AND ext(m) >= ext(B)`` (equality
-            INCLUDED) and select MIN ext (the youngest qualifying
-            checkpoint).  Selection reads TAGS and counters only — the
-            seqnum is never a CAM key (it is diagnostic payload).
+            req.rmap_ckpt_restore_gen, M = cfg_rob_max_entries.  The
+            (A - e) difference is the RAW signed value: genDelta counts
+            the alloc-pointer wraps since the tag was allocated, so
+            genDelta*M + (A-e) is the EXACT program-order rank (a mod on
+            the age term would double-count the wrap the mod itself folds
+            in).
+
+            P6 (2026-11-20, grill Q1) — the boundary rank uses the SAME
+            wrap-proof law as the ROB walk ("CAM boundary rank ≡ walk
+            boundary rank", RenameMap §4.6 / ROB §3.6.2 key pin):
+              ext_b = (A - instr) mod M + prev
+            consuming the (unoffset instr slot, boundary_prev) pair
+            (rmap_ckpt_restore_rob_idx / _boundary_prev — the
+            bc_rename_squash_instr_rob_idx form), with the ADR 0010
+            occupancy-aware 0->M remap applied ONLY when the boundary is
+            a live entry (ring full, per
+            req.rmap_ckpt_restore_live_entries).  The retired #80
+            "B_raw < 0 -> clamp to 0" rule is GONE: it aliased the
+            slot-0-wrap boundary onto the killed trigger's own slot
+            (ma_data DOUBLE-ALLOC).  A boundary before slot 0 is
+            expressed by prev on the slot-0 instruction, never by a
+            negative/clamped rank.
+
+            The DISTINCT empty-ROB/boot request case
+            (rmap_ckpt_restore_boot_squash, also implied by instr < 0,
+            the no-anchor sentinel): "squash everything", whose ONLY
+            valid restore is the boot snapshot — the CAM restricts
+            candidates to the boot-tagged slot and qualifies it at MAX
+            OLDNESS via its explicit boot tag / sentinel rank (4*M,
+            strictly above every real tag rank: real ext < 4*M).  The
+            boot snapshot also participates at that sentinel rank in
+            normal restores (it always qualifies and loses MIN-ext to
+            any real qualifier), and its DISTINCT tag (boot flag +
+            sentinel rob_idx -1) can never collide with a save at the
+            slot-0/gen-0 instruction.
+
+            ext is an extended OLDNESS rank; genDelta = 0 tags rank in
+            [0, A) and genDelta = 1 tags in (M, M + A], so an
+            out-of-window tag can never outrank an in-window one (the
+            wrap-alias fix).  Qualify ``valid AND tid AND ext(m) >=
+            ext(B)`` (equality INCLUDED) and select MIN ext (the
+            youngest qualifying checkpoint).  Selection reads TAGS and
+            counters only — the seqnum is never a CAM key (it is
+            diagnostic payload).
 
             The pool cap (NumCheckpoints x Interval < 4 x partition, the
             Rename construct assert) plus the per-restore coverage re-arm
@@ -1239,35 +1268,49 @@ class RenameMapCL(Component):
             resp.rmap_ckpt_restore_seqnum = 0
             restore_tid = req.rmap_ckpt_restore_tid
             restore_sq = req.rmap_ckpt_restore_seqnum
-            # P8: restore CAM key (B) + ROB window state (A, cur_gen).
-            _p8_B_raw = req.rmap_ckpt_restore_rob_idx
-            # A boundary before slot 0 (`include_squash_inst` on the oldest
-            # in-flight instruction) means "squash everything": the only
-            # state that can restore it is the boot checkpoint, whose tag is
-            # slot 0.  Clamp for the distance key only; the diagnostic keeps
-            # the raw value.  Without this the tag-0 checkpoint is rejected
-            # by one (`ext_b = A - (-1) = A + 1`), which is the #80 fixture
-            # miss, not a protocol error.
-            _p8_B = _p8_B_raw if _p8_B_raw >= 0 else 0
+            # P8: restore CAM key + ROB window state (A, cur_gen).
+            # P6 (2026-11-20 Q1): the boundary key is the wrap-proof
+            # (unoffset instruction slot, boundary_prev) pair — the SAME
+            # law as the ROB walk.  The retired #80 "B_raw < 0 -> clamp to
+            # 0" rule is GONE (it aliased the boundary onto the killed
+            # trigger's own slot at a slot-0 wrap).
+            _p8_instr = req.rmap_ckpt_restore_rob_idx
+            _p8_prev = 1 if req.rmap_ckpt_restore_boundary_prev else 0
+            # The DISTINCT empty-ROB/boot request case: no live anchor
+            # (instr < 0, the documented no-anchor sentinel) or the
+            # explicit request flag — "squash everything", whose ONLY
+            # valid restore is the boot snapshot.
+            _p8_boot_squash = req.rmap_ckpt_restore_boot_squash or _p8_instr < 0
             _p8_A = req.rmap_ckpt_restore_alloc_ptr
             _p8_gen = req.rmap_ckpt_restore_gen & 0x3
             _p8_M = s._cfg_rob_max_entries
-            # P8 boundary rank, occupancy-aware age (ADR 0010 amendment):
-            # the raw mod form (A - B) mod M aliases to 0 when the boundary
-            # is the oldest live entry of a full ring (true age M), so the
-            # 0 -> M remap is CONDITIONAL on the ring actually being full /
-            # the boundary being a live entry (ADR 0010: raw age 0 AND
-            # count == max_entries; the domain-[1..M] law is for LIVE
-            # entries).  A non-live age-0 boundary (boot squash: ROB
-            # empty, B clamped to 0) keeps age 0 so the boot checkpoint
-            # qualifies (ext 0 >= 0; plan-set 2026-10-26 "As built"
-            # part 4).  Mirrors CommitCL._p7_boundary_pos.
-            _p8_ext_b = (_p8_A - _p8_B) % _p8_M
-            if (
-                _p8_ext_b == 0
-                and req.rmap_ckpt_restore_live_entries == _p8_M
-            ):
-                _p8_ext_b = _p8_M
+            # Sentinel OLDNESS rank of the boot snapshot: strictly above
+            # every real tag rank (real ext = genDelta*M + (A - e) with
+            # genDelta <= 3 and (A - e) < M, hence ext < 4*M).
+            _p8_boot_rank = 4 * _p8_M
+            if _p8_boot_squash:
+                # Boot squash: qualify the boot snapshot at max oldness
+                # (equality-included against its sentinel rank); real
+                # checkpoints are not valid restores for this case.
+                _p8_ext_b = _p8_boot_rank
+            else:
+                # P8 boundary rank, occupancy-aware age (ADR 0010
+                # amendment): the raw mod form (A - instr) mod M aliases
+                # to 0 when the boundary is the oldest live entry of a
+                # full ring (true age M), so the 0 -> M remap is
+                # CONDITIONAL on the ring actually being full / the
+                # boundary being a live entry (ADR 0010: raw age 0 AND
+                # count == max_entries; the domain-[1..M] law is for LIVE
+                # entries).  The + prev term is the walk's
+                # pos(instr) - prev in rank domain (boundary rank ≡ walk
+                # boundary rank).  Mirrors CommitCL._p7_boundary_pos.
+                _p8_ext_b = (_p8_A - _p8_instr) % _p8_M
+                if (
+                    _p8_ext_b == 0
+                    and req.rmap_ckpt_restore_live_entries == _p8_M
+                ):
+                    _p8_ext_b = _p8_M
+                _p8_ext_b += _p8_prev
             found_slot = -1
             best_ext = -1
             for slot in range(s._cfg_num_checkpoints):
@@ -1275,12 +1318,24 @@ class RenameMapCL(Component):
                     s._state_ckpt_valid[slot]
                     and s._state_ckpt_tid[slot] == restore_tid
                 ):
-                    # P8: RAW signed difference (see docstring above).
-                    _p8_ext_m = (
-                        ((_p8_gen - s._state_ckpt_gen[slot]) & 0x3) * _p8_M
-                        + _p8_A
-                        - s._state_ckpt_robidx[slot]
-                    )
+                    # Boot squash: the boot snapshot is the ONLY valid
+                    # restore (a real checkpoint's trigger has retired).
+                    if _p8_boot_squash and not s._state_ckpt_boot[slot]:
+                        continue
+                    if s._state_ckpt_boot[slot]:
+                        # Distinct boot tag: max-oldness sentinel rank
+                        # (qualified by the explicit boot flag; the
+                        # slot-0/gen-0 save-collision class is gone by
+                        # tag).
+                        _p8_ext_m = _p8_boot_rank
+                    else:
+                        # P8: RAW signed difference (see docstring above).
+                        _p8_ext_m = (
+                            ((_p8_gen - s._state_ckpt_gen[slot]) & 0x3)
+                            * _p8_M
+                            + _p8_A
+                            - s._state_ckpt_robidx[slot]
+                        )
                     if (
                         _p8_ext_m >= _p8_ext_b
                         and (best_ext < 0 or _p8_ext_m < best_ext)
@@ -1298,7 +1353,9 @@ class RenameMapCL(Component):
                 "P8/#80: checkpoint CAM miss is a construction/protocol "
                 "error (tag space must cover NumCheckpoints x Interval; "
                 "every restore re-arms coverage): "
-                f"tid={restore_tid} A={_p8_A} gen={_p8_gen} B={_p8_B} "
+                f"tid={restore_tid} A={_p8_A} gen={_p8_gen} "
+                f"instr={_p8_instr} prev={_p8_prev} "
+                f"boot_squash={int(_p8_boot_squash)} "
                 f"extB={_p8_ext_b} M={_p8_M} sq={restore_sq} (diagnostic)"
             )
             # Single composite pending var: (found_slot_id, tid, SQ,
@@ -1453,15 +1510,20 @@ class RenameMapCL(Component):
                 # P8 (ruling D7): reset the per-slot (rob_idx, gen) tag arrays.
                 s._state_ckpt_robidx = [0] * s._cfg_num_checkpoints
                 s._state_ckpt_gen = [0] * s._cfg_num_checkpoints
+                # P6 (2026-11-20 Q1 hardening): reset the per-slot BOOT tag
+                # flags (the DISTINCT boot-seed tag).
+                s._state_ckpt_boot = [False] * s._cfg_num_checkpoints
                 # Boot checkpoint: seed slot 0 with the reset map (cold-start
                 # CAM guarantee, plan-set 2026-08-25).  Mirrors construct init.
-                # P8: boot seed tag = (rob_idx 0, gen 0).
+                # P6: boot seed tag = the DISTINCT boot flag + sentinel
+                # rob_idx -1 (ranked at max oldness inside the CAM).
                 _boot_seqnum, _boot_tid, _boot_valid = _seed_boot_ckpt()
                 s._state_ckpt_seqnum[0] = _boot_seqnum
                 s._state_ckpt_tid[0] = _boot_tid
                 s._state_ckpt_valid[0] = _boot_valid
-                s._state_ckpt_robidx[0] = 0
+                s._state_ckpt_robidx[0] = -1
                 s._state_ckpt_gen[0] = 0
+                s._state_ckpt_boot[0] = True
                 for _c in range(s._cfg_num_renameable_classes):
                     for _a in range(s._cfg_max_arch_regs):
                         if _a < s._cfg_num_arch_regs_per_class[_c]:
@@ -1582,11 +1644,13 @@ class RenameMapCL(Component):
                     # the trap — the forced re-save (rename _pending_ckpt_forced)
                     # then overwrites it on the first post-trap instruction.
                     # P8 (plan-set 2026-09-25 boot-slot fix, ruling D7):
-                    # re-seed tag = (rob_idx 0, gen 0) AND reset
-                    # _state_ckpt_next_free to 0 so the FIRST post-reseed
-                    # save overwrites slot 0 (the boot seed) instead of
-                    # leaving the stale seed reachable while newer saves
-                    # fill other slots.
+                    # re-seed AND reset _state_ckpt_next_free to 0 so the
+                    # FIRST post-reseed save overwrites slot 0 (the boot
+                    # seed) instead of leaving the stale seed reachable
+                    # while newer saves fill other slots.
+                    # P6 (2026-11-20 Q1 hardening): re-seed tag = the
+                    # DISTINCT boot flag + sentinel rob_idx -1 (never the
+                    # collidable (0, gen 0)).
                     if restore_tid == 0:
                         _boot_seqnum, _boot_tid, _boot_valid = (
                             _seed_boot_ckpt()
@@ -1594,8 +1658,9 @@ class RenameMapCL(Component):
                         s._state_ckpt_seqnum[0] = _boot_seqnum
                         s._state_ckpt_tid[0] = _boot_tid
                         s._state_ckpt_valid[0] = _boot_valid
-                        s._state_ckpt_robidx[0] = 0
+                        s._state_ckpt_robidx[0] = -1
                         s._state_ckpt_gen[0] = 0
+                        s._state_ckpt_boot[0] = True
                         s._state_ckpt_next_free = 0
                         for _c in range(s._cfg_num_renameable_classes):
                             for _a in range(s._cfg_max_arch_regs):
@@ -1635,18 +1700,26 @@ class RenameMapCL(Component):
                     # when ext(m) < ext(restored) (strictly newer tags).
                     # Replaces the old
                     # `ckpt_seqnum[m] > restored_seqnum` walk.
+                    # P6 (2026-11-20 Q1): the boot-flagged slot ranks at
+                    # the same max-oldness sentinel as in the CAM (4*M),
+                    # so a boot restore invalidates every real checkpoint
+                    # (all strictly younger) and a real restore keeps the
+                    # boot snapshot.
                     _p8_M = s._cfg_rob_max_entries
                     for m in range(s._cfg_num_checkpoints):
                         if (
                             s._state_ckpt_valid[m]
                             and s._state_ckpt_tid[m] == restore_tid
                         ):
-                            _p8_ext_m = (
-                                ((_p8_gen - s._state_ckpt_gen[m]) & 0x3)
-                                * _p8_M
-                                + _p8_A
-                                - s._state_ckpt_robidx[m]
-                            )
+                            if s._state_ckpt_boot[m]:
+                                _p8_ext_m = 4 * _p8_M
+                            else:
+                                _p8_ext_m = (
+                                    ((_p8_gen - s._state_ckpt_gen[m]) & 0x3)
+                                    * _p8_M
+                                    + _p8_A
+                                    - s._state_ckpt_robidx[m]
+                                )
                             if _p8_ext_m < _p8_restored_ext:
                                 s._state_ckpt_valid[m] = False
                     s._state_restore_done = True
@@ -1725,6 +1798,14 @@ class RenameMapCL(Component):
                 #    per ADR 0005).  Captures the final spec_map state
                 #    after all updates, stores per-slot metadata for
                 #    CAM-driven restore, advances circular-next-free.
+                #    SPEC-NOTE (save-apply ordering, 2026-11-20 P6 Q1
+                #    hardening — note only, NO behavior change): within
+                #    one @update_ff the same-call bypass apply (step 3)
+                #    PRECEDES this save snapshot, so a save from the same
+                #    call as a bypass apply captures the post-bypass map —
+                #    it can skew a checkpoint's content one bundle-mate
+                #    young (a same-bundle rename lands inside the
+                #    snapshot the pre-rename capture was meant to exclude).
                 if s._pending_ckpt_save is not None:
                     save_id, save_tid, save_seqnum, save_robidx, save_gen = (
                         s._pending_ckpt_save
@@ -1751,10 +1832,13 @@ class RenameMapCL(Component):
                     # strict extended-distance ranking, so the first
                     # (stale) checkpoint would win on restore, causing
                     # wrong spec_map recovery.
-                    # P8 boot-slot exemption: slot 0 is skipped — its boot
-                    # seed tag (rob_idx 0, gen 0) legitimately collides
-                    # with a save of the first instruction after a (re)seed
-                    # (rob_idx 0 wraps with the alloc pointer).
+                    # P8 boot-slot exemption: slot 0 is skipped.  P6
+                    # (2026-11-20 Q1 hardening) gave the boot seed a
+                    # DISTINCT tag (boot flag + sentinel rob_idx -1), so
+                    # the documented (0, gen 0) collision with the first
+                    # instruction's save is gone by tag; the slot-0 skip is
+                    # RETAINED unchanged as belt-and-braces (it also covers
+                    # a real save sitting in slot 0 after a re-seed).
                     for _m in range(s._cfg_num_checkpoints):
                         if (
                             _m != save_id
@@ -1770,12 +1854,15 @@ class RenameMapCL(Component):
                                 f"gen={save_gen}) when saving to slot {save_id}"
                             )
                     # Store per-slot checkpoint metadata (Spec Section 3.4);
-                    # seqnum kept as diagnostic payload (P8).
+                    # seqnum kept as diagnostic payload (P8).  P6: a real
+                    # save clears the slot's BOOT tag flag (the slot now
+                    # carries a real (rob_idx, gen) tag).
                     s._state_ckpt_seqnum[save_id] = save_seqnum
                     s._state_ckpt_tid[save_id] = save_tid
                     s._state_ckpt_valid[save_id] = True
                     s._state_ckpt_robidx[save_id] = save_robidx
                     s._state_ckpt_gen[save_id] = save_gen
+                    s._state_ckpt_boot[save_id] = False
                     s._state_save_done = True
                     s._state_save_id = save_id
                     # window, only when those arch regs exist.

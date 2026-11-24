@@ -138,7 +138,7 @@ Fetch aligns to and asks for `FT_SIZE`, and the memory system's line width never
 | `icache_resp_data`   | CacheLineWidth | The requested **window** of the line, as a shift-and-mask of a full-line payload (ADR-0052 D2); the fill from memory is always a whole line |
 | `icache_resp_txn_id` | TxnIdWidth     | Transaction ID (matches request) |
 | `icache_resp_fault`  | FaultWidth     | Translation fault (0 = no fault) |
-| `icache_resp_fault_addr` | AddrWidth | The faulting VA, so a fetch page fault carries `mtval` = the window's address rather than the current PC |
+| `icache_resp_fault_addr` | AddrWidth | The faulted WINDOW's base VA — the fault identity carried in buffer entries. NOT the `mtval` value by itself: the fault-DynInst builder stamps `FaultInfo.fault_addr` = `max(inst_pc, window_base)` = the faulting fetch access VA (F1 class table + RISC-V priv §3.1.17/§4.3.1; **P13 amendment 2026-11-23** overturns the old "window's address rather than the current PC" rule) |
 
 **One request per fetch target** (ADR-0052 D8): two fetch targets that name the same window each get their own
 request and their own prefetch-buffer entry. Duplicate fetches of one window are **legal traffic**, not a bug, and
@@ -710,8 +710,9 @@ processIcacheResponses():
     if idx == 0: return                           // stale
     if entryState[idx] == Discarded: free(idx); return   // drains, delivers no data, creates no fault DynInst
     entryData[idx]  = resp.data                   // the requested window of the line
-    entryFault[idx] = resp.fault                  // with fault_addr = the window's VA, so a fetch
-                                                  // page fault reports mtval for THE window requested
+    entryFault[idx] = resp.fault                  // with fault_addr = the window's VA — the fault
+                                                  // IDENTITY; the surfaced fault DynInst stamps
+                                                  // tval = max(inst_pc, window_base) (P13, 2026-11-23)
     entryState[idx] = DataValid
     if head == idx and resp.fault == 0: status = IcacheAccessComplete // it is the HEAD's arrival
                                                   // that can wake a walk; a non-head response
@@ -1184,7 +1185,7 @@ end promptly (ADR-0052 D17's stated still-open consequence).
 reached by the walk at the position the pointer names; **the IALIGN=32 arm above** (a 2-mod-4 position with
 `misa.C == 0`, §3.3), which is a surfaced fault by the same law; or a held fault whose deferral conditions have cleared.
 
-**Input data:** Fault and faulting address (the address is the window's, so `mtval` maps the right page).
+**Input data:** Fault and the faulted window's base VA (the fault identity). The surfaced fault DynInst stamps `FaultInfo.fault_addr` = `max(inst_pc, window_base)` = the faulting fetch access VA → `mtval`/`stval` (F1 class table; **P13 amendment 2026-11-23**). Straddle surfacing keeps the window base (= the tail parcel VA, Spike-validated ADR 0018 case).
 
 **Output data:** a fault DynInst with `fd_inst_fault = fault`. A **surfaced** fault DynInst takes the **full
 latched stage stamp** of the stage that surfaced it (G10d). A **parked (deferred)** fault DynInst takes the

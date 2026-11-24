@@ -37,17 +37,21 @@ from .params import O3Params as P
 
 # misa: Machine ISA Register (read-only)
 # Bit layout: MXL[63:62] | 0 | extensions[25:0]
-# RV64G: MXL=2 (XLEN=64), extensions = I(8) | M(4) | A(1) | F(2) | D(1) | C(1) | U(0) | S(0)
-#   = 0x14112D
+# RV64: MXL=2 (XLEN=64), extensions = I | M | A | B | F | D | C | U | S
+#   = 0x14112F
 # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: C (bit 2) is SET — the
 # model's fetch/decoder implement RVC (2-byte instructions at any even PC,
-# IALIGN=16), and Spike's misa reads 0x800000000014112d. The old default
-# 0x...1129 (C=0, IALIGN=32) contradicted the RVC-always-on fetch: the
-# IALIGN=32 fetch-misalign trap (mcause=0) would fire on legal RVC control-
-# flow targets in rv64uc-p-rvc. With C=1, misa.C truthfully reflects the
-# model's IALIGN, and the ma_fetch test's csrsi/csrci sequence still toggles
-# it exactly as Spike does.
-MISA_DEFAULT = 0x800000000014112D
+# IALIGN=16). The old default 0x...1129 (C=0, IALIGN=32) contradicted the
+# RVC-always-on fetch: the IALIGN=32 fetch-misalign trap (mcause=0) would
+# fire on legal RVC control-flow targets in rv64uc-p-rvc. With C=1,
+# misa.C truthfully reflects the model's IALIGN, and the ma_fetch test's
+# csrsi/csrci sequence still toggles it exactly as Spike does.
+# P16 (plan-set 2026-11-24): B (bit 1) is SET — the gold ISA string (D20:
+# rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh) carries zba+zbb+zbs, so Spike derives
+# misa.B and reads 0x800000000014112f. The stale seed 0x...112D lacked B
+# (the rv64mi-p-* misa-readback rows). This seed is the fixed point of
+# legalize_misa_storage below (Spike misa reset value == max_isa).
+MISA_DEFAULT = 0x800000000014112F
 
 # ---------------------------------------------------------------------------
 # P1 (plan-set 2026-11-17, grill G1/G2/G3): STORAGE-RESIDENT mstatus WARL
@@ -99,6 +103,122 @@ def legalize_mstatus_storage(cur, value):
     if (value & 0x6000) == 0x6000:  # FS == Dirty
         value |= 1 << 63  # SD derive-at-write (G2)
     return value
+
+
+# ---------------------------------------------------------------------------
+# P16+P17 (plan-set 2026-11-24, I1): STORAGE-RESIDENT write-time WARL
+# legalization for medeleg / misa / pmpaddr / mip — the same
+# legalize_mstatus_storage pattern: one pure legalizer per CSR applied at
+# EVERY write site (_write_method; the reset seed is their fixed point).
+# Spike analogs: medeleg_csr_t / misa_csr_t / pmpaddr_csr_t /
+# mip_csr_t::unlogged_write (riscv-isa-sim csrs.cc). The cosim compares RAW
+# _state_csr storage (read_committed_csrs contract), so the legalized value
+# must be what lands in the dict.
+# ---------------------------------------------------------------------------
+
+# medeleg(0x302) delegable mask for the gold ISA config (Spike
+# medeleg_csr_t::unlogged_write): {1-9} | MMU {12,13,15} | Zicntr {19}
+# = 0x8B3FE with misa.C set; H {10,20-23} / Zicfi{ss,lp} {18} are absent
+# from the config so their bits are not delegable.  Bit 0 (misaligned
+# fetch) is delegable only when misa.C == 0 (ZCA disabled): with RVC on,
+# IALIGN=16 makes a misaligned fetch impossible (priv §3.1.8 WARL).
+_MEDELEG_MASK_C_SET = 0x8B3FE
+_MEDELEG_MASK_C_CLEAR = 0x8B3FF
+
+
+def legalize_medeleg_storage(value, misa_val):
+    """Legalize a medeleg write the way Spike STORES it (RV64 gold config).
+
+    `misa_val` is the LIVE committed misa (bit 2 = C) — bit 0 of the
+    delegable set is gated on it (rv64si-p-csr boot: `csrw medeleg,0xb109`
+    stores 0xb108 while misa.C is set).
+    """
+    if (misa_val & 0x4) != 0:
+        mask = _MEDELEG_MASK_C_SET
+    else:
+        mask = _MEDELEG_MASK_C_CLEAR
+    return value & mask
+
+
+# misa(0x301) write mask: writable letters MABFDQCHV ∩ max_isa (Spike
+# misa_csr_t ctor).  max_isa for the gold config is MISA_DEFAULT; only
+# A/B/C/D/F/M are present of the writable letters -> 0x102F.  I/E/S/U and
+# MXL are preserved from the old value (not in the write mask).
+MISA_WRITE_MASK_LETTERS = 0x2110AF  # M|A|B|F|D|Q|C|H|V letter bits
+MISA_WRITE_MASK = MISA_DEFAULT & MISA_WRITE_MASK_LETTERS  # = 0x102F
+
+
+def legalize_misa_storage(cur, value, insn_npc=None):
+    """Legalize a misa write the way Spike STORES it (misa_csr_t).
+
+    Order is Spike-exact (misa_csr_t::unlogged_write):
+      0. Whole-write-IGNORE: a write that clears C while `cur` has C and
+         the writing instruction's next PC is 2-mod-4 leaves the register
+         untouched (`cur` is returned).  FUPool_Block_Spec §3.5 "misa.C
+         WARL" row: the write is IGNORED — the old OR-C-back let other
+         bits through.  Only evaluable where the writing instruction's npc
+         is known (the FUPool guard passes inst.npc); with insn_npc=None
+         the caller owns that decision (e.g. the _write_method, whose
+         writes are already guard-resolved).
+      1. Dependency legalization: D requires F, Q and V require D — a
+         write without the prerequisite clears the dependent letters.
+      2. Write-mask merge: writable letters (MISA_WRITE_MASK) come from
+         the write; I/E/S/U/MXL are preserved from `cur`.
+    """
+    if (
+        insn_npc is not None
+        and (value & 0x4) == 0
+        and (cur & 0x4) != 0
+        and (insn_npc % 4) != 0
+    ):
+        return cur  # the whole write is ignored
+    if (value & (1 << 5)) == 0:  # F clear -> clear D
+        value &= ~(1 << 3)
+    if (value & (1 << 3)) == 0:  # D clear -> clear Q, V
+        value &= ~((1 << 16) | (1 << 21))
+    return (value & MISA_WRITE_MASK) | (cur & ~MISA_WRITE_MASK)
+
+
+# pmpaddr0-15(0x3B0+) lock-rule constants (Spike encoding.h) and the
+# 54-bit paddr[55:2] storage mask (Spike pmpaddr_csr_t::unlogged_write:
+# val & ((1 << (paddr_bits - PMP_SHIFT)) - 1); RV64 paddr_bits=56).
+PMP_L = 0x80
+PMP_A = 0x18
+PMP_TOR = 0x08
+MSECCFG_RLB = 0x4
+PMPADDR_WRITE_MASK = 0x3FFFFFFFFFFFFF
+
+
+def legalize_pmpaddr_storage(cur, value, entry_cfg, next_cfg, has_next, rlb):
+    """Legalize a pmpaddr write the way Spike STORES it (pmpaddr_csr_t).
+
+    54-bit mask + locked-entry write-ignore: the write is IGNORED (returns
+    `cur`) when the entry is locked (pmpcfg.L and not mseccfg.RLB) or the
+    NEXT entry is locked-and-TOR (Spike next_locked_and_tor).  `entry_cfg`
+    / `next_cfg` are the pmpcfg bytes of the entry and its successor (0
+    when never written); `has_next` is False on the last entry (15).
+    """
+    locked = (not rlb) and (entry_cfg & PMP_L) != 0
+    next_locked_and_tor = (
+        has_next
+        and (not rlb)
+        and (next_cfg & PMP_L) != 0
+        and (next_cfg & PMP_A) == PMP_TOR
+    )
+    if locked or next_locked_and_tor:
+        return cur
+    return value & PMPADDR_WRITE_MASK
+
+
+def legalize_mip_storage(cur, value):
+    """Legalize a mip write the way Spike STORES it (mip_csr_t).
+
+    Spike's mip write mask for the gold config is 0x222 (SSIP/STIP/SEIP);
+    device-sourced pending bits (e.g. MTIP 0x80) are read-only to software
+    and preserved from `cur`.  The 0x144 sip fold has the same shape.
+    """
+    return (cur & ~0x222) | (value & 0x222)
+
 
 # MISCREG_PRV storage key in the CSRFile dict.
 #
@@ -404,6 +524,19 @@ class CSRFileCL(Component):
         # flight), so at most one trap update is ever in-flight.
         s._pending_trap_write = None
 
+        # F3 (plan-set 2026-11-18 P4, grill Q4): mstatus.FS→Dirty pending
+        # application slot — one per-thread slot (a repeat request for a
+        # thread that already has one pending is idempotent: the applied
+        # RMW is `cur | FS_DIRTY`).  The slot carries the RESOLVED value
+        # as a (tid, 0x300, value) tuple computed at request time
+        # (legalize_mstatus_storage(cur, cur | 0x6000)) so the cosim
+        # observer's port spy can record the exact value the application
+        # will produce (same idiom as _pending_write's 3-tuple).  Consumed/
+        # cleared by up_csr_write (@update_ff), AFTER trap_write and the
+        # WB single-slot write so a same-edge trap cannot clobber the
+        # dirty (the apply is a fresh RMW against post-trap state).
+        s._pending_fp_dirty = [None] * s._cfg_max_threads
+
         # ------------------------------------------------------------------
         # CalleeIfcCL: read(tid, csr_num) -> int
         # Combinational — returns current CSR value immediately.
@@ -519,12 +652,27 @@ class CSRFileCL(Component):
             # mip (0x344) — reads reflect the folded view (S-mode writable
             # subset 0x222), same idiom as the sstatus read above. No 0x144
             # key is ever created.
+            # P21 (plan-set 2026-11-24): the S int views are mideleg-GATED —
+            # Spike generic_int_accessor_t::ip_read/ie_read =
+            # mip/mie & mideleg & read_mask (csrs.cc; RISC-V priv §3.1.9:
+            # non-delegated interrupt-pending/enable bits are hardwired to
+            # zero in the S views). The 0x144/0x104 WRITES still fold into
+            # mip/mie unchanged (0x222 mask below); only the read/view
+            # projection gains the gate (mi-p-illegal @c111 csr144).
             if csr_num == 0x144:
-                return s._state_csr[tid].get(0x344, 0) & 0x222
+                return (
+                    s._state_csr[tid].get(0x344, 0)
+                    & 0x222
+                    & s._state_csr[tid].get(0x303, 0)
+                )
             # G-E: sie (0x104) is the S-mode view of mie (0x304) — reads
-            # reflect the folded view (0x222 subset).
+            # reflect the folded view (0x222 subset), mideleg-gated (P21).
             if csr_num == 0x104:
-                return s._state_csr[tid].get(0x304, 0) & 0x222
+                return (
+                    s._state_csr[tid].get(0x304, 0)
+                    & 0x222
+                    & s._state_csr[tid].get(0x303, 0)
+                )
             # Gap 2 #3: mstatus carries the same XS/SD derivation as the
             # sstatus view (Spike: XS hard-wired 0, SD derived from FS).
             if csr_num == 0x300:
@@ -640,10 +788,10 @@ class CSRFileCL(Component):
                 # computation (rv64si-p-wfi's `csrs sip, SIP_SSIP`). RISC-V
                 # priv §3.1.11: sip[SSIP/STIP/SEIP] are the S-mode writable
                 # subset of mip. No 0x144 key is ever created (same idiom as
-                # the 0x100 sstatus fold). The SIP write mask is the S-mode
-                # writable subset 0x222 (SSIP bit1, STIP bit5, SEIP bit9).
+                # the 0x100 sstatus fold). P17: the fold is the shared
+                # legalize_mip_storage shape (write mask 0x222).
                 cur = s._state_csr[tid].get(0x344, 0)
-                value = (cur & ~0x222) | (value & 0x222)
+                value = legalize_mip_storage(cur, value)
                 csr_num = 0x344
             elif csr_num == 0x104:
                 # G-E (plan-set 2026-08-25): sie (0x104) is the S-mode view
@@ -674,6 +822,56 @@ class CSRFileCL(Component):
                 # legalize_privilege + SD derive-at-write) applied to the
                 # value that lands in raw _state_csr[0x300].
                 value = legalize_mstatus_storage(cur, value)
+            elif csr_num == 0x301:
+                # P16 (plan-set 2026-11-24): misa WARL — the shared
+                # legalize_misa_storage (dependency legalization D->F,
+                # Q->D, V->D + write-mask merge MABFDQCHV ∩ max_isa). The
+                # C-clear whole-write-ignore needs the writing instruction's
+                # npc and is resolved by the FUPool guard before WB lands
+                # here (idempotent re-application).
+                value = legalize_misa_storage(
+                    s._state_csr[tid].get(0x301, MISA_DEFAULT), value
+                )
+            elif csr_num == 0x302:
+                # P16: medeleg WARL — the delegable mask with bit 0 gated
+                # on the LIVE committed misa.C (legalize_medeleg_storage).
+                value = legalize_medeleg_storage(
+                    value, s._state_csr[tid].get(0x301, MISA_DEFAULT)
+                )
+            elif csr_num == 0x344:
+                # P17: mip WARL — Spike mip_csr_t write mask 0x222
+                # (SSIP/STIP/SEIP); device-sourced bits (MTIP etc.) are
+                # preserved from committed storage. The committed/logged
+                # value is the resulting value (legalize_mip_storage).
+                value = legalize_mip_storage(
+                    s._state_csr[tid].get(0x344, 0), value
+                )
+            elif 0x3B0 <= csr_num <= 0x3BF:
+                # P16: pmpaddr0-15 WARL — Spike pmpaddr_csr_t::
+                # unlogged_write: 54-bit paddr[55:2] mask + locked-entry
+                # write-ignore. The lock rule couples to pmpcfg.L (bytes
+                # in the 0x3A0/0x3A2 words) and mseccfg.RLB (0x747 bit 2),
+                # read from committed storage here (mseccfg is not a
+                # model-writable CSR — RLB stays 0 unless seeded).
+                _pidx = csr_num - 0x3B0
+                _pcur = s._state_csr[tid].get(csr_num, 0)
+                _pcfg_word = s._state_csr[tid].get(
+                    0x3A0 + 2 * (_pidx >> 3), 0
+                )
+                _pentry_cfg = (_pcfg_word >> (8 * (_pidx & 0x7))) & 0xFF
+                _pnext_word = s._state_csr[tid].get(
+                    0x3A0 + 2 * ((_pidx + 1) >> 3), 0
+                )
+                _pnext_cfg = (_pnext_word >> (8 * ((_pidx + 1) & 0x7))) & 0xFF
+                _prlb = (s._state_csr[tid].get(0x747, 0) & MSECCFG_RLB) != 0
+                value = legalize_pmpaddr_storage(
+                    _pcur,
+                    value,
+                    _pentry_cfg,
+                    _pnext_cfg,
+                    _pidx < 15,
+                    _prlb,
+                )
             elif csr_num == TRIGGER_TSELECT:
                 # tselect: WARL — only indices below TRIGGER_COUNT stick
                 # (Spike tselect_csr_t: `(val < TM.count()) ? val : read()`).
@@ -751,6 +949,39 @@ class CSRFileCL(Component):
         s.trap_write = CalleeIfcCL(
             method=_trap_write_method,
             rdy=lambda: s._pending_trap_write is None,
+        )
+
+        # ------------------------------------------------------------------
+        # F3 (plan-set 2026-11-18 P4, grill Q4): fp_dirty — the mstatus.FS
+        # →Dirty application request from Commit's retire walk (fired in the
+        # batch's own retire tick for every instruction with a
+        # REG_CLASS_FLOAT/REG_CLASS_FFLAGS dest).  Registered: the request
+        # buffers into the per-thread _pending_fp_dirty slot here and
+        # up_csr_write (@update_ff) applies the RMW
+        #   legalize_mstatus_storage(cur, cur | 0x6000)
+        # (FS→DIRTY(3); SD derive-at-write comes free inside the
+        # legalizer) with the tcsr_gen bump (TRANS superset rule).  The
+        # method RESOLVES the value eagerly at request time and stores the
+        # (tid, 0x300, value) tuple so the cosim port spy records exactly
+        # the value that will land; the apply re-derives the same RMW
+        # against the then-committed cur (identical unless a same-edge
+        # trap_write just moved mstatus — unreachable: one thread is
+        # processed per cycle — in which case the re-derive is the correct,
+        # clobber-free fold).  rdy is always True: a repeat request for a
+        # thread with a pending slot is an idempotent re-set, never an
+        # overflow.
+        # ------------------------------------------------------------------
+
+        def _fp_dirty_method(tid=0):
+            if tid < 0 or tid >= s._cfg_max_threads:
+                return
+            _cur = s._state_csr[tid].get(0x300, 0)
+            _val = legalize_mstatus_storage(_cur, _cur | 0x6000)
+            s._pending_fp_dirty[tid] = (tid, 0x300, _val)
+
+        s.fp_dirty = CalleeIfcCL(
+            method=_fp_dirty_method,
+            rdy=lambda: True,
         )
 
         # ------------------------------------------------------------------
@@ -857,6 +1088,8 @@ class CSRFileCL(Component):
                 s._pending_write = None
                 # ADR 0040: clear the CSR SFU trap slot on reset.
                 s._pending_trap_write = None
+                # F3: clear the FS-Dirty pending slots (R17: match construct init).
+                s._pending_fp_dirty = [None] * s._cfg_max_threads
                 # D9: reset the physical fflags SRAM (arch index 0 → 0) and
                 # clear pending fflags writes (R17: match construct init).
                 s._state_fflags = _make_fflags_state()
@@ -892,6 +1125,14 @@ class CSRFileCL(Component):
                         0x341: 0,  # mepc
                         0x342: 0,  # mcause
                         0x305: 0,  # mtvec
+                        # P24 (plan-set 2026-11-24): ID-register seeds —
+                        # Spike's reset values (csr_init.cc:342-345,
+                        # const_csr_t): marchid=5.  mvendorid(0xF11)/
+                        # mimpid(0xF13)/mhartid(0xF14) reset to 0 in Spike
+                        # and already read absent-key 0 here, so marchid is
+                        # the only seed (mi-p-mcsr @c86 x10 readback row).
+                        # Reset-seed only — no write-path change.
+                        0xF12: 5,  # marchid (Spike gold)
                     }
             else:
                 # D9: commit the physical fflags SRAM writes (registered —
@@ -958,6 +1199,31 @@ class CSRFileCL(Component):
                                 s._state_tcsr_gen[tid] + 1
                             )
                     s._pending_write = None
+                # F3 (plan-set 2026-11-18 P4, grill Q4): apply the pending
+                # mstatus.FS→Dirty side-effects LAST — after the trap_write
+                # and WB single-slot writes above.  The apply is a fresh RMW
+                # legalize_mstatus_storage(cur, cur | 0x6000) against the
+                # THEN-committed cur, so a same-edge trap/return mstatus
+                # update is preserved and only FS/SD move (the same-tick
+                # fold in Commit._build_head_trap_dict covers the reverse
+                # order too).  SD derives at write inside the legalizer;
+                # mstatus is in TRANS_CSR_KEYS so the bump below is the
+                # superset-safe translation-CSR generation increment.
+                for tid in range(s._cfg_max_threads):
+                    if s._pending_fp_dirty[tid] is not None:
+                        # Local name (not a literal subscript) for the dict
+                        # key — pymtl3's AST read/write extractor encodes a
+                        # literal index concretely and would materialize it
+                        # against the EMPTY construct-time dicts (KeyError);
+                        # the s._state_csr[tid][var] form matches the
+                        # _pending_write arm above.
+                        _fpd_mst = 0x300
+                        _cur = s._state_csr[tid].get(_fpd_mst, 0)
+                        s._state_csr[tid][_fpd_mst] = (
+                            legalize_mstatus_storage(_cur, _cur | 0x6000)
+                        )
+                        s._state_tcsr_gen[tid] = s._state_tcsr_gen[tid] + 1
+                        s._pending_fp_dirty[tid] = None
 
         # read() returns only committed _state_csr (no write-forwarding from
         # _pending_write). CSR instructions are non-speculative and execute

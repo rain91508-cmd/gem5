@@ -127,6 +127,22 @@ speculative/wrong-path faulted instruction must not poison mstatus/mepc).
 > head-time generation is architecturally correct. Returns (SRET/MRET/MNRET,
 > fc=0) keep their FUPool-computed dict (Mechanism 1). See §4 Mechanism 2
 > delegation below.
+>
+> **2026-11-18 amendment (F1, grill Q2, plan-set
+> `2026-11-18-plan-set-ci-run-44198909122-f1-f4-cosim.md`) — tval class table +
+> unconditional tval write; the 2026-08-24 WB accommodation is OVERTURNED.**
+> The "keep `fault_addr`=0 so tests' mtvec handlers skip the mtval compare"
+> accommodation contradicted ADR 0013 D9 Spike parity and is retired.
+> Contract ("detector stamps, Commit writes verbatim"): each fault producer
+> stamps the per-class tval into `FaultInfo.fault_addr` at detection (class
+> table: illegal→zero-extended insn encoding, RVC 16-bit pattern;
+> breakpoint→PC/EA by trigger side; misaligned fetch→target; misaligned
+> ld/st→EA; access/page faults→VA; ecall/interrupts→0; guest faults→GVA —
+> full table in Commit_Block_Spec §3.6 F1 amendment); Commit's
+> `_build_head_trap_dict` writes mtval/stval **unconditionally** on every
+> trap entry and mtval2/mtinst with 0 on non-two-stage entries (Spike
+> `take_trap` parity). Returns (fc=0) remain unstamped (`fault_addr`
+> return-target overloading preserved).
 
 - **Mechanism 1 — CSR SFU commit update:** when an SFU-routed instruction
   (sret/mret/mnret/ecall/wfi/CSR_*) COMMITS at the ROB head, its pre-computed

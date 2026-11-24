@@ -433,6 +433,13 @@ class ReadOperandBaseCL(Component):
                     _mstatus_csr = s.csr_read(_tid, 0x300)
                     inst.mstatus_tvm = (_mstatus_csr >> 20) & 0x1
                     inst.mstatus_tsr = (_mstatus_csr >> 22) & 0x1
+                    # F3 (plan-set 2026-11-18 P4, grill Q4): also stamp
+                    # mstatus.FS for CSR ops — FUPool's FS=Off check now
+                    # covers fcsr/fflags/frm accesses (0x001/0x002/0x003,
+                    # Spike verify_permissions/require_fp parity), reusing
+                    # the SAME mstatus_fs stamp the IsFloating block below
+                    # uses.  Single _mstatus_csr read, no extra CSR read.
+                    inst.mstatus_fs = (_mstatus_csr >> 13) & 0x3
 
             # mstatus.FS for floating-point ops (plan-set 2026-08-12 FS-trap
             # gap): read mstatus.FS bits [14:13] at Execute time so FUPool's

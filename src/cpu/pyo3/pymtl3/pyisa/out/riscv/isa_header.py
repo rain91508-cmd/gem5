@@ -146,6 +146,7 @@ from pyisa.riscv.runtime import (  # Bit manipulation functions (Zbb); Multiply/
     get_sew_from_vtype,
     get_vflmul,
     get_vlmax,
+    int_to_float_cvt,
     mulh,
     mulhsu,
     mulhu,
@@ -12574,7 +12575,7 @@ class Slli_uw(Instruction):
 
         # Execute
 
-        Rd = (Rs1) << imm
+        Rd = ((Rs1)) << imm
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12588,7 +12589,7 @@ class Slli_uw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = (Rs1) << imm
+        Rd = ((Rs1)) << imm
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd)
@@ -16515,6 +16516,25 @@ class Lr_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -16566,6 +16586,25 @@ class Sc_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -16619,6 +16658,25 @@ class Amoadd_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -16672,6 +16730,25 @@ class Amoswap_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -16725,6 +16802,25 @@ class Amoxor_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -16778,6 +16874,25 @@ class Amoor_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -16831,6 +16946,25 @@ class Amoand_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -16884,6 +17018,25 @@ class Amomin_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -16937,6 +17090,25 @@ class Amomax_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -16990,6 +17162,25 @@ class Amominu_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17043,6 +17234,25 @@ class Amomaxu_w(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17091,6 +17301,25 @@ class Lr_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17142,6 +17371,25 @@ class Sc_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17194,6 +17442,25 @@ class Amoadd_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17246,6 +17513,25 @@ class Amoswap_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17298,6 +17584,25 @@ class Amoxor_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17350,6 +17655,25 @@ class Amoor_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17402,6 +17726,25 @@ class Amoand_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17454,6 +17797,25 @@ class Amomin_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17506,6 +17868,25 @@ class Amomax_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17558,6 +17939,25 @@ class Amominu_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -17610,6 +18010,25 @@ class Amomaxu_d(Instruction):
         # Return EA result (B2 does the actual memory access)
         _result = LsuEaResult(eff_addr=EA)
 
+        # F4 C-9 (plan-set 2026-11-18 grill Q1=B; ADR 0043 section 10): a
+        # misaligned AMO/SC/LR raises at EA-compute (pyisa ADR 0002:
+        # operand-dependent fault detection is compute()'s job) and never
+        # reaches the memory system - no fragment split (the scalar
+        # line-crossing path does not serve atomics), no partial effect.
+        # Predicate: eff_addr % size != 0 (size from the _w/_d mnemonic).
+        # Cause per the cosim gold Spike --isa=rv64gc_zicclsm (probe-verified
+        # 2026-11-18 against the vendored fork mmu.cc): misaligned LR raises
+        # load access fault (5); misaligned SC/AMO raises store/AMO access
+        # fault (7).  tval = the bad EA: F1's tval class table stamps
+        # fault_addr = eff_addr for classes 5/7.
+        _mis_size = 4 if self.mnemonic.endswith("_w") else 8
+        if EA % _mis_size != 0:
+            _result.fault_detect = True
+            _result.fault_type = (
+                RiscvISA.FAULT_TYPE_LOAD_ACCESS
+                if getattr(self, "IsLR", False)
+                else RiscvISA.FAULT_TYPE_STORE_ACCESS
+            )
         return _result
 
 
@@ -27583,7 +28002,9 @@ class Fcvt_s_w(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float32_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 32)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -27600,7 +28021,9 @@ class Fcvt_s_w(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float32_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 32)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -27641,7 +28064,9 @@ class Fcvt_s_wu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 32)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -27658,7 +28083,9 @@ class Fcvt_s_wu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 32)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -27699,7 +28126,9 @@ class Fcvt_s_l(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float32_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 32)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -27716,7 +28145,9 @@ class Fcvt_s_l(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float32_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 32)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -27757,7 +28188,9 @@ class Fcvt_s_lu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 32)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -27774,7 +28207,9 @@ class Fcvt_s_lu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 32)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -27815,7 +28250,9 @@ class Fcvt_d_w(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float64_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 64)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -27832,7 +28269,9 @@ class Fcvt_d_w(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float64_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 64)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -27873,7 +28312,9 @@ class Fcvt_d_wu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 64)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -27890,7 +28331,9 @@ class Fcvt_d_wu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 64)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -27931,7 +28374,9 @@ class Fcvt_d_l(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float64_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 64)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -27948,7 +28393,9 @@ class Fcvt_d_l(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float64_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 64)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -27989,7 +28436,9 @@ class Fcvt_d_lu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 64)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -28006,7 +28455,9 @@ class Fcvt_d_lu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 64)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -28047,7 +28498,9 @@ class Fcvt_h_w(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float16_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 16)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -28064,7 +28517,9 @@ class Fcvt_h_w(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float16_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 16)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -28105,7 +28560,9 @@ class Fcvt_h_wu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 16)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -28122,7 +28579,9 @@ class Fcvt_h_wu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 16)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -28163,7 +28622,9 @@ class Fcvt_h_l(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float16_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 16)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -28180,7 +28641,9 @@ class Fcvt_h_l(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float16_to_bits(float(Rs1))
+        _cvt = int_to_float_cvt(Rs1, 16)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
@@ -28221,7 +28684,9 @@ class Fcvt_h_lu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 16)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -28238,7 +28703,9 @@ class Fcvt_h_lu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
+        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 16)
+        Fd_bits = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)

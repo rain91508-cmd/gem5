@@ -100,6 +100,10 @@ from pymtl3 import (
 )
 
 from .csr_file_cl import (
+    FP_FCSR,
+    FP_FFLAGS,
+    FP_FRM,
+    legalize_misa_storage,
     legalize_mstatus_storage,
     MISCREG_PRV_KEY,
     TRIGGER_TYPE_MCONTROL,
@@ -130,7 +134,7 @@ class Cluster(Enum):
 
 
 def _trigger_match_fault(inst, eff_addr, uop_type):
-    """Return mcause for a matched MCONTROL trigger, else 0.
+    """Return (mcause, tval) for a matched MCONTROL trigger, else (0, 0).
 
     plan-set Problem 1 (GRILL DECISION 1): full MCONTROL hardware
     breakpoints. Called at FUPool execute time with the trigger snapshot
@@ -148,11 +152,14 @@ def _trigger_match_fault(inst, eff_addr, uop_type):
         load/store triggers match the LSU effective address (eff_addr),
         gated by the mem uop type (LDA/AMO → load; STA/SC → store).
 
-    Returns RiscvISA.FAULT_TYPE_BREAKPOINT (3) on match, else 0.
+    Returns (RiscvISA.FAULT_TYPE_BREAKPOINT, tval) on match — tval is the
+    F1 tval class-table breakpoint value: fault PC for an execute trigger,
+    EA for a load/store trigger (Spike take_trigger_action's
+    breakpoint_tval) — else (0, 0).
     """
     snapshot = getattr(inst, "trigger_snapshot", None)
     if not snapshot:
-        return 0
+        return 0, 0
     priv = getattr(inst, "priv_mode", RiscvISA.PRV_M)
     pc = getattr(inst, "pc", 0)
     op = None
@@ -181,12 +188,29 @@ def _trigger_match_fault(inst, eff_addr, uop_type):
         load = tdata1 & 1
         tdata2 = slot.get("tdata2", 0)
         if execute and pc == tdata2:
-            return RiscvISA.FAULT_TYPE_BREAKPOINT
+            return RiscvISA.FAULT_TYPE_BREAKPOINT, pc
         if op == "load" and load and eff_addr == tdata2:
-            return RiscvISA.FAULT_TYPE_BREAKPOINT
+            return RiscvISA.FAULT_TYPE_BREAKPOINT, eff_addr
         if op == "store" and store and eff_addr == tdata2:
-            return RiscvISA.FAULT_TYPE_BREAKPOINT
-    return 0
+            return RiscvISA.FAULT_TYPE_BREAKPOINT, eff_addr
+    return 0, 0
+
+
+def _tval_insn_encoding(inst):
+    """F1 tval class table: the illegal-instruction tval — the zero-extended
+    instruction encoding (Spike `insn.bits()`).
+
+    The carried word (ri_inst_static_opcode / machInst) is the 32-bit
+    fetch-window read at the instruction's first byte
+    (per_thread_fetch_cl._extract_inst), so a 16-bit RVC instruction must be
+    masked to its low half — the same normalization the cosim readout
+    applies to .encoding (cosim_cl_readout.mask_encoding). The length rule
+    (low 2 bits != 0b11 ⇒ 2 bytes) is the fetch's own
+    (per_thread_fetch_cl.py: `inst_size = 2 if (hw & 0x3) != 0x3 else 4`)
+    and Spike's.
+    """
+    _w = int(getattr(inst, "machInst", 0)) & 0xFFFFFFFF
+    return _w & (0xFFFF if (_w & 0x3) != 0x3 else 0xFFFFFFFF)
 
 
 def _fsgnj_spec_check(inst_name, fs1_bits, fs2_bits, actual_fd):
@@ -239,68 +263,101 @@ def _fsgnj_spec_check(inst_name, fs1_bits, fs2_bits, actual_fd):
 # --------------------------------------------------------------------------
 # D8 — RISC-V NaN-boxing (FLEN=64) at the FUPool FU layer.
 #
-# RISC-V unpriv spec §NaN-boxing: a 32-bit single stored in a 64-bit float
-# register is NaN-boxed as 0xffffffff_xxxxxxxx. A 32-bit single READ from a
-# reg whose high 32 bits != 0xffffffff must return the canonical qNaN
-# 0x7fc00000 (not the raw low 32). This is the register-read side of the
-# invariant whose load-result side already lives in lq_core_cl._finalize_load_data.
+# RISC-V unpriv spec §NaN-boxing: a 16-bit half (Zfh) / 32-bit single stored
+# in a 64-bit float register is NaN-boxed as 0xffffffffffff_xxxx /
+# 0xffffffff_xxxxxxxx. A 16/32-bit value READ from a reg whose box bits are
+# not all 1s must return the canonical NaN 0x7e00 / 0x7fc00000 (not the raw
+# low bits). This is the register-read side of the invariant whose
+# load-result side already lives in lq_core_cl._finalize_load_data.
 #
 # The width source is the instruction class: in the FPU clusters this model
 # assigns (FPU_RR/FPU_RI/FPU_COMPARE/FPU_FMA) the class-name suffix `_s`
-# means every float operand is a 32-bit single; `_d`/`_h` mean 64/16-bit.
-# Fmvp_d_x (the only non-suffixed class in those clusters) is a 64-bit op
-# (suffix `_x`) → correctly treated as NOT 32-bit.
+# means every float operand is a 32-bit single; `_h` means a 16-bit half;
+# `_d`/`_x` mean 64-bit. Fmvp_d_x (the only non-suffixed class in those
+# clusters) is a 64-bit op (suffix `_x`) → correctly treated as 64-bit.
 # --------------------------------------------------------------------------
-def _fp_inst_reads_32bit(inst):
-    """True if this FPU op's float sources are 32-bit singles.
+def _fp_inst_read_width(inst):
+    """FP-register READ width of this FPU op's float source: 16/32/64.
 
-    The four FPU categories this model assigns (FPU_RR/RI/COMPARE/FMA) all
-    name their 32-bit variants with a `_s` class suffix; the register file
-    stores every single NaN-boxed in the 64-bit reg, so reads must unbox.
+    The trailing class-name token is the float source format in the FPU
+    categories this model assigns (FPU_RR/RI/COMPARE/FMA/FLOAT_TO_INT):
+    `_s` = 32-bit single, `_h` = 16-bit half (Zfh), anything else = 64-bit.
+    The register file stores every single/half NaN-boxed in the 64-bit reg,
+    so 16/32-bit reads must unbox (fcvt_s_h reads a half, fcvt_h_s a single:
+    the trailing token is the SOURCE format for fcvt too).
     """
-    return type(inst).__name__.endswith("_s")
+    name = type(inst).__name__
+    if name.endswith("_s"):
+        return 32
+    if name.endswith("_h"):
+        return 16
+    return 64
 
 
-def _fp_inst_result_is_32bit(inst):
-    """True if this FPU op PRODUCES a 32-bit single (float-reg dest).
+def _fp_inst_result_width(inst):
+    """FP-register write width of this FPU op's float dest: 16/32/64.
 
-    Covers the `_s`-suffixed RR/RI/FMA/COMPARE classes plus the int→float
-    converters whose class names do NOT end in `_s` but still write a single:
-    fmv.w.x and the fcvt.s.* family (fcvt_s_w, fcvt_s_l, fcvt_s_wu, ...).
+    Covers the `_s`/`_h`-suffixed RR/RI/FMA/COMPARE classes plus the
+    int→float converters whose class names do NOT carry the dest format:
+    fmv.w.x / fmv.h.x and the fcvt.*.* family (fcvt_s_w, fcvt_h_w, ...).
     The dest register class (float vs int) is checked at the call site.
 
     R2-C: fcvt result width is derived from the DEST format (the token right
     after `fcvt_`), NOT the trailing class suffix — fcvt_d_s has class name
     ending `_s` but produces a 64-bit double, and the old suffix check
-    NaN-boxed (clobbered) its 64-bit result. Only a `s` DEST is 32-bit.
+    NaN-boxed (clobbered) its 64-bit result. Only an `s` DEST is 32-bit, an
+    `h` DEST 16-bit (Zfh plan-set P10).
     """
     mnem = getattr(inst, "mnemonic", "")
     if mnem.startswith("fcvt_"):
-        return mnem.split("_", 2)[1] == "s"
-    if type(inst).__name__.endswith("_s"):
-        return True
-    return mnem == "fmv_w_x"
+        dest_tok = mnem.split("_", 2)[1]
+        if dest_tok == "h":
+            return 16
+        return 32 if dest_tok == "s" else 64
+    if mnem == "fmv_w_x":
+        return 32
+    if mnem == "fmv_h_x":
+        return 16
+    name = type(inst).__name__
+    if name.endswith("_s"):
+        return 32
+    if name.endswith("_h"):
+        return 16
+    return 64
 
 
-def _nan_box_fp_operand(val, is_32bit, seq=None):
-    """RISC-V NaN-boxing for a 32-bit single READ from a 64-bit float reg.
+def _nan_box_fp_operand(val, width, seq=None):
+    """RISC-V NaN-boxing for a 16/32-bit float READ from a 64-bit float reg.
 
-    is_32bit=False → pass the 64-bit value through untouched (64-bit double
-    or 16-bit half reads are not NaN-box-unboxed at the FLEN=64 boundary).
-    is_32bit=True → if the high 32 bits are not the 0xffffffff NaN-box,
+    width=64 → pass the 64-bit value through untouched (64-bit double reads
+    are not NaN-box-unboxed at the FLEN=64 boundary).
+    width=32 → if the high 32 bits are not the 0xffffffff NaN-box,
     return the canonical qNaN 0x7fc00000; else return the low 32 bits.
+    width=16 → if the upper 48 bits are not the 0xffffffffffff NaN-box,
+    return the canonical h-NaN 0x7e00 (Spike defaultNaNF16UI); else return
+    the low 16 bits.
     """
-    if not is_32bit:
-        return val
-    if (val >> 32) != 0xFFFFFFFF:
-        if os.environ.get("BGE_DEBUG"):
-            print(
-                f"[NAN_BOX] seq={seq} high32=0x{val >> 32:08x} != 0xffffffff "
-                f"-> canonical qNaN 0x7fc00000",
-                flush=True,
-            )
-        return 0x7FC00000
-    return val & 0xFFFFFFFF
+    if width == 32:
+        if (val >> 32) != 0xFFFFFFFF:
+            if os.environ.get("BGE_DEBUG"):
+                print(
+                    f"[NAN_BOX] seq={seq} high32=0x{val >> 32:08x} != 0xffffffff "
+                    f"-> canonical qNaN 0x7fc00000",
+                    flush=True,
+                )
+            return 0x7FC00000
+        return val & 0xFFFFFFFF
+    if width == 16:
+        if (val >> 16) != 0xFFFFFFFFFFFF:
+            if os.environ.get("BGE_DEBUG"):
+                print(
+                    f"[NAN_BOX] seq={seq} high48=0x{val >> 16:012x} != "
+                    f"0xffffffffffff -> canonical h-NaN 0x7e00",
+                    flush=True,
+                )
+            return 0x7E00
+        return val & 0xFFFF
+    return val
 
 
 class FUPoolCL(Component):
@@ -716,6 +773,16 @@ class FUPoolCL(Component):
                 bundle.branch_mispredict = False
                 bundle.actual_target = 0
                 bundle.branch_taken = False
+                # F1 (grill Q2): clear stale fault_info alongside the branch
+                # metadata — pending_compute bundles are REUSED via swap, so
+                # a tval stamped by a previous occupant must never leak into
+                # this use (the stamp below is per-detection).
+                if bundle.fault_info is not None:
+                    bundle.fault_info.fault_valid = False
+                    bundle.fault_info.fault_code = 0
+                    bundle.fault_info.fault_addr = 0
+                    bundle.fault_info.fault_addr2 = 0
+                    bundle.fault_info.fault_inst = 0
 
                 if req.squashed:
                     # Squashed bypass: skip compute, set squashed=True
@@ -841,8 +908,27 @@ class FUPoolCL(Component):
                     # fault_detect -> WB wb_fault -> ROB FaultInfo(2) ->
                     # Commit mtvec mcause=2) handles the trap. Apply only when
                     # compute returned a result carrying fault fields.
+                    # F3 (plan-set 2026-11-18 P4, grill Q4): the check ALSO
+                    # covers fcsr/fflags/frm CSR accesses (0x001/0x002/
+                    # 0x003) with FS=Off — Spike verify_permissions/
+                    # require_fp parity, reads AND writes.  ReadOperandBaseCL
+                    # stamps the same inst.mstatus_fs for CSR-category ops
+                    # (read_operand_base_cl CSR block), so the stamp is
+                    # reused unchanged.  fsw/fsd keep their existing
+                    # IsFloating behavior.
+                    _fs_cat = getattr(req.inst, "category", None)
+                    _fp_csr_access = (
+                        _fs_cat == "CSR"
+                        or (_fs_cat and _fs_cat.startswith("CSR_"))
+                    ) and (
+                        getattr(req.inst, "csr_num", 0)
+                        or getattr(result, "csr_num", 0)
+                    ) in (FP_FFLAGS, FP_FRM, FP_FCSR)
                     if (
-                        getattr(req.inst, "IsFloating", False)
+                        (
+                            getattr(req.inst, "IsFloating", False)
+                            or _fp_csr_access
+                        )
                         and hasattr(result, "fault_detect")
                         and hasattr(result, "fault_type")
                         and getattr(req.inst, "mstatus_fs", 0) == FPUStatus.OFF
@@ -1194,18 +1280,24 @@ class FUPoolCL(Component):
                     bundle.sq_idx = req.sq_idx
 
                     if extracted is not None:
-                        # D8 (write side): a 32-bit single RESULT written to a
-                        # float reg must be NaN-boxed (high 32 = 0xffffffff) so
-                        # the register file stays consistent with the read-side
-                        # NaN-box check (_nan_box_fp_operand) and the load-side
-                        # boxing (lq_core_cl._finalize_load_data). feq.s etc.
+                        # D8 (write side, width-generalized — Zfh plan-set
+                        # P10): a 16-bit half / 32-bit single RESULT written
+                        # to a float reg must be NaN-boxed (half: high 48 =
+                        # 0xffffffffffff; single: high 32 = 0xffffffff) so
+                        # the register file stays consistent with the
+                        # read-side NaN-box check (_nan_box_fp_operand) and
+                        # the load-side boxing
+                        # (lq_core_cl._finalize_load_data). feq.s etc.
                         # write INT dests — the flat-index class check below
                         # skips them. Gate to FPU categories (some VEC classes
-                        # also end in `_s` but have their own result encoding).
-                        _result_is32 = getattr(
-                            req.inst, "category", ""
-                        ).startswith("FPU") and _fp_inst_result_is_32bit(
-                            req.inst
+                        # also end in `_s`/`_h` but have their own result
+                        # encoding).
+                        _result_width = (
+                            _fp_inst_result_width(req.inst)
+                            if getattr(req.inst, "category", "").startswith(
+                                "FPU"
+                            )
+                            else 0
                         )
                         # Copy dest_vals
                         for d in range(
@@ -1216,14 +1308,17 @@ class FUPoolCL(Component):
                         ):
                             bundle.result_data[d].valid = d < req.dest_count
                             _rd_val = extracted.dest_vals[d]
-                            if _result_is32:
+                            if _result_width in (16, 32):
                                 _flat = bundle.wbinfo.dest_phys_reg[d]
                                 if (
                                     P.FlatIndexBase_Float
                                     <= _flat
                                     < P.FlatIndexBase_Vec
                                 ):
-                                    _rd_val |= 0xFFFFFFFF00000000
+                                    if _result_width == 16:
+                                        _rd_val |= 0xFFFFFFFFFFFF0000
+                                    else:
+                                        _rd_val |= 0xFFFFFFFF00000000
                             bundle.result_data[d].data = _rd_val
                         bundle.eff_addr = extracted.eff_addr
                         bundle.fault_detect = extracted.fault_detect
@@ -1309,32 +1404,31 @@ class FUPoolCL(Component):
                         # (Non-fcsr CSRs only — fcsr-family skip wb_csr_write
                         # and flow through the physical fflags chain.)
                         #
-                        # Plan-set 2026-08-13 mi-mafetch PRIMARY: misa.C WARL
-                        # write-ignore. RISC-V WARL (priv §3.1.6.5): a write
-                        # that clears misa.C (bit 2, mask 0x4) must be
-                        # silently ignored when the NEXT instruction fetch
-                        # would be 2-mod-4 — clearing C raises IALIGN to 32,
-                        # making that fetch a misaligned-fetch trap. Mirror
-                        # the mstatus UXL/SXL WARL preservation idiom
-                        # (csr_file_cl._write_method 0x300 case): OR the old
-                        # C bit back into the new value. inst.npc
-                        # (= pc + inst_size) is carried by dispatch.
+                        # Plan-set 2026-08-13 mi-mafetch PRIMARY, aligned by
+                        # P16+P17 (plan-set 2026-11-24): misa WARL — the
+                        # SHARED pure legalizer (csr_file_cl.
+                        # legalize_misa_storage, Spike misa_csr_t::
+                        # unlogged_write) resolves the write here where the
+                        # writing instruction's npc is known. FUPool_Block_
+                        # Spec §3.5 "misa.C WARL" row: a write that clears
+                        # misa.C (bit 2) while old has C and inst.npc % 4 != 0
+                        # is IGNORED (the WHOLE write — the old OR-C-back let
+                        # other bits through). The legalizer also runs the
+                        # dependency legalization (D->F, Q->D, V->D) and the
+                        # write-mask merge; _write_method applies the same
+                        # legalizer (idempotent). inst.npc (= pc + inst_size)
+                        # is carried by dispatch.
                         _csr_new_val = extracted.new_csr_val
                         _csr_num_local = getattr(
                             req.inst, "csr_num", 0
                         ) or getattr(result, "csr_num", 0)
-                        if (
-                            _csr_num_local == 0x301
-                            and (_csr_new_val & 0x4) == 0
-                        ):
+                        if _csr_num_local == 0x301:
                             _old_c = getattr(req.inst, "csr_val", None)
                             _npc = getattr(req.inst, "npc", 0)
-                            if (
-                                _old_c is not None
-                                and (_old_c & 0x4) != 0
-                                and (_npc % 4) != 0
-                            ):
-                                _csr_new_val |= 0x4
+                            if _old_c is not None:
+                                _csr_new_val = legalize_misa_storage(
+                                    _old_c, _csr_new_val, _npc
+                                )
                         bundle.wbinfo.new_csr_val = _csr_new_val
 
                         # Compute branch_mispredict (FUPool_Block_Spec §3.4).
@@ -1447,6 +1541,48 @@ class FUPoolCL(Component):
                     bundle.lq_idx = req.lq_idx
                     bundle.sq_idx = req.sq_idx
 
+                # F1 (grill Q2, 2026-11-18) — tval class table ("detector
+                # stamps, Commit writes verbatim"): every execute-time fault
+                # producer's verdict is final at this choke point (post
+                # compute conversions / post-compute legality refinements /
+                # extraction / ma_fetch; the MCONTROL site below overrides
+                # on match), so stamp the ARCHITECTURAL tval per its class
+                # into bundle.fault_info.fault_addr — the FaultInfo
+                # tval-per-class contract. Spike gold semantics (take_trap /
+                # the trap classes' tval, verified against the vendored
+                # fork):
+                #   illegal (2)     -> zero-extended insn encoding
+                #   breakpoint (3)  -> fault PC (EBREAK; the trigger site
+                #                      below stamps PC/EA per matched class)
+                #   misaligned fetch (0/0x100 sentinel) -> misaligned target
+                #   misaligned ld/st (4/6) -> EA
+                #   access/page (1/5/7/12/13/15) -> faulting VA
+                #   ECALL (8/9/11) + interrupts -> 0
+                # Guest faults (0x14-0x17) never reach here — they ride the
+                # LSQ/MMU FaultInfo descriptor (GVA in fault_addr).
+                # fault_type == 0 (return-from-trap) is NOT stamped: the
+                # fault_addr overloading carries the mepc/sepc return target
+                # (WriteBack fallback, kept in place). WriteBack forwards
+                # the stamped tval verbatim to the ROB shared fault slot →
+                # Commit head; Commit writes mtval/stval unconditionally.
+                if (
+                    bundle.fault_detect
+                    and bundle.fault_type != 0
+                    and bundle.fault_info is not None
+                ):
+                    _ft = bundle.fault_type
+                    if _ft == RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION:
+                        _ftval = _tval_insn_encoding(req.inst)
+                    elif _ft == RiscvISA.FAULT_TYPE_BREAKPOINT:
+                        _ftval = getattr(req.inst, "pc", 0)
+                    elif _ft == RiscvISA.FAULT_TYPE_MISALIGNED_FETCH:
+                        _ftval = bundle.actual_target
+                    elif _ft in (1, 4, 5, 6, 7, 12, 13, 15):
+                        _ftval = bundle.eff_addr
+                    else:
+                        _ftval = 0
+                    bundle.fault_info.fault_addr = _ftval & 0xFFFFFFFFFFFFFFFF
+
                 # plan-set Problem 1 (GRILL DECISION 1): MCONTROL trigger
                 # match at execute time. Fires for ANY instruction (both
                 # the normal compute path and the no-compute path above) —
@@ -1456,12 +1592,20 @@ class FUPoolCL(Component):
                 # a faulting branch must NOT also resolve/mispredict: clear
                 # the branch metadata so WriteBack cannot redirect fetch to
                 # the (wrong) branch target — the trap is taken instead.
-                _trig_fault = _trigger_match_fault(
+                _trig_fault, _trig_tval = _trigger_match_fault(
                     req.inst, bundle.eff_addr, bundle.uop_type
                 )
                 if _trig_fault:
                     bundle.fault_detect = True
                     bundle.fault_type = _trig_fault
+                    # F1 (grill Q2): breakpoint class tval — fault PC for an
+                    # execute trigger, EA for a load/store trigger (Spike
+                    # take_trigger_action's breakpoint_tval). Overrides the
+                    # class-table stamp above.
+                    if bundle.fault_info is not None:
+                        bundle.fault_info.fault_addr = (
+                            _trig_tval & 0xFFFFFFFFFFFFFFFF
+                        )
                     bundle.branch_mispredict = False
                     bundle.branch_taken = False
                     bundle.actual_target = 0
@@ -1619,47 +1763,48 @@ class FUPoolCL(Component):
 
             # --- Float cluster ---
             elif category == "FPU_RR":
-                # D8: 32-bit single sources are NaN-boxed in the 64-bit reg.
-                _is32 = _fp_inst_reads_32bit(inst)
+                # D8: 32-bit single / 16-bit half sources are NaN-boxed in
+                # the 64-bit reg.
+                _fp_w = _fp_inst_read_width(inst)
                 return FpuRROperands(
                     src_val_0=_nan_box_fp_operand(
-                        od[0] if len(od) > 0 else 0, _is32
+                        od[0] if len(od) > 0 else 0, _fp_w
                     ),
                     src_val_1=_nan_box_fp_operand(
-                        od[1] if len(od) > 1 else 0, _is32
+                        od[1] if len(od) > 1 else 0, _fp_w
                     ),
                 )
             elif category == "FPU_RI":
-                _is32 = _fp_inst_reads_32bit(inst)
+                _fp_w = _fp_inst_read_width(inst)
                 return FpuRIOperands(
                     src_val_0=_nan_box_fp_operand(
-                        od[0] if len(od) > 0 else 0, _is32
+                        od[0] if len(od) > 0 else 0, _fp_w
                     ),
                 )
             elif category == "FPU_FMA":
-                _is32 = _fp_inst_reads_32bit(inst)
+                _fp_w = _fp_inst_read_width(inst)
                 return FpuFMAOperands(
                     src_val_0=_nan_box_fp_operand(
-                        od[0] if len(od) > 0 else 0, _is32
+                        od[0] if len(od) > 0 else 0, _fp_w
                     ),
                     src_val_1=_nan_box_fp_operand(
-                        od[1] if len(od) > 1 else 0, _is32
+                        od[1] if len(od) > 1 else 0, _fp_w
                     ),
                     src_val_2=_nan_box_fp_operand(
-                        od[2] if len(od) > 2 else 0, _is32
+                        od[2] if len(od) > 2 else 0, _fp_w
                     ),
                 )
             elif category == "FPU_COMPARE":
-                _is32 = _fp_inst_reads_32bit(inst)
+                _fp_w = _fp_inst_read_width(inst)
                 return FpuCompareOperands(
                     src_val_0=_nan_box_fp_operand(
                         od[0] if len(od) > 0 else 0,
-                        _is32,
+                        _fp_w,
                         seq=getattr(inst, "seqnum", None),
                     ),
                     src_val_1=_nan_box_fp_operand(
                         od[1] if len(od) > 1 else 0,
-                        _is32,
+                        _fp_w,
                         seq=getattr(inst, "seqnum", None),
                     ),
                 )
@@ -1668,10 +1813,12 @@ class FUPoolCL(Component):
                 # a 32-bit single NaN-boxed in the 64-bit reg -> unbox so the
                 # compute body's bits_to_float32(Fs1_bits) never sees a 64-bit
                 # value (struct 'I' format crash) and honors the canonical-qNaN
-                # rule on a non-0xffffffff box.
+                # rule on a non-0xffffffff box (canonical h-NaN 0x7e00 on a
+                # 16-bit read with a non-0xffffffffffff box — Zfh P10).
                 return FpuFloatToIntOperands(
                     src_val_0=_nan_box_fp_operand(
-                        od[0] if len(od) > 0 else 0, _fp_inst_reads_32bit(inst)
+                        od[0] if len(od) > 0 else 0,
+                        _fp_inst_read_width(inst),
                     ),
                 )
             elif category == "FPU_INT_TO_FLOAT":
@@ -2347,40 +2494,94 @@ class FUPoolCL(Component):
                             # ADR 0033 §9: STA fired fu_real_complete at issue
                             # ADR 0033 §10: STA has no dest reg → no sb_setReg
                     elif bundle.uop_type == MemUopType.AMO:
-                        # rv64ua (D1): AMO combined uop — ONE eff_addr fires
-                        # BOTH the LQ (old-value read) and the SQ (write) via
-                        # ADR 0030. LDA-lifecycle: fu_real_complete + sb_setReg
-                        # are LSQ-owned (fired at LQ completion).
-                        s.fu_complete_lsq_load(
-                            bundle.lq_idx,
-                            bundle.eff_addr,
-                            bundle.tid,
-                            bundle.squashed,
-                            False,
-                            bundle.wbinfo.cluster_id,
-                            bundle.wbinfo.iq_local_id,
-                        )
-                        s.fu_complete_lsq_store(
-                            bundle.sq_idx,
-                            bundle.eff_addr,
-                            bundle.tid,
-                            bundle.squashed,
-                            bundle.wbinfo.cluster_id,
-                            bundle.wbinfo.iq_local_id,
-                        )
+                        if bundle.fault_detect:
+                            # F4 C-9 (plan-set 2026-11-18 grill Q1=B): a
+                            # faulted AMO (misaligned C-9 raise / trigger /
+                            # FS-…) follows the LDA/STA faulted rows — fault
+                            # routing ONLY, NO fu_complete_lsq_*: the
+                            # misaligned AMO must NOT reach the memory system
+                            # (no partial effect, no RMW, no SQ write; ADR
+                            # 0043 §10 C-9, Q1=B). fu_complete carries
+                            # fault_detect/fault_type → WB wb_fault → ROB
+                            # FaultInfo → Commit trap (mtval=EA via F1's tval
+                            # class table). The dispatch-allocated LQ/SQ pair
+                            # is reclaimed by the normal commit_loads/
+                            # commit_stores pops (the trigger-match
+                            # faulted-load path proves this works today).
+                            # AMO has an LDA lifecycle (fu_real_complete +
+                            # sb_setReg are LSQ-owned for normal AMOs), so
+                            # replicate them here like the LDA faulted row.
+                            s.fu_complete(bundle)
+                            if not bundle.squashed:
+                                s.fu_real_complete(
+                                    bundle.wbinfo.cluster_id,
+                                    bundle.wbinfo.iq_local_id,
+                                )
+                                for d in range(s.cfg_max_dest_regs):
+                                    if d >= bundle.dest_count:
+                                        break
+                                    s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
+                        else:
+                            # rv64ua (D1): AMO combined uop — ONE eff_addr
+                            # fires BOTH the LQ (old-value read) and the SQ
+                            # (write) via ADR 0030. LDA-lifecycle:
+                            # fu_real_complete + sb_setReg are LSQ-owned
+                            # (fired at LQ completion).
+                            s.fu_complete_lsq_load(
+                                bundle.lq_idx,
+                                bundle.eff_addr,
+                                bundle.tid,
+                                bundle.squashed,
+                                False,
+                                bundle.wbinfo.cluster_id,
+                                bundle.wbinfo.iq_local_id,
+                            )
+                            s.fu_complete_lsq_store(
+                                bundle.sq_idx,
+                                bundle.eff_addr,
+                                bundle.tid,
+                                bundle.squashed,
+                                bundle.wbinfo.cluster_id,
+                                bundle.wbinfo.iq_local_id,
+                            )
                     elif bundle.uop_type == MemUopType.SC:
-                        # rv64ua: SC persistent uop — fires the store address
-                        # (like STA) but is NOT deallocated at issue (LDA
-                        # lifecycle); the LSQ fires fu_real_complete + sb_setReg
-                        # at the SC result writeback (SC write dependency).
-                        s.fu_complete_lsq_store(
-                            bundle.sq_idx,
-                            bundle.eff_addr,
-                            bundle.tid,
-                            bundle.squashed,
-                            bundle.wbinfo.cluster_id,
-                            bundle.wbinfo.iq_local_id,
-                        )
+                        if bundle.fault_detect:
+                            # F4 C-9 (plan-set 2026-11-18 grill Q1=B): a
+                            # faulted SC follows the LDA/STA faulted rows —
+                            # fault routing ONLY, NO fu_complete_lsq_store
+                            # (the misaligned SC must NOT reach the memory
+                            # system — no reservation check, no partial
+                            # effect; ADR 0043 §10 C-9). SC is NOT
+                            # deallocated at issue (LDA lifecycle; the LSQ
+                            # normally fires fu_real_complete + sb_setReg at
+                            # the SC result writeback — SC write dependency),
+                            # so replicate them here like the LDA faulted
+                            # row. The dispatch-allocated SQ entry is
+                            # reclaimed by the normal commit_stores pop.
+                            s.fu_complete(bundle)
+                            if not bundle.squashed:
+                                s.fu_real_complete(
+                                    bundle.wbinfo.cluster_id,
+                                    bundle.wbinfo.iq_local_id,
+                                )
+                                for d in range(s.cfg_max_dest_regs):
+                                    if d >= bundle.dest_count:
+                                        break
+                                    s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
+                        else:
+                            # rv64ua: SC persistent uop — fires the store
+                            # address (like STA) but is NOT deallocated at
+                            # issue (LDA lifecycle); the LSQ fires
+                            # fu_real_complete + sb_setReg at the SC result
+                            # writeback (SC write dependency).
+                            s.fu_complete_lsq_store(
+                                bundle.sq_idx,
+                                bundle.eff_addr,
+                                bundle.tid,
+                                bundle.squashed,
+                                bundle.wbinfo.cluster_id,
+                                bundle.wbinfo.iq_local_id,
+                            )
                     else:
                         # Non-LDA/STA mem uops (e.g. Zcmp push/pop with
                         # sp update, or STD): fire normal fu_complete for

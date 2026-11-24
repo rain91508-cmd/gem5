@@ -495,6 +495,13 @@ class IEWCL(Component):
         # owns a trap_write port — it computes bundle.trap_updates instead.
         s.trap_write = CallerIfcCL(Type=None)
         s.trap_write //= s.csr_file.trap_write
+        # F3 (plan-set 2026-11-18 P4, grill Q4): the mstatus.FS→Dirty
+        # side-port is applied by Commit at retire via csr_file.fp_dirty
+        # (wired in o3_core_cl: s.commit.fp_dirty //= s.iew.fp_dirty →
+        # s.iew.fp_dirty //= s.csr_file.fp_dirty) — same alias chain as
+        # trap_write above.
+        s.fp_dirty = CallerIfcCL(Type=None)
+        s.fp_dirty //= s.csr_file.fp_dirty
         # Plan-set 2026-08-24 (head-time trap generator): Commit reads
         # committed CSR state at the ROB-head fault-taken point via this
         # CallerIfcCL (wired from O3Core: s.control.csr_read //=
@@ -859,6 +866,16 @@ class IEWCL(Component):
         # retired to diagnostics.
         s.non_spec_lsq = CallerIfcCL()
         s.non_spec_lsq //= s.lsq.nonSpecInstReady
+
+        # P5 trap-carrier LSQ release (option A, 2026-11-19): Commit's
+        # fault-retire arm names the boundary carrier (tid, rob_idx); the LSQ
+        # parent CAM-releases its LQ/SQ entries through the squash-kill path
+        # with full storesToWB credit (no memory effect).  Direct alias
+        # pattern (same as commit_stores below): external callers drive the
+        # alias; the *_caller vehicle satisfies R30.
+        s.trap_release = s.lsq.trap_release
+        s.trap_release_caller = CallerIfcCL()
+        s.trap_release_caller //= s.lsq.trap_release
 
         def _non_spec_inst_ready_method(rob_idx):
             s.iq.int_iq.scheduleNonSpec(rob_idx)

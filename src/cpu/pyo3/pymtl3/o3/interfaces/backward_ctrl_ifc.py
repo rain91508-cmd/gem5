@@ -296,22 +296,20 @@ class BackwardCtrlBus:
         default_factory=lambda: [0] * P.MaxThreads
     )
     # P8 (plan-set 2026-09-25, ruling D7): rob_idx-keyed checkpoint restore.
-    # bc_rename_squash_rob_idx: boundary rob_idx B for the restore CAM
-    #   (raw unnormalized value; the CAM's (A - B) mod maxE arithmetic is
-    #   invariant to B + k*maxE).  Valid only on cycles where
-    #   bc_rename_squash[tid] is True.
     # bc_rob_alloc_ptr / bc_rob_gen: the ROB's per-thread alloc pointer
     #   (tail_ptr) and 2-bit window-generation counter, exported EVERY
     #   cycle (commit reads them from rob_read_head) so Rename can rank
     #   checkpoint tags by extended distance and stamp gen-at-save.
-    bc_rename_squash_rob_idx: List[int] = field(
-        default_factory=lambda: [0] * P.MaxThreads
-    )
-    # P7: UNOFFSET boundary instruction slot + "boundary = instr − 1" flag.
-    # bc_rename_squash_rob_idx is pre-decremented and uses −1 as the
-    # empty-ROB sentinel, which collides with a slot-0 wrap; these two carry
-    # the raw form so the ROB can derive a wrap-proof boundary position.
-    # Valid on cycles where bc_rename_squash[tid] is True.
+    # P7/P6 (2026-11-20 Q1): UNOFFSET boundary instruction slot +
+    # "boundary = instr − 1" flag — THE wrap-proof boundary key for both
+    # the ROB walk and the RenameMap restore CAM ("CAM boundary rank ≡
+    # walk boundary rank": ext_b = (A − instr) mod M + prev).  The old
+    # P8 raw pre-decremented carrier (bc_rename_squash_rob_idx = slot − 1)
+    # is DELETED: its −1 empty-ROB sentinel collides with the slot-0 wrap
+    # (the 2026-11-20 ma_data DOUBLE-ALLOC), and its −1→0 CAM clamp aliased
+    # the boundary onto the killed trigger's own slot.  Valid on cycles
+    # where bc_rename_squash[tid] is True; instr_rob_idx < 0 is the
+    # empty-ROB/no-anchor sentinel (boot-squash request case).
     bc_rename_squash_instr_rob_idx: List[int] = field(
         default_factory=lambda: [-1] * P.MaxThreads
     )
@@ -440,7 +438,6 @@ class BackwardCtrlBus:
             "bc_rename_squash_seqnum": [
                 _u48(v) for v in self.bc_rename_squash_seqnum
             ],
-            "bc_rename_squash_rob_idx": list(self.bc_rename_squash_rob_idx),
             "bc_rename_squash_instr_rob_idx": list(
                 self.bc_rename_squash_instr_rob_idx
             ),
@@ -505,9 +502,6 @@ class BackwardCtrlBus:
             ),
             bc_rename_squash_seqnum=d.get(
                 "bc_rename_squash_seqnum", [0] * P.MaxThreads
-            ),
-            bc_rename_squash_rob_idx=d.get(
-                "bc_rename_squash_rob_idx", [0] * P.MaxThreads
             ),
             bc_rename_squash_instr_rob_idx=d.get(
                 "bc_rename_squash_instr_rob_idx", [-1] * P.MaxThreads

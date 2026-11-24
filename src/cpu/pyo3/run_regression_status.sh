@@ -95,7 +95,7 @@ fi
 
 # Per-test cycle-cap overrides (from the per-suite runners / known behavior).
 FENCE_I_CYCLES=8000   # rv64ui-p-fence_i @6467
-MA_DATA_CYCLES=10000  # rv64ui-p-ma_data @8203
+MA_DATA_CYCLES=16000  # rv64ui-p-ma_data @10346 measured 2026-11-24, schedule-insensitive (prior calibrations 8203/9854)
 LRSC_CYCLES=60000     # rv64ua-p-lrsc @42K-54K
 VV_CYCLES=60000       # rv64uzfp/-v- style long loops (used if any appear)
 

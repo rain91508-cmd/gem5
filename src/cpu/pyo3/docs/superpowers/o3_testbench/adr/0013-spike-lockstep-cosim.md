@@ -47,6 +47,26 @@ memory-store writes.
 - **D9 CSR scope**: compare architectural CSRs (trap + explicit CSR-instruction
   writes); **exclude `time`/`mcycle`/`minstret`/`cycle`/counters** — the CL is
   cycle-accurate, Spike is CPI=1, so those can never agree.
+  **FP-CSR three-view reconciliation (P12, 2026-11-23):** `fflags`(0x001)/
+  `frm`(0x002)/`fcsr`(0x003) are three views of ONE committed 8-bit register
+  (RISC-V unpriv §11.5; ADR 0038 + D9 extension; ADR 0050 mapped access). The
+  CL commits the composite once (D9 fflags write port); Spike logs per-view
+  writes. The compare is representation-invariant: the driver derives the three
+  view entries from the record's `entry_fflags` composite (`c&0x1F`, `(c>>5)&7`,
+  `c&0xFF`) and feeds them into the CSR write-set compare as record-attributed
+  CL entries, so Spike's view writes are two-sided compares; untouched views on
+  view-writes settle via the resulting-state rule. The one-sided state source
+  for these views is the ADR-0050 mapped read — NEVER the raw `_state_csr` dict
+  (its key 0x002 is a legacy `MISCREG_STATUS` seed).
+  **Alias-view extension (P19, 2026-11-24):** the same representation-invariance
+  generalizes to the S-mode view families — `sie`(0x104)→`mie`(0x304),
+  `sip`(0x144)→`mip`(0x344), `sstatus`(0x100)→`mstatus`(0x300): a composite write
+  record derives record-attributed view entries (sie/sip = `v & 0x222`; sstatus =
+  the CL read-view projection) so Spike's per-view logs are two-sided compares;
+  and for any view whose storage key the CL never creates (the fold idiom), the
+  M11 one-sided tiebreak uses the architectural folded read
+  (`csr_file.read(tid,num)`), never the raw dict. (Spike double-logs `sie` at
+  view+composite; the CL folds sie→mie by design — plan-set 2026-08-25 G-E.)
 - **D10 FP**: compare the **raw 64-bit** FP register value (no NaN-boxing
   canonicalization on either side) and `fflags` as a **separate** architectural
   write, not folded into the FP value. A boxing disagreement is a CL finding, not a
@@ -105,6 +125,19 @@ These are the crux — each is a place where "just compare" is wrong:
   during the run and diffed against Spike's store stream within a **bounded skew
   window** — chosen because the writeback record carries no PC/seqnum and arrives
   1+ cycles after retirement.
+- **M8 magic-cell amendment (P18, 2026-11-24):** the tohost exit is the **8-byte
+  magic cell at `exit_pa`** (`tohost`, `.size 8`), written by riscv-tests as a
+  TWO-store pair (`sw TESTNUM, tohost` + `sw zero, tohost+4`); the old
+  "the store at exactly `exit_pa`" singular rule was wrong on both axes. (1)
+  Symmetric lane normalization: any store lane with pa ∈ [exit_pa, exit_pa+8) is
+  excluded from the ordered lane compare on BOTH sides (Spike fragments
+  overlapping the cell; CL store events likewise), folding into the terminating
+  magic-cell write — a magic-cell store younger than the halting store is
+  structurally truncated on the CL side by termination and must not be compared.
+  (2) The termination check compares only the bytes the CL exit event covers
+  against the assembled Spike cell over that range (the `sw zero` tail half is
+  NOT asserted — do not bake the test-suite convention into the checker).
+  Stores outside the cell stay fully compared (D16 LOST-store check untouched).
 - **D21 Default-off** (`PYO3_COSIM`), so the CL regression is byte-identical to
   today; **D22 v1 is a debug lens**, green required only on a named `-p-` seed set.
 
@@ -132,6 +165,50 @@ These are the crux — each is a place where "just compare" is wrong:
 - It is **not** a cycle/timing checker (D9 excludes counters), **not** an
   atomicity checker on the SC *verdict* (D19 back-annotates it), and **not** a
   full-ISA checker in v1 (D20 excludes custom `Ziccid`; vector deferred).
+- **D20 amendment (2026-11-19, grill Q1=B, plan-set
+  `2026-11-18-plan-set-ci-run-44198909122-f1-f4-cosim.md`):** the cosim gold
+  ISA string is `--isa=rv64gc_zicclsm` (was `rv64gc`). The model keeps the
+  ADR-0005/0043 split-and-EXECUTE profile for misaligned scalar ld/st, so the
+  gold must carry Zicclsm (misaligned ld/st supported) to match; under this
+  gold, misaligned LR/SC/AMO trap as **access faults (mcause 5/7, mtval=EA)**
+  — Zicclsm disables the misaligned-exception route but atomics still require
+  alignment — and the CL raises exactly those (ADR 0043 C-9, FUPool §3.5
+  C-9 row).
+- **D20 gold-ISA extension notes:** (2026-11-20 C1 cluster ruling) the gold
+  widened to the all-in superset `rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh` (one
+  string for every family). **(P14, 2026-11-23):** extended again to
+  `rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz` — the
+  Zbkb/Zbkx/Zicond/Zicntr/Zicboz families (brev8/pack*/xperm*/czero.*/counter
+  CSRs/cbo.zero) were missing and Spike illegal-instruction-trapped on them
+  (`trapped: CL False | Spike True`) while the CL executed them. Use `zicboz`,
+  not bare `zicbo` (Spike rejects the latter at startup). Superset-safe
+  (z* extensions set no misa bits); same class as the C1 widen; Spike-config
+  standing obligation, triaged as config.
+- **D8/D12 fetch-trap record amendment (2026-11-20, grill Q2, plan-set
+  `2026-11-20-plan-set-ci-run-44614833754-p6-p7.md` P7/M1+M2):** a trap raised
+  on the instruction-FETCH side (instruction page/access fault, misaligned
+  fetch — no instruction was ever fetched) produces a StepRecord with the
+  FAULT's identity, not the previous instruction's: `pc = trap_epc`,
+  `insn_bits = 0`, `insn_len = 0` (the explicit **no-encoding marker**),
+  `priv` = privilege at the fault, and only the trap's own CSR writes (per-
+  attempt log buffers cleared). The driver suppresses the encoding/len
+  compare for the marker (both sides normalize to 0); pc/priv/trap-composite/
+  CSR-write compares are unchanged, and traps are never NOP-absorbed (D11).
+  Fork capture: riscv-isa-sim `cosim-pycpu` fbc21360. (Before this, the fork
+  built fetch-trap records from the stale previous-instruction identity —
+  the "SRET TRAPPED" false pairing at commit 1053, 2026-11-19 CI run
+  44614833754.)
+- **D8/D12 interrupt-trap record amendment (P26, 2026-11-24):** the no-encoding
+  marker class covers ANY trap whose step attempt contains NO instruction
+  attempt — a fetch-side fault OR an **interrupt taken at a step boundary**.
+  Such a record is `pc = trap_epc`, `insn_bits = 0`, `insn_len = 0`, priv at the
+  trap, `trapped = true`, cause = architectural interrupt mcause (bit-63 | irq),
+  tval/tval2/tinst = 0, and the trap's own CSR writes only; the interrupted
+  instruction carries NO record at the trap (for interrupts mepc = its PC and it
+  re-executes after mret). A trap WITH an instruction attempt carries the
+  trapped instruction's identity (the P20 trigger-trap rule). The CL readout
+  re-shapes its fused interrupt record in place to this shape
+  (`cosim_cl_readout._interrupt_trap_fields`; one record in → one record out).
 - Spike config is a **standing obligation, not a one-time fix**: any divergence in
   paging / PMP / extension set between Spike and the CL presents as a mismatch and
   must be triaged as *config*, not model. D6 was chosen only after measuring that

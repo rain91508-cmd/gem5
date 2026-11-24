@@ -129,6 +129,13 @@ class MockROB(Component):
         )  # Legacy CommitToROBReq captures (for test assertions)
         s.next_resp = None  # Pre-canned ROBToCommitResp for rob_read_head
         s.next_peek = None  # Pre-canned ROBFindResp for the resolve join
+        # F3: optional N-wide head batch (lists of ROBHeadInst / bool) —
+        # when set, rob_read_head returns them as head_batch_insts/valid so
+        # tests can drive multi-entry batch walks (HD-1..HD-4).  Default
+        # None keeps the pre-F3 behavior (empty batch → Commit's scalar
+        # head_inst contract fallback).
+        s.next_batch_insts = None
+        s.next_batch_valid = None
         s._max_threads = max_threads
 
         def _rob_peek_method(req):
@@ -163,7 +170,7 @@ class MockROB(Component):
                     lst.append(fill)
                 return lst
 
-            return ROBReadHeadResp(
+            _hr = ROBReadHeadResp(
                 head_inst=resp_val.rob_head_inst,
                 head_valid=resp_val.rob_head_valid,
                 head_ready=resp_val.rob_head_ready,
@@ -194,6 +201,12 @@ class MockROB(Component):
                 free_entries=resp_val.rob_free_entries,
                 find_inst=resp_val.rob_find_inst,
             )
+            # F3: optional N-wide batch override (see construct comment).
+            if s.next_batch_insts is not None:
+                _hr.head_batch_insts = list(s.next_batch_insts)
+            if s.next_batch_valid is not None:
+                _hr.head_batch_valid = list(s.next_batch_valid)
+            return _hr
 
         s.rob_read_head = CalleeIfcCL(
             method=_rob_read_head_method,
@@ -427,6 +440,30 @@ class MockTrapWrite(Component):
         return "MockTrapWrite"
 
 
+class MockFpDirty(Component):
+    """Mock callee for the Commit→CSRFile fp_dirty side-port (F3,
+    plan-set 2026-11-18 P4, grill Q4).  Captures every fire — the
+    mstatus.FS→Dirty request fired in the batch's own retire tick for a
+    retiring instruction with a REG_CLASS_FLOAT/REG_CLASS_FFLAGS dest."""
+
+    def construct(s):
+        s.captured_tids = []
+
+        def _fp_dirty_method(tid=0):
+            s.captured_tids.append(tid)
+
+        def _fp_dirty_rdy():
+            return True
+
+        s.fp_dirty = CalleeIfcCL(
+            method=_fp_dirty_method,
+            rdy=_fp_dirty_rdy,
+        )
+
+    def line_trace(s):
+        return "MockFpDirty"
+
+
 class MockCsrRead(Component):
     """Mock callee for the Commit→CSRFile combinational csr_read port
     (plan-set 2026-08-24/2026-08-25 head-time generator).  Returns
@@ -522,6 +559,9 @@ class CommitTestHarness(Component):
         # mechanism (ADR 0040) — trap_write dict application + csr_read.
         s.trap_write_mock = MockTrapWrite()
         s.csr_read_mock = MockCsrRead()
+        # F3 (plan-set 2026-11-18 P4): mock for the mstatus.FS→Dirty
+        # side-port fired by the batch walk at FP-state-write retire.
+        s.fp_dirty_mock = MockFpDirty()
 
         # Connect CallerIfcCL → CalleeIfcCL
         # Split ROB interfaces (ADR: rob_commit split into 4 separate interfaces)
@@ -544,6 +584,8 @@ class CommitTestHarness(Component):
         # Plan-set 2026-08-25: wire the core-owned trap mechanism ports.
         s.commit.trap_write //= s.trap_write_mock.trap_write
         s.commit.csr_read //= s.csr_read_mock.csr_read
+        # F3: wire the FS-Dirty side-port to its capture mock.
+        s.commit.fp_dirty //= s.fp_dirty_mock.fp_dirty
 
     def line_trace(s):
         return "CommitTestHarness"

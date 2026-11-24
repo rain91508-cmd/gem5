@@ -14,8 +14,9 @@ MAX_CYCLES=${2:-5000}
 # cycles (its fence+store+load loop is inherently long), so the default 5K
 # cap would false-TIMEOUT it. PASS@6467 (see run_all_rv64ui_p.sh).
 FENCE_I_CYCLES=8000
-# ma_data likewise needs ~8.2K cycles (load-to-use race stress loop); PASS@8203.
-MA_DATA_CYCLES=10000
+# ma_data likewise needs ~10.3K cycles (load-to-use race stress loop);
+# PASS@10346 measured 2026-11-24, schedule-insensitive (prior calibrations 8203/9854).
+MA_DATA_CYCLES=16000
 
 TESTS=(
   rv64ui-p-add rv64ui-p-addi rv64ui-p-addiw rv64ui-p-addw

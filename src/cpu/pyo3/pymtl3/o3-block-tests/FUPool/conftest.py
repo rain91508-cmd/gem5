@@ -162,6 +162,69 @@ def make_float_add_instruction(rd=10, rs1=8, rs2=9):
     return inst
 
 
+def make_fcvt_h_w_instruction(rd=10, rs1=10):
+    """Create a real pyisa FCVT.H.W instruction via Decoder.
+
+    Constructs FCVT.H.W f10, x10 (opcode=0x53, funct7=0x6A, rs2=0).
+    Returns the Instruction object (Fcvt_h_w class instance,
+    category='FPU_INT_TO_FLOAT').
+
+    Returns:
+        Instruction object (Fcvt_h_w class instance)
+    """
+    from riscv.decoder import Decoder
+
+    # FCVT.H.W: funct7=0x6A, rs2=0, rs1, rm=0, rd, opcode=0x53
+    encoding = (
+        (0x6A << 25) | (0 << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x53
+    )
+    decoder = Decoder()
+    inst = decoder.decode_inst(encoding, 1)
+    return inst
+
+
+def make_fmv_x_h_instruction(rd=10, rs1=10):
+    """Create a real pyisa FMV.X.H instruction via Decoder.
+
+    Constructs FMV.X.H x10, f10 (opcode=0x53, funct7=0x72, rs2=0).
+    Returns the Instruction object (Fmv_x_h class instance,
+    category='FPU_FLOAT_TO_INT').
+
+    Returns:
+        Instruction object (Fmv_x_h class instance)
+    """
+    from riscv.decoder import Decoder
+
+    # FMV.X.H: funct7=0x72, rs2=0, rs1, rm=0, rd, opcode=0x53
+    encoding = (
+        (0x72 << 25) | (0 << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x53
+    )
+    decoder = Decoder()
+    inst = decoder.decode_inst(encoding, 1)
+    return inst
+
+
+def make_csr_instruction(csr_num, rs1=1, rd=0, funct3=1):
+    """Create a real pyisa CSRRW-family instruction via Decoder.
+
+    Constructs CSRRW rd, csr, rs1 (opcode=0x73, funct3=1). Returns the
+    Instruction object with category='CSR' and compute() method (which
+    stamps inst.csr_num from the encoding).
+    """
+    from riscv.decoder import Decoder
+
+    encoding = (
+        ((csr_num & 0xFFF) << 20)
+        | (rs1 << 15)
+        | (funct3 << 12)
+        | (rd << 7)
+        | 0x73
+    )
+    decoder = Decoder()
+    inst = decoder.decode_inst(encoding, 1)
+    return inst
+
+
 def make_add_operands(src_val_0=100, src_val_1=200):
     """Create IntAluRROperands for ADD instruction."""
     from pyisa.riscv.phase_dataclasses import IntAluRROperands

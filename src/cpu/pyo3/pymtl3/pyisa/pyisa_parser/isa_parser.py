@@ -1119,7 +1119,7 @@ class ISAParser(Grammar):
                 "    bits_to_float, float_to_bits,\n"
                 "    bits_to_float32, float32_to_bits, bits_to_float64, float64_to_bits,\n"
                 "    bits_to_float16, float16_to_bits,\n"
-                "    f_to_int_rtz, float_to_bits_cvt,\n"
+                "    f_to_int_rtz, float_to_bits_cvt, int_to_float_cvt,\n"
                 "    # Bit manipulation functions (Zbb)\n"
                 "    clz32, clz64, ctz32, ctz64, popCount,\n"
                 "    # Multiply/division/remainder functions (M extension)\n"

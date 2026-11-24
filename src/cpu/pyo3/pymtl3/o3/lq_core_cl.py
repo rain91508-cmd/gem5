@@ -121,17 +121,22 @@ class LQCoreCL(Component):
             Applies integer sign/zero-extension via _sext_load_data, then
             RISC-V float-load NaN-boxing: flw loads 32 bits into an FLEN=64
             float register and NaN-boxes the result (high 32 bits set to all
-            1s).  The destination physical-register flat index identifies the
+            1s); flh (Zfh plan-set P10, ADR 0036 extension) loads 16 bits and
+            NaN-boxes with the 48-bit mask (bits [63:16] set to all 1s).
+            The destination physical-register flat index identifies the
             class: flat indices in [FlatIndexBase_Float, FlatIndexBase_Vec)
             are float regs.  This restores correct flw/fsd round-trips (fsd
             stores the full NaN-boxed 64-bit value; Spike gold trace:
             flw f1 -> 0xffffffff40000000).
             """
             val = _sext_load_data(data, size, is_signed)
-            if size == 4 and (
+            if (
                 P.FlatIndexBase_Float <= dest_flat_index < P.FlatIndexBase_Vec
             ):
-                val |= 0xFFFFFFFF00000000
+                if size == 4:
+                    val |= 0xFFFFFFFF00000000
+                elif size == 2:
+                    val |= 0xFFFFFFFFFFFF0000
             return val & 0xFFFFFFFFFFFFFFFF
 
         # ADR 0022: bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
@@ -2821,12 +2826,22 @@ class LQCoreCL(Component):
                 # FORCE_VIRT (5th arg) only for hlv/hsv (block-test mocks
                 # capture 4 args).  Gap 2: ident = the entry's rob_idx
                 # (kwarg — invisible to positional-capture mocks).
+                # C3 translate-typing (2026-11-20 cluster ruling; MMU §3.8
+                # "the REQUESTER's own access type"; §3.12 pair-atomicity):
+                # a stale AMO LQ half re-issues as STORE/AMO (is_load=False
+                # — the v1 wire's store/AMO class: 15/7, W enforced); LR and
+                # plain loads keep the LOAD class (13/5).  Mirrors the
+                # parent's execute-path presentation.
+                _xlate_is_load = not (
+                    entry.get("is_atomic", False)
+                    and not entry.get("is_lr", False)
+                )
                 if entry.get("force_virt", False):
                     s.translate_req(
                         idx,
                         entry["vaddr"],
                         entry["tid"],
-                        True,
+                        _xlate_is_load,
                         True,
                         ident=entry.get("rob_idx", 0),
                     )
@@ -2835,7 +2850,7 @@ class LQCoreCL(Component):
                         idx,
                         entry["vaddr"],
                         entry["tid"],
-                        True,
+                        _xlate_is_load,
                         ident=entry.get("rob_idx", 0),
                     )
 

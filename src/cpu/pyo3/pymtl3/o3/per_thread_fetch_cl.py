@@ -1464,11 +1464,18 @@ class PerThreadFetchCL(Component):
             # because it is the only way the held fault ever leaves (the seal is raised
             # here for the cycles after this one, and the walk below is what it stops).
             fault_pc = s.get_pc()
+            # P13 (F1 class-table rule; RISC-V priv §3.1.17/§4.3.1): the
+            # deferred/parked fault applies the same tval stamp rule at
+            # delivery — fault_addr (mtval/stval) is the faulting fetch
+            # access VA = max(inst_pc, faulted window base), with the parked
+            # window VA the fault identity (as at the surfacing helper).
             fault_inst = s.build_inst(
                 pc=fault_pc,
                 next_pc=fault_pc + s._cfg_inst_size,
                 fault=s._pending_fault_pending_data,
-                fault_addr=s._pending_fault_pending_data_addr,
+                fault_addr=max(
+                    fault_pc, s._pending_fault_pending_data_addr
+                ),
                 fault_addr2=s._pending_fault_pending_data_addr2,
                 fault_inst_val=s._pending_fault_pending_data_inst,
                 **s._stage_ftq_kwargs(_AB0),
@@ -1611,10 +1618,15 @@ class PerThreadFetchCL(Component):
             # line attribution).  Surface it on the FIRST instruction fetched
             # from this line, then stop the fetch loop for the line — one
             # fault DynInst per faulted-line encounter, NOT one per
-            # instruction.  fault_addr (mtval) is the line VA
-            # (_pending_fetch_buf_fault_addr[active]) so handle_fault maps the
-            # right page.  ADR0018's straddle-surfacing (_merge_fault below)
-            # is kept for the mapped-line-last-instruction case.
+            # instruction.  fault_addr (mtval) is the faulting fetch access
+            # VA = max(inst_pc, faulted window base) — for within-window
+            # entry that is the surfaced instruction's PC (F1 class-table
+            # rule; RISC-V priv §3.1.17/§4.3.1), stamped in
+            # _surface_faulted_line.  The window VA stays the fault identity
+            # in the buffer entry (used by that max() and by the straddle
+            # case).  ADR0018's straddle-surfacing (_complete_straddle below)
+            # is kept for the mapped-line-last-instruction case and still
+            # stamps the faulted window base = the tail parcel VA.
             _f = s._surface_faulted_line(current_pc, inst_size, active)
             if _f:
                 if _f == "surfaced":
@@ -2656,11 +2668,21 @@ class PerThreadFetchCL(Component):
             # frees it (or replaces it, if a fill can land).
             s._mark_stage_used(active)
             return "deferred"
+        # P13 (F1 class-table rule; RISC-V priv §3.1.17/§4.3.1): fault_addr
+        # (mtval/stval) is the faulting fetch access VA = max(inst_pc, faulted
+        # window base).  Within-window surfacing — the instruction starts
+        # inside the faulted window (incl. mid-window entry after sret) —
+        # stamps the surfaced instruction's PC, NOT the window base.  The
+        # window VA (_pending_fetch_buf_fault_addr) stays the fault identity
+        # in buffer entries: it is what the max() is taken against and what
+        # the straddle surfacing (_complete_straddle) stamps verbatim.
         s.build_inst(
             pc=current_pc,
             next_pc=current_pc + inst_size,
             fault=s._pending_fetch_buf_fault[active],
-            fault_addr=s._pending_fetch_buf_fault_addr[active],
+            fault_addr=max(
+                current_pc, s._pending_fetch_buf_fault_addr[active]
+            ),
             fault_addr2=s._pending_fetch_buf_fault_addr2[active],
             fault_inst_val=s._pending_fetch_buf_fault_inst[active],
             stamp_is_branch=s._pending_stamp_is_branch,

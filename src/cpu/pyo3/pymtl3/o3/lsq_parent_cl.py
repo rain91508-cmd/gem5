@@ -361,6 +361,10 @@ class LSQParentCL(Component):
         # way (all-or-nothing AMO).
         s.parent_sq_pair_kill = CallerIfcCL()
         s.parent_sq_pair_kill //= s.sq_store.pair_kill
+        # P5 trap-carrier LSQ release (option A): the full-credit kill for
+        # the carrier's SQ entry (rides SQStoreCL's pending_squash_entries).
+        s.parent_sq_trap_release = CallerIfcCL()
+        s.parent_sq_trap_release //= s.sq_store.trap_release
         # P1 class B: nonSpecInstReady release routed through the child's
         # non_spec_release CalleeIfcCL (CAM search + non_spec clear + SC
         # canWB + storesToWB increment all owned by SQStoreCL).
@@ -518,6 +522,11 @@ class LSQParentCL(Component):
         # P2 (plan-set 2026-09-05): rob_idx-carrying release target (was
         # the seqnum) — children match entries on their rob_idx.
         s.pending_non_spec_ready_rob_idx = 0
+        # P5 trap-carrier LSQ release (option A): buffered trap_release
+        # (Layer 1; up_trap_release consumes).
+        s.pending_trap_release = False
+        s.pending_trap_release_tid = 0
+        s.pending_trap_release_rob_idx = 0
         # C2: StoreSet squash — separate pending flag because up_clear
         # (@update_ff) clears pending_squash before up_process
         # (@update_once) can read it to call store_set.squash.  This flag
@@ -1120,6 +1129,32 @@ class LSQParentCL(Component):
             rdy=lambda: True,
         )
 
+        # --- Layer 1: trap_release CalleeIfcCL (P5 trap-carrier LSQ release,
+        # option A, 2026-11-19 grill ruling; plan-set 2026-11-18 P5) ---
+        # Commit's fault-retire arm names the boundary carrier (tid, rob_idx).
+        # The trap squash boundary (head-1) deliberately excludes the carrier
+        # (it RETIRES), so its LQ/SQ entries would be orphaned forever — a
+        # store-class carrier (e.g. the C-9 misaligned SC) wedges the
+        # writeback engine and latches iew_has_stores (P5 deadlock).  The
+        # parent CAM-searches both partitions for the live carrier entry
+        # (rob_idx — the P1 identity key; equality on a live entry is
+        # recycle-safe, same argument as non_spec_release) and releases it
+        # through the squash-kill path EXTENDED to the boundary carrier: no
+        # memory effect, FULL storesToWB credit, AMO/SC pair partner
+        # included (SQStoreCL §3.12 pair-kill).
+        def _trap_release_method():
+            def method(tid, rob_idx):
+                s.pending_trap_release = True
+                s.pending_trap_release_tid = tid
+                s.pending_trap_release_rob_idx = rob_idx
+
+            return method
+
+        s.trap_release = CalleeIfcCL(
+            method=_trap_release_method(),
+            rdy=lambda: True,
+        )
+
         # ADR 0041: the fence_complete CalleeIfcCL and the is_load_barred /
         # is_store_barred seqnum scans (ADR 0029) are DELETED.  Ordering is
         # anchored by SQ barrier placeholders: younger loads are held through
@@ -1248,7 +1283,16 @@ class LSQParentCL(Component):
                 is_load = False
             else:
                 entry = s.lq_core.state_lq[actual_idx]
-                is_load = True
+                # C3 translate-typing (2026-11-20 cluster ruling): a stale
+                # AMO LQ half re-issues as STORE/AMO (is_load=False, the
+                # v1 wire's store/AMO class — 15/7, W enforced); LR and
+                # plain loads keep the LOAD class (13/5).  Must mirror the
+                # execute-path presentation (up_process) or the re-issue
+                # would re-enter under the wrong access type.
+                is_load = not (
+                    entry.get("is_atomic", False)
+                    and not entry.get("is_lr", False)
+                )
             if not entry["valid"]:
                 return
             vaddr = entry["vaddr"]
@@ -1698,6 +1742,21 @@ class LSQParentCL(Component):
                     # (kwarg on translate_req — invisible to positional-
                     # capture block-test mocks).
                     _rid = entry.get("rob_idx", 0)
+                    # C3 translate-typing (2026-11-20 cluster ruling; MMU
+                    # §3.8 "the REQUESTER's own access type"; LQCoreCL §3.12
+                    # pair-atomicity): an AMO is ONE instruction presented as
+                    # STORE/AMO at translation — its LQ half must NOT ask for
+                    # a LOAD-typed translation (the load-type ask raises
+                    # 13/5 and wins the pair's shared fault slot, while
+                    # Spike's mmu_t::amo is a single store_slow_path
+                    # translation → 15/7 with W enforced, closing the
+                    # read-only-page partial-load hole).  LR stays load-typed
+                    # (13/5); SC is store-typed on the SQ path.  On the v1
+                    # wire the store/AMO access class is is_load=False.
+                    _xlate_is_load = not (
+                        entry.get("is_atomic", False)
+                        and not entry.get("is_lr", False)
+                    )
                     # Gap 1: per-tag issue-era record (request-generation
                     # tie for the stale-epoch discard).
                     s.trans_req_era[tag] = s.state_trans_epoch[tid]
@@ -1729,7 +1788,7 @@ class LSQParentCL(Component):
                                 tag,
                                 vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 True,
                                 ident=_rid,
                                 era=s.trans_req_era[tag],
@@ -1740,7 +1799,7 @@ class LSQParentCL(Component):
                                 frag1_tag,
                                 frag1_vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 True,
                                 ident=_rid,
                                 era=s.trans_req_era[frag1_tag],
@@ -1750,7 +1809,7 @@ class LSQParentCL(Component):
                                 tag,
                                 vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 ident=_rid,
                                 era=s.trans_req_era[tag],
                             )
@@ -1760,7 +1819,7 @@ class LSQParentCL(Component):
                                 frag1_tag,
                                 frag1_vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 ident=_rid,
                                 era=s.trans_req_era[frag1_tag],
                             )
@@ -1772,7 +1831,7 @@ class LSQParentCL(Component):
                                 tag,
                                 vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 True,
                                 ident=_rid,
                                 era=s.trans_req_era[tag],
@@ -1782,7 +1841,7 @@ class LSQParentCL(Component):
                                 tag,
                                 vaddr,
                                 tid,
-                                True,
+                                _xlate_is_load,
                                 ident=_rid,
                                 era=s.trans_req_era[tag],
                             )
@@ -2551,6 +2610,86 @@ class LSQParentCL(Component):
 
         s.up_squash_walk = up_squash_walk
 
+        # -------------------------------------------------------------------
+        # P5 trap-carrier LSQ release (option A, 2026-11-19 grill ruling).
+        # Constrained AFTER lq_core.up_process (same H2 single-fire rule as
+        # up_squash_walk): a same-tick D-Cache completion's completed=True
+        # write to the live next_lq_A buffer is visible, so the release's
+        # fu_real_complete yields to the real completion.  The parent
+        # CAM-searches both partitions for the live carrier entry and
+        # releases it through the squash-kill path extended to the boundary
+        # carrier (the trap squash excludes it — it retires).
+        # -------------------------------------------------------------------
+        @update_once
+        def up_trap_release():
+            if not s.pending_trap_release:
+                return
+            t_tid = s.pending_trap_release_tid
+            t_rob = s.pending_trap_release_rob_idx
+            s.pending_trap_release = False
+            s.pending_trap_release_tid = 0
+            s.pending_trap_release_rob_idx = 0
+            if not (0 <= t_tid < s.cfg_max_threads):
+                return
+            # LQ partition CAM (the carrier's load half / AMO LQ half).
+            lq_base = t_tid * s.cfg_lq_per_thread
+            for offset in range(s.cfg_lq_size // s.cfg_max_threads):
+                local_idx = (
+                    s.lq_core.state_lq_tail[t_tid] - 1 - offset
+                ) % s.cfg_lq_per_thread
+                idx = lq_base + local_idx
+                lq_entry = s.lq_core.state_lq[idx]
+                if (
+                    lq_entry["valid"]
+                    and lq_entry.get("rob_idx", -1) == t_rob
+                ):
+                    # mem-IQ slot release mirrors up_squash_walk (G1a: read
+                    # completed from the LIVE buffer — yield to a same-tick
+                    # real completion, single fire).
+                    _live_completed = s.lq_core.next_lq_A[idx].get(
+                        "completed", False
+                    )
+                    if (
+                        lq_entry.get("lda_issued", False)
+                        and not _live_completed
+                    ):
+                        s.fu_real_complete(
+                            lq_entry["cluster_id"], lq_entry["iq_local_id"]
+                        )
+                    s.lq_squash_entry(idx)
+                    break
+            # SQ partition CAM (the carrier's store half / SC / AMO SQ half;
+            # for an AMO this IS the pair partner of the LQ half above).
+            sq_base = t_tid * s.cfg_sq_per_thread
+            for offset in range(s.cfg_sq_size // s.cfg_max_threads):
+                local_idx = (
+                    s.sq_store.state_store_tail[t_tid] - 1 - offset
+                ) % s.cfg_sq_per_thread
+                idx = sq_base + local_idx
+                sq_entry = s.sq_store.state_sq[idx]
+                if (
+                    sq_entry["valid"]
+                    and sq_entry.get("rob_idx", -1) == t_rob
+                ):
+                    # Crash-1 single-owner rule (mirrors up_squash_walk): a
+                    # paired AMO's mem-IQ slot is owned by its LQ half
+                    # (released above); SC is store-only (no LQ execute leg)
+                    # and keeps the SQ-side fire.
+                    if (
+                        sq_entry.get("is_sc")
+                        and sq_entry.get("cluster_id", 0) != 0
+                        and not sq_entry.get("wb_done", False)
+                    ):
+                        s.fu_real_complete(
+                            sq_entry["cluster_id"], sq_entry["iq_local_id"]
+                        )
+                    # Full-credit kill + §3.12 pair-kill rides the child's
+                    # squash-kill machinery (pending_squash_entries).
+                    s.parent_sq_trap_release(idx)
+                    break
+
+        s.up_trap_release = up_trap_release
+
         # P1 class M: Store execution completion notification (Spec §3.4,
         # §3.5) MOVED into SQStoreCL.up_once_waiting_data_to_executed — the
         # child owns the lsq_execute_resp output and the scan over its own
@@ -2616,6 +2755,13 @@ class LSQParentCL(Component):
             # up_squash_walk is a distinct block from up_process (which calls
             # lq_core.insert and must precede lq_core.up_process).
             U(s.lq_core.up_process) < U(up_squash_walk),
+            # P5 trap-carrier release: buffered trap_release is consumed by
+            # up_trap_release; the release's fu_real_complete must see a
+            # same-tick D-Cache completion (H2 single-fire), so it runs after
+            # lq_core.up_process like up_squash_walk.
+            M(s.trap_release) < U(up_trap_release),
+            M(s.trap_release.rdy) < U(up_trap_release),
+            U(s.lq_core.up_process) < U(up_trap_release),
             # G1a (2026-09-07, plan-set block-test-fixes): the walk must be
             # ordered after EVERY same-tick LDA completion writer — up_process
             # AND up_once_load_translated (forward-hit LDA completion at
@@ -2727,6 +2873,11 @@ class LSQParentCL(Component):
                 # reset paths).
                 s.pending_non_spec_ready = False
                 s.pending_non_spec_ready_rob_idx = 0
+                # P5 trap-carrier LSQ release: reset the buffered
+                # trap_release (R17).
+                s.pending_trap_release = False
+                s.pending_trap_release_tid = 0
+                s.pending_trap_release_rob_idx = 0
                 # LSQ refactor (batch 3): per-slot insert state — the
                 # separate non_spec/barrier pending scalars are gone.
             else:

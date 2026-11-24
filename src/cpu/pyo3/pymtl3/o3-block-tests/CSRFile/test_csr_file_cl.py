@@ -58,10 +58,10 @@ class TestRead:
         assert val == 0
 
     def test_read_misa_returns_default_after_reset(self):
-        """Reading misa (0x301) after reset returns the RV64G default."""
+        """Reading misa (0x301) after reset returns the RV64 gold default."""
         dut = make_csr_file()
         val = dut.read(tid=0, csr_num=0x301)
-        assert val == 0x800000000014112D
+        assert val == 0x800000000014112F
 
 
 class TestWrite:
@@ -118,9 +118,11 @@ class TestOverwriteAndReset:
         dut = make_csr_file()
         dut.write(tid=0, csr_num=0x301, value=0x1234)
         dut.sim_tick()
-        assert dut.read(tid=0, csr_num=0x301) == 0x1234
+        # P16: the write is WARL-legalized into storage (writable letters
+        # C/F/M from 0x1234; I/S/U/MXL preserved from the old value).
+        assert dut.read(tid=0, csr_num=0x301) == 0x8000000000141124
         dut.sim_reset()
-        assert dut.read(tid=0, csr_num=0x301) == 0x800000000014112D
+        assert dut.read(tid=0, csr_num=0x301) == 0x800000000014112F
 
 
 class TestMappedFflagsRead:
@@ -377,3 +379,255 @@ class TestTriggerCSRs:
         snap = dut.read_triggers(tid=0)
         for slot in snap:
             assert slot["tdata1"] == (0xF << 60)
+
+
+class TestFpDirtySideEffect:
+    """F3 (plan-set 2026-11-18 P4, grill Q4): mstatus.FS→Dirty application.
+
+    fp_dirty(tid) buffers a request in the per-thread pending slot (which
+    carries the resolved (tid, 0x300, value) tuple for the cosim port spy);
+    up_csr_write applies legalize_mstatus_storage(cur, cur | 0x6000) at the
+    next edge — FS→DIRTY(3), SD derive-at-write — to RAW storage, preserving
+    the other WARL fields and bumping the translation-CSR generation.
+    """
+
+    def test_fp_dirty_sets_fs_dirty_and_sd_raw_storage(self):
+        dut = make_csr_file()
+        dut.fp_dirty(tid=0)
+        dut.sim_tick()
+        raw = dut._state_csr[0][0x300]
+        assert (raw >> 13) & 0x3 == 3  # FS = Dirty
+        assert (raw >> 63) & 1 == 1  # SD derived at write (raw storage!)
+        # Exact Spike-parity value: UXL=2/SXL=2 + FS=Dirty + SD.
+        assert raw == 0x8000000A00006000
+
+    def test_fp_dirty_preserves_other_fields(self):
+        dut = make_csr_file()
+        # UXL=2/SXL=2, MPP=M(3), MPIE=1, MIE=1, FS=INITIAL(1).
+        seed = 0xA00000000 | (3 << 11) | (1 << 7) | (1 << 3) | (1 << 13)
+        dut._state_csr[0][0x300] = seed
+        dut.fp_dirty(tid=0)
+        dut.sim_tick()
+        raw = dut._state_csr[0][0x300]
+        # Only FS (14:13) and SD (63) move; every other field is preserved.
+        assert raw == seed | 0x6000 | (1 << 63)
+
+    def test_fp_dirty_bumps_tcsr_gen(self):
+        dut = make_csr_file()
+        gen0 = dut._state_tcsr_gen[0]
+        dut.fp_dirty(tid=0)
+        dut.sim_tick()
+        assert dut._state_tcsr_gen[0] == gen0 + 1
+
+    def test_fp_dirty_idempotent(self):
+        dut = make_csr_file()
+        dut.fp_dirty(tid=0)
+        dut.sim_tick()
+        raw1 = dut._state_csr[0][0x300]
+        dut.fp_dirty(tid=0)
+        dut.sim_tick()
+        raw2 = dut._state_csr[0][0x300]
+        assert raw2 == raw1  # already Dirty — the RMW is idempotent
+
+    def test_fp_dirty_pending_slot_carries_resolved_value(self):
+        # Observer contract (cosim_cl_readout fp_dirty spy): the per-thread
+        # pending slot is a (tid, 0x300, resolved_value) 3-tuple computed at
+        # request time — exactly the value up_csr_write will apply.
+        dut = make_csr_file()
+        dut.fp_dirty(tid=0)
+        assert dut._pending_fp_dirty[0] == (0, 0x300, 0x8000000A00006000)
+        dut.sim_tick()
+        assert dut._pending_fp_dirty[0] is None  # consumed at the edge
+
+
+class TestP16P17CsrWarlLegalization:
+    """P16+P17 (plan-set 2026-11-24 I1): storage-resident write-time WARL
+    legalization for medeleg/misa/pmpaddr/mip — one pure legalizer per CSR
+    (csr_file_cl module level, the legalize_mstatus_storage pattern) applied
+    at every write site; Spike analogs are the *_csr_t::unlogged_write
+    implementations (riscv-isa-sim csrs.cc). The cosim compares RAW storage,
+    so the legalized value must be exactly what lands in _state_csr.
+    """
+
+    def test_medeleg_bit0_dropped_when_misa_c_set(self):
+        """csrw medeleg,0xb109 with misa.C set stores 0xb108 — bit 0
+        (misaligned fetch) is not delegable while ZCA/C is enabled
+        (rv64si-p-* boot rows @c71)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x302, value=0xB109)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x302) == 0xB108
+
+    def test_medeleg_bit0_writable_when_misa_c_clear(self):
+        """With misa.C cleared (live committed misa), bit 0 sticks."""
+        dut = make_csr_file()
+        # Clear misa.C (the write-mask merge keeps I/S/U/MXL).
+        dut.write(tid=0, csr_num=0x301, value=0x800000000014112B)
+        dut.sim_tick()
+        assert (dut.read(tid=0, csr_num=0x301) & 0x4) == 0
+        dut.write(tid=0, csr_num=0x302, value=0xB109)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x302) == 0xB109
+
+    def test_medeleg_masks_to_delegable_set(self):
+        """Non-delegable bits are dropped (gold mask 0x8B3FE with C set)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x302, value=0xFFFFFFFFFFFFFFFF)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x302) == 0x8B3FE
+
+    def test_misa_write_preserves_unwritable_letters(self):
+        """I/E/S/U/MXL come from the old value; writable letters MABFDQCHV
+        ∩ max_isa come from the write (Spike misa_csr_t write mask)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x301, value=0)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x301) == 0x8000000000140100
+
+    def test_misa_dependency_clears_d_without_f(self):
+        """D->F dependency: a write with D=1, F=0 legalizes D away."""
+        dut = make_csr_file()
+        # C+D written (0xC), F clear -> D must be dropped, C sticks.
+        dut.write(tid=0, csr_num=0x301, value=0x800000000000000C)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x301) == 0x8000000000140104
+
+    def test_misa_c_clear_whole_write_ignored_at_2mod4_npc(self):
+        """Spike misa_csr_t: a write clearing C while old has C and the
+        writing insn's npc is 2-mod-4 is WHOLE-write-ignored (the FUPool
+        guard passes inst.npc into the shared legalizer)."""
+        from o3.csr_file_cl import legalize_misa_storage
+
+        cur = 0x800000000014112F
+        # 2-mod-4 npc: the whole write is dropped — NO other bit may move
+        # (0x2 would set B if the write were merely C-guarded).
+        assert legalize_misa_storage(cur, 0x2, insn_npc=2) == cur
+        assert legalize_misa_storage(cur, 0, insn_npc=6) == cur
+        # 4-aligned npc: the write proceeds (mask + dependency apply).
+        out = legalize_misa_storage(cur, 0x800000000014112B, insn_npc=4)
+        assert (out & 0x4) == 0
+
+    def test_pmpaddr_write_masked_to_54_bits(self):
+        """csrw pmpaddr0,-1 stores 0x3fff... (paddr[55:2]; the
+        rv64mi-p-pmpaddr row @c79)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x3B0, value=0xFFFFFFFFFFFFFFFF)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x3B0) == 0x3FFFFFFFFFFFFF
+
+    def test_pmpaddr_locked_entry_write_ignored(self):
+        """pmpcfg.L set on the entry -> its pmpaddr writes are ignored
+        (Spike pmpaddr_csr_t::unlogged_write lock rule)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x3B0, value=0x1234)
+        dut.sim_tick()
+        dut.write(tid=0, csr_num=0x3A0, value=0x80)  # entry 0: L=1
+        dut.sim_tick()
+        dut.write(tid=0, csr_num=0x3B0, value=0x5678)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x3B0) == 0x1234
+
+    def test_pmpaddr_next_locked_tor_write_ignored(self):
+        """Entry 1 locked + A=TOR -> pmpaddr0 writes are ignored
+        (Spike next_locked_and_tor)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x3B0, value=0x1234)
+        dut.sim_tick()
+        dut.write(tid=0, csr_num=0x3A0, value=0x88 << 8)  # entry 1: L|TOR
+        dut.sim_tick()
+        dut.write(tid=0, csr_num=0x3B0, value=0x5678)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x3B0) == 0x1234
+
+    def test_pmpaddr_rlb_bypasses_lock(self):
+        """mseccfg.RLB set -> locked-entry writes land (lock bypass)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x3A0, value=0x80)  # entry 0: L=1
+        dut.sim_tick()
+        dut.write(tid=0, csr_num=0x747, value=0x4)  # mseccfg.RLB (raw key)
+        dut.sim_tick()
+        dut.write(tid=0, csr_num=0x3B0, value=0x5678)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x3B0) == 0x5678
+
+    def test_mip_write_mask_0x222(self):
+        """csrwi mip,2 stores 0x2 (SSIP writable; the mi-p-illegal @c111
+        0x82 shape is Spike's CLINT-driven MTIP — the gold-platform layer
+        outside this fold)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x344, value=0x2)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x344) == 0x2
+
+    def test_mip_preserves_device_bits_on_write(self):
+        """Non-writable mip bits (e.g. MTIP 0x80) are preserved from
+        committed storage (Spike mip_csr_t write mask 0x222)."""
+        dut = make_csr_file()
+        dut._state_csr[0][0x344] = 0x82  # MTIP set (device-sourced)
+        dut.write(tid=0, csr_num=0x344, value=0xFFFFFFFFFFFFFFFF)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x344) == 0x2A2  # 0x222 | 0x80
+
+
+class TestP21SipSieMidelegGate:
+    """P21 (plan-set 2026-11-24): sip/sie READ views are mideleg-gated.
+
+    Spike generic_int_accessor_t::ip_read/ie_read = mip/mie & mideleg &
+    read_mask (csrs.cc; RISC-V priv §3.1.9 — non-delegated interrupt
+    pending/enable bits are hardwired to zero in the S views). The
+    0x144/0x104 WRITES keep folding into mip/mie unchanged.
+    """
+
+    def test_sip_read_zero_while_mideleg_zero(self):
+        """mip.SSIP set with mideleg=0 -> sip reads 0 (mip intact)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x344, value=0x2)  # mip.SSIP
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x344) == 0x2  # composite untouched
+        assert dut.read(tid=0, csr_num=0x144) == 0  # gated by mideleg=0
+
+    def test_sip_read_follows_mideleg(self):
+        """sip shows only the mideleg-delegated subset of mip."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x303, value=0x2)  # mideleg: SSIP only
+        dut.sim_tick()
+        dut.write(tid=0, csr_num=0x344, value=0x222)  # SSIP|STIP|SEIP
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x144) == 0x2  # only SSIP delegated
+
+    def test_sie_read_gated_by_mideleg(self):
+        """sie reads mie & 0x222 & mideleg (0 until mideleg delegates)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x304, value=0x222)  # mie S bits
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x104) == 0  # mideleg=0
+        dut.write(tid=0, csr_num=0x303, value=0x222)  # delegate all three
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x104) == 0x222
+
+    def test_sip_write_folds_into_mip_unchanged(self):
+        """The sip WRITE still folds into mip (0x222 mask) even when
+        mideleg=0 — only the read/view projection is gated (P21)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x144, value=0x2)  # csrs sip, SIP_SSIP
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x344) == 0x2  # fold landed in mip
+        assert dut.read(tid=0, csr_num=0x144) == 0  # view gated by mideleg
+
+
+class TestP24IdRegisterSeeds:
+    """P24 (plan-set 2026-11-24): ID registers seeded to Spike's gold
+    reset values (csr_init.cc:342-345, const_csr_t)."""
+
+    def test_marchid_reads_spike_gold(self):
+        """marchid (0xF12) reads 5 after reset (Spike const_csr_t value)."""
+        dut = make_csr_file()
+        assert dut.read(tid=0, csr_num=0xF12) == 5
+
+    def test_vendor_imp_hart_ids_match_spike_gold(self):
+        """mvendorid/mimpid/mhartid read 0 — Spike's gold reset values
+        (already the absent-key default; seeded none)."""
+        dut = make_csr_file()
+        assert dut.read(tid=0, csr_num=0xF11) == 0
+        assert dut.read(tid=0, csr_num=0xF13) == 0
+        assert dut.read(tid=0, csr_num=0xF14) == 0

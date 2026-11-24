@@ -33,29 +33,46 @@ _installed_pymtl3_init = os.path.join(
 )
 _installed_pymtl3_dir = os.path.dirname(_installed_pymtl3_init)
 
-# Save and clear all pymtl3 entries from sys.modules
-_saved = {}
-for key in list(sys.modules.keys()):
-    if key == "pymtl3" or key.startswith("pymtl3."):
-        _saved[key] = sys.modules.pop(key)
-
-# Load the installed library as 'pymtl3'
-_spec = importlib.util.spec_from_file_location(
-    "pymtl3",
-    _installed_pymtl3_init,
-    submodule_search_locations=[_installed_pymtl3_dir],
+# Idempotence guard (copy-tree test-infra mechanics): when this file runs
+# under a tree name other than 'pymtl3' (e.g. a make_pymtl3_copy.sh copy,
+# imported by pytest's package-chain import under its own package name),
+# it can execute AFTER the swap has already installed the framework.  The
+# canonical tree is naturally idempotent (its directory is named 'pymtl3',
+# so the second import hits the sys.modules cache); a renamed copy must
+# skip the pop-and-re-exec explicitly — re-executing the framework here
+# would create a SECOND class tree (duplicate NamedObject/Component
+# classes, isinstance() failures, children silently left unconstructed).
+_existing_pymtl3 = sys.modules.get("pymtl3")
+_already_installed = _existing_pymtl3 is not None and (
+    getattr(_existing_pymtl3, "__file__", None) == _installed_pymtl3_init
 )
-_installed = importlib.util.module_from_spec(_spec)
-_installed.__name__ = "pymtl3"
-_installed.__package__ = "pymtl3"
-sys.modules["pymtl3"] = _installed
-_spec.loader.exec_module(_installed)
+
+if not _already_installed:
+    # Save and clear all pymtl3 entries from sys.modules
+    _saved = {}
+    for key in list(sys.modules.keys()):
+        if key == "pymtl3" or key.startswith("pymtl3."):
+            _saved[key] = sys.modules.pop(key)
+
+    # Load the installed library as 'pymtl3'
+    _spec = importlib.util.spec_from_file_location(
+        "pymtl3",
+        _installed_pymtl3_init,
+        submodule_search_locations=[_installed_pymtl3_dir],
+    )
+    _installed = importlib.util.module_from_spec(_spec)
+    _installed.__name__ = "pymtl3"
+    _installed.__package__ = "pymtl3"
+    sys.modules["pymtl3"] = _installed
+    _spec.loader.exec_module(_installed)
+else:
+    _installed = _existing_pymtl3
 
 # Add our local utils to the installed module
 import importlib.util as _ilu
 
 _utils_path = os.path.join(_pymtl3_dir, "utils.py")
-if os.path.exists(_utils_path):
+if os.path.exists(_utils_path) and "pymtl3.utils" not in sys.modules:
     _utils_spec = _ilu.spec_from_file_location("pymtl3.utils", _utils_path)
     _utils_mod = _ilu.module_from_spec(_utils_spec)
     sys.modules["pymtl3.utils"] = _utils_mod

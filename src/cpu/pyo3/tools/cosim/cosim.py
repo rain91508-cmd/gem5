@@ -36,8 +36,10 @@ per CL retirement::
   4  encoding / priv                                   (D1/D10)
   5  trap composite: trapped, cause/tval/tval2/tinst, and the D8 structural
      assertion that the faulting insn has no dest/no store  (D8)
-  6  int writes, FP writes (raw 64-bit), fflags as a SEPARATE write  (D1/D10)
-  7  CSR writes, after the D9 exclusions + the mappings in ``MAPPINGS``  (D9)
+  6  int writes, FP writes (raw 64-bit)                       (D1/D10)
+  7  CSR writes + the fflags composite's M3 three-view reconciliation and
+     the P19 R-A alias-view reconciliation (sie/sip/sstatus), after the D9
+     exclusions + the mappings in ``MAPPINGS``  (D9)
   8  store write sets as two ordered byte-lane streams inside a bounded skew
      window, PA<->PA after norm_pa()               (D3/D16/D17, finding 1)
   9  termination: the CL drives the stop, then Spike must reach the same end
@@ -175,6 +177,71 @@ REG_INT = 0  # Spike kind / CL REG_CLASS_INT
 REG_FP = 1  # Spike kind / CL REG_CLASS_FLOAT
 REG_CSR = 4  # Spike kind (CL CSRs ride csr_writes instead)
 
+# RISC-V unpriv §11.5 — fflags(0x001)/frm(0x002)/fcsr(0x003) are three views
+# of ONE logical FP status register (fcsr = frm[7:5]|fflags[4:0]).  View
+# widths used by M3's three-view reconciliation (P12).
+FP_VIEW_MASKS = {CSR_FFLAGS: 0x1F, CSR_FRM: 0x07, CSR_FCSR: 0xFF}
+
+# ---------------------------------------------------------------------------
+# P19 (2026-11-24) R-A/R-B — alias-view CSR families (the G-E fold idiom).
+# The CL folds sie/sip/sstatus WRITES into mie/mip/mstatus and never creates
+# a 0x104/0x144/0x100 storage key (csr_file_cl._write_method); Spike can log
+# the VIEW write alongside the composite (sie_csr_t::unlogged_write logs BOTH
+# 0x104 and 0x304 — csrs.cc).  This generalizes P12's M3 reconciliation to
+# those families: a composite write record (0x304/0x344/0x300) also derives
+# record-attributed VIEW entries so Spike's per-view logs become two-sided
+# value compares, and any remaining one-sided tiebreak reads the architectural
+# FOLDED read (csr_file.read(tid,num)) — never the raw _state_csr dict.
+# ---------------------------------------------------------------------------
+CSR_SSTATUS = 0x100
+CSR_SIE = 0x104
+CSR_SIP = 0x144
+CSR_MSTATUS = 0x300
+CSR_MIE = 0x304
+CSR_MIP = 0x344
+CSR_MIDELEG = 0x303  # P21: the gate on the derived sie/sip views
+
+SIE_SIP_VIEW_MASK = 0x222  # SSIP|STIP|SEIP — the G-E S-view subset
+SSTATUS_VIEW_MASK = 0x80000003000DE122  # the CL read-view mask (mstatus S-view)
+
+# composite -> the fold-idiom view its write record derives (R-A)
+ALIAS_VIEW_OF = {CSR_MIE: CSR_SIE, CSR_MIP: CSR_SIP, CSR_MSTATUS: CSR_SSTATUS}
+
+# per-view normalization masks (M3's FP_VIEW_MASKS plus the alias views)
+VIEW_MASKS = {
+    **FP_VIEW_MASKS,
+    CSR_SIE: SIE_SIP_VIEW_MASK,
+    CSR_SIP: SIE_SIP_VIEW_MASK,
+    CSR_SSTATUS: SSTATUS_VIEW_MASK,
+}
+
+# sources of record-attributed VIEW entries (derived from a composite write)
+DERIVED_VIEW_SOURCES = ("entry_fflags", "alias_view")
+
+
+def sstatus_read_view(mstatus_val: int) -> int:
+    """The CL's sstatus read view of an mstatus value (R-A, sstatus row).
+
+    Exact mirror of the csr_file_cl._read_method 0x100 branch:
+    ``_derive_status_view(val & 0x80000003000DE122)`` — S-view field mask,
+    XS hard-wired 0 (read-only-zero), SD derived (SD = 1 iff FS == Dirty,
+    Spike base_status_csr_t::adjust_sd).
+    """
+    v = mstatus_val & SSTATUS_VIEW_MASK
+    v &= ~0x18000  # XS hard-wired 0
+    v &= ~(1 << 63)  # SD is derived, never read raw
+    if (v & 0x6000) == 0x6000:  # FS == Dirty
+        v |= 1 << 63
+    return v
+
+
+def view_value(view_num: int, val: int) -> int:
+    """Normalize one side of a derived-view compare to the view's semantics."""
+    if view_num == CSR_SSTATUS:
+        return sstatus_read_view(val)
+    return val & VIEW_MASKS[view_num]
+
+
 # D9 — timing/counter CSRs are excluded on BOTH sides.  Task C's
 # EXCLUDED_CSR_NUMS is folded in; the union adds the machine-side counters
 # (mcycle 0xB00 / minstret 0xB02 / mhpmcounter* 0xB03..0xB1F), which a
@@ -212,19 +279,41 @@ MAPPINGS = [
     ),
     (
         "M3",
-        "fflags composite -> Spike's separate fflags write",
+        "fcsr composite -> Spike's separate fflags/frm/fcsr writes",
         "the CL carries fflags in the 8-bit fcsr composite "
         "(frm[7:5]|fflags[4:0]) written to CSR 0x003 with source "
-        "'entry_fflags' (D10). Spike logs the same architectural effect as a "
-        "type-4 CSR write to 0x001, and only on the FP ops that actually "
-        "raise a flag (FP_HANDLE_EXCEPTIONS). So: CL(0x003,composite) maps to "
-        "(0x001, composite & 0x1F). If Spike logged no 0x001 write for this "
-        "record, the CL's value is checked against Spike's *resulting* "
-        "committed fflags (get_csr(0x001)) — an inert same-value write by the "
-        "CL's renamable fflags class (ADR 0007) is not an architectural "
-        "difference, a different value is. The composite's frm bits are not "
-        "compared here (Spike logs frm writes separately as 0x002/0x003 and "
-        "those go through the plain CSR compare).",
+        "'entry_fflags' (D10). Spike logs the same architectural effect as "
+        "type-4 CSR writes to the individual views (0x001 fflags / 0x002 frm "
+        "/ 0x003 fcsr), and only on the ops that actually write them "
+        "(FP_HANDLE_EXCEPTIONS etc.). M3 is FULL THREE-VIEW RECONCILIATION "
+        "(P12): the record's composite c derives fflags=c&0x1F <-> 0x001 "
+        "(existing), frm=(c>>5)&7 <-> 0x002, fcsr=c&0xFF <-> 0x003 "
+        "(if-logged: compared only when Spike logged a 0x003 write), fed "
+        "into the CSR write-set compare as record-attributed CL entries "
+        "(source 'entry_fflags') so Spike's frm/fflags writes become "
+        "two-sided value compares. Untouched views on a view-write settle "
+        "via M3's resulting-state rule: the CL's derived view value must "
+        "equal Spike's *resulting* committed view (get_csr) — an inert "
+        "same-value write by the CL's renamable fflags class (ADR 0007) is "
+        "not an architectural difference, a different value is. The "
+        "pre-P12 'fflags-composite-frm-bits' tripwire is RETIRED: the "
+        "composite's frm[7:5] bits ARE the D9 contract, reconciled as the "
+        "0x002 view above.  P19 R-A GENERALIZES this reconciliation to the "
+        "alias-view families (the G-E fold idiom): a composite write record "
+        "to mie(0x304)/mip(0x344)/mstatus(0x300) also derives "
+        "record-attributed view entries — sie(0x104)=v&0x222&mideleg, "
+        "sip(0x144)=v&0x222&mideleg (P21: the S int views are mideleg-gated, "
+        "Spike generic_int_accessor_t::ip_read/ie_read; priv §3.1.9), "
+        "sstatus(0x100)=the CL read view "
+        "(sstatus_read_view: S-view mask 0x80000003000DE122, XS hard-wired "
+        "0, SD derived from FS) — fed into the CSR write-set compare so "
+        "Spike's per-view logs (e.g. sie_csr_t logs 0x104 AND 0x304) become "
+        "two-sided value compares.  Derived entries settle one-sided exactly "
+        "like the FP views: M3's resulting-state rule (the CL's derived view "
+        "value must equal Spike's committed view (get_csr), masked to the "
+        "view) — Spike's composite-side logs already match the CL record "
+        "identity, and the composite entry itself stays a full-value "
+        "record compare.",
     ),
     (
         "M4",
@@ -270,7 +359,14 @@ MAPPINGS = [
         "halts the run) but is a real store in Spike's memory, so it is "
         "excluded from the lane compare on BOTH sides and instead verified "
         "explicitly at termination (CL exit event data/size vs Spike's store "
-        "record + exit-code mapping CL_exit == (Spike_exit<<1)|1).",
+        "record + exit-code mapping CL_exit == (Spike_exit<<1)|1).  P18: the "
+        "exclusion is keyed to the tohost magic CELL = the 8 bytes at "
+        "exit_pa (write_tohost writes it as two stores: sw TESTNUM, tohost + "
+        "sw zero, tohost+4) — every lane with pa in [exit_pa, exit_pa+8), "
+        "including Spike fragments OVERLAPPING the cell and CL store events "
+        "alike, is excluded from the ordered lane compare on BOTH sides; the "
+        "termination check compares only the bytes the CL exit event covers "
+        "against the assembled Spike cell (the sw zero half is not asserted).",
     ),
     (
         "M9",
@@ -298,8 +394,16 @@ MAPPINGS = [
         "'if not _is_int and fault_addr != 0'), while Spike's take_trap "
         "writes them unconditionally, so a same-value (inert) one-sided write "
         "is a representation artifact. The driver therefore reads BOTH "
-        "models' committed CSR state (Spike get_csr(), CL "
-        "csr_file._state_csr via Task C read_committed_csrs) and reports a "
+        "models' committed CSR state (Spike get_csr(), CL via Task C "
+        "read_committed_csrs = csr_file._state_csr RAW storage, EXCEPT the "
+        "FP views 0x001/0x002/0x003 AND the fold-idiom alias views "
+        "0x100/0x104/0x144 (P19 R-B) which route through the ADR-0050 mapped "
+        "read csr_file.read(tid,num) — never the raw dict, whose key 0x002 "
+        "is the legacy MISCREG_STATUS reset seed, not frm, and whose "
+        "0x100/0x104/0x144 keys the CL never creates at all (the G-E fold: "
+        "sstatus/sie/sip writes land in mstatus/mie/mip). The tiebreak is a "
+        "VALUE compare of that folded read against Spike's committed state, "
+        "so a wrong fold value still mismatches — no allowlisting) and reports a "
         "mismatch unless they agree. Two-sided writes are still compared "
         "value-for-value in the write set, and the trap's own cause/tval "
         "fields are compared directly, so a wrong mtval is still reported "
@@ -354,7 +458,17 @@ MAPPING_TEXT = "\n".join(
 class CosimConfig:
     elf: str
     name: str = ""
-    isa: str = "rv64gc"  # D20: v1 is Spike-supported ISA only (no Ziccid)
+    isa: str = "rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz"  # D20 (2026-11-18
+    # amendment, F4 Q1=B) + C1 (2026-11-20 cluster ruling) + P14 (2026-11-23):
+    # gold is the single all-in superset — Zicclsm executes misaligned scalar
+    # ld/st (the CL ADR-0005/0043 execute profile) while misaligned AMO/SC/LR
+    # still trap, and Zba/Zbb/Zbc/Zbs + Zfh + Zbkb/Zbkx + Zicond + Zicntr +
+    # Zicboz keep Spike from trapping the bit-manip/clmulr/Zfh-fcvt/brev8-pack/
+    # xperm/czero/rdcycle/cbo.zero encodings the CL executes.  Zicboz, NOT
+    # bare zicbo (the Spike fork rejects `zicbo` hard at startup).  zicbom/
+    # zicbop stay OUT (no coverage).  Superset-safe: one string EVERYWHERE
+    # (this default, run_cosim.py --isa, run_cosim_all.sh cosim_isa()) so no
+    # family map can silently drop _zicclsm again.
     start_pc: int = 0x80000000
     priv: str = ""  # "" => Spike's DEFAULT_PRIV ("MSU")
     exit_addr: int = 0x80001000
@@ -698,16 +812,15 @@ class CosimDriver:
                             None,
                             cycle,
                         )
-                    if len(batch) > 1 and self.ro.csr_events[
-                        self.ro._csr_drain_at :
-                    ]:
-                        # DIAGNOSTIC (not a failure): a CSR-write spy event
-                        # fired inside a multi-record tick's window — its
-                        # per-record attribution would be ambiguous.  Non-spec
-                        # CSR instructions are always single-member batches
-                        # (an un-executed non-spec candidate stops the batch)
-                        # and their wb_write fires before their own retire
-                        # tick, so this should stay 0 in practice.
+                    if len(batch) > 1 and self.ro.undelivered_csr_events():
+                        # C4 (cluster ruling 2026-11-20): the old
+                        # multi_retire_spy_ticks DIAGNOSTIC is PROMOTED to a
+                        # per-record invariant check — spy events in a
+                        # multi-record tick are attributed by their fire-time
+                        # owner tag and every record verifies strict
+                        # ownership inside read_committed_write_set
+                        # (CosimReadoutInvariant = hard failure).  This
+                        # counter now only sizes those windows in the report.
                         self.res.multi_retire_spy_ticks += 1
                     for sn in batch:
                         rec = ro.read_committed_write_set(
@@ -934,7 +1047,20 @@ class CosimDriver:
         # (4) PC / encoding / length
         if self.norm(rec.pc) != self.norm(r.pc):  # unreachable (absorb loop)
             diffs.append(FieldDiff("pc", f"0x{rec.pc:x}", f"0x{r.pc:x}"))
-        if rec.insn_len != r.insn_len:
+        # P7/M2 fetch-trap record contract (ADR-0013 D8/D12 amendment): a
+        # fetch-side trap composite has NO encoding.  Such a trap record
+        # carries the no-encoding marker (insn_len == 0) on both sides —
+        # Spike's fork stamps pc=trap_epc/insn=0/len=0 for a trap with no
+        # stashed attempt (M1), and the CL readout normalizes the fetch-fault
+        # placeholder to len=0 (cosim_cl_readout).  Both sides normalize to
+        # 0, so the encoding/insn_len compare is suppressed for these trap
+        # records; pc/priv/trap-composite/CSR-write compares are unchanged.
+        no_encoding = (rec.trapped and rec.insn_len == 0) or (
+            r.trapped and r.insn_len == 0
+        )
+        if no_encoding:
+            pass
+        elif rec.insn_len != r.insn_len:
             diffs.append(
                 FieldDiff("insn_len", str(rec.insn_len), str(r.insn_len))
             )
@@ -1118,57 +1244,14 @@ class CosimDriver:
             else:
                 self.res.sc_unjudgeable += 1
 
-        # (6b) fflags as a SEPARATE architectural write — D10 + mapping M3
-        cl_fflags = None if rec.fflags is None else (rec.fflags & 0x1F)
-        sp_fflags_writes = [
-            w.val
-            for w in r.reg_writes
-            if w.kind == REG_CSR and w.num == CSR_FFLAGS
-        ]
-        if cl_fflags is not None:
-            if sp_fflags_writes:
-                if cl_fflags != (sp_fflags_writes[0] & 0x1F):
-                    diffs.append(
-                        FieldDiff(
-                            "fflags(write-set)",
-                            f"0x{cl_fflags:x}",
-                            f"0x{sp_fflags_writes[0] & 0x1F:x}",
-                            "M3: CL fcsr composite[4:0] vs Spike's "
-                            "0x001 write",
-                        )
-                    )
-            else:
-                cur = self._spike_csr(CSR_FFLAGS)
-                if cur is not None and cl_fflags != (cur & 0x1F):
-                    diffs.append(
-                        FieldDiff(
-                            "fflags(resulting-state)",
-                            f"0x{cl_fflags:x}",
-                            f"0x{cur & 0x1F:x}",
-                            "M3: Spike logged no fflags write here, so "
-                            "the CL's value is checked against the "
-                            "committed CSR",
-                        )
-                    )
-            if rec.fflags & 0xE0:
-                diffs.append(
-                    FieldDiff(
-                        "fflags-composite-frm-bits",
-                        f"0x{rec.fflags:02x}",
-                        "0x00-0x1f expected",
-                        "the CL's entry_fflags composite carries frm "
-                        "bits; Spike logs frm as its own 0x002 write",
-                    )
-                )
-        elif sp_fflags_writes:
-            diffs.append(
-                FieldDiff(
-                    "fflags(write-set)",
-                    "NO FFLAGS DEST on the CL entry",
-                    f"0x{sp_fflags_writes[0] & 0x1F:x}",
-                    "M3: Spike raised fflags, the CL has no fflags dest",
-                )
-            )
+        # (6b) fflags as a SEPARATE architectural write — D10 + mapping M3.
+        # P12: this standalone compare is superseded by M3's full three-view
+        # reconciliation inside the CSR write-set compare (7) below — the
+        # record's entry_fflags composite is expanded into fflags/frm/fcsr
+        # record-attributed CL entries by _cl_csr_map.  The old
+        # "fflags-composite-frm-bits" tripwire is RETIRED: the composite's
+        # frm[7:5] bits ARE the D9 contract (now reconciled as the 0x002
+        # view).
 
         # (7) CSR writes — D9 + M1/M2/M3/M4
         cl_csrs = self._cl_csr_map(rec, diffs)
@@ -1178,27 +1261,65 @@ class CosimDriver:
                 continue
             if w.num in self.EXCLUDE:  # M1
                 continue
-            if w.num == CSR_FFLAGS:  # handled above by M3
-                continue
             sp_csrs[w.num] = w.val
         for num in sorted(set(cl_csrs) | set(sp_csrs)):
             cv = cl_csrs.get(num)
             sv = sp_csrs.get(num)
             self.res.csr_entries_compared += 1
+            # M3 (P12) + P19 R-A: source "entry_fflags" / "alias_view" = a
+            # VIEW derived from the record's composite write — the three fcsr
+            # views, or the fold-idiom sie/sip/sstatus views.
+            derived_view = cv is not None and cv[1] in DERIVED_VIEW_SOURCES
             if cv is not None and sv is not None:
-                if cv[0] != sv:  # both wrote: compare the written values
+                sval = view_value(num, sv) if derived_view else sv
+                if cv[0] != sval:  # both wrote: compare the written values
                     diffs.append(
                         FieldDiff(
                             f"csr{num:03x}",
                             f"0x{cv[0]:x}",
-                            f"0x{sv:x}",
+                            f"0x{sval:x}",
                             f"CL source={cv[1]}",
+                        )
+                    )
+                continue
+            if derived_view:
+                # M3 three-view reconciliation (P12), generalized by P19 R-A
+                # to the alias views: this entry was derived from the
+                # record's composite, so it is a CL-side view-write.
+                if num == CSR_FCSR:
+                    # 0x003 is if-logged: compared only in the two-sided
+                    # case above (0x001/0x002 already pin the composite).
+                    continue
+                # Untouched view on a view-write: settle via M3's
+                # resulting-state rule — the CL's derived view value must
+                # equal Spike's *resulting* committed view (an inert
+                # same-value write by the renamable fflags class is not an
+                # architectural difference, a different value is).  Both
+                # sides are POST-write here (the record's derived value vs
+                # Spike's committed read), so the CL's own pending write
+                # being one clock edge from _state_csr never enters.
+                cur = self._spike_csr(num)
+                if cur is not None and cv[0] != view_value(num, cur):
+                    diffs.append(
+                        FieldDiff(
+                            f"csr{num:03x}(resulting-state)",
+                            f"0x{cv[0]:x}",
+                            f"0x{view_value(num, cur):x}",
+                            "M3: Spike logged no write of this view here, "
+                            "so the CL's composite-derived view is "
+                            "checked against the committed CSR",
                         )
                     )
                 continue
             # Exactly one side wrote.  M11: that is only an architectural
             # difference if the two machines' committed CSRs end up different,
-            # so settle it on state — both numbers go into the report.
+            # so settle it on state — both numbers go into the report.  The
+            # CL state comes from read_committed_csrs: ADR-0050 mapped read
+            # for the FP views 0x001/0x002/0x003 and the fold-idiom alias
+            # views 0x100/0x104/0x144 (P19 R-B — their storage keys are
+            # never created, so only the architectural folded read
+            # csr_file.read(tid,num) is meaningful), raw _state_csr storage
+            # otherwise (P12: never the raw dict for the views).
             c_state, s_state, c_has = self._committed_csrs(num)
             if s_state is None and not c_has:
                 # M11b: the CSR is not addressable in EITHER machine (Spike
@@ -1250,23 +1371,63 @@ class CosimDriver:
 
         CL side: ``cosim_cl_readout.read_committed_csrs`` = the CSRFile's
         ``_state_csr[tid]``, which the model itself reads with
-        ``.get(csr_num, 0)`` (csr_file_cl.py:359).  A trap record's own
-        trap-write is still one clock edge away from that dict at this point,
-        which is exactly what makes an absent CL write visible as a state
-        difference rather than being papered over.
+        ``.get(csr_num, 0)`` (csr_file_cl.py:359) — EXCEPT the FP views
+        0x001/0x002/0x003 (P12) AND the fold-idiom alias views
+        0x100/0x104/0x144 (P19 R-B): those route through the ADR-0050 mapped
+        read (``csr_file.read(tid, num)``) and NEVER the raw dict, whose key
+        0x002 is the legacy ``MISCREG_STATUS`` reset seed, not frm, and whose
+        0x100/0x104/0x144 keys are never created at all (writes fold into
+        mstatus/mie/mip — an absent-key raw read would always tiebreak on a
+        bogus 0).  The tiebreak compares that folded-read VALUE against
+        Spike's committed state: a wrong fold value still mismatches.  A trap
+        record's own trap-write is still one clock edge away from that state
+        at this point, which is exactly what makes an absent CL write
+        visible as a state difference rather than being papered over.
         """
         try:
             d = self.mods["read_committed_csrs"](self.tb)
         except Exception:
             d = {}
+        if num in VIEW_MASKS and num not in FP_VIEW_MASKS:
+            # P19 R-B: the fold-idiom views (sstatus/sie/sip) have no storage
+            # key — the architectural folded read is the only meaningful CL
+            # committed state (the exact P12 mapped-read sentence, extended
+            # from the FP views).
+            try:
+                rd = self.tb.core.iew.csr_file.read.method
+                c_val = int(rd(0, num)) & U64
+                return (c_val, self._spike_csr(num), True)
+            except Exception:
+                pass  # fall through to the raw-dict read below
         c_has = num in d
         c_val = int(d.get(num, 0)) & U64
         return (c_val, self._spike_csr(num), c_has)
 
+    def _committed_mideleg(self) -> int:
+        """Committed mideleg (0x303) — the P21 gate for the derived sie/sip
+        views (``v & 0x222 & mideleg_committed``).
+
+        Raw storage read (mideleg has a real 0x303 key); absent key -> 0,
+        the reset value, matching the model's folded-read gate.
+        """
+        try:
+            d = self.mods["read_committed_csrs"](self.tb)
+            return int(d.get(CSR_MIDELEG, 0)) & U64
+        except Exception:
+            return 0
+
     def _cl_csr_map(
         self, rec, diffs: list[FieldDiff]
     ) -> dict[int, tuple[int, str]]:
-        """CL csr_writes -> {num: (value, source)} after M1/M2/M3/M4."""
+        """CL csr_writes -> {num: (value, source)} after M1/M2/M3/M4.
+
+        M3 (P12) is a THREE-VIEW EXPANSION: the entry_fflags composite is
+        not dropped — it is reconciled into fflags/frm/fcsr entries keyed by
+        the three FP view numbers, all attributed to the record (source
+        "entry_fflags").  P19 R-A additionally derives the fold-idiom
+        alias-view entries (source "alias_view") from every emitted
+        mie/mip/mstatus composite write record.
+        """
         out: dict[int, tuple[int, str]] = {}
         ro_csr = is_read_only_csr(rec.encoding, rec.insn_len)  # M4
         for w in rec.csr_writes:
@@ -1275,7 +1436,17 @@ class CosimDriver:
                 continue
             if num == self.PRIV_KEY:  # M2 — compared via the priv field
                 continue
-            if num == CSR_FCSR and src == "entry_fflags":  # M3
+            if num == CSR_FCSR and src == "entry_fflags":  # M3 (P12)
+                # Full three-view reconciliation: expand the record's 8-bit
+                # fcsr composite into the three architectural views
+                # (RISC-V unpriv §11.5) and feed them to the CSR write-set
+                # compare as record-attributed CL entries —
+                # fflags=c&0x1F <-> 0x001, frm=(c>>5)&7 <-> 0x002,
+                # fcsr=c <-> 0x003 (if-logged).
+                c = val & 0xFF
+                out[CSR_FFLAGS] = (c & 0x1F, "entry_fflags")
+                out[CSR_FRM] = ((c >> 5) & 0x7, "entry_fflags")
+                out[CSR_FCSR] = (c, "entry_fflags")
                 continue
             if ro_csr is not None and num == ro_csr and src == "wb_write":
                 cur = self._spike_csr(num)  # M4: still value-checked
@@ -1291,25 +1462,53 @@ class CosimDriver:
                     )
                 continue
             out[num] = (val & U64, src)
+            view = ALIAS_VIEW_OF.get(num)
+            if view is not None:
+                # P19 R-A: the composite write record also derives the
+                # record-attributed fold-idiom VIEW entry (sie/sip = v&0x222,
+                # sstatus = the CL read view of v), so Spike's per-view logs
+                # become two-sided value compares and the derived-only case
+                # settles on Spike's committed view (M3 resulting-state).
+                # P21: the sie/sip derived view is the mideleg-GATED view
+                # (v & 0x222 & mideleg_committed) — the same gated view as
+                # the model's folded read (csr_file_cl._read_method
+                # 0x144/0x104 branches; Spike generic_int_accessor_t::
+                # ip_read/ie_read = mip/mie & mideleg & read_mask).
+                vval = view_value(view, val)
+                if view in (CSR_SIP, CSR_SIE):
+                    vval &= self._committed_mideleg()
+                out[view] = (vval, "alias_view")
         return out
 
     # -- (8) store write sets, D3/D16/D17 + finding 1 ------------------
     def norm(self, a: int) -> int:
         return int(a) & U64
 
+    def _in_exit_cell(self, pa: int) -> bool:
+        """M8 (P18): the tohost magic cell is the 8 bytes at ``exit_pa``.
+
+        riscv_test.h ``write_tohost`` writes that cell as a TWO-store pair
+        (``sw TESTNUM, tohost`` + ``sw zero, tohost+4``), so the
+        exit-mapping exclusion is keyed to the whole cell, not to the one
+        store that starts at exactly ``exit_pa``.
+        """
+        return self.exit_pa <= pa < self.exit_pa + 8
+
     def _spike_mem_writes(self, rec_idx: int, r, absorbed: bool) -> None:
         """Flatten Spike's store fragments into byte lanes (M7)."""
         for mw in r.mem_writes:
             pa0 = self.norm_pa(mw.pa)  # M6
             self.res.spike_store_frags += 1
-            # M8: the TB suppresses a writeback whose PA is *exactly* the exit
-            # address, so exclude Spike's whole fragment that starts there —
-            # not merely the one lane at that address (a 4-byte tohost store is
-            # 4 lanes).
-            exit_frag = pa0 == self.exit_pa
+            # M8 (P18): any lane inside the tohost magic CELL — from a
+            # fragment OVERLAPPING the cell, not only one starting at
+            # exit_pa — is excluded from the ordered lane compare and kept
+            # as the assembled cell (verified at termination).  Lanes of the
+            # same fragment outside the cell are still compared (stores
+            # outside the cell stay fully compared, D16).
             for i in range(int(mw.size)):
+                lpa = (pa0 + i) & 0xFFFFFFFF
                 lane = Lane(
-                    pa=(pa0 + i) & 0xFFFFFFFF,
+                    pa=lpa,
                     byte=(int(mw.data) >> (8 * i)) & 0xFF,
                     origin=(
                         ("absorbed" if absorbed else "spike"),
@@ -1319,7 +1518,9 @@ class CosimDriver:
                     idx=rec_idx,
                 )
                 (
-                    self.spike_exit_lanes if exit_frag else self.spike_lanes
+                    self.spike_exit_lanes
+                    if self._in_exit_cell(lpa)
+                    else self.spike_lanes
                 ).append(lane)
 
     def _drain_cl_stores(self) -> None:
@@ -1332,9 +1533,19 @@ class CosimDriver:
             if e.kind == "cbo_hint":  # M10
                 continue
             for i in range(int(e.size)):
+                lpa = (e.pa_norm + i) & 0xFFFFFFFF
+                if self._in_exit_cell(lpa):
+                    # M8 (P18): symmetric lane normalization — a CL store
+                    # lane inside the tohost magic cell is excluded from the
+                    # lane compare just as its Spike counterpart is, even
+                    # when the trailing ``sw zero, tohost+4`` writeback lands
+                    # before termination instead of being truncated by it.
+                    # Cell bytes are verified at termination (the magic word
+                    # only), never here.
+                    continue
                 self.cl_lanes.append(
                     Lane(
-                        pa=(e.pa_norm + i) & 0xFFFFFFFF,
+                        pa=lpa,
                         byte=(int(e.data) >> (8 * i)) & 0xFF,
                         origin=("cl", e),
                         idx=e.seq,
@@ -1485,6 +1696,34 @@ class CosimDriver:
     # -- (9) termination ----------------------------------------------
     def finish(self) -> None:
         cfg = self.cfg
+        # C4 (cluster ruling 2026-11-20): end-of-run ownership check — every
+        # CSR-spy event must have been delivered to the record whose seqnum
+        # matches its fire-time owner tag.  Undelivered = HARD failure (no
+        # silent loss of a trap dict / wb write / fp_dirty attribution).
+        undelivered = self.ro.undelivered_csr_events()
+        if undelivered:
+            desc = "; ".join(
+                f"seq={e.seq} src={e.source} tid={e.tid} "
+                f"tag={e.owner_seqnum} cyc={e.cycle}"
+                for e in undelivered[:8]
+            )
+            if len(undelivered) > 8:
+                desc += f" (+{len(undelivered) - 8} more)"
+            raise self._fail(
+                [
+                    FieldDiff(
+                        "csr-event-undelivered",
+                        desc,
+                        "every CSR-spy event delivered to "
+                        "rec.seqnum == owner tag",
+                        "C4: ownership-tagged CSR events never reached their "
+                        "owner's record — attribution lost (hard failure)",
+                    )
+                ],
+                None,
+                None,
+                self.cur_cycle,
+            )
         # Final store-stream tail check: the TB processes the magic store in
         # program order, so every older store's writeback has landed by now.
         self.match_stores(strict=False)
@@ -1567,18 +1806,42 @@ class CosimDriver:
                     )
                 )
             elif self.spike_exit_lanes and self.cl_exit_events:
-                sp_val = 0
+                # M8 (P18): assemble Spike's magic cell — the 8 bytes at
+                # [exit_pa, exit_pa+8), last write per byte — and compare
+                # ONLY the bytes the CL exit event covers (its pa..pa+size).
+                # Cell bytes outside the exit event's range (the ``sw zero``
+                # half of write_tohost's two-store pair) are NOT asserted.
+                cell: dict[int, int] = {}
                 for l in sorted(self.spike_exit_lanes, key=lambda x: x.pa):
-                    sp_val |= l.byte << (8 * (l.pa - self.exit_pa))
+                    cell[l.pa - self.exit_pa] = l.byte
                 ce = self.cl_exit_events[-1]
-                if (sp_val & U64) != (int(ce.data) & U64):
+                bad = []
+                for i in range(int(ce.size)):
+                    off = int(ce.pa_norm) + i - self.exit_pa
+                    cl_b = (int(ce.data) >> (8 * i)) & 0xFF
+                    sp_b = cell.get(off)
+                    if sp_b != cl_b:
+                        bad.append(
+                            f"byte+{off:x} CL=0x{cl_b:02x} Spike="
+                            + (
+                                "missing"
+                                if sp_b is None
+                                else f"0x{sp_b:02x}"
+                            )
+                        )
+                if bad:
+                    sp_val = 0
+                    for off, b in cell.items():
+                        sp_val |= b << (8 * off)
                     diffs.append(
                         FieldDiff(
                             "termination: tohost data",
                             f"CL stored 0x{int(ce.data):x} "
                             f"({ce.size}B) at 0x{ce.pa_norm:x}",
-                            f"Spike stored 0x{sp_val:x}",
-                            "same suppressed exit store, both sides",
+                            f"Spike cell 0x{sp_val:x} ({len(cell)}B): "
+                            + "; ".join(bad),
+                            "same suppressed exit store, both sides; only "
+                            "the exit event's covered bytes are compared (M8)",
                         )
                     )
             # exit-code mapping: CL carries the raw tohost word, Spike the
@@ -1842,8 +2105,9 @@ class CosimDriver:
                 f"--- commits compared   : {r.commits_compared}",
                 f"--- CL cycles          : {r.cl_cycles} (halted={r.cl_halted})",
                 f"--- multi-retire ticks : {r.multi_retire_spy_ticks} ticks "
-                "retired >1 insn while CSR-spy events sat in a per-record "
-                "window (diagnostic, no failure)",
+                "retired >1 insn while CSR-spy events awaited their owner "
+                "(C4: per-record owner-tag attribution is invariant-checked, "
+                "violation = hard failure)",
                 f"--- Spike steps        : {r.spike_steps} retired-record steps; "
                 f"{r.spike_serialize_absorbed} serialize/WFI absorbs internal to "
                 "step_one() (D12)",

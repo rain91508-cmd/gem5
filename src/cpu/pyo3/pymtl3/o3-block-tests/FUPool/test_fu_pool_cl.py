@@ -16,7 +16,10 @@ sys.path.insert(0, os.path.dirname(__file__))
 from conftest import (
     make_add_instruction,
     make_add_operands,
+    make_csr_instruction,
+    make_fcvt_h_w_instruction,
     make_float_add_instruction,
+    make_fmv_x_h_instruction,
     make_fupool,
 )
 
@@ -471,3 +474,391 @@ class TestPerClusterState:
         dut = make_fupool()
         for fu in range(dut.cfg_num_fus_int):
             assert len(dut.state_pipeline_int[fu]) == dut.cfg_max_op_latency
+
+
+# ---------------------------------------------------------------------------
+# F1 (grill Q2, 2026-11-18) — tval class table: fault producers stamp the
+# architectural tval into bundle.fault_info.fault_addr at detection.
+# ---------------------------------------------------------------------------
+
+
+class TestFaultTvalStampingF1:
+    """Group 10: execute-time fault tval stamping (F1, grill Q2)."""
+
+    def _run_unknown(self, mach_inst):
+        """Drive the decoder-unknown sentinel through fu_operand and return
+        the completed bundle's fault fields."""
+        from types import SimpleNamespace
+
+        from o3.interfaces.fu_operand_ifc import FUOperandReq
+        from o3.params import O3Params as P
+
+        dut = make_fupool()
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
+        fu_idx = resp.fu_idx
+        inst = SimpleNamespace(mnemonic="unknown", machInst=mach_inst)
+        req = FUOperandReq(
+            valid=True,
+            inst=inst,
+            operands_data=[0, 0, 0, 0],
+            op_class=P.OpClass_IntAlu,
+            seqnum=7,
+            dest_count=0,
+            fu_idx=fu_idx,
+            squashed=False,
+        )
+        dut.fu_operand_int(req)
+        return dut.pending_compute_int[fu_idx]
+
+    def test_illegal_fault_info_carries_encoding(self):
+        """illegal (2) -> zero-extended insn encoding (Spike insn.bits())."""
+        b = self._run_unknown(0x74445073)
+        assert b.fault_detect is True
+        assert b.fault_type == 2
+        assert b.fault_info.fault_addr == 0x74445073
+
+    def test_illegal_tval_rvc_masked_to_16_bits(self):
+        """16-bit pattern for RVC — the same normalization the cosim readout
+        applies to .encoding (mask_encoding)."""
+        b = self._run_unknown(0xAAAA8082)  # low 2 bits != 0b11 -> 2 bytes
+        assert b.fault_detect is True
+        assert b.fault_type == 2
+        assert b.fault_info.fault_addr == 0x8082
+
+    def test_ebreak_tval_is_fault_pc(self):
+        """breakpoint (3) from EBREAK -> fault PC (Spike trap_breakpoint
+        tval = pc)."""
+        from riscv.decoder import Decoder
+
+        from o3.interfaces.fu_operand_ifc import FUOperandReq
+        from o3.params import O3Params as P
+
+        dut = make_fupool()
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
+        fu_idx = resp.fu_idx
+        inst = Decoder().decode_inst(0x00100073, 1)  # ebreak
+        inst.pc = 0x80000100
+        req = FUOperandReq(
+            valid=True,
+            inst=inst,
+            operands_data=[0, 0, 0, 0],
+            op_class=P.OpClass_IntAlu,
+            seqnum=8,
+            dest_count=0,
+            fu_idx=fu_idx,
+            squashed=False,
+        )
+        dut.fu_operand_int(req)
+        b = dut.pending_compute_int[fu_idx]
+        assert b.fault_detect is True
+        assert b.fault_type == 3
+        assert b.fault_info.fault_addr == 0x80000100
+
+
+# ---------------------------------------------------------------------------
+# F4 C-9 (grill Q1=B, 2026-11-18) — misaligned AMO/SC/LR raise at EA-compute
+# (pyisa ADR 0002) and never reach the memory system.  Cause per the cosim
+# gold Spike --isa=rv64gc_zicclsm (probe-verified against the vendored fork
+# mmu.cc): misaligned LR -> load access fault (5); misaligned SC/AMO ->
+# store/AMO access fault (7).  tval = the bad EA (F1 class table 5/7 -> EA).
+# Scalar misaligned ld/st keep executing (ADR 0005/0043 profile) — NOT
+# covered here.
+# ---------------------------------------------------------------------------
+
+# lr.w a1,(a0) / sc.w a1,x0,(a0) / amoadd.w a1,x0,(a0) — real encodings
+# (fork encoding.h MATCH_LR_W=0x1000202f, MATCH_SC_W=0x1800202f,
+#  MATCH_AMOADD_W=0x0000202f; rd=a1, rs1=a0, rs2=x0).
+_LR_W = 0x100525AF
+_SC_W = 0x180525AF
+_AMOADD_W = 0x000525AF
+
+
+class TestMisalignedAtomicsC9:
+    """Group 11: misaligned AMO/SC/LR C-9 raise (F4, grill Q1=B)."""
+
+    def _run_atomic(self, mach_inst, ea, uop_type):
+        """Drive one atomic through fu_operand and return the bundle."""
+        from riscv.decoder import Decoder
+
+        from o3.interfaces.fu_operand_ifc import FUOperandReq
+        from o3.params import O3Params as P
+
+        dut = make_fupool()
+        resp = dut.getUnit_mem(P.OpClass_MemRead)
+        fu_idx = resp.fu_idx
+        inst = Decoder().decode_inst(mach_inst, 1)
+        inst.pc = 0x80000400
+        req = FUOperandReq(
+            valid=True,
+            inst=inst,
+            operands_data=[ea, 0, 0, 0],
+            op_class=P.OpClass_MemRead,
+            seqnum=9,
+            dest_count=1,
+            fu_idx=fu_idx,
+            squashed=False,
+            uop_type=uop_type,
+            lq_idx=0,
+            sq_idx=0,
+        )
+        dut.fu_operand_mem(req)
+        return dut, dut.pending_compute_mem[fu_idx]
+
+    def test_misaligned_lr_raises_load_access_fault(self):
+        """misaligned LR -> fault_type 5, fault_addr = bad EA."""
+        from o3.interfaces.iq_issue_ifc import MemUopType
+
+        _, b = self._run_atomic(_LR_W, 0x80000201, MemUopType.LDA)
+        assert b.fault_detect is True
+        assert b.fault_type == 5
+        assert b.fault_info.fault_addr == 0x80000201
+
+    def test_misaligned_sc_raises_store_access_fault(self):
+        """misaligned SC -> fault_type 7, fault_addr = bad EA."""
+        from o3.interfaces.iq_issue_ifc import MemUopType
+
+        _, b = self._run_atomic(_SC_W, 0x80000202, MemUopType.SC)
+        assert b.fault_detect is True
+        assert b.fault_type == 7
+        assert b.fault_info.fault_addr == 0x80000202
+
+    def test_misaligned_amo_raises_store_access_fault(self):
+        """misaligned AMO -> fault_type 7, fault_addr = bad EA."""
+        from o3.interfaces.iq_issue_ifc import MemUopType
+
+        _, b = self._run_atomic(_AMOADD_W, 0x80000203, MemUopType.AMO)
+        assert b.fault_detect is True
+        assert b.fault_type == 7
+        assert b.fault_info.fault_addr == 0x80000203
+
+    def test_aligned_atomics_do_not_raise(self):
+        """Aligned LR/SC/AMO complete benignly (C-9 is misalign-only)."""
+        from o3.interfaces.iq_issue_ifc import MemUopType
+
+        for mach, uop in (
+            (_LR_W, MemUopType.LDA),
+            (_SC_W, MemUopType.SC),
+            (_AMOADD_W, MemUopType.AMO),
+        ):
+            _, b = self._run_atomic(mach, 0x80000200, uop)
+            assert b.fault_detect is False, f"aligned uop {uop} raised"
+
+    def test_faulted_atomics_never_reach_lsq(self):
+        """C-9: the faulted bundle follows the LDA/STA faulted rows —
+        fault routing only (fu_complete), NO fu_complete_lsq_* firing."""
+        from o3.interfaces.iq_issue_ifc import MemUopType
+
+        for mach, uop in (
+            (_LR_W, MemUopType.LDA),
+            (_SC_W, MemUopType.SC),
+            (_AMOADD_W, MemUopType.AMO),
+        ):
+            dut, b = self._run_atomic(mach, 0x80000201, uop)
+            assert b.fault_detect is True
+
+            fired = {"wb": 0, "lsq_load": 0, "lsq_store": 0}
+            _wb = dut.fu_complete.method
+            _ll = dut.fu_complete_lsq_load.method
+            _ls = dut.fu_complete_lsq_store.method
+
+            def _swb(bundle, _o=_wb):
+                fired["wb"] += 1
+                _o(bundle)
+
+            def _sll(*a, _o=_ll):
+                fired["lsq_load"] += 1
+                _o(*a)
+
+            def _sls(*a, _o=_ls):
+                fired["lsq_store"] += 1
+                _o(*a)
+
+            dut.fu_complete.method = _swb
+            dut.fu_complete_lsq_load.method = _sll
+            dut.fu_complete_lsq_store.method = _sls
+
+            fu_idx = 0
+            dut.sim_tick()  # pending -> complete -> up_fire_completions
+
+            assert fired["wb"] == 1, f"{uop}: fault routing must fire WB"
+            assert fired["lsq_load"] == 0, f"{uop}: faulted uop hit the LQ"
+            assert fired["lsq_store"] == 0, f"{uop}: faulted uop hit the SQ"
+
+
+# ---------------------------------------------------------------------------
+# F3 (plan-set 2026-11-18 P4, grill Q4) — fcsr/fflags/frm accesses with
+# FS=Off raise illegal-instruction (Spike verify_permissions parity)
+# ---------------------------------------------------------------------------
+
+
+class TestFpCsrAccessFsOff:
+    """F3 scope extension: fcsr/fflags/frm CSR accesses (0x001/0x002/0x003)
+    with mstatus.FS == OFF raise illegal-instruction (reads AND writes);
+    with FS != OFF they execute cleanly; non-FP CSRs are not FS-gated."""
+
+    @staticmethod
+    def _run_csr_access(csr_num, fs):
+        from o3.interfaces.fu_operand_ifc import FUOperandReq
+        from o3.params import O3Params as P
+
+        dut = make_fupool()
+        resp = dut.getUnit_branch(P.OpClass_IprAccess)
+        fu_idx = resp.fu_idx
+        inst = make_csr_instruction(csr_num)
+        assert inst.category == "CSR"
+        # ReadOperandBaseCL stamps inst.mstatus_fs at Execute time for CSR
+        # ops (read_operand_base_cl.py CSR block) — mirror it here.
+        inst.mstatus_fs = fs
+        req = FUOperandReq(
+            valid=True,
+            inst=inst,
+            operands_data=[1, 0, 0, 0],
+            op_class=P.OpClass_IprAccess,
+            seqnum=1,
+            dest_count=1,
+            fu_idx=fu_idx,
+            squashed=False,
+        )
+        dut.fu_operand_branch(req)
+        return dut.pending_compute_branch[fu_idx]
+
+    def test_fcsr_family_access_with_fs_off_is_illegal(self):
+        from pyisa.riscv.fp import FPUStatus
+        from pyisa.riscv.riscv_isa import RiscvISA
+
+        for csr_num in (0x001, 0x002, 0x003):  # fflags / frm / fcsr
+            bundle = self._run_csr_access(csr_num, FPUStatus.OFF)
+            assert bundle.fault_detect is True, f"CSR 0x{csr_num:03x}"
+            assert (
+                bundle.fault_type == RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+            ), f"CSR 0x{csr_num:03x}"
+
+    def test_fcsr_family_access_with_fs_initial_is_clean(self):
+        from pyisa.riscv.fp import FPUStatus
+
+        for csr_num in (0x001, 0x002, 0x003):
+            bundle = self._run_csr_access(csr_num, FPUStatus.INITIAL)
+            assert bundle.fault_detect is False, f"CSR 0x{csr_num:03x}"
+            assert bundle.fault_type == 0, f"CSR 0x{csr_num:03x}"
+
+    def test_non_fp_csr_access_with_fs_off_is_clean(self):
+        from pyisa.riscv.fp import FPUStatus
+
+        bundle = self._run_csr_access(0x305, FPUStatus.OFF)  # mtvec
+        assert bundle.fault_detect is False
+        assert bundle.fault_type == 0
+
+
+# ---------------------------------------------------------------------------
+# Plan-set P10 (Zfh) — 16-bit half NaN-boxing at the FUPool boundaries
+# ---------------------------------------------------------------------------
+
+
+class TestZfhHBox16:
+    """Plan-set P10 (D8 width-generalized): 16-bit half NaN-boxing.
+
+    Write side: every architectural write of a 16-bit half into a 64-bit FP
+    physical register is NaN-boxed (|= 0xFFFFFFFFFFFF0000) before result_data.
+    Read side (ADR 0038 D8 mirror): a 16-bit FP-register read whose upper 48
+    bits are not all 1s yields the canonical h-NaN 0x7E00 (Spike
+    defaultNaNF16UI).
+    """
+
+    def test_fcvt_h_w_result_nan_boxed_16bit(self):
+        """fcvt.h.w float-dest result is NaN-boxed with the 48-bit mask.
+
+        Spike gold (rv64uzfh-v-fcvt @4512): fcvt.h.w f10,a0 writes
+        0xffffffffffff4000, not the raw 0x4000.
+        """
+        from o3.interfaces.fu_complete_ifc import WBInfo
+        from o3.interfaces.fu_operand_ifc import FUOperandReq
+        from o3.params import O3Params as P
+        from pyisa.riscv.fp import FPUStatus
+
+        dut = make_fupool()
+        resp = dut.getUnit_float(P.OpClass_FloatCvt)
+        fu_idx = resp.fu_idx
+
+        inst = make_fcvt_h_w_instruction(rd=10, rs1=10)
+        assert inst.category == "FPU_INT_TO_FLOAT"
+        # ReadOperandBaseCL stamps inst.mstatus_fs at Execute time (see
+        # test_end_to_end_fadds_through_fupool): without the stamp the FS=off
+        # illegal-instruction trap fires and no result is packaged.
+        inst.mstatus_fs = FPUStatus.DIRTY
+
+        req = FUOperandReq(
+            valid=True,
+            inst=inst,
+            operands_data=[2, 0, 0, 0],
+            op_class=P.OpClass_FloatCvt,
+            seqnum=1,
+            dest_count=1,
+            fu_idx=fu_idx,
+            squashed=False,
+            wbinfo=WBInfo(dest_phys_reg=[P.FlatIndexBase_Float + 8, 0]),
+        )
+        dut.fu_operand_float(req)
+
+        assert dut.pending_compute_float[fu_idx].valid is True
+        assert (
+            dut.pending_compute_float[fu_idx].fault_detect is False
+        ), "fcvt.h.w should compute cleanly"
+        # fcvt.h.w of 2 -> half 2.0 = 0x4000, boxed |= 0xFFFFFFFFFFFF0000
+        assert (
+            dut.pending_compute_float[fu_idx].result_data[0].data
+            == 0xFFFFFFFFFFFF4000
+        )
+
+    def test_fmv_x_h_read_unbox_bad_box_is_canonical_hnan(self):
+        """ADR 0038 D8 mirror (16-bit): fmv.x.h of a badly-boxed reg yields
+        the canonical h-NaN 0x7E00, not the raw low 16 bits."""
+        from o3.interfaces.fu_complete_ifc import WBInfo
+        from o3.interfaces.fu_operand_ifc import FUOperandReq
+        from o3.params import O3Params as P
+        from pyisa.riscv.fp import FPUStatus
+
+        dut = make_fupool()
+        resp = dut.getUnit_float(P.OpClass_FloatCvt)
+        fu_idx = resp.fu_idx
+
+        inst = make_fmv_x_h_instruction(rd=10, rs1=10)
+        assert inst.category == "FPU_FLOAT_TO_INT"
+        inst.mstatus_fs = FPUStatus.DIRTY
+
+        req = FUOperandReq(
+            valid=True,
+            inst=inst,
+            # raw 0x4000 in the 64-bit reg: NOT a legal 0xffffffffffff box
+            operands_data=[0x0000000000004000, 0, 0, 0],
+            op_class=P.OpClass_FloatCvt,
+            seqnum=1,
+            dest_count=1,
+            fu_idx=fu_idx,
+            squashed=False,
+            # INT dest: the write-side box never applies to x-reg results
+            wbinfo=WBInfo(dest_phys_reg=[8, 0]),
+        )
+        dut.fu_operand_float(req)
+
+        assert dut.pending_compute_float[fu_idx].valid is True
+        assert dut.pending_compute_float[fu_idx].fault_detect is False
+        # read unbox -> canonical h-NaN 0x7E00 (sign-extends to itself)
+        assert dut.pending_compute_float[fu_idx].result_data[0].data == 0x7E00
+
+    def test_nan_box_fp_operand_width_rules(self):
+        """D8 width-parameterized read mirror: 16/32-bit bad box collapses to
+        the canonical NaN (0x7E00 / 0x7FC00000); well-boxed values pass their
+        low bits; 64-bit values pass through untouched."""
+        from o3.fu_pool_cl import _nan_box_fp_operand
+
+        # 16-bit (Zfh): the upper 48 bits must be all 1s
+        assert _nan_box_fp_operand(0x0000000000004000, 16) == 0x7E00
+        assert _nan_box_fp_operand(0xFFFFFFFFFFFF4000, 16) == 0x4000
+        assert _nan_box_fp_operand(0xFFFFFFFFFFFFBC66, 16) == 0xBC66
+        # 32-bit D8 rule unchanged
+        assert _nan_box_fp_operand(0x0000000040800000, 32) == 0x7FC00000
+        assert _nan_box_fp_operand(0xFFFFFFFF40800000, 32) == 0x40800000
+        # 64-bit passes through
+        assert (
+            _nan_box_fp_operand(0x123456789ABCDEF0, 64) == 0x123456789ABCDEF0
+        )

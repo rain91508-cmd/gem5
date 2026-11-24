@@ -1359,15 +1359,37 @@ class RenameCL(Component):
                             # mapped them).
                             _p8_A = bc.bc_rob_alloc_ptr[tid]
                             _p8_gen = bc.bc_rob_gen[tid] & 0x3
-                            _p8_B = bc.bc_rename_squash_rob_idx[tid]
+                            # P6 (2026-11-20 Q1): the restore CAM's boundary
+                            # key is the SAME wrap-proof (unoffset instr
+                            # slot, prev) pair the ROB walk consumes —
+                            # bc_rename_squash_rob_idx (the raw
+                            # pre-decremented P8 key) is deleted: its −1
+                            # empty-ROB sentinel aliased the slot-0 wrap
+                            # (trigger at slot 0 + include_squash_inst),
+                            # and the #80 −1→0 clamp then aliased the
+                            # boundary onto the killed trigger's own slot
+                            # (ma_data DOUBLE-ALLOC).
+                            _p8_instr = bc.bc_rename_squash_instr_rob_idx[tid]
+                            _p8_prev = bool(
+                                bc.bc_rename_squash_boundary_prev[tid]
+                            )
+                            # The DISTINCT empty-ROB/boot request case: no
+                            # live anchor (instr < 0) — "squash everything",
+                            # whose only valid restore is the boot snapshot.
+                            _p8_boot_squash = _p8_instr < 0
                             ckpt_req = s._pre_ckpt_restore_req
                             ckpt_req.rmap_ckpt_restore_valid = True
                             # The id is a hint only; RenameMap selects.
                             ckpt_req.rmap_ckpt_restore_id = 0
                             ckpt_req.rmap_ckpt_restore_tid = tid
                             ckpt_req.rmap_ckpt_restore_seqnum = squash_sq
-                            # Restore CAM key (B) + ROB window state (A, gen).
-                            ckpt_req.rmap_ckpt_restore_rob_idx = _p8_B
+                            # Restore CAM key (instr slot + prev) + ROB
+                            # window state (A, gen).
+                            ckpt_req.rmap_ckpt_restore_rob_idx = _p8_instr
+                            ckpt_req.rmap_ckpt_restore_boundary_prev = _p8_prev
+                            ckpt_req.rmap_ckpt_restore_boot_squash = (
+                                _p8_boot_squash
+                            )
                             ckpt_req.rmap_ckpt_restore_alloc_ptr = _p8_A
                             ckpt_req.rmap_ckpt_restore_gen = _p8_gen
                             # ADR 0010 occupancy-aware age law: thread the
@@ -1407,7 +1429,9 @@ class RenameCL(Component):
                                 "cover NumCheckpoints x Interval; every "
                                 "restore re-arms coverage): "
                                 f"tid={tid} A={_p8_A} gen={_p8_gen} "
-                                f"B={_p8_B} sq={squash_sq} (diagnostic)"
+                                f"instr={_p8_instr} prev={int(_p8_prev)} "
+                                f"boot={int(_p8_boot_squash)} "
+                                f"sq={squash_sq} (diagnostic)"
                             )
                             found_slot = ckpt_resp.rmap_ckpt_restore_slot
                             # Diagnostic only: the selected slot's seqnum.
@@ -1441,7 +1465,8 @@ class RenameCL(Component):
                             if os.environ.get("BGE_DEBUG"):
                                 print(
                                     f"[P8_RESTORE] sq={squash_sq} "
-                                    f"A={_p8_A} gen={_p8_gen} B={_p8_B} "
+                                    f"A={_p8_A} gen={_p8_gen} "
+                                    f"instr={_p8_instr} prev={int(_p8_prev)} "
                                     f"slot={found_slot} "
                                     f"(single-source CAM, tag only)",
                                     flush=True,
@@ -1614,21 +1639,31 @@ class RenameCL(Component):
                     if walk is not None:
                         if not walk.rob_squash_walk_abort:
                             _process_squash_walk(walk, tid)
+                            # ADR 0005: Track Phase 2 and Phase 3 done flags
+                            # separately. Both must be True to exit Squashing.
+                            if walk.rob_replay_walk_done:
+                                s._next_replay_walk_done[tid] = True
+                            if walk.rob_free_walk_done:
+                                s._next_free_walk_done[tid] = True
                         else:
                             # Squash walk aborted: clear speculative rename-map
                             # write buffer (Spec Section 3.8)
                             s.call_rename_map_clear_bypass()
+                            # P5 latent fix (2026-11-19): an abort response
+                            # forces the walk-done latches False — closes the
+                            # stale-latch window where an old-walk response
+                            # lands the same cycle as a superseding squash and
+                            # its done flags would survive the Phase-2 reset
+                            # (Rename would exit Squashing while the NEW walk
+                            # has not produced a single beat).  The empty-ROB
+                            # abort (done=True rides the abort) self-heals on
+                            # the bridge's next continue request.
+                            s._next_replay_walk_done[tid] = False
+                            s._next_free_walk_done[tid] = False
                             # NOTE: freeingInProgress entries accumulated for
                             # this thread are cleared externally by Commit
                             # (Commit spec Section 3.10); Rename does not
                             # clear them.
-
-                        # ADR 0005: Track Phase 2 and Phase 3 done flags
-                        # separately. Both must be True to exit Squashing.
-                        if walk.rob_replay_walk_done:
-                            s._next_replay_walk_done[tid] = True
-                        if walk.rob_free_walk_done:
-                            s._next_free_walk_done[tid] = True
 
                         if (
                             s._next_replay_walk_done[tid]

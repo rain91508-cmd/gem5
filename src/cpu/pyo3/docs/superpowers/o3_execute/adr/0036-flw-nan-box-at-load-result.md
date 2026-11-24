@@ -21,6 +21,13 @@ read of a 64-bit reg whose high 32 ≠ `0xffffffff` → canonical qNaN) is
 recorded in [ADR 0038](0038-fp-csr-aliasing-and-prv-key.md) (D8) and mirrored
 at the FUPool operand boundary.
 
+**Amendment (2026-11-23, P10 Zfh h-boxing):** the rule is width-generalized —
+a 16-bit float load (`flh`, `size==2` with a FLOAT destination) writes the
+loaded low 16 bits and ORs the high 48 bits with `0xFFFFFFFFFFFF0000`
+(RISC-V unpriv FLEN=64 Zfh NaN-boxing; Spike gold `flh → 0xffffffffffff_xxxx`).
+Same boundary, same mechanism; read-side mirror width-generalized in ADR 0038
+D8. Ref: plan-set 2026-11-23-plan-set-ci-run-44614833754-zfh-hbox.md.
+
 ## Why
 
 - RISC-V unpriv spec (FLEN=64): 32-bit float values in 64-bit registers are

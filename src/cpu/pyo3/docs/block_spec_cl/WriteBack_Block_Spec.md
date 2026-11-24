@@ -231,7 +231,7 @@ Per ADR 0002, the CSR write is performed by WriteBack at Phase C (not at commit)
 
 > **CSR write gating (ADR 0002):** `inst.csr_write_valid` is a decode-scope flag on the Instruction object. For CSRRW/CSRRWI it is always true (unconditional write). For CSRRS/CSRRC/CSRRSI/CSRRCI it is false when `rs1=x0` (read-only access — no CSR write). WriteBack reads `inst.csr_write_valid` from the object and skips the CSR write (deasserts `wb_csr_write_valid`) when it is false. This matches the RISC-V spec: CSRRS/CSRRC with rs1=x0 do not write the CSR.
 >
-> **Squashed/faulting CSR ops (ADR 0002):** Squashed CSR completions (from FUPool's squashed bypass path, `fu_complete_squashed=1`) skip the CSR write — they are filtered by §3.3 (squashed filter). CSR ops that fault (operand-dependent fault, `fu_complete_fault_detect=1`) also skip the CSR write — they are filtered by §3.3 (fault filter). The CSR write is only performed for non-squashed, non-faulting CSR ops with `inst.csr_write_valid=true`.
+> **Squashed/faulting CSR ops (ADR 0002):** Squashed CSR completions (from FUPool's squashed bypass path, `fu_complete_squashed=1`) skip the CSR write — they are filtered by §3.3 (squashed filter). CSR ops that fault (operand-dependent fault, `fu_complete_fault_detect=1`) also skip the CSR write — they are filtered by §3.3 (fault filter). The CSR write is only performed for non-squashed, non-faulting CSR ops with `inst.csr_write_valid=true`. **F2 amendment 2026-11-18 (grill Q3):** this rule is now implemented for BOTH fault carriers (`inst.fault != NoFault OR fault_detect`); §3.2/§3.3 previously keyed the fault row only on `inst.fault`, which let FU-compute-faulting CSR writes (e.g. the trapping `csrwi mnstatus,8`) land — the surviving-writeback bug. Trap-at-commit no-commit: a faulting completion has zero architectural side effects.
 >
 > **CSR read path (not WriteBack's job):** CSR reads (the old value returned to the destination register) are handled by ReadOperand (per ADR 0002, ReadOperand has a CSR read port that reads the CSR file using `inst.csr_num`). WriteBack only writes the new CSR value — the old value flows through the Result's `dest_vals` as a normal destination register writeback (rf_write to the IntReg dest, §1.5).
 
@@ -450,6 +450,9 @@ writebackInsts():
         inst.pinned_writes_remaining = 0                         # all dests written this cycle (ADR 0006 D6)
 
         # 3. PhysRegFile write (per-class ports with crossbar router — ADR 0010)
+        #    F2 amendment 2026-11-18: rf_write/fflags_write fire only when
+        #    NOT faulting — predicate spans BOTH carriers:
+        #    _is_fault = (inst.fault != NoFault) OR inst.fault_detect.
         for d in 0..inst.dest_count-1:
             cls  = class_of(inst.dest_phys_reg[d])
             port = xbar_router.allocate(cls, slot)              # per-class write port
@@ -490,7 +493,9 @@ writebackInsts():
 
         # 7. CSR write (ADR 0002 — new_csr_val from Result + csr_num/csr_write_valid from
         #    Instruction object; skipped when inst.csr_write_valid is false, e.g. CSRRS/CSRRC
-        #    with rs1=x0. CSR read (old value → IntReg dest) already handled by step 3 rf_write.)
+        #    with rs1=x0, OR when the completion is faulting (F2 amendment 2026-11-18:
+        #    _is_fault = (inst.fault != NoFault) OR inst.fault_detect).
+        #    CSR read (old value → IntReg dest) already handled by step 3 rf_write.)
         # ADR 0028 (2026-07-13 fix): wb_csr_write_data comes from
         #    WBInfo.new_csr_val (the NEW CSR value = rs1, propagated by FUPool
         #    from ExtractedResult.new_csr_val after CSR compute), NOT from
@@ -533,7 +538,8 @@ For each instruction at the pending WB queue head, the writeback filter determin
 | `inst.isSquashed()` | Phase C squashed completion path (ADR 0002): assert `wb_wake_seqnum_valid` + `wb_wake_decr_wb_outstanding` (if multi-cycle) for `wbOutstanding` decrement AND dependents wakeup; SKIP `rf_write`/`sb_set`/`wb_rob_update`/IEWControl signaling/CSR write. ADVANCE pointer. | Covers BOTH `ic_squash`-driven squashes (§3.7) and FUPool-bypass-driven squashes (`fu_complete_squashed=1`, §3.1 — `squashed_from_fu` distinguishes source for diagnostics). Squashed instructions do NOT update Scoreboard, do NOT write PhysRegFile, do NOT update ROB, do NOT signal IEWControl (no fault/violation/mispredict propagation), do NOT write CSR. The `wb_wake_seqnum_valid` pulse is STILL sent so the IQ can (1) decrement `wbOutstanding` (avoiding leak that would break drain detection) AND (2) propagate wakeup to dependents — who may also be squashed/bypassed but still need the wake to decrement their own `wbOutstanding` (wakeup chain must complete to avoid deadlock). |
 | `!inst.isExecuted()` | Phase C partial: forward to ROB (`wb_rob_update_valid=1`, `wb_rob_update_set_completed=0`); suppress `rf_write`/`sb_set`/`wake`/`wb_csr_write`. ADVANCE queue pointer. | Not yet complete (strictly-ordered loads waiting for commit release; SC waiting for store writeback). The instruction is forwarded to the ROB uncompleted; commit will release it (strictly-ordered) or it will be re-executed via retry. The queue pointer advances so younger completions are NOT blocked. Matches gem5 `writebackInsts()` (`iew.cc:1387,1398,1405`) where the loop always advances, `ppToCommit->notify` is unconditional, and only `wakeDependents`/`setReg` are gated by `isExecuted()`. |
 | `inst.fault != NoFault` | Phase C partial: `set_completed` + `fault` only; ADVANCE pointer. | Faulting instructions don't produce valid results — `rf_write`/`sb_set`/`wake`/`wb_csr_write` suppressed, but `wb_rob_update_set_completed` and `wb_rob_update_fault` are still asserted so Commit sees the fault. (Note: operand-dependent faults from `compute()` flow via `fault_detect`/`fault_type` — see §3.2 step 6 — not via this `inst.fault` field, which is for LSQ-sourced faults.) |
-| (passes all filters) | Full Phase C: canonical ordering `wakeDependents → setReg → rf_write → wb_rob_update` + mispredict forwarding + fault_detect forwarding + CSR write (§3.2). ADVANCE pointer. | Normal writeback path. |
+| `inst.fault_detect` (FU-compute carrier) — **F2 amendment 2026-11-18** | Phase C **state-write suppression**: `rf_write`/`fflags_write` and `wb_csr_write` (incl. fcsr-family variants) do NOT fire. RETAIN unchanged: `wb_wake_seqnum`/wbOutstanding accounting, `wb_sb_set`, `wb_rob_update` (set_completed + shared fault slot), `wb_fault`/`wb_fault_detect` forwarding to Commit, mispredict forwarding. ADVANCE pointer. | **Trap-at-commit no-commit** (grill Q3, plan-set 2026-11-18): a faulting/trapping completion has ZERO architectural side effects. The fault predicate spans BOTH carriers (`inst.fault != NoFault OR fault_detect`). `wake`/`sb_set` are speculative bookkeeping reclaimed by trap squash (`setRegSquash`) and are intentionally retained. |
+| (passes all filters) | Full Phase C: canonical ordering `wakeDependents → setReg → rf_write → wb_rob_update` + mispredict forwarding + fault_detect forwarding + CSR write (§3.2). State-writing steps 3/7 are write-enabled with `not (inst.fault != NoFault OR inst.fault_detect)`. ADVANCE pointer. | Normal writeback path (non-faulting). |
 
 > Per IEW §3.6 note: "IEW does NOT clear destination registers in PhysRegFile or unset Scoreboard bits during squash — that is Rename's responsibility. Squashed instructions reaching writeback are filtered out and do not update the Scoreboard." This responsibility now belongs to WriteBack. Note however that squashed completions STILL call `wakeDependents` (via `wb_wake_seqnum`) per ADR 0002 — the wakeup chain must complete to avoid deadlock.
 >
