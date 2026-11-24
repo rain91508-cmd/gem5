@@ -58,6 +58,15 @@ memory-store writes.
   view-writes settle via the resulting-state rule. The one-sided state source
   for these views is the ADR-0050 mapped read — NEVER the raw `_state_csr` dict
   (its key 0x002 is a legacy `MISCREG_STATUS` seed).
+  **Alias-view extension (P19, 2026-11-24):** the same representation-invariance
+  generalizes to the S-mode view families — `sie`(0x104)→`mie`(0x304),
+  `sip`(0x144)→`mip`(0x344), `sstatus`(0x100)→`mstatus`(0x300): a composite write
+  record derives record-attributed view entries (sie/sip = `v & 0x222`; sstatus =
+  the CL read-view projection) so Spike's per-view logs are two-sided compares;
+  and for any view whose storage key the CL never creates (the fold idiom), the
+  M11 one-sided tiebreak uses the architectural folded read
+  (`csr_file.read(tid,num)`), never the raw dict. (Spike double-logs `sie` at
+  view+composite; the CL folds sie→mie by design — plan-set 2026-08-25 G-E.)
 - **D10 FP**: compare the **raw 64-bit** FP register value (no NaN-boxing
   canonicalization on either side) and `fflags` as a **separate** architectural
   write, not folded into the FP value. A boxing disagreement is a CL finding, not a
@@ -116,6 +125,19 @@ These are the crux — each is a place where "just compare" is wrong:
   during the run and diffed against Spike's store stream within a **bounded skew
   window** — chosen because the writeback record carries no PC/seqnum and arrives
   1+ cycles after retirement.
+- **M8 magic-cell amendment (P18, 2026-11-24):** the tohost exit is the **8-byte
+  magic cell at `exit_pa`** (`tohost`, `.size 8`), written by riscv-tests as a
+  TWO-store pair (`sw TESTNUM, tohost` + `sw zero, tohost+4`); the old
+  "the store at exactly `exit_pa`" singular rule was wrong on both axes. (1)
+  Symmetric lane normalization: any store lane with pa ∈ [exit_pa, exit_pa+8) is
+  excluded from the ordered lane compare on BOTH sides (Spike fragments
+  overlapping the cell; CL store events likewise), folding into the terminating
+  magic-cell write — a magic-cell store younger than the halting store is
+  structurally truncated on the CL side by termination and must not be compared.
+  (2) The termination check compares only the bytes the CL exit event covers
+  against the assembled Spike cell over that range (the `sw zero` tail half is
+  NOT asserted — do not bake the test-suite convention into the checker).
+  Stores outside the cell stay fully compared (D16 LOST-store check untouched).
 - **D21 Default-off** (`PYO3_COSIM`), so the CL regression is byte-identical to
   today; **D22 v1 is a debug lens**, green required only on a named `-p-` seed set.
 
@@ -176,6 +198,17 @@ These are the crux — each is a place where "just compare" is wrong:
   built fetch-trap records from the stale previous-instruction identity —
   the "SRET TRAPPED" false pairing at commit 1053, 2026-11-19 CI run
   44614833754.)
+- **D8/D12 interrupt-trap record amendment (P26, 2026-11-24):** the no-encoding
+  marker class covers ANY trap whose step attempt contains NO instruction
+  attempt — a fetch-side fault OR an **interrupt taken at a step boundary**.
+  Such a record is `pc = trap_epc`, `insn_bits = 0`, `insn_len = 0`, priv at the
+  trap, `trapped = true`, cause = architectural interrupt mcause (bit-63 | irq),
+  tval/tval2/tinst = 0, and the trap's own CSR writes only; the interrupted
+  instruction carries NO record at the trap (for interrupts mepc = its PC and it
+  re-executes after mret). A trap WITH an instruction attempt carries the
+  trapped instruction's identity (the P20 trigger-trap rule). The CL readout
+  re-shapes its fused interrupt record in place to this shape
+  (`cosim_cl_readout._interrupt_trap_fields`; one record in → one record out).
 - Spike config is a **standing obligation, not a one-time fix**: any divergence in
   paging / PMP / extension set between Spike and the CL presents as a mismatch and
   must be triaged as *config*, not model. D6 was chosen only after measuring that

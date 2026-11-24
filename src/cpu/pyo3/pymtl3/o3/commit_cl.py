@@ -3732,10 +3732,16 @@ class CommitCL(Component):
                 del _updates[0x342]  # mcause (enter-M only)
                 del _updates[0x341]  # mepc (enter-M only)
                 _updates[MISCREG_PRV_KEY] = RiscvISA.PRV_S
-                _del_mst = _updates.get(0x300, _new_mst)
-                _del_mst = (_del_mst & ~(0x3 << 8)) | ((_cur_prv & 0x3) << 8)
+                # P23 (plan-set 2026-11-24): a delegated (S-mode) trap entry
+                # touches ONLY SPP/SPIE/SIE — MPP/MPIE/MIE keep their pre-trap
+                # committed values (RISC-V priv §3.1.6.1; Spike take_trap's
+                # delegated branch writes the sstatus view only). Base the RMW
+                # on the PRE-TRAP committed mstatus (_mst), NOT the enter-M
+                # _new_mst (whose MPP←prv/MPIE←MIE/MIE←0 must not leak here).
+                _del_mst = _mst
+                _del_mst = (_del_mst & ~(1 << 8)) | ((_cur_prv & 0x1) << 8)
                 # Plan-set 2026-08-25 G-E: full trap-to-S RMW — SPIE = old
-                # SIE, SIE = 0 (RISC-V priv §4.1.1).
+                # SIE, SIE = 0 (RISC-V priv §3.1.6.1).
                 _spie = (_mst >> 1) & 0x1  # old SIE
                 _del_mst = (_del_mst & ~(1 << 5)) | (_spie << 5)
                 _del_mst &= ~(1 << 1)  # SIE = 0

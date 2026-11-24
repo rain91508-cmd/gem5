@@ -103,6 +103,7 @@ from .csr_file_cl import (
     FP_FCSR,
     FP_FFLAGS,
     FP_FRM,
+    legalize_misa_storage,
     legalize_mstatus_storage,
     MISCREG_PRV_KEY,
     TRIGGER_TYPE_MCONTROL,
@@ -1403,32 +1404,31 @@ class FUPoolCL(Component):
                         # (Non-fcsr CSRs only — fcsr-family skip wb_csr_write
                         # and flow through the physical fflags chain.)
                         #
-                        # Plan-set 2026-08-13 mi-mafetch PRIMARY: misa.C WARL
-                        # write-ignore. RISC-V WARL (priv §3.1.6.5): a write
-                        # that clears misa.C (bit 2, mask 0x4) must be
-                        # silently ignored when the NEXT instruction fetch
-                        # would be 2-mod-4 — clearing C raises IALIGN to 32,
-                        # making that fetch a misaligned-fetch trap. Mirror
-                        # the mstatus UXL/SXL WARL preservation idiom
-                        # (csr_file_cl._write_method 0x300 case): OR the old
-                        # C bit back into the new value. inst.npc
-                        # (= pc + inst_size) is carried by dispatch.
+                        # Plan-set 2026-08-13 mi-mafetch PRIMARY, aligned by
+                        # P16+P17 (plan-set 2026-11-24): misa WARL — the
+                        # SHARED pure legalizer (csr_file_cl.
+                        # legalize_misa_storage, Spike misa_csr_t::
+                        # unlogged_write) resolves the write here where the
+                        # writing instruction's npc is known. FUPool_Block_
+                        # Spec §3.5 "misa.C WARL" row: a write that clears
+                        # misa.C (bit 2) while old has C and inst.npc % 4 != 0
+                        # is IGNORED (the WHOLE write — the old OR-C-back let
+                        # other bits through). The legalizer also runs the
+                        # dependency legalization (D->F, Q->D, V->D) and the
+                        # write-mask merge; _write_method applies the same
+                        # legalizer (idempotent). inst.npc (= pc + inst_size)
+                        # is carried by dispatch.
                         _csr_new_val = extracted.new_csr_val
                         _csr_num_local = getattr(
                             req.inst, "csr_num", 0
                         ) or getattr(result, "csr_num", 0)
-                        if (
-                            _csr_num_local == 0x301
-                            and (_csr_new_val & 0x4) == 0
-                        ):
+                        if _csr_num_local == 0x301:
                             _old_c = getattr(req.inst, "csr_val", None)
                             _npc = getattr(req.inst, "npc", 0)
-                            if (
-                                _old_c is not None
-                                and (_old_c & 0x4) != 0
-                                and (_npc % 4) != 0
-                            ):
-                                _csr_new_val |= 0x4
+                            if _old_c is not None:
+                                _csr_new_val = legalize_misa_storage(
+                                    _old_c, _csr_new_val, _npc
+                                )
                         bundle.wbinfo.new_csr_val = _csr_new_val
 
                         # Compute branch_mispredict (FUPool_Block_Spec §3.4).

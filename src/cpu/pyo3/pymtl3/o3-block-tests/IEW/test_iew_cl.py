@@ -7816,8 +7816,9 @@ class TestCSRWiringReadOperand:
         """Reading misa (0x301) returns the model's reset default (C=1).
 
         misa reset value is the model's canonical MISA_DEFAULT
-        (0x800000000014112D, C bit set per Fetch_Block_Spec §2.5 GRILL
-        DECISION 3 — RVC-always-on). Assert against the constant so a
+        (0x800000000014112F, C bit set per Fetch_Block_Spec §2.5 GRILL
+        DECISION 3 — RVC-always-on; B set per the D20 gold ISA, P16).
+        Assert against the constant so a
         future GRILL-driven misa change can't strand this test.
         """
         from o3.csr_file_cl import MISA_DEFAULT

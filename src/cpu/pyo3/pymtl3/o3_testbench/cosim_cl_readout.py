@@ -190,6 +190,80 @@ def mask_encoding(inst_word: int, inst_size: int) -> int:
     return int(inst_word) & (0xFFFF if inst_size == 2 else 0xFFFFFFFF)
 
 
+def arch_trap_cause(fault_code: int) -> int:
+    """P25: map the internal FaultInfo ``fault_code`` to the ARCHITECTURAL
+    mcause the trap record's ``cause`` field carries (the F1 class-table
+    cause numbers, Commit_Block_Spec §3.6 — Spike's StepRecord.cause is the
+    trap_t cause, i.e. the architectural mcause).
+
+    The class-table cause numbers ARE the mcause numbers — illegal 2,
+    breakpoint 3, misaligned load/store 4/6, access/page 1/5/7/12/13/15,
+    ECALL 8/9/11, guest faults 0x14-0x17 — and the bit-63 interrupt
+    encoding is the architectural mcause too, so those pass through
+    unchanged.  Only the internal-only sentinels map (the same mcause
+    computation commit_cl._build_head_trap_dict performs):
+      * FAULT_TYPE_MISALIGNED_FETCH (0x100) -> mcause 0 (the 0x100
+        sentinel exists only because fault_code==0 already encodes
+        return-from-trap in the FaultInfo routing; it is internal-only),
+      * the MCE noCapableFU sentinel (0xFF) -> mcause 0x13 (G-B/G-D).
+    ONLY the compared record ``cause`` field is mapped — the FaultInfo
+    encoding and any 0x100-based logic (e.g. FETCH_FAULT_CODES above)
+    stay internal.
+    """
+    if fault_code == 0x100:  # FAULT_TYPE_MISALIGNED_FETCH sentinel
+        return 0
+    if fault_code == 0xFF:  # MCE noCapableFU sentinel (G-B/G-D)
+        return 0x13
+    return fault_code
+
+
+# P26 (plan-set 2026-11-24 §P26): the interrupt-class FaultInfo marker
+# (RiscvISA.FAULT_TYPE_INTERRUPT = 1<<63) — set in the ``fault_code`` of the
+# interrupt FaultInfo that ``commit_cl._build_head_trap_dict`` consumes and
+# therefore in the trap composite's mcause(0x342)/scause(0x142) write.
+FAULT_TYPE_INTERRUPT_BIT = 1 << 63
+
+
+def _interrupt_trap_fields(
+    updates: Optional[Dict[Any, Any]]
+) -> Optional[Tuple[int, int, int, int]]:
+    """P26: is ``updates`` an interrupt-class trap_write composite?
+
+    Returns ``(cause, tval, tval2, tinst)`` — the trap fields as the
+    interrupt FaultInfo carried them (``fault_code`` = FAULT_TYPE_INTERRUPT|
+    code, ``fault_addr/addr2/inst`` = 0) — when the composite carries a
+    bit-63 cause in its mcause/scause write; None otherwise.  Values are
+    read from the composite itself (built from that FaultInfo by
+    ``_build_head_trap_dict``, which writes mtval/stval/mtval2/htval/
+    mtinst/htinst unconditionally — F1): cause = the full bit-63 mcause,
+    tval/tval2/tinst = the FaultInfo's zeros.  Both the enter-M dict
+    (0x342/0x343/0x34B/0x34A) and the delegated S dict
+    (0x142/0x143/0x643/0x64A) are covered.
+    """
+    if not isinstance(updates, dict):
+        return None
+    cause = None
+    for num in (0x342, 0x142):  # mcause / scause
+        if isinstance(updates.get(num), int):
+            cause = int(updates[num]) & U64
+            break
+    if cause is None or not (cause & FAULT_TYPE_INTERRUPT_BIT):
+        return None
+
+    def _pick(*nums: int) -> int:
+        for num in nums:
+            if isinstance(updates.get(num), int):
+                return int(updates[num]) & U64
+        return 0
+
+    return (
+        cause,
+        _pick(0x343, 0x143),  # mtval / stval
+        _pick(0x34B, 0x643),  # mtval2 / htval
+        _pick(0x34A, 0x64A),  # mtinst / htinst
+    )
+
+
 # ---------------------------------------------------------------------------
 # Data shapes
 # ---------------------------------------------------------------------------
@@ -770,7 +844,10 @@ def read_committed_write_set(
         is_atomic=head_entry.is_atomic,
         sc_success=sc_success,
         trapped=trapped,
-        cause=head_entry.fault_code,
+        # P25: the record's ``cause`` is the ARCHITECTURAL mcause (F1
+        # class-table cause numbers) — the internal FaultInfo sentinels are
+        # mapped here at record construction; FaultInfo itself is untouched.
+        cause=arch_trap_cause(head_entry.fault_code),
         tval=head_entry.fault_addr,
         tval2=head_entry.fault_addr2,
         tinst=head_entry.fault_inst,
@@ -1303,6 +1380,12 @@ class CosimClReadout:
         )
         seen = {(w.csr_num, w.value) for w in rec.csr_writes}
         delivered = self._csr_by_tag.pop(head_entry.seqnum, [])
+        # P26 interrupt-take re-shape: an interrupt taken at a step
+        # boundary has NO instruction attempt (Spike emits the standalone
+        # no-encoding-marker trap record and the interrupted instruction
+        # gets no record), but the model retires the interrupted head and
+        # its trap_write composite is delivered here to that head's record.
+        int_trap = None
         for e in delivered:
             # Per-record ownership invariant (C4): strict tag delivery.
             if e.owner_seqnum != head_entry.seqnum or e.tid != head_entry.tid:
@@ -1320,6 +1403,17 @@ class CosimClReadout:
                 )
             e.delivered_to = head_entry.seqnum
             if e.updates:
+                # P26 detection: an UNFAULTED head entry (fault_valid=False)
+                # receiving an interrupt-class trap_write composite (bit-63
+                # cause — the interrupt FaultInfo FAULT_TYPE_INTERRUPT|code)
+                # is the interrupt-take slot, not the interrupted
+                # instruction's own trap.  Faulted heads keep their record
+                # identity (P20: sync/execute-side faults carry the trapped
+                # instruction's identity; the P7/M2 fetch-fault placeholder
+                # and fault_code==0 return records are likewise fault_valid
+                # and never re-shaped here).
+                if int_trap is None and not head_entry.fault_valid:
+                    int_trap = _interrupt_trap_fields(e.updates)
                 for k, v in e.updates.items():
                     if not isinstance(k, int):
                         if k == "_redirect":
@@ -1358,6 +1452,19 @@ class CosimClReadout:
                         source=e.source,
                     )
                 )
+        if int_trap is not None:
+            # P26 RE-SHAPE (one record in -> one record out, D12
+            # one-step-one-record): the record becomes the standalone
+            # no-encoding-marker trap record the fork emits for an
+            # interrupt with no instruction attempt (M1: pc=trap_epc,
+            # insn=0, len=0) — identity normalized to the P7/M2 marker
+            # (encoding=0, insn_len=0), trapped=True, cause/tval/tval2/
+            # tinst from the interrupt FaultInfo (tval=0), trap-CSR writes
+            # unchanged (already merged above).
+            rec.cause, rec.tval, rec.tval2, rec.tinst = int_trap
+            rec.trapped = True
+            rec.encoding = 0
+            rec.insn_len = 0
         if not include_excluded_csrs:
             rec.csr_writes = [
                 w for w in rec.csr_writes if w.csr_num not in EXCLUDED_CSR_NUMS
