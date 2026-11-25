@@ -61,6 +61,21 @@
   m: MB §8 #10 引用已废 gathered bytes、`boundary_pos`/`xlate_epoch` 一词两义、
   TB:186 悬空引用、TB:133 U+2011 同形字符、Parent §6 行号漂移。
   报告 `docs/reviews/review_2026-10-20-lsqv2-spec-set-independent-comprehensive.md`。
+- **2026-11-25 独立综合评审(只读,基线 3c6e7dfbab,主代理直读、未用子代理、
+  未读其他 reviewer 报告)**: 15 份 / 5293 行 / 2.84 MB。结论:机制主干自洽且硬件可表达,
+  但**不能判定为已验证的功能正确**;发现 B 2 / M 7 / m 3。客观 gate 全 PASS
+  (15/15 CRLF=0、97 链接 0 死链、44 种非 CJK 字符合法、占位符 0)。
+  B1: I8 red-tests-first 未满足(279 个被点名测试,主测试树仅 2 个 / 全仓 3 个);
+  B2: store 可见性与 barrier/CBO 排序证明外包给 L1D Sbuffer(ADR 0045),
+  而 Block §0 I10 声明 LSQ 内无 Sbuffer、TB §4 无对应断言;
+  M7: **ADR 0043 正文 41 行 / 46 处把 2026-11-01 ORB 删除误标为 ADR 0044**
+  (0044 实为 D-Cache 请求普查,0058 才是 ORB 删除;0058 在 0043 中 0 次、
+  在 15 份规格中 240 次);M6: 非 2 幂深度(VLQ/LRQ 120、RAR 96、RAW 56)下
+  `ptr mod depth` 与「低 `IdxW` 位即槽」不自洽。报告
+  `docs/reviews/review_2026-11-25-lsqv2-spec-set-independent-comprehensive.md`,
+  中间产物在 `.workbuddy/tmp/lsqv2_independent_2026-11-25/`。
+  **注意**:上文「现行模型 = ... + ORB + ...」中的 ORB 数组已由 ADR 0058 删除,
+  仅保留 `ORBSize` 过预留参数(ORB 数组不再是现行结构)。
 - **方法论裁决(建议)**:按文件分波(per-file wave)修订在结构上无法保证跨文件传播,
   每一次跨文件核对单元都抓到了同形态缺陷。建议改为 **per-ruling checklist**:
   每条裁决自带「必须出现的文件清单」,以此交付。

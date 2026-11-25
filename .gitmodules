@@ -10,3 +10,6 @@
 [submodule ".trae/skills/asd-ste100"]
 	path = .trae/skills/asd-ste100
 	url = git@github.com:danyuchn/asd-ste100-skill.git
+[submodule "src/cpu/pyo3/riscv-arch-test"]
+	path = src/cpu/pyo3/riscv-arch-test
+	url = https://github.com/riscv/riscv-arch-test

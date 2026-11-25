@@ -505,6 +505,100 @@ jobs:
                   retention-days: 14
 
     # -----------------------------------------------------------------------
+    # RISC-V Architectural Certification Tests (riscv-arch-test, ACT4).
+    #
+    # The submodule ships test SOURCES only; the self-checking ELFs are
+    # generated per DUT config by the ACT4 framework (testgen -> sig.elf ->
+    # Sail 0.16 reference model computes expected results -> recompile with
+    # results baked in). The pyo3 DUT config lives at
+    # src/cpu/pyo3/arch-test-config/pyo3-o3cl-rv64/ (gem5 tree side, so the
+    # submodule stays pristine upstream). build_riscv_arch_tests.sh
+    # provisions the whole toolchain (prebuilt riscv64-elf GCC, Sail 0.16,
+    # mise/uv venv + UDB ruby gem) and runs `make`.
+    #
+    # Halt mechanism compatibility: the config's RVMODEL_HALT_* macros write
+    # tohost=1/3 -- exactly the magic-store exit the bare-metal TB detects
+    # (exit_code == 1 => PASS), so _run_one_test_worker.py runs these ELFs
+    # unmodified.
+    #
+    # GATE STATUS: report-only while the first ACT4 divergence (stale-source
+    # load-to-use on I-add-00, cosim-confirmed) is being debugged. The suite
+    # header `# suite=arch-test-p` lands the rows in their own report
+    # section; the gate below skips `arch-test-` rows the same way the
+    # report-only cosim-* suites are excluded. Flip the gate awk to include
+    # them once the suite is green.
+    # -----------------------------------------------------------------------
+    pyo3-arch-tests-build:
+        name: pyo3 / build arch-test ELFs (ACT4)
+        runs-on: ubuntu-24.04
+        timeout-minutes: 120
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Initialise the arch-test submodule
+              run: |
+                  git config --global url."https://github.com/".insteadOf "git@github.com:"
+                  git submodule update --init --recursive -- src/cpu/pyo3/riscv-arch-test
+
+            - name: Build the ACT4 self-checking ELFs
+              working-directory: src/cpu/pyo3
+              env:
+                  GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  EXTENSIONS: 'I,M,A,F,D,C'
+              run: ./build_riscv_arch_tests.sh
+
+            - name: Collect the ELFs
+              run: |
+                  mkdir -p "$RUNNER_TEMP/arch-elfs"
+                  find src/cpu/pyo3/riscv-arch-test/work/pyo3-o3cl-rv64/elfs \
+                       -name '*.elf' -exec cp --parents -t "$RUNNER_TEMP/arch-elfs" {} +
+                  echo "collected $(find "$RUNNER_TEMP/arch-elfs" -name '*.elf' | wc -l) ELFs"
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: pyo3-arch-tests-elfs
+                  path: ${{ runner.temp }}/arch-elfs
+                  retention-days: 7
+                  if-no-files-found: error
+
+    pyo3-arch-tests:
+        name: pyo3 / arch-test regression (ACT4, report-only)
+        runs-on: ubuntu-24.04
+        timeout-minutes: 240
+        needs: [pyo3-arch-tests-build]
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Set up the pyo3 environment
+              uses: ./.github/actions/pyo3-env
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: pyo3-arch-tests-elfs
+                  path: src/cpu/pyo3/riscv-arch-test/work/pyo3-o3cl-rv64/elfs
+
+            # One ACT4 ELF per worker process (same isolation as the -p-
+            # suite). 300K-cycle cap and a 900s wall timeout per test: the
+            # ACT4 prologue is ~10x an rv64ui-p test and the known divergence
+            # wedges I-add-00-class tests into their RAM-console failure
+            # path, so a stuck row costs ~15 min instead of poisoning the
+            # job.
+            - name: Run the arch-test regression
+              working-directory: src/cpu/pyo3
+              env:
+                  PYO3_RESULTS_FILE: ${{ github.workspace }}/results/arch-test.txt
+                  PYO3_ARCH_RESULTS_DIR: ${{ github.workspace }}/results/rows
+              run: ./run_all_arch_tests.sh 900 300000
+
+            - name: Upload the arch-test results
+              if: always()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: pyo3-results-arch-test
+                  path: ${{ github.workspace }}/results
+                  retention-days: 14
+
+    # -----------------------------------------------------------------------
     # The merge gate, and the single place the whole run's outcome is reported.
     #
     # It is the pyo3 CL-model suites which must pass for the pull request to be
@@ -530,6 +624,7 @@ jobs:
             - pyo3-riscv-tests-p
             - pyo3-riscv-tests-v
             - pyo3-block-tests
+            - pyo3-arch-tests
         steps:
             - uses: actions/checkout@v4
 
@@ -605,11 +700,20 @@ jobs:
                       exit 1
                   fi
                   # Column 2 of the TSV is the status; row 1 is the header.
-                  bad=$(awk -F'\t' 'NR>1 && $2 != "PASS" {n++} END {print n+0}' \
+                  # arch-test-* rows are REPORT-ONLY while the first ACT4
+                  # divergence is under debug (cosim-* precedent): excluded
+                  # from the bad count here but still visible in the report.
+                  # Flip by deleting the arch-test- condition once green.
+                  bad=$(awk -F'\t' 'NR>1 && $2 != "PASS" && $3 !~ /^arch-test-/ {n++} END {print n+0}' \
                       "$GITHUB_WORKSPACE/pyo3-ci-results.tsv")
                   total=$(awk -F'\t' 'NR>1 {n++} END {print n+0}' \
                       "$GITHUB_WORKSPACE/pyo3-ci-results.tsv")
-                  echo "non-passing: $bad of $total tests"
+                  atotal=$(awk -F'\t' 'NR>1 && $3 ~ /^arch-test-/ {n++} END {print n+0}' \
+                      "$GITHUB_WORKSPACE/pyo3-ci-results.tsv")
+                  abad=$(awk -F'\t' 'NR>1 && $3 ~ /^arch-test-/ && $2 != "PASS" {n++} END {print n+0}' \
+                      "$GITHUB_WORKSPACE/pyo3-ci-results.tsv")
+                  echo "arch-test (report-only): $abad non-passing of $atotal"
+                  echo "non-passing (gated suites): $bad of $total tests"
                   if [ "$bad" -ne 0 ]; then
                       echo "::error::$bad of $total pyo3 tests did not pass -- see the pyo3-ci-report release"
                       exit 1
