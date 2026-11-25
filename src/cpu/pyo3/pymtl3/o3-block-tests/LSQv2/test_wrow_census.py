@@ -4,8 +4,8 @@ Implements the asserts Parent §6's ``test_wrow_census.py`` row states for
 the §1.2b internal wiring table:
 
 - §1.2b's row index and the table agree — the census and the table list
-  the SAME set of rows (58 today: W1a–W1g, W2–W46 as named in the W#
-  column — W30 retired and W45 added by U-038, W46 added by U-049 — plus
+  the SAME set of rows (60 today: W1a–W1g, W2–W48 as named in the W#
+  column — W30 retired and W45 added by U-038, W46 added by U-049, W47/W48 added by F3 held-free — plus
   W2a, W4a, W4b, W6a, W6b, W18a, W18b, W19b), with NO bare ``W1`` and NO
   bare ``W6`` (the ``W1 => W1a + ... + W1g`` and ``W6 => W6a + W6b``
   clauses are the assert: a table or index that lists a bare ``W1`` or a
@@ -20,7 +20,7 @@ the §1.2b internal wiring table:
   vector execute ports; the ``visibility`` and ``retire_ready`` frontier
   rows both name ``sta_done``; ``reserve_credits``' payload carries
   ``vsq_id`` and debits the running ``avail``; the per-row carrier
-  asserts W1g–W46; W30 is retired);
+  asserts W1g–W48; W30 is retired);
 - the sweep assert: the frontier set is SIX everywhere in the file —
   ``st_addr_ready``, ``drain``, ``visibility``, ``retire_ready``,
   ``data_ready`` (``g-L11``), ``resp_frontier``.
@@ -51,7 +51,7 @@ SPEC_PATH = os.path.normpath(
 )
 
 # The §1.2b census, transcribed from the index paragraph: W1a–W1g,
-# W2–W25 as named (W6 split as W6a/W6b), W26–W46 (W30 retired — no row),
+# W2–W25 as named (W6 split as W6a/W6b), W26–W48 (W30 retired — no row),
 # plus the six suffixed rows W2a, W18a, W18b, W19b, W4a, W4b.
 EXPECTED_WROWS = [
     "W1a", "W1b", "W1c", "W1d", "W1e", "W1f", "W1g",
@@ -62,7 +62,7 @@ EXPECTED_WROWS = [
     "W21", "W22", "W23", "W24", "W25",
     "W26", "W27", "W28", "W29",
     "W31", "W32", "W33", "W34", "W35", "W36", "W37", "W38",
-    "W39", "W40", "W41", "W42", "W43", "W44", "W45", "W46",
+    "W39", "W40", "W41", "W42", "W43", "W44", "W45", "W46", "W47", "W48",
 ]
 
 EXPECTED_FRONTIERS = {
@@ -93,6 +93,8 @@ CARRIES = {
     "W35": "write_resolved_addr",     # LoadUnit s1 -> LRQ
     "W45": "clear_sc_verdict_pending",  # StoreUnit -> VSQ (W30's counterpart)
     "W46": "fault_state_free",        # Commit/ROB -> MergeBuffer (U-049)
+    "W47": "mark_dest_release_pending",  # Commit -> VSQ (F3 held-free)
+    "W48": "dest_release_push",        # StoreUnit -> Commit (F3 held-free)
 }
 
 # ADR §16/§17 row markers §6 names for W20 / W19b / W4a.
