@@ -16,7 +16,7 @@ LQSupport is the parts library RAR, RAW, LRQ, **and the PSQ free list (ADR 0043 
 
 ## 0. Inherited Frozen Decisions (no re-litigation)
 
-Variant: LSQv2 variant declared at Block §0 (Variant statement); this file's §0/§§ structure and §9.2 follow that declaration.
+Variant: LSQv2 variant declared at Block §0 (Variant statement); this file's §0/§§ structure follows that declaration (no per-file §9.2 section exists — Block §0 Variant B (c): assumed decisions are recorded in ADR 0043, not in per-file §9.2 sections).
 
 - **D2-R2/R2:** registration-based RAW and FreeList-based RAR — both consume this library; one implementer in Batch R.
 - **I2:** sizes reference Block §2 (`RARSize`, `RAWSize`, `LRQSize`, `PSQSize`, `ORBSize` — the over-reserve depth parameter, not an array size); no local constants.
