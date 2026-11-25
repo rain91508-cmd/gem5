@@ -762,6 +762,12 @@ class LSQParentCL(Component):
                 # ADR 0041: is_fence_load (ADR 0029) removed — FENCE no
                 # longer allocates an LQ entry at all.
                 dest_phys_reg=0,
+                # ACT4 x0-poison fix (ruled (a)): dest-existence bit,
+                # stamped by Dispatch from the renamed dest list.
+                # Default True = legacy callers (block tests) that pass a
+                # dest_phys_reg without the bit keep today's writeback
+                # behavior; Dispatch always stamps it explicitly.
+                dest_valid=True,
                 is_signed=False,
                 is_acquire=False,  # rv64ua: aq acquire barrier (Tier-2)
                 sq_idx=-1,  # rv64ua: paired AMO SQ entry / ADR 0041: for a
@@ -840,6 +846,7 @@ class LSQParentCL(Component):
                     "sq_idx": sq_idx,  # rv64ua
                     "force_virt": force_virt,  # Hypervisor
                     "dest_phys_reg": dest_phys_reg,  # Bug 5
+                    "dest_valid": dest_valid,  # ACT4 x0-poison fix
                     "rob_idx": rob_idx,  # P1
                     "alloc_no": alloc_no,  # P7
                     "dispatch_slot": dispatch_slot,  # Design C
@@ -897,6 +904,11 @@ class LSQParentCL(Component):
                 # placeholder: with is_fence_store=True; rl store: on the
                 # real entry — no extra placeholder).
                 dest_phys_reg=0,  # rv64ua: SC result dest (0/1) writeback
+                # ACT4 x0-poison fix (ruled (a)): SC result dest-existence
+                # bit (see insert_load's twin).  Default True = legacy
+                # callers; Dispatch stamps it explicitly (False for
+                # non-SC stores and for an x0-dest SC).
+                dest_valid=True,
                 amo_op="",  # rv64ua: AMO op (from mnemonic at dispatch)
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
                 rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
@@ -968,6 +980,7 @@ class LSQParentCL(Component):
                     "is_sc": is_sc,  # N2: ADR 0024 D6
                     "is_release": is_release,  # rv64ua
                     "dest_phys_reg": dest_phys_reg,  # rv64ua SC
+                    "dest_valid": dest_valid,  # ACT4 x0-poison fix
                     # R33: AMO-op name is a string protocol token shared across
                     # dispatch_cl -> this slot -> sq_store_cl.  cl_check: allow=R33
                     "amo_op": amo_op,  # rv64ua
@@ -1505,6 +1518,7 @@ class LSQParentCL(Component):
                     is_lr=lslot["is_lr"],  # N2: ADR 0024 D6
                     is_data_prefetch=lslot["is_data_prefetch"],  # GAP-R3-2
                     dest_phys_reg=lslot["dest_phys_reg"],  # Bug 5
+                    dest_valid=lslot["dest_valid"],  # ACT4 x0-poison fix
                     predicted_producer_sq_idx=producer_sq_idx,  # ADR 0024 D5
                     predicted_producer_seq=producer_seqnum,  # ADR 0024 D5
                     force_virt=lslot["force_virt"],  # Hypervisor
@@ -1552,6 +1566,7 @@ class LSQParentCL(Component):
                     is_release=sslot["is_release"],  # rv64ua
                     amo_op=sslot["amo_op"],  # rv64ua
                     dest_phys_reg=sslot["dest_phys_reg"],  # rv64ua SC
+                    dest_valid=sslot["dest_valid"],  # ACT4 x0-poison fix
                     cache_maintenance=sslot["cache_maintenance"],  # ADR 0018
                     cbo_type=sslot["cbo_type"],  # ADR 0018
                     # P1 class E: decode fields passed through the insert ifc
@@ -1604,6 +1619,8 @@ class LSQParentCL(Component):
                     # Bug 5: fire LSQExecuteRespBundle with squashed=True.
                     # dest_phys_reg still needed so WriteBack can wake dependents.
                     # is_async=False: no D-Cache access (squash short-circuit).
+                    # ACT4 x0-poison fix: stamp the entry's dest_valid so a
+                    # dest-less squashed load converts with dest_count=0.
                     s.lsq_execute_resp(
                         LSQExecuteRespBundle.create_load(
                             load_seqnum,
@@ -1613,6 +1630,9 @@ class LSQParentCL(Component):
                             squashed=True,
                             is_async=False,
                             rob_idx=s.lq_core.state_lq[lq_idx]["rob_idx"],
+                            dest_valid=s.lq_core.state_lq[lq_idx][
+                                "dest_valid"
+                            ],
                         )
                     )
                     # ADR 0033 §9 Q13: squashed LDA fast path — fire
@@ -1665,6 +1685,9 @@ class LSQParentCL(Component):
                             s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
                             is_async=False,
                             rob_idx=s.lq_core.state_lq[lq_idx]["rob_idx"],
+                            dest_valid=s.lq_core.state_lq[lq_idx][
+                                "dest_valid"
+                            ],
                         )
                     )
                     # A1+B1 fix: use force_complete (same reason as squashed path)
@@ -2258,6 +2281,7 @@ class LSQParentCL(Component):
                                 is_async=False,
                                 fault_info=_fi,
                                 rob_idx=entry["rob_idx"],
+                                dest_valid=entry["dest_valid"],
                             )
                         )
                         # ADR 0033 §9: Translation fault LDA completion — fire
@@ -2269,7 +2293,10 @@ class LSQParentCL(Component):
                         # cycle as fu_real_complete).  A fault completion is
                         # non-squashed — the dest gets the fault result for
                         # dependent wakeup (WriteBack routes fault to ROB).
-                        s.sb_setReg(entry["dest_phys_reg"])
+                        # ACT4 x0-poison fix: suppressed for a dest-less
+                        # load — there is no dest to mark ready.
+                        if entry["dest_valid"]:
+                            s.sb_setReg(entry["dest_phys_reg"])
                     elif outcome == "ok":
                         # ADR 0033 §12 Q15/Q2: L2 speculation push + fu_nack
                         # fire ONLY on the non-split success path (the split

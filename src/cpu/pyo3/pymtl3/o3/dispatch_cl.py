@@ -1089,6 +1089,16 @@ class DispatchCL(Component):
                                 if iq_req.phys_dest_reg and _is_sc
                                 else 0
                             ),
+                            # ACT4 x0-poison fix (ruled (a)): the SC result
+                            # dest exists iff Rename kept a dest for this
+                            # SC.  An x0-dest SC has an empty list — stamp
+                            # dest_valid=False so the SQ completion sites
+                            # suppress the result writeback (the phys
+                            # field above is then don't-care, not a
+                            # defaulted 0-as-target).
+                            dest_valid=bool(
+                                iq_req.phys_dest_reg and _is_sc
+                            ),
                             amo_op=_amo_op,
                         )
                         iq_req.sq_idx = sq_idx
@@ -1118,13 +1128,22 @@ class DispatchCL(Component):
                     if _is_load and not _malformed_mem_size:
                         # Bug 5: pass dest_phys_reg so LSQ can construct
                         # LSQExecuteRespBundle with correct wbinfo.dest_phys_reg
-                        # for WriteBack.  Loads have exactly 1 dest reg (even
-                        # lw x0 maps to a phys reg); default 0 if list is empty.
+                        # for WriteBack.
+                        # ACT4 x0-poison fix (plan-set 2026-11-24, ruled
+                        # (a)): the old claim "loads have exactly 1 dest
+                        # reg (even lw x0 maps to a phys reg)" is FALSE
+                        # after the Decode x0-discard (Decode §3.7.3) — a
+                        # dest-less load (e.g. `ld x0`) has an EMPTY list.
+                        # The phys field stays 0 as a don't-care filler,
+                        # and dest_valid=False is stamped alongside so no
+                        # completion site ever uses 0 (x0's fixed phys
+                        # reg) as a write target.
                         dest_phys_reg = (
                             iq_req.phys_dest_reg[0].flat_index
                             if iq_req.phys_dest_reg
                             else 0
                         )
+                        dest_valid = bool(iq_req.phys_dest_reg)
                         # ADR 0041: a PLAIN acquire load (no store half)
                         # allocates the SQ barrier placeholder FIRST and hands
                         # its sq_idx to the LQ entry (the AMO-pair analogy:
@@ -1164,6 +1183,7 @@ class DispatchCL(Component):
                             is_lr=_is_lr,
                             is_atomic=_is_atomic,
                             dest_phys_reg=dest_phys_reg,
+                            dest_valid=dest_valid,  # ACT4 x0-poison fix
                             is_signed=head_is_signed,
                             is_acquire=_is_acquire,
                             sq_idx=(

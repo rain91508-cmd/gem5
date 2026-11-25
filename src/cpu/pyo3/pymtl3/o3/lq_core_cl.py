@@ -189,6 +189,13 @@ class LQCoreCL(Component):
                     # construction at execute_resp call sites so WriteBack
                     # knows which physical register to write load data to.
                     "dest_phys_reg": 0,
+                    # ACT4 x0-poison fix (ruled (a)): dest-existence bit
+                    # next to dest_phys_reg.  False = the load's dest was
+                    # discarded at Decode (e.g. `ld x0`); dest_phys_reg is
+                    # then don't-care and every completion site suppresses
+                    # its register side effects (no sb_setReg, resp carries
+                    # dest_valid=False → WriteBack derives dest_count=0).
+                    "dest_valid": False,
                     # ADR 0021 (C4): is_lr flag for LL/SC reservation clear on
                     # snoop ReExec (Spec §3.7).  Set by insert when the load is
                     # a load-reserved (LR) instruction.
@@ -891,6 +898,11 @@ class LQCoreCL(Component):
                 # ADR 0041: is_fence_load (ADR 0029) removed with the dummy
                 # LQ fence entry.
                 dest_phys_reg=0,  # Bug 5
+                # ACT4 x0-poison fix: dest-existence bit (see entry field).
+                # Default True = legacy direct-insert callers (block
+                # tests) keep today's writeback behavior; the parent
+                # always forwards Dispatch's explicit stamp.
+                dest_valid=True,
                 predicted_producer_sq_idx=0,  # ADR 0024 D5 REVERSAL
                 predicted_producer_seq=0,  # ADR 0024 D5 REVERSAL
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
@@ -926,6 +938,7 @@ class LQCoreCL(Component):
                         "sq_idx": sq_idx,  # rv64ua
                         "is_data_prefetch": is_data_prefetch,  # P1 D
                         "dest_phys_reg": dest_phys_reg,  # P1 D
+                        "dest_valid": dest_valid,  # ACT4 x0-poison fix
                         "predicted_producer_sq_idx": (  # P1 D
                             predicted_producer_sq_idx
                         ),
@@ -1619,6 +1632,7 @@ class LQCoreCL(Component):
                                     fault_info=as_fault_info(merged_fault),
                                     rob_idx=entry["rob_idx"],
                                     alloc_no=entry.get("alloc_no", 0),
+                                    dest_valid=entry["dest_valid"],  # ACT4 x0-poison fix
                                 )
                             )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -1630,7 +1644,9 @@ class LQCoreCL(Component):
                             # (same cycle as fu_real_complete). WriteBack fires
                             # rf_write at N+1; bypass_query resolves the 1-cycle
                             # value bypass hazard.
-                            s.sb_setReg(entry["dest_phys_reg"])
+                            # ACT4 x0-poison fix: no dest -> no sb_setReg.
+                            if entry["dest_valid"]:
+                                s.sb_setReg(entry["dest_phys_reg"])
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(
@@ -1703,6 +1719,7 @@ class LQCoreCL(Component):
                                     fault_info=as_fault_info(merged_fault),
                                     rob_idx=entry["rob_idx"],
                                     alloc_no=entry.get("alloc_no", 0),
+                                    dest_valid=entry["dest_valid"],  # ACT4 x0-poison fix
                                 )
                             )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -1712,7 +1729,9 @@ class LQCoreCL(Component):
                             )
                             # ADR 0033 §10 Primary path: fire sb_setReg at N
                             # (same cycle as fu_real_complete). See header comment.
-                            s.sb_setReg(entry["dest_phys_reg"])
+                            # ACT4 x0-poison fix: no dest -> no sb_setReg.
+                            if entry["dest_valid"]:
+                                s.sb_setReg(entry["dest_phys_reg"])
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(
@@ -1784,6 +1803,7 @@ class LQCoreCL(Component):
                                     ),
                                     rob_idx=entry["rob_idx"],
                                     alloc_no=entry.get("alloc_no", 0),
+                                    dest_valid=entry["dest_valid"],  # ACT4 x0-poison fix
                                 )
                             )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -1793,7 +1813,9 @@ class LQCoreCL(Component):
                             )
                             # ADR 0033 §10 Primary path: fire sb_setReg at N
                             # (same cycle as fu_real_complete). See header comment.
-                            s.sb_setReg(entry["dest_phys_reg"])
+                            # ACT4 x0-poison fix: no dest -> no sb_setReg.
+                            if entry["dest_valid"]:
+                                s.sb_setReg(entry["dest_phys_reg"])
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(
@@ -2020,6 +2042,7 @@ class LQCoreCL(Component):
                 # ADR 0041: entry["is_fence_load"] write removed (field is
                 # deleted from the entry struct).
                 entry["dest_phys_reg"] = _ins["dest_phys_reg"]
+                entry["dest_valid"] = _ins["dest_valid"]  # ACT4 fix
                 entry["predicted_producer_sq_idx"] = (
                     _ins["predicted_producer_sq_idx"]
                 )
@@ -3060,6 +3083,7 @@ class LQCoreCL(Component):
                             is_async=False,
                             rob_idx=entry["rob_idx"],
                             alloc_no=entry.get("alloc_no", 0),
+                            dest_valid=entry["dest_valid"],  # ACT4 x0-poison fix
                         )
                     )
                     # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -3074,7 +3098,9 @@ class LQCoreCL(Component):
                         s.set_amo_data(entry["sq_idx"], entry["data"])
                     # ADR 0033 §10 Primary path: fire sb_setReg at N
                     # (same cycle as fu_real_complete). See header comment.
-                    s.sb_setReg(entry["dest_phys_reg"])
+                    # ACT4 x0-poison fix: no dest -> no sb_setReg.
+                    if entry["dest_valid"]:
+                        s.sb_setReg(entry["dest_phys_reg"])
                 elif fwd_partial:
                     # C1: Partial overlap from a younger store → stall internally
                     # (ADR 0020: LSQ-owns-re-execution).  Clear eff_addr_valid

@@ -163,6 +163,13 @@ class SQStoreCL(Component):
                     "issued": False,
                     "is_atomic": False,
                     "dest_phys_reg": 0,  # rv64ua: SC result dest (0/1)
+                    # ACT4 x0-poison fix (ruled (a)): SC result
+                    # dest-existence bit next to dest_phys_reg.  False =
+                    # no result dest (plain store, or an SC whose dest
+                    # was discarded at Decode); dest_phys_reg is then
+                    # don't-care and the SC completion sites suppress
+                    # their register side effects.
+                    "dest_valid": False,
                     "amo_data_ready": False,  # rv64ua: AMO RMW data written to SQ
                     "amo_op": "",  # rv64ua: AMO op (add/swap/... from mnemonic)
                     "cluster_id": 0,  # rv64ua: SC result fu_real_complete routing
@@ -768,6 +775,14 @@ class SQStoreCL(Component):
                 is_data_prefetch=False,
                 ssid=0,
                 dest_phys_reg=0,  # rv64ua: SC result dest (0/1) writeback
+                # ACT4 x0-poison fix: SC dest-existence bit.  Default
+                # None = caller did not speak the new interface: derive
+                # the bit from the legacy encoding (dest_phys_reg==0 was
+                # this block's dest-less marker — the old SC-failure
+                # guard tested exactly that).  The parent always
+                # forwards Dispatch's explicit stamp, so the derivation
+                # never engages in the integrated model.
+                dest_valid=None,
                 amo_op="",  # rv64ua: AMO op string (from mnemonic at dispatch)
                 is_fence_store=False,  # P1 class E: ADR 0029
                 barrier=False,  # ADR 0041: SQ barrier placeholder bit
@@ -802,6 +817,13 @@ class SQStoreCL(Component):
                         "is_data_prefetch": is_data_prefetch,  # M4
                         "ssid": ssid,  # ADR 0024 D5 (N1)
                         "dest_phys_reg": dest_phys_reg,  # rv64ua SC
+                        # ACT4 x0-poison fix: explicit stamp wins; None
+                        # (legacy caller) derives from dest_phys_reg.
+                        "dest_valid": (
+                            dest_valid
+                            if dest_valid is not None
+                            else bool(dest_phys_reg)
+                        ),
                         "amo_op": amo_op,  # rv64ua
                         "is_fence_store": is_fence_store,  # P1 E
                         "is_barrier": barrier,  # ADR 0041
@@ -1663,6 +1685,7 @@ class SQStoreCL(Component):
                 entry["dest_phys_reg"] = (
                     _ins["dest_phys_reg"]
                 )  # rv64ua SC
+                entry["dest_valid"] = _ins["dest_valid"]  # ACT4 fix
                 entry["amo_op"] = _ins["amo_op"]  # rv64ua
                 entry["execute_resp_notified"] = False  # reset on reuse
                 entry["fault_info"] = None  # DECISION 1 F2: reset on reuse
@@ -2827,7 +2850,12 @@ class SQStoreCL(Component):
                     # SC failure: fast-complete, no D-Cache write
                     # rv64ua: write result 1 to dest + wake IQ + scoreboard
                     # (SC write dependency — the dest 0/1 completes here).
-                    if entry["dest_phys_reg"]:
+                    # ACT4 x0-poison fix (ruled (a)): the gate is the
+                    # dest_valid bit, NOT the old `if dest_phys_reg:`
+                    # phys==0 test — a dest-less SC (rd=x0, discarded at
+                    # Decode) has no dest to complete; it retires via the
+                    # store path below exactly as a plain store does.
+                    if entry["dest_valid"]:
                         s.lsq_execute_resp(
                             LSQExecuteRespBundle.create_load(
                                 entry["seqnum"],
@@ -2837,6 +2865,7 @@ class SQStoreCL(Component):
                                 is_sc=True,
                                 rob_idx=entry["rob_idx"],
                                 alloc_no=entry.get("alloc_no", 0),
+                                dest_valid=entry["dest_valid"],
                             )
                         )
                         s.fu_real_complete(
@@ -3071,6 +3100,11 @@ class SQStoreCL(Component):
                             f"dest={_sc_entry['dest_phys_reg']}",
                             flush=True,
                         )
+                    # ACT4 x0-poison fix: the resp still fires (it is
+                    # the ROB-completion carrier) but carries the entry's
+                    # dest_valid — a dest-less SC converts with
+                    # dest_count=0 at WriteBack — and sb_setReg is
+                    # suppressed (no dest to mark ready).
                     s.lsq_execute_resp(
                         LSQExecuteRespBundle.create_load(
                             _sc_entry["seqnum"],
@@ -3079,12 +3113,14 @@ class SQStoreCL(Component):
                             _sc_entry["dest_phys_reg"],
                             is_sc=True,
                             rob_idx=_sc_entry["rob_idx"],
+                            dest_valid=_sc_entry["dest_valid"],
                         )
                     )
                     s.fu_real_complete(
                         _sc_entry["cluster_id"], _sc_entry["iq_local_id"]
                     )
-                    s.sb_setReg(_sc_entry["dest_phys_reg"])
+                    if _sc_entry["dest_valid"]:
+                        s.sb_setReg(_sc_entry["dest_phys_reg"])
                     # P3 round-5 (G2a): SC-ack releases the mem-IQ slot.
                     # R_VAR/R15 (fv-strict): buffer the sq_idx here; up_clear
                     # (@update_ff) applies the wb_done mark to state_sq, so

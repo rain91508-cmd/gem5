@@ -352,7 +352,18 @@ class LSQExecuteRespBundle:
         is_sc:      1 = store-conditional result (routes to SC datapath)
         is_async:   1 = async (load D-Cache resp / SC failure)
         squashed:   squashed-bypass flag
-        dest_count: 1 for load/AMO/SC, 0 for store
+        dest_count: 1 for load/AMO/SC, 0 for store (the load-class marker;
+                    the EFFECTIVE count WriteBack applies is derived from
+                    dest_valid in to_fu_complete_bundle)
+        dest_valid: ACT4 x0-poison fix (plan-set 2026-11-24, ruled (a)
+                    2026-11-25) — True iff the completing instruction has a
+                    real destination register (its dest was NOT discarded
+                    at Decode, e.g. `ld x0`).  A dest-less load/AMO/SC still
+                    fires this resp (ROB completion / fault / retire are
+                    unchanged) but WriteBack derives dest_count=0 from
+                    dest_valid=False, so no rf_write targets the phys field
+                    (which is don't-care then — never a defaulted 0, which
+                    is x0's fixed phys reg).
         wbinfo:     ADR 0025 — WBInfo sub-bundle (dest_phys_reg, flags, etc.)
         cluster_id:     ADR 0033 §10 — producing LDA's cluster (=4 Mem)
         iq_local_id:    ADR 0033 §10 — producing LDA's local index in Mem IQ
@@ -378,6 +389,10 @@ class LSQExecuteRespBundle:
     is_async: bool = False
     squashed: bool = False
     dest_count: int = 0
+    # ACT4 x0-poison fix: dest-existence bit (see class docstring).  True
+    # for every legacy/store bundle; create_load stamps it from the LQ/SQ
+    # entry's dest_valid for load/AMO/SC completions.
+    dest_valid: bool = True
     wbinfo: "WBInfo" = field(default_factory=WBInfo)
     # ADR 0033 §10: top-level cluster routing for LSQ-fired fu_real_complete.
     # Mirrored on wbinfo.cluster_id / wbinfo.iq_local_id for WriteBack's
@@ -399,6 +414,7 @@ class LSQExecuteRespBundle:
             "is_async": bool(self.is_async),
             "squashed": bool(self.squashed),
             "dest_count": int(self.dest_count),
+            "dest_valid": bool(self.dest_valid),
             "wbinfo": self.wbinfo.to_dict(),
             "cluster_id": int(self.cluster_id),
             "iq_local_id": int(self.iq_local_id),
@@ -418,20 +434,30 @@ class LSQExecuteRespBundle:
             is_async=d.get("is_async", False),
             squashed=d.get("squashed", False),
             dest_count=d.get("dest_count", 0),
+            dest_valid=d.get("dest_valid", True),
             wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
             cluster_id=d.get("cluster_id", 0),
             iq_local_id=d.get("iq_local_id", 0),
         )
 
     def to_fu_complete_bundle(self) -> "FUCompleteBundle":
-        """Convert to FUCompleteBundle for unified processing in up_process."""
+        """Convert to FUCompleteBundle for unified processing in up_process.
+
+        ACT4 x0-poison fix (ruled (a)): the converted bundle's dest_count
+        is DERIVED from dest_valid — a dest-less load/AMO/SC completion
+        (dest_valid=False) converts with dest_count=0, so WriteBack's
+        Phase C performs no rf_write from this resp (the phys field is
+        don't-care).  dest_valid=True preserves the class dest_count
+        (1 for load/AMO/SC, 0 for store) exactly as before.
+        """
+        _eff_dest_count = self.dest_count if self.dest_valid else 0
         bundle = FUCompleteBundle(
             valid=self.valid,
             seqnum=self.seqnum,
             tid=self.tid,
             rob_idx=self.rob_idx,
             squashed=self.squashed,
-            dest_count=self.dest_count,
+            dest_count=_eff_dest_count,
             fault_detect=self.fault_info.fault_valid,
             fault_type=self.fault_info.fault_code,
             fault_info=self.fault_info,
@@ -449,7 +475,7 @@ class LSQExecuteRespBundle:
         # direct path for fu_real_complete.
         bundle.wbinfo.cluster_id = self.cluster_id
         bundle.wbinfo.iq_local_id = self.iq_local_id
-        if self.dest_count > 0:
+        if _eff_dest_count > 0:
             bundle.result_data[0] = FUDestResult(valid=True, data=self.result)
         return bundle
 
@@ -475,14 +501,24 @@ class LSQExecuteRespBundle:
         fault_info=None,
         rob_idx=0,
         alloc_no=0,
+        dest_valid=True,
     ):
         """Factory for load/AMO execute responses (dest_count=1).
 
-        Loads/AMOs write one physical register (dest_count=1).  Even for
-        squashed/predicated bypass, dest_phys_reg must be valid so WriteBack
-        can call sb_setReg + rf_write for the load's destination (ADR 0033
-        §10 narrowed role: WriteBack no longer fires wakeup — that is owned
-        by fu_real_complete → IQ internal broadcast_wakeup fanout).
+        Loads/AMOs write one physical register (dest_count=1) WHEN they
+        have a destination.  Even for squashed/predicated bypass, a valid
+        dest_phys_reg lets WriteBack call sb_setReg + rf_write for the
+        load's destination (ADR 0033 §10 narrowed role: WriteBack no
+        longer fires wakeup — that is owned by fu_real_complete → IQ
+        internal broadcast_wakeup fanout).
+
+        ACT4 x0-poison fix (ruled (a)): dest_valid=False marks a dest-less
+        completion (dest discarded at Decode, e.g. `ld x0`).  The resp
+        still fires (completion/fault/retire unchanged) and dest_count
+        stays 1 as the load-class marker, but to_fu_complete_bundle
+        derives the effective count as 0 from dest_valid, and the LSQ
+        completion sites suppress sb_setReg — so the don't-care
+        dest_phys_reg is never used as a write target.
 
         ADR 0033 §10: cluster_id + iq_local_id stamped by the LSQ from the
         LQ entry (which carries them from Dispatch → ReadOperand → FUPool
@@ -517,6 +553,7 @@ class LSQExecuteRespBundle:
             is_async=is_async,
             squashed=squashed,
             dest_count=1,
+            dest_valid=dest_valid,
             wbinfo=WBInfo(dest_phys_reg=[dest_phys_reg, 0]),
             cluster_id=cluster_id,
             iq_local_id=iq_local_id,
