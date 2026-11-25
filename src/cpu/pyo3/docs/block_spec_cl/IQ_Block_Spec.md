@@ -7,7 +7,7 @@
 > **gem5 reference:** `src/cpu/o3/inst_queue.hh`, `src/cpu/o3/inst_queue.cc`, `src/cpu/o3/dep_graph.hh`
 > **Normative ADRs (this spec states their combined live design):**
 > [ADR 0007](../superpowers/o3_execute/adr/0007-iew-control-datapath-split.md) (control/datapath split) ·
-> [ADR 0008](../superpowers/o3_execute/adr/0008-separated-iq-fu-clusters.md) (5 clusters; **the cross-queue age-arbiter clause is superseded** — see §2.2) ·
+> [ADR 0008](../superpowers/o3_execute/adr/0008-separated-iq-fu-clusters.md) (5 clusters as written — **the cluster count is superseded by the HWN-01 ruling (2026-11-25)**: six clusters, see §2.1; **the cross-queue age-arbiter clause is superseded** — see §2.2) ·
 > [ADR 0020](../superpowers/o3_execute/adr/0020-lsq-owns-re-execution.md) (**narrowed** by ADR 0033 §9: release-at-first-issue applies to STA/STD only) ·
 > [ADR 0027](../superpowers/o3_execute/adr/0027-sta-std-store-decomposition.md) (STA/STD decomposition) ·
 > [ADR 0030](../superpowers/o3_execute/adr/0030-fupool-fires-effaddr-directly-to-lsq.md) ·
@@ -41,8 +41,8 @@ between Dispatch and Execute (ReadOperand → FUPool/LSQ → WriteBack). Every r
 enters the IQ; the IQ tracks register-dependency readiness (counter-based, ADR 0033), selects the
 oldest ready entries per cluster, and issues them to ReadOperand.
 
-Per ADR 0008 the IQ is **5 separated cluster IQs** — `IntIQ`, `FloatIQ`, `BranchIQ`, `VectorIQ`,
-`MemIQ` — each with its own entries, N×N age matrix, ready state, and dedicated FUs. There is **no
+The IQ is **6 separated cluster IQs** (ADR 0008's five, plus the VecMem split of HWN-01, RULED 2026-11-25 — §2.1) — `IntIQ`, `FloatIQ`, `BranchIQ`, `VectorIQ`,
+`MemIQ`, `VecMemIQ` — each with its own entries, N×N age matrix, ready state, and dedicated FUs. There is **no
 global age comparison across clusters** (the cross-queue age arbiter is eliminated — §2.2).
 
 This is a **cycle-accurate CL model** structured for hardware realization: the dependency relation
@@ -54,7 +54,7 @@ broadcast. The model uses a **registered-select** timing split (§6).
 
 ## 2. Architectural Context
 
-### 2.1 Five separated cluster IQs
+### 2.1 Six separated cluster IQs
 
 | Cluster | OpClasses | Cluster IQ | Dedicated FUs | Global-ID base | Entries |
 |---------|-----------|------------|---------------|----------------|---------|
@@ -63,9 +63,10 @@ broadcast. The model uses a **registered-select** timing split (§6).
 | Branch | branch, jump, return, call, trap, SYSTEM_PRIV (ADR 0040/0031) | `BranchIQ` | BranchFU, CSR SFU | 36 | 8 |
 | Float | FloatAdd, FloatCmp, FloatMult, FloatDiv, FloatSqrt, FloatCvt | `FloatIQ` | FPMult, FPAdd, FPDiv | 44 | 12 |
 | Vector | VecALU, VecMult, … | `VectorIQ` | VecALU, VecMult | 56 | 16 |
+| VecMem | vector load/store uops | `VecMemIQ` | Vector-LDU / Vector-STA pipelines | 72 | 16 |
 
 Entry counts are the CL baseline configuration (`params.py` `IQSize_*`); the global-ID partition
-(§2.3) must track them. `IQSize` (§9) is the total — `IQSize = IQSize_Int + IQSize_Mem + IQSize_Branch + IQSize_Float + IQSize_Vector` (= 24 + 12 + 8 + 12 + 16 = 72 at the current configuration). Memory ops go to `MemIQ`; the `AddressCalcFU`
+(§2.3) must track them. `IQSize` (§9) is the total — `IQSize = IQSize_Int + IQSize_Mem + IQSize_Branch + IQSize_Float + IQSize_Vector + VectorLsIqSize` (= 24 + 12 + 8 + 12 + 16 + 16 = 88 at the current configuration — the last term is the VecMem cluster's size, carried by the `VectorLsIqSize` parameter, §9). Scalar memory ops go to `MemIQ`; **vector load/store uops go to `VecMemIQ`** (HWN-01, RULED 2026-11-25: the split mirrors the already-separated execution side — scalar load pipes and STA/STD lanes versus the Vector-LDU and Vector-STA pipelines with their own port parameters — so the IQ is no longer the one place scalar and vector memory ops mix; a scalar memory dispatch contends only for `MemIQ`, a vector LS dispatch only for `VecMemIQ`). The `AddressCalcFU`
 computes effective addresses (ADR 0008/0030) — the access itself is the LSQ's.
 
 ### 2.2 Per-cluster selection — cross-queue age arbiter ELIMINATED
@@ -78,17 +79,17 @@ supersedes ADR 0008's cross-queue arbiter concept and the former §2.2/§4.4 of 
 
 Each cluster issues up to its own `cfg_issue_width` instructions per cycle, oldest-first per its
 N×N age matrix (§4.3). Global instruction-age ordering across clusters is **not** enforced at
-issue (completion and commit order are the ROB's concern).
+issue (completion and commit order are the ROB's concern). The sixth cluster (`VecMemIQ`, HWN-01 — §2.1) follows the same form: its own N×N age matrix and independent oldest-first selection, with no cross-cluster age comparison.
 
 ### 2.3 Global IQ ID (ADR 0033 §1)
 
-Every IQ entry has a unique **global ID** `global_id = cluster_base + local_index`, carried at width `IdxW(IQSize)` (7 bits at the current total of 72)
-(Int 0–23, Mem 24–35, Branch 36–43, Float 44–55, Vector 56–71). IDs are recycled at deallocation;
+Every IQ entry has a unique **global ID** `global_id = cluster_base + local_index`, carried at width `IdxW(IQSize)` (7 bits at the current total of 88)
+(Int 0–23, Mem 24–35, Branch 36–43, Float 44–55, Vector 56–71, VecMem 72–87). IDs are recycled at deallocation;
 a recycled ID is protected against stale wakeups by the dealloc-time `consumer_mask` clear plus the
 receiver-side `producer_mask`/seqnum filter (§4.1, §5.4). Global IDs are the addressing key for:
 dependency registration (`iq_set_dependency`), wakeup broadcast masks, and the FU/LSQ completion
 pair `{cluster_id, iq_local_id}` (the pair is also carried on the LSQ insert payloads for the
-dispatch echo, §3.9). **Derived consequence of the Vector increase (2026-11-22):** the Vector cluster size of 16 (RULED 2026-11-20 — was 8) brings the cluster total to 72, past the 64-entry space the global ID's width and the 64-wide masks of §4.1 span; the size change is landed at its definitional sites (§2.1, §9) and the ID-width and mask-width reconciliation is resolved by the derivation landed 2026-11-22: the global-ID width is `IdxW(IQSize)` and the §4.1 masks are `IQSize`-wide, so both widths follow the cluster entry total rather than a fixed 64-entry space. At the current total (`IQSize = 72`) the ID width evaluates to 7 bits and each mask to 72 bits; a future cluster-size change re-derives both from the same parameters and cannot silently overflow the ID space.
+dispatch echo, §3.9). **Derived consequence of the Vector increase (2026-11-22):** the Vector cluster size of 16 (RULED 2026-11-20 — was 8) brings the cluster total to 72, past the 64-entry space the global ID's width and the 64-wide masks of §4.1 span; the size change is landed at its definitional sites (§2.1, §9) and the ID-width and mask-width reconciliation is resolved by the derivation landed 2026-11-22: the global-ID width is `IdxW(IQSize)` and the §4.1 masks are `IQSize`-wide, so both widths follow the cluster entry total rather than a fixed 64-entry space. At the current total (`IQSize = 88` — the HWN-01 VecMem split, RULED 2026-11-25, added the 16-entry VecMem cluster to the 72) the ID width evaluates to 7 bits and each mask to 88 bits; a future cluster-size change re-derives both from the same parameters and cannot silently overflow the ID space.
 
 ### 2.4 Wakeup engine (ADR 0033 + P3 round-4)
 
@@ -112,14 +113,20 @@ no dep-graph cleanup at squash. **The functional range key is the ROB allocation
 A store's two uops — **STA** (address uop; RS1 dependency) and
 **STD** (data uop; RS2 dependency) — two MemIQ entries sharing one seqnum/rob_idx, `uop_type`
 `'STA'`/`'STD'`, cross-linked by `paired_idx`. **Per-uop form (2026-11-22):** the pair is dispatched as two uop reqs (U-167) and occupies two entries, one per uop (§4.1) — ADR 0027's decomposition, the pairing link and the dealloc-at-issue rule below are unchanged; what the per-uop form retires is the single-req formation at insert. `_Avoid_: "Rename pre-splits memory ops",
-"MemIQ sees unified store"` (Round-8 grilling). STA/STD have no phys-reg dest and no consumers
+"MemIQ sees unified store"` (Round-8 grilling). STA/STD of a plain store have no phys-reg dest and no consumers
 (`consumer_mask` statically 0); they deallocate at issue (ADR 0033 §9 narrowing of ADR 0020).
+An SC's STA uop is the exception to that ground, not to the deallocation: it produces a phys
+dest (`rd`) and registers consumers, and still deallocates at issue — its completion obligation
+is carried by the LSQ-side state, never by the IQ entry (§5.8's SC lifetime rule, F12 fix).
 Loads get one **LDA** entry (produces a phys reg). Each uop's `iq_dispatch` returns its own index; the STA uop's return is the STA index (the handle §3.3's dependency routing keys on); ADR 0027's dependency rule is realized by `iq_set_dependency` routing (§3.3).
 
 **Paired-atomic slot ownership (ADR 0033 §9 addendum, plan-set 2026-09-07 Problem A):** when the LQ
 (LDA) half and SQ (STA) half of one paired atomic share one mem-IQ identity, exactly one owner
 fires `fu_real_complete` per slot per tick: **AMO → the LQ/LDA half owns; SC → the SQ side owns**
-(discriminator = insert-time `is_sc`/`is_atomic`, mutually exclusive).
+(discriminator = insert-time `is_sc`/`is_atomic`, mutually exclusive). For the SC the ownership
+is an obligation on the SQ side, not a lifetime claim on the slot: the STA entry deallocates at
+issue (§5.8), and the owed fire is carried by the VSQ entry and its `sc_verdict_pending` until
+the verdict — nothing keys the fire on the IQ slot's survival (§5.8's SC lifetime rule).
 
 ---
 
@@ -149,6 +156,7 @@ the uop's own `phys_src_reg[]`, a SINGLE `phys_dest_reg` (the uop's pdest; absen
 | `fu_real_complete` / `fu_real_complete_from_lsq` | FU form: `(cluster_id, iq_local_id)`; LSQ form: **`(mask[IQSize])`** | Real completion. **FU form:** broadcast `consumer_mask & ~acked_mask` (one wakeup event per valid pair — no ORing across producers), then **deallocate the entry** (single-fire per slot per tick — asserted; ADR 0033 round-5 G3). **LSQ form (U-043, RULED 2026-11-23):** the call carries an `IQSize`-wide bitmask of global entry IDs (bit = `cluster_base + iq_local_id`), assembled at the LSQ parent as the OR of all its producers' completions of the cycle; **every set bit settles in the call's cycle** — broadcast that entry's `consumer_mask & ~acked_mask` (the union over the mask's entries is the wakeup set the per-pair events would produce), then **deallocate the entry**; one bit is the entry's one fire, so single-fire per slot per tick holds by construction. The call is tid-less — occupancy is maintained from the entry's own tid at dealloc (§4.5). The `_from_lsq` twin exists only for `//=` one-to-one wiring (LSQ-owned LDA completions). |
 | `fu_early_complete` / `fu_early_complete_from_lsq` | `(cluster_id, iq_local_id, producer_seqnum=None)` | Speculative ack (§5.4): snapshot `last_ack_mask`, set `acked_mask`, broadcast the snapshot. `producer_seqnum` is diagnostic payload (the receiver-side mismatch suppression was proven dead and removed — P3 round-5). |
 | `fu_nack` | `(cluster_id, iq_local_id)` | Undo speculative ack (loads only): broadcast `last_ack_mask`, clear `acked_mask` (§5.4). |
+| `replay_notify` | `(tid, vsq_id, instruction_ref)` | **LSQ replay notification (Parent W33 — REQUIRED FOR LSQ V2, ADR 0058; [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2b W33, §3.6):** fired by the PSQ/NSQ side **once per replay** — when the PSQ-full search selects a victim, or the issuing store self-replays — carrying the victim's/waiter's identity (`tid`, `vsq_id`) and the Instruction reference its surviving NSQ holder holds. On the notify the IQ accepts the carried Instruction for **re-issue into the scheduling queue on the promotion path**: the named store is marked for re-issue and re-enters selection as a promotion-form arrival, as a fresh dispatch enters (the re-issue itself rides the W2/W4 promotion form on the LSQ side — Parent §3.6 rule 2). The notification is an edge, not a completion: it deallocates nothing and wakes no resident entry, and the re-issue source is guaranteed by the NSQ holder — every dispatched store holds a surviving NSQ entry until the commit pointer passes it (Parent §3.6 rule 6) — never by an IQ entry's survival. This row is the IQ-side mirror the W33 row owed, carrying the W33 tuple exactly. This statement is the IQ-side statement of the requirement — it mirrors the LSQ-side edge and adds no semantics — landed 2026-11-25 under the neighbor-touch rule: a change in a non-LSQ spec is authorized when that spec itself specifies the change as required for LSQ v2, as the head of this note does. |
 
 All three route by `cluster_id` to the producing cluster (the LSQ mask's bits route by their cluster ranges); `rdy()` is always true (bounded pending
 buffers). Completion bundles (`FUCompleteBundle`, `LSQExecuteRespBundle`) carry
@@ -174,7 +182,7 @@ There is **no commit walk of the IQ**; Commit operates on the ROB.
 
 `iq_issue(IQIssueReq)` — up to `cfg_issue_width` calls per cluster per cycle. `IQIssueReq` carries: the issuing uop (its micro-op bits and `uop_idx` — per-uop entry form, §4.1), `fu_idx` (**reserved — FU allocation is owned by FUPool at execute (ADR 0006 "FUPool owns
 Phase B"; CL baseline sends `fu_idx=0`)**, `squashed`, `rob_idx`, `alloc_no`, `sre_id`; MemIQ adds
-`uop_type` (`NONE`/`STA`/`STD`/`LDA`), `lq_idx`, `sq_idx`. ReadOperand consumes from a 1-cycle
+`uop_type` (`NONE`/`STA`/`STD`/`LDA`), `lq_idx`, `sq_idx`. `VecMemIQ`'s issue carries the vector LS uop to the Vector-LDU / Vector-STA pipelines at their existing port rates (the §3.9 echo pair rides the vector execute ports, §3.9) — the HWN-01 split changes which queue the uop waits in, not the execution side. ReadOperand consumes from a 1-cycle
 registered bundle (§6).
 
 ### 3.6 IQ ↔ ROB (SRE shadow) — ADR 0034 §6 + ADR 0042
@@ -209,7 +217,7 @@ the same `{cluster_id, iq_local_id}` pair that Dispatch computes from the `iq_di
 puts on the LSQ insert payloads: `entry_id` (the uop's one LSQ-side queue id — `lq_idx`/`vsq_id`),
 `mb_index` (MergeBuffer slot handle), `dest_vec_reg` (load-dest / store-src vector register). The
 same pair rides both vector execute ports (G-5 (ii)) so the fields are reachable at vector issue.
-`VectorLsIqSize` (§9) is the IQ-side bound the LSQ's vector admission gate reads.
+`VectorLsIqSize` (§9) is the IQ-side bound the LSQ's vector admission gate reads; under the HWN-01 split (RULED 2026-11-25) it is the size of the `VecMemIQ` cluster (§2.1), the entries above are that cluster's, and its numeric default is set (§9) — the OPEN below is only the W1 family's absence from the CL model.
 **OPEN:** none of the W1 family exists in the CL model yet — implement or re-rule before LSQv2
 admission (`LsInstEntries = ceil((VectorLsIqSize + NSQSize)/2)`) can size against it.
 
@@ -283,7 +291,7 @@ complete drain measure** (§7.4).
 `route_to_cluster(inst)`: canonical `params.py O3Params.get_cluster_for_opclass()` mapping
 (§2.1 table); `SYSTEM_PRIV` (SRET/MRET/MNRET) is re-marked to the **Branch** cluster's CSR SFU
 (ADR 0040) before mapping; unmapped/`No_OpClass` defaults to **Int** (R26). The parent re-derives
-the cluster from `op_class` inside `iq_dispatch` so parent and Dispatch always agree.
+the cluster from `op_class` inside `iq_dispatch` so parent and Dispatch always agree. Under the HWN-01 split (§2.1) the mapping sends vector load/store uops (the vector-form memory uops whose entries carry §3.9's echo fields) to `VecMemIQ` and scalar memory uops to `MemIQ`; each cluster's free-slot count gates its own dispatch, so a vector LS dispatch stalls only on `VecMemIQ` full and a scalar memory dispatch only on `MemIQ` full.
 
 ### 5.2 Dispatch insert (ADR 0033 §5) — combinational allocation, edge commit
 
@@ -323,7 +331,7 @@ the completing producer's wakeup mask (CL: scan `pending_add_consumers` at fire 
 ### 5.4 Wakeup, speculative ack, NACK (ADR 0033 §9–§12)
 
 **Real complete** (`fu_real_complete`): the producing cluster broadcasts `(producer_gid,
-producer_seqnum, consumer_mask & ~acked_mask)` to all 5 clusters (parent fan-out; one broadcast per
+producer_seqnum, consumer_mask & ~acked_mask)` to all 6 clusters (parent fan-out; one broadcast per
 valid pair on the FU form — **on the LSQ mask form (§3.2, U-043, RULED 2026-11-23) the parent decomposes the mask into its set bits and broadcasts each named entry in the same cycle; the union of those broadcasts is the per-pair wakeup set**). Each cluster decrements `pending_src_count` for entries whose own-GID bit is set,
 **filtered by `producer_mask` and the `producer_seqnums` compare** (P3 round-4 backstop; mismatch ⇒
 drop + `state_seqnum_mismatch_error`). On `count == 0 && !issued` the entry becomes ready. Then the
@@ -383,6 +391,7 @@ INSERTED (dispatch) → READY (count==0) → ISSUED (ReadOperand) → COMPLETED 
 - **STA/STD:** deallocate **at issue** (no phys dest, `consumer_mask` ≡ 0 — ADR 0033 §9 narrowing
   of ADR 0020). LDA: deallocate when the **LSQ** fires `fu_real_complete` (LSQ owns LDA
   completion — §2.6 paired-atomic rule for shared slots).
+- **SC lifetime rule (F12 fix, 2026-11-25 — REQUIRED FOR LSQ V2, Parent W23 / StoreUnit §3.4 #2):** an SC's STA entry deallocates at issue like any STA — the IQ entry's lifetime is issue-bounded for every store class — even though the bullet above's ground does not cover it (an SC has a phys dest `rd` and registered consumers). The `fu_real_complete` obligation for the SC is carried by the LSQ-side state — the VSQ entry and its `sc_verdict_pending`, which live until the verdict — and the SQ side fires it at resolution (StoreUnit §3.4 #2; §2.6's ownership rule). F3 lengthened the exposure this rule closes: an NC SC's completion fires **post-commit**, long after its IQ entry deallocated, so the obligation must not and does not ride the entry. **Nothing downstream may key a completion on the IQ entry's survival** — no fire, settle, or accounting step may require the SC's STA entry to be resident when the completion lands. This statement is the IQ-side statement of the requirement — it mirrors the LSQ-side contract and adds no semantics — landed 2026-11-25 under the neighbor-touch rule: a change in a non-LSQ spec is authorized when that spec itself specifies the change as required for LSQ v2, as the head of this note does.
 - **Squashed:** fast path — FUPool skips `compute()` and fires `fu_real_complete` **immediately at
   issue** (Q12; Q13 narrowed by P3 round-4: un-issued squashed loads are freed by their own NOP
   issue, never eagerly at squash). `sb_setReg` is **suppressed** for squashed completions; the
@@ -455,15 +464,15 @@ back to a not-issued wait (§5.4).
 
 | Parameter | Default | Description |
 |---|---|---|
-| `IQSize` | configurable | Total entries — `IQSize = IQSize_Int + IQSize_Mem + IQSize_Branch + IQSize_Float + IQSize_Vector` (Σ clusters = 72 at the current configuration); the global-ID width derived from this total is stated in §2.3 |
-| `IQSize_{Int,Mem,Branch,Float,Vector}` | 24/12/8/12/16 | Per-cluster entries = cluster_base partition (§2.1); the Vector value is 16 (RULED 2026-11-20 — was 8) |
-| `VectorLsIqSize` | config fact of the IQ | Vector-LS uop entry bound — **interface the LSQ requires** (ADR 0043 §20 G-5 family, §3.9); LSQv2 admission `LsInstEntries = ceil((VectorLsIqSize + NSQSize)/2)` reads it. One home: this table. **OPEN:** no numeric default until the W1 echo family lands. |
+| `IQSize` | configurable | Total entries — `IQSize = IQSize_Int + IQSize_Mem + IQSize_Branch + IQSize_Float + IQSize_Vector + VectorLsIqSize` (Σ clusters = 88 at the current configuration — the last term is the VecMem cluster, §2.1); the global-ID width derived from this total is stated in §2.3 |
+| `IQSize_{Int,Mem,Branch,Float,Vector,VecMem}` | 24/12/8/12/16/16 | Per-cluster entries = cluster_base partition (§2.1); the Vector value is 16 (RULED 2026-11-20 — was 8); the VecMem value is the `VectorLsIqSize` value (HWN-01, RULED 2026-11-25) |
+| `VectorLsIqSize` | 16 | The `VecMemIQ` cluster size (HWN-01, RULED 2026-11-25 — §2.1): the count of VecMemIQ entries, each holding one vector load/store uop — **interface the LSQ requires** (ADR 0043 §20 G-5 family, §3.9); LSQv2 admission `LsInstEntries = ceil((VectorLsIqSize + NSQSize)/2)` reads it. One home: this table. **Derivation:** the widest vector LS instruction splits into 8 uops (the maximum per-instruction uop count of the LSQv2 derivation), and the cluster holds at least two full vector LS instructions ⇒ 2 × 8 = 16. The former OPEN (no numeric default until the W1 echo family lands) is closed as to the numeric default by the HWN-01 ruling; the W1 echo family's absence from the CL model is a separate seam (§3.9) and stays open there. |
 | `MaxWidth`, `IssueWidth_{c}` | config | Dispatch width; per-cluster issue width (§2.2) |
 | `MaxSrcRegs`, `MaxDestRegs` | arch | Source/dest fan-in |
 | `ISS_LAT` | 2 | Merged signal-fire → operand-read latency (G-58); `WAKE_LEAD = 3` (G-61) |
 | `cfg_num_sres` | 4 | Per-thread SRE count (ADR 0034 §1) |
 | `SeqNumWidth` | 48 model / 16–32 HW | Diagnostic + `producer_seqnums` backstop width |
-| `ClusterIdWidth` | 3 | 0=Int, 1=Float, 2=Branch, 3=Vector, 4=Mem (note: global-ID base order differs — §2.1) |
+| `ClusterIdWidth` | 3 | 0=Int, 1=Float, 2=Branch, 3=Vector, 4=Mem, 5=VecMem (note: global-ID base order differs — §2.1) |
 | *(removed)* | — | `IQ_WAKE_SELECT_CYCLES` (G-58 merge), `IQ_MAX_WAKEUP_FANOUT` (no fanout cap in bitvector design — ADR 0033 OQ4), `SquashWidth` (lazy squash), `MDU_WakeupWidth` (MDU removed), `IQ_MEMDEPS_ZERO_FAST_PATH` / `IQ_INSERT_ACK_PIPELINED` / `IQ_UPDATE_FF_STAGES` / `IQ_CAM_PARTITION` (superseded shapes) |
 
 ---
