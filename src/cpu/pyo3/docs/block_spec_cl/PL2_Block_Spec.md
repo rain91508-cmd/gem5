@@ -460,7 +460,7 @@ Both entry points drive one reaction engine over `line_addr`. **Dual trigger (no
 
 - `PL2MemResp.error = 1` on a **fill** (store-allocated or load-allocated MSHR): `fault = 1` (memory access fault) is attached to every waiter response (`data = 0`); no array install; the MSHR frees. Load and store responses both carry `fault` (matching `LoadDCacheResp.fault` / `StoreDCacheResp.fault`, `FaultCodeWidth`).
 - `PL2MemResp.error = 1` on an **NC/IO** transaction: `fault = 1` on the single response.
-- `PL2MemResp.error = 1` on a **writeback**: there is no architectural consumer for a store that already completed; the implementation raises a debug assertion flag (`state_wb_err_sticky`) and continues. Assumed decision (§11.2).
+- `PL2MemResp.error = 1` on a **writeback**: PL2 emits `async_fault_record` with type `store_writeback` and the writeback's line address (the address its writeback buffer holds), with platform attribution (LSQv2 Block §3.8; RULED (a), 2026-11-26) — the record is a platform error-log entry, not a fault of any instruction, and no already-completed store is faulted retroactively. The debug assertion flag (`state_wb_err_sticky`) is also set, and the writeback entry still frees. This supersedes the former assumed decision (§11.2) under which the flag was the error's only record because no architectural consumer existed; the §3.8 output is that consumer.
 - `fault` encoding: `0` = none, `1` = memory access fault. Any future fault codes append in `FaultCodeWidth` (8) without contract change.
 
 ### 3.10 Memory-Port Arbitration
@@ -754,7 +754,7 @@ The stub L1D also plays the L1D-side rules (P4/P6/P7) by construction; a joint i
 | Legacy `pymtl3/pl2_cache.py` migration | Superseded by this block (§11.3); migrating its importers is out of scope this round. |
 | Fence `has_stores_to_wb` PL2-empty gate | **MANDATORY since ADR 0045** (I8, §0 ruling block): the gate must see SQ-empty ∧ Sbuffer-empty; specified in the PSQ/Commit specs. | — |
 | Snoop/probe port to PL2 | PL2 receives no probes (P6); if a coherent-snoop producer appears, the E1 release port (LSQv2 §3.2) is the integration point — a future decision. |
-| Writeback-error reporting path | Sticky debug flag only (§3.9); any architectural reporting needs a consumer that does not exist yet. |
+| Writeback-error reporting path | ~~Sticky debug flag only (§3.9); any architectural reporting needs a consumer that does not exist yet.~~ **CLOSED (RULED (a), 2026-11-26):** the consumer is the `async_fault_record` output (LSQv2 Block §3.8); PL2 emits it on a writeback error with platform attribution (§3.9), and the sticky debug flag remains as a debug aid. |
 | Prefetching | None; only demand fills. Future PL2 enhancement. |
 
 **v1 tie-offs (upstream; ADR 0044):** LSQ v2 is not yet implemented — the LSQ v1 producers tie `memory_type = 0` (`CACHEABLE`), `bank_map = []` (scalar contiguous), and `cflow_hint = idx` at the request sites. PL2 needs no tie-off itself: it treats the tied values as ordinary inputs and echoes `cflow_hint` as received.
@@ -788,7 +788,7 @@ The stub L1D also plays the L1D-side rules (P4/P6/P7) by construction; a joint i
 - **Coalescing is same-access-class only** (I5). Alternative rejected: load+store cross-class coalescing — a fill must merge stores in program order and answer loads pre-merge data only via per-waiter extraction; cross-class merge ordering is subtle and the two-MSHR serialization keeps per-line ordering trivially correct.
 - **In-flight fill vs concurrent cbo command:** the command acts on the current copy; a later fill re-installs fresh data (§3.6/§3.7). Alternative rejected: canceling the in-flight fill — adds MSHR abort machinery for a corner the LSQ's cflow ordering already fences.
 - **Already-pushed stale content is corrected by "a later push refreshes"** (P4 assumption, §3.6) — requires the L1D-side rule (owned by [L1DCache_Block_Spec.md](L1DCache_Block_Spec.md) §0).
-- **Writeback errors set a sticky debug flag only** (§3.9). Alternative rejected: faulting a retired store retroactively — no consumer exists.
+- ~~**Writeback errors set a sticky debug flag only** (§3.9). Alternative rejected: faulting a retired store retroactively — no consumer exists.~~ **SUPERSEDED (RULED (a), 2026-11-26):** writeback errors emit the `async_fault_record` (LSQv2 Block §3.8, type `store_writeback`, platform attribution) as their architectural reporting path, and the sticky debug flag is retained as a debug aid (§3.9). The rejected alternative stands rejected: no retired store is faulted retroactively — the record is a platform error-log entry, not an instruction's fault.
 - **`fault` encoding = 0 none / 1 memory access fault** (§3.9); aligns with the frozen `fault` fields' "0 = no fault" contract (ADR 0023 reserves the field).
 - **MSHR waiter response order is FIFO within an entry, capped at `DcacheReadPorts` load resps/cycle** (§3.4); stragglers resume via `resp_issued`.
 
