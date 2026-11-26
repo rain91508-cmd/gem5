@@ -29,6 +29,13 @@ concurrency:
 # per-test perm stays reproducible from the recorded `perm=` in the report.
 env:
     PYO3_BASE_SEED: ${{ github.run_id }}
+    # ACT4 arch-test host count: spread the run job across this many
+    # runners -- GitHub's concurrent-runner limit. The plan job derives
+    # the shard count from the built ELF count as
+    # min(PYO3_ARCH_TEST_HOSTS, count), so all hosts are used whenever
+    # there are at least that many tests, and fewer tests simply use
+    # fewer hosts (one shard per test at most).
+    PYO3_ARCH_TEST_HOSTS: '20'
 
 jobs:
     pre-commit:
@@ -521,6 +528,13 @@ jobs:
     # (exit_code == 1 => PASS), so _run_one_test_worker.py runs these ELFs
     # unmodified.
     #
+    # Sharding: the run job is split across runners with PYO3_SHARD, like
+    # the -v- suite, except the shard count is dynamic: a plan job derives
+    # it from the built ELF count to spread the tests across up to
+    # PYO3_ARCH_TEST_HOSTS hosts -- GitHub's concurrent-runner limit
+    # (264 ELFs -> 20 hosts of 13-14 tests today). In-host, the runner
+    # still fans out nproc-wide on its own.
+    #
     # GATE STATUS: report-only while the first ACT4 divergence (stale-source
     # load-to-use on I-add-00, cosim-confirmed) is being debugged. The suite
     # header `# suite=arch-test-p` lands the rows in their own report
@@ -532,6 +546,9 @@ jobs:
         name: pyo3 / build arch-test ELFs (ACT4)
         runs-on: ubuntu-24.04
         timeout-minutes: 120
+        # Consumed by pyo3-arch-tests-plan to size the run-job matrix.
+        outputs:
+            elf-count: ${{ steps.collect.outputs.elf-count }}
         steps:
             - uses: actions/checkout@v4
 
@@ -547,12 +564,26 @@ jobs:
                   EXTENSIONS: 'I,M,A,F,D,C'
               run: ./build_riscv_arch_tests.sh
 
+            # Stage exactly the rv64i/ tree the runner searches, plus a
+            # top-level manifest file. The manifest is load-bearing:
+            # upload-artifact roots the artifact at the least common
+            # ancestor of all uploaded files, so with rv64i/ as the only
+            # top-level entry the root would collapse into rv64i/ itself
+            # and the run job's extraction would land one level short
+            # (elfs/I/... instead of elfs/rv64i/I/...). With the manifest
+            # present the LCA is this staging dir, the artifact contents
+            # are exactly {elf-manifest.txt, rv64i/**}, and extraction
+            # into the run job's elfs/ dir yields elfs/rv64i/**.
             - name: Collect the ELFs
+              id: collect
               run: |
                   mkdir -p "$RUNNER_TEMP/arch-elfs"
-                  find src/cpu/pyo3/riscv-arch-test/work/pyo3-o3cl-rv64/elfs \
-                       -name '*.elf' -exec cp --parents -t "$RUNNER_TEMP/arch-elfs" {} +
-                  echo "collected $(find "$RUNNER_TEMP/arch-elfs" -name '*.elf' | wc -l) ELFs"
+                  cp -r src/cpu/pyo3/riscv-arch-test/work/pyo3-o3cl-rv64/elfs/rv64i \
+                        "$RUNNER_TEMP/arch-elfs/rv64i"
+                  (cd "$RUNNER_TEMP/arch-elfs" && find rv64i -name '*.elf' | sort > elf-manifest.txt)
+                  count=$(find "$RUNNER_TEMP/arch-elfs" -name '*.elf' | wc -l)
+                  echo "collected $count ELFs"
+                  echo "elf-count=$count" >> "$GITHUB_OUTPUT"
 
             - uses: actions/upload-artifact@v4
               with:
@@ -561,11 +592,57 @@ jobs:
                   retention-days: 7
                   if-no-files-found: error
 
-    pyo3-arch-tests:
-        name: pyo3 / arch-test regression (ACT4, report-only)
+    # Sizes the run job's matrix: shard count = min(PYO3_ARCH_TEST_HOSTS,
+    # ELF count) -- spread across all available hosts, one shard per test
+    # at most -- emitted as a JSON index list for fromJSON. Pure arithmetic
+    # on the build job's output -- no checkout needed.
+    pyo3-arch-tests-plan:
+        name: pyo3 / plan arch-test shards (ACT4)
         runs-on: ubuntu-24.04
-        timeout-minutes: 240
+        timeout-minutes: 10
         needs: [pyo3-arch-tests-build]
+        outputs:
+            shards: ${{ steps.plan.outputs.shards }}
+            shard-count: ${{ steps.plan.outputs.shard-count }}
+        steps:
+            - name: Compute the shard list
+              id: plan
+              env:
+                  ELF_COUNT: ${{ needs.pyo3-arch-tests-build.outputs.elf-count }}
+              run: |
+                  hosts="${PYO3_ARCH_TEST_HOSTS:-20}"
+                  count="${ELF_COUNT:-0}"
+                  # Defensive: a missing/zero count cannot reach here in
+                  # practice (the build job's upload hard-errors when no
+                  # ELFs were collected), but if it ever did, emit [1] so
+                  # one run-job instance starts and the runner's zero-test
+                  # guard fails loudly -- an empty matrix would instead
+                  # collapse the run job with a cryptic matrix error.
+                  if ! [[ "$count" =~ ^[0-9]+$ ]] || [ "$count" -lt 1 ]; then
+                      shards='[1]'
+                      n=1
+                  else
+                      n=$(( count < hosts ? count : hosts ))
+                      shards=$(printf '[%s]' "$(seq -s ',' 1 "$n")")
+                  fi
+                  echo "arch-test plan: $count ELFs, up to $hosts hosts -> $n shard(s): $shards"
+                  echo "shards=$shards" >> "$GITHUB_OUTPUT"
+                  echo "shard-count=$n" >> "$GITHUB_OUTPUT"
+
+    pyo3-arch-tests:
+        name: pyo3 / arch-test regression (ACT4, report-only) shard ${{ matrix.shard }}/${{ needs.pyo3-arch-tests-plan.outputs.shard-count }}
+        runs-on: ubuntu-24.04
+        # At most ceil(count/20) tests/host (14 at 264 ELFs), nproc-wide
+        # in-host (4 vCPU runner): the pathological bound is ceil(14/4) =
+        # 4 waves x the 900s per-test timeout = 60 min if every test wedged
+        # to its timeout; 75 leaves setup/download headroom. Passing tests
+        # finish far below the timeout.
+        timeout-minutes: 75
+        needs: [pyo3-arch-tests-build, pyo3-arch-tests-plan]
+        strategy:
+            fail-fast: false
+            matrix:
+                shard: ${{ fromJSON(needs.pyo3-arch-tests-plan.outputs.shards) }}
         steps:
             - uses: actions/checkout@v4
 
@@ -582,11 +659,13 @@ jobs:
             # ACT4 prologue is ~10x an rv64ui-p test and the known divergence
             # wedges I-add-00-class tests into their RAM-console failure
             # path, so a stuck row costs ~15 min instead of poisoning the
-            # job.
-            - name: Run the arch-test regression
+            # job. PYO3_SHARD gives this host every S-th test (S = shard
+            # count from the plan job, at most PYO3_ARCH_TEST_HOSTS).
+            - name: Run the arch-test regression (this shard)
               working-directory: src/cpu/pyo3
               env:
-                  PYO3_RESULTS_FILE: ${{ github.workspace }}/results/arch-test.txt
+                  PYO3_SHARD: ${{ matrix.shard }}/${{ needs.pyo3-arch-tests-plan.outputs.shard-count }}
+                  PYO3_RESULTS_FILE: ${{ github.workspace }}/results/arch-test-${{ matrix.shard }}.txt
                   PYO3_ARCH_RESULTS_DIR: ${{ github.workspace }}/results/rows
               run: ./run_all_arch_tests.sh 900 300000
 
@@ -594,7 +673,7 @@ jobs:
               if: always()
               uses: actions/upload-artifact@v4
               with:
-                  name: pyo3-results-arch-test
+                  name: pyo3-results-arch-test-${{ matrix.shard }}
                   path: ${{ github.workspace }}/results
                   retention-days: 14
 
@@ -634,7 +713,11 @@ jobs:
               with:
                   python-version: '3.12'
 
-            # One artifact per suite/shard, all landing in results/.
+            # One artifact per suite/shard, all landing in results/. The
+            # pattern covers every shard artifact: pyo3-results-v-<k> and
+            # pyo3-results-arch-test-<k> alike (merge-multiple flattens them
+            # into the one results dir; per-shard file names keep them from
+            # colliding).
             # Tolerate "no artifacts matched": that happens when the build job
             # died and no suite ran at all. The gate step below reports that
             # case explicitly instead of this step's generic failure.

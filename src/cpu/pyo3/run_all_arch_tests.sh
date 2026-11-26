@@ -87,6 +87,49 @@ if [ -n "${PYO3_SHARD:-}" ]; then
   TESTS=("${T_OUT[@]}"); ELFS=("${E_OUT[@]}")
 fi
 
+# One atomic result line per test: collect per-test lines in per-test temp
+# files under the results dir when CI persistence is on, else stream to
+# stdout only (no mktemp churn on local runs). (Defined here, ahead of the
+# zero-test guard, because the guard persists through persist_results.)
+RESULTS_DIR="${PYO3_ARCH_RESULTS_DIR:-}"
+if [ -n "${PYO3_RESULTS_FILE:-}" ] && [ -n "$RESULTS_DIR" ]; then
+  mkdir -p "$RESULTS_DIR"
+fi
+
+# CI persist (make_ci_report.py grammar). The suite header routes these rows
+# into their own report section.
+persist_results() {
+  [ -z "${PYO3_RESULTS_FILE:-}" ] || [ -z "$RESULTS_DIR" ] && return 0
+  mkdir -p "$(dirname "$PYO3_RESULTS_FILE")" || return 0
+  GEM5_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+  GEM5_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  {
+    echo "# suite=${PYO3_SUITE_NAME:-arch-test-p}"
+    echo "# sched_mode=${PYO3_SCHED_MODE:-pinned}"
+    echo "# shard=${PYO3_SHARD:-none}"
+    echo "# base_seed=${BASE_SEED}"
+    if [ -n "$GEM5_SHA" ]; then
+      echo "# gem5_sha=${GEM5_SHA}"
+      echo "# gem5_ref=${GEM5_REF:-unknown}"
+    fi
+    for (( i = 0; i < ${#TESTS[@]}; i++ )); do
+      cat "$RESULTS_DIR/row-${TESTS[$i]}.txt" 2>/dev/null
+    done
+  } > "$PYO3_RESULTS_FILE"
+  echo "results written to $PYO3_RESULTS_FILE"
+}
+
+# Zero discovered tests is a harness/layout error, never a test result:
+# the ELF hand-off (or a wrong PYO3_ARCH_ELF_DIR) left nothing where
+# discovery looks. Fail loudly — after persisting the header-only results
+# file so make_ci_report.py keeps parsing — instead of exiting green on
+# an empty report. Exit 2 matches the invalid-PYO3_SHARD harness error.
+if [ "${#TESTS[@]}" -eq 0 ]; then
+  echo "ERROR: no arch-test ELFs discovered in ELF_DIR=$ELF_DIR (harness/layout error, not a test failure)" >&2
+  persist_results
+  exit 2
+fi
+
 run_one() {
   local name="$1" elf="$2"
   if [ ! -f "$elf" ]; then printf "%-24s MISSING\n" "$name"; return 0; fi
@@ -133,14 +176,6 @@ export WORKER TIMEOUT MAX_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY BAS
 echo "=== ACT4 arch-test regression (PYMTL3_SEED=0 PYTHONHASHSEED=0, perm_base=${BASE_SEED}) ==="
 echo "tests=${#TESTS[@]} timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} elf_dir=$ELF_DIR copy=${PYO3_PYMTL3_COPY:-<unset/canonical>}"
 echo ""
-
-# One atomic result line per test: collect per-test lines in per-test temp
-# files under the results dir when CI persistence is on, else stream to
-# stdout only (no mktemp churn on local runs).
-RESULTS_DIR="${PYO3_ARCH_RESULTS_DIR:-}"
-if [ -n "${PYO3_RESULTS_FILE:-}" ] && [ -n "$RESULTS_DIR" ]; then
-  mkdir -p "$RESULTS_DIR"
-fi
 
 run_all() {
   local i name elf
@@ -190,28 +225,6 @@ else
   echo "(stream file unavailable in stdout-only mode — see per-test lines above)"
 fi
 
-# CI persist (make_ci_report.py grammar). The suite header routes these rows
-# into their own report section.
-persist_results() {
-  [ -z "${PYO3_RESULTS_FILE:-}" ] || [ -z "$RESULTS_DIR" ] && return 0
-  mkdir -p "$(dirname "$PYO3_RESULTS_FILE")" || return 0
-  GEM5_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
-  GEM5_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  {
-    echo "# suite=${PYO3_SUITE_NAME:-arch-test-p}"
-    echo "# sched_mode=${PYO3_SCHED_MODE:-pinned}"
-    echo "# shard=${PYO3_SHARD:-none}"
-    echo "# base_seed=${BASE_SEED}"
-    if [ -n "$GEM5_SHA" ]; then
-      echo "# gem5_sha=${GEM5_SHA}"
-      echo "# gem5_ref=${GEM5_REF:-unknown}"
-    fi
-    for (( i = 0; i < ${#TESTS[@]}; i++ )); do
-      cat "$RESULTS_DIR/row-${TESTS[$i]}.txt" 2>/dev/null
-    done
-  } > "$PYO3_RESULTS_FILE"
-  echo "results written to $PYO3_RESULTS_FILE"
-}
 persist_results
 
 exit 0
