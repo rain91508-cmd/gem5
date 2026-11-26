@@ -873,15 +873,15 @@ class TestE2EMispredictToCommit:
             commit_calls
         ), "iew_to_commit never fired — BEQ did not propagate through pipeline"
         req = commit_calls[0]
-        assert req.ic_squash[0] is True
-        assert req.ic_squash_seqnum[0] == 77
-        assert req.ic_include_squash_inst[0] is False
-        assert len(req.ic_mispredict_inst) == 1
-        assert req.ic_mispredict_inst[0].ic_misp_inst_seqnum == 77
+        # ADR-0057 §4: the branch corrective rides its own slot; the
+        # slot's identity carries the include=False semantics.
+        assert req.ic_squash_branch[0] is not None
+        assert req.ic_squash_branch[0].seqnum == 77
+        assert req.ic_squash_lsq[0] is None
 
     def test_mispredict_per_thread_isolation(self):
-        """Mispredict on tid=1 must set ic_squash[1]=True and
-        ic_squash[0]=False (no cross-thread squash)."""
+        """Mispredict on tid=1 must fill ic_squash_branch[1] and leave
+        ic_squash_branch[0] empty (no cross-thread squash)."""
         # IEWToCommitReq dataclass sizes its per-thread lists from P.MaxThreads
         # (global default=1). Temporarily raise to 2 so the req built inside
         # up_mispredict can hold tid=1 entries. Restored in finally.
@@ -915,10 +915,14 @@ class TestE2EMispredictToCommit:
 
             assert commit_calls, "iew_to_commit never fired"
             req = commit_calls[0]
-            assert req.ic_squash[1] is True, "ic_squash[1] should be True"
-            assert req.ic_squash[0] is False, "ic_squash[0] should be False"
-            assert req.ic_squash_seqnum[1] == 300
-            assert req.ic_next_pc[1] == 0x4000
+            assert (
+                req.ic_squash_branch[1] is not None
+            ), "ic_squash_branch[1] should be filled"
+            assert (
+                req.ic_squash_branch[0] is None
+            ), "ic_squash_branch[0] should be empty"
+            assert req.ic_squash_branch[1].seqnum == 300
+            assert req.ic_squash_branch[1].next_pc == 0x4000
         finally:
             P.MaxThreads = _saved_mt
 
@@ -2945,31 +2949,29 @@ class TestE2EPureMispredictToCommit:
         req_out = calls[0]
         # Field 1: ic_squash[tid] - must be True for tid=0
         assert (
-            req_out.ic_squash[0] is True
-        ), f"ic_squash[0]: expected True, got {req_out.ic_squash[0]}"
+            req_out.ic_squash_branch[0] is not None
+        ), f"ic_squash_branch[0]: expected filled, got {req_out.ic_squash_branch[0]}"
         # Field 2: ic_squash_seqnum[tid] - must be the mispredicted seqnum
         assert (
-            req_out.ic_squash_seqnum[0] == 50
-        ), f"ic_squash_seqnum[0]: expected 50, got {req_out.ic_squash_seqnum[0]}"
+            req_out.ic_squash_branch[0].seqnum == 50
+        ), f"ic_squash_seqnum[0]: expected 50, got {req_out.ic_squash_branch[0].seqnum}"
         # Field 3: ic_next_pc[tid] - must be actual_target (pc + imm)
         expected_target = 0x1000 + 0x100
-        assert req_out.ic_next_pc[0] == expected_target, (
+        assert req_out.ic_squash_branch[0].next_pc == expected_target, (
             f"ic_next_pc[0]: expected {hex(expected_target)}, "
-            f"got {hex(req_out.ic_next_pc[0])}"
+            f"got {hex(req_out.ic_squash_branch[0].next_pc)}"
         )
         # Field 4: ic_branch_taken[tid] - must be True (branch was taken)
         assert (
-            req_out.ic_branch_taken[0] is True
-        ), f"ic_branch_taken[0]: expected True, got {req_out.ic_branch_taken[0]}"
+            req_out.ic_squash_branch[0].branch_taken is True
+        ), f"ic_branch_taken[0]: expected True, got {req_out.ic_squash_branch[0].branch_taken}"
         # Field 5: ic_include_squash_inst[tid] - False (branch already executed)
-        assert req_out.ic_include_squash_inst[0] is False, (
-            f"ic_include_squash_inst[0]: expected False, "
-            f"got {req_out.ic_include_squash_inst[0]}"
-        )
+        # ADR-0057 §4: include=False is the branch slot's identity --
+        # the LSQ slot stays empty.
+        assert req_out.ic_squash_lsq[0] is None
         # Field 6: ic_mispredict_inst[] - must have 1 entry
-        assert len(req_out.ic_mispredict_inst) == 1, (
-            f"ic_mispredict_inst: expected 1 entry, "
-            f"got {len(req_out.ic_mispredict_inst)}"
+        assert (
+            sum(1 for x in req_out.ic_squash_branch if x is not None) == 1
         )
 
     def test_bne_not_taken_pred_taken_fires_iew_to_commit(self):
@@ -3020,18 +3022,18 @@ class TestE2EPureMispredictToCommit:
         assert calls, f"iew_to_commit never fired after {ticks} ticks"
 
         req_out = calls[0]
-        assert req_out.ic_squash[0] is True
-        assert req_out.ic_squash_seqnum[0] == 51
+        assert req_out.ic_squash_branch[0] is not None
+        assert req_out.ic_squash_branch[0].seqnum == 51
         # Not taken -> next_pc = pc + 4
         assert (
-            req_out.ic_next_pc[0] == 0x1004
-        ), f"ic_next_pc[0]: expected 0x1004, got {hex(req_out.ic_next_pc[0])}"
-        assert req_out.ic_branch_taken[0] is False, (
+            req_out.ic_squash_branch[0].next_pc == 0x1004
+        ), f"ic_next_pc[0]: expected 0x1004, got {hex(req_out.ic_squash_branch[0].next_pc)}"
+        assert req_out.ic_squash_branch[0].branch_taken is False, (
             f"ic_branch_taken[0]: expected False (not taken), "
-            f"got {req_out.ic_branch_taken[0]}"
+            f"got {req_out.ic_squash_branch[0].branch_taken}"
         )
-        assert req_out.ic_include_squash_inst[0] is False
-        assert len(req_out.ic_mispredict_inst) == 1
+        assert req_out.ic_squash_lsq[0] is None
+        assert sum(1 for x in req_out.ic_squash_branch if x is not None) == 1
 
     def test_jal_unconditional_pred_not_taken_fires_iew_to_commit(self):
         """JAL x10, +0x100 (unconditional jump -> always taken).
@@ -3073,16 +3075,16 @@ class TestE2EPureMispredictToCommit:
         assert calls, f"iew_to_commit never fired after {ticks} ticks"
 
         req_out = calls[0]
-        assert req_out.ic_squash[0] is True
-        assert req_out.ic_squash_seqnum[0] == 52
+        assert req_out.ic_squash_branch[0] is not None
+        assert req_out.ic_squash_branch[0].seqnum == 52
         expected_target = 0x1000 + 0x100
-        assert req_out.ic_next_pc[0] == expected_target, (
+        assert req_out.ic_squash_branch[0].next_pc == expected_target, (
             f"ic_next_pc[0]: expected {hex(expected_target)}, "
-            f"got {hex(req_out.ic_next_pc[0])}"
+            f"got {hex(req_out.ic_squash_branch[0].next_pc)}"
         )
-        assert req_out.ic_branch_taken[0] is True
-        assert req_out.ic_include_squash_inst[0] is False
-        assert len(req_out.ic_mispredict_inst) == 1
+        assert req_out.ic_squash_branch[0].branch_taken is True
+        assert req_out.ic_squash_lsq[0] is None
+        assert sum(1 for x in req_out.ic_squash_branch if x is not None) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -4442,39 +4444,37 @@ class TestE2EPureMemViolationToCommit:
 
         # ic_squash[0] = True
         assert (
-            req.ic_squash[0] is True
-        ), f"ic_squash[0]: expected True, got {req.ic_squash[0]}"
+            req.ic_squash_lsq[0] is not None
+        ), f"ic_squash_lsq[0]: expected filled, got {req.ic_squash_lsq[0]}"
 
         # ic_squash_seqnum[0] = 10 (load seqnum)
-        assert req.ic_squash_seqnum[0] == 10, (
+        assert req.ic_squash_lsq[0].seqnum == 10, (
             f"ic_squash_seqnum[0]: expected 10 (load seqnum), "
-            f"got {req.ic_squash_seqnum[0]}"
+            f"got {req.ic_squash_lsq[0].seqnum}"
         )
 
         # ic_next_pc[0] = 0x2000 (load PC)
-        assert req.ic_next_pc[0] == 0x2000, (
+        assert req.ic_squash_lsq[0].next_pc == 0x2000, (
             f"ic_next_pc[0]: expected 0x2000 (load PC), "
-            f"got {hex(req.ic_next_pc[0])}"
+            f"got {hex(req.ic_squash_lsq[0].next_pc)}"
         )
 
         # ic_include_squash_inst[0] = True (include load in squash —
         # matches gem5 iew.cc:516 "Must include the memory violator in
         # the squash"; load is re-fetched so forward_query can supply
         # store data on re-execution)
-        assert req.ic_include_squash_inst[0] is True, (
-            f"ic_include_squash_inst[0]: expected True (include load in "
-            f"squash), got {req.ic_include_squash_inst[0]}"
-        )
+        # ADR-0057 §4: include=True is the LSQ slot's identity.
+        assert req.ic_squash_lsq[0].kind == "violation"
 
         # ic_mispredict_inst = [] (not a branch mispredict)
         assert (
-            req.ic_mispredict_inst == []
-        ), f"ic_mispredict_inst: expected [], got {req.ic_mispredict_inst}"
+            req.ic_squash_branch[0] is None
+        ), f"ic_squash_branch[0]: expected None, got {req.ic_squash_branch[0]}"
 
         # ic_branch_taken[0] = False
-        assert req.ic_branch_taken[0] is False, (
-            f"ic_branch_taken[0]: expected False, "
-            f"got {req.ic_branch_taken[0]}"
+        assert req.ic_squash_branch[0] is None, (
+            f"ic_squash_branch[0]: expected None, "
+            f"got {req.ic_squash_branch[0]}"
         )
 
 
@@ -4522,52 +4522,50 @@ def test_violation_push_sink_to_mempending():
 
     # ic_squash[0] = True (squash the violating thread)
     assert (
-        req.ic_squash[0] is True
-    ), f"ic_squash[0]: expected True, got {req.ic_squash[0]}"
+        req.ic_squash_lsq[0] is not None
+    ), f"ic_squash_lsq[0]: expected filled, got {req.ic_squash_lsq[0]}"
 
     # ic_squash_seqnum[0] = 42 (load seqnum — squash load and younger)
-    assert req.ic_squash_seqnum[0] == 42, (
+    assert req.ic_squash_lsq[0].seqnum == 42, (
         f"ic_squash_seqnum[0]: expected 42 (load_seq from push), "
-        f"got {req.ic_squash_seqnum[0]}"
+        f"got {req.ic_squash_lsq[0].seqnum}"
     )
 
     # ic_squash_rob_idx[0] = 7 (violator's ROB slot — Commit resolves it to
     # the load's BB row, which becomes the squash anchor)
-    assert req.ic_squash_rob_idx[0] == 7, (
+    assert req.ic_squash_lsq[0].rob_idx == 7, (
         f"ic_squash_rob_idx[0]: expected 7 (violator_rob_idx from push), "
-        f"got {req.ic_squash_rob_idx[0]}"
+        f"got {req.ic_squash_lsq[0].rob_idx}"
     )
 
     # ic_squash_sre_id[0] = 3 (violator's SRE id — Commit's SRE cancel test
     # indexes the load's own epoch; Design B/A' removed the seqnum fall-back)
-    assert req.ic_squash_sre_id[0] == 3, (
+    assert req.ic_squash_lsq[0].sre_id == 3, (
         f"ic_squash_sre_id[0]: expected 3 (violator_sre_id from push), "
-        f"got {req.ic_squash_sre_id[0]}"
+        f"got {req.ic_squash_lsq[0].sre_id}"
     )
 
     # ic_next_pc[0] = 0x80000123 (load PC — re-fetch from the load onwards)
-    assert req.ic_next_pc[0] == 0x80000123, (
+    assert req.ic_squash_lsq[0].next_pc == 0x80000123, (
         f"ic_next_pc[0]: expected 0x80000123 (load_pc from push), "
-        f"got {hex(req.ic_next_pc[0])}"
+        f"got {hex(req.ic_squash_lsq[0].next_pc)}"
     )
 
     # ic_include_squash_inst[0] = True (include the load in the squash so
     # forward_query can supply store data on re-execution — gem5 iew.cc:516)
-    assert req.ic_include_squash_inst[0] is True, (
-        f"ic_include_squash_inst[0]: expected True, "
-        f"got {req.ic_include_squash_inst[0]}"
-    )
+    # ADR-0057 §4: include=True is the LSQ slot's identity.
+    assert req.ic_squash_lsq[0].kind == "violation"
 
     # ic_mispredict_inst = [] (memory violation, not a branch mispredict)
-    assert req.ic_mispredict_inst == [], (
-        f"ic_mispredict_inst: expected [] (memory violation), "
-        f"got {req.ic_mispredict_inst}"
+    assert req.ic_squash_branch[0] is None, (
+        f"ic_squash_branch[0]: expected None (memory violation), "
+        f"got {req.ic_squash_branch[0]}"
     )
 
     # ic_branch_taken[0] = False (not a branch)
     assert (
-        req.ic_branch_taken[0] is False
-    ), f"ic_branch_taken[0]: expected False, got {req.ic_branch_taken[0]}"
+        req.ic_squash_branch[0] is None
+    ), f"ic_squash_branch[0]: expected None, got {req.ic_squash_branch[0]}"
 
     # The queue must be drained by up_violation (one OLDEST entry per
     # cycle; single entry here → queue returns to empty).
@@ -4607,13 +4605,13 @@ def test_violation_queue_multi_entry_oldest_first():
         f"got {len(commit_calls)}"
     )
     req = commit_calls[0]
-    assert req.ic_squash_seqnum[0] == 17, (
+    assert req.ic_squash_lsq[0].seqnum == 17, (
         f"expected the OLDEST violation (load_seq=17) drained first, "
-        f"got {req.ic_squash_seqnum[0]}"
+        f"got {req.ic_squash_lsq[0].seqnum}"
     )
-    assert req.ic_next_pc[0] == 0x80000100
-    assert req.ic_squash_rob_idx[0] == 5
-    assert req.ic_squash_sre_id[0] == 2
+    assert req.ic_squash_lsq[0].next_pc == 0x80000100
+    assert req.ic_squash_lsq[0].rob_idx == 5
+    assert req.ic_squash_lsq[0].sre_id == 2
     # One-per-cycle drain: the younger entry must still be queued.
     assert len(dut.violation_sink.pending_violation_queue) == 1, (
         f"expected 1 entry left, got "
@@ -4625,11 +4623,11 @@ def test_violation_queue_multi_entry_oldest_first():
 
     assert len(commit_calls) == 2
     req2 = commit_calls[1]
-    assert req2.ic_squash_seqnum[0] == 42, (
+    assert req2.ic_squash_lsq[0].seqnum == 42, (
         f"expected the remaining violation (load_seq=42) drained second, "
-        f"got {req2.ic_squash_seqnum[0]}"
+        f"got {req2.ic_squash_lsq[0].seqnum}"
     )
-    assert req2.ic_next_pc[0] == 0x80000200
+    assert req2.ic_squash_lsq[0].next_pc == 0x80000200
     assert dut.violation_sink.pending_violation_queue == [], (
         "queue not fully drained after two cycles"
     )
@@ -6632,18 +6630,15 @@ class TestE2EPureFaultPreExecPath:
 
 
 class TestE2EPureViolationBeatsMispredict:
-    """F10: Memory violation wins over branch mispredict in the same cycle.
+    """F10 (ADR-0057 §4/§5 form): violation and mispredict COEXIST.
 
-    IEWCL.up_mispredict checks pending_mem_violation FIRST (Priority 1),
-    then pending_mispredict (Priority 2). When both are set in the same
-    cycle, the memory violation fires iew_to_commit and the mispredict
-    is silently dropped (only ONE squash direction per thread per cycle).
-
-    This test uses one-time initial state setup (allowed by the strict
-    bar) to set BOTH:
-      - pending_mem_violation (via LQCoreCL pending_violation_* fields)
-      - pending_mispredict (via IEWCL.pending_mispredict direct set)
-    then ticks once and verifies the memory violation wins.
+    Pre-ADR, IEWCL.up_mispredict arbitrated: the memory violation won
+    and the mispredict was silently dropped.  ADR-0057 deletes the IEW
+    arbitration: each source writes its own slot, up_emit packs BOTH
+    slots into the same IEWToCommitReq, and Commit's §5 oldest-wins
+    selection decides which squash is enacted (the loser is subsumed,
+    with its side-effects preserved).  This test pins the IEW-side
+    contract: both reports reach Commit in one message, neither dropped.
     """
 
     def test_violation_beats_mispredict_same_cycle(self):
@@ -6653,12 +6648,10 @@ class TestE2EPureViolationBeatsMispredict:
         with older store seqnum=5.
         Branch mispredict: seqnum=90, tid=0, target=0x5000, taken=True.
 
-        Assert iew_to_commit fires with:
-        - ic_squash[0] = True
-        - ic_squash_seqnum[0] = 10 (load seqnum — NOT branch seqnum 90)
-        - ic_next_pc[0] = 0x2000 (load PC — NOT branch target 0x5000)
-        - ic_mispredict_inst = [] (memory violation, not mispredict)
-        - ic_branch_taken[0] = False (NOT True)
+        Assert iew_to_commit fires with BOTH slots filled:
+        - ic_squash_lsq[0]: seqnum=10, next_pc=0x2000 (the violation)
+        - ic_squash_branch[0]: seqnum=90, next_pc=0x5000, taken=True
+        (Commit's §5 selection — not IEW — picks the enacted squash.)
 
         Violation semantics: the store (seqnum=5) is OLDER than the load
         (seqnum=10).  LQCoreCL's violation_check requires
@@ -6701,10 +6694,11 @@ class TestE2EPureViolationBeatsMispredict:
 
         assert not dut.lsq.lq_core.state_violation_valid[0]
 
-        # Branch mispredict setup (simulating WriteBack's G5 handler)
-        # This sets pending_mispredict directly — simulates a branch that
+        # Branch mispredict setup: fill the branch-squash SLOT directly
+        # (the same state WriteBack's G5 handler writes) — a branch that
         # mispredicted in the same cycle the violation was detected.
-        dut.pending_mispredict = (90, 0, 0x5000, True)
+        # Slot tuple: (seqnum, actual_target, branch_taken, rob_idx, sre_id).
+        dut.slot_squash_branch[0] = (90, 0x5000, True, 0, -1)
 
         # --- Spy on iew_to_commit ---
         commit_calls = _capture_iew_to_commit(dut)
@@ -6712,36 +6706,36 @@ class TestE2EPureViolationBeatsMispredict:
         # --- Tick once ---
         dut.sim_tick()
 
-        # --- Assertions: memory violation wins ---
+        # --- Assertions: BOTH reports reach Commit (ADR-0057 §4) ---
         assert commit_calls, (
             "iew_to_commit never fired — neither violation nor mispredict "
-            "reached up_mispredict"
+            "reached up_emit"
         )
         req = commit_calls[0]
 
-        # ic_squash_seqnum = 10 (load seqnum, NOT branch seqnum 90)
-        assert req.ic_squash_seqnum[0] == 10, (
-            f"ic_squash_seqnum[0]: expected 10 (load seqnum — violation "
-            f"should win), got {req.ic_squash_seqnum[0]}"
+        # The violation rides the LSQ slot.
+        assert req.ic_squash_lsq[0] is not None, (
+            "ic_squash_lsq[0]: expected the violation slot filled"
+        )
+        assert req.ic_squash_lsq[0].seqnum == 10, (
+            f"ic_squash_lsq[0].seqnum: expected 10 (load seqnum), "
+            f"got {req.ic_squash_lsq[0].seqnum}"
+        )
+        assert req.ic_squash_lsq[0].next_pc == 0x2000, (
+            f"ic_squash_lsq[0].next_pc: expected 0x2000 (load PC), "
+            f"got {hex(req.ic_squash_lsq[0].next_pc)}"
         )
 
-        # ic_next_pc = 0x2000 (load PC, NOT branch target 0x5000)
-        assert req.ic_next_pc[0] == 0x2000, (
-            f"ic_next_pc[0]: expected 0x2000 (load PC — violation should "
-            f"win), got {hex(req.ic_next_pc[0])}"
+        # The mispredict rides the branch slot — NOT dropped (the
+        # pre-ADR silent drop is exactly what ADR-0057 §4 removes;
+        # Commit's §5 selection subsumes it if the violation is older).
+        assert req.ic_squash_branch[0] is not None, (
+            "ic_squash_branch[0]: expected the mispredict slot filled "
+            "(ADR-0057 §4: no IEW-side arbitration drop)"
         )
-
-        # ic_mispredict_inst = [] (memory violation, not branch mispredict)
-        assert req.ic_mispredict_inst == [], (
-            f"ic_mispredict_inst: expected [] (violation wins, no mispredict "
-            f"entry), got {req.ic_mispredict_inst}"
-        )
-
-        # ic_branch_taken = False (NOT True from the mispredict)
-        assert req.ic_branch_taken[0] is False, (
-            f"ic_branch_taken[0]: expected False (violation wins, not a "
-            f"branch), got {req.ic_branch_taken[0]}"
-        )
+        assert req.ic_squash_branch[0].seqnum == 90
+        assert req.ic_squash_branch[0].next_pc == 0x5000
+        assert req.ic_squash_branch[0].branch_taken is True
 
 
 # ---------------------------------------------------------------------------

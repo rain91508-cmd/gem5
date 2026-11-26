@@ -658,26 +658,61 @@ def make_iew_req(
     mispredict_inst=None,
     sre_id=0,
     resolve=None,
+    squash_rob_idx=0,
 ):
-    """Create an IEWToCommitReq for squash injection.
+    """Create an IEWToCommitReq for squash injection (ADR-0057 §4 slots).
 
-    ``sre_id`` is the memory-violation path's SRE id (ic_squash_sre_id);
-    a branch mispredict carries its own id on ``mispredict_inst``.  The
-    default 0 is a legal epoch; the guard hard-errors on the -1 sentinel.
+    Mapping of the pre-ADR call shapes onto the per-source slots:
+    - ``mispredict_inst`` given → the BRANCH slot (seqnum/rob_idx/sre_id
+      from the payload; next_pc/branch_taken from the arguments).
+    - ``include_squash_inst`` → the LSQ slot (kind="violation"; the
+      slot's identity carries include=True).
+    - bare ``squash`` → the BRANCH slot at ``squash_rob_idx`` (the
+      pre-ADR bare carrier's include=False seqnum arithmetic is
+      preserved; no violation_ack fires on this arm).
+    - ``resolve`` → lane 0 of ``ic_resolve[resolve.bc_resolve_tid]``.
+
+    ``sre_id`` is the slot's SRE id where the payload does not carry
+    one.  The default 0 is a legal epoch; the guard hard-errors on the
+    -1 sentinel.
     """
-    from o3.interfaces.iew_commit_ifc import IEWToCommitReq
+    from o3.interfaces.iew_commit_ifc import (
+        IEWCommitBranchSquash,
+        IEWCommitLsqSquash,
+        IEWToCommitReq,
+    )
 
     req = IEWToCommitReq()
-    req.ic_squash[tid] = squash
-    req.ic_squash_seqnum[tid] = seqnum
-    req.ic_next_pc[tid] = next_pc
-    req.ic_include_squash_inst[tid] = include_squash_inst
-    req.ic_branch_taken[tid] = branch_taken
-    req.ic_squash_sre_id[tid] = sre_id
-    if mispredict_inst is not None:
-        req.ic_mispredict_inst = [mispredict_inst]
+    if squash:
+        if mispredict_inst is not None:
+            req.ic_squash_branch[tid] = IEWCommitBranchSquash(
+                seqnum=mispredict_inst.ic_misp_inst_seqnum,
+                tid=tid,
+                next_pc=next_pc,
+                branch_taken=branch_taken,
+                rob_idx=mispredict_inst.ic_misp_rob_idx,
+                sre_id=mispredict_inst.ic_misp_sre_id,
+            )
+        elif include_squash_inst:
+            req.ic_squash_lsq[tid] = IEWCommitLsqSquash(
+                seqnum=seqnum,
+                tid=tid,
+                next_pc=next_pc,
+                rob_idx=squash_rob_idx,
+                sre_id=sre_id,
+                kind="violation",
+            )
+        else:
+            req.ic_squash_branch[tid] = IEWCommitBranchSquash(
+                seqnum=seqnum,
+                tid=tid,
+                next_pc=next_pc,
+                branch_taken=branch_taken,
+                rob_idx=squash_rob_idx,
+                sre_id=sre_id,
+            )
     if resolve is not None:
-        req.ic_resolve = resolve
+        req.ic_resolve[resolve.bc_resolve_tid][0] = resolve
     return req
 
 

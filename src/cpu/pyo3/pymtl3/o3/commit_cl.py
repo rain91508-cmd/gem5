@@ -35,6 +35,7 @@ from .interfaces.backward_ctrl_ifc import (
     BcSquashInst,
     BcStrictlyOrderedLoad,
     CommitInfo,
+    TrainPresentationSlot,
 )
 from .interfaces.commit_freelist_ifc import CommitFreeListReq
 from .interfaces.commit_renamemap_ifc import (
@@ -377,6 +378,13 @@ class CommitCL(Component):
         s._next_bc_clear_interrupt = [False] * s._cfg_max_threads
         s._next_bc_trap_pending = [False] * s._cfg_max_threads
         s._next_bc_mispredict_inst = [None] * s._cfg_max_threads
+        # ADR-0057 train-path completion (ride-along): the winning
+        # squash's mispredict training resolve riding THIS cycle's
+        # squash beat (per thread; None = no companion on the beat).
+        # Set only by the accepted enactment arm and by the
+        # SquashAfterPending Phase-2 fire (an absorbed companion);
+        # cleared per cycle like _next_bc_mispredict_inst.
+        s._next_bc_train_companion = [None] * s._cfg_max_threads
         s._next_bc_squash_inst = [None] * s._cfg_max_threads
         s._next_bc_rename_squash = [False] * s._cfg_max_threads
         # Distinguishes trap/fault squash from branch-mispredict squash.
@@ -587,10 +595,44 @@ class CommitCL(Component):
         # is not used because it walks the whole active window from the head --
         # affordable for the rare corrective lookup, not at branch rate.
         s.rob_peek = CallerIfcCL(Type=ROBFindResp)
-        # ADR-0048 P2.4: per-cycle resolve output slot (None = nothing to
-        # publish).  Cleared every cycle where the branch is taken; assembled in
-        # the IEW block.
-        s._next_bc_resolve = [None] * s._cfg_max_threads
+        # ADR-0048 P2.4 / ADR-0057 §6: per-cycle training PRESENTATION —
+        # ONE machine-wide array of exactly IssueWidth_Branch shared
+        # slots (Decision 13 as amended: the BranchFUs are shared, so
+        # the presentation width is machine-wide, NOT per-thread).  The
+        # §6 presentation block in up_commit fills the slots from the
+        # per-thread backlogs, arbitrated round-robin; each filled slot
+        # carries its owner tid.  Reset to all-invalid every cycle.
+        s._next_train_presentation = [
+            TrainPresentationSlot() for _ in range(P.IssueWidth_Branch)
+        ]
+        # ADR-0057 §6: the per-thread resolve BACKLOG.  Entries are
+        # (assembled, BranchResolve) pairs in arrival order: assembled
+        # entries await presentation; unassembled entries are raw lane
+        # outcomes held when the per-cycle assembly budget
+        # (IssueWidth_Branch classifications, machine-wide) ran out.
+        # The backlog lives in Commit because the IEW message is
+        # consumed whole — partial consumption is not expressible on
+        # that channel (translation note in the §4 block below).
+        s._state_resolve_backlog = [[] for _ in range(s._cfg_max_threads)]
+        s._next_resolve_backlog = [[] for _ in range(s._cfg_max_threads)]
+        # ADR-0057 §6: the training presentation arbiter's round-robin
+        # pointer (own state — NOT _state_rr_ptr, which is commit's
+        # thread-selection pointer).
+        s._state_train_rr = 0
+        s._next_train_rr = 0
+        # ADR-0057 train-path completion (ride-along, C6 arm ii): the
+        # companion HOLD.  When a winning branch squash is absorbed by
+        # SquashAfterPending (no squash beat is emitted for it), its
+        # extracted companion waits here — one slot per thread — until
+        # the fence's Phase-2 fire emits the bulk squash beat, which it
+        # then rides to BAC.  Held state (state/next pair), NOT a
+        # pulse: the fence dwell can span cycles.
+        s._state_train_companion_hold = [
+            None
+        ] * s._cfg_max_threads
+        s._next_train_companion_hold = [
+            None
+        ] * s._cfg_max_threads
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
@@ -692,6 +734,139 @@ class CommitCL(Component):
                 return _an
             return s._next_bc_last_retired[_tid]
 
+
+        # ADR-0057 §4: classify one resolve lane against its thread's
+        # chosen squash boundary (construct-level helper — see the
+        # _p7_boundary_pos note on nested defs inside update blocks).
+        # On success the assembled event is appended to the §6
+        # backlog; returns True iff a classification was consumed
+        # (assembled or counted-stale), False for the TrapPending
+        # silent drop.
+        def _assemble_resolve(_atid, _abr, _abnd, _divert_sink=None):
+            """Classify one resolve lane; append to the backlog
+            as assembled on success.  Returns True iff a
+            classification was consumed (assembled or stale).
+
+            Ride-along (A2): with ``_divert_sink`` given, a
+            successfully assembled resolve is appended to the sink
+            instead of the backlog — the caller diverts it onto the
+            squash path.  Stale classification and the TrapPending
+            suppression are unchanged (the sink stays empty in both).
+            """
+            if (
+                s._state_commit_status[_atid]
+                == CommitStatus.TrapPending
+            ):
+                return False
+            _res_pos = _p7_boundary_pos(
+                _atid, _abr.bc_resolve_rob_idx, False
+            )
+            # Point 1 (B1): stamp the absolute allocation position —
+            # the age key BAC's train buffer evicts by.  The raw
+            # rob_idx wraps (ROBSize partition), so it cannot order
+            # co-resident entries; this snapshot is monotone and
+            # snapshot-exact for the instruction in the slot now.
+            _abr.bc_resolve_alloc_pos = _res_pos
+            if _abnd is not None and _res_pos > _abnd:
+                s._next_resolve_stale_drop += 1
+                return True
+            _preq = _make_rob_find_req()
+            _preq.tid = _atid
+            _preq.rob_idx = _abr.bc_resolve_rob_idx
+            _pk = s.rob_peek(_preq)
+            # A stale or window-outside slot means the identity that
+            # reached us is not the instruction in that slot: raise
+            # rather than silently train the wrong branch.
+            # P1 (plan-set 2026-09-29, ruling D2): on a peek miss,
+            # CLASSIFY instead of raising unconditionally.  A
+            # resolve whose branch position (P7 allocation-position
+            # domain, the same plain monotone int the SRE
+            # boundary_pos logic compares) is STRICTLY YOUNGER than
+            # the thread's active/most-recent squash boundary
+            # position is a legitimate wrong-path resolve: the walk
+            # for an older boundary already killed its slot (the
+            # walk marks is_squashed over (boundary_pos, tail]),
+            # its BB row was truncated, so training it would
+            # violate ADR-0048 I1 — count it and DROP (never
+            # train, never raise).  The boundary operand is
+            # Commit's EXISTING squash/walk state: the minimum
+            # boundary_pos over the thread's SQUASHING SREs via
+            # rob_sre_query (superseding squashes lower SRE
+            # boundaries monotonically, ADR 0034 §3.2, so the min
+            # IS the most recent walk's boundary; SREs stay
+            # SQUASHING until drain, which covers a walk that has
+            # already finished but not yet drained — the exact
+            # 1–3-tick window this bug lives in).  Keep the raise
+            # when no SQUASHING SRE covers the position (Running
+            # with no active/recent walk): true identity bug —
+            # ADR-0048 §6 law preserved.
+            _stale_drop = False
+            if not _pk.found:
+                _st_sh = s.rob_sre_query()
+                _st_row = (
+                    _st_sh[_atid] if _st_sh is not None else None
+                )
+                _st_bnd = None
+                if _st_row is not None:
+                    for _st_sid in range(s._cfg_num_sres):
+                        if _st_sid >= len(_st_row["sres"]):
+                            continue
+                        _st_r = _st_row["sres"][_st_sid]
+                        if (
+                            _st_r is not None
+                            and _st_r["state"] == 2
+                        ):
+                            if (
+                                _st_bnd is None
+                                or _st_r["boundary_pos"] < _st_bnd
+                            ):
+                                _st_bnd = _st_r["boundary_pos"]
+                if _st_bnd is not None and _res_pos > _st_bnd:
+                    _stale_drop = True
+                    # resolve_stale_drop: diagnostic census counter
+                    # (plan-set §2 P1) — reported, NOT gated.
+                    s._next_resolve_stale_drop += 1
+                else:
+                    raise AssertionError(
+                        "CommitCL ADR-0048 §5: a resolve named a ROB "
+                        f"slot that is not live (tid={_atid} "
+                        f"rob_idx={_abr.bc_resolve_rob_idx}). WriteBack "
+                        "filters wrong-path completions before an event "
+                        "exists, so this is a bug, not a race."
+                    )
+            if not _stale_drop:
+                _inst = _pk.inst
+                # ONE producer converts to the frontend's 0/1 enum
+                # (BPredUnit v2 §1.2): the ROB and the backend both
+                # carry a raw byte count.
+                _abr.bc_resolve_pc = _inst.robhi_pc
+                _abr.bc_resolve_inst_size = (
+                    0 if int(_inst.robhi_inst_size) == 2 else 1
+                )
+                _abr.bc_resolve_branch_type = int(
+                    _inst.robhi_branch_type
+                )
+                _abr.bc_resolve_is_uncond = bool(
+                    _inst.robhi_is_uncond
+                )
+                # `is_call` is in no record on this path; it is derived
+                # from the branch type rather than added as a field.
+                from .interfaces.types import BranchType as _BT
+
+                _abr.bc_resolve_is_call = (
+                    _abr.bc_resolve_branch_type
+                    in (
+                        int(_BT.CallDirect),
+                        int(_BT.CallIndirect),
+                    )
+                )
+                _abr.bc_resolve_bb_idx = _inst.robhi_bb_idx
+                if _divert_sink is not None:
+                    _divert_sink.append(_abr)
+                else:
+                    s._next_resolve_backlog[_atid].append((True, _abr))
+            return True
+
         @update_once
         def up_commit():
             """Per-cycle commit pipeline (Spec Section 3.1).
@@ -776,6 +951,17 @@ class CommitCL(Component):
 
             s._next_selected_thread = s._state_selected_thread
             s._next_rr_ptr = s._state_rr_ptr
+            # ADR-0057 §6: seed the resolve backlog + training arbiter.
+            for _btid in range(s._cfg_max_threads):
+                s._next_resolve_backlog[_btid] = list(
+                    s._state_resolve_backlog[_btid]
+                )
+                # Ride-along: seed the companion hold (held state —
+                # an absorbed companion waits across the fence dwell).
+                s._next_train_companion_hold[_btid] = (
+                    s._state_train_companion_hold[_btid]
+                )
+            s._next_train_rr = s._state_train_rr
             s._next_drain_pending = s._state_drain_pending
             s._next_drain_imminent = s._state_drain_imminent
             # Reset per-cycle perf-counter accumulators (architecturally-
@@ -812,12 +998,18 @@ class CommitCL(Component):
             # the pipeline is ready to accept instructions.  Defaulting
             # free_rob_entries=0 (full) and rob_empty=False (not empty)
             # would cause Rename to block immediately — a deadlock.
+            # ADR-0057 §6: the machine-wide training presentation is a
+            # single shared array (not per-thread) — reset it once here;
+            # the §6 presentation block below refills it.
+            s._next_train_presentation = [
+                TrainPresentationSlot()
+                for _ in range(P.IssueWidth_Branch)
+            ]
             for tid in range(s._cfg_max_threads):
                 s._next_bc_squash[tid] = False
                 s._next_bc_commit_pc[tid] = 0
                 s._next_bc_done_seqnum[tid] = 0
                 s._next_bc_branch_taken[tid] = False
-                s._next_bc_resolve[tid] = None
                 s._next_bc_bb_idx[tid] = -1
                 s._next_bc_commit_bb_idx[tid] = None
                 # Spec Section 3.11: bc_interrupt_pending is driven by the
@@ -831,6 +1023,7 @@ class CommitCL(Component):
                 s._next_bc_clear_interrupt[tid] = False
                 s._next_bc_trap_pending[tid] = False
                 s._next_bc_mispredict_inst[tid] = None
+                s._next_bc_train_companion[tid] = None
                 s._next_bc_squash_inst[tid] = None
                 s._next_bc_rename_squash[tid] = False
                 s._next_bc_trap_squash[tid] = False
@@ -1328,543 +1521,708 @@ class CommitCL(Component):
                     sq_inst.bc_sq_inst_tid = tid
                     s._next_bc_squash_inst[tid] = sq_inst
                     s._next_bc_commit_pc[tid] = s._state_squash_after_pc[tid]
+                    # Ride-along (C6 arm ii): a companion absorbed
+                    # during this fence dwell rides THIS emitted bulk
+                    # beat to BAC (there is no mispredict beat for it —
+                    # this fence beat is the only carrier).
+                    if s._next_train_companion_hold[tid] is not None:
+                        s._next_bc_train_companion[tid] = (
+                            s._next_train_companion_hold[tid]
+                        )
+                        s._next_train_companion_hold[tid] = None
                     squash_active[tid] = True
                     continue
 
-            # IEW squash (Spec Section 3.7)
+            # IEW squash (Spec Section 3.7) — ADR-0057 §4/§5/§6 form.
             if s._pending_iew is not None:
                 iew = s._pending_iew
-                # ---- ADR-0048 P2.4: assemble the RESOLVE event ----------------
-                # IEW carries the OUTCOME half; the static half (pc, size,
-                # branch type, and the mandatory `bb_idx` anchor) comes from an
-                # O(1) peek of the branch's own ROB slot, which still holds it
-                # because a branch resolves long before it retires.
-                #
-                # Suppression is keyed on WHOSE squash this is, not merely
-                # whether one exists: a mispredicting branch fires both
-                # WriteBack handlers from one completion scan, so its resolve
-                # rides its own corrective's message. Suppressing there would
-                # leave mispredicts untrained -- ADR-0048's defect inverted.
-                _br = iew.ic_resolve
-                if _br is not None and _br.bc_resolve_valid:
-                    _rtid = _br.bc_resolve_tid
-                    _own_squash = bool(iew.ic_squash[_rtid]) and (
-                        iew.ic_squash_rob_idx[_rtid] == _br.bc_resolve_rob_idx
-                        or (
-                            bool(iew.ic_mispredict_inst)
-                            and iew.ic_mispredict_inst[0].ic_misp_rob_idx
-                            == _br.bc_resolve_rob_idx
-                        )
-                    )
-                    _trap_owning = (
-                        s._state_commit_status[_rtid]
-                        == CommitStatus.TrapPending
-                    )
-                    if not _trap_owning and (
-                        _own_squash or not bool(iew.ic_squash[_rtid])
-                    ):
-                        _preq = _make_rob_find_req()
-                        _preq.tid = _rtid
-                        _preq.rob_idx = _br.bc_resolve_rob_idx
-                        _pk = s.rob_peek(_preq)
-                        # A stale or window-outside slot means the identity that
-                        # reached us is not the instruction in that slot: raise
-                        # rather than silently train the wrong branch.
-                        # P1 (plan-set 2026-09-29, ruling D2): on a peek miss,
-                        # CLASSIFY instead of raising unconditionally.  A
-                        # resolve whose branch position (P7 allocation-position
-                        # domain, the same plain monotone int the SRE
-                        # boundary_pos logic compares) is STRICTLY YOUNGER than
-                        # the thread's active/most-recent squash boundary
-                        # position is a legitimate wrong-path resolve: the walk
-                        # for an older boundary already killed its slot (the
-                        # walk marks is_squashed over (boundary_pos, tail]),
-                        # its BB row was truncated, so training it would
-                        # violate ADR-0048 I1 — count it and DROP (never
-                        # train, never raise).  The boundary operand is
-                        # Commit's EXISTING squash/walk state: the minimum
-                        # boundary_pos over the thread's SQUASHING SREs via
-                        # rob_sre_query (superseding squashes lower SRE
-                        # boundaries monotonically, ADR 0034 §3.2, so the min
-                        # IS the most recent walk's boundary; SREs stay
-                        # SQUASHING until drain, which covers a walk that has
-                        # already finished but not yet drained — the exact
-                        # 1–3-tick window this bug lives in).  Keep the raise
-                        # when no SQUASHING SRE covers the position (Running
-                        # with no active/recent walk): true identity bug —
-                        # ADR-0048 §6 law preserved.
-                        _stale_drop = False
-                        if not _pk.found:
-                            _res_pos = _p7_boundary_pos(
-                                _rtid, _br.bc_resolve_rob_idx, False
-                            )
-                            _st_sh = s.rob_sre_query()
-                            _st_row = (
-                                _st_sh[_rtid] if _st_sh is not None else None
-                            )
-                            _st_bnd = None
-                            if _st_row is not None:
-                                for _st_sid in range(s._cfg_num_sres):
-                                    if _st_sid >= len(_st_row["sres"]):
-                                        continue
-                                    _st_r = _st_row["sres"][_st_sid]
-                                    if (
-                                        _st_r is not None
-                                        and _st_r["state"] == 2
-                                    ):
-                                        if (
-                                            _st_bnd is None
-                                            or _st_r["boundary_pos"] < _st_bnd
-                                        ):
-                                            _st_bnd = _st_r["boundary_pos"]
-                            if _st_bnd is not None and _res_pos > _st_bnd:
-                                _stale_drop = True
-                                # resolve_stale_drop: diagnostic census counter
-                                # (plan-set §2 P1) — reported, NOT gated.
-                                s._next_resolve_stale_drop += 1
-                            else:
-                                raise AssertionError(
-                                    "CommitCL ADR-0048 §5: a resolve named a ROB "
-                                    f"slot that is not live (tid={_rtid} "
-                                    f"rob_idx={_br.bc_resolve_rob_idx}). WriteBack "
-                                    "filters wrong-path completions before an event "
-                                    "exists, so this is a bug, not a race."
-                                )
-                        if not _stale_drop:
-                            _inst = _pk.inst
-                            # ONE producer converts to the frontend's 0/1 enum
-                            # (BPredUnit v2 §1.2): the ROB and the backend both
-                            # carry a raw byte count.
-                            _br.bc_resolve_pc = _inst.robhi_pc
-                            _br.bc_resolve_inst_size = (
-                                0 if int(_inst.robhi_inst_size) == 2 else 1
-                            )
-                            _br.bc_resolve_branch_type = int(
-                                _inst.robhi_branch_type
-                            )
-                            _br.bc_resolve_is_uncond = bool(
-                                _inst.robhi_is_uncond
-                            )
-                            # `is_call` is in no record on this path; it is derived
-                            # from the branch type rather than added as a field.
-                            from .interfaces.types import BranchType as _BT
 
-                            _br.bc_resolve_is_call = (
-                                _br.bc_resolve_branch_type
-                                in (
-                                    int(_BT.CallDirect),
-                                    int(_BT.CallIndirect),
-                                )
-                            )
-                            _br.bc_resolve_bb_idx = _inst.robhi_bb_idx
-                            s._next_bc_resolve[_rtid] = _br
-                if os.environ.get("BGE_DEBUG"):
-                    for tid in range(s._cfg_max_threads):
-                        if iew.ic_squash[tid]:
-                            mispred = (
-                                bool(iew.ic_mispredict_inst)
-                                if iew.ic_mispredict_inst
-                                else False
-                            )
-                            print(
-                                f"[CMT_IEW_SQUASH] tid={tid} seq={iew.ic_squash_seqnum[tid]} "
-                                f"next_pc=0x{iew.ic_next_pc[tid]:x} mispred={mispred} "
-                                f"include={iew.ic_include_squash_inst[tid]}",
-                                flush=True,
-                            )
+                # ======================================================
+                # ADR-0057 §5: final-squash selection (per thread).
+                #
+                # The message carries PER-SOURCE slots now (branch
+                # corrective / LSQ violation-or-breaker / resolve lanes);
+                # the pre-ADR single ic_squash carrier and its
+                # foreign-squash suppression are DELETED.  When both
+                # squash slots are occupied for a thread, exactly ONE
+                # final squash is enacted: the one with the OLDEST
+                # effective boundary (P7 position domain; the LSQ arm's
+                # boundary is its load's position − 1 because the load
+                # itself is squashed).  A tie goes to the branch (its
+                # kill range is the superset).  The younger squash is
+                # ignored/subsumed — no redirect, no re-presentation —
+                # with its source side-effects preserved: a subsumed
+                # violation still fires violation_ack (only the ack
+                # clears LQCore's sticky violation state); a subsumed
+                # mispredict emits no corrective (its branch is killed
+                # by the winner's walk or already dead).
+                #
+                # Selection is computed for every thread with a slot
+                # occupied, INDEPENDENT of the guard outcome below: the
+                # winner's boundary is also the §4 classification
+                # boundary for this cycle's resolve lanes.  Threads whose
+                # cycle is already owned by a trap/squashAfter squash
+                # (squash_active) skip selection entirely — the existing
+                # skip behavior is preserved (no ack fires for them).
+                # ======================================================
+                _winner = [None] * s._cfg_max_threads
+                _chosen_bnd = [None] * s._cfg_max_threads
                 for tid in range(s._cfg_max_threads):
                     if squash_active[tid]:
                         continue
-                    if (
-                        iew.ic_squash[tid]
-                        and s._state_commit_status[tid]
-                        != CommitStatus.TrapPending
-                    ):
-                        squash_src_txt[tid] = "iew"
-                        # Validate age against ROB-owned youngest seqnum
-                        # (ADR 0001)
-                        rob_youngest = (
-                            rob_resp.rob_youngest_seqnum[tid]
-                            if rob_resp is not None
-                            else 0
-                        )
-                        # ---- SRE cancel test (indexed by sre_id): FUNCTIONAL ----
-                        # This decides the guard for EVERY request,
-                        # unconditionally.  The seqnum boundary read below is
-                        # never consulted for the decision — it is only a
-                        # checker that must agree.
-                        _misp_rob = (
-                            iew.ic_mispredict_inst[0].ic_misp_rob_idx
-                            if iew.ic_mispredict_inst
-                            else iew.ic_squash_rob_idx[tid]
-                        )
-                        # The requesting instruction's SRE id: the mispredict
-                        # payload's on the branch path, the LSQ-threaded
-                        # ic_squash_sre_id on the memory-violation path.  There
-                        # is no seqnum fall-back: a missing id is a hard error
-                        # (sre_id 0 is a legal epoch, so -1 is the sentinel).
-                        _sre_id = (
-                            iew.ic_mispredict_inst[0].ic_misp_sre_id
-                            if iew.ic_mispredict_inst
-                            else iew.ic_squash_sre_id[tid]
-                        )
-                        if _sre_id < 0:
-                            raise RuntimeError(
-                                "Commit IEW-squash guard (commit_cl.py IEW "
-                                "squash block): request carries no sre_id "
-                                f"(mispredict_inst={len(iew.ic_mispredict_inst)}, "
-                                f"ic_squash_sre_id={iew.ic_squash_sre_id[tid]}) "
-                                "— the seqnum fall-back was removed by "
-                                "directive; every squash report must name an SRE"
-                            )
-                        # The requesting instruction's own (unoffset) position.
-                        _req_pos = _p7_boundary_pos(tid, _misp_rob, False)
-                        _sre_rej = False
-                        _row = None
-                        _sre_sh = s.rob_sre_query()
-                        if _sre_sh is not None:
-                            _row = _sre_sh[tid]
+                    _bs = iew.ic_squash_branch[tid]
+                    _ls = iew.ic_squash_lsq[tid]
+                    if _bs is None and _ls is None:
+                        continue
+                    _win_kind = None
+                    _win_slot = None
+                    _win_eff = None
+                    if _bs is not None:
+                        _win_kind = "branch"
+                        _win_slot = _bs
+                        _win_eff = _p7_boundary_pos(tid, _bs.rob_idx, False)
+                    if _ls is not None:
+                        _ls_eff = _p7_boundary_pos(tid, _ls.rob_idx, True)
+                        if _win_eff is None or _ls_eff < _win_eff:
+                            _win_kind = "lsq"
+                            _win_slot = _ls
+                            _win_eff = _ls_eff
+                    _chosen_bnd[tid] = _win_eff
+                    _winner[tid] = {
+                        "kind": _win_kind,
+                        "seqnum": _win_slot.seqnum,
+                        "rob_idx": _win_slot.rob_idx,
+                        "sre_id": _win_slot.sre_id,
+                        "next_pc": _win_slot.next_pc,
+                        "branch_taken": (
+                            _win_slot.branch_taken
+                            if _win_kind == "branch"
+                            else False
+                        ),
+                        "include": _win_kind == "lsq",
+                    }
+                    # Subsumed-violation side-effect (ADR-0057 §5): the
+                    # ack fires at SELECTION, regardless of the winner's
+                    # later guard outcome — in every path the load is
+                    # covered by the winner's walk, a superseding walk,
+                    # or re-reports after the ack.
+                    if _ls is not None and _win_kind != "lsq":
                         if (
-                            _row is not None
-                            and _sre_id < len(_row["sres"])
+                            s.violation_ack.rdy.method is not None
+                            and s.violation_ack.rdy()
                         ):
-                            _r = _row["sres"][_sre_id]
+                            s.violation_ack(tid)
+
+                # ======================================================
+                # ADR-0057 §4: per-lane classification vs the CHOSEN
+                # squash, and §6 assembly.
+                #
+                # Each resolve lane is classified against its thread's
+                # chosen boundary (this cycle's winner, if any):
+                #   live + not younger than the boundary → ASSEMBLE
+                #     (join the ROB peek's static half) into the §6
+                #     backlog;
+                #   younger than the boundary → STALE: counted
+                #     (resolve_stale_drop) and dropped — including the
+                #     slot-still-live case, which the position test
+                #     catches BEFORE the peek is trusted;
+                #   dead (peek miss) with no covering boundary → the
+                #     pre-existing SQUASHING-SRE classification decides
+                #     (covered → counted stale drop; else the ADR-0048
+                #     §6 raise).
+                # The TrapPending gate is kept: a thread whose status
+                # is TrapPending drops its lanes silently, as before.
+                # Foreign-squash suppression is gone structurally —
+                # there is no foreign carrier anymore.
+                #
+                # Assembly is budgeted at IssueWidth_Branch
+                # classifications per cycle MACHINE-WIDE, in the order:
+                # (1) Z-lanes (the winning branch's own resolve — its
+                # corrective must never publish without it), (2) raw
+                # backlog entries FIFO, (3) fresh lanes (threads in
+                # round-robin order).  Fresh lanes the budget does not
+                # reach are held RAW in the backlog and classified in a
+                # later cycle against that cycle's boundary.
+                # TRANSLATION NOTE: the ADR phrases unassembled overflow
+                # as held in the §4 slots; the slots live in the IEW
+                # message, which Commit consumes whole (partial
+                # consumption is not expressible), so the hold lives in
+                # this Commit-side backlog.  At MaxThreads=1 the lanes
+                # (≤ IssueWidth_Branch) never exceed the budget, the
+                # backlog never forms, and Z + corrective always
+                # co-present — the production configuration.
+                # ======================================================
+                _asm_budget = P.IssueWidth_Branch
+                _lane_done = set()
+                # Ride-along (A2): the winning branch squash's extracted
+                # companion, per thread (None = this winner carries
+                # none).  Filled by the extraction in step (1) below;
+                # consumed by the enactment arms (accepted → the beat,
+                # absorbed → the companion hold, guard-rejected → the
+                # ordinary backlog).
+                _companion = [None] * s._cfg_max_threads
+                # (1) Z-lanes: the winning branch's own resolve first.
+                for tid in range(s._cfg_max_threads):
+                    _w = _winner[tid]
+                    if _w is None or _w["kind"] != "branch":
+                        continue
+                    # RIDE-ALONG EXTRACTION (A2): if the winning slot
+                    # carries a companion (IEW's join of the branch's
+                    # own mispredict resolve), assemble it through the
+                    # SAME classification + ROB join as a lane but
+                    # DIVERT it out of the backlog: it rides the squash
+                    # path, never the ordinary presentation stream.
+                    # The matching lane is suppressed in EVERY divert
+                    # outcome (assembled → companion; stale → counted
+                    # at assembly; TrapPending → the ruled silent
+                    # suppression), and backlog copies are suppressed
+                    # by (tid, rob_idx) identity when the divert lands.
+                    # With no budget left, no extraction happens: the
+                    # lane follows today's ordinary path unchanged.
+                    _bslot = iew.ic_squash_branch[tid]
+                    _slot_comp = (
+                        _bslot.companion if _bslot is not None else None
+                    )
+                    _diverted = False
+                    if (
+                        _slot_comp is not None
+                        and _slot_comp.bc_resolve_valid
+                        and _slot_comp.bc_resolve_rob_idx
+                        == _w["rob_idx"]
+                        and _asm_budget > 0
+                    ):
+                        _sink = []
+                        if _assemble_resolve(
+                            tid,
+                            _slot_comp,
+                            _chosen_bnd[tid],
+                            _divert_sink=_sink,
+                        ):
+                            _asm_budget -= 1
+                        _diverted = True
+                        if _sink:
+                            _companion[tid] = _sink[0]
+                            _bl = s._next_resolve_backlog[tid]
+                            _bl[:] = [
+                                _e
+                                for _e in _bl
+                                if _e[1].bc_resolve_rob_idx
+                                != _w["rob_idx"]
+                            ]
+                        for _li in range(len(iew.ic_resolve[tid])):
+                            _lane = iew.ic_resolve[tid][_li]
                             if (
-                                _r is not None
-                                and _r["state"] == 2
-                                and _req_pos > _r["boundary_pos"]
+                                _lane is not None
+                                and _lane.bc_resolve_valid
+                                and _lane.bc_resolve_rob_idx
+                                == _w["rob_idx"]
                             ):
-                                _sre_rej = True
-                        # GUARD DECISION: the SRE cancel test, unconditional.
-                        _guard_reject = _sre_rej
-                        # ---- seqnum boundary: PURE CHECKER (always on) ----
-                        # The retired 48-bit compare is computed on every
-                        # request solely to CHECK the SRE verdict, and must
-                        # agree.  Counters are state (not env-dependent); only
-                        # the per-request trace print is env-gated.
-                        _sn_rej = iew.ic_squash_seqnum[tid] > rob_youngest
-                        s._next_probe_b_checks += 1
-                        if _sn_rej:
-                            s._next_probe_b_sn_rej += 1
-                        if _sre_rej:
-                            s._next_probe_b_sre_rej += 1
-                        if _sn_rej != _sre_rej:
-                            s._next_probe_b_disagree += 1
-                            raise RuntimeError(
-                                "Commit IEW-squash CHECKER MISMATCH: the SRE "
-                                "cancel test and the seqnum boundary test "
-                                "disagree "
-                                f"(sn={iew.ic_squash_seqnum[tid]} "
-                                f"youngest={rob_youngest} sre_id={_sre_id} "
-                                f"req_pos={_req_pos} "
-                                f"sre_rej={int(_sre_rej)} "
-                                f"sn_rej={int(_sn_rej)})"
+                                _lane_done.add((tid, _li))
+                    if _diverted:
+                        continue
+                    for _li in range(len(iew.ic_resolve[tid])):
+                        _lane = iew.ic_resolve[tid][_li]
+                        if (
+                            _lane is not None
+                            and _lane.bc_resolve_valid
+                            and _lane.bc_resolve_rob_idx == _w["rob_idx"]
+                            and _asm_budget > 0
+                        ):
+                            if _assemble_resolve(
+                                tid, _lane, _chosen_bnd[tid]
+                            ):
+                                _asm_budget -= 1
+                            _lane_done.add((tid, _li))
+                # (2) raw backlog entries, threads in RR order, FIFO.
+                for _off in range(s._cfg_max_threads):
+                    _tid = (s._state_train_rr + _off) % s._cfg_max_threads
+                    _bl = s._next_resolve_backlog[_tid]
+                    _bi = 0
+                    while _bi < len(_bl) and _asm_budget > 0:
+                        if _bl[_bi][0]:
+                            _bi += 1
+                            continue
+                        _raw = _bl[_bi][1]
+                        _bl.pop(_bi)
+                        if _assemble_resolve(
+                            _tid, _raw, _chosen_bnd[_tid]
+                        ):
+                            _asm_budget -= 1
+                # (3) fresh lanes, threads in RR order, lane order.
+                for _off in range(s._cfg_max_threads):
+                    _tid = (s._state_train_rr + _off) % s._cfg_max_threads
+                    for _li in range(len(iew.ic_resolve[_tid])):
+                        if (_tid, _li) in _lane_done:
+                            continue
+                        _lane = iew.ic_resolve[_tid][_li]
+                        if _lane is None or not _lane.bc_resolve_valid:
+                            continue
+                        if _asm_budget > 0:
+                            if _assemble_resolve(
+                                _tid, _lane, _chosen_bnd[_tid]
+                            ):
+                                _asm_budget -= 1
+                        else:
+                            # Held raw; classified in a later cycle.
+                            s._next_resolve_backlog[_tid].append(
+                                (False, _lane)
                             )
-                        if os.environ.get("SEQNUM_SRE_PROBE"):
+                if os.environ.get("BGE_DEBUG"):
+                    for tid in range(s._cfg_max_threads):
+                        _dbg_bs = iew.ic_squash_branch[tid]
+                        _dbg_ls = iew.ic_squash_lsq[tid]
+                        if _dbg_bs is not None:
                             print(
-                                f"[SRE_CANCEL] sn={iew.ic_squash_seqnum[tid]}"
-                                f" youngest={rob_youngest}"
-                                f" misp={len(iew.ic_mispredict_inst)}"
-                                f" sre_id={_sre_id}"
-                                f" req_pos={_req_pos}"
-                                f" sn_rej={int(_sn_rej)}"
-                                f" sre_rej={int(_sre_rej)}"
-                                f" chk={s._next_probe_b_checks}"
-                                f" snr={s._next_probe_b_sn_rej}"
-                                f" srer={s._next_probe_b_sre_rej}"
-                                f" dis={s._next_probe_b_disagree}",
-                                file=sys.stderr,
+                                f"[CMT_IEW_SQUASH] tid={tid} kind=branch "
+                                f"seq={_dbg_bs.seqnum} "
+                                f"next_pc=0x{_dbg_bs.next_pc:x} "
+                                f"taken={_dbg_bs.branch_taken}",
                                 flush=True,
                             )
-                        if not _guard_reject:
-                            # OPTION A INTERLOCK (Revision round 3 grill
-                            # ruling, Gap 1b): while the serialize-after is
-                            # ARMED (SquashAfterPending — the mmu_fence hold
-                            # window), a concurrent IEW squash is absorbed
-                            # into the pending fence squash.  The fence walk
-                            # is a true superset of this squash's kill set
-                            # (it kills every alloc > fence_pos, which
-                            # includes the reported path), so the kill/walk
-                            # side-effects are subsumed by Phase-2 (mmu_fence
-                            # done -> squash -> walk incl. SQWALK of adopted
-                            # entries -> era bump -> fence_pc+4 refetch ->
-                            # post-sweep re-translate).  The FSM must NOT be
-                            # overwritten to ROBSquashing here: the
-                            # ROBSquashing-advance arm only drains residual
-                            # _next_mmu_fence_pending and never re-fires
-                            # Phase-2, so an overwrite kills the fence's own
-                            # squash/walk chain (Gap 1b root cause).
-                            # Side-effects that still happen here:
-                            #  * BPU-resolve training — the ADR-0048 P2.4
-                            #    assembly above is not gated on this arm;
-                            #  * probe-B checker stats (counted above);
-                            #  * violation_ack on the memory-violation path:
-                            #    only the ack clears LQCore's sticky
-                            #    state_violation_valid (lq_core_cl), so a
-                            #    dropped ack would swallow later violations.
-                            # Subsumed by Phase-2 (not emitted here): the
-                            # squash kill fan-out below and the corrective
-                            # (bc_mispredict_inst) — its hist-rows kill is
-                            # covered by the fence's Simple-anchor bulk squash
-                            # and its BTB training is moot behind the
-                            # serialize-after BTB flush (ADR-0049) fired at
-                            # the fence redirect.
-                            if (
-                                s._state_commit_status[tid]
-                                == CommitStatus.SquashAfterPending
-                            ):
-                                squash_src_txt[tid] = "iew-absorbed"
-                                if not iew.ic_mispredict_inst:
-                                    if (
-                                        s.violation_ack.rdy.method is not None
-                                        and s.violation_ack.rdy()
-                                    ):
-                                        s.violation_ack(tid)
-                                continue
-                            squashed_inst = iew.ic_squash_seqnum[tid]
-                            if iew.ic_include_squash_inst[tid]:
-                                squashed_inst -= 1
-                            commit_squash_seqnum[tid] = squashed_inst
-                            # Multi-normal-commit: the batch truncation
-                            # boundary = last-kept seqnum (see the
-                            # iew_batch_stop_seqnum declaration above).
-                            iew_batch_stop_seqnum[tid] = squashed_inst
-                            # P7: boundary = the squashing instruction's
-                            # slot; include=True squashes it too (pos −1).
-                            commit_squash_rob_idx[tid] = (
-                                iew.ic_squash_rob_idx[tid]
+                        if _dbg_ls is not None:
+                            print(
+                                f"[CMT_IEW_SQUASH] tid={tid} "
+                                f"kind={_dbg_ls.kind} "
+                                f"seq={_dbg_ls.seqnum} "
+                                f"next_pc=0x{_dbg_ls.next_pc:x}",
+                                flush=True,
                             )
-                            commit_squash_boundary_prev[tid] = bool(
-                                iew.ic_include_squash_inst[tid]
-                            )
-                            s._next_bc_rename_squash_instr_rob_idx[tid] = (
-                                iew.ic_squash_rob_idx[tid]
-                            )
-                            s._next_bc_rename_squash_boundary_prev[tid] = bool(
-                                iew.ic_include_squash_inst[tid]
-                            )
-                            s._next_bc_rename_squash_pos[tid] = (
-                                _p7_boundary_pos(
-                                    tid,
-                                    iew.ic_squash_rob_idx[tid],
-                                    bool(iew.ic_include_squash_inst[tid]),
-                                )
-                            )
-                            # P2 (D3): ROB tail position at squash time (see
-                            # trap origin).  The branch-mispredict overwrite
-                            # below moves only the boundary, not the tail.
-                            s._next_bc_rename_squash_tail_pos[tid] = (
-                                s._next_bc_rob_alloc_count[tid] - 1
-                            )
-                            commit_squash_triggered[tid] = True
-                            commit_new_status[tid] = CommitStatus.ROBSquashing
-                            # M-C fix (plan-set 2026-09-07 §Problem M-C): FIP
-                            # ring carried across superseding squashes — no
-                            # clear (see the trapSquash site above for the
-                            # full rationale and the revised discard-site
-                            # assert set).
-                            s._next_bc_squash[tid] = True
-                            s._next_bc_rename_squash[tid] = True
-                            s._next_bc_iew_squash[tid] = True
-                            s._next_bc_decode_squash[tid] = True
-                            s._next_bc_rename_rob_squashing[tid] = True
-                            s._next_bc_iew_rob_squashing[tid] = True
-                            s._next_bc_rename_squash_seqnum[tid] = (
-                                squashed_inst
-                            )
-                            # P8 (ruling D7): boundary — default: the
-                            # squashing instruction named by
-                            # ic_squash_rob_idx (memory-ordering violation),
-                            # carried wrap-proof by the (instr slot, prev)
-                            # pair set above (prev=True means the
-                            # instruction itself is squashed, matching the
-                            # seqnum boundary's -1).  The branch-mispredict
-                            # loop below overwrites the pair with
-                            # ic_misp_rob_idx.  The old P8 raw
-                            # pre-decremented key (ic_squash_rob_idx −
-                            # _p8_inc_off) is deleted (2026-11-20 P6 Q1: a
-                            # slot-0 trigger wrapped the key to −1 and
-                            # aliased the #80 clamp onto the killed
-                            # trigger's own slot); _p8_inc_off survives only
-                            # as the prev-flag derivation.
-                            _p8_inc_off = (
-                                1 if iew.ic_include_squash_inst[tid] else 0
-                            )
-                            s._next_bc_done_seqnum[tid] = squashed_inst
-                            s._next_bc_commit_pc[tid] = iew.ic_next_pc[tid]
-                            # Set bc_squash_inst for IEW squash.
-                            sq_inst = _make_bc_squash_inst()
-                            sq_inst.bc_sq_inst_seqnum = squashed_inst
-                            sq_inst.bc_sq_inst_tid = tid
-                            s._next_bc_squash_inst[tid] = sq_inst
-                            # Set mispredict info if available
-                            if iew.ic_mispredict_inst:
-                                for mi in range(s._cfg_commit_width):
-                                    if mi >= len(iew.ic_mispredict_inst):
-                                        break
-                                    mp = iew.ic_mispredict_inst[mi]
-                                    if mp.ic_misp_inst_tid == tid:
-                                        mp_inst = _make_bc_mispredict_inst()
-                                        mp_inst.bc_misp_inst_seqnum = (
-                                            mp.ic_misp_inst_seqnum
-                                        )
-                                        mp_inst.bc_misp_inst_tid = tid
-                                        mp_inst.bc_misp_inst_pc = (
-                                            mp.ic_misp_inst_pc
-                                        )
-                                        s._next_bc_mispredict_inst[tid] = (
-                                            mp_inst
-                                        )
-                                        # P8 (ruling D7): branch-mispredict
-                                        # boundary — the branch's own slot,
-                                        # carried wrap-proof by the (instr
-                                        # slot, prev) pair below (2026-11-20
-                                        # P6 Q1: the old raw
-                                        # ic_misp_rob_idx − _p8_inc_off key
-                                        # is deleted).  include=False (keep
-                                        # branch, squash younger) matches the
-                                        # seqnum boundary (= the branch's own
-                                        # seqnum).
-                                        # P7: boundary = the branch's slot
-                                        # (include=False → no −1 in the
-                                        # seqnum rule; keep the offset flag
-                                        # consistent with the bc value).
-                                        commit_squash_rob_idx[tid] = (
-                                            mp.ic_misp_rob_idx
-                                        )
-                                        commit_squash_boundary_prev[tid] = bool(
-                                            _p8_inc_off
-                                        )
-                                        s._next_bc_rename_squash_instr_rob_idx[
-                                            tid
-                                        ] = mp.ic_misp_rob_idx
-                                        s._next_bc_rename_squash_boundary_prev[
-                                            tid
-                                        ] = bool(_p8_inc_off)
-                                        s._next_bc_rename_squash_pos[tid] = (
-                                            _p7_boundary_pos(
-                                                tid,
-                                                mp.ic_misp_rob_idx,
-                                                bool(_p8_inc_off),
-                                            )
-                                        )
-                                        s._next_bc_branch_taken[tid] = (
-                                            iew.ic_branch_taken[tid]
-                                        )
-                                        # bpred arc: recover the mispredicted
-                                        # branch's bb_idx from the ROB (via
-                                        # rob_find) so the corrective squash
-                                        # (BAC P1, type=1) targets the right
-                                        # hist_buf entry (Frontend §3.3 Case 4).
-                                        if (
-                                            s.rob_find.rdy.method is not None
-                                            and s.rob_find.rdy()
-                                        ):
-                                            # R32: fresh request via the
-                                            # construct-local factory.
-                                            # P1: rob_idx is the identity
-                                            # match key; seqnum stays a
-                                            # diagnostic payload.
-                                            _find_req = _make_rob_find_req()
-                                            _find_req.tid = tid
-                                            _find_req.seqnum = (
-                                                mp.ic_misp_inst_seqnum
-                                            )
-                                            _find_req.rob_idx = (
-                                                mp.ic_misp_rob_idx
-                                            )
-                                            _find_resp = s.rob_find(_find_req)
-                                            if (
-                                                _find_resp is not None
-                                                and _find_resp.found
-                                            ):
-                                                # I6 (plan-set 2026-09-22,
-                                                # Fix 3): the mispredicted
-                                                # branch's OWN row; if the
-                                                # entry carries no known row
-                                                # the carrier must stay a
-                                                # negative "no anchor" (the
-                                                # corrective squash then has
-                                                # no row to name), never the
-                                                # legal index 0.
-                                                s._next_bc_bb_idx[tid] = (
-                                                    _find_resp.inst.robhi_bb_idx
-                                                    if _find_resp.inst.robhi_bb_idx
-                                                    is not None
-                                                    else -1
-                                                )
-                                                # ADR-0015 (c): carry the
-                                                # mispredicted branch's ACTUAL
-                                                # pc (from the ROB) so the
-                                                # commit-origin type-1
-                                                # corrective can re-promote
-                                                # bb=0 with the cond's own pc
-                                                # (the IEW path passes pc=0).
-                                                mp_inst.bc_misp_inst_pc = (
-                                                    _find_resp.inst.robhi_pc
-                                                )
-                                                mp_inst.bc_misp_inst_branch_type = (
-                                                    _find_resp.inst.robhi_branch_type
-                                                )
-                                                mp_inst.bc_misp_inst_is_uncond = (
-                                                    _find_resp.inst.robhi_is_uncond
-                                                )
-                                                # Plan-set 2026-08-31 R2 (Q3
-                                                # training fix): carry the true
-                                                # instruction size (2 for a
-                                                # compressed c.j, 4 for base)
-                                                # so the commit-origin
-                                                # corrective BTB update trains
-                                                # the compressed branch with
-                                                # inst_size=0 (2-byte), not the
-                                                # stale predict-time default.
-                                                mp_inst.bc_misp_inst_size = (
-                                                    _find_resp.inst.robhi_inst_size
-                                                )
-                                        break
-                            squash_active[tid] = True
-                            # ADR 0008: fire violation_ack to clear LSQ's
-                            # sticky violation flag when the IEW squash was
-                            # triggered by a memory-ordering violation
-                            # (detected by empty ic_mispredict_inst —
-                            # branch mispredicts carry a non-empty list).
-                            if not iew.ic_mispredict_inst:
+
+                # ======================================================
+                # Enactment: the §5 WINNER goes through the pre-ADR
+                # guard + accepted machinery, parameterized by the
+                # winner descriptor (the vestigial multi-inst loop
+                # collapses to the winner's single payload).
+                # ======================================================
+                for tid in range(s._cfg_max_threads):
+                    if squash_active[tid]:
+                        continue
+                    _w = _winner[tid]
+                    if _w is None:
+                        continue
+                    if (
+                        s._state_commit_status[tid]
+                        == CommitStatus.TrapPending
+                    ):
+                        continue
+                    squash_src_txt[tid] = "iew"
+                    # Validate age against ROB-owned youngest seqnum
+                    # (ADR 0001)
+                    rob_youngest = (
+                        rob_resp.rob_youngest_seqnum[tid]
+                        if rob_resp is not None
+                        else 0
+                    )
+                    # ---- SRE cancel test (indexed by sre_id): FUNCTIONAL ----
+                    # This decides the guard for EVERY request,
+                    # unconditionally.  The seqnum boundary read below is
+                    # never consulted for the decision — it is only a
+                    # checker that must agree.
+                    _misp_rob = _w["rob_idx"]
+                    # The requesting instruction's SRE id, from the
+                    # winning slot.  There is no seqnum fall-back: a
+                    # missing id is a hard error (sre_id 0 is a legal
+                    # epoch, so -1 is the sentinel).
+                    _sre_id = _w["sre_id"]
+                    if _sre_id < 0:
+                        raise RuntimeError(
+                            "Commit IEW-squash guard (commit_cl.py IEW "
+                            "squash block): request carries no sre_id "
+                            f"(winner_kind={_w['kind']}, "
+                            f"sre_id={_sre_id}) "
+                            "— the seqnum fall-back was removed by "
+                            "directive; every squash report must name an SRE"
+                        )
+                    # The requesting instruction's own (unoffset) position.
+                    _req_pos = _p7_boundary_pos(tid, _misp_rob, False)
+                    _sre_rej = False
+                    _row = None
+                    _sre_sh = s.rob_sre_query()
+                    if _sre_sh is not None:
+                        _row = _sre_sh[tid]
+                    if (
+                        _row is not None
+                        and _sre_id < len(_row["sres"])
+                    ):
+                        _r = _row["sres"][_sre_id]
+                        if (
+                            _r is not None
+                            and _r["state"] == 2
+                            and _req_pos > _r["boundary_pos"]
+                        ):
+                            _sre_rej = True
+                    # GUARD DECISION: the SRE cancel test, unconditional.
+                    _guard_reject = _sre_rej
+                    # ---- seqnum boundary: PURE CHECKER (always on) ----
+                    # The retired 48-bit compare is computed on every
+                    # request solely to CHECK the SRE verdict, and must
+                    # agree.  Counters are state (not env-dependent); only
+                    # the per-request trace print is env-gated.
+                    _sn_rej = _w["seqnum"] > rob_youngest
+                    s._next_probe_b_checks += 1
+                    if _sn_rej:
+                        s._next_probe_b_sn_rej += 1
+                    if _sre_rej:
+                        s._next_probe_b_sre_rej += 1
+                    if _sn_rej != _sre_rej:
+                        s._next_probe_b_disagree += 1
+                        raise RuntimeError(
+                            "Commit IEW-squash CHECKER MISMATCH: the SRE "
+                            "cancel test and the seqnum boundary test "
+                            "disagree "
+                            f"(sn={_w['seqnum']} "
+                            f"youngest={rob_youngest} sre_id={_sre_id} "
+                            f"req_pos={_req_pos} "
+                            f"sre_rej={int(_sre_rej)} "
+                            f"sn_rej={int(_sn_rej)})"
+                        )
+                    if os.environ.get("SEQNUM_SRE_PROBE"):
+                        print(
+                            f"[SRE_CANCEL] sn={_w['seqnum']}"
+                            f" youngest={rob_youngest}"
+                            f" kind={_w['kind']}"
+                            f" sre_id={_sre_id}"
+                            f" req_pos={_req_pos}"
+                            f" sn_rej={int(_sn_rej)}"
+                            f" sre_rej={int(_sre_rej)}"
+                            f" chk={s._next_probe_b_checks}"
+                            f" snr={s._next_probe_b_sn_rej}"
+                            f" srer={s._next_probe_b_sre_rej}"
+                            f" dis={s._next_probe_b_disagree}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    if not _guard_reject:
+                        # OPTION A INTERLOCK (Revision round 3 grill
+                        # ruling, Gap 1b): while the serialize-after is
+                        # ARMED (SquashAfterPending — the mmu_fence hold
+                        # window), a concurrent IEW squash is absorbed
+                        # into the pending fence squash.  The fence walk
+                        # is a true superset of this squash's kill set
+                        # (it kills every alloc > fence_pos, which
+                        # includes the reported path), so the kill/walk
+                        # side-effects are subsumed by Phase-2 (mmu_fence
+                        # done -> squash -> walk incl. SQWALK of adopted
+                        # entries -> era bump -> fence_pc+4 refetch ->
+                        # post-sweep re-translate).  The FSM must NOT be
+                        # overwritten to ROBSquashing here: the
+                        # ROBSquashing-advance arm only drains residual
+                        # _next_mmu_fence_pending and never re-fires
+                        # Phase-2, so an overwrite kills the fence's own
+                        # squash/walk chain (Gap 1b root cause).
+                        # Side-effects that still happen here:
+                        #  * BPU-resolve training — the ADR-0057 §4/§6
+                        #    assembly above is not gated on this arm;
+                        #  * probe-B checker stats (counted above);
+                        #  * violation_ack on the memory-violation path:
+                        #    only the ack clears LQCore's sticky
+                        #    state_violation_valid (lq_core_cl), so a
+                        #    dropped ack would swallow later violations.
+                        # Subsumed by Phase-2 (not emitted here): the
+                        # squash kill fan-out below and the corrective
+                        # (bc_mispredict_inst) — its hist-rows kill is
+                        # covered by the fence's Simple-anchor bulk squash
+                        # and its BTB training is moot behind the
+                        # serialize-after BTB flush (ADR-0049) fired at
+                        # the fence redirect.
+                        if (
+                            s._state_commit_status[tid]
+                            == CommitStatus.SquashAfterPending
+                        ):
+                            squash_src_txt[tid] = "iew-absorbed"
+                            if _w["kind"] == "lsq":
                                 if (
                                     s.violation_ack.rdy.method is not None
                                     and s.violation_ack.rdy()
                                 ):
                                     s.violation_ack(tid)
-                                # 2026-09-25 anchor law: a memory-ordering
-                                # violation squash carried no bb_idx, so BAC
-                                # fell back to the arena's NEWEST row and
-                                # `hist_squash_to` (which frees rows strictly
-                                # YOUNGER than its anchor) released nothing —
-                                # one row stranded per replay, pinning the hist
-                                # arena (`rv64ua-p-lrsc`).  Resolve the
-                                # violating load's row from its ROB slot — the
-                                # same route the mispredict branch above uses —
-                                # and latch it as this squash's flush point.
-                                # If the ROB cannot name it, leave the no-anchor
-                                # sentinel: BAC's validator then names the case
-                                # instead of silently substituting a row.
+                            # Ride-along (C6 arm ii): no squash beat
+                            # is emitted for the absorbed winner, so
+                            # its companion cannot ride this cycle —
+                            # stash it in the companion hold; it rides
+                            # the fence's Phase-2 beat when that fires
+                            # (see the squashAfter arm above).  If the
+                            # hold is already occupied (a second
+                            # absorption inside one fence dwell), the
+                            # first stays and this companion falls back
+                            # to the ordinary assembled stream rather
+                            # than overwriting it — never silently lost.
+                            if _companion[tid] is not None:
                                 if (
-                                    s.rob_find.rdy.method is not None
-                                    and s.rob_find.rdy()
+                                    s._next_train_companion_hold[tid]
+                                    is None
                                 ):
-                                    _vreq = _make_rob_find_req()
-                                    _vreq.tid = tid
-                                    _vreq.rob_idx = iew.ic_squash_rob_idx[tid]
-                                    _vresp = s.rob_find(_vreq)
-                                    if (
-                                        _vresp is not None
-                                        and _vresp.found
-                                        and _vresp.inst.robhi_bb_idx
+                                    s._next_train_companion_hold[
+                                        tid
+                                    ] = _companion[tid]
+                                else:
+                                    s._next_resolve_backlog[
+                                        tid
+                                    ].append((True, _companion[tid]))
+                            continue
+                        squashed_inst = _w["seqnum"]
+                        if _w["include"]:
+                            squashed_inst -= 1
+                        commit_squash_seqnum[tid] = squashed_inst
+                        # Multi-normal-commit: the batch truncation
+                        # boundary = last-kept seqnum (see the
+                        # iew_batch_stop_seqnum declaration above).
+                        iew_batch_stop_seqnum[tid] = squashed_inst
+                        # P7: boundary = the squashing instruction's
+                        # slot; include=True squashes it too (pos −1).
+                        commit_squash_rob_idx[tid] = _w["rob_idx"]
+                        commit_squash_boundary_prev[tid] = bool(
+                            _w["include"]
+                        )
+                        s._next_bc_rename_squash_instr_rob_idx[tid] = (
+                            _w["rob_idx"]
+                        )
+                        s._next_bc_rename_squash_boundary_prev[tid] = bool(
+                            _w["include"]
+                        )
+                        s._next_bc_rename_squash_pos[tid] = (
+                            _p7_boundary_pos(
+                                tid,
+                                _w["rob_idx"],
+                                bool(_w["include"]),
+                            )
+                        )
+                        # P2 (D3): ROB tail position at squash time (see
+                        # trap origin).  The branch-mispredict overwrite
+                        # below moves only the boundary, not the tail.
+                        s._next_bc_rename_squash_tail_pos[tid] = (
+                            s._next_bc_rob_alloc_count[tid] - 1
+                        )
+                        commit_squash_triggered[tid] = True
+                        commit_new_status[tid] = CommitStatus.ROBSquashing
+                        # M-C fix (plan-set 2026-09-07 §Problem M-C): FIP
+                        # ring carried across superseding squashes — no
+                        # clear (see the trapSquash site above for the
+                        # full rationale and the revised discard-site
+                        # assert set).
+                        s._next_bc_squash[tid] = True
+                        s._next_bc_rename_squash[tid] = True
+                        s._next_bc_iew_squash[tid] = True
+                        s._next_bc_decode_squash[tid] = True
+                        s._next_bc_rename_rob_squashing[tid] = True
+                        s._next_bc_iew_rob_squashing[tid] = True
+                        s._next_bc_rename_squash_seqnum[tid] = (
+                            squashed_inst
+                        )
+                        # P8 (ruling D7): boundary — default: the
+                        # squashing instruction named by the winner's
+                        # rob_idx (memory-ordering violation on the LSQ
+                        # arm), carried wrap-proof by the (instr slot,
+                        # prev) pair set above (prev=True means the
+                        # instruction itself is squashed, matching the
+                        # seqnum boundary's -1).  The branch arm below
+                        # overwrites the pair with its own rob_idx.  The
+                        # old P8 raw pre-decremented key is deleted
+                        # (2026-11-20 P6 Q1).
+                        _p8_inc_off = 1 if _w["include"] else 0
+                        s._next_bc_done_seqnum[tid] = squashed_inst
+                        s._next_bc_commit_pc[tid] = _w["next_pc"]
+                        # Set bc_squash_inst for IEW squash.
+                        sq_inst = _make_bc_squash_inst()
+                        sq_inst.bc_sq_inst_seqnum = squashed_inst
+                        sq_inst.bc_sq_inst_tid = tid
+                        s._next_bc_squash_inst[tid] = sq_inst
+                        # Set mispredict info if the winner is a branch.
+                        if _w["kind"] == "branch":
+                            mp_inst = _make_bc_mispredict_inst()
+                            mp_inst.bc_misp_inst_seqnum = _w["seqnum"]
+                            mp_inst.bc_misp_inst_tid = tid
+                            mp_inst.bc_misp_inst_pc = 0
+                            s._next_bc_mispredict_inst[tid] = mp_inst
+                            # P8 (ruling D7): branch-mispredict boundary —
+                            # the branch's own slot, carried wrap-proof by
+                            # the (instr slot, prev) pair (include=False:
+                            # keep the branch, squash younger — matches
+                            # the seqnum boundary = the branch's own
+                            # seqnum; _p8_inc_off is 0 on this arm).
+                            commit_squash_rob_idx[tid] = _w["rob_idx"]
+                            commit_squash_boundary_prev[tid] = bool(
+                                _p8_inc_off
+                            )
+                            s._next_bc_rename_squash_instr_rob_idx[
+                                tid
+                            ] = _w["rob_idx"]
+                            s._next_bc_rename_squash_boundary_prev[
+                                tid
+                            ] = bool(_p8_inc_off)
+                            s._next_bc_rename_squash_pos[tid] = (
+                                _p7_boundary_pos(
+                                    tid,
+                                    _w["rob_idx"],
+                                    bool(_p8_inc_off),
+                                )
+                            )
+                            s._next_bc_branch_taken[tid] = _w[
+                                "branch_taken"
+                            ]
+                            # bpred arc: recover the mispredicted
+                            # branch's bb_idx from the ROB (via
+                            # rob_find) so the corrective squash
+                            # (BAC P1, type=1) targets the right
+                            # hist_buf entry (Frontend §3.3 Case 4).
+                            if (
+                                s.rob_find.rdy.method is not None
+                                and s.rob_find.rdy()
+                            ):
+                                # R32: fresh request via the
+                                # construct-local factory.
+                                # P1: rob_idx is the identity
+                                # match key; seqnum stays a
+                                # diagnostic payload.
+                                _find_req = _make_rob_find_req()
+                                _find_req.tid = tid
+                                _find_req.seqnum = _w["seqnum"]
+                                _find_req.rob_idx = _w["rob_idx"]
+                                _find_resp = s.rob_find(_find_req)
+                                if (
+                                    _find_resp is not None
+                                    and _find_resp.found
+                                ):
+                                    # I6 (plan-set 2026-09-22,
+                                    # Fix 3): the mispredicted
+                                    # branch's OWN row; if the
+                                    # entry carries no known row
+                                    # the carrier must stay a
+                                    # negative "no anchor" (the
+                                    # corrective squash then has
+                                    # no row to name), never the
+                                    # legal index 0.
+                                    s._next_bc_bb_idx[tid] = (
+                                        _find_resp.inst.robhi_bb_idx
+                                        if _find_resp.inst.robhi_bb_idx
                                         is not None
-                                    ):
-                                        s._next_bc_bb_idx[tid] = int(
-                                            _vresp.inst.robhi_bb_idx
-                                        )
+                                        else -1
+                                    )
+                                    # ADR-0015 (c): carry the
+                                    # mispredicted branch's ACTUAL
+                                    # pc (from the ROB) so the
+                                    # commit-origin type-1
+                                    # corrective can re-promote
+                                    # bb=0 with the cond's own pc
+                                    # (the IEW path passes pc=0).
+                                    mp_inst.bc_misp_inst_pc = (
+                                        _find_resp.inst.robhi_pc
+                                    )
+                                    mp_inst.bc_misp_inst_branch_type = (
+                                        _find_resp.inst.robhi_branch_type
+                                    )
+                                    mp_inst.bc_misp_inst_is_uncond = (
+                                        _find_resp.inst.robhi_is_uncond
+                                    )
+                                    # Plan-set 2026-08-31 R2 (Q3
+                                    # training fix): carry the true
+                                    # instruction size (2 for a
+                                    # compressed c.j, 4 for base)
+                                    # so the commit-origin
+                                    # corrective BTB update trains
+                                    # the compressed branch with
+                                    # inst_size=0 (2-byte), not the
+                                    # stale predict-time default.
+                                    mp_inst.bc_misp_inst_size = (
+                                        _find_resp.inst.robhi_inst_size
+                                    )
+                        # Ride-along (A3, corrective arm): the winning
+                        # branch squash's companion rides THIS beat to
+                        # BAC.  (_companion[tid] is None for LSQ
+                        # winners and for companion-less branch slots.)
+                        if _companion[tid] is not None:
+                            s._next_bc_train_companion[tid] = (
+                                _companion[tid]
+                            )
+                        squash_active[tid] = True
+                        # ADR 0008: fire violation_ack to clear LSQ's
+                        # sticky violation flag when the enacted squash
+                        # is a memory-ordering violation (the LSQ arm).
+                        if _w["kind"] == "lsq":
+                            if (
+                                s.violation_ack.rdy.method is not None
+                                and s.violation_ack.rdy()
+                            ):
+                                s.violation_ack(tid)
+                            # 2026-09-25 anchor law: a memory-ordering
+                            # violation squash carried no bb_idx, so BAC
+                            # fell back to the arena's NEWEST row and
+                            # `hist_squash_to` (which frees rows strictly
+                            # YOUNGER than its anchor) released nothing —
+                            # one row stranded per replay, pinning the hist
+                            # arena (`rv64ua-p-lrsc`).  Resolve the
+                            # violating load's row from its ROB slot — the
+                            # same route the mispredict branch above uses —
+                            # and latch it as this squash's flush point.
+                            # If the ROB cannot name it, leave the no-anchor
+                            # sentinel: BAC's validator then names the case
+                            # instead of silently substituting a row.
+                            if (
+                                s.rob_find.rdy.method is not None
+                                and s.rob_find.rdy()
+                            ):
+                                _vreq = _make_rob_find_req()
+                                _vreq.tid = tid
+                                _vreq.rob_idx = _w["rob_idx"]
+                                _vresp = s.rob_find(_vreq)
+                                if (
+                                    _vresp is not None
+                                    and _vresp.found
+                                    and _vresp.inst.robhi_bb_idx
+                                    is not None
+                                ):
+                                    s._next_bc_bb_idx[tid] = int(
+                                        _vresp.inst.robhi_bb_idx
+                                    )
+                    # Ride-along (C6 arm i): the guard REJECTED the
+                    # winner — no squash beat is emitted for it, so the
+                    # extracted companion has no carrier.  Its resolve
+                    # was already assembled (classified live, ROB-joined)
+                    # at step (1); re-enter it into the ordinary stream
+                    # as an assembled arrival.  The §6 presentation
+                    # block runs after this loop, so it can present this
+                    # same cycle — exactly the pre-ride-along step-(1)
+                    # outcome for this branch.
+                    if _guard_reject and _companion[tid] is not None:
+                        s._next_resolve_backlog[tid].append(
+                            (True, _companion[tid])
+                        )
                 s._pending_iew = None
+
+            # ==========================================================
+            # ADR-0057 §6: training PRESENTATION (every cycle).
+            #
+            # Drain assembled backlog heads into the ONE machine-wide
+            # presentation array: exactly IssueWidth_Branch shared
+            # slots exist, and at most that many entries cross per
+            # cycle (Decision 13 as amended — the width is machine-wide
+            # because the BranchFUs are shared).  Threads are visited
+            # round-robin from _state_train_rr (the arbiter advances
+            # past the last thread served); each filled slot records
+            # its owner tid.  An unassembled head blocks its thread's
+            # presentation this cycle (it is classified first when
+            # budget allows — the assembly step above runs before this
+            # drain).
+            # ==========================================================
+            _slots = s._next_train_presentation
+            _slot_i = 0
+            _last_served = None
+            for _off in range(s._cfg_max_threads):
+                if _slot_i >= len(_slots):
+                    break
+                _ptid = (s._state_train_rr + _off) % s._cfg_max_threads
+                _pbl = s._next_resolve_backlog[_ptid]
+                while _slot_i < len(_slots) and _pbl and _pbl[0][0]:
+                    _slots[_slot_i].valid = True
+                    _slots[_slot_i].tid = _ptid
+                    _slots[_slot_i].resolve = _pbl.pop(0)[1]
+                    _slot_i += 1
+                    _last_served = _ptid
+            if _last_served is not None:
+                s._next_train_rr = (
+                    _last_served + 1
+                ) % s._cfg_max_threads
+
 
             # ANALYZER-DIAG (env-gated, PYO3_SQUASHORIGIN=1): per-cycle commit
             # squash origin. Diagnoses exactly which source (trap/squashAfter/
@@ -1955,9 +2313,12 @@ class CommitCL(Component):
                         s._next_diag_cycle = s._next_diag_cycle + 1
                         _inc = "?"
                         if s._pending_iew is not None:
+                            # ADR-0057 §4: include=True is the LSQ slot's
+                            # identity.
                             _inc = (
                                 "Y"
-                                if s._pending_iew.ic_include_squash_inst[tid]
+                                if s._pending_iew.ic_squash_lsq[tid]
+                                is not None
                                 else "N"
                             )
                         _pcs = (
@@ -1967,12 +2328,29 @@ class CommitCL(Component):
                         )
                         _trap_sq = s._state_trap_squash[tid]
                         _iew_sq = (
-                            s._pending_iew.ic_squash[tid]
+                            (
+                                s._pending_iew.ic_squash_branch[tid]
+                                is not None
+                                or s._pending_iew.ic_squash_lsq[tid]
+                                is not None
+                            )
                             if s._pending_iew is not None
                             else False
                         )
                         _iew_sn = (
-                            s._pending_iew.ic_squash_seqnum[tid]
+                            (
+                                s._pending_iew.ic_squash_branch[tid].seqnum
+                                if s._pending_iew.ic_squash_branch[tid]
+                                is not None
+                                else (
+                                    s._pending_iew.ic_squash_lsq[
+                                        tid
+                                    ].seqnum
+                                    if s._pending_iew.ic_squash_lsq[tid]
+                                    is not None
+                                    else -1
+                                )
+                            )
                             if s._pending_iew is not None
                             else -1
                         )
@@ -1991,11 +2369,11 @@ class CommitCL(Component):
                         # block, so copy them now.
                         _mis = ""
                         if s._pending_iew is not None:
-                            _mpr = s._pending_iew.ic_mispredict_inst
-                            if _mpr:
+                            _mpr = s._pending_iew.ic_squash_branch[tid]
+                            if _mpr is not None:
                                 _mis = (
-                                    f"misp_sn={_mpr[0].ic_misp_inst_seqnum} "
-                                    f"misp_pc=0x{_mpr[0].ic_misp_inst_pc:x}"
+                                    f"misp_sn={_mpr.seqnum} "
+                                    f"misp_pc=0x{_mpr.next_pc:x}"
                                 )
                             else:
                                 _mis = "misp=None(MEM_VIOL?)"
@@ -3832,6 +4210,22 @@ class CommitCL(Component):
                 s._state_interrupt = _make_fault_info_list()
                 s._state_selected_thread = 0
                 s._state_rr_ptr = 0
+                # R17: ADR-0057 §6 backlog/arbiter reset mirrors.
+                s._state_resolve_backlog = [
+                    [] for _ in range(s._cfg_max_threads)
+                ]
+                s._next_resolve_backlog = [
+                    [] for _ in range(s._cfg_max_threads)
+                ]
+                s._state_train_rr = 0
+                s._next_train_rr = 0
+                # R17: ride-along companion hold reset mirrors.
+                s._state_train_companion_hold = [
+                    None
+                ] * s._cfg_max_threads
+                s._next_train_companion_hold = [
+                    None
+                ] * s._cfg_max_threads
                 s._state_drain_pending = False
                 s._state_drain_imminent = False
                 s._pending_iew = None
@@ -3912,6 +4306,7 @@ class CommitCL(Component):
                 s._next_bc_clear_interrupt = [False] * s._cfg_max_threads
                 s._next_bc_trap_pending = [False] * s._cfg_max_threads
                 s._next_bc_mispredict_inst = [None] * s._cfg_max_threads
+                s._next_bc_train_companion = [None] * s._cfg_max_threads
                 s._next_bc_squash_inst = [None] * s._cfg_max_threads
                 s._next_bc_rename_squash = [False] * s._cfg_max_threads
                 # R17: reset bc_committed_pc to match construct init ([0]).
@@ -4011,6 +4406,16 @@ class CommitCL(Component):
                     s._state_fp_dirty_req[tid] = s._next_fp_dirty_req[tid]
                 s._state_selected_thread = s._next_selected_thread
                 s._state_rr_ptr = s._next_rr_ptr
+                # ADR-0057 §6: commit the resolve backlog + arbiter.
+                for _btid in range(s._cfg_max_threads):
+                    s._state_resolve_backlog[_btid] = list(
+                        s._next_resolve_backlog[_btid]
+                    )
+                    # Ride-along: commit the companion hold.
+                    s._state_train_companion_hold[_btid] = (
+                        s._next_train_companion_hold[_btid]
+                    )
+                s._state_train_rr = s._next_train_rr
                 s._state_drain_pending = s._next_drain_pending
                 s._state_drain_imminent = s._next_drain_imminent
                 # Flush perf counters (architecturally-executed
@@ -4189,6 +4594,11 @@ class CommitCL(Component):
             return s._next_bc_mispredict_inst[tid]
 
         s.get_bc_mispredict_inst = get_bc_mispredict_inst
+
+        def get_bc_train_companion(tid):
+            return s._next_bc_train_companion[tid]
+
+        s.get_bc_train_companion = get_bc_train_companion
 
         def get_bc_squash_inst(tid):
             return s._next_bc_squash_inst[tid]

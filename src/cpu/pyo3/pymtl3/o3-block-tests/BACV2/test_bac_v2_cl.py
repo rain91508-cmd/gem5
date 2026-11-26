@@ -105,6 +105,19 @@ class StubBPU:
         s.resolve_rdy = True
         s.resolve_calls = []
 
+        # --- ADR-0057 §6 training-path reads ---
+        # filter_query_hook(ev) -> owed dict; None => everything owed
+        # (nothing BAC-filtered).  not_younger_hook(tid, bb, pc, bbb,
+        # bpc) -> bool; None => True (the entry is in the drain prefix).
+        s.filter_query_hook = None
+        s.not_younger_hook = None
+
+        # ADR-0057 §6 point 2: the held release record the stub hands
+        # BAC on the pull — a test adds freed row indices here; the
+        # pull returns the set and clears it (the real callee's
+        # consume-on-read semantics).
+        s.released_rows_record = set()
+
         # --- update_req (§1.6 / BPU v2 §1.3) ---
         s.update_rdy = True
         s.update_calls = []
@@ -355,6 +368,48 @@ def make_bac_v2(
 
     dut.resolve_req.method.method = _script_resolve
     dut.resolve_req.rdy.method = lambda: bpu.resolve_rdy
+
+    # ADR-0057 §6: the training-path reads, scripted like the resolve —
+    # the pins are about BAC's buffer/filter/gate behavior, not the real
+    # BPU's predicate (the BPU suite pins the query itself).
+    def _script_filter_query(ev):
+        if bpu.filter_query_hook is not None:
+            return bpu.filter_query_hook(ev)
+        return {
+            "counter_write_owed": True,
+            "install_owed": True,
+            "tage_work_owed": True,
+        }
+
+    dut.bpu_train_filter_query.method.method = _script_filter_query
+    dut.bpu_train_filter_query.rdy.method = lambda: True
+    dut.bpu_resolve_rdy.method.method = lambda tid: bpu.resolve_rdy
+    dut.bpu_resolve_rdy.rdy.method = lambda: True
+
+    def _script_not_younger(tid, bb_idx, pc, bound_bb_idx, bound_pc):
+        if bpu.not_younger_hook is not None:
+            return bpu.not_younger_hook(
+                tid, bb_idx, pc, bound_bb_idx, bound_pc
+            )
+        return True
+
+    dut.bpu_resolve_entry_not_younger.method.method = _script_not_younger
+    dut.bpu_resolve_entry_not_younger.rdy.method = lambda: True
+
+    # ADR-0057 §6 point 2: BAC's release-record pull, scripted with
+    # the real callee's consume-on-read semantics.  Guarded by
+    # hasattr: against a pre-fix BAC (no such port) the record simply
+    # sits unconsumed — exactly the pre-fix behavior the
+    # release-invalidation tests demonstrate against.
+    if hasattr(dut, "bpu_released_rows"):
+
+        def _script_released_rows(tid):
+            taken = set(bpu.released_rows_record)
+            bpu.released_rows_record.clear()
+            return taken
+
+        dut.bpu_released_rows.method.method = _script_released_rows
+        dut.bpu_released_rows.rdy.method = lambda: True
 
     # FTQ status reads + drain: scripted by default, never forwarded (the old
     # stubs never did).  `real_ftq_status=True` leaves the three FTQ queries on
@@ -2294,9 +2349,11 @@ class TestBACV2LookaheadPC:
 
 
 class TestResolveLeg:
-    """ADR-0048 §3.8: the resolve is delivered ahead of every status-gated
-    leg, including `Squashing`, and a full BPU resolve slot is a RAISE, not a
-    silently dropped training event."""
+    """ADR-0057 §6 form of the ADR-0048 §3.8 pins: the resolve leg runs
+    ahead of every status-gated leg, including `Squashing` — intake is
+    never status-deferred — and a full BPU resolve slot is never a
+    silent drop: the entry waits in BAC's training buffer (counted in
+    the census) until the drain can deliver it."""
 
     ROB_IDX = 7
     BB_IDX = 3
@@ -2319,39 +2376,72 @@ class TestResolveLeg:
 
     @classmethod
     def _tick_req(cls, resolve):
-        from o3.interfaces.backward_ctrl_ifc import CommitInfo
+        from o3.interfaces.backward_ctrl_ifc import (
+            CommitInfo,
+            TrainPresentationSlot,
+        )
+        from o3.params import O3Params as P
 
+        # ADR-0057 §6 (Decision 13 as amended): the resolve is presented
+        # on the ONE machine-wide train_presentation array — exactly
+        # IssueWidth_Branch shared slots, the entry in slot 0 carrying
+        # its tid.  CommitInfo carries no per-thread resolve list.
+        slots = [
+            TrainPresentationSlot() for _ in range(P.IssueWidth_Branch)
+        ]
+        if resolve is not None:
+            slots[0] = TrainPresentationSlot(
+                valid=True, tid=resolve.bc_resolve_tid, resolve=resolve
+            )
         return make_tick_req(
-            commit_info=[
-                CommitInfo(
-                    pc=0x2000,
-                    mispredictInst=None,
-                    resolve=resolve,
-                )
-            ]
+            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+            train_presentation=slots,
         )
 
     def test_a_resolve_is_delivered_while_squashing(self):
-        """The status must not defer training: the resolve is ordered ABOVE
-        the squash leg, so a commit arriving while the BAC is `Squashing`
-        still trains.  `Squashing` is otherwise a transient (the FSM pin)."""
+        """The status must not defer training: intake is ordered ABOVE
+        the squash leg, so a commit arriving while the BAC is
+        `Squashing` is buffered in the same cycle and drains into the
+        BPU on the next (ADR-0057 §6: delivery is via the buffer, one
+        per thread per cycle)."""
         from o3.bac_v2_cl import BACStatusV2
 
         dut = make_bac_v2()
         dut.set_status(0, BACStatusV2.Squashing)
         resolve = self._resolve()
         cycle(dut, self._tick_req(resolve))
+        # Intake happened despite Squashing (buffered, not deferred).
+        census = dut.get_train_census()
+        assert census["presented"] == 1
+        assert census["buffered_now"] == 1
+        # Next cycle's drain delivers it.
+        cycle(dut, self._tick_req(None))
         assert len(dut.bpu.resolve_calls) == 1, (
-            "the resolve was deferred by Squashing; ADR-0048 §3.8 delivers it "
-            "ahead of every status-gated leg"
+            "the resolve was deferred by Squashing; ADR-0057 §6 intake "
+            "is ahead of every status-gated leg and the drain delivers "
+            "it the next cycle"
         )
         assert dut.bpu.resolve_calls[0].bc_resolve_rob_idx == self.ROB_IDX
         assert dut.bpu.resolve_calls[0].bc_resolve_bb_idx == self.BB_IDX
 
     def test_a_resolve_slot_refusal_raises_instead_of_dropping(self):
-        """A refused resolve is lost training that no correctness test can
-        see.  BAC must raise, never swallow it (§3.5's install may be
-        abandoned; training may not)."""
+        """ADR-0057 §6 form: a full BPU resolve slot no longer raises at
+        intake — BAC's buffer absorbs the entry (that is what the
+        buffer is FOR).  The never-silently-dropped law survives as:
+        the entry stays buffered and counted while the slot is full,
+        and delivers when it frees."""
         dut = make_bac_v2(bpu_script={"resolve_rdy": False})
-        with pytest.raises(AssertionError, match="resolve slot is full"):
-            cycle(dut, self._tick_req(self._resolve()))
+        cycle(dut, self._tick_req(self._resolve()))
+        cycle(dut, self._tick_req(None))
+        assert dut.bpu.resolve_calls == []
+        census = dut.get_train_census()
+        assert census["presented"] == 1
+        assert census["delivered"] == 0
+        assert census["buffered_now"] == 1
+        # Slot frees -> the buffered entry delivers, nothing was lost.
+        dut.bpu.script(resolve_rdy=True)
+        cycle(dut, self._tick_req(None))
+        assert len(dut.bpu.resolve_calls) == 1
+        census = dut.get_train_census()
+        assert census["delivered"] == 1
+        assert census["buffered_now"] == 0

@@ -5,6 +5,15 @@
 > **Round:** 3
 > **Supersedes:** Round-2 uniform `WritePorts[*] = WritebackWidth` (in PhysRegFile §7)
 
+**Supersession note (2026-11-26):** ADR-0057 §1 supersedes this ADR's
+global-cap premise. The global `WritebackWidth` is deleted as a processing
+cap; the per-class write-port *mapping* below survives, restated as the
+producer-bound assertion `WritePorts[class] := WritebackWidth_<class>`,
+with each class width a formula over existing parameters (WriteBack
+spec §1.5/§3.2 and PhysRegFile §1/§7 carry the amended form). The
+`min(WritebackWidth, ...)` derivation below stands as the historical
+record of the round-3 decision.
+
 ## Context
 
 The PhysRegFile provides write ports for the Writeback stage to commit results. Round 2 set all classes to `WritePorts[class] = WritebackWidth` (uniform). With ADR 0008's separated IQ + FU clusters, each cluster has its own `IssueWidth_c` and writes to specific register classes. A uniform port count over-provisions classes written by few clusters (wasting SRAM ports) and under-provisions classes written by many clusters (bottlenecking writeback throughput).

@@ -456,9 +456,11 @@ class TestPendingSizing:
         assert len(dut.pending_unset) == dut.cfg_max_rename_width * dut.cfg_max_dest_regs
 
     def test_pending_wb_set_sized_to_wb_width_x_max_dest_regs(self):
-        """Spec §2.2: pending_wb_set has WritebackWidth × MaxDestRegs slots."""
+        """Spec §2.2 as amended by ADR-0057 §7: pending_wb_set is the sum
+        of the per-class production-peak partitions."""
         dut = make_scoreboard()
-        assert len(dut.pending_wb_set) == dut.cfg_wb_width * dut.cfg_max_dest_regs
+        assert len(dut.pending_wb_set) == sum(dut.cfg_wb_peak_per_class)
+        assert len(dut.pending_wb_set) == dut.cfg_pending_wb_set_size
 
     def test_pending_sq_set_sized_to_squash_width_x_max_dest_regs(self):
         """Spec §2.2: pending_sq_set has SquashWidth × MaxDestRegs slots."""
@@ -526,7 +528,7 @@ class TestMethodExistence:
     def test_setReg_methods_exist_for_all_slots(self):
         """Spec §1.1, §2.2: setReg_<w>_<d> for all (w, d)."""
         dut = make_scoreboard()
-        for w in range(dut.cfg_wb_width):
+        for w in range(dut.cfg_wb_lanes):
             for d in range(dut.cfg_max_dest_regs):
                 assert hasattr(dut, f"setReg_{w}_{d}"), (
                     f"missing setReg_{w}_{d}"

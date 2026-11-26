@@ -94,6 +94,20 @@ The last consumer clears each slot: `@update_ff` clears all three after committi
 
 > **ISA-specific note:** For RISC-V (the primary target), all misc regs are serializing (`isAlwaysReady = true`), so the LUT is uniform per-class and synthesis optimizes it to a per-class check. Only ARM (with non-serializable misc regs) exercises the per-register granularity. The per-register ROM approach is retained for ISA-generality.
 
+### 2.4 Per-Class Production-Peak Acceptance (ADR 0057, landed 2026-11-26)
+
+The ready bit-vector itself (§2.1) stays flat — per-register bits are not the shared resource. The pending/request machinery (§2.2) for update requests **is per register class**: the `pending_wb_set` slots are partitioned by the class of the register being set, and each class's acceptance width equals its **production peak**, stated as a formula over existing parameters:
+
+| Class | Acceptance width (= production peak) |
+|-------|--------------------------------------|
+| Int | 9 int-writing FUs (Int cluster 6 + BranchFU 2 + CsrSFU 1) + `DcacheReadPorts` (= 12) |
+| Float | `NumFUs_Float + DcacheReadPorts` (= 7) |
+| Vec | `NumFUs_Vector + VLoadPorts` (= 4) |
+| FFlags | `NumFUs_Float + 1` (the CsrSFU) (= 5) |
+| Small classes (VecElem/VecPred/Mat) | their peaks from the vector FU count |
+
+The Scoreboard **takes all** update requests per class: with acceptance ≥ peak by construction, overflow is impossible by derivation. A residual overflow is therefore an invariant failure that **raises** — no request is silently dropped or allowed to fall through on overflow. (The per-entry priority suppression in §3.5 is arbitration between write sources targeting the same entry, not overflow handling, and is unchanged.)
+
 ---
 
 ## 3. Functionalities

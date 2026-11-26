@@ -15,9 +15,18 @@ squash + intra-group RAW bypass (Spec §3.4, §4.4).
 
 Per-slot CalleeIfcCL methods (Spec §2.2 positional indexing):
   - unsetReg_<i>_<d>:    i ∈ [0,MaxRenameWidth), d ∈ [0,MaxDestRegs)
-  - setReg_<w>_<d>:      w ∈ [0,WritebackWidth),  d ∈ [0,MaxDestRegs)
+  - setReg_<w>_<d>:      w ∈ [0,SbWbSetPeak_Int), d ∈ [0,MaxDestRegs)
+                         (legacy lane labels; ADR-0057 §7 routes the
+                         request by its register class, not by lane)
   - setRegSquash_<s>_<d>:s ∈ [0,SquashWidth),     d ∈ [0,MaxDestRegs)
   - getReg_<i>_<s>:      i ∈ [0,MaxRenameWidth), s ∈ [0,MaxSrcRegs)
+
+ADR-0057 §7: pending_wb_set is partitioned per register class, each
+partition sized at the class's production peak (all writers of the class
+completing in one cycle).  The bundle wb_set ports take ALL requests —
+acceptance >= peak by construction — and a residual overflow is an
+invariant failure that RAISES (the pre-ADR code fell off the slot scan
+silently, losing the wakeup).  The ready bit-vector stays flat.
 
 cl_checker --fv-strict compliance:
   - All @update_ff loops use `for i in range(N)` with compile-time N (R_FV02)
@@ -88,7 +97,16 @@ class ScoreboardCL(Component):
         cfg_num_fflags=P.NumPhysFFlagsRegs,
         cfg_num_misc=P.MaxMiscRegs,
         cfg_max_rename_width=P.MaxWidth,
-        cfg_wb_width=P.WritebackWidth,
+        # ADR-0057 §7: per-class production peaks sizing the pending_wb_set
+        # partitions.  cfg_wb_lanes keeps the legacy per-slot setReg port
+        # count (widest class peak); the lane index no longer sizes or
+        # routes anything.
+        cfg_wb_peak_int=P.SbWbSetPeak_Int,
+        cfg_wb_peak_float=P.SbWbSetPeak_Float,
+        cfg_wb_peak_vec=P.SbWbSetPeak_Vec,
+        cfg_wb_peak_fflags=P.SbWbSetPeak_FFlags,
+        cfg_wb_peak_small=P.SbWbSetPeak_Small,
+        cfg_wb_lanes=P.SbWbSetPeak_Int,
         cfg_squash_width=P.SquashWidth,
         cfg_max_dest_regs=P.MaxDestRegs,
         cfg_max_src_regs=P.MaxSrcRegs,
@@ -107,8 +125,51 @@ class ScoreboardCL(Component):
         s.cfg_num_fflags = cfg_num_fflags
         s.cfg_num_misc = cfg_num_misc
         s.cfg_max_rename_width = cfg_max_rename_width
-        s.cfg_wb_width = cfg_wb_width
+        s.cfg_wb_lanes = cfg_wb_lanes
         s.cfg_squash_width = cfg_squash_width
+        # ADR-0057 §7: per-class production peaks, in REG_CLASS order
+        # (Int, Float, Vec, VecElem, VecPred, Mat, CC, FFlags, Misc).
+        s.cfg_wb_peak_per_class = [
+            cfg_wb_peak_int,
+            cfg_wb_peak_float,
+            cfg_wb_peak_vec,
+            cfg_wb_peak_small,
+            cfg_wb_peak_small,
+            cfg_wb_peak_small,
+            cfg_wb_peak_small,
+            cfg_wb_peak_fflags,
+            cfg_wb_peak_small,
+        ]
+        # Flat-index range per class (same class order), from the class
+        # sizes: a request's class is determined from its flat index
+        # range, because the FUPool/LSQ producers pass bare flat indices.
+        _class_sizes = [
+            cfg_num_int,
+            cfg_num_float,
+            cfg_num_vec,
+            cfg_num_vecelem,
+            cfg_num_vecpred,
+            cfg_num_mat,
+            cfg_num_cc,
+            cfg_num_fflags,
+            cfg_num_misc,
+        ]
+        s.cfg_wb_class_base = [0] * 9
+        for _c in range(1, 9):
+            s.cfg_wb_class_base[_c] = (
+                s.cfg_wb_class_base[_c - 1] + _class_sizes[_c - 1]
+            )
+        s.cfg_wb_class_size = list(_class_sizes)
+        # pending_wb_set partition per class: segment base/size within
+        # the one flat pending array (up_commit's arbitration is
+        # unchanged — it scans the whole array; only PLACEMENT is
+        # partitioned).
+        s.cfg_wb_seg_base = [0] * 9
+        for _c in range(1, 9):
+            s.cfg_wb_seg_base[_c] = s.cfg_wb_seg_base[
+                _c - 1
+            ] + s.cfg_wb_peak_per_class[_c - 1]
+        s.cfg_wb_seg_size = list(s.cfg_wb_peak_per_class)
         s.cfg_max_dest_regs = cfg_max_dest_regs
         s.cfg_max_src_regs = cfg_max_src_regs
 
@@ -129,7 +190,10 @@ class ScoreboardCL(Component):
 
         # Pending-slot dimensions (Spec §2.2)
         s.cfg_pending_unset_size = cfg_max_rename_width * cfg_max_dest_regs
-        s.cfg_pending_wb_set_size = cfg_wb_width * cfg_max_dest_regs
+        # ADR-0057 §7: the wb set's size is the SUM of the per-class
+        # production-peak partitions (one slot per register write; a
+        # request is one register, so a class needs peak[cls] slots).
+        s.cfg_pending_wb_set_size = sum(s.cfg_wb_peak_per_class)
         s.cfg_pending_sq_set_size = cfg_squash_width * cfg_max_dest_regs
         # ADR 0033 §2: pending_set_producer sized to match Dispatch's per-inst
         # dest-reg fanout (MaxRenameWidth * MaxDestRegs), mirroring pending_unset.
@@ -380,26 +444,73 @@ class ScoreboardCL(Component):
                 )
 
         # -------------------------------------------------------------------
+        # ADR-0057 §7: class routing for wb-set placement.  The class of
+        # a request is determined from its flat index range (the producers
+        # pass bare flat indices); placement takes the first free slot of
+        # that class's partition.  A partition with no free slot is an
+        # invariant failure — acceptance is sized at the production peak,
+        # so overflow cannot be a policy outcome — and RAISES, replacing
+        # the pre-ADR silent fall-off-the-scan drop (a lost wakeup).
+        # -------------------------------------------------------------------
+
+        def _wb_class_of(flat_index):
+            for _c in range(9):
+                if (
+                    s.cfg_wb_class_base[_c]
+                    <= flat_index
+                    < s.cfg_wb_class_base[_c] + s.cfg_wb_class_size[_c]
+                ):
+                    return _c
+            return -1
+
+        def _wb_place(phys_reg, flat_index):
+            """Place one wb-set request in its class partition.
+
+            Returns the slot used, or -1 for the is_always_ready
+            short-circuit (serializing registers carry no pending entry).
+            Raises AssertionError on partition overflow.
+            """
+            if s.cfg_is_always_ready[flat_index]:
+                return -1
+            cls = _wb_class_of(flat_index)
+            assert cls >= 0, (
+                "ScoreboardCL ADR-0057 §7: wb-set request names a flat "
+                f"index outside every class range (flat={flat_index})"
+            )
+            base = s.cfg_wb_seg_base[cls]
+            for j in range(base, base + s.cfg_wb_seg_size[cls]):
+                if not s.pending_wb_set[j].valid:
+                    buf = s.pending_wb_set[j]
+                    buf.valid = True
+                    buf.phys_reg = phys_reg
+                    return j
+            raise AssertionError(
+                "ScoreboardCL ADR-0057 §7: pending_wb_set partition "
+                f"overflow for class {cls} (peak="
+                f"{s.cfg_wb_seg_size[cls]}, flat={flat_index}). "
+                "Acceptance is sized at the production peak, so this is "
+                "an invariant failure, not a policy drop: some producer "
+                "fired more same-class writes in one cycle than the "
+                "class's writers can complete."
+            )
+
+        # -------------------------------------------------------------------
         # Layer 1: setReg_<w>_<d> CalleeIfcCL (Spec §1.1, §3.2)
-        # Buffers to pending_wb_set[w*MaxDestRegs + d].
+        # ADR-0057 §7: the (w, d) lane is a legacy label only — placement
+        # routes by the request's register class (see _wb_place).
         # Short-circuits when is_always_ready[idx].
         # -------------------------------------------------------------------
 
         def _make_setReg_method(slot_idx):
             def method(phys_reg):
-                idx = phys_reg.flat_index
-                if s.cfg_is_always_ready[idx]:
-                    return
-                buf = s.pending_wb_set[slot_idx]
-                buf.valid = True
-                buf.phys_reg = phys_reg
+                _wb_place(phys_reg, phys_reg.flat_index)
 
             return method
 
         def _setReg_rdy():
             return True
 
-        for w in range(cfg_wb_width):
+        for w in range(cfg_wb_lanes):
             for d in range(cfg_max_dest_regs):
                 slot = w * cfg_max_dest_regs + d
                 setattr(
@@ -600,12 +711,15 @@ class ScoreboardCL(Component):
             rdy=_query_req_rdy,
         )
 
-        # --- wb_set_req: single dest reg from WriteBack.sb_setReg
-        # Routes to the first free slot in pending_wb_set[]. Short-circuits
-        # serializing regs. With WritebackWidth * MaxDestRegs slots and
-        # WritebackWidth writes per cycle, capacity is sufficient.
+        # --- wb_set_req: single dest reg from FUPool/LSQ sb_setReg
+        # ADR-0057 §7: routes to the request's register-class partition
+        # (first free slot there); the partition is sized at the class's
+        # production peak, so all production requests are accepted and a
+        # residual overflow RAISES in _wb_place (the pre-ADR code fell off
+        # this scan silently and lost the wakeup). Short-circuits
+        # serializing regs.
         #
-        # ADR 0025: WriteBack passes dest_phys_reg as a flat_index (int)
+        # ADR 0025: producers pass dest_phys_reg as a flat_index (int)
         # from WBInfo.dest_phys_reg[d]. Older code passed a PhysRegId.
         # Accept both: int (flat_index) or PhysRegId (.flat_index attr).
         # Internally store a PhysRegId so downstream consumers (Tier 3
@@ -619,23 +733,14 @@ class ScoreboardCL(Component):
             else:
                 flat = phys_reg.flat_index
             idx = flat
-            if s.cfg_is_always_ready[idx]:
-                return  # short-circuit serializing register
-            for j in range(s.cfg_pending_wb_set_size):
-                if not s.pending_wb_set[j].valid:
-                    buf = s.pending_wb_set[j]
-                    buf.valid = True
-                    buf.phys_reg = phys_reg
-                    if idx == _sb_trace_idx:
-                        import sys as _sys
+            j = _wb_place(phys_reg, idx)
+            if j >= 0 and idx == _sb_trace_idx:
+                import sys as _sys
 
-                        print(
-                            f"[SB_TRACE cyc={s._state_sb_trace_cyc}] setReg(wb)(P{idx}) slot={j} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}",
-                            file=_sys.stderr,
-                        )
-                    return
-            # No free slot — overflow. This shouldn't happen if WritebackWidth
-            # * MaxDestRegs >= max concurrent writebacks per cycle.
+                print(
+                    f"[SB_TRACE cyc={s._state_sb_trace_cyc}] setReg(wb)(P{idx}) slot={j} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}",
+                    file=_sys.stderr,
+                )
 
         def _wb_set_req_rdy():
             # True when at least one pending_wb_set slot is free.

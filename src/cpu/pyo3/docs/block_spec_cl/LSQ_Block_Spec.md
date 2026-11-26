@@ -594,7 +594,7 @@ def up_once_dcache_resp():                         # idx-keyed LQ lookup, zombie
 |--------|----|----|
 | insert write (dispatch) | `LoadInsertPorts`/cycle | `StoreInsertPorts`/cycle |
 | translate commit (args/fsm) | `DTLBPorts`/cycle (shared) | `DTLBPorts`/cycle (shared) |
-| completion commit (resp) | ≤ `ResponseBufferDepth` staged, drained in `@update_once` | store ack head-pop ≤ `WritebackWidth` |
+| completion commit (resp) | ≤ `ResponseBufferDepth` staged, drained in `@update_once` | store ack head-pop ≤ `SQCompletePopWidth` |
 | squash write | walk-all (single full pass) | walk-all (single full pass) |
 | CAM reads (`forward_query` / `violation_check`) | combinational, no port parameter | combinational, no port parameter |
 | D-Cache read issue | `DcacheReadPorts`/cycle | — |
@@ -857,7 +857,7 @@ def up_once_writeback_stores():
 def up_ff_store_complete():
     if pending_store_complete is not None:
         (tid, seqnum) = pending_store_complete
-        # batch-pop consecutive completed SQ head entries (WritebackWidth/cycle)
+        # batch-pop consecutive completed SQ head entries (SQCompletePopWidth/cycle)
         while state_sq_count[tid] > 0 and state_sq[state_sq_head[tid]].completed:
             next_sq_valid[state_sq_head[tid]] = 0
             state_sq_head[tid] = (state_sq_head[tid] + 1) & (SQSize-1)
@@ -1236,7 +1236,7 @@ D-Cache ──snoop_inv(addr, is_resp)──> [pending_snoop]
 | `SMTThreshold` | — | Threshold for `Threshold` policy |
 | `LSQDepCheckShift` | 0 | Address right-shift before violation comparison (cache-line alignment) |
 | `LSQCheckLoads` | true | Enable load-on-load violation scanning (snoop re-exec always active) |
-| `WritebackWidth` | 2–4 | Store-completion batch-pop throughput (SQ head pop/cycle) |
+| `SQCompletePopWidth` | 2 | Store-completion batch-pop throughput (SQ head pop/cycle; ADR-0057 rename — SQStore's own width, formerly the borrowed global `WritebackWidth`) |
 | `MaxDataBytes` | MaxVecRegLenInBytes | Max store data width (`DataWidth = MaxDataBytes×8`) |
 | `ReqTagWidth` | log2(max(LQSize,SQSize)) + 2 | DTLB req/resp tag width (ADR 0022 `[is_sq:1][is_frag1:1][idx:N]`, `N = ceil(log2(max(LQSize,SQSize)))`) |
 | `AddrWidth` | 48 (or 57) | Physical address width (CAM key) |

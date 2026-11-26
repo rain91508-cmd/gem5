@@ -615,19 +615,23 @@ class TestFaultTvalF1:
 
 
 class TestPendingWBQueue:
-    """Pending WB queue (ADR 0014): drain at WritebackWidth per cycle.
+    """Pending WB queue: drain under the per-class widths (ADR-0057 §3).
 
-    When more than WritebackWidth completions arrive, they are spread
-    across multiple cycles. ic_squash uses pop-time check (no queue
-    walk) — already covered by TestSquashAtCompletion.
+    ADR-0014's global WritebackWidth cap is superseded by ADR-0057 §1:
+    processing is budgeted PER CLASS.  These tests pin the same
+    spread-across-cycles behaviour with the Int class width driven to 2
+    via cfg_writeback_width_per_class. ic_squash uses pop-time check (no
+    queue walk) — already covered by TestSquashAtCompletion.
     """
 
     def test_writeback_width_limits_processing_per_cycle(self):
-        """ADR 0014: only WritebackWidth entries processed per cycle."""
-        dut = make_write_back()
+        """ADR-0057 §3: only the class width's entries process per cycle."""
+        dut = make_write_back(
+            cfg_writeback_width_per_class=[2, 2, 2, 2, 2, 2, 2, 2]
+        )
         rf_calls = capture_rf_write(dut)
 
-        # Push 4 completions (WritebackWidth=2)
+        # Push 4 Int completions (Int width driven to 2)
         for i in range(4):
             w = WBInfo(dest_phys_reg=[i, 0])
             b = FUCompleteBundle(valid=True, seqnum=i + 1, tid=0,
@@ -636,7 +640,7 @@ class TestPendingWBQueue:
             dut.fu_complete(b)
 
         dut.sim_tick()
-        # Only WritebackWidth (2) rf_writes should fire
+        # Only the Int width (2) rf_writes should fire
         assert len(rf_calls) == 2
 
         dut.sim_tick()
@@ -644,16 +648,18 @@ class TestPendingWBQueue:
         assert len(rf_calls) == 4
 
     def test_fifo_order_preserved(self):
-        """ADR 0014: completions drain in FIFO order.
+        """ADR-0014/0057: completions drain in FIFO (slot) order.
 
         ADR 0033 §15: wb_wake_destreg removed — use rf_write to observe
         completion order. Each completion has dest_count=1 so rf_write
         fires once per processed slot.
         """
-        dut = make_write_back()
+        dut = make_write_back(
+            cfg_writeback_width_per_class=[2, 2, 2, 2, 2, 2, 2, 2]
+        )
         rf_calls = capture_rf_write(dut)
 
-        # Push 3 completions (WritebackWidth=2)
+        # Push 3 completions (Int width driven to 2)
         for sn in [10, 20, 30]:
             w = WBInfo(dest_phys_reg=[sn, 0])
             b = FUCompleteBundle(valid=True, seqnum=sn, tid=0, alloc_no=sn,
@@ -1205,7 +1211,6 @@ class TestWritePortOverflowProtection:
         raise IndexError.
         """
         dut = make_write_back(
-            cfg_writeback_width=2,
             cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0, 0],
         )
         rf_calls = capture_rf_write(dut)
@@ -1221,11 +1226,12 @@ class TestWritePortOverflowProtection:
         dut.sim_tick()
 
     def test_overflow_drops_excess_rf_write(self):
-        """RED: With 1 Int port and 2 Int completions, only 1 rf_write
-        should fire (the overflow is silently dropped).
+        """With 1 Int port and 2 Int completions, only 1 rf_write fires
+        in the first cycle.  (ADR-0057 §3: the excess bundle is DEFERRED
+        whole to a later cycle, not silently dropped as pre-ADR; the
+        one-cycle observation is the same.)
         """
         dut = make_write_back(
-            cfg_writeback_width=2,
             cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0, 0],
         )
         rf_calls = capture_rf_write(dut)
@@ -1255,7 +1261,6 @@ class TestWritePortOverflowProtection:
         can find the overflowed value and return it to ReadOperand.
         """
         dut = make_write_back(
-            cfg_writeback_width=2,
             cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0, 0],
         )
 

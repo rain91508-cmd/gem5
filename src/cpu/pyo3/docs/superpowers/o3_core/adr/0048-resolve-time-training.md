@@ -170,6 +170,16 @@ was false.
   "nothing that reaches BAC should be stale" is replaced by the drop
   classification; Commit remains the only legitimate drop site, but it is now
   also the only site that can *observe* the stale population.
+- **Supersession note (2026-11-26): ADR-0057 supersedes this section's
+  carrier decision on both hops** — slot co-presentation + Commit assembly
+  order + BAC leg order replace carrier co-travel for ordinary resolves.
+  "Commit is the only legitimate drop site" is **amended**: BAC is the
+  second legitimate drop site, for the counted classes only (filter
+  verdict, drop_oldest, drop_arrival, stale — including release
+  invalidation). And for the winning mispredict, co-travel is partially
+  restored: its training rides in the IEW→Commit squash slot (ADR-0057
+  §6 ride-along). Commit remains the only wrong-path authority at
+  assembly time.
 
 ### 6. Failure law
 
@@ -192,6 +202,13 @@ SRAM's behaviour, and the same "visibility 1 cycle after accept" convention as
 that creates the hazard is the event that defines the model. This budget also
 makes ADR-0021 §5's in-flight accounting well-defined, which is why it is
 declared here rather than deferred.
+
+**Supersession note (2026-11-26):** the one-resolve-per-cycle premise
+above (`IssueWidth_Branch = 1`) is superseded at the BAC boundary by
+ADR-0057 — `IssueWidth_Branch = 2` and presentation is a machine-wide
+`IssueWidth_Branch` trainings per cycle, metered by BAC's buffer. The
+BPU's internal consumption of one resolve per thread per pass survives,
+as does this section's 1R1W read-first cPred declaration.
 
 ### 8. Acceptance gate — why correctness tests cannot cover this
 

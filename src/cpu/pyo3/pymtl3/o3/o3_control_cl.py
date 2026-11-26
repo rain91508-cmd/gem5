@@ -35,6 +35,7 @@ from .commit_cl import CommitCL
 from .interfaces.backward_ctrl_ifc import (
     BackwardCtrlBus,
     CommitInfo,
+    TrainPresentationSlot,
 )
 from .interfaces.rename_rob_ifc import (
     RenameROBSquashWalkReq,
@@ -318,6 +319,7 @@ class O3ControlCL(Component):
             bus = BackwardCtrlBus()
             if nt > P.MaxThreads:
                 bus.commit_info = [CommitInfo() for _ in range(nt)]
+                bus.bc_train_companion = [None] * nt
                 # ADR 0004 (o3_core): bc_bb_idx carries BAC's per-thread
                 # buffer index (default 0).
                 bus.bc_bb_idx = [0] * nt
@@ -412,10 +414,14 @@ class O3ControlCL(Component):
                 # one beat per fence.i (serialize-after) squash fire.
                 ci.icacheFlush = s.commit._next_bc_icache_flush[tid]
                 ci.mispredictInst = s.commit._next_bc_mispredict_inst[tid]
-                # ADR-0048 P2.4: Commit assembled the resolve (outcome half
-                # from IEW, static half from its ROB peek); BAC validates its
-                # anchor and feeds the BPU.  None = nothing to publish.
-                ci.resolve = s.commit._next_bc_resolve[tid]
+                # (ADR-0057 §6 trainings are NOT per-thread: they ride
+                # the bus-level train_presentation below.)
+                # Ride-along (A3): the winning squash's companion rides
+                # the bus-level per-thread companion field on the SAME
+                # beat as ci.squash above.
+                bus.bc_train_companion[tid] = (
+                    s.commit._next_bc_train_companion[tid]
+                )
 
                 # bpred arc (2026-08-16): replace the hardcoded defaults with
                 # Commit's real bb_idx outputs.  bc_bb_idx drives the BAC
@@ -526,6 +532,24 @@ class O3ControlCL(Component):
                     bus.bc_free_iq_entries[tid] = P.IQSize
                     bus.bc_free_lq_entries[tid] = P.LQSize
                     bus.bc_free_sq_entries[tid] = P.SQSize
+
+            # ADR-0048 P2.4 / ADR-0057 §6: the training presentation —
+            # ONE machine-wide array of exactly IssueWidth_Branch shared
+            # slots, copied from Commit's arbiter output (Commit
+            # assembled the resolves — outcome halves from IEW, static
+            # halves from its ROB peek — and presented at most
+            # IssueWidth_Branch machine-wide this cycle, arbitrated
+            # round-robin; each slot carries its owner tid).  BAC
+            # iterates this array, validates anchors, filter-queries
+            # and buffers the entries.
+            bus.train_presentation = [
+                TrainPresentationSlot(
+                    valid=_slot.valid,
+                    tid=_slot.tid,
+                    resolve=_slot.resolve,
+                )
+                for _slot in s.commit._next_train_presentation
+            ]
 
             # Push to rename (via CallerIfcCL //= rename.backward_ctrl)
             if s.call_rename_bc.rdy():

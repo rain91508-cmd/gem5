@@ -393,6 +393,8 @@ immediately on the winner — only the `squash_req` *issue* waits for `rdy()`.
 | `bc_commit_bb_idx[tid]`                                                                       | BBRowIdxWidth | Retiring instruction's **BB row** idx — walks/updates (§3.6) **only**. **Not a squash anchor.** It is the commit head's row, which can sit at the list tail while the causing instruction's row is older; anchoring a corrective at it freed almost nothing and stranded every flushed row (measured defect F-73, 2026-09-23 ruling). Never use it for `squash_req.bb_idx`. |
 | `bc_branch_taken / bc_target / bc_pc / bc_br_type / bc_inst_size / bc_is_uncond` | —             | Corrective payload forwarded to `squash_req`. `bc_inst_size` is a **raw byte count** on the bundle and the **0/1 enum** on `squash_req`; the conversion is at the one boundary. **There is no `bc_is_call` field**: call-ness is recovered from `branch_type` (if the producer populates `CallDirect`/`CallIndirect`). A future consumer must not treat the commit leg's hardcoded `False` as a real call bit. **`bc_k_cnt` is deleted** — the BPU derives `k_cnt` from the BB row's bitmap (§0) |
 | `bc_serialize_after_squash[tid]`                                                             | 1             | **Level**, copied from `BackwardCtrlBus`. High while Commit sits in `SquashAfterPending`, i.e. on the cycle it fires the redirect. Does not itself redirect anything; it gates BAC's BTB flush pulse in §3.4. It rides the same beat as `bc_commit_squash` — it is not a separate event and must not be queued. |
+| `train_presentation` | `IssueWidth_Branch` slots | **Training presentation (ADR-0057, landed 2026-11-26).** ONE machine-wide array of `IssueWidth_Branch` shared slots per cycle — the width is machine-wide, not per-thread, because the branch FUs are shared. Each slot is `{valid, tid, resolve}`: an occupied slot carries its **owner tid** and one `BranchResolve`. Commit's round-robin arbiter fills the slots from the per-thread backlogs; BAC takes the slots whose `tid` names the thread, in slot order (§3.2 training intake). This array, not a per-thread resolve field, is how ordinary trainings reach BAC. |
+| `bc_train_companion[tid]` | `BranchResolve` or none | **Companion carriage (ADR-0057 ride-along, 2026-11-26).** The winning branch's resolve, riding the squash beat itself. Valid **exactly** on beats whose commit squash for that thread is set — the corrective arm and the fence-bulk arm (a companion absorbed by `SquashAfterPending` rides the fence's emitted beat) alike. BAC's squash leg (P1) is its **single receipt site** (§3.2 ride-along); it never enters `train_presentation` or the train buffer. |
 
 **Decode → BAC:** `dec_bpu_squash{tid, next_pc, branch_mispredict, bb_idx, …}`
 — Decode's own type-mismatch correction, on v1's priority-3a leg. (`k_cnt`
@@ -443,7 +445,10 @@ are the measured cause of the `rv64ua-p-lrsc` strand.
 | (`_anchor_or_fail`) and fails the run if it is absent/negative/unreachable                                                  |                           |                  |                                                                                                                                                                                                                      |
 | (2026-09-25 anchor law; the former "cur_bb_idx for both types" was the defect                                               |                           |                  |                                                                                                                                                                                                                      |
 | that stranded one row per replay). No `k_cnt` field                                                                         |                           |                  |                                                                                                                                                                                                                      |
-| `resolve_req(BranchResolve) → ()`                                                                                       | BAC→BPU                   | resolve leg, before the §3.2 chain legs | One per resolved branch per cycle (ADR-0048). Payload carries the mandatory anchor `bc_resolve_bb_idx` plus the actual direction/target/type (BPU v2 §1.4, `backward_ctrl_ifc.BranchResolve`). `rdy` is checked: a full resolve slot **fails the run**, it is never silently dropped — a dropped resolve is lost training no correctness test can see. |
+| `resolve_req(BranchResolve) → ()`                                                                                       | BAC→BPU                   | resolve leg, before the §3.2 chain legs | One per resolved branch per cycle (ADR-0048). Payload carries the mandatory anchor `bc_resolve_bb_idx` plus the actual direction/target/type (BPU v2 §1.4, `backward_ctrl_ifc.BranchResolve`). `rdy` is checked: a full resolve slot **fails the run**, it is never silently dropped — a dropped resolve is lost training no correctness test can see. **ADR-0057 (landed 2026-11-26):** delivery into this port is now metered by BAC's train buffer (§3.2), and the readiness BAC's drain consults is the per-thread `resolve_rdy_tid` below, not an all-threads reduction. |
+| `train_filter_query(BranchResolve) → {counter_write_owed, install_owed, tage_work_owed}` | BAC→BPU | same-tick callee | **Train filter query (ADR-0057, landed 2026-11-26).** The BPU evaluates the ADR-0050 D6 predicate against the **live row** the resolve names and reports what the event still owes. A pure read; BAC calls it at training presentation and at companion receipt (§3.2). The BPU's drain-time re-application of the predicate inside `resolve()` remains authoritative (BPU v2 §3.8). |
+| `released_rows_tid(tid) → set of bb_idx` | BAC→BPU | same-tick callee, **pulled** | **Released-rows pull (2026-11-26).** Returns the per-thread set of history rows the BPU has freed since BAC's last pull and clears the record — **consume-on-read**. The record is **held state** in the BPU, not a one-cycle pulse: an unconsumed record survives arbitrary cycles. BAC pulls it at the head of training intake, before the drain (§3.2). |
+| `resolve_rdy_tid(tid) → 1` | BAC→BPU | same-tick callee, **pulled** | **Per-thread resolve readiness (ADR-0057).** True when that thread's depth-1 arrival skid in the BPU is free. One thread's occupied skid no longer blocks another thread's drain; the pre-ADR-0057 all-threads reduction is superseded. |
 | `ftq_bb_idx_covering(tid, pc) → bb_idx \| None`                                                                           | BAC→FTQ                   | same-tick callee | The §1.3 covering rung as a port, not an internal read: the `bb_idx` of the queued FT entry covering `pc` (`start_pc <= pc < end_pc`), or `None` when no entry covers it, the queue is empty, or the covering entry's own `bb_idx` is absent. Walks at most `cfg_ftq_entries` entries from the FTQ's committed head, so the covering row and the flush set cannot disagree. Used by the decode type-0 anchor (§3.2) as rung 2. When it returns `None`, the anchor **fails** in `_anchor_or_fail` — there is no oldest fallback: the former rung 3 to `get_oldest_bpu_anchor` was removed, and that method has no BAC caller. Hardware form: 8-entry range compare (see §1.3). **C-09 (2026-10-31):** the two associative queries are frozen as follows — this covering query is a small 8-entry range compare (fine as hardware), while `hist_is_reachable` is **assertion-only** in RTL, with the ordered-ring head/tail form if the arena is an age-ordered ring; the CL list walk must not be copied into RTL as a functional unit. |
 | `bpu_void_inflight(tid) → ()`                                                                                             | BAC→BPU                   | transport void step, multi-cycle only | Called when BAC discards an in-flight window record (the §4.6 void/retry path): the BPU drops that window's in-flight slot. Crosses a connected port pair (BAC caller rung → BPU `void_inflight` callee); it is not a direct child call. |
 | `bpu_notify_ftq_full(tid, ftq_is_full) → ()`                                                                              | BAC→BPU                   | top of tick, multi-cycle only | Level notification, driven every tick while `L2Enable` is set (gated on the transport: with L2 dark this call does not happen). Carries the current FTQ-full value for the thread; the BPU uses it to gate finalize-side progress. |
@@ -548,6 +553,84 @@ different leg from the deleted v1 Phase-0 placeholder retry.)
 > 2. **It runs even while the thread is `Squashing`.** The resolve is not a
 >    redirect; suppressing it during a squash would silently re-create the
 >    mispredict-only training regime ADR-0048 removes.
+>
+> **Supersession note (2026-11-26):** ADR-0057 supersedes the direct-delivery
+> form stated in this quote. BAC no longer hands each resolve directly to
+> `resolve_req` at the head of the chain: Commit presents on the machine-wide
+> array, and BAC anchor-validates, filter-checks, buffers and drains the
+> presentations — the passage following this quote states the landed form.
+> The resolve leg's position, above every leg that can truncate a row, and
+> the §6 raise at intake are unchanged.
+
+**Training intake, buffer and census (ADR-0057, landed 2026-11-26 — this
+passage restates the training path in its landed form and supersedes the
+direct-delivery reading of the blockquote above).** The resolve leg is now
+an **intake**, ordered above every leg that can truncate a row, as before.
+Its order within the tick is fixed: **released-rows pull → companion
+delivery → buffer drain → presentation intake**.
+
+- **Presentation and filter.** Commit presents trainings on the machine-wide
+  `train_presentation` array (§1.5). BAC anchor-validates each presented
+  resolve for its thread (the §6 raise stands at intake) and checks it **in
+  parallel** through the train filter query (§1.6), which evaluates the
+  ADR-0050 D6 predicate against the live row. An event owing **nothing** —
+  no counter write, no install, no TAGE work — is dropped at BAC, counted in
+  the **filtered** class: BAC is the second legitimate drop site, for this
+  counted class only. An **install-owing** event is delivered even when its
+  counter write is filtered. Under a TAGE configuration the filter drops
+  nothing (pass-through: TAGE work is always owed). The BPU's drain-time
+  re-application of the predicate inside `resolve()` is **authoritative**;
+  the BAC-side query is a metering decision, not the training decision.
+- **Buffer and drain.** A passing event enters a **per-thread** buffer of
+  depth `IssueWidth_Branch × CPredTrainBufDepth` (= 4), draining **1 per
+  thread per cycle** into the BPU's depth-1 per-thread skid, gated on the
+  per-thread `resolve_rdy_tid`. A head whose anchor row is no longer
+  reachable is a **stale** drop (counted, never a raise): a release can
+  legitimately overtake a buffered entry, so the intake raise is not
+  re-applied at drain.
+- **Drop-oldest is fenced.** When the buffer is full, the victim is the
+  oldest by `bc_resolve_alloc_pos` — the absolute allocation-position
+  snapshot Commit stamps on the resolve at assembly (arrival order is not
+  age order) — among residents whose **sole owed work is a counter write**.
+  Mispredict, install-owing and TAGE-owing entries are **pinned**: never
+  evicted. An arrival that can displace nothing (buffer full, all residents
+  pinned) is itself dropped in the **drop_arrival** class, whatever its own
+  class. A dropped mispredict train is a real, counted loss — a mispredict's
+  training is **not** redundant with its corrective (ADR-0048 made
+  `resolve()` the sole training site; the corrective writes no counter and
+  installs nothing).
+- **Squash selective clear (Decision 15).** At squash **issue** — the squash
+  issues in its arrival cycle, in priority, and never waits on the buffer —
+  BAC clears exactly the buffer entries **younger than the squash
+  boundary**, counted **stale**; older and at-boundary entries remain and
+  drain afterward.
+- **Release invalidation (2026-11-26).** At the head of intake, **before**
+  the drain, BAC pulls the BPU's released-rows record (§1.6) and removes
+  every buffered entry — and any held companion (below) — anchored to a
+  freed row, counted **once** into the stale class. The pull must precede
+  the drain because a freed row can be reallocated, and the drain-time
+  reachability check cannot distinguish a freed row from the same slot
+  reallocated; that check remains as backstop, not as the mechanism.
+- **Census (asserted, six-term).**
+  `presented = filtered + drop_oldest + drop_arrival + stale + delivered + buffered_now`,
+  where `buffered_now` includes the companion hold below.
+
+**The ride-along companion (2026-11-26; stated here, at its P1 receipt
+site).** On receipt of a carrying squash beat (§1.5), BAC counts the
+companion `presented` **once** and applies the filter query: owing-nothing
+→ counted **filtered**, no hold entry (the one such configuration — non-TAGE
+predictor, conditional branch, mispredicted not-taken, not resident — is an
+exact drop, not a loss, since its `resolve()` would be a no-op). Otherwise
+the companion is held on the **squash side**: **one slot per thread**, keyed
+to the pending squash's lifecycle — it rides the pending-squash state
+through back-pressure retries — and flips to awaiting-delivery on the
+**successful squash issue** of its carrying beat (any squash type,
+including via the retry leg). The squash's issue condition never consults
+the hold. At the head of intake the held companion is checked against the
+shared released-rows pull (stale-counted on a hit, nothing delivered), then
+delivered **ahead of the buffer drain**, gated on per-thread resolve
+readiness — in the first drain pass after its squash's pass. It **never
+enters the train buffer**, so no buffer drop class can reach it.
 
 Priority chain identical to v1 §3.2 **minus P3b (btb-miss placeholder)**,
 listed below **in the order it executes** (leg numbers are labels, not

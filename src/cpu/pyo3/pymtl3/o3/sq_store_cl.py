@@ -102,7 +102,7 @@ class SQStoreCL(Component):
         s,
         cfg_sq_size=P.SQSize,
         cfg_max_threads=P.MaxThreads,
-        cfg_writeback_width=P.WritebackWidth,
+        cfg_sq_complete_pop_width=P.SQCompletePopWidth,
         cfg_lq_size=P.LQSize,
         # Batch 8 (spec §1.12/L257, L1212): broadcast throttle is an
         # INDEPENDENT parameter, deliberately DECOUPLED from LoadPorts.
@@ -132,9 +132,11 @@ class SQStoreCL(Component):
             if cfg_max_threads > 0
             else cfg_sq_size
         )
-        # WritebackWidth — max SQ head entries batch-popped per cycle by
-        # up_ff_store_complete (Spec §3.11, ADR 0021 C7).
-        s.cfg_writeback_width = cfg_writeback_width
+        # SQCompletePopWidth (ADR-0057 rename; formerly the borrowed
+        # WritebackWidth) — max SQ head entries batch-popped per cycle by
+        # up_ff_store_complete (Spec §3.11, ADR 0021 C7).  The value is
+        # SQStore's own, no longer the deleted global writeback cap's.
+        s.cfg_sq_complete_pop_width = cfg_sq_complete_pop_width
         # ADR 0022 (G5): bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
         # N = ceil(log2(cfg_sq_size)).  For non-split stores, the tag is
         # (1 << (N+1)) | idx (is_sq=1, is_frag1=0).  Decoded by the parent's
@@ -4012,7 +4014,7 @@ class SQStoreCL(Component):
                     tid = s.pending_store_complete_tid
                     base_pop = tid * s.cfg_sq_per_thread
                     popped = 0
-                    for _ in range(s.cfg_writeback_width):
+                    for _ in range(s.cfg_sq_complete_pop_width):
                         if s.state_store_count[tid] == 0:
                             break
                         head_idx = s.state_store_head[tid]

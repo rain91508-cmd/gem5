@@ -776,6 +776,13 @@ the bit is one — and neither table is addressed. The `CPredTrainReqV2.filter_s
 that only exists so the table can see the bit is a field that proves the table was already
 read.
 
+**Note (2026-11-26):** the D6 predicate has BAC as a querying caller — at
+training presentation (ADR-0057 §6) and, since the ride-along amendment,
+also from BAC's squash leg when a squash's companion training is
+received. The predicate's definition site and its drain-time application
+in the BPU are unchanged; at both BAC call sites the query is admission
+control, never a second definition.
+
 ## 3. Sequencing — rewritten 2026-10-02 after §1(b)'s retraction
 
 The original order opened with "per-member training first, because it is the traffic

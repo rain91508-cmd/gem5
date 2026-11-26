@@ -168,6 +168,9 @@ class BACV2(Component):
         cfg_cpred_l2_num_banks=P.CPredL2NumBanks,
         cfg_cpred_l2_port_class=P.CPredL2PortClass,
         cfg_cpred_l2_train_buf_depth=P.CPredL2TrainBufDepth,
+        # ADR-0057 §6: the per-thread BAC training buffer depth
+        # (IssueWidth_Branch × CPredTrainBufDepth = 4).
+        cfg_train_buf_depth=P.BACTrainBufDepth,
     ):
         s._cfg_num_threads = cfg_num_threads
         s._cfg_initial_pc = cfg_initial_pc
@@ -262,11 +265,60 @@ class BACV2(Component):
         # REVERSED by v2 (§8): v2's corrective writes the register from its own
         # H_0, so a discarded corrective cannot be reconstructed later —
         # dropping is a BUG, not a policy.
-        # Entry: `(anchor, squash_type, payload, rc_pc)` or None.  `rc_pc` the
-        # redirect PC to apply.  The OLDEST squash owns the entry; a younger
-        # request MERGES into it (§3.2) and does not displace it.
+        # Entry: `(anchor, squash_type, payload, rc_pc, source,
+        # companion)` or None.  `rc_pc` the redirect PC to apply.  The
+        # OLDEST squash owns the entry; a younger request MERGES into
+        # it (§3.2) and does not displace it.  `companion` (ride-along)
+        # is the winning squash's mispredict training resolve riding
+        # this entry until it issues (None for decode-origin entries
+        # and companion-less commit beats).
         s._state_pending_squash = [None] * s._cfg_num_threads
         s._next_pending_squash = [None] * s._cfg_num_threads
+        # ADR-0057 §6: the per-thread TRAINING BUFFER.  Commit presents
+        # up to IssueWidth_Branch resolves per cycle machine-wide; BAC
+        # filter-queries each against the BPU's live row (ADR-0050 D6),
+        # drops the owing-nothing ones here (counted — ADR-0048 §5 as
+        # amended makes BAC the second legitimate drop site), and
+        # buffers the rest, draining 1/thread/cycle into the BPU's
+        # depth-1 resolve skid.  Entries are (resolve, pinned) pairs in
+        # arrival order; pinned = mispredict ∨ install-owing ∨
+        # tage-owing (drop-oldest on enqueue-to-full selects ONLY
+        # unpinned counter-write-only entries).
+        s._cfg_train_buf_depth = cfg_train_buf_depth
+        s._state_train_buffer = [[] for _ in range(s._cfg_num_threads)]
+        s._next_train_buffer = [[] for _ in range(s._cfg_num_threads)]
+        # ADR-0057 train-path completion (ride-along): the companion
+        # HOLD — one slot per thread on BAC's squash side.  A winning
+        # squash's mispredict training resolve lives here between its
+        # carrying squash's successful issue (the flip, in
+        # `_issue_squash`) and its priority delivery; while its squash
+        # is still back-pressured it rides the `_pending_squash` entry
+        # instead (its 6th element).  Being in this slot MEANS
+        # awaiting-delivery.  The companion NEVER enters the train
+        # buffer above.
+        s._state_train_companion_hold = [
+            None
+        ] * s._cfg_num_threads
+        s._next_train_companion_hold = [
+            None
+        ] * s._cfg_num_threads
+        # ADR-0057 §6 census (state/next pairs, up_commit-committed).
+        # Identity: presented == filtered_at_bac + drop_oldest +
+        # drop_arrival + stale_drop + delivered + buffered_now
+        # (asserted in tests; buffered_now includes the companion
+        # residence — hold slot + riding pending entry).
+        s._state_bac_train_presented = 0
+        s._next_bac_train_presented = 0
+        s._state_bac_train_filtered = 0
+        s._next_bac_train_filtered = 0
+        s._state_bac_train_drop_oldest = 0
+        s._next_bac_train_drop_oldest = 0
+        s._state_bac_train_drop_arrival = 0
+        s._next_bac_train_drop_arrival = 0
+        s._state_bac_train_stale_drop = 0
+        s._next_bac_train_stale_drop = 0
+        s._state_bac_train_delivered = 0
+        s._next_bac_train_delivered = 0
         # Per-TICK squash-issue budget (§1.4: <=1 `squash_req` per tid per
         # cycle).  A per-tick LOCAL, exactly as v1 keeps `num_taken` a local
         # (`bac_cl.py:723`): it is transient wiring, not a register.  The
@@ -280,6 +332,14 @@ class BACV2(Component):
         # commit event arrives after a decode event already used the tick's
         # issue: the commit must be held, not dropped.
         issued_source = [None] * s._cfg_num_threads
+        # Ride-along (C2): per-tick mark — this thread's companion
+        # entered the hold during THIS tick.  Such a companion is not
+        # deliverable until a later tick: its squash issues in the BPU
+        # pass of the issue tick, and a same-tick delivery would land
+        # the training in the same pass as (and, by the pass's
+        # internal order, before) its corrective.  Re-seeded every
+        # tick exactly like `issued_tick`.
+        companion_fresh = [False] * s._cfg_num_threads
         # The tick_req's serialize-after squash level, per thread, re-seeded at
         # the top of every tick exactly like `issued_tick`.  It is what lets
         # `_squash` pulse the BTB flush at the redirect it is applying: the
@@ -341,6 +401,15 @@ class BACV2(Component):
         s.bpu_void_inflight = CallerIfcCL(Type=None)
         s.bpu_notify_ftq_full = CallerIfcCL(Type=None)
         s.bpu_retry_pending = CallerIfcCL(Type=None)
+        # ADR-0057 §6: the training-path reads into the BPU — the D6
+        # filter query, the per-thread resolve rdy, and the selective-
+        # clear ordering test (same rung pattern as above).
+        s.bpu_train_filter_query = CallerIfcCL(Type=None)
+        s.bpu_resolve_rdy = CallerIfcCL(Type=None)
+        s.bpu_resolve_entry_not_younger = CallerIfcCL(Type=None)
+        # ADR-0057 §6 point 2 (2026-11-26): the release-record pull —
+        # the BPU's held record of hist rows freed since the last pull.
+        s.bpu_released_rows = CallerIfcCL(Type=None)
         # Serialize-after BTB invalidation (ADR-0049: one flush clears BOTH
         # arrays).  BAC is the BPU's only caller and the redirect site is the
         # only event that knows a serialize-after squash is landing, so the
@@ -357,6 +426,10 @@ class BACV2(Component):
         s.bpu_void_inflight //= s.bpu.void_inflight
         s.bpu_notify_ftq_full //= s.bpu.notify_ftq_full
         s.bpu_retry_pending //= s.bpu.retry_pending
+        s.bpu_train_filter_query //= s.bpu.train_filter_query
+        s.bpu_resolve_rdy //= s.bpu.resolve_rdy_tid
+        s.bpu_resolve_entry_not_younger //= s.bpu.resolve_entry_not_younger
+        s.bpu_released_rows //= s.bpu.released_rows_tid
         s.btb_flush_req //= s.bpu.btb_flush_req
         s.ftq_insert //= s.ftq.bac_to_ftq
         s.ftq_squash //= s.ftq.squash
@@ -403,13 +476,41 @@ class BACV2(Component):
             method=deactivate_thread, rdy=_deactivate_slot_rdy, Type=None
         )
 
+        def _hold_companion(tid, resolve):
+            """Ride-along flip (A5/C7): move a companion into the HOLD
+            at its carrying squash's successful issue.  One slot per
+            thread; being in the slot means awaiting-delivery.  A
+            second flip into an occupied slot FAILS LOUD rather than
+            overwriting: an awaiting companion gets a delivery
+            attempt at every tick's intake head, and Commit cannot
+            enact two same-thread squashes inside one delivery
+            window, so occupancy here names a composition bug.
+            """
+            assert s._next_train_companion_hold[tid] is None, (
+                "BACV2 ride-along: a second companion flipped into "
+                f"tid {tid}'s hold while one still awaits delivery"
+            )
+            s._next_train_companion_hold[tid] = resolve
+            companion_fresh[tid] = True
+
         def _issue_squash(
-            tid, anchor, squash_type, payload=None, source=_SQ_SRC_COMMIT
+            tid,
+            anchor,
+            squash_type,
+            payload=None,
+            source=_SQ_SRC_COMMIT,
+            companion=None,
         ):
             """Issue one `squash_req`; False (and NO state change) when `rdy()`
             is False, so the caller retries next cycle instead of dropping it.
             `source` is recorded so a later commit event can tell whether a
             decode event already occupied this cycle's one issue.
+
+            `companion` (ride-along) is the winning squash's mispredict
+            training resolve riding this beat; on success it flips into
+            the companion hold (awaiting-delivery).  The hold is NOT
+            consulted for the issue decision — the condition remains
+            exactly `squash_req.rdy()`.
             """
             if not s.squash_req.rdy():
                 return False
@@ -426,6 +527,22 @@ class BACV2(Component):
                 )
             else:
                 s.squash_req(payload)
+            # ADR-0057 §6 (Decision 15): the squash issues in priority,
+            # decoupled from training — it never waits on the train
+            # buffer.  At the moment it issues, the buffer is cleared
+            # of exactly the entries younger than this squash's bound
+            # (counted in the stale class); older and at-bound entries
+            # remain and drain normally afterward.  This funnel is the
+            # one issue point, so every squash leg (P1, P3a, retry)
+            # clears exactly once, at issue.
+            _bb, _bpc = _squash_bound(anchor, payload)
+            _train_buffer_selective_clear(tid, _bb, _bpc)
+            if companion is not None:
+                # Ride-along flip (C7): the selective clear above
+                # touched BUFFER entries only — the companion sits at
+                # the squash's own bound and outside the buffer, out
+                # of the clear's reach by construction.
+                _hold_companion(tid, companion)
             return True
 
         def _anchor_or_fail(tid, bb_idx, origin):
@@ -552,7 +669,13 @@ class BACV2(Component):
             )
 
         def _buffer_retry(
-            tid, anchor, squash_type, payload, rc_pc, source=_SQ_SRC_COMMIT
+            tid,
+            anchor,
+            squash_type,
+            payload,
+            rc_pc,
+            source=_SQ_SRC_COMMIT,
+            companion=None,
         ):
             """Buffer a squash whose `squash_req` was back-pressured (§1.4 R9).
 
@@ -563,6 +686,12 @@ class BACV2(Component):
             **decode** event because its causing instruction is older.  The
             caller clears that slot before reaching here; this function only
             stores the winning event.
+
+            `companion` (ride-along) rides the buffered entry as its
+            6th element until the retry issues; if the slot turns out
+            occupied after all, the redundant event's companion is
+            stale-counted (its branch is inside the outstanding
+            squash's kill window) so the census identity stays exact.
 
             **The redirect is applied IMMEDIATELY.** `ftq_squash`,
             `bacPC <- rc_pc` and `status <- Squashing` are unbuffered, so
@@ -575,6 +704,8 @@ class BACV2(Component):
             if s._next_pending_squash[tid] is not None:
                 # A same-origin younger event is redundant.  Cross-origin
                 # replacement is decided by P1, which clears the slot first.
+                if companion is not None:
+                    s._next_bac_train_stale_drop += 1
                 return
             s._next_pending_squash[tid] = (
                 anchor,
@@ -582,17 +713,222 @@ class BACV2(Component):
                 payload,
                 rc_pc,
                 source,
+                companion,
             )
             if rc_pc is not None:
                 _squash(tid, rc_pc)
             s._next_bacStatus[tid] = BACStatusV2.Squashing
 
+        def _invalidate_released_rows(tid):
+            """ADR-0057 §6 point 2 (2026-11-26): pull the BPU's held
+            record of hist rows freed since the last pull and remove
+            every buffered training anchored to one of them, counted
+            in the stale class.  The ride-along completion applies the
+            same pulled set to the companion residence (hold +
+            still-riding pending entry) — see the tail of this
+            function.
+
+            This runs BEFORE the drain (Amendment A): a row freed in
+            the BPU's last pass can be reallocated in the next SM pass
+            and finalized ~2 cycles after the free, and the drain-time
+            reachability check cannot distinguish the reallocated row
+            from the original — the release EVENT is the only sound
+            invalidation signal for a buffered entry.  Removal at the
+            pull means a named entry is gone before any drain in this
+            or a later cycle can deliver it.  An entry already cleared
+            by Decision 15's selective clear is simply absent here, so
+            the truncation record never double-counts it; the anchor
+            row of a squash is never in the record (the truncation
+            frees strictly-younger rows), so the squashing branch's
+            own entry survives to drain after its corrective.
+            """
+            # cl_check: allow=R26  (child CallerIfcCL)
+            _released = s.bpu_released_rows(tid)
+            if not _released:
+                return
+            _buf = s._next_train_buffer[tid]
+            if _buf:
+                _kept = []
+                _dropped = 0
+                for _entry in _buf:
+                    _bb = _entry[0].bc_resolve_bb_idx
+                    if _bb is not None and int(_bb) in _released:
+                        _dropped += 1
+                    else:
+                        _kept.append(_entry)
+                if _dropped:
+                    s._next_train_buffer[tid] = _kept
+                    s._next_bac_train_stale_drop += _dropped
+            # Ride-along (A6(1)): the SAME pulled set applies to the
+            # companion residence — the record is consume-on-read, so
+            # the buffer, the hold and a still-riding companion all
+            # share this one pull (a second pull would read empty).
+            # The companion's post-squash delivery window is exactly
+            # the window this record covers: its anchor row is
+            # protected until the squash lands, and freed by the
+            # marked retire afterward.  A companion whose row is in
+            # the set is removed and counted once into stale_drop;
+            # nothing is delivered for it.  A riding companion's
+            # squash itself is untouched — only its training is
+            # invalidated.
+            _hold = s._next_train_companion_hold[tid]
+            if _hold is not None:
+                _hbb = _hold.bc_resolve_bb_idx
+                if _hbb is not None and int(_hbb) in _released:
+                    s._next_train_companion_hold[tid] = None
+                    s._next_bac_train_stale_drop += 1
+            _pend = s._next_pending_squash[tid]
+            if _pend is not None and _pend[5] is not None:
+                _pbb = _pend[5].bc_resolve_bb_idx
+                if _pbb is not None and int(_pbb) in _released:
+                    s._next_pending_squash[tid] = (
+                        _pend[0],
+                        _pend[1],
+                        _pend[2],
+                        _pend[3],
+                        _pend[4],
+                        None,
+                    )
+                    s._next_bac_train_stale_drop += 1
+
+        def _deliver_companion(tid):
+            """Ride-along delivery (A6(2); C2/C3): an awaiting
+            companion is tried BEFORE the train-buffer drain, gated on
+            the same per-thread resolve rdy (the BPU's depth-1 skid)
+            — priority, never forced; at most one delivery, and the
+            drain below then sees the skid occupied.
+
+            Timing (C2): a companion is deliverable only on a tick
+            AFTER it entered the hold (`companion_fresh` marks the
+            entry tick): its squash issues in the BPU pass of the
+            issue tick, and a same-tick delivery would put the
+            training in the same BPU pass as — and, by that pass's
+            internal resolve-before-squash order, BEFORE — its
+            corrective.  The reachability backstop mirrors
+            `_drain_train_buffer`'s: an unreachable anchor is a
+            counted stale drop, never a raise.
+            """
+            _hold = s._next_train_companion_hold[tid]
+            if _hold is None or companion_fresh[tid]:
+                return
+            _bb = _hold.bc_resolve_bb_idx
+            if (
+                _bb is None
+                or int(_bb) < 0
+                # cl_check: allow=R26  (child CallerIfcCL)
+                or not s.bpu.hist_is_reachable(tid, int(_bb))
+            ):
+                s._next_train_companion_hold[tid] = None
+                s._next_bac_train_stale_drop += 1
+                return
+            # cl_check: allow=R26  (child CallerIfcCL)
+            if not s.bpu_resolve_rdy(tid):
+                return
+            s.resolve_req(_hold)
+            s._next_train_companion_hold[tid] = None
+            s._next_bac_train_delivered += 1
+
+        def _drain_train_buffer(tid):
+            """ADR-0057 §6: deliver the training buffer's head into the
+            BPU's resolve skid — at most ONE delivery per thread per
+            cycle, and only when the BPU's per-thread slot is free.
+
+            A head whose anchor row is no longer reachable is a STALE
+            drop (counted, never a raise): commit's release can
+            legitimately overtake a buffered entry (its branch retired
+            while the drain sat back-pressured behind it),
+            which is exactly the case the intake-time `_anchor_or_fail`
+            raise must not be re-applied to.  Stale heads are skipped
+            within the same drain so a dead entry cannot head-of-line
+            block the entries behind it.
+            """
+            _buf = s._next_train_buffer[tid]
+            while _buf:
+                _ev = _buf[0][0]
+                _bb = _ev.bc_resolve_bb_idx
+                if (
+                    _bb is None
+                    or int(_bb) < 0
+                    # cl_check: allow=R26  (child CallerIfcCL)
+                    or not s.bpu.hist_is_reachable(tid, int(_bb))
+                ):
+                    _buf.pop(0)
+                    s._next_bac_train_stale_drop += 1
+                    continue
+                # cl_check: allow=R26  (child CallerIfcCL)
+                if not s.bpu_resolve_rdy(tid):
+                    return
+                s.resolve_req(_ev)
+                _buf.pop(0)
+                s._next_bac_train_delivered += 1
+                return
+
+        def _squash_bound(anchor, payload):
+            """The selective-clear bound for an issuing squash: a
+            corrective payload bounds at (its row, the branch's own
+            pc); anything else bounds at (anchor row, None) — the
+            whole anchor row is kept, matching hist_squash_to freeing
+            only strictly-younger rows."""
+            if payload is not None:
+                if (
+                    int(payload.bpu_squash_type)
+                    == SQUASH_TYPE_CORRECTIVE
+                ):
+                    return (
+                        int(payload.bpu_squash_bb_idx),
+                        int(payload.bpu_squash_pc),
+                    )
+                return (int(payload.bpu_squash_bb_idx), None)
+            return (int(anchor), None)
+
+        def _train_buffer_selective_clear(tid, bound_bb_idx, bound_pc):
+            """ADR-0057 §6 (Decision 15): clear from the thread's train
+            buffer exactly the entries YOUNGER than the issuing
+            squash's bound, counted in the stale class — the standing
+            squash-filtering rule (a squashed branch is not trained),
+            applied at the buffer.  The split is the BPU's ordering
+            test: an entry the test calls not-younger (older than the
+            bound, or at it — the squashing branch's own train sits at
+            the bound) REMAINS in the buffer and drains normally in
+            later cycles; its row is not truncated by the squash, and
+            the BPU's drain-time D6 re-application is authoritative
+            for anything whose row state changed."""
+            _buf = s._next_train_buffer[tid]
+            if not _buf:
+                return
+            _kept = []
+            _cleared = 0
+            for _entry in _buf:
+                _ev = _entry[0]
+                # cl_check: allow=R26  (child CallerIfcCL)
+                if s.bpu_resolve_entry_not_younger(
+                    tid,
+                    _ev.bc_resolve_bb_idx,
+                    _ev.bc_resolve_pc,
+                    bound_bb_idx,
+                    bound_pc,
+                ):
+                    _kept.append(_entry)
+                else:
+                    _cleared += 1
+            if _cleared:
+                s._next_train_buffer[tid] = _kept
+                s._next_bac_train_stale_drop += _cleared
+
         def _retry_squash(tid):
             """Re-issue a squash that was blocked by `rdy() = False`."""
             pending = s._next_pending_squash[tid]
+            # ADR-0057 §6 (Decision 15): no gate binds the retry — the
+            # squash was decoupled from training; when it issues here,
+            # `_issue_squash` performs the selective buffer clear.
             s._next_pending_squash[tid] = None
             if not _issue_squash(
-                tid, pending[0], pending[1], pending[2], pending[4]
+                tid,
+                pending[0],
+                pending[1],
+                pending[2],
+                pending[4],
+                companion=pending[5],
             ):
                 # Still backpressured: keep it buffered.  Never dropped.
                 s._next_pending_squash[tid] = pending
@@ -837,30 +1173,102 @@ class BACV2(Component):
             old_status = s._next_bacStatus[tid]
             ci = tick_req.commit_info[tid]
 
-            # -- ADR-0048 P2.5: the resolve, delivered BEFORE the corrective ---
-            # Ordered above every leg that can truncate the row the resolve
-            # names: a branch's own train must see its anchor row and the H0
-            # image alive.  Training is not a redirect, so unlike a squash it is
-            # never deferred by status -- including Squashing -- and it must not
-            # be dropped: `rdy()` False here is a stall to report, not to absorb
-            # (§3.5's install may be abandoned; training may not).
-            resolve = ci.resolve
-            if resolve is not None and resolve.bc_resolve_valid:
+            # -- ADR-0057 §6: training intake (replaces ADR-0048 P2.5's
+            # direct delivery) -------------------------------------------
+            # Ordered above every leg that can truncate the rows the
+            # resolves name, as before.  Commit presents ONE machine-wide
+            # array of exactly IssueWidth_Branch shared slots (Decision
+            # 13 as amended — the width is machine-wide, not per-thread);
+            # this leg iterates that shared array and takes the slots
+            # whose `tid` names THIS thread, in slot order (the same
+            # relative order the arbiter filled them).  Per entry:
+            # anchor-validate (the §6 raise stands at INTAKE), then the
+            # BPU FILTER QUERY evaluates ADR-0050 D6 against the live
+            # row: an entry that owes nothing (no counter write, no
+            # install, no TAGE work) is dropped HERE, counted
+            # (bac_train_filtered_at_bac — ADR-0048 §5 as amended by
+            # ADR-0057: BAC is the second legitimate drop site, for this
+            # counted class only).  Everything else enters the
+            # per-thread training buffer and drains 1/cycle into the
+            # BPU's depth-1 skid, where _do_resolve's own D6 application
+            # remains authoritative.
+            # Point 2 (2026-11-26): the release-record pull runs
+            # BEFORE the drain — a buffered entry anchored to a row
+            # the BPU has since freed (and possibly reallocated) is
+            # removed here, in the stale class, never delivered.
+            # Ride-along (A6): the pull also covers the companion
+            # residence, and an awaiting companion is delivered
+            # BEFORE the buffer drain (priority on the squash path).
+            _invalidate_released_rows(tid)
+            _deliver_companion(tid)
+            _drain_train_buffer(tid)
+            for _slot in tick_req.train_presentation:
+                if not _slot.valid or _slot.tid != tid:
+                    continue
+                resolve = _slot.resolve
+                if resolve is None or not resolve.bc_resolve_valid:
+                    continue
+                s._next_bac_train_presented += 1
                 _anchor_or_fail(
                     tid,
                     resolve.bc_resolve_bb_idx,
                     "resolve (bc_resolve_bb_idx)",
                 )
-                if not s.resolve_req.rdy():
-                    raise AssertionError(
-                        "BACV2CL ADR-0048 §3.8: the BPU's resolve slot is full "
-                        f"(tid={tid}, pc=0x{resolve.bc_resolve_pc:x}). A dropped "
-                        "resolve is lost training that no correctness test can "
-                        "see; this is a plan gap (depth-1 per tid assumed one "
-                        "resolve per cycle at IssueWidth_Branch=1), not a "
-                        "condition to swallow."
-                    )
-                s.resolve_req(resolve)
+                # cl_check: allow=R26  (child CallerIfcCL)
+                _owed = s.bpu_train_filter_query(resolve)
+                if not (
+                    _owed["counter_write_owed"]
+                    or _owed["install_owed"]
+                    or _owed["tage_work_owed"]
+                ):
+                    s._next_bac_train_filtered += 1
+                    continue
+                _pinned = bool(
+                    resolve.bc_resolve_mispredict
+                ) or bool(_owed["install_owed"]) or bool(
+                    _owed["tage_work_owed"]
+                )
+                _tbuf = s._next_train_buffer[tid]
+                if len(_tbuf) >= s._cfg_train_buf_depth:
+                    # Enqueue-to-full (point 1, B2/B3): the victim is
+                    # the OLDEST BY ALLOCATION POSITION among the
+                    # evictable (counter-write-only, unpinned)
+                    # residents — arrival order is NOT age order
+                    # (completion skew across cycles; the
+                    # squash-winner-first assembly order), so the
+                    # first unpinned entry in arrival order is not
+                    # necessarily the oldest.  Position ties (records
+                    # stamped 0 before assembly) break toward the
+                    # earliest arrival.  An eviction is counted
+                    # drop_oldest and the arrival enqueues, whatever
+                    # its class.  If NO resident is evictable, the
+                    # arrival itself is dropped in the drop_arrival
+                    # class — covering counter-write-only arrivals
+                    # and pinned-class arrivals alike (install/TAGE
+                    # and non-winning mispredict lane arrivals; the
+                    # winning squash's companion never reaches this
+                    # code — it rides the squash path).  A mispredict's
+                    # train is NOT redundant with its corrective
+                    # (ADR-0048 made `_do_resolve` the sole training
+                    # site — the corrective writes no counter and
+                    # installs nothing), so an arrival-dropped
+                    # mispredict train is a real, counted loss, never
+                    # a silent one.
+                    _victim = None
+                    _victim_pos = None
+                    for _vi in range(len(_tbuf)):
+                        if _tbuf[_vi][1]:
+                            continue
+                        _pos = _tbuf[_vi][0].bc_resolve_alloc_pos
+                        if _victim is None or _pos < _victim_pos:
+                            _victim = _vi
+                            _victim_pos = _pos
+                    if _victim is None:
+                        s._next_bac_train_drop_arrival += 1
+                        continue
+                    s._next_bac_train_drop_oldest += 1
+                    _tbuf.pop(_victim)
+                _tbuf.append((resolve, _pinned))
 
             # -- P2 (moved ABOVE P1): commit BB-end / train trigger ------------
             # "Non-exclusive; falls through" (§3.2) has to mean *through P1 too*,
@@ -923,6 +1331,38 @@ class BACV2(Component):
 
             # -- P1: commit squash (mispredict = type 1, trap = type 0) ---------
             if tick_req.bc_commit_squash[tid]:
+                # -- Ride-along receipt (A4; C4/C5): the winning
+                # squash's mispredict training rode THIS beat on the
+                # squash path (the corrective arm, or the fence-bulk
+                # arm for a companion absorbed by SquashAfterPending).
+                # `presented` is counted HERE, once — never at Commit,
+                # never at delivery.  The filter query runs at
+                # receipt: an owing-nothing companion (the narrow
+                # configuration — non-TAGE predictor, conditional
+                # branch, mispredicted not-taken, not resident — whose
+                # `_do_resolve` would be a no-op) is dropped here,
+                # counted in the filter class, and never held: the
+                # counted drop is exact, not a loss.  A companion that
+                # owes work is threaded through the merge logic below:
+                # into `_buffer_retry` when its squash is
+                # back-pressured (it rides the pending entry), into
+                # `_issue_squash` when it issues now (which flips it
+                # into the hold), and stale-counted when the beat is
+                # MERGE-DROPPED (never issued, never buffered — its
+                # branch sits inside the outstanding squash's kill
+                # window).
+                _companion = tick_req.bc_train_companion[tid]
+                if _companion is not None:
+                    s._next_bac_train_presented += 1
+                    # cl_check: allow=R26  (child CallerIfcCL)
+                    _c_owed = s.bpu_train_filter_query(_companion)
+                    if not (
+                        _c_owed["counter_write_owed"]
+                        or _c_owed["install_owed"]
+                        or _c_owed["tage_work_owed"]
+                    ):
+                        s._next_bac_train_filtered += 1
+                        _companion = None
                 # ANCHOR (user ruling 2026-09-23, F-73 — both squashes free
                 # rows younger than their anchor so that
                 #   {strictly-younger} == {rows this squash's ftq_squash
@@ -1030,23 +1470,38 @@ class BACV2(Component):
                             payload,
                             ci.pc,
                             _SQ_SRC_COMMIT,
+                            companion=_companion,
                         )
+                    elif _companion is not None:
+                        # Merge-dropped beat: never issued, never
+                        # buffered — its companion is stale-counted.
+                        s._next_bac_train_stale_drop += 1
                     return s._next_bacStatus[tid] != old_status
                 if pending is not None:
                     if pending[4] != _SQ_SRC_DECODE:
                         # A commit is already pending: same-origin oldest wins.
+                        if _companion is not None:
+                            # Merge-dropped beat, as above.
+                            s._next_bac_train_stale_drop += 1
                         return s._next_bacStatus[tid] != old_status
                     # C-02: commit supersedes the UN-ISSUED decode event.  The
                     # decode never reached the BPU, so no retraction is needed;
                     # the commit's anchor is older and frees a superset.
                     assert pending[4] == _SQ_SRC_DECODE
                     s._next_pending_squash[tid] = None
+                # ADR-0057 §6 (Decision 15): the squash issues in
+                # priority, this cycle, never waiting on the train
+                # buffer; `_issue_squash` clears the buffer's
+                # younger-than-bound entries as it issues.  A rdy
+                # refusal still rides the pre-existing retry machinery
+                # (which holds both legs together — not a gate).
                 if not _issue_squash(
                     tid,
                     payload.bpu_squash_bb_idx,
                     squash_type,
                     payload,
                     _SQ_SRC_COMMIT,
+                    companion=_companion,
                 ):
                     _buffer_retry(
                         tid,
@@ -1055,6 +1510,7 @@ class BACV2(Component):
                         payload,
                         ci.pc,
                         _SQ_SRC_COMMIT,
+                        companion=_companion,
                     )
                     return s._next_bacStatus[tid] != old_status
                 # (the buffered path applied the redirect itself — §1.4/§3.2
@@ -1119,6 +1575,9 @@ class BACV2(Component):
                     # BTB-miss signal dead), so this plumbed a constant
                     # False into a constant-no-op consumer.
                 )
+                # ADR-0057 §6 (Decision 15, as at P1): the squash
+                # issues in priority this cycle; `_issue_squash`
+                # performs the selective buffer clear as it issues.
                 if not _issue_squash(
                     tid, anchor, squash_type, payload, _SQ_SRC_DECODE
                 ):
@@ -1412,6 +1871,39 @@ class BACV2(Component):
         def get_status(tid):
             return s._next_bacStatus[tid]
 
+        def get_train_census():
+            """ADR-0057 §6 census (same-cycle `next_*` view, this
+            file's accessor convention).
+
+            Identity: presented == filtered_at_bac + drop_oldest +
+            drop_arrival + stale_drop + delivered + buffered_now.
+            `buffered_now` counts every non-terminal residence: the
+            train buffers PLUS the ride-along companion residence
+            (the hold slot, and a companion still riding its
+            back-pressured squash's pending entry).
+            """
+            return {
+                "presented": s._next_bac_train_presented,
+                "filtered_at_bac": s._next_bac_train_filtered,
+                "drop_oldest": s._next_bac_train_drop_oldest,
+                "drop_arrival": s._next_bac_train_drop_arrival,
+                "stale_drop": s._next_bac_train_stale_drop,
+                "delivered": s._next_bac_train_delivered,
+                "buffered_now": (
+                    sum(len(b) for b in s._next_train_buffer)
+                    + sum(
+                        1
+                        for h in s._next_train_companion_hold
+                        if h is not None
+                    )
+                    + sum(
+                        1
+                        for p in s._next_pending_squash
+                        if p is not None and p[5] is not None
+                    )
+                ),
+            }
+
         def get_pc(tid):
             return s._next_bacPC[tid]
 
@@ -1475,6 +1967,7 @@ class BACV2(Component):
                 issued_tick[_t] = False
                 issued_source[_t] = None
                 serialize_after_tick[_t] = False
+                companion_fresh[_t] = False
 
             # §2.1: `_num_taken` is a PER-TICK budget (1 bit), not a register.
             # With maxFTPerCycle == 1 and <=1 taken terminal per FT it is
@@ -1498,10 +1991,32 @@ class BACV2(Component):
                 # C-03: a reset/deactivate clears it instead; the check is
                 # here, BEFORE P0a, so the old squash is never retried.
                 if s._pending_squash_clear[tid] or s._pending_deactivate[tid]:
+                    # Ride-along (C1): the companion's lifecycle follows
+                    # its pending squash — clearing the squash clears
+                    # the riding companion with it.  It was presented
+                    # at receipt and will never be delivered, so it is
+                    # counted stale here, exactly once (the state entry
+                    # is discarded below and committed as None).
+                    _disc = s._state_pending_squash[tid]
+                    if _disc is not None and _disc[5] is not None:
+                        s._next_bac_train_stale_drop += 1
                     s._next_pending_squash[tid] = None
                 else:
                     s._next_pending_squash[tid] = s._state_pending_squash[tid]
                 s._pending_squash_clear[tid] = False
+                # ADR-0057 §6: seed the training buffer's next-view from
+                # committed state (same shadow pattern).
+                s._next_train_buffer[tid] = list(
+                    s._state_train_buffer[tid]
+                )
+                # Ride-along: seed the companion hold the same way.
+                # (Deactivate does NOT clear the train buffer today —
+                # its entries persist — so the awaiting hold likewise
+                # persists across a deactivate; reset clears both
+                # together in up_commit.)
+                s._next_train_companion_hold[tid] = (
+                    s._state_train_companion_hold[tid]
+                )
 
                 # Seed this tick's serialize-after level from the bus beat this
                 # thread is about to process.  It gates the BTB flush in
@@ -1682,6 +2197,32 @@ class BACV2(Component):
                 s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
                 s._state_pending_squash = [None] * s._cfg_num_threads
                 s._next_pending_squash = [None] * s._cfg_num_threads
+                # R17: ADR-0057 §6 training buffer + census mirrors.
+                s._state_train_buffer = [
+                    [] for _ in range(s._cfg_num_threads)
+                ]
+                s._next_train_buffer = [
+                    [] for _ in range(s._cfg_num_threads)
+                ]
+                s._state_bac_train_presented = 0
+                s._next_bac_train_presented = 0
+                s._state_bac_train_filtered = 0
+                s._next_bac_train_filtered = 0
+                s._state_bac_train_drop_oldest = 0
+                s._next_bac_train_drop_oldest = 0
+                s._state_bac_train_drop_arrival = 0
+                s._next_bac_train_drop_arrival = 0
+                s._state_bac_train_stale_drop = 0
+                s._next_bac_train_stale_drop = 0
+                s._state_bac_train_delivered = 0
+                s._next_bac_train_delivered = 0
+                # R17: ride-along companion hold mirrors.
+                s._state_train_companion_hold = [
+                    None
+                ] * s._cfg_num_threads
+                s._next_train_companion_hold = [
+                    None
+                ] * s._cfg_num_threads
                 s._pending_tick_req = [None] * s._cfg_num_threads
                 s._pending_deactivate = [False] * s._cfg_num_threads
                 s._pending_squash_clear = [False] * s._cfg_num_threads
@@ -1703,10 +2244,37 @@ class BACV2(Component):
                     ]
                     s._state_bacStatus[tid] = s._next_bacStatus[tid]
                     s._state_pending_squash[tid] = s._next_pending_squash[tid]
+                    # ADR-0057 §6: commit the training buffer + census.
+                    s._state_train_buffer[tid] = list(
+                        s._next_train_buffer[tid]
+                    )
+                    # Ride-along: commit the companion hold.
+                    s._state_train_companion_hold[tid] = (
+                        s._next_train_companion_hold[tid]
+                    )
+                    s._state_bac_train_presented = (
+                        s._next_bac_train_presented
+                    )
+                    s._state_bac_train_filtered = (
+                        s._next_bac_train_filtered
+                    )
+                    s._state_bac_train_drop_oldest = (
+                        s._next_bac_train_drop_oldest
+                    )
+                    s._state_bac_train_drop_arrival = (
+                        s._next_bac_train_drop_arrival
+                    )
+                    s._state_bac_train_stale_drop = (
+                        s._next_bac_train_stale_drop
+                    )
+                    s._state_bac_train_delivered = (
+                        s._next_bac_train_delivered
+                    )
 
         # Public accessors (same-cycle `next_*` view, v1's convention).
         # v1 exposes each closure as an attribute (bac_cl.py:1298-1314).
         s.get_status = get_status
+        s.get_train_census = get_train_census
         s.get_pc = get_pc
         s.set_pc = set_pc
         s.set_status = set_status

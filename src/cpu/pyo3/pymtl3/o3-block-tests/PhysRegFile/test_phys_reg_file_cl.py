@@ -375,27 +375,37 @@ class TestResetClearsPending:
 
 
 class TestPerClassWritePortsParams:
-    """Group 8: Per-class WritePorts derivation (Spec §2.2, §7, ADR 0010)."""
+    """Group 8: Per-class WritePorts derivation (Spec §2.2, §7).
+
+    ADR-0057 §1 supersedes ADR-0010's capped derivation: the global
+    WritebackWidth is deleted and WritePorts[class] := the per-class
+    writeback width, itself a formula over the FU tables.
+    """
 
     def test_params_per_class_writeports(self):
-        """Per-class WritePorts match ADR 0010 formula."""
+        """Per-class WritePorts equal the ADR-0057 §1 class widths."""
         from o3.params import O3Params as P
 
-        assert P.WritePorts_Int == min(
-            P.WritebackWidth, P.IssueWidth_Int + P.IssueWidth_Branch + P.NumFUs_Mem
+        assert not hasattr(P, "WritebackWidth")
+        assert P.WritebackWidth_Int == (
+            P.NumFUs_Int + P.DcacheReadPorts + 1
         )
-        assert P.WritePorts_Float == min(
-            P.WritebackWidth, P.IssueWidth_Float + P.NumFUs_Mem
+        assert P.WritebackWidth_Float == (
+            P.NumFUs_Float + P.DcacheReadPorts
         )
-        assert P.WritePorts_Vec == min(
-            P.WritebackWidth, P.IssueWidth_Vector + P.NumFUs_Mem
-        )
-        assert P.WritePorts_VecElem == min(P.WritebackWidth, P.IssueWidth_Vector)
-        assert P.WritePorts_VecPred == min(P.WritebackWidth, P.IssueWidth_Vector)
-        assert P.WritePorts_Mat == min(P.WritebackWidth, P.IssueWidth_Vector)
-        assert P.WritePorts_CC == min(
-            P.WritebackWidth, P.IssueWidth_Int + P.IssueWidth_Float
-        )
+        assert P.WritebackWidth_Vec == P.NumFUs_Vector + P.VLoadPorts
+        assert P.WritebackWidth_FFlags == P.NumFUs_Float
+        assert P.WritebackWidth_VecElem == P.IssueWidth_Vector
+        assert P.WritebackWidth_VecPred == P.IssueWidth_Vector
+        assert P.WritebackWidth_Mat == P.IssueWidth_Vector
+        assert P.WritePorts_Int == P.WritebackWidth_Int
+        assert P.WritePorts_Float == P.WritebackWidth_Float
+        assert P.WritePorts_Vec == P.WritebackWidth_Vec
+        assert P.WritePorts_VecElem == P.WritebackWidth_VecElem
+        assert P.WritePorts_VecPred == P.WritebackWidth_VecPred
+        assert P.WritePorts_Mat == P.WritebackWidth_Mat
+        assert P.WritePorts_CC == P.WritebackWidth_CC
+        assert P.WritePorts_FFlags == P.WritebackWidth_FFlags
 
     def test_write_ports_match_constructed_methods(self):
         """PhysRegFileCL exposes WritePorts[cls] writeReg_<cls>_<w> methods per class."""

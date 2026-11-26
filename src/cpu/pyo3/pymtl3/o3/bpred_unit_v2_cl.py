@@ -1495,6 +1495,22 @@ class BPredUnitV2CL(Component):
         # squash arbitration compete with ordinary training traffic — which is
         # why the resolve is its own event and not a no-squash mode on squash.
         s._pending_resolve = [None] * cfg_num_threads
+        # ADR-0057 §6 point 2 (2026-11-26): the held record of hist rows
+        # FREED since BAC last pulled it, per thread.  A held handoff
+        # buffer in `_pending_resolve`'s category with the producer /
+        # consumer roles swapped: written ONLY by the two release sites
+        # inside up_process (`_catchup_release`, `_do_squash` step 5)
+        # and read-and-cleared ONLY by the `released_rows_tid` callee.
+        # It is never shadow-loaded or committed — it must be HELD
+        # state, not a pulse: BAC's tick may precede this block's pass
+        # in the release cycle, and a record BAC has not yet pulled
+        # must survive until it does.  BAC invalidates any buffered
+        # training anchored to a recorded row (its drain-time
+        # reachability check cannot distinguish a freed row from the
+        # same slot reallocated, which is the window this closes).
+        s._pending_released_rows = [  # cl_check: allow=R_VAR held handoff buffer — written by the release passes, consumed by one callee (the `_pending_resolve` roles swapped); see the block comment above
+            set() for _ in range(cfg_num_threads)
+        ]
         # §1.5 `btb_window_hit`: the hit VERDICT of this cycle's window reads,
         # counted by the `btb_window_req` callee (which may not touch `_next_*`,
         # R19/R_FV05) and folded into the accumulator by `up_process`, which is
@@ -4351,6 +4367,138 @@ class BPredUnitV2CL(Component):
             ),
             Type=None,
         )
+
+        # ADR-0057 §6: the BAC training FILTER QUERY.  Evaluates the
+        # ADR-0050 D6 predicate against the LIVE row — the same inputs
+        # _do_resolve sees at drain time (the predicate is a pure
+        # function of the row's finalize-stamped sat_bitmap and the
+        # event, and the row cannot change between query and drain
+        # without the entry going stale, which BAC's drain-time anchor
+        # check catches) — and reports what the event still OWES:
+        #   counter_write_owed: trains (cond class ∧ (resident ∨ taken))
+        #                       ∧ ¬D6-skip
+        #   install_owed:       taken ∧ update_btb_at_resolve
+        #   tage_work_owed:     cond class ∧ a TAGE engine configured
+        #                       (Decision 14 pass-through: under TAGE the
+        #                       useful/allocation work is owed even when
+        #                       the counter write is D6-skippable, so BAC
+        #                       never filter-drops a TAGE event)
+        # _do_resolve's own D6 application at drain stays authoritative
+        # (ADR-0057 §6).  An unreachable/invalid anchor answers ALL-OWED:
+        # the query never drops on uncertainty (BAC anchor-validates
+        # separately and raises there, as before).
+        # cl_check: allow=R20  (a pure read, like retry_pending.)
+        def _train_filter_query(ev):
+            _all_owed = {
+                "counter_write_owed": True,
+                "install_owed": True,
+                "tage_work_owed": True,
+            }
+            tid = ev.bc_resolve_tid
+            anchor = ev.bc_resolve_bb_idx
+            if (
+                anchor is None
+                or anchor < 0
+                or anchor >= s._cfg_hist_depth
+                or not s.hist_is_reachable(tid, anchor)
+            ):
+                return _all_owed
+            row = _row_at(anchor)
+            if row is None or not row["valid"]:
+                return _all_owed
+            pc = int(ev.bc_resolve_pc)
+            size = int(ev.bc_resolve_inst_size)
+            taken = bool(ev.bc_resolve_taken)
+            bt = int(ev.bc_resolve_branch_type)
+            resident = _btb_resident(row, pc, size)
+            trains = _is_cond_class(bt) and (resident or taken)
+            ft_off = _member_ft_off(row, pc, size)
+            skip = (
+                resident
+                and (not bool(ev.bc_resolve_mispredict))
+                and ((int(row.get("sat_bitmap", 0)) >> ft_off) & 1) == 1
+            )
+            return {
+                "counter_write_owed": bool(trains and not skip),
+                "install_owed": bool(
+                    taken and s._cfg_update_btb_at_resolve
+                ),
+                "tage_work_owed": bool(
+                    _is_cond_class(bt)
+                    and (
+                        str(s.cfg_cpred_type).upper() == "TAGE"
+                        or s._cfg_cpred_l2_is_tage
+                    )
+                ),
+            }
+
+        s.train_filter_query = CalleeIfcCL(
+            method=_train_filter_query, rdy=lambda: True, Type=None
+        )
+
+        # ADR-0057 §6: PER-THREAD resolve rdy.  The resolve_req rdy above
+        # stays the all-threads conjunction (its other callers' contract);
+        # BAC drains per thread and needs the per-thread answer as a
+        # pulled read — retry_pending's shape.
+        # cl_check: allow=R20  (a pure read of committed state.)
+        s.resolve_rdy_tid = CalleeIfcCL(
+            method=lambda tid: s._pending_resolve[tid] is None,
+            rdy=lambda: True,
+            Type=None,
+        )
+
+        # ADR-0057 §6 point 2 (2026-11-26): BAC's pull of the release
+        # record — returns the hist rows freed for `tid` since BAC's
+        # last pull and clears the record (consume-on-read; the record
+        # is held state, so a pull that lands a cycle late loses
+        # nothing).  BAC runs this pull BEFORE its train-buffer drain
+        # (Amendment A ordering): a row freed in this block's pass can
+        # be reallocated in the next SM pass and finalized ~2 cycles
+        # after the free, so the pull must land ahead of any drain
+        # that could meet the reallocated row.
+        def _released_rows_take(tid):
+            taken = s._pending_released_rows[tid]
+            s._pending_released_rows[tid] = set()
+            return taken
+
+        # Consume-on-read: the callee's only write replaces the
+        # record with an empty set, so there is no pending-overwrite
+        # hazard for rdy to guard.
+        s.released_rows_tid = CalleeIfcCL(  # cl_check: allow=R20
+            method=_released_rows_take, rdy=lambda: True, Type=None
+        )
+
+        # ADR-0057 §6: BAC's selective-clear ordering test — is the
+        # entry at (bb_idx, pc) NOT YOUNGER than the bound (bound_bb_idx,
+        # bound_pc)?  Walks the thread's history list from its head (the
+        # oldest row; next_ptr walks younger): the entry is not-younger
+        # iff it is met at or before the bound; same row → the pc test
+        # (bound_pc None = the whole bound row is not-younger, matching
+        # hist_squash_to freeing only strictly-younger rows).  An entry
+        # (or bound) not in the list answers False — order unprovable is
+        # treated as younger, the safe direction for a buffer clear.
+        # cl_check: allow=R20  (a pure read, like retry_pending.)
+        def _resolve_entry_not_younger(
+            tid, bb_idx, pc, bound_bb_idx, bound_pc
+        ):
+            walk = s.hist_head(tid)
+            for _i in range(s._cfg_hist_depth):
+                if walk == s._cfg_INVALID:
+                    break
+                if walk == bb_idx and walk == bound_bb_idx:
+                    if bound_pc is None:
+                        return True
+                    return int(pc) <= int(bound_pc)
+                if walk == bb_idx:
+                    return True
+                if walk == bound_bb_idx:
+                    return False
+                walk = s.hist_next_ptr(walk)
+            return False
+
+        s.resolve_entry_not_younger = CalleeIfcCL(
+            method=_resolve_entry_not_younger, rdy=lambda: True, Type=None
+        )
         s.drain_complete_req = CalleeIfcCL(
             method=_drain_complete, rdy=lambda: True, Type=None
         )
@@ -4996,6 +5144,13 @@ class BPredUnitV2CL(Component):
                     break
                 truncated = truncated + 1
                 pair_bits = pair_bits | (1 << int(walk))
+                # ADR-0057 §6 point 2: record each truncated row in
+                # BAC's held release record (see
+                # `_pending_released_rows`).  The anchor itself is NOT
+                # recorded — `hist_squash_to` frees strictly-younger
+                # rows only, and the anchor's own buffered training
+                # must survive its squash (Decision 15).
+                s._pending_released_rows[tid].add(int(walk))
                 walk = s.hist_next_ptr(walk)
             s.hist_squash_to(tid, anchor_idx)
             s._next_rel_squash = s._next_rel_squash + truncated
@@ -5292,6 +5447,9 @@ class BPredUnitV2CL(Component):
                     tid
                 ] & ~(1 << int(head))
             s.hist_release_head(tid)
+            # ADR-0057 §6 point 2: record the freed head row in BAC's
+            # held release record (see `_pending_released_rows`).
+            s._pending_released_rows[tid].add(int(head))
             if row is not None and row["valid"]:
                 if row["ckpt_idx"] != NO_CKPT:
                     s.cpred_train_release_head(tid)
@@ -6019,6 +6177,9 @@ class BPredUnitV2CL(Component):
                 s._pending_update = [None] * cfg_num_threads
                 s._pending_squash = [None] * cfg_num_threads
                 s._pending_resolve = [None] * cfg_num_threads
+                s._pending_released_rows = [
+                    set() for _ in range(cfg_num_threads)
+                ]
                 s._pending_btb_window_hit = 0
                 # 2A.4' T2: R17 mirror for the kill-set mark.
                 s._pending_void_inflight = [False] * cfg_num_threads

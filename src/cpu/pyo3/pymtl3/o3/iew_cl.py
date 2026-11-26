@@ -43,9 +43,10 @@ from pymtl3 import (
 from .csr_file_cl import CSRFileCL
 from .dispatch_cl import DispatchCL
 from .fu_pool_cl import FUPoolCL
-from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
+from .interfaces.backward_ctrl_ifc import BackwardCtrlBus, BranchResolve
 from .interfaces.iew_commit_ifc import (
-    IEWCommitMispredictInst,
+    IEWCommitBranchSquash,
+    IEWCommitLsqSquash,
     IEWToCommitReq,
 )
 from .iq_cl import IQCL
@@ -68,7 +69,7 @@ class ViolationSink(Component):
     delivery path. LQCoreCL fires ``(tid, load_seq, load_pc)`` — the squash
     target — at each detection site; this sink appends each to a FIFO queue
     that IEW's ``up_violation`` @update_once drains one per cycle (buffering to
-    ``pending_mem_violation`` for ``up_mispredict`` → commit squash).
+    the LSQ-squash slot for ``up_emit`` → commit squash; ADR-0057 §4).
 
     ``pending_violation_commit*`` state on LQCoreCL remains LSQ-internal
     (StoreSet training per ADR 0017/0024 D2 + the sticky-guard @update_ff
@@ -178,36 +179,69 @@ class IEWCL(Component):
         s.cfg_iq_size_mem = cfg_iq_size_mem
         # --- Sub-components (LSQ first — Dispatch needs its reference) ---
 
-        # R28+R29: pending_mispredict buffers mispredict info from WriteBack.
-        # The handler is passed to WriteBack via G5 pattern (plain callable
-        # config param, same as cfg_lsq_execute_store_data). IEW's up_control
-        # @update_once reads this to build IEWToCommitReq and call iew_to_commit.
-        s.pending_mispredict = (
-            None  # (seqnum, tid, actual_target, branch_taken)
-        )
+        # ================================================================
+        # ADR-0057 §4: per-source slot registers (replacing the deleted
+        # arbitration state).  IEW is now a per-source REGISTER STAGE:
+        # each source writes its own slot, the slot is valid-until-
+        # consumed by Commit (via up_emit's message), and producers HOLD
+        # rather than being arbitrated:
+        #   slot_resolve[tid]       — IssueWidth_Branch lanes of
+        #                             (rob_idx, taken, target, mispredict)
+        #   slot_squash_branch[tid] — (seqnum, actual_target,
+        #                             branch_taken, rob_idx, sre_id)
+        #   slot_squash_lsq[tid]    — (load_seq, load_pc, load_rob_idx,
+        #                             load_sre_id, kind)
+        # The pre-ADR state is deleted with its defects: the global
+        # singleton pending_mispredict (overwritten UNCONDITIONALLY by
+        # the handler — a violation-deferred corrective could be
+        # silently replaced by a younger mispredict), the single
+        # pending_resolve[tid] (whose occupancy assert IS the ACT4
+        # failure: two branches re-batched into one cycle by WriteBack's
+        # slot-order drain exceeded the 1/cycle contract), and
+        # pending_mem_violation (the arbitration's priority arm).
+        # ================================================================
+        s.slot_resolve = []
+        s.slot_squash_branch = []
+        s.slot_squash_lsq = []
+        for _tid in range(s.cfg_max_threads):
+            s.slot_resolve.append([None] * P.IssueWidth_Branch)
+            s.slot_squash_branch.append(None)
+            s.slot_squash_lsq.append(None)
 
-        # IEW Spec §2.5 (ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec):
-        # pending_mem_violation buffers memory-ordering violation info from
-        # the LSQ. up_violation (@update_once) consumes the _ViolationSink
-        # push capture and stores the (tid, load_seq, load_pc) tuple here.
-        # up_mispredict (@update_once) consumes it with PRIORITY over branch
-        # mispredicts (Spec §2.5: memory violation > branch mispredict) and
-        # fires iew_to_commit with the squash target.
-        s.pending_mem_violation = None  # (tid, load_seq, load_pc) or None
+        def _wb_report_query(tid, need_resolve, need_corrective):
+            """ADR-0057 §3/§4: WriteBack's drain admission query.
 
-        # ADR-0048 P2.3: the resolve event of this cycle, one per thread.
-        # Written by the WB resolve handler (below), attached to whatever
-        # request `up_mispredict` sends, and cleared there.
-        s.pending_resolve = [None] * s.cfg_max_threads
+            True iff the slots can accept this beat: a free resolve lane
+            (when a resolve rides) and the branch-squash slot free (when
+            a corrective rides).  WriteBack emits resolve + corrective
+            as one beat only on True; on False it holds the bundle.
+            """
+            if need_resolve:
+                if all(
+                    lane is not None for lane in s.slot_resolve[tid]
+                ):
+                    return False
+            if need_corrective:
+                if s.slot_squash_branch[tid] is not None:
+                    return False
+            return True
+
+        s._wb_report_query = _wb_report_query
 
         # P1: the handler also buffers the branch's rob_idx (ROB slot
         # identity) so the commit-side recovery matches on rob_idx.
+        # ADR-0057 §4: writes the branch-squash SLOT; occupied = hold
+        # (WriteBack gates on _wb_report_query before invoking, so an
+        # occupied slot here is a protocol violation, not a drop).
         def _wb_mispredict_handler(
             seqnum, tid, actual_target, branch_taken, rob_idx=0, sre_id=-1
         ):
-            s.pending_mispredict = (
+            assert s.slot_squash_branch[tid] is None, (
+                "IEWCL ADR-0057 §4: branch-squash slot already occupied "
+                f"(tid={tid}) — WriteBack must gate on the report query"
+            )
+            s.slot_squash_branch[tid] = (
                 seqnum,
-                tid,
                 actual_target,
                 branch_taken,
                 rob_idx,
@@ -215,12 +249,13 @@ class IEWCL(Component):
             )
 
         def _wb_resolve_handler(tid, rob_idx, taken, target, mispredict):
-            """ADR-0048 P2.3: buffer a resolved branch (correct included).
+            """ADR-0057 §4: buffer a resolved branch (correct included)
+            in the thread's first free resolve lane.
 
             A mispredicting branch fires BOTH WB handlers from the same
-            completion scan, so its resolve rides the same request as its
-            corrective -- which is what lets the single writer (R2) train it
-            without the corrective training a second time.
+            Phase-1 drain beat, so its resolve rides the same request as
+            its corrective -- which is what lets the single writer (R2)
+            train it without the corrective training a second time.
             """
             import os as _os_r
 
@@ -230,10 +265,19 @@ class IEWCL(Component):
                     f"taken={taken} target=0x{target:x} mispred={mispredict}",
                     flush=True,
                 )
-            assert (
-                s.pending_resolve[tid] is None
-            ), f"IEWCL: resolve slot already occupied (tid={tid})"
-            s.pending_resolve[tid] = (rob_idx, taken, target, mispredict)
+            for lane in range(P.IssueWidth_Branch):
+                if s.slot_resolve[tid][lane] is None:
+                    s.slot_resolve[tid][lane] = (
+                        rob_idx,
+                        taken,
+                        target,
+                        mispredict,
+                    )
+                    return
+            raise AssertionError(
+                "IEWCL ADR-0057 §4: resolve lanes already occupied "
+                f"(tid={tid}) — WriteBack must gate on the report query"
+            )
 
         s.lsq = LSQParentCL(
             cfg_max_threads=cfg_max_threads,
@@ -315,6 +359,7 @@ class IEWCL(Component):
             cfg_max_threads=cfg_max_threads,
             cfg_wb_mispredict_handler=_wb_mispredict_handler,
             cfg_wb_resolve_handler=_wb_resolve_handler,
+            cfg_wb_report_query=_wb_report_query,
         )
 
         # R26: CallerIfcCL ports for ic_squash fan-out (replaces direct calls)
@@ -828,7 +873,7 @@ class IEWCL(Component):
         # REMOVED from WriteBackCL. IEWCL (merged IEWControl per ADR 0020/0024)
         # consumes mispredicts via the G5 cfg_wb_mispredict_handler callable
         # (passed to WriteBackCL at construct, line 79). The handler buffers
-        # into pending_mispredict; up_mispredict (@update_once) builds an
+        # into the branch-squash slot; up_emit (@update_once) builds an
         # IEWToCommitReq and fires s.iew_to_commit.
         s.wb_fault = s.write_back.wb_fault
         # ADR 0011 (2026-07-15): wb_csr_write no longer aliased externally.
@@ -1085,29 +1130,47 @@ class IEWCL(Component):
             return IEWToCommitReq(max_threads=s.cfg_max_threads)
 
         # cl_check: const_func
-        def _make_iew_commit_mispredict_inst(
-            seqnum, tid, pc, pred_pc, rob_idx=0, sre_id=-1
+        def _make_iew_commit_branch_squash(
+            seqnum,
+            tid,
+            next_pc,
+            branch_taken,
+            rob_idx=0,
+            sre_id=-1,
+            companion=None,
         ):
-            mp = IEWCommitMispredictInst(
-                ic_misp_inst_seqnum=seqnum,
-                ic_misp_inst_tid=tid,
-                ic_misp_inst_pc=pc,
-                ic_misp_inst_pred_pc=pred_pc,
-                ic_misp_rob_idx=rob_idx,
-                ic_misp_sre_id=sre_id,
+            return IEWCommitBranchSquash(
+                seqnum=seqnum,
+                tid=tid,
+                next_pc=next_pc,
+                branch_taken=branch_taken,
+                rob_idx=rob_idx,
+                sre_id=sre_id,
+                companion=companion,
             )
-            return mp
+
+        # cl_check: const_func
+        def _make_iew_commit_lsq_squash(
+            seqnum, tid, next_pc, rob_idx=0, sre_id=-1, kind="violation"
+        ):
+            return IEWCommitLsqSquash(
+                seqnum=seqnum,
+                tid=tid,
+                next_pc=next_pc,
+                rob_idx=rob_idx,
+                sre_id=sre_id,
+                kind=kind,
+            )
 
         # ================================================================
-        # @update_once: memory violation → pending_mem_violation buffer
-        # (IEW Spec §2.5; ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec).
+        # @update_once: memory violation → LSQ-squash slot
+        # (IEW Spec §2.5; ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec;
+        # ADR-0057 §4 slot form).
         #
         # Consumes the ViolationSink push capture
         # (s.violation_sink.pending_violation_queue), which LQCoreCL
-        # populates by
-        # firing violation_signal(tid, load_seq, load_pc) at each detection
-        # site. Buffers (tid, load_seq, load_pc) for up_mispredict to consume
-        # with priority over branch mispredicts. IEW no longer reaches into
+        # populates by firing violation_signal(tid, load_seq, load_pc)
+        # at each detection site.  IEW no longer reaches into
         # LQCoreCL.pending_violation_commit* — that state is LSQ-internal
         # (StoreSet training + sticky-guard commit).
         # ================================================================
@@ -1119,185 +1182,180 @@ class IEWCL(Component):
             # younger one, and stale queued entries for already-squashed
             # loads are absorbed by the pre-squash completion filter
             # downstream (monotone positions).
+            # ADR-0057 §4: the drain lands in the thread's LSQ-squash
+            # SLOT, and only when that slot is free (valid-until-
+            # consumed).  A busy slot means an earlier violation for the
+            # thread is already in flight to Commit; the FIFO holds this
+            # one — the in-flight squash covers it or it is presented
+            # when the slot frees.
             if s.violation_sink.pending_violation_queue:
                 _best = min(
                     s.violation_sink.pending_violation_queue,
                     key=lambda _v: _v[1],
                 )
-                s.violation_sink.pending_violation_queue.remove(_best)
-                (
-                    tid,
-                    load_seq,
-                    load_pc,
-                    load_rob_idx,
-                    load_sre_id,
-                ) = _best
-                s.pending_mem_violation = (
-                    tid,
-                    load_seq,
-                    load_pc,
-                    load_rob_idx,
-                    load_sre_id,
-                )
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[IEW_VIOLATION] buffered tid={tid} load_seq={load_seq} "
-                        f"load_pc=0x{load_pc:x}",
-                        flush=True,
+                if s.slot_squash_lsq[_best[0]] is None:
+                    s.violation_sink.pending_violation_queue.remove(_best)
+                    (
+                        tid,
+                        load_seq,
+                        load_pc,
+                        load_rob_idx,
+                        load_sre_id,
+                    ) = _best
+                    s.slot_squash_lsq[tid] = (
+                        load_seq,
+                        load_pc,
+                        load_rob_idx,
+                        load_sre_id,
+                        "violation",
                     )
+                    if os.environ.get("BGE_DEBUG"):
+                        print(
+                            f"[IEW_VIOLATION] buffered tid={tid} load_seq={load_seq} "
+                            f"load_pc=0x{load_pc:x}",
+                            flush=True,
+                        )
 
         s.up_violation = up_violation
 
         # ================================================================
-        # @update_once: squash → iew_to_commit (R29 + IEW Spec §2.5)
-        # Separated from up_control to avoid scheduling cycle:
-        # up_control calls ic_squash_lsq → LSQ → WriteBack → handler →
-        # pending_mispredict → up_control would cycle. This separate block
-        # has no ic_squash calls, so U(write_back.up_process) < U(up_mispredict)
-        # creates no cycle.
+        # @update_once: emit the per-source slots to Commit (ADR-0057 §4).
         #
-        # IEW Spec §2.5: also handles memory-ordering violations from
-        # up_violation's pending_mem_violation buffer. Priority per
-        # Spec §2.5: memory violation > branch mispredict. Only ONE squash
-        # direction per thread per cycle (avoids iew_to_commit multi-writer).
+        # The pre-ADR up_mispredict arbitration (violation priority arm,
+        # mispredict arm, resolve-only arm) is DELETED with the state it
+        # arbitrated: IEW is now a per-source register stage.  This block
+        # packs every occupied slot into one IEWToCommitReq and fires it;
+        # Commit consumes the message whole in its next tick (its callee
+        # rdy is `_pending_iew is None`, and Commit consumes every cycle),
+        # so the slots are valid-until-consumed by construction.  Commit
+        # runs the §5 oldest-wins selection and the §4 classification --
+        # IEW no longer decides which squash wins or which resolve is
+        # foreign.
+        #
+        # Reports are emitted whenever a slot is occupied — there is no
+        # IEW-side squash gate (the pre-ADR code likewise sent reports
+        # during in-flight squashes and let Commit arbitrate; ADR-0057
+        # moves that arbitration to Commit's §5 selection + §4
+        # classification, where stale reports become COUNTED drops
+        # instead of silent discards).
         # ================================================================
-        def _attach_pending_resolve(req):
-            """ADR-0048 P2.3: put this cycle's resolve on the request.
-
-            The resolve rides whatever `up_mispredict` already sends, so the
-            mispredicting branch's own train and its corrective reach Commit
-            in one message -- which is what keeps the SINGLE writer honest
-            (R2): the corrective no longer writes counters, so if the resolve
-            were dropped here, a mispredicting branch would never train.
-            """
-            for tid in range(s.cfg_max_threads):
-                rv = s.pending_resolve[tid]
-                if rv is None:
-                    continue
-                # Local import: matches this file's existing pattern of
-                # function-scope imports inside update blocks, and avoids
-                # threading a new name through the interface import list.
-                from .interfaces.backward_ctrl_ifc import BranchResolve
-
-                rob_idx, taken, target, mispred = rv
-                br = BranchResolve(
-                    bc_resolve_valid=True,
-                    bc_resolve_tid=tid,
-                    bc_resolve_rob_idx=rob_idx,
-                    bc_resolve_taken=taken,
-                    bc_resolve_target=target,
-                    bc_resolve_mispredict=mispred,
-                )
-                req.ic_resolve = br
-                s.pending_resolve[tid] = None
-                return True
-            return False
-
         @update_once
-        def up_mispredict():
-            # Priority 1: memory-ordering violation (Spec §2.5).            # Squash the violating load AND younger instructions, then
-            # re-fetch from load_pc. The load is re-fetched clean and
-            # re-executed: by now the older store's PA is known, so
-            # forward_query will forward the store's data to the load.
-            # (Reschedule_to_iq was removed per ADR 0020 — LSQ-owns-
-            # re-execution. Standard squash+refetch is used instead.)
-            # ic_mispredict_inst stays empty (not a branch mispredict).
-            if s.pending_mem_violation is not None:
-                (
-                    tid,
-                    load_seq,
-                    load_pc,
-                    load_rob_idx,
-                    load_sre_id,
-                ) = s.pending_mem_violation
-                import os as _os_mv
+        def up_emit():
+            if s.reset:
+                return
 
-                if _os_mv.environ.get("DF_TRACE_P175"):
-                    print(
-                        f"[IEW_MEMVIOL] load_seq={load_seq} "
-                        f"load_pc=0x{load_pc:x}",
-                        flush=True,
+            _any = False
+            for tid in range(s.cfg_max_threads):
+                if (
+                    s.slot_squash_branch[tid] is not None
+                    or s.slot_squash_lsq[tid] is not None
+                    or any(
+                        lane is not None for lane in s.slot_resolve[tid]
                     )
-                req = _make_iew_to_commit_req()
-                req.ic_squash[tid] = True
-                req.ic_squash_seqnum[tid] = load_seq
-                # 2026-09-25 anchor law: carry the violating load's ROB slot so
-                # Commit can resolve its BB row (see ic_squash_rob_idx).
-                req.ic_squash_rob_idx[tid] = load_rob_idx
-                # SRE-cancel (B): carry the violating load's SRE id so Commit's
-                # cancel test indexes the load's own epoch (no seqnum fall-back).
-                req.ic_squash_sre_id[tid] = load_sre_id
-                req.ic_next_pc[tid] = load_pc
-                req.ic_include_squash_inst[tid] = True
-                # ic_mispredict_inst stays [] (memory violation, not mispredict)
-                # ic_branch_taken stays False
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[IEW_SQUASH_MEM] tid={tid} load_seq={load_seq} "
-                        f"load_pc=0x{load_pc:x} (memory violation)",
-                        flush=True,
-                    )
-                _attach_pending_resolve(req)
-                s.iew_to_commit(req)
-                s.pending_mem_violation = None
-            # Priority 2: branch mispredict (R29).
-            # The mispredicted branch itself has already executed, so
-            # ic_include_squash_inst=False (keep branch, squash younger only).
-            elif s.pending_mispredict is not None:
-                (
-                    seqnum,
-                    tid,
-                    actual_target,
-                    branch_taken,
-                    rob_idx,
-                    sre_id,
-                ) = s.pending_mispredict
-                import os as _os_mp
-
-                if _os_mp.environ.get("BGE_DEBUG") or _os_mp.environ.get(
-                    "DF_TRACE_P175"
                 ):
-                    print(
-                        f"[IEW_MISPRED] sn={seqnum} target=0x{actual_target:x} "
-                        f"taken={branch_taken}",
-                        flush=True,
-                    )
-                req = _make_iew_to_commit_req()
-                req.ic_squash[tid] = True
-                req.ic_squash_seqnum[tid] = seqnum
-                req.ic_next_pc[tid] = actual_target
-                req.ic_branch_taken[tid] = branch_taken
-                req.ic_include_squash_inst[tid] = False
-                req.ic_mispredict_inst = [
-                    _make_iew_commit_mispredict_inst(
-                        seqnum,
-                        tid,
-                        0,
-                        0,
-                        rob_idx,
-                        sre_id,
-                    )
-                ]
-                _attach_pending_resolve(req)
-                s.iew_to_commit(req)
-                s.pending_mispredict = None
+                    _any = True
+                    break
+            if not _any:
+                return
 
-            # ADR-0048 P2.3: a CORRECTLY predicted branch never enters the
-            # squash chain above, so the resolve must be able to produce a
-            # message on its own -- otherwise training stays mispredict-only,
-            # which is exactly the defect ADR-0048 removes.  `ic_squash` stays
-            # all-False: a resolve is not a redirect.
-            else:
-                req = _make_iew_to_commit_req()
-                if _attach_pending_resolve(req):
-                    s.iew_to_commit(req)
+            req = _make_iew_to_commit_req()
+            for tid in range(s.cfg_max_threads):
+                # Lanes FIRST (ADR-0057 train-path completion, A1): the
+                # branch-squash slot's ride-along companion is joined
+                # from the lane built here, so the lanes must be packed
+                # before the squash slot is constructed.  The companion
+                # is a COPY (the same BranchResolve object rides both
+                # the lane and the squash payload); the lane copy is
+                # still sent — Commit suppresses it when the slot wins.
+                _lane_resolves = {}
+                for _lane in range(P.IssueWidth_Branch):
+                    _rv = s.slot_resolve[tid][_lane]
+                    if _rv is not None:
+                        _r_rob_idx, _r_taken, _r_target, _r_mispred = _rv
+                        _built = BranchResolve(
+                            bc_resolve_valid=True,
+                            bc_resolve_tid=tid,
+                            bc_resolve_rob_idx=_r_rob_idx,
+                            bc_resolve_taken=_r_taken,
+                            bc_resolve_target=_r_target,
+                            bc_resolve_mispredict=_r_mispred,
+                        )
+                        req.ic_resolve[tid][_lane] = _built
+                        _lane_resolves[_r_rob_idx] = _built
+                        s.slot_resolve[tid][_lane] = None
+                _bs = s.slot_squash_branch[tid]
+                if _bs is not None:
+                    (
+                        _seq,
+                        _target,
+                        _taken,
+                        _rob_idx,
+                        _sre_id,
+                    ) = _bs
+                    import os as _os_mv
 
-        s.up_mispredict = up_mispredict
+                    if _os_mv.environ.get("DF_TRACE_P175"):
+                        print(
+                            f"[IEW_MISPRED] seq={_seq} target=0x{_target:x}",
+                            flush=True,
+                        )
+                    # A1 join: the companion is the resolve lane with
+                    # the same rob_idx whose mispredict flag is set —
+                    # the squashing branch's own training.  No matching
+                    # lane → no companion (a faulting mispredict emits
+                    # a corrective with no resolve; never synthesize).
+                    _companion = _lane_resolves.get(_rob_idx)
+                    if (
+                        _companion is not None
+                        and not _companion.bc_resolve_mispredict
+                    ):
+                        _companion = None
+                    req.ic_squash_branch[tid] = (
+                        _make_iew_commit_branch_squash(
+                            seqnum=_seq,
+                            tid=tid,
+                            next_pc=_target,
+                            branch_taken=_taken,
+                            rob_idx=_rob_idx,
+                            sre_id=_sre_id,
+                            companion=_companion,
+                        )
+                    )
+                    s.slot_squash_branch[tid] = None
+                _ls = s.slot_squash_lsq[tid]
+                if _ls is not None:
+                    (
+                        _load_seq,
+                        _load_pc,
+                        _load_rob_idx,
+                        _load_sre_id,
+                        _kind,
+                    ) = _ls
+                    import os as _os_mv2
+
+                    if _os_mv2.environ.get("DF_TRACE_P175"):
+                        print(
+                            f"[IEW_MEMVIOL] load_seq={_load_seq} "
+                            f"load_pc=0x{_load_pc:x}",
+                            flush=True,
+                        )
+                    req.ic_squash_lsq[tid] = _make_iew_commit_lsq_squash(
+                        seqnum=_load_seq,
+                        tid=tid,
+                        next_pc=_load_pc,
+                        rob_idx=_load_rob_idx,
+                        sre_id=_load_sre_id,
+                        kind=_kind,
+                    )
+                    s.slot_squash_lsq[tid] = None
+            s.iew_to_commit(req)
+
+        s.up_emit = up_emit
         s.add_constraints(
-            U(s.write_back.up_process) < U(up_mispredict),
-            # IEW Spec §2.5: up_violation must buffer before up_mispredict
-            # consumes pending_mem_violation.
-            U(up_violation) < U(up_mispredict),
+            U(s.write_back.up_process) < U(up_emit),
+            # IEW Spec §2.5: up_violation must buffer before up_emit
+            # consumes the LSQ-squash slot.
+            U(up_violation) < U(up_emit),
             # The sink's `pending` is written inside a CalleeIfcCL method
             # (invisible to PyMTL3 dataflow), so the scheduler cannot infer
             # detector-before-up_violation. This manual constraint keeps the
@@ -1316,8 +1374,12 @@ class IEWCL(Component):
                 # R17: the P2 latches reset to their construct inits.
                 s.pending_ic_squash_tail_pos = [-1] * s.cfg_max_threads
                 s.pending_rob_squash_hold = [False] * s.cfg_max_threads
-                s.pending_mispredict = None
-                s.pending_mem_violation = None  # IEW Spec §2.5
+                # ADR-0057 §4: reset the per-source slot registers.
+                for _tid in range(s.cfg_max_threads):
+                    s.slot_squash_branch[_tid] = None
+                    s.slot_squash_lsq[_tid] = None
+                    for _lane in range(P.IssueWidth_Branch):
+                        s.slot_resolve[_tid][_lane] = None
                 s.pending_iq_bc = None  # W4 backward bus
                 s.pending_lsq_bc = None
                 s.pending_dispatch_bc = None

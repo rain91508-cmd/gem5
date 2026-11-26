@@ -1107,7 +1107,7 @@ class TestStoreCompleteBatchPop:
 
     Replaces the prior retire_store CalleeIfcCL single-step advance.
     Triggered by pending_store_complete (set by store_complete_handler
-    when D-Cache acknowledges a store). Pops up to WritebackWidth per cycle.
+    when D-Cache acknowledges a store). Pops up to SQCompletePopWidth per cycle.
     """
 
     def test_store_complete_batch_pop_in_up_clear_exists(self):
@@ -1141,9 +1141,9 @@ class TestStoreCompleteBatchPop:
     def test_batch_pop_multiple_consecutive_completed(self):
         """3 consecutive completed entries → all popped in one batch.
 
-        Uses cfg_writeback_width=4 so all 3 fit within the batch limit.
+        Uses cfg_sq_complete_pop_width=4 so all 3 fit within the batch limit.
         """
-        dut = make_sq_store(cfg_writeback_width=4)
+        dut = make_sq_store(cfg_sq_complete_pop_width=4)
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
@@ -1172,7 +1172,7 @@ class TestStoreCompleteBatchPop:
 
         Insert 3 stores, mark only first 2 completed → only 2 popped.
         """
-        dut = make_sq_store(cfg_writeback_width=4)
+        dut = make_sq_store(cfg_sq_complete_pop_width=4)
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
@@ -1198,11 +1198,11 @@ class TestStoreCompleteBatchPop:
         assert dut.state_sq[2]["completed"] is False
 
     def test_batch_pop_respects_writeback_width(self):
-        """Batch-pop respects WritebackWidth limit.
+        """Batch-pop respects SQCompletePopWidth limit.
 
-        Insert 5 completed stores, WritebackWidth=2 → only 2 popped.
+        Insert 5 completed stores, SQCompletePopWidth=2 → only 2 popped.
         """
-        dut = make_sq_store()  # default WritebackWidth=2
+        dut = make_sq_store()  # default SQCompletePopWidth=2
         for i in range(5):
             dut.insert(i, seqnum=i + 1, size=4, sq_head=i)
             dut.sim_tick()
@@ -1213,7 +1213,7 @@ class TestStoreCompleteBatchPop:
             dut.state_sq[i]["completed"] = True
         dut.pending_store_complete = True
         dut.pending_store_complete_tid = 0
-        dut.sim_tick()  # @update_ff: batch-pop only 2 (WritebackWidth)
+        dut.sim_tick()  # @update_ff: batch-pop only 2 (SQCompletePopWidth)
         assert dut.state_store_head[0] == 2
         assert dut.state_store_count[0] == 3
         assert dut.state_sq[0]["valid"] is False

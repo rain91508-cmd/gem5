@@ -226,6 +226,10 @@ class FrontendV2(Component):
             from o3.interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
 
             bac_bus = BACBackwardCtrlBus()
+            # ADR-0057 §6: the machine-wide training presentation rides
+            # verbatim — one shared array of IssueWidth_Branch slots,
+            # forwarded once (not per thread).
+            bac_bus.train_presentation = list(bc.train_presentation)
             for tid in range(s._cfg_max_threads):
                 bac_bus.bc_commit_squash[tid] = bc.commit_info[tid].squash
                 bac_bus.commit_info[tid] = bc.commit_info[tid]
@@ -236,6 +240,11 @@ class FrontendV2(Component):
                 bac_bus.bc_serialize_after_squash[tid] = (
                     bc.bc_serialize_after_squash[tid]
                 )
+                # Ride-along (A3): the companion rides the same beat as
+                # `bc_commit_squash` — forwarded verbatim per thread.
+                bac_bus.bc_train_companion[tid] = bc.bc_train_companion[
+                    tid
+                ]
                 # bc_committed_pc: BackwardCtrlBus carries no such field;
                 # commit_info.pc serves the same role (v1 verbatim).
                 bac_bus.bc_committed_pc[tid] = bc.commit_info[tid].pc

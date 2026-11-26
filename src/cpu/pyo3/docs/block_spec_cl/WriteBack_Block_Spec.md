@@ -117,17 +117,17 @@ Phase C PhysRegFile write (per ADR 0001, `rf_write` is in Phase C, not Phase B).
 | `rf_write_phys_reg[class][WritePorts[class]]` | Σ_c (WritePorts[class] × PhysRegIdWidth) | Destination physical register per (class, port) pair |
 | `rf_write_data[class][WritePorts[class]]` | Σ_c (WritePorts[class] × RegDataWidth) | Result data per (class, port) pair (from `fu_complete_result_data[]`, from `lsq_execute_resp_result`, or — on the vector path — from `create_vec_load.data`, which is `VLEN` bits and routes to `class = VecReg`, §1.2; ADR 0043 §20 G-8) **LSQv2 (§20 G-02(a)): the vector path does NOT ride `create_vec_load.data` (signal-only, don't-care); vector register writes ride the MB's `vrf_partial_write` port. Scalar split loads (LSQv2, (B-high) (a), RULED 2026-11-19): a split load's `create_load` is signal-only (scalar analog of §20 G-02(a)) — `lsq_execute_resp_result` is don't-care for a split load and WriteBack performs NO Int `rf_write` from it; the data is already in the RF via the LoadUnit's per-half partial writes (LoadUnit §1.2). A non-split scalar load's writeback rides `create_load` as today. LSQv1: as written.** |
 
-> **Per-class WritePorts (ADR 0010, decision B):** `WritePorts[class] = min(WritebackWidth, Σ IssueWidth_c for clusters writing to class)`. The `min(WritebackWidth, ...)` cap ensures no class exceeds the overall writeback bandwidth. Cluster → class mapping (from ADR 0010):
+> **Per-class WritePorts (ADR 0010, decision B, as amended by ADR 0057, landed 2026-11-26):** `WritePorts[class] := WritebackWidth_<class>`. The former `min(WritebackWidth, ...)` cap is deleted — there is no global writeback width sizing processing; each class is sized by its own per-class writeback width (§3.2), stated as a formula over existing parameters:
 >
-> | Class | Writing Clusters | WritePorts |
-> |-------|-----------------|------------|
-> | IntReg | Int, Branch, Mem | min(WBWidth, IssueWidth_Int + IssueWidth_Branch + IssueWidth_Mem) |
-> | FloatReg | Float, Mem | min(WBWidth, IssueWidth_Float + IssueWidth_Mem) |
-> | VecReg | Vector, Mem | min(WBWidth, IssueWidth_Vector + IssueWidth_Mem) |
-> | CCReg | Int, Float | min(WBWidth, IssueWidth_Int + IssueWidth_Float) (0 for RISC-V) |
-> | VecElem | Vector | min(WBWidth, IssueWidth_Vector) |
-> | VecPred | Vector | min(WBWidth, IssueWidth_Vector) |
-> | Mat | Vector | min(WBWidth, IssueWidth_Vector) |
+> | Class | WritePorts |
+> |-------|------------|
+> | IntReg | `WritebackWidth_Int = NumFUs_Int + DcacheReadPorts + 1` (= 10; the +1 is Int only) |
+> | FloatReg | `WritebackWidth_Float = NumFUs_Float + DcacheReadPorts` (= 7) |
+> | VecReg | `WritebackWidth_Vec = NumFUs_Vector + VLoadPorts` (= 4) |
+> | FFlags | `WritebackWidth_FFlags = NumFUs_Float` (= 4) |
+> | VecElem / VecPred / Mat | `IssueWidth_Vector` (= 1) |
+> | Control | 2 per thread |
+> | CCReg | 0 for RISC-V |
 >
 > Classes with `NumPhysRegs = 0` (e.g., CCReg for RISC-V) get `WritePorts = 0` — no ports instantiated.
 >
@@ -391,7 +391,16 @@ process_fu_complete():
 
 ### 3.2 Phase C Canonical Ordering (Combinational, @update_once)
 
-For each instruction at the head of the pending WB queue (up to `WritebackWidth` per cycle), WriteBack processes the entry per the writeback filter (§3.3). Per the H3 fix, the queue pointer **always advances** — only `wakeDependents`/`setReg`/`rf_write` are gated by the filter; the entry is forwarded to the ROB in all cases except `isSquashed`. For instructions passing the full filter, WriteBack performs the canonical Phase C ordering per ADR 0001: `wakeDependents → setReg → rf_write → wb_rob_update`.
+> **Per-class widths and processing shape (ADR 0057, landed 2026-11-26 — normative; supersedes every global-`WritebackWidth` sizing of Phase C processing in §§1.5–1.8, §2.2, §2.4, §4.1 and §6 where a restatement is not made in place):** the global `WritebackWidth` is **deleted as a processing cap**; the completion buffer stays **8 slots**. Processing is budgeted per register class by `WritebackWidth_Int = NumFUs_Int + DcacheReadPorts + 1` (= 10; the +1 is Int only), `WritebackWidth_Float = NumFUs_Float + DcacheReadPorts` (= 7), `WritebackWidth_Vec = NumFUs_Vector + VLoadPorts` (= 4), `WritebackWidth_FFlags = NumFUs_Float` (= 4), the small classes (VecElem/VecPred/Mat) at `IssueWidth_Vector` (= 1), and Control at 2 per thread; PRF write ports per class are the class width (§1.5).
+>
+> **One pass, three phases.** WriteBack processes the completion buffer in ONE pass of three phases:
+> - **Phase 0 — squash pre-scan (budget-free):** finds the oldest mispredict per thread and marks every younger resident bundle squashed. The scan half reads resident branch bundles only.
+> - **Phase 1 — branch drain:** a dedicated per-thread branch drain, oldest-first, of width `IssueWidth_Branch` (= 2), emitting resolve + corrective in one beat. There is **no atomic drain processing** — a mispredicting branch's report may precede the processing of its own link write.
+> - **Phase 2 — per-class budgeted scan:** a bundle whose classes are not all within budget defers whole; squashed bundles process free; unreported branches are held out of Phase 2.
+>
+> **RF-scan optimization (Phase 2):** each bundle's EFFECTIVE class mask is computed once at insertion into the completion buffer (fault → empty mask; dest-valid folded in; `squashed` is never cached in the mask — it is read live). Phase 2 walks ONE slot-ordered candidate list of occupied slots, with per-class candidate counts maintained at insertion/removal for early exit — it does not walk the full slot array, and there are no per-class traversal lists (proven non-equivalent: deferral is whole-bundle).
+
+For each instruction at the head of the pending WB queue (up to the per-class budgets above per cycle), WriteBack processes the entry per the writeback filter (§3.3). Per the H3 fix, the queue pointer **always advances** — only `wakeDependents`/`setReg`/`rf_write` are gated by the filter; the entry is forwarded to the ROB in all cases except `isSquashed`. For instructions passing the full filter, WriteBack performs the canonical Phase C ordering per ADR 0001: `wakeDependents → setReg → rf_write → wb_rob_update`.
 
 ```
 writebackInsts():
@@ -958,11 +967,11 @@ IEW Control ──ic_squash + ic_squash_seqnum──→ WriteBack
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `WritebackWidth` | — (= `wbWidth`, ≤ `MaxWidth`) | Max instructions written back per cycle (Phase C throughput) |
-| `MaxWidth` | compile-time | Max pipeline width; `WritebackWidth` must be ≤ `MaxWidth` |
+| `WritebackWidth_Int` / `WritebackWidth_Float` / `WritebackWidth_Vec` / `WritebackWidth_FFlags` | `NumFUs_Int + DcacheReadPorts + 1` (= 10) / `NumFUs_Float + DcacheReadPorts` (= 7) / `NumFUs_Vector + VLoadPorts` (= 4) / `NumFUs_Float` (= 4) | Per-class Phase C processing budgets (ADR 0057, §3.2). The small classes (VecElem/VecPred/Mat) use `IssueWidth_Vector` (= 1); Control is 2 per thread. The global `WritebackWidth` is deleted as a processing cap |
+| `MaxWidth` | compile-time | Max pipeline width |
 | `MaxDestRegs` | compile-time | Max destination registers per instruction (drives arrayed result interface, ADR 0006 D6) |
 | `MaxSrcRegs` | compile-time | Max source registers per instruction (not directly used by WriteBack, referenced for width consistency) |
-| `PendingWBQueueDepth` | `WritebackWidth × 2` (recommended) | Bounded pending writeback queue depth; ≥ `MaxWidth + MaxAsyncWritebacksPerCycle` |
+| `PendingWBQueueDepth` | 8 (completion buffer slots) | Bounded pending writeback queue (completion buffer) depth; the buffer stays 8 slots under the per-class budgets (§3.2) |
 | `MaxAsyncWritebacksPerCycle` | 1 (or = D-cache response ports) | Max async load writebacks (`lsq_execute_resp` with `is_async=1`) per cycle — the vector `create_vec_load` joins this budget as an async arrival, bounded ≤ `VLoadPorts`/cycle (§1.2) |
 | `WritebackArbitrationPolicy` | `oldest_first` | WB arbitration: `oldest_first` (mandatory default, age-based via pending WB queue FIFO order) or `fifo` (gem5-compat, not recommended) |
 | `IssueWidth` | — | Max instructions issued per cycle (sizes in-flight table upper bound) |
@@ -980,7 +989,7 @@ IEW Control ──ic_squash + ic_squash_seqnum──→ WriteBack
 | `BranchInfoWidth` | — | Branch resolution bundle width `{actualTarget, branchType, predictedTarget}` (drives `fu_complete_branch_info`, §1.1; `wb_mispredict_inst`, §1.9) |
 | `FaultTypeWidth` | — | Operand-dependent fault type enum width (ADR 0002 — drives `fu_complete_fault_type`, §1.1; `wb_fault_type`, §1.9; `fault_type` in-flight entry field, §2.1) |
 | `CSRNumWidth` | 12 (RISC-V) | CSR number width (ADR 0002 — drives `wb_csr_write_num`, §1.10; sourced from `inst.csr_num` decode-scope field) |
-| `WritePorts[class]` | `min(WritebackWidth, Σ IssueWidth_c)` per ADR 0010 | Per-class PhysRegFile write port count (drives `rf_write` interface dimensioning, §1.5) |
+| `WritePorts[class]` | `WritebackWidth_<class>` per ADR 0010 as amended by ADR 0057 | Per-class PhysRegFile write port count — the class's own writeback width, with no global cap (drives `rf_write` interface dimensioning, §1.5) |
 | `VLEN` | — (ISA/config vector register width, LSQv2 Block §2) | Vector register width in **bits** — sizes `create_vec_load.data` (§1.2) and therefore `rf_write_data[VecReg]` (§1.5) **LSQv2 (§20 G-02(a)): `create_vec_load.data` keeps its `VLEN` width (shape preserved, data don't-care); the vector `rf_write_data` is fed by the MB's `vrf_partial_write` port, not by `create_vec_load.data`. LSQv1: as written.** |
 | `VLoadPorts` | 1 (LSQv2 Block §2.3) | **Referenced: the vector sink's per-cycle bound.** ≤ `VLoadPorts` `create_vec_load` fire per cycle (MergeBuffer §3.2 #6's fire-port arbitration), each consuming one pending-WB slot and one `WritePorts[VecReg]` slot at N+1 — see §6.1 |
 | `issueToExecuteDelay` | 1 | Pipeline register delay Issue→Execute (referenced for Phase B→C timing) |
@@ -990,14 +999,13 @@ IEW Control ──ic_squash + ic_squash_seqnum──→ WriteBack
 ### 6.1 Validation Constraints
 
 ```
-assert(WritebackWidth <= MaxWidth)
 assert(PendingWBQueueDepth >= MaxWidth + MaxAsyncWritebacksPerCycle)
 assert(InFlightTableDepth <= IssueWidth * maxLatency)
 # Vector load completion sink (ADR 0043 §20 G-8): <= VLoadPorts create_vec_load/cycle
-assert(VLoadPorts <= WritebackWidth)        # one Phase C slot per fired vector load uop (Q40)
+assert(VLoadPorts <= WritebackWidth_Vec)    # one Phase C slot per fired vector load uop (Q40)
 assert(VLoadPorts <= WritePorts[VecReg])    # one dest_vec_reg write per fired uop (B-5)
-# Per-class WritePorts (ADR 0010)
-assert(forall class: WritePorts[class] == min(WritebackWidth, sum(IssueWidth_c for c in clusters_writing_to_class)))
+# Per-class WritePorts (ADR 0010, as amended by ADR 0057 — no global cap)
+assert(forall class: WritePorts[class] == WritebackWidth_<class>)
 assert(forall class with NumPhysRegs[class] == 0: WritePorts[class] == 0)
 # M7 fix: pinned_writes_remaining initialized to dest_count
 assert(forall entry at allocate: entry.pinned_writes_remaining == entry.dest_count)

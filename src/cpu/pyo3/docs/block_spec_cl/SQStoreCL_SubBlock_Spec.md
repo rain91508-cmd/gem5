@@ -521,7 +521,7 @@ def up_once_writeback_stores():
 
 ### 3.11 `up_ff_store_complete` — Batch-Pop Completed SQ Head (ADR 0021 C7)
 
-> **ADR 0021 callout (C7 — store retirement via batch-pop, 2026-07-06):** NEW `@update_ff` block. The prior `retire_store` CalleeIfcCL (which advanced `state_store_head` by 1 per call) is **ELIMINATED** — replaced by this autonomous batch-pop. The `completed` flag (already in the SQ entry schema from ADR 0020) is now load-bearing: this block scans consecutive SQ head entries where `completed=1` and pops up to `WritebackWidth` per cycle. This enforces the TSO stores-in-flight cap (via `storesInFlight` in §3.10) while allowing batch retirement of completed entries — decoupling retirement throughput from the issue serialization. Acks pop the SQ head in per-thread issue order (consecutive `completed=1` only). See LSQ_Block_Spec.md §3.5 (`up_ff_store_complete`).
+> **ADR 0021 callout (C7 — store retirement via batch-pop, 2026-07-06):** NEW `@update_ff` block. The prior `retire_store` CalleeIfcCL (which advanced `state_store_head` by 1 per call) is **ELIMINATED** — replaced by this autonomous batch-pop. The `completed` flag (already in the SQ entry schema from ADR 0020) is now load-bearing: this block scans consecutive SQ head entries where `completed=1` and pops up to `SQCompletePopWidth` per cycle. This enforces the TSO stores-in-flight cap (via `storesInFlight` in §3.10) while allowing batch retirement of completed entries — decoupling retirement throughput from the issue serialization. Acks pop the SQ head in per-thread issue order (consecutive `completed=1` only). See LSQ_Block_Spec.md §3.5 (`up_ff_store_complete`).
 
 **Trigger:** D-Cache `store_complete` response arrives (buffered into `pending_store_complete` by the `dcache_resp` CalleeIfcCL — see LSQ_Block_Spec.md §3.3 Layer 1).
 
@@ -539,7 +539,7 @@ store_complete handler (this section):
    - for aligned: completed=1, clear has_stale_translation=0
    ↓
 up_ff_store_complete (this block): batch-pop consecutive completed=1 entries from SQ head
-   - advance state_store_head by N (N <= WritebackWidth)
+   - advance state_store_head by N (N <= SQCompletePopWidth)
    - decrement state_store_count by N
    - clear state_sq[head].valid for each popped entry
 ```
@@ -577,12 +577,12 @@ def store_complete(tid, sq_idx, is_frag1=False):
 def up_ff_store_complete():
     if not s.pending_store_complete: return
     tid = s.pending_store_complete_tid
-    # Batch-pop consecutive completed SQ head entries (WritebackWidth/cycle).
+    # Batch-pop consecutive completed SQ head entries (SQCompletePopWidth/cycle).
     # This replaces the prior retire_store CalleeIfcCL single-step advance
     # (ADR 0021 C7 — retire_store is ELIMINATED).
     popped = 0
     while (s.state_store_count[tid] > 0
-           and popped < WritebackWidth
+           and popped < SQCompletePopWidth
            and s.state_sq[s.state_store_head[tid]]["completed"]):
         head_idx = s.state_store_head[tid]
         s.state_sq[head_idx]["valid"]     = False
@@ -596,7 +596,7 @@ def up_ff_store_complete():
     s.pending_store_complete = False
 ```
 
-> **`retire_store` CalleeIfcCL is ELIMINATED (ADR 0021 C7):** the prior `retire_store(tid)` CalleeIfcCL advanced `state_store_head` by 1 per call (used by Commit to retire stores one at a time, primarily to enable the release/SC SQ-head check). This is replaced by `up_ff_store_complete`'s batch-pop, which advances `state_store_head` by N (up to `WritebackWidth`) per cycle based on the `completed=1` flag. The release/SC SQ-head check (`(se.is_sc or se.is_release) and state_storeWBIt != state_sq_head[tid]` in §3.10) now keys off the autonomous batch-pop instead of a Commit-driven single-step advance. This decouples store retirement from the Commit stage and matches gem5's `completeStore` batch-pop semantics ([lsq_unit.cc:910](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L910)). The `retire_store` CalleeIfcCL method and its `pending_retire_store` buffer (still present in the current implementation at `src/cpu/pyo3/pymtl3/o3/sq_store_cl.py`) are to be removed.
+> **`retire_store` CalleeIfcCL is ELIMINATED (ADR 0021 C7):** the prior `retire_store(tid)` CalleeIfcCL advanced `state_store_head` by 1 per call (used by Commit to retire stores one at a time, primarily to enable the release/SC SQ-head check). This is replaced by `up_ff_store_complete`'s batch-pop, which advances `state_store_head` by N (up to `SQCompletePopWidth`) per cycle based on the `completed=1` flag. The release/SC SQ-head check (`(se.is_sc or se.is_release) and state_storeWBIt != state_sq_head[tid]` in §3.10) now keys off the autonomous batch-pop instead of a Commit-driven single-step advance. This decouples store retirement from the Commit stage and matches gem5's `completeStore` batch-pop semantics ([lsq_unit.cc:910](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L910)). The `retire_store` CalleeIfcCL method and its `pending_retire_store` buffer (still present in the current implementation at `src/cpu/pyo3/pymtl3/o3/sq_store_cl.py`) are to be removed.
 
 > **`has_stale_translation` clear (ADR 0021 C3):** the `store_complete_handler` above also clears `has_stale_translation=False` when the entry reaches `completed=1`. This is the canonical clear site — full re-execution (DTLB → D-Cache → clear) is complete at this point. The `up_once_tlbi_stale_scan` block (§3.9) had set the flag and re-issued `translate_req`; the flag now clears only after the D-Cache responds to the re-translated store. See ADR 0021 C3 decision 2.
 
@@ -640,7 +640,7 @@ def up_ff_store_complete():
 | `store_writeback` (split, ADR 0021 C10) | 1 cycle to issue TWO `dcache_store_pa_req` + variable wait for BOTH `store_complete` responses |
 | `commit_stores` | 1 cycle per batch (sets `canWB` — non-SC only; SC eligibility via `sc_released` at the ROB head) |
 | `up_once_tlbi_stale_scan` (ADR 0021 C3) | 1 cycle per re-translation request issued (eager scan every cycle) |
-| `up_ff_store_complete` (ADR 0021 C7) | 1 cycle per batch (pops up to `WritebackWidth` consecutive `completed=1` entries) |
+| `up_ff_store_complete` (ADR 0021 C7) | 1 cycle per batch (pops up to `SQCompletePopWidth` consecutive `completed=1` entries) |
 | `has_stale(tid)` (ADR 0021 C3) | Combinational (same cycle) |
 | `tlbi_sync_comp` aggregation | Combinational parent poll of `lq_core.has_stale` AND `sq_store.has_stale` (1 cycle) |
 | `dependents_broadcast` (ADR 0024 D3) | Combinational (same cycle as SQ FSM → `executed`); LQ `dependents_update` AND-match is combinational |
@@ -650,7 +650,7 @@ def up_ff_store_complete():
 
 > **ADR 0021 timing notes:**
 > - **C3 (TLBI):** the sync barrier latency = max time for any stale entry to complete full re-execution (DTLB walk + D-Cache response). The eager scan ensures the re-translation is issued the cycle after `tlbi_inv` is consumed, not deferred until next access.
-> - **C7 (batch retirement):** decouples retirement throughput from TSO single-store-in-flight serialization. Up to `WritebackWidth` (default 2–4) entries can be popped per cycle once they reach `completed=1`, even though only one store was in flight to the D-Cache at a time.
+> - **C7 (batch retirement):** decouples retirement throughput from TSO single-store-in-flight serialization. Up to `SQCompletePopWidth` (default 2 — ADR-0057 rename: the value is SQStore's own, no longer borrowed from a global writeback width) entries can be popped per cycle once they reach `completed=1`, even though only one store was in flight to the D-Cache at a time.
 > - **C10 (split stores):** the per-fragment `violation_check` calls happen sequentially within the same `@update_once` cycle (combinational), so split-store execute is 1 cycle in the CL model. RTL may take 2 cycles (one per fragment) as an optimization hint (ADR 0021 C10 decision 3 "Multi-cycle scan").
 
 ---

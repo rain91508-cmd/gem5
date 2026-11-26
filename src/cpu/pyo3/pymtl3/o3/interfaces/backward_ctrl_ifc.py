@@ -41,13 +41,13 @@ class CommitInfo:
     # store sets nothing here (D10 Ruling 2 — the store-gated driver is
     # over-specification and must not return).
     icacheFlush: bool = False
-    # ADR-0048 §1.7: the branch RESOLVE event — one per resolved branch, correct
-    # included, and the ONLY predictor-training trigger in v2.  Born in Commit
-    # (which joins the ROB by direct rob_idx index), consumed by BAC's resolve
-    # leg.  None = no branch resolved this cycle, or the resolve was suppressed
-    # because this cycle publishes a squash/trap (ADR-0048 R5: Commit is the
-    # only legitimate drop site).
-    resolve: Optional["BranchResolve"] = None
+    # ADR-0057 §6 (Decision 13 as amended): the branch trainings are NOT
+    # carried here.  Commit presents them on the bus-level
+    # `train_presentation` — ONE machine-wide array of IssueWidth_Branch
+    # shared slots (the BranchFUs are shared, so the presentation width
+    # is machine-wide, not per-thread), each slot carrying its owner
+    # tid.  A per-thread resolve field on this record would re-create
+    # the per-thread form the amendment struck.
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -64,15 +64,11 @@ class CommitInfo:
             "clearInterrupt": bool(self.clearInterrupt),
             "trapPending": bool(self.trapPending),
             "icacheFlush": bool(self.icacheFlush),
-            "resolve": (
-                self.resolve.to_dict() if self.resolve is not None else None
-            ),
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "CommitInfo":
         mi = d.get("mispredictInst")
-        rv = d.get("resolve")
         return cls(
             squash=d.get("squash", False),
             pc=d.get("pc", 0),
@@ -85,9 +81,6 @@ class CommitInfo:
             clearInterrupt=d.get("clearInterrupt", False),
             trapPending=d.get("trapPending", False),
             icacheFlush=d.get("icacheFlush", False),
-            resolve=(
-                BranchResolve.from_dict(rv) if rv is not None else None
-            ),
         )
 
 
@@ -164,6 +157,16 @@ class BranchResolve:
     # Selects the corrective that FOLLOWS (squash + re-application).  Training
     # does not read it: ADR-0048 §3's predicate is residency, not correctness.
     bc_resolve_mispredict: bool = False
+    # ADR-0057 train-path completion (point 1): the ABSOLUTE ALLOCATION
+    # POSITION of the branch's ROB slot, snapshotted by Commit at
+    # `_assemble_resolve` (the `_p7_boundary_pos` value: monotone,
+    # unbounded, immune to slot recycling — the raw rob_idx wraps and
+    # cannot order co-resident entries).  BAC's train buffer evicts the
+    # OLDEST BY THIS POSITION among evictable residents; arrival order
+    # is not age order (completion skew, squash-winner-first assembly).
+    # Plain unbounded int — never masked.  Default 0 for records built
+    # before assembly (IEW lanes carry 0 until Commit stamps them).
+    bc_resolve_alloc_pos: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -180,6 +183,7 @@ class BranchResolve:
             "bc_resolve_is_call": bool(self.bc_resolve_is_call),
             "bc_resolve_is_uncond": bool(self.bc_resolve_is_uncond),
             "bc_resolve_mispredict": bool(self.bc_resolve_mispredict),
+            "bc_resolve_alloc_pos": int(self.bc_resolve_alloc_pos),
         }
 
     @classmethod
@@ -198,6 +202,48 @@ class BranchResolve:
             bc_resolve_is_call=d.get("bc_resolve_is_call", False),
             bc_resolve_is_uncond=d.get("bc_resolve_is_uncond", False),
             bc_resolve_mispredict=d.get("bc_resolve_mispredict", False),
+            bc_resolve_alloc_pos=d.get("bc_resolve_alloc_pos", 0),
+        )
+
+
+@dataclass
+class TrainPresentationSlot:
+    """ADR-0057 §6 (Decision 13 as amended): ONE slot of the single
+    machine-wide Commit→BAC training presentation.
+
+    The presentation is an array of exactly ``IssueWidth_Branch`` of
+    these, published once per cycle on the bus — NOT per thread: the
+    BranchFUs are shared, so the presentation width is machine-wide.
+    Commit's round-robin arbiter fills the slots from the per-thread
+    backlogs; each occupied slot names its owner in `tid` (the
+    BranchResolve itself also carries `bc_resolve_tid`; the slot field
+    is the presentation's own routing key, read by BAC before it looks
+    inside the event).  `valid=False` = the slot is unoccupied this
+    cycle.
+    """
+
+    valid: bool = False
+    tid: int = 0
+    resolve: Optional["BranchResolve"] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "valid": bool(self.valid),
+            "tid": self.tid,
+            "resolve": (
+                self.resolve.to_dict() if self.resolve is not None else None
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "TrainPresentationSlot":
+        rv = d.get("resolve")
+        return cls(
+            valid=d.get("valid", False),
+            tid=d.get("tid", 0),
+            resolve=(
+                BranchResolve.from_dict(rv) if rv is not None else None
+            ),
         )
 
 
@@ -261,6 +307,30 @@ class BackwardCtrlBus:
     # --- Restructured per-thread structs (Spec Change 6) ---
     commit_info: List[CommitInfo] = field(
         default_factory=lambda: [CommitInfo() for _ in range(P.MaxThreads)]
+    )
+
+    # --- ADR-0057 §6: the machine-wide training presentation ---
+    # ONE array of exactly IssueWidth_Branch shared slots, presented
+    # once per cycle (Decision 13 as amended: the width is machine-wide
+    # because the BranchFUs are shared).  NOT indexed by tid and NOT
+    # replicated per thread; each slot carries its owner tid.
+    train_presentation: List[TrainPresentationSlot] = field(
+        default_factory=lambda: [
+            TrainPresentationSlot() for _ in range(P.IssueWidth_Branch)
+        ]
+    )
+
+    # --- ADR-0057 train-path completion (ride-along) ---
+    # The winning squash's mispredict training, riding the squash beat
+    # itself (per thread; None = this cycle's beat carries none).
+    # Valid exactly on cycles where commit_info[tid].squash is set by
+    # the beat the companion was extracted from: the corrective arm
+    # (Commit's accepted enactment) or the fence-bulk arm (a companion
+    # absorbed by SquashAfterPending rides the fence's emitted beat).
+    # BAC receives it on its squash side — it NEVER enters the ordinary
+    # presentation stream above or BAC's train buffer.
+    bc_train_companion: List[Optional["BranchResolve"]] = field(
+        default_factory=lambda: [None] * P.MaxThreads
     )
 
     # --- Kept fields (used by other stages) ---
@@ -423,6 +493,13 @@ class BackwardCtrlBus:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "commit_info": [ci.to_dict() for ci in self.commit_info],
+            "train_presentation": [
+                slot.to_dict() for slot in self.train_presentation
+            ],
+            "bc_train_companion": [
+                comp.to_dict() if comp is not None else None
+                for comp in self.bc_train_companion
+            ],
             "bc_bb_idx": [_u8(v) for v in self.bc_bb_idx],
             "bc_commit_bb_idx": [
                 _u8(v) if v is not None else None
@@ -487,6 +564,22 @@ class BackwardCtrlBus:
                 for x in d.get(
                     "commit_info",
                     [CommitInfo().to_dict() for _ in range(P.MaxThreads)],
+                )
+            ],
+            train_presentation=[
+                TrainPresentationSlot.from_dict(x)
+                for x in d.get(
+                    "train_presentation",
+                    [
+                        TrainPresentationSlot().to_dict()
+                        for _ in range(P.IssueWidth_Branch)
+                    ],
+                )
+            ],
+            bc_train_companion=[
+                BranchResolve.from_dict(x) if x is not None else None
+                for x in d.get(
+                    "bc_train_companion", [None] * P.MaxThreads
                 )
             ],
             bc_bb_idx=d.get("bc_bb_idx", [0] * P.MaxThreads),

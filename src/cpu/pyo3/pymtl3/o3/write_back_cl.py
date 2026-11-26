@@ -57,6 +57,22 @@ class WriteBackCL(Component):
         P.WritePorts_CC,
         P.WritePorts_FFlags,
     ]
+    # ADR-0057 §1: per-class Phase-2 processing widths (formulas in
+    # params.py).  In any consistent configuration they EQUAL the write
+    # ports above (WritePorts[class] := WritebackWidth_<class>); the
+    # Phase-2 budget charges a class only while BOTH its width and its
+    # port count have room, so a test that drives the two apart is
+    # bounded by the tighter one.
+    _WRITEBACK_WIDTH_PER_CLASS = [
+        P.WritebackWidth_Int,
+        P.WritebackWidth_Float,
+        P.WritebackWidth_Vec,
+        P.WritebackWidth_VecElem,
+        P.WritebackWidth_VecPred,
+        P.WritebackWidth_Mat,
+        P.WritebackWidth_CC,
+        P.WritebackWidth_FFlags,
+    ]
     _FLAT_INDEX_BASES = [
         P.FlatIndexBase_Int,
         P.FlatIndexBase_Float,
@@ -74,15 +90,31 @@ class WriteBackCL(Component):
         cfg_max_width=P.MaxWidth,
         cfg_max_dest_regs=P.MaxDestRegs,
         cfg_max_threads=P.MaxThreads,
-        cfg_writeback_width=P.WritebackWidth,
+        cfg_writeback_width_per_class=None,
         cfg_write_ports_per_class=None,
+        cfg_resolve_drain_width=P.IssueWidth_Branch,
+        cfg_control_width=P.WritebackWidth_Control,
         cfg_wb_mispredict_handler=None,
         cfg_wb_resolve_handler=None,
+        cfg_wb_report_query=None,
     ):
         s.cfg_max_width = cfg_max_width
         s.cfg_max_dest_regs = cfg_max_dest_regs
         s.cfg_max_threads = cfg_max_threads
-        s.cfg_writeback_width = cfg_writeback_width
+        # ADR-0057 §1/§3: the global WritebackWidth processing cap is
+        # DELETED; Phase 2 spends per-class widths (this list) and the
+        # per-thread Control width (cfg_control_width, for no-write /
+        # faulting completions).  Phase 1's branch drain spends
+        # cfg_resolve_drain_width per thread, independent of both.
+        if cfg_writeback_width_per_class is None:
+            cfg_writeback_width_per_class = list(
+                WriteBackCL._WRITEBACK_WIDTH_PER_CLASS
+            )
+        s.cfg_writeback_width_per_class = list(
+            cfg_writeback_width_per_class
+        )
+        s.cfg_resolve_drain_width = cfg_resolve_drain_width
+        s.cfg_control_width = cfg_control_width
         if cfg_write_ports_per_class is None:
             cfg_write_ports_per_class = list(
                 WriteBackCL._WRITE_PORTS_PER_CLASS
@@ -99,12 +131,32 @@ class WriteBackCL(Component):
         # corrective (squash + re-application), this drives training, and a
         # branch that resolves correctly must train without squashing.
         s._cfg_wb_resolve_handler = cfg_wb_resolve_handler
+        # ADR-0057 §3/§4: the drain's admission query, supplied by IEW.
+        # `_wb_report_query(tid, need_resolve, need_corrective) -> bool`
+        # answers whether the IEW per-source slots can accept this beat
+        # (a free resolve lane, and the branch-squash slot when a
+        # corrective rides).  The drain emits resolve + corrective as ONE
+        # beat only when the query passes; otherwise the branch is held
+        # unprocessed (producer hold, §4) and retried next cycle.  Absent
+        # query (standalone tests) = always admissible.
+        s._cfg_wb_report_query = cfg_wb_report_query
 
         # R32: Local wrapper for the external handler callable.
         # Undecorated helpers in construct() are not checked by R32.
         # P1: carries the completing branch's rob_idx (ROB slot identity)
         # so Commit's mispredict recovery keys rob_find on it.
         s._next_probe_b_wb_reports = 0
+
+        def _report_gate(tid, need_resolve, need_corrective):
+            if s._cfg_wb_report_query is None:
+                return True
+            return bool(
+                s._cfg_wb_report_query(
+                    tid, need_resolve, need_corrective
+                )
+            )
+
+        s._report_gate = _report_gate
 
         def _invoke_mispredict_handler(
             seqnum, tid, actual_target, branch_taken, rob_idx=0, sre_id=-1
@@ -151,6 +203,56 @@ class WriteBackCL(Component):
         s.state_completion_processed = [False] * s.cfg_max_width
         s.pending_completion_processed = [False] * s.cfg_max_width
         s.state_next_slot = 0
+
+        # -------------------------------------------------------------------
+        # ADR-0057 §3: insertion-time classification + candidate lists.
+        # Written ONLY by up_clear (@update_ff) at the placement step —
+        # the same edge that makes the bundle visible in
+        # state_completion_buf — and cleared when the slot clears.
+        #   state_bundle_class_mask[slot]: the bundle's EFFECTIVE class
+        #     mask (bit per register class).  The fault derivation is
+        #     folded in (a faulting bundle's mask is empty — it spends
+        #     Control, never a class width) and the dest-valid derivation
+        #     is folded in (dests beyond dest_count, which the producers
+        #     derive from the dest-valid bit, contribute nothing).
+        #   state_bundle_is_branch[slot]: effect flag — the bundle is a
+        #     branch completion (Phase 1's population).
+        #   state_report_emitted / pending_report_emitted: the state /
+        #     pending twin pair (same pattern as the processed flags)
+        #     recording that Phase 1 has emitted this bundle's report
+        #     beat (resolve and/or corrective).  Phase 2 never re-fires a
+        #     report, and a resolve-eligible branch not yet reported is
+        #     HELD out of Phase 2.
+        # `squashed` is NEVER cached here: it mutates after insertion
+        # (ic_squash, the Phase-0 pre-scan) and is read live from the
+        # bundle in every phase.
+        # -------------------------------------------------------------------
+        s.state_bundle_class_mask = [0] * s.cfg_max_width
+        s.state_bundle_is_branch = [False] * s.cfg_max_width
+        s.state_report_emitted = [False] * s.cfg_max_width
+        s.pending_report_emitted = [False] * s.cfg_max_width
+        # Candidate lists (slot indices), maintained by up_clear:
+        #   state_cand_list: every occupied slot, in SLOT order (Phase 2's
+        #     walk — per-class traversal orders provably change the
+        #     deferral set, so there is exactly one walk order).
+        #   state_blist[tid]: the thread's branch slots in ALLOCATION
+        #     order (Phase 1's oldest-first drain).
+        #   state_class_cand_count[cls]: occupied slots whose mask names
+        #     cls — counts ONLY, for Phase 2's early exit.
+        s.state_cand_list = []
+        s.state_blist = []
+        for _tid in range(s.cfg_max_threads):
+            s.state_blist.append([])
+        s.state_class_cand_count = [0] * s.cfg_num_reg_classes
+        # Free-slot stack (ADR-0057 Supersessions: the insert-drop is an
+        # explicit, counted point instead of a silent fall-through).
+        # Holds exactly the invalid slots; pop() yields the lowest slot
+        # first at reset.  state_insert_drop_count is the zero-count
+        # diagnostic: in correct operation no insert ever drops.
+        s.state_free_slots = []
+        for _sl in range(s.cfg_max_width - 1, -1, -1):
+            s.state_free_slots.append(_sl)
+        s.state_insert_drop_count = 0
 
         # In-flight tracking + squash boundary (only @update_ff writes).
         s.state_in_flight_count = [0] * s.cfg_max_threads
@@ -546,12 +648,19 @@ class WriteBackCL(Component):
             # reconstruction: it would silently add a 1-cycle delay and break
             # same-cycle semantics.
             s.next_completion_buf = list(s.state_completion_buf)
-            # WB-NEW-10: scan up to cfg_max_width slots per cycle, but
-            # only process cfg_writeback_width completions. Invalid/processed
-            # slots are skipped (continue) without consuming budget. O(N)
-            # cost is acceptable for CL model; HW would use a compact queue.
-            processed_count = 0
+            # ADR-0057 §3: ONE pass, THREE phases.
+            #   Phase 0 (below): the budget-free squash pre-scan.
+            #   Phase 1: the dedicated per-thread branch drain (reports).
+            #   Phase 2: the per-class budgeted scan over the slot-ordered
+            #     candidate list (state_cand_list), spending
+            #     cfg_writeback_width_per_class + the per-thread Control
+            #     width; squashed bundles process free; multi-class
+            #     bundles defer WHOLE.
+            # port_alloc[cls] is the class's spend this pass; ports equal
+            # widths by §1, and a bundle carries at most one dest per
+            # class, so the spend counter is also the port index source.
             port_alloc = [0] * s.cfg_num_reg_classes
+            _control_used = [0] * s.cfg_max_threads
 
             # Batched WB→ROB update (one WBToROBUpdate per cycle).
             # wb_slot is a COMPACTED index: it increments only for non-squashed
@@ -683,9 +792,114 @@ class WriteBackCL(Component):
                         if _b_an > _oldest_mispredict_pos[tid]:
                             b.squashed = True
 
-            for slot in range(s.cfg_max_width):
-                if processed_count >= s.cfg_writeback_width:
-                    break
+            # ==========================================================
+            # ADR-0057 §3 Phase 1 — the dedicated per-thread branch
+            # drain.  Oldest-first (state_blist is allocation-ordered),
+            # width ResolveDrainWidth = IssueWidth_Branch per thread,
+            # independent of the Phase-2 budgets.  A branch's resolve
+            # and its corrective are emitted as ONE beat, gated on the
+            # IEW per-source slots accepting both (§4 producer hold):
+            # if the oldest unreported branch cannot emit, the thread's
+            # drain stops — a younger branch may not overtake it.  The
+            # drain only REPORTS; the bundle's data processing is
+            # Phase 2's, in this same pass or a later one (D2: NO atomic
+            # drain processing — a mispredicting JAL's report may be
+            # emitted before its own link-write bundle is Phase-2
+            # processed; pinned by T-P4).
+            # ==========================================================
+            for tid in range(s.cfg_max_threads):
+                _drained = 0
+                # Oldest-first: the branch list is walked in ALLOCATION
+                # order (alloc_no; the sort is stable, so bundles without
+                # a position keep placement order among themselves).
+                for slot in sorted(
+                    list(s.state_blist[tid]),
+                    key=lambda _sl: getattr(
+                        s.next_completion_buf[_sl], "alloc_no", -1
+                    ),
+                ):
+                    if _drained >= s.cfg_resolve_drain_width:
+                        break
+                    bundle = s.next_completion_buf[slot]
+                    if not bundle.valid:
+                        continue
+                    if (
+                        s.state_completion_processed[slot]
+                        or s.pending_completion_processed[slot]
+                    ):
+                        continue
+                    if (
+                        s.state_report_emitted[slot]
+                        or s.pending_report_emitted[slot]
+                    ):
+                        continue
+                    # Live squash test (never cached): the flag, or the
+                    # committed position window.  A squashed branch owes
+                    # no report; Phase 2 drains it free.
+                    _sq = bundle.squashed
+                    if not _sq and s.state_squash_boundary[tid] > 0:
+                        if s.state_squash_pos[tid] is None:
+                            raise RuntimeError(
+                                "P7: WB Phase-1 active window without "
+                                "its position twin — the seqnum fallback "
+                                "was removed by directive"
+                            )
+                        if (
+                            s.state_squash_pos[tid]
+                            < getattr(bundle, "alloc_no", -1)
+                            <= s.state_squash_max_pos[tid]
+                        ):
+                            _sq = True
+                    if _sq:
+                        continue
+                    _need_resolve = (
+                        bundle.is_branch and not bundle.fault_detect
+                    )
+                    _need_corr = bool(bundle.branch_mispredict)
+                    if not _need_resolve and not _need_corr:
+                        continue
+                    if not s._report_gate(
+                        tid, _need_resolve, _need_corr
+                    ):
+                        break
+                    if _need_resolve:
+                        _invoke_resolve_handler(
+                            bundle.tid,
+                            bundle.rob_idx,
+                            bundle.branch_taken,
+                            bundle.actual_target,
+                            bundle.branch_mispredict,
+                        )
+                    if _need_corr:
+                        s._next_probe_b_wb_reports += 1
+                        import os as _os_p1
+
+                        if _os_p1.environ.get("BGE_DBG", ""):
+                            print(
+                                f"[WB_MISPREDICT] sn={bundle.seqnum} tid={bundle.tid}"
+                                f" actual_target=0x{bundle.actual_target:x}"
+                                f" branch_taken={bundle.branch_taken}"
+                                f" squashed={bundle.squashed}",
+                                flush=True,
+                            )
+                        _invoke_mispredict_handler(
+                            bundle.seqnum,
+                            bundle.tid,
+                            bundle.actual_target,
+                            bundle.branch_taken,
+                            bundle.rob_idx
+                            if hasattr(bundle, "rob_idx")
+                            else 0,
+                            getattr(bundle, "sre_id", -1),
+                        )
+                    s.pending_report_emitted[slot] = True
+                    _drained += 1
+
+            # ==========================================================
+            # ADR-0057 §3 Phase 2 — the per-class budgeted scan: ONE
+            # walk of the candidate list in SLOT order.
+            # ==========================================================
+            for slot in sorted(s.state_cand_list):
                 bundle = s.next_completion_buf[slot]
                 if not bundle.valid:
                     continue
@@ -752,8 +966,73 @@ class WriteBackCL(Component):
                     # ADR 0034 §2: Squashed ROB entries already have
                     # can_commit=True from the squash walk, so no wb_update
                     # is needed for squashed completions.
-                    pass
-                else:
+                    # ADR-0057 §3: squashed bundles process FREE — marked
+                    # processed without spending any class/Control budget.
+                    s.pending_completion_processed[slot] = True
+                    continue
+                # ADR-0057 §3 Phase-2 admission.  A resolve-eligible
+                # branch whose report is not yet emitted is HELD
+                # unprocessed (Phase 1 could not drain it this pass —
+                # drain width spent or the IEW slots full), so report
+                # order equals completion order.  A multi-class bundle
+                # defers WHOLE unless every class it writes has width
+                # (and a port) left; a no-write bundle (mask empty —
+                # faulting or dest-less) spends the per-thread Control
+                # width instead.
+                _defer = False
+                _reported = (
+                    s.state_report_emitted[slot]
+                    or s.pending_report_emitted[slot]
+                )
+                if (
+                    bundle.is_branch
+                    and not bundle.fault_detect
+                    and not _reported
+                ):
+                    _defer = True
+                elif (
+                    bundle.branch_mispredict
+                    and not _reported
+                    and not s._report_gate(bundle.tid, False, True)
+                ):
+                    # A faulting mispredict branch: not resolve-eligible
+                    # (so the hold above does not apply) and Phase 1
+                    # could not emit its corrective because the IEW
+                    # branch-squash slot is occupied.  Hold the whole
+                    # bundle — the corrective must neither bypass the
+                    # slot gate nor be dropped; the slot frees when
+                    # Commit consumes the current message.
+                    _defer = True
+                _mask = s.state_bundle_class_mask[slot]
+                _port_of = {}
+                if not _defer:
+                    if _mask == 0:
+                        if (
+                            _control_used[bundle.tid]
+                            >= s.cfg_control_width
+                        ):
+                            _defer = True
+                        else:
+                            _control_used[bundle.tid] += 1
+                    else:
+                        for cls in range(s.cfg_num_reg_classes):
+                            if _mask & (1 << cls):
+                                if (
+                                    port_alloc[cls]
+                                    >= s.cfg_writeback_width_per_class[
+                                        cls
+                                    ]
+                                    or port_alloc[cls]
+                                    >= s.cfg_write_ports_per_class[cls]
+                                ):
+                                    _defer = True
+                                    break
+                        if not _defer:
+                            for cls in range(s.cfg_num_reg_classes):
+                                if _mask & (1 << cls):
+                                    _port_of[cls] = port_alloc[cls]
+                                    port_alloc[cls] += 1
+                if not _defer:
                     # Normal: rf_write → CSR/branch/fault/ROB
                     # F2 (grill ruling Q3, 2026-11-18): "any fault is a
                     # fault" — the Phase-C writeback-filter fault predicate
@@ -790,14 +1069,16 @@ class WriteBackCL(Component):
                         # CSRFileCL (2R+2W), not PhysRegFileCL. Route class-7
                         # dest writes to the fflags_write ports instead of
                         # rf_write (which has no storage for this class).
-                        if (
-                            not _is_fault
-                            and cls >= 0
-                            and s.cfg_write_ports_per_class[cls] > 0
-                            and port_alloc[cls]
-                            < s.cfg_write_ports_per_class[cls]
-                        ):
-                            w = port_alloc[cls]
+                        # ADR-0057 §1/§3: the class budget was charged
+                        # WHOLE-BUNDLE at Phase-2 admission (deferral
+                        # replaces the old silent per-dest skip): every
+                        # class this bundle writes has a pre-assigned
+                        # port in _port_of.  A class absent from _port_of
+                        # is one the classification did not count
+                        # (cls == -1, outside the renameable ranges) and
+                        # is skipped as before.
+                        if not _is_fault and cls >= 0 and cls in _port_of:
+                            w = _port_of[cls]
                             if cls == REG_CLASS_FFLAGS:
                                 s.fflags_write[w](
                                     phys_reg, bundle.result_data[d].data
@@ -813,7 +1094,6 @@ class WriteBackCL(Component):
                                     f"data=0x{bundle.result_data[d].data:x}",
                                     flush=True,
                                 )
-                            port_alloc[cls] += 1
                     if not _is_fault and bundle.wbinfo.csr_write_valid:
                         # D9: fcsr-family CSR ops (csr_num ∈ {0x001, 0x002,
                         # 0x003}) SKIP wb_csr_write — their new value flows
@@ -856,7 +1136,17 @@ class WriteBackCL(Component):
                                     bundle.wbinfo.csr_num,
                                     bundle.wbinfo.new_csr_val,
                                 )
-                    if bundle.branch_mispredict:
+                    # ADR-0057 §3: reports are Phase 1's job.  The body
+                    # fires a bundle's handlers ONLY when Phase 1 has not
+                    # emitted them (the report-emitted twins) — reachable
+                    # for bundles Phase 1 never drains: non-branch
+                    # mispredict carriers (no handler predicate fires for
+                    # them anyway) and faulting mispredict branches whose
+                    # corrective Phase 1 emitted are excluded by the flag;
+                    # a faulting mispredict Phase 1 could not gate is
+                    # impossible (the gate is checked before the mark).
+                    # (_reported was computed at Phase-2 admission.)
+                    if not _reported and bundle.branch_mispredict:
                         s._next_probe_b_wb_reports += 1
                         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
                         # removed — IEWCL (merged IEWControl) consumes via the
@@ -892,7 +1182,7 @@ class WriteBackCL(Component):
                     # branch never established its direction: FUPool deliberately
                     # leaves branch_mispredict clear for it and the trap owns the
                     # redirect (`fu_pool_cl.py:1330-1341`).
-                    if (
+                    if not _reported and (
                         bundle.is_branch
                         and not bundle.squashed
                         and not bundle.fault_detect
@@ -1093,15 +1383,17 @@ class WriteBackCL(Component):
                             )
                     _wb_slot += 1
                     _non_squashed_count += 1
-
-                # R15: buffer to pending → committed by @update_ff
-                s.pending_completion_processed[slot] = True
-                processed_count += 1
+                    # R15: buffer to pending → committed by @update_ff
+                    s.pending_completion_processed[slot] = True
 
             # Only fire when at least one non-squashed completion populated
             # a valid slot in the update (squashed-only cycles skip the call).
             if _non_squashed_count > 0:
-                _rob_update.wb_rob_update_size = processed_count
+                # ADR-0057 (Supersessions): wb_rob_update_size is restated
+                # as the VALID-SLOT count (the compacted _wb_slot) — the
+                # old processed count also counted squashed bundles,
+                # which occupy no slot in the update.
+                _rob_update.wb_rob_update_size = _wb_slot
                 s.wb_rob_update(_rob_update)
 
             # D9 (2026-08-10): the D3 OR-accrual path (bundle.fp_flags →
@@ -1125,6 +1417,21 @@ class WriteBackCL(Component):
                 s.state_completion_processed = [False] * s.cfg_max_width
                 s.pending_completion_processed = [False] * s.cfg_max_width
                 s.state_next_slot = 0
+                # R17: the ADR-0057 §3 classification/list state mirrors
+                # its construct initializers exactly.
+                s.state_bundle_class_mask = [0] * s.cfg_max_width
+                s.state_bundle_is_branch = [False] * s.cfg_max_width
+                s.state_report_emitted = [False] * s.cfg_max_width
+                s.pending_report_emitted = [False] * s.cfg_max_width
+                s.state_cand_list = []
+                s.state_blist = []
+                for _tid in range(s.cfg_max_threads):
+                    s.state_blist.append([])
+                s.state_class_cand_count = [0] * s.cfg_num_reg_classes
+                s.state_free_slots = []
+                for _sl in range(s.cfg_max_width - 1, -1, -1):
+                    s.state_free_slots.append(_sl)
+                s.state_insert_drop_count = 0
                 s.state_in_flight_count = [0] * s.cfg_max_threads
                 s.state_squash_boundary = [0] * s.cfg_max_threads
                 s.state_squash_max_seqnum = [0] * s.cfg_max_threads
@@ -1214,19 +1521,68 @@ class WriteBackCL(Component):
                             s.pending_squash_pos[_btid]
                         ):
                             bundle.squashed = True
-                    slot = s.state_next_slot
-                    for offset in range(s.cfg_max_width):
-                        idx = (slot + offset) % s.cfg_max_width
-                        if not s.state_completion_buf[idx].valid:
-                            s.state_completion_buf[idx] = bundle
-                            s.state_completion_processed[idx] = False
-                            s.state_next_slot = (idx + 1) % s.cfg_max_width
+                    # ADR-0057 §3 + Supersessions: placement pops the
+                    # free-slot stack (which holds exactly the invalid
+                    # slots).  A full buffer is an explicit, COUNTED drop
+                    # point (state_insert_drop_count — the zero-count
+                    # diagnostic), replacing the old silent fall-through.
+                    _placed = False
+                    for _try in range(s.cfg_max_width):
+                        if not s.state_free_slots:
                             break
-                    # else: drop (no free slot in completion_buf) — matches
-                    # the prior behavior; the BGE_DEBUG print was removed.
-                # Overflow inserts (n_inserts > cfg_max_width) are dropped
-                # silently — matches prior behavior (the BGE_DEBUG print was
-                # removed; @update_ff cannot call print per R_FV08).
+                        idx = s.state_free_slots.pop()
+                        if s.state_completion_buf[idx].valid:
+                            # Stale stack entry (the stack invariant
+                            # makes this unreachable); discard and retry.
+                            continue
+                        s.state_completion_buf[idx] = bundle
+                        s.state_completion_processed[idx] = False
+                        s.state_next_slot = (idx + 1) % s.cfg_max_width
+                        # --- ADR-0057 §3: classification, once, here ---
+                        # Effective class mask with the fault derivation
+                        # folded in (faulting → empty mask → Control)
+                        # and the dest-valid derivation folded in (only
+                        # dests below dest_count, the producers'
+                        # dest-valid-bit result, contribute).
+                        _fi_c = getattr(bundle, "fault_info", None)
+                        _fault_c = bundle.fault_detect or (
+                            _fi_c is not None and _fi_c.fault_valid
+                        )
+                        _mask_c = 0
+                        if not _fault_c:
+                            for _d in range(s.cfg_max_dest_regs):
+                                if _d >= bundle.dest_count:
+                                    break
+                                _cls_c = s._class_of_phys_reg(
+                                    bundle.wbinfo.dest_phys_reg[_d]
+                                )
+                                if _cls_c >= 0:
+                                    _mask_c |= 1 << _cls_c
+                        s.state_bundle_class_mask[idx] = _mask_c
+                        s.state_bundle_is_branch[idx] = bool(
+                            bundle.is_branch
+                        )
+                        s.state_report_emitted[idx] = False
+                        s.pending_report_emitted[idx] = False
+                        # --- candidate lists (appended here; the
+                        # phases sort their per-pass walks) ---
+                        s.state_cand_list.append(idx)
+                        if bundle.is_branch:
+                            s.state_blist[bundle.tid].append(idx)
+                        for _cls_c in range(s.cfg_num_reg_classes):
+                            if _mask_c & (1 << _cls_c):
+                                s.state_class_cand_count[_cls_c] += 1
+                        _placed = True
+                        break
+                    if not _placed:
+                        s.state_insert_drop_count += 1
+                # Overflow inserts (n_inserts > cfg_max_width) are
+                # discarded by the clear below; ADR-0057 counts them at
+                # the same explicit drop point instead of silently.
+                if n_inserts > s.cfg_max_width:
+                    s.state_insert_drop_count += (
+                        n_inserts - s.cfg_max_width
+                    )
                 s._state_pending_completion_inserts.clear()
 
                 # ---- 2. Commit pending processed → state ----
@@ -1238,12 +1594,40 @@ class WriteBackCL(Component):
                         s.state_completion_processed[slot] = True
                         s.pending_completion_processed[slot] = False
                         _just_committed[slot] = True
+                    # ADR-0057 §3: commit the report-emitted twin pair
+                    # with the same discipline as the processed pair.
+                    if s.pending_report_emitted[slot]:
+                        s.state_report_emitted[slot] = True
+                        s.pending_report_emitted[slot] = False
 
                 # ---- 3. Clear processed slots ----
                 # Buf is always cleared; state_completion_processed is only
                 # cleared for slots committed in a PREVIOUS tick (not just-committed).
                 for slot in range(s.cfg_max_width):
                     if s.state_completion_processed[slot]:
+                        if s.state_completion_buf[slot].valid:
+                            # ADR-0057 §3: freeing a slot resets its
+                            # classification, drops it from the candidate
+                            # lists, and returns it to the free-slot
+                            # stack.  Guarded on valid so the second
+                            # step-3 pass over a just-committed slot
+                            # (whose flag stays set one extra tick) does
+                            # not free it twice.
+                            _mask_x = s.state_bundle_class_mask[slot]
+                            for _cls_x in range(s.cfg_num_reg_classes):
+                                if _mask_x & (1 << _cls_x):
+                                    s.state_class_cand_count[_cls_x] -= 1
+                            s.state_bundle_class_mask[slot] = 0
+                            _was_branch = s.state_bundle_is_branch[slot]
+                            _btid_x = s.state_completion_buf[slot].tid
+                            s.state_bundle_is_branch[slot] = False
+                            s.state_report_emitted[slot] = False
+                            s.pending_report_emitted[slot] = False
+                            if slot in s.state_cand_list:
+                                s.state_cand_list.remove(slot)
+                            if _was_branch and slot in s.state_blist[_btid_x]:
+                                s.state_blist[_btid_x].remove(slot)
+                            s.state_free_slots.append(slot)
                         s.state_completion_buf[slot] = _empty_bundle()
                         if not _just_committed[slot]:
                             s.state_completion_processed[slot] = False

@@ -810,11 +810,20 @@ ADR-0042/0047 exist to prevent.
 
 **Producer chain** (R3/R4): FUPool computes the verdict → WriteBack's pre-scan
 filters wrong-path completions → IEW reports *every* branch completion (today it
-reports only mispredicts) → **Commit assembles**, joining the ROB by direct
+reports only mispredicts) in the per-source dedicated slots of the one
+registered message (IEW §2.5) → **Commit assembles**, joining the ROB by direct
 `rob_idx` index (never `rob_find`, which is seqnum-keyed and searches) and
-suppressing the resolve in any cycle it publishes a squash or trap — both are
-born in Commit, so there is no cross-block in-flight window → backward bus →
-BAC validates the anchor (§6) → BPU.
+classifying each resolve against the squash it chose (Commit spec §3.7.1:
+live and not younger than the chosen boundary → train; younger → the counted
+stale-drop; dead with no covering boundary → the §6 raise). There is no
+foreign-squash suppression — with dedicated slots a resolve cannot ride a
+foreign message — and the `TrapPending` gate on assembly is the one
+by-design suppression that remains → Commit presents on the machine-wide
+training presentation array → BAC anchor-validates at intake (§6),
+filter-checks, buffers, and drains 1 per thread per cycle (§3.8's Ports
+note) → BPU. The winning mispredict's training does not travel this chain
+as an ordinary arrival: it rides the branch-squash slot as its companion,
+end to end to BAC's squash side (Commit spec §3.7.1).
 
 ### 1.8 Multi-cycle (L1/L2) configuration — interface deltas (ADR-0049)
 
@@ -1549,17 +1558,58 @@ the stale cell. Before D3 the model described a deferral it did not perform: the
 census counted the oversubscription and the write landed in the same cycle anyway.
 Collisions are counted, never asserted, and a FULL BUFFER refuses rather than
 dropping (D5: a lost counter update has no recovery path). This budget also fixes
-ADR-0021 §5's in-flight accounting. `IssueWidth_Branch = 1`, so one resolve per
-cycle: a single pending slot, no vector, no new backpressure surface — the arrival
-skid and the port buffer are different facilities with different laws, the first
+ADR-0021 §5's in-flight accounting. **ADR-0057 (landed 2026-11-26) splits the
+presentation width from the consumption width.** Presentation at the BAC
+boundary is `IssueWidth_Branch` per cycle **machine-wide**, metered by BAC's
+per-thread train buffer (BAC v2 §3.2); this block's internal consumption is
+unchanged — one resolve per thread per pass into the depth-1 per-thread
+arrival skid — and `_do_resolve` itself is unchanged. **Resolve readiness is
+per-thread** (`resolve_rdy` per tid, §3.8 callees below): one thread's
+occupied arrival skid no longer blocks another thread's drain. The
+pre-ADR-0057 all-threads reduction of readiness — and the
+"`IssueWidth_Branch = 1`, so one resolve per cycle" sentence this paragraph
+formerly carried — are superseded. The arrival
+skid and the port buffer remain different facilities with different laws, the first
 guarding a queue a caller can be refused into and the second a port cycle the
 array cannot invent.
 
+**BAC-facing callees (ADR-0057, landed 2026-11-26; stated here, with the
+training event they serve).**
+
+- **Train filter query** (`train_filter_query`): evaluates the ADR-0050 D6
+  predicate against the **live row** the resolve names and returns
+  `{counter_write_owed, install_owed, tage_work_owed}` — counter write owed
+  when the event trains (conditional class ∧ (resident ∨ taken)) and the D6
+  skip does not apply; install owed when taken ∧ `update_btb_at_resolve`;
+  TAGE work owed when a conditional class meets a configured TAGE engine (so
+  under TAGE the filter drops nothing). An unreachable or invalid anchor
+  answers **all-owed** — the query never drops on uncertainty; BAC
+  anchor-validates separately and raises there. It is a **pure read**. BAC
+  calls it at training presentation and at companion receipt (BAC v2 §3.2);
+  the drain-time re-application of the predicate inside `resolve()` above
+  remains the **authoritative** application.
+- **Per-thread resolve readiness** (`resolve_rdy_tid`): a pure read answering
+  whether that thread's arrival skid is free (see the Ports paragraph).
+- **Released-rows record** (`released_rows_tid`): this block **holds** a
+  per-thread set of released history-row indices. It is written at exactly
+  two release sites: commit catch-up release (the freed head index) and
+  squash truncation (exactly the **strictly-younger** set — the squash's
+  anchor row is **never** recorded, as its squash does not free it). BAC
+  reads it through the consume-on-read pull callee `released_rows_tid`,
+  which returns the set and clears it. The record is **held state**, not a
+  one-cycle pulse: an unconsumed record survives arbitrary cycles, because
+  BAC's tick may precede this block's pass in the release cycle, and a
+  buffered training anchored to a freed-and-reallocated row is the window
+  the record exists to close (BAC v2 §3.2, release invalidation).
+
 **Not a source of resolves.** Faulting branches (`fault_detect`) never reach
 here — the backend gates the whole verdict on `not bundle.fault_detect`. A trap
-suppresses pending resolves at the producer (Commit), which is also the only
-legitimate drop site: WriteBack's pre-scan and squash-boundary filter already
-discard wrong-path completions before an event exists.
+suppresses pending resolves at the producer (Commit — the `TrapPending`
+gate, kept by design under ADR-0057). Commit is the only wrong-path
+authority at assembly; BAC is the second legitimate drop site, for exactly
+the two counted classes of ADR-0057 §6 (the filter verdict and the buffer
+shed). WriteBack's pre-scan and squash-boundary filter already discard
+wrong-path completions before an event exists.
 
 ### 3.9 Finalize and retry — multi-cycle configuration (ADR-0049 §5/§7)
 
@@ -1925,10 +1975,15 @@ because every legitimate path that could produce them is filtered upstream: a
 or unreachable from the head — validated in **BAC**, by the same `_anchor_or_fail`
 the corrective uses, so the message names the producing stage; a stale
 `(rob_idx, gen)` tag at Commit's ROB join; and a `resolve_req` that arrives
-*behind* the corrective for its own branch, which the shared-carrier ordering of
-§1.7 makes impossible by construction. WriteBack's pre-scan and squash-boundary
-filter discard wrong-path completions **before an event exists**, so Commit's
-same-cycle squash suppression is the only legitimate drop site.
+*behind* the corrective for its own branch, which the ordering §1.7's producer
+chain now rests on — slot co-presentation, Commit's assembly order, and BAC's
+resolve-first leg order, with the winning mispredict's training riding its
+squash slot — makes impossible by construction. WriteBack's pre-scan and
+squash-boundary filter discard wrong-path completions **before an event
+exists**; Commit is the only wrong-path authority at assembly (its
+younger-than-boundary drop is counted, Commit spec §3.7.1), and BAC is the
+second legitimate drop site, for exactly the two counted classes of
+ADR-0057 §6 (the filter verdict and the buffer shed).
 
 Reset/init table: §3.7. Quiescence: `drain_complete` = hist empty ∧ ckpt
 lists empty ∧ no ANB pending allocated-unreleased row (all-1:1 accounted:
@@ -1946,7 +2001,7 @@ test).
 | bitmap write isolation | BB_{n+1}'s alloc does not disturb BB_n's `ft_bitmap` (I-E), and a pre-Z member trained after BB_{n+1} began predicting still reads BB_n's image |
 | reachability assert | a squash at an in-range-but-unreleased anchor **fails** rather than silently no-op'ing (R15) |
 | no-drop | a `squash_req` under `rdy()=False` is retried (R9), never discarded |
-| per-member train | every member of a multi-member FT is trained, **once per member, by its own resolve event** — `IssueWidth_Branch = 1`, so one resolve and therefore one counter update per cycle (§3.8's Ports note; the transport is a single pending slot, no vector). The member's index is §1.6.2's **normative** rule — one shared `ghr` for the whole batch, per-member differentiation coming from `group_i` and the `slot_i` fold, i.e. from the member's own PC. **`H₀ << k_i | 0^k_i` is NOT an index expression** and must not be read as one: it is §3.4-2's GHR-repair formula, which folds the older members' outcome bits into the *history register*, a different object from the *counter index*. Written **only** by the resolve event (§3.8, ADR-0048 — the train modes this row once named are deleted) |
+| per-member train | every member of a multi-member FT is trained, **once per member, by its own resolve event** — presentation is `IssueWidth_Branch` per cycle machine-wide, metered by BAC's train buffer, and this block consumes one resolve per thread per pass (§3.8's Ports note), so the member's own resolve event remains the unit of training, never a batched vector. The member's index is §1.6.2's **normative** rule — one shared `ghr` for the whole batch, per-member differentiation coming from `group_i` and the `slot_i` fold, i.e. from the member's own PC. **`H₀ << k_i | 0^k_i` is NOT an index expression** and must not be read as one: it is §3.4-2's GHR-repair formula, which folds the older members' outcome bits into the *history register*, a different object from the *counter index*. Written **only** by the resolve event (§3.8, ADR-0048 — the train modes this row once named are deleted) |
 | **index-rule pair** | two arithmetic properties of `_counter_index`, per cPred: **all-4B reachability** — N distinct 4B branches map to N distinct indices (kills any rule that drops `>> cfg_inst_shift`), and **in-group distinctness** — the two 2B slots of one 4-byte group never share an index (kills any rule that drops the `key[1]` fold). Pinned as arithmetic tests because weakening either term is *silent*: the counters still read and write, only accuracy moves |
 | **composition-order sweep** (2026-09-24) | across a `PYMTL3_SCHED_PERM_SEED` sweep: `i1_violation == 0` AND seed-identical cycle/commit counts — pins the two §4.6 parent edges. Required because the block suites pass under the WRONG drain placement (unit tests are schedule-blind to edge 2; measured 2026-09-24) |
 | **training-write filter** (ADR-0050 D4/D6/R5) | the row's `sat_bitmap` is a CONJUNCTION over the provider tables with BOTH terms tested against the row's own direction, and a set bit costs no access at all. Pinned as four separate claims: a filtered event leaves the table unaddressed (a `rdy()` spy must not see a request) while the event is still counted; a mispredict is exempt even on a saturated cell, and an out-of-window PC may not borrow slot 0's bit; one unsaturated table clears the shared bit and both legs then write; and **opposite** saturations (L1 at 3, L2 at 0) must clear it too — under a per-table direction they AND to 1, the write that could move the cell is withheld, and the bit that its own value set keeps it withheld (a latch, not the one lost step a stale bit costs). Mutation-checked: sampling the L2 term against L2's own direction fails the last pin |
@@ -1976,7 +2031,7 @@ BPU's pre-call assert makes it unreachable from this block.
 | `requiresBTBHit` | true | unchanged |
 | `updateBTBAtResolve` | true | composed default (§3.5). **Renamed from `updateBTBAtSquash`** — ADR-0048 R6 moved the install to the resolve event, so the old name became false on the day it moved |
 | ~~`cfg_cpred_train_mode`~~ | — | **DELETED (ADR-0048).** One writer (§3.8); `commit` mode was never constructible, and the "`commit` required for TAGE" rationale is void (§3.3, ADR-0048 §4) |
-| `cpred_table_ports` | `2R1W` (L1) / `1RW` (L2), **per bank** | §3.8/§7: one batch read + one train write per cycle. The **bank count is the throughput term**, not the port width: a batch read of `k` members is served as one counter per bank in the same cycle, and a second training write in the same cycle is conflict-free only when the two members fall in distinct banks (§1.6.2's bank field, the R10 fold `(group ^ (slot_parity << (b-1))) & mask` — raw PC bits, the member's own PC, which is what makes one FT's members land in different banks *by construction*). **Read-first**, collisions counted not asserted; on a `1RW` bank read-first is a REFUSAL of the train rather than a report of contention, and the `cpred_train_buf_depth` row below states what happens to what is refused. `IssueWidth_Branch = 1` bounds the write side at one per cycle regardless of bank count (§3.8). **A filtered event claims neither the W port nor the RMW's read** (ADR-0050 D6): the omission is decided from the row's `sat_bitmap` before the bank is named, which is the only placement where it saves an access — the read the RMW performs is the access this row has never charged, and D6 is what makes that charge |
+| `cpred_table_ports` | `2R1W` (L1) / `1RW` (L2), **per bank** | §3.8/§7: one batch read + one train write per cycle. The **bank count is the throughput term**, not the port width: a batch read of `k` members is served as one counter per bank in the same cycle, and a second training write in the same cycle is conflict-free only when the two members fall in distinct banks (§1.6.2's bank field, the R10 fold `(group ^ (slot_parity << (b-1))) & mask` — raw PC bits, the member's own PC, which is what makes one FT's members land in different banks *by construction*). **Read-first**, collisions counted not asserted; on a `1RW` bank read-first is a REFUSAL of the train rather than a report of contention, and the `cpred_train_buf_depth` row below states what happens to what is refused. The write side is bounded per thread by this block's consumption — one resolve per thread per pass (§3.8) — not by the presentation width: presentation at the BAC boundary is `IssueWidth_Branch` per cycle machine-wide, metered by BAC's train buffer, so same-cycle writes beyond one per thread arise only across threads, where the bank count above remains the throughput term. **A filtered event claims neither the W port nor the RMW's read** (ADR-0050 D6): the omission is decided from the row's `sat_bitmap` before the bank is named, which is the only placement where it saves an access — the read the RMW performs is the access this row has never charged, and D6 is what makes that charge |
 | `bpuLatency` | 1 | **fixed for the one-cycle configuration.** The multi-cycle (L1/L2) configuration replaces it with `L2Enable` + `predict_latency` and an L1 stage of 1 cycle — §7.1, ADR-0049 §12 |
 | `instShiftAmt` | 2 | cPred key path only; BTB uses FT_SHIFT=5 window math instead. It sets the counter table's group granularity to 4 bytes; the slot fold above (§1.6.2) is what restores 2-byte resolution |
 | `SLOT_FOLD_MASK` | 0x01000193 (odd, fixed) | §1.6.2: XORed into the counter-index group when `key[1]` is set. Not a config knob — the oddness is the property the tests pin |

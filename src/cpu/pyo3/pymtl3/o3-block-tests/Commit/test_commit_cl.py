@@ -1949,13 +1949,14 @@ class TestCommitRequiresBBIdx:
 
 
 class TestResolveSuppressionKey:
-    """ADR-0048 P2.4: suppression is keyed on WHOSE squash it is, not merely
-    whether one exists.  A mispredicting branch fires both WriteBack handlers
-    in one completion scan, so its resolve rides its own corrective; dropping
-    on "a squash exists" would leave every mispredict untrained.  A foreign
-    (different/older `rob_idx`) squash suppresses the resolve.  (TrapPending
-    is the other suppression condition, reached through the trap FSM and not
-    part of this key pin.)"""
+    """ADR-0057 §4 form of the ADR-0048 P2.4 pin: classification is
+    POSITIONAL against the CHOSEN squash's boundary.  A mispredicting
+    branch fires both WriteBack handlers in one Phase-1 beat, so its
+    resolve rides its own corrective; its position EQUALS the chosen
+    boundary (not younger), so it assembles and trains.  A resolve
+    YOUNGER than the chosen boundary (a foreign, older squash) is
+    stale-dropped, counted.  (TrapPending is the other drop condition,
+    reached through the trap FSM and not part of this pin.)"""
 
     ROB_IDX = 7
     BB_IDX = 3
@@ -1990,31 +1991,44 @@ class TestResolveSuppressionKey:
                 bb_idx=cls.BB_IDX,
             ),
         )
-        c.rob_resp(make_rob_resp(youngest_seqnum=[100]))
+        resp = make_rob_resp(youngest_seqnum=[100])
+        # ADR-0057 §4: classification is POSITIONAL (chosen-boundary
+        # comparison), so export a real ROB window: alloc_ptr=10,
+        # alloc_count=20, window 16 → pos(7)=17, pos(6)=16.
+        resp.rob_alloc_ptr_per_thread = [10]
+        resp.rob_alloc_count_per_thread = [20]
+        resp.rob_max_entries_per_thread = [16]
+        resp.rob_last_retired_alloc_no_per_thread = [0]
+        h.rob_mock.next_resp = resp
+        c.rob_resp(resp)
         iew = make_iew_req(
             squash=True,
             tid=0,
             seqnum=10,
             next_pc=0x200,
             resolve=cls._resolve(),
+            squash_rob_idx=squash_rob_idx,
         )
-        iew.ic_squash_rob_idx[0] = squash_rob_idx
         c.iew_from(iew)
         h.sim_tick()
         return c
 
     def test_the_branches_own_squash_does_not_suppress_its_resolve(self):
         c = self._run(self.ROB_IDX)
-        assert c._next_bc_resolve[0] is not None, (
+        # ADR-0057 §6 form: the resolve is presented in a slot of the
+        # ONE machine-wide train_presentation array.
+        filled = [s for s in c._next_train_presentation if s.valid]
+        assert len(filled) == 1, (
             "the branch's own corrective suppressed its resolve; mispredicts "
             "would never train"
         )
-        assert c._next_bc_resolve[0].bc_resolve_bb_idx == self.BB_IDX
-        assert c._next_bc_resolve[0].bc_resolve_pc == 0x100
+        assert filled[0].tid == 0
+        assert filled[0].resolve.bc_resolve_bb_idx == self.BB_IDX
+        assert filled[0].resolve.bc_resolve_pc == 0x100
 
     def test_a_foreign_squash_suppresses_the_resolve(self):
         c = self._run(self.ROB_IDX - 1)
-        assert c._next_bc_resolve[0] is None, (
+        assert [s for s in c._next_train_presentation if s.valid] == [], (
             "a squash naming a different/older instruction did not suppress "
             "the resolve"
         )

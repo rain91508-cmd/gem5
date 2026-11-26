@@ -41,6 +41,8 @@ Carries only squash/redirect information. Instruction completion is written dire
 | `ic_include_squash_inst[MaxThreads]` | MaxThreads | If true, include the squashing instruction in the squash — the **range-start selector**: selects which frontier the §3.7 emission carries — the anchor's own stored frontier, or the boundary's pre-dispatch frontier (the previous entry's, or the per-thread post-commit register at the head); the fan-out applies `≥` start in both arms (U-001, RULED 2026-11-12 — the `≥`/`>` selection survives only in the rob_idx-membership rows) (ADR 0043 §20 G-38 as amended by U-001) |
 | `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (mispredict only) |
 
+> **Slot form (ADR-0057, landed 2026-11-26):** the message above is ONE registered message carrying **per-source dedicated slots**, valid-until-consumed: `ic_resolve[tid]` — `IssueWidth_Branch` (= 2) resolve lanes per thread; `ic_squash_branch[tid]` — the branch corrective slot (its identity carries include = False; it also carries the ride-along `companion`, §3.7.1); and `ic_squash_lsq[tid]` — the LSQ slot (include = True by identity), carrying a kind field (`violation` | `breaker` — the breaker value reserves the ADR-0043 §20 LSQv2 breaker). The per-field columns above are the pre-ADR-0057 form, retained where §3.7's guard still names their payloads (seqnum, `rob_idx`, `sre_id`, next_pc, branch_taken ride the corresponding slot). There is no IEW-side arbitration attaching a resolve to whatever message leaves and no first-tid-wins behavior; each slot is filled from its own source only, and §3.7's final-squash selection runs over the two slot arms.
+
 ### 1.2 Commit ↔ ROB (Combinational)
 
 | Signal | Width | Direction | Description |
@@ -137,7 +139,8 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 | `bc_bb_idx[MaxThreads]` | BBIdxWidth | bpred arc: bb_idx anchor of the squashing/committed branch or commit-origin Simple squash anchor (I6: `-1` = no anchor). Drives BAC's corrective (type=1) / Simple squash row release |
 | `bc_commit_bb_idx[MaxThreads]` | BBIdxWidth | bb_idx of the normally-committed batch tail (HD-4: constant across the batch) — drives the BAC BPU training walk (Frontend §3.4). **Load-bearing precondition (2026-09-25 ruling 5):** every commit carries a valid `bb_idx` (assert) |
 | `bc_trap_squash[MaxThreads]` | MaxThreads | Distinguishes trap/fault squash from branch-mispredict squash — Rename restores `spec_map` from `arch_map` (precise state) instead of a stale checkpoint |
-| `bc_resolve[MaxThreads]` | ResolveInfoWidth | ADR-0048 P2.4: per-cycle branch-resolve output slot (None = nothing published) — assembled from IEW's outcome half + the `rob_peek` static half (§3.7.1) |
+| `train_presentation[IssueWidth_Branch]` | TrainPresentationSlot × IssueWidth_Branch | ADR-0057 §6 (supersedes the ADR-0048 P2.4 per-thread `bc_resolve` slot): the per-cycle training presentation — ONE **machine-wide** array of `IssueWidth_Branch` slots (the branch FUs are shared, so the width is machine-wide, not per-thread), each filled slot carrying its owner tid, filled round-robin across threads from Commit's per-thread backlogs (§3.7.1). Commit does not limit training width beyond this array; each entry is assembled from IEW's outcome half + the `rob_peek` static half (§3.7.1) |
+| `bc_train_companion[MaxThreads]` | ResolveInfoWidth | Ride-along (2026-11-26): the winning branch squash's companion resolve, extracted at final-squash selection and carried on the squash side to BAC (§3.7.1) — never presented as an ordinary `train_presentation` arrival |
 
 #### To Rename
 
@@ -440,6 +443,8 @@ Processed at the start of each cycle in priority order (TC squash removed — ou
 2. `commitStatus[tid] == SquashAfterPending`
 3. `ic_squash[tid]` (IEW-originated)
 
+**Final-squash selection (ADR-0057, landed 2026-11-26).** Per thread per cycle there is exactly **ONE** final squash, **oldest wins**: when both IEW slot arms (`ic_squash_branch[tid]`, `ic_squash_lsq[tid]`) present in the same cycle, the older boundary is chosen and enacted. A younger squash presented in the same cycle is **ignored — subsumed, never deferred and never re-presented** — while its source side-effects are preserved (a subsumed LSQ violation still receives its `violation_ack`, §3.7.2 item 4). Training squash-filtering stands: a branch killed by the chosen squash is never trained (§3.7.1).
+
 For IEW squashes (branch mispredicts, memory violations, etc.) the age guard is
 an **SRE cancel test**, not a seqnum boundary compare. Every squash report names
 the requesting instruction's SRE (`ic_mispredict_inst[0].ic_misp_sre_id` on the
@@ -532,35 +537,76 @@ In addition to calling `squashAll(tid)`, `trapSquash` processing clears the foll
 
 ### 3.7.1 Resolve Assembly and the Stale-Drop Classification (ADR-0048 §5)
 
-On a branch resolve delivered by IEW, Commit joins the ROB through the O(1)
-`rob_peek(tid, rob_idx)` (an indexed lookup + self-check, not a window scan).
-The drop/raise classification is:
+On a branch resolve delivered by IEW (an `ic_resolve[tid]` lane, §1.1),
+Commit joins the ROB through the O(1) `rob_peek(tid, rob_idx)` (an indexed
+lookup + self-check, not a window scan) and classifies the resolve **against
+the chosen squash** (§3.7's final-squash selection). The `TrapPending` gate
+on assembly is kept: while the thread is `TrapPending`, assembly does not
+run and no resolve is presented. The classification is:
 
-1. **Owning-squash drop (ADR-0048 §5, original).** Drop the resolve only when
-   the accompanying squash names a different (`rob_idx`-mismatched, older)
-   instruction, or the thread is `TrapPending`. A mispredicting branch's own
-   corrective must let its resolve through (that is the training path).
-2. **Stale-wrong-path drop (2026-09-29 amendment).** On a `rob_peek` miss,
-   compute the resolve's branch position (unoffset allocation position, the SRE
-   `boundary_pos` domain — the squash **range**'s position coordinates, ADR 0043
-   §20 G-38) and the thread's active/most-recent squash boundary —
-   the minimum `boundary_pos` (the range's lower bound) over the thread's SQUASHING SREs via
-   `rob_sre_query` (superseding squashes lower SRE boundaries monotonically,
-   ADR 0034 §3.2; an SRE stays SQUASHING until its epoch drains, which covers a
-   walk that has finished but not drained). If the resolve's position is
-   **strictly younger** than that boundary, it is a legitimate wrong-path
-   resolve — its BB row was truncated by the walk, so training it would violate
-   ADR-0048's I1 invariant: **count it** (`_next_resolve_stale_drop`, reported
-   not gated) and **drop it** (do not train, do not raise).
-3. **Identity-bug raise (ADR-0048 §6, preserved).** If no SQUASHING SRE covers
-   the position (thread `Running`, no active/recent walk), a dead slot has no
-   legitimate explanation: raise, naming the stage, tid, `rob_idx` and the
-   offending slot state.
+1. **Train.** The resolve's slot is live (the `rob_peek` join succeeds) and
+   its position is **not younger** than the chosen squash's boundary: the
+   resolve is assembled and presented for training. A mispredicting branch's
+   own corrective lets its resolve through by this arm (that is the training
+   path) — the boundary is the branch itself, not younger than it.
+2. **Stale-drop (counted).** The resolve's position is **younger** than the
+   chosen boundary — computed in unoffset allocation position (the SRE
+   `boundary_pos` domain — the squash **range**'s position coordinates,
+   ADR 0043 §20 G-38; the active/most-recent boundary is the minimum
+   `boundary_pos` over the thread's SQUASHING SREs via `rob_sre_query` —
+   superseding squashes lower SRE boundaries monotonically, ADR 0034 §3.2;
+   an SRE stays SQUASHING until its epoch drains, which covers a walk that
+   has finished but not drained). It is a legitimate wrong-path resolve —
+   its BB row was truncated by the walk, so training it would violate
+   ADR-0048's I1 invariant: **count it** (`_next_resolve_stale_drop`,
+   reported not gated) and **drop it** (do not train, do not raise).
+   Staleness is by boundary, not by slot state: this arm includes a resolve
+   whose transport slot is still live.
+3. **Identity-bug raise (ADR-0048 §6, preserved).** The slot is dead and no
+   covering boundary exists (thread `Running`, no active/recent walk): a
+   dead slot has no legitimate explanation — raise, naming the stage, tid,
+   `rob_idx` and the offending slot state.
 
-Both drop arms are last-line defences: the producer-side fix (ADR-0048
-Amendment 2026-09-29: ROB-tail-at-squash bound + WriteBack window hold) removes
-the stale population at the source, so these arms observe no events on the
-current test corpus.
+> **Foreign-squash suppression is DELETED STRUCTURALLY (ADR-0057).** The
+> pre-ADR-0057 rule — a branch resolve silently discarded, with no census
+> counter, because it rode a foreign/LSQ squash message — no longer exists,
+> and not by a new check: with per-source dedicated slots (§1.1) a resolve
+> can no longer ride a foreign message, so there is nothing to suppress.
+
+The stale-drop arm is a last-line defence: the producer-side fix (ADR-0048
+Amendment 2026-09-29: ROB-tail-at-squash bound + WriteBack window hold)
+removes the stale population at the source, so this arm observes no events
+on the current test corpus.
+
+**Allocation position (ADR-0057).** At assembly, Commit stamps each resolve
+with `bc_resolve_alloc_pos` — the branch's absolute allocation position (the
+same position domain Commit uses for its boundary decisions above). The raw
+`rob_idx` is a recycled slot and cannot order trainings; the stamped
+position is BAC's age key for buffer victim selection.
+
+**Training presentation (ADR-0057 §6).** Commit does **not** limit training
+width. Assembled trainings are presented on the machine-wide
+`train_presentation` array (§1.6): `IssueWidth_Branch` slots per cycle —
+machine-wide, not per-thread, because the branch FUs are shared — each slot
+carrying its owner tid, arbitrated **round-robin** across threads. Commit
+holds any backlog itself (the IEW message is consumed whole; partial
+consumption is not expressible on that channel), and assembly per cycle is
+bounded by the same width.
+
+**Ride-along extraction (2026-11-26).** At final-squash selection, the
+winning branch squash's companion (`IEWCommitBranchSquash.companion`, IEW
+spec §2.5) is extracted from the squash slot and passed through the same
+assembly as a lane — the `TrapPending` gate above plus the ROB join
+completing pc / bb_idx / branch_type, and the `bc_resolve_alloc_pos` stamp.
+The matching lane copy and any raw-backlog copy are suppressed by
+(tid, `rob_idx`) identity, so the training is presented **exactly once**,
+via BAC's squash side (`bc_train_companion[tid]`, §1.6) — never as an
+ordinary buffer arrival. Two dispositions of the winner:
+
+- **Enactment guard REJECTS the winner** (§3.7's SRE cancel test): its
+  resolve falls back to ordinary step-(1) lane assembly in the same pass.
+- **Winner ABSORBED** (`SquashAfterPending`, §3.7.2): its companion is held
+  and rides the fence's emitted bulk squash beat.
 
 ### 3.7.2 Armed-window concurrent-squash absorb (serialize-after interlock)
 
@@ -601,8 +647,11 @@ concurrent squash request from `trapSquash[tid]` (§3.7 item 1) or
    → era bump → `fence_pc+4` refetch → post-sweep re-translate.
 4. **Training side-effects are NOT suppressed.** The §3.7.1 resolve
    assembly is independent of the squash arms and still publishes the
-   resolve (`bc_resolve`) for BPU training on the absorbed request's own
-   message; the §3.7 SRE cancel-test checker statistics are still counted;
+   resolve (via `train_presentation`, §1.6) for BPU training on the absorbed
+   request's own message — except the winning branch squash's companion,
+   which follows the §3.7.1 ride-along disposition for an absorbed winner
+   (held, riding the fence's emitted bulk squash beat); the §3.7 SRE
+   cancel-test checker statistics are still counted;
    and an absorbed **memory-ordering-violation** request still fires
    `violation_ack` (ADR 0008) — the LSQ's sticky violation state is cleared
    only by that ack, so withholding it would suppress later violation

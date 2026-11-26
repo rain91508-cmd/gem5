@@ -16,7 +16,11 @@ from typing import (
 )
 
 from ..params import O3Params as P
-from .backward_ctrl_ifc import CommitInfo
+from .backward_ctrl_ifc import (
+    BranchResolve,
+    CommitInfo,
+    TrainPresentationSlot,
+)
 from .types import (
     _u8,
     _u64,
@@ -38,6 +42,26 @@ class BACBackwardCtrlBus:
     commit_info: List[CommitInfo] = field(
         default_factory=lambda: [CommitInfo() for _ in range(P.MaxThreads)]
     )  # Per-thread commit info (pc, mispredict, branchTaken, etc.)
+    # ADR-0057 §6: the ONE machine-wide training presentation — exactly
+    # IssueWidth_Branch shared slots, forwarded verbatim from the
+    # BackwardCtrlBus by the Frontend.  BAC's resolve leg iterates THIS
+    # array (selecting each thread's slots by their `tid`), never a
+    # per-thread list.
+    train_presentation: List[TrainPresentationSlot] = field(
+        default_factory=lambda: [
+            TrainPresentationSlot() for _ in range(P.IssueWidth_Branch)
+        ]
+    )
+    # ADR-0057 train-path completion (ride-along): the winning squash's
+    # mispredict training resolve, forwarded verbatim from the
+    # BackwardCtrlBus.  Per thread; valid exactly on cycles where
+    # bc_commit_squash[tid] is set by the carrying beat (the corrective
+    # arm, or the fence-bulk arm for a companion absorbed by
+    # SquashAfterPending).  BAC consumes it on the P1 squash leg — it
+    # never enters the train buffer.
+    bc_train_companion: List[Optional["BranchResolve"]] = field(
+        default_factory=lambda: [None] * P.MaxThreads
+    )
     bc_bb_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )  # BasicBlockIdxWidth per thread (for squash)
@@ -84,6 +108,13 @@ class BACBackwardCtrlBus:
         return {
             "bc_commit_squash": list(self.bc_commit_squash),
             "commit_info": [ci.to_dict() for ci in self.commit_info],
+            "train_presentation": [
+                slot.to_dict() for slot in self.train_presentation
+            ],
+            "bc_train_companion": [
+                comp.to_dict() if comp is not None else None
+                for comp in self.bc_train_companion
+            ],
             "bc_bb_idx": [_u8(v) for v in self.bc_bb_idx],
             "bc_commit_bb_idx": [
                 _u8(v) if v is not None else None
@@ -115,6 +146,22 @@ class BACBackwardCtrlBus:
                 for x in d.get(
                     "commit_info",
                     [CommitInfo().to_dict() for _ in range(P.MaxThreads)],
+                )
+            ],
+            train_presentation=[
+                TrainPresentationSlot.from_dict(x)
+                for x in d.get(
+                    "train_presentation",
+                    [
+                        TrainPresentationSlot().to_dict()
+                        for _ in range(P.IssueWidth_Branch)
+                    ],
+                )
+            ],
+            bc_train_companion=[
+                BranchResolve.from_dict(x) if x is not None else None
+                for x in d.get(
+                    "bc_train_companion", [None] * P.MaxThreads
                 )
             ],
             bc_bb_idx=d.get("bc_bb_idx", [0] * P.MaxThreads),

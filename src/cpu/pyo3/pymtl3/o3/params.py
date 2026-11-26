@@ -128,6 +128,11 @@ class O3Params:
     # Dependents broadcast per-cycle throttle (round-robin SQ cursor) --
     # decoupled from LoadPorts (§1.12).
     DependentBroadcastWidth = 4
+    # ADR-0057 §1: vector-load return paths into WriteBack (the LSQ's
+    # vector return is a single merged path in v1, hence 1).  Named so the
+    # WritebackWidth_Vec / SbWbSetPeak_Vec formulas below derive from it
+    # rather than embedding the count.
+    VLoadPorts = 1
     # D-Cache port widths -- independent parameters, NOT derived.
     DcacheReadPorts = 3  # load PA-read width (default = LoadPorts)
     DcacheWritePorts = 1  # store PA-write width; W-wide TSO issue cap
@@ -344,40 +349,24 @@ class O3Params:
     # Per-cluster issue widths (ADR 0008 — 5 IQ+FU clusters: Int, Float, Branch, Vector, Mem)
     IssueWidth_Int = 4
     IssueWidth_Float = 2
-    IssueWidth_Branch = 1
+    # ADR-0057 §2: the branch issue width matches the two BranchFUs (the
+    # CsrSFU never produces a training event, so this is the BranchFU
+    # count, NOT NumFUs_Branch = 3).  Every branch-derived width in
+    # ADR-0057 is a formula of this parameter.
+    IssueWidth_Branch = 2
     IssueWidth_Vector = 1
     # IssueWidth_Mem is DELETED (LSQ refactor 2026-09-30): the mem-cluster
     # issue width is NumFUs_Mem = LoadPorts + storeAddrPorts (AGU count;
     # asserted against the FU_Mem table below).
     NumFUs_Mem = LoadPorts + storeAddrPorts  # = 5
 
-    # Writeback stage width (per-cycle completion bandwidth cap)
-    WritebackWidth = 2
-
-    # ADR 0010: per-class WritePorts derivation
-    # WritePorts[class] = min(WritebackWidth, sum(IssueWidth_c for clusters writing to class))
-    # Spec §7, PhysRegFile_Block_Spec §2.2, §3.5, ADR 0010 cluster→class mapping.
-    WritePorts_Int = min(
-        WritebackWidth, IssueWidth_Int + IssueWidth_Branch + NumFUs_Mem
-    )  # written by Int/Branch/Mem clusters
-    WritePorts_Float = min(
-        WritebackWidth, IssueWidth_Float + NumFUs_Mem
-    )  # written by Float/Mem clusters
-    WritePorts_Vec = min(
-        WritebackWidth, IssueWidth_Vector + NumFUs_Mem
-    )  # written by Vector/Mem clusters
-    WritePorts_VecElem = min(
-        WritebackWidth, IssueWidth_Vector
-    )  # written by Vector cluster only
-    WritePorts_VecPred = min(
-        WritebackWidth, IssueWidth_Vector
-    )  # written by Vector cluster only
-    WritePorts_Mat = min(
-        WritebackWidth, IssueWidth_Vector
-    )  # written by Vector cluster only
-    WritePorts_CC = min(
-        WritebackWidth, IssueWidth_Int + IssueWidth_Float
-    )  # written by Int/Float clusters; 0 for RISC-V (NumPhysCCRegs=0)
+    # ADR-0057 §1: the global WritebackWidth processing cap is DELETED.
+    # WriteBack processes under per-class widths (WritebackWidth_<class>),
+    # and the per-class PRF write ports equal the class width
+    # (WritePorts[class] := WritebackWidth_<class>, superseding ADR-0010's
+    # capped derivation; ADR-0010's producer-bound mapping survives as
+    # that assertion).  Both are formulas over the FU tables, so they are
+    # derived AFTER the FU configuration below (search "ADR-0057 §1").
 
     # Per-class read ports (Spec §7 — ReadPorts[class])
     # Driver: IQ select logic must limit per-cycle reads to ReadPorts[class] per class.
@@ -421,11 +410,12 @@ class O3Params:
 
     # Scoreboard pending-slot dimensions (Spec §2.2, §7).
     # pending_unset:  MaxRenameWidth × MaxDestRegs slots
-    # pending_wb_set: WritebackWidth × MaxDestRegs slots
+    # pending_wb_set: ADR-0057 §7 — the SUM of the per-class production
+    #   peaks (SbWbSetPeak_<class>), derived with the FU tables below
+    #   (search "ADR-0057 §7"); the set is partitioned per register class.
     # pending_sq_set: SquashWidth × MaxDestRegs slots
     # getReg ports:   MaxRenameWidth × MaxSrcRegs slots
     SbPendingUnsetSize = MaxWidth * MaxDestRegs
-    SbPendingWbSetSize = WritebackWidth * MaxDestRegs
     SbPendingSqSetSize = SquashWidth * MaxDestRegs
     SbGetRegPorts = MaxWidth * MaxSrcRegs
 
@@ -814,13 +804,86 @@ class O3Params:
     CompletionWidth_Vector = min(IssueWidth_Vector, NumFUs_Vector)
     CompletionWidth_Mem = NumFUs_Mem  # issue width == AGU count (LSQ refactor)
 
+    # ===================================================================
+    # ADR-0057 §1: per-class writeback widths — FORMULAS over the FU
+    # tables above, never hardcoded literals.  WriteBack's Phase 2 spends
+    # these per class; a multi-class bundle defers WHOLE unless every
+    # class it writes has width left (whole-bundle deferral replaces the
+    # old silent per-dest skip).
+    # ===================================================================
+    WritebackWidth_Int = NumFUs_Int + DcacheReadPorts + 1  # = 10
+    WritebackWidth_Float = NumFUs_Float + DcacheReadPorts  # = 7
+    WritebackWidth_Vec = NumFUs_Vector + VLoadPorts  # = 4
+    WritebackWidth_FFlags = NumFUs_Float  # = 4
+    WritebackWidth_VecElem = IssueWidth_Vector  # = 1 (small class)
+    WritebackWidth_VecPred = IssueWidth_Vector  # = 1 (small class)
+    WritebackWidth_Mat = IssueWidth_Vector  # = 1 (small class)
+    # CC is a small class by elimination (ADR-0057 §1 names VecElem /
+    # VecPred / Mat; NumPhysCCRegs = 0 for RISC-V, so this is inert).
+    WritebackWidth_CC = IssueWidth_Vector  # = 1 (small class)
+    # No-write / faulting completions (effective class mask = empty)
+    # spend this per-thread budget in Phase 2 instead of a class width.
+    WritebackWidth_Control = 2  # per thread (ADR-0057 §1)
+
+    # ADR-0057 §1: per-class PRF write ports EQUAL the class width
+    # (WritePorts[class] := WritebackWidth_<class>).  Exact because a
+    # bundle carries at most one dest per register class.
+    WritePorts_Int = WritebackWidth_Int
+    WritePorts_Float = WritebackWidth_Float
+    WritePorts_Vec = WritebackWidth_Vec
+    WritePorts_VecElem = WritebackWidth_VecElem
+    WritePorts_VecPred = WritebackWidth_VecPred
+    WritePorts_Mat = WritebackWidth_Mat
+    WritePorts_CC = WritebackWidth_CC
+    WritePorts_FFlags = WritebackWidth_FFlags
+
+    # ADR-0057 §6: BAC per-thread training buffer depth.
+    BACTrainBufDepth = IssueWidth_Branch * CPredTrainBufDepth  # = 4
+
+    # ADR-0057 (Supersessions): SQStore's borrowed width is renamed — its
+    # value is its own (the SQ head batch-pop width), no longer the
+    # deleted global's.
+    SQCompletePopWidth = 2
+
+    # ===================================================================
+    # ADR-0057 §7: Scoreboard production peaks — all writers of a class
+    # completing in one cycle.  Deliberately NOT the §1 processing
+    # widths: Int's peak (12) exceeds its processing width (10) and
+    # FFlags' peak (5) exceeds its (4); sizing acceptance from the
+    # processing width would overflow on exactly the maximal-alignment
+    # cycle.  The pending_wb_set partitions per class at these sizes and
+    # takes ALL requests; a residual overflow is an invariant failure.
+    # ===================================================================
+    # BranchFU count, derived from the FU_Branch table's first entry
+    # (the BranchFU row) — not NumFUs_Branch, which includes the CsrSFU.
+    NumBranchFUs = FU_Branch[0][4]  # = 2
+    # Int writers: Int cluster (6) + BranchFU (2) + CsrSFU (1) = 9 FUs,
+    # plus the LSQ's scalar load returns.
+    SbWbSetPeak_Int = (NumFUs_Int + NumBranchFUs + 1) + DcacheReadPorts  # = 12
+    SbWbSetPeak_Float = NumFUs_Float + DcacheReadPorts  # = 7
+    SbWbSetPeak_Vec = NumFUs_Vector + VLoadPorts  # = 4
+    SbWbSetPeak_FFlags = NumFUs_Float + 1  # = 5 (the +1 is the CsrSFU)
+    # Small classes (VecElem / VecPred / Mat / CC / Misc) take their
+    # peaks from the vector FU count (ADR-0057 §7).
+    SbWbSetPeak_Small = NumFUs_Vector  # = 3
+    # Total pending_wb_set slots = sum of the per-class partitions
+    # (9 classes: Int, Float, Vec, FFlags + 5 small).
+    SbPendingWbSetSize = (
+        SbWbSetPeak_Int
+        + SbWbSetPeak_Float
+        + SbWbSetPeak_Vec
+        + SbWbSetPeak_FFlags
+        + 5 * SbWbSetPeak_Small
+    )  # = 43
+
     # --- issueToExecuteDelay (Spec §4.1, §7) ---
     issueToExecuteDelay = 1  # IQ writes at N, ReadOperand consumes at N+1
 
     # --- D9: fflags write/read port counts (D9-1) ---
-    # The renamable fflags class's physical SRAM lives in CSRFileCL with
-    # 2R+2W ports matching the FP completion/issue bandwidth (WritebackWidth
-    # = 2 / FP FU count). Both counts are pymtl3 parameters derived from
-    # the FP FU config.
-    WritePorts_FFlags = min(WritebackWidth, NumFUs_Float)
-    ReadPorts_FFlags = min(WritebackWidth, NumFUs_Float)
+    # The renamable fflags class's physical SRAM lives in CSRFileCL.
+    # ADR-0057 §1: the WRITE port count is the class width
+    # (WritePorts_FFlags := WritebackWidth_FFlags, derived with the
+    # ADR-0057 block above).  The READ port count is not an ADR-0057
+    # width; it keeps its pre-ADR value, restated as a formula over the
+    # FP issue width (min(IssueWidth_Float, NumFUs_Float) = 2).
+    ReadPorts_FFlags = min(IssueWidth_Float, NumFUs_Float)
