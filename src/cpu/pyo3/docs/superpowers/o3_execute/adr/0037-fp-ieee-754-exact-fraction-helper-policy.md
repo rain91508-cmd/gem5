@@ -63,3 +63,11 @@ The helpers serve as the golden reference for RTL verification.
 O3_Execution_Spec §4.1 records the implicit-fflags-dest contract (ADR 0007);
 this ADR records the compute-layer policy. Related: ADR 0036 (flw NaN-box),
 ADR 0038 (FP-CSR aliasing).
+
+## Amendment (2026-11-27) — SIG-B rounding-mode landing
+
+Two landings extend this decision (commits 8189409876 and 71c3e25da2); the decision text above is unchanged.
+
+- The single RNE rounding step is now mode-parameterized. The helpers round under the effective rounding mode: the instruction's own static rounding-mode field when it encodes a mode, otherwise the value of the frm CSR, supplied to the compute bodies as a field of the FPU dataclasses. `_ieee_round` takes the mode as a parameter, as do the helpers built on it.
+- The exact-arithmetic policy is unchanged, but the core is now exact-integer arithmetic: each finite operand is carried as an exact integer mantissa with its exponent, and the integer core's results are bit-identical to the `Fraction` implementation it replaced (established by differential comparison before landing). Exact intermediate values and a single rounding remain the policy; no external dependency was added.
+- The host-double result paths are retired for the scalar ops: result bits no longer come from `struct` round-trips through host doubles. The exact core produces the bits and the flags under every mode.
