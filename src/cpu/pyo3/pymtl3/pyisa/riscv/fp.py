@@ -378,9 +378,11 @@ def _div_bits(a_bits, b_bits, fmt, rm=RM_RNE):
         return _FpResult(sign << sign_shift, 0)  # +-0
     if a_zero:
         return _FpResult(sign << sign_shift, 0)  # +-0
-    # Finite / finite: exact quotient, single rounding under rm.
-    q_exact = fmt["bits_to_fraction"](a_bits) / fmt["bits_to_fraction"](b_bits)
-    result_bits, flags = _ieee_round(q_exact, fmt, rm)
+    # Finite / finite: exact quotient, single rounding under rm (WS-C:
+    # integer ratio rounding, no Fraction quotient is ever formed).
+    _dsa, _ma, _ea = _decode_finite(a_bits, fmt)
+    _dsb, _mb, _eb = _decode_finite(b_bits, fmt)
+    result_bits, flags = _round_ratio(sign, _ma, _mb, _ea - _eb, fmt, rm)
     _fdiv_diag("div", a_bits, b_bits, result_bits, flags)
     return _FpResult(result_bits, flags)
 
@@ -1202,71 +1204,223 @@ def _overflow_bits(rm, sign, fmt):
     return (bits, FFLAG_OF | FFLAG_NX)
 
 
+
+# ---------------------------------------------------------------------------
+# WS-C (2026-11-27): exact integer core. A finite FP value is a dyadic
+# rational (-1)**sign * M * 2**E with M a non-negative int; the triple
+# (sign, M, E) is EXACT (no Fraction, no host float). Every rounding
+# decision compares an exact integer remainder against the exact half-LSB,
+# so results are bit-identical to the Fraction core for every input
+# (equivalence argument: /Local/chenpeng/ws52-c/EQUIVALENCE.md).
+# ---------------------------------------------------------------------------
+
+
+def _decode_finite(bits, fmt):
+    """(sign, M, E) with value = (-1)**sign * M * 2**E, M >= 0 int.
+
+    Finite inputs only (zero, subnormal, normal)."""
+    frac_bits = fmt["frac_bits"]
+    sign = (bits >> (fmt["nbits"] - 1)) & 1
+    exp = (bits >> frac_bits) & fmt["exp_mask"]
+    frac = bits & fmt["frac_mask"]
+    if exp == 0:
+        return (sign, frac, fmt["emin"] - frac_bits)
+    return (sign, (1 << frac_bits) | frac, exp - fmt["bias"] - frac_bits)
+
+
+def _inc_decision(rm, cmp_half, inexact, kept_odd, sign):
+    """Magnitude increment decision; cmp_half compares the discarded
+    remainder against exactly one half of the kept LSB (-1/0/+1)."""
+    if not inexact:
+        return False
+    if rm == RM_RNE:
+        return cmp_half > 0 or (cmp_half == 0 and bool(kept_odd))
+    if rm == RM_RMM:
+        return cmp_half >= 0
+    if rm == RM_RTZ:
+        return False
+    if rm == RM_RDN:
+        return sign == 1
+    if rm == RM_RUP:
+        return sign == 0
+    return False
+
+
+def _round_finish_normal(sign, kept, inexact, e_val, fmt, rm):
+    """Assemble a normal result from the rounded (frac_bits+1)-bit mantissa."""
+    frac_bits = fmt["frac_bits"]
+    if kept == (1 << (frac_bits + 1)):
+        kept = 1 << frac_bits
+        e_val += 1
+    if e_val > fmt["emax"]:
+        return _overflow_bits(rm, sign, fmt)
+    bits = (
+        (sign << (fmt["nbits"] - 1))
+        | ((e_val + fmt["bias"]) << frac_bits)
+        | (kept - (1 << frac_bits))
+    )
+    return (bits, FFLAG_NX if inexact else 0)
+
+
+def _round_finish_subnormal(sign, k, inexact, fmt):
+    """Assemble a subnormal-grid result from rounded LSB count k."""
+    frac_bits = fmt["frac_bits"]
+    if k == 0:
+        return (
+            sign << (fmt["nbits"] - 1),
+            (FFLAG_UF | FFLAG_NX) if inexact else 0,
+        )
+    if k >= (1 << frac_bits):
+        # Rounded up to the minimum normal: tininess AFTER rounding, no UF.
+        return (
+            (sign << (fmt["nbits"] - 1)) | (1 << frac_bits),
+            FFLAG_NX if inexact else 0,
+        )
+    return (
+        (sign << (fmt["nbits"] - 1)) | k,
+        (FFLAG_UF | FFLAG_NX) if inexact else 0,
+    )
+
+
+def _round_int(sign, M, E, fmt, rm):
+    """Round (-1)**sign * M * 2**E (M >= 0 int) to ``fmt`` under ``rm``.
+
+    Returns (bits, flags) exactly as ``_ieee_round`` does for the same
+    mathematical value."""
+    if M == 0:
+        return (sign << (fmt["nbits"] - 1), 0)
+    frac_bits = fmt["frac_bits"]
+    emin = fmt["emin"]
+    bl = M.bit_length()
+    e_val = E + bl - 1
+    if e_val >= emin:
+        shift = bl - (frac_bits + 1)
+        if shift > 0:
+            kept = M >> shift
+            rem = M & ((1 << shift) - 1)
+            half = 1 << (shift - 1)
+            cmp_half = (rem > half) - (rem < half)
+            inexact = rem != 0
+        else:
+            kept = M << (-shift)
+            cmp_half = -1
+            inexact = False
+        if _inc_decision(rm, cmp_half, inexact, kept & 1, sign):
+            kept += 1
+        return _round_finish_normal(sign, kept, inexact, e_val, fmt, rm)
+    # Subnormal grid: LSB = 2**(emin - frac_bits).
+    shift = (emin - frac_bits) - E
+    if shift > 0:
+        k = M >> shift
+        rem = M & ((1 << shift) - 1)
+        half = 1 << (shift - 1)
+        cmp_half = (rem > half) - (rem < half)
+        inexact = rem != 0
+    else:
+        k = M << (-shift)
+        cmp_half = -1
+        inexact = False
+    if _inc_decision(rm, cmp_half, inexact, k & 1, sign):
+        k += 1
+    return _round_finish_subnormal(sign, k, inexact, fmt)
+
+
+def _round_ratio(sign, N, D, E, fmt, rm):
+    """Round (-1)**sign * (N / D) * 2**E (N, D > 0 ints) to ``fmt``.
+
+    Returns (bits, flags) exactly as ``_ieee_round`` does for the same
+    mathematical value; the half comparison is 2*rem vs D, exact."""
+    frac_bits = fmt["frac_bits"]
+    emin = fmt["emin"]
+    t = N.bit_length() - D.bit_length()
+    if t >= 0:
+        ge = N >= (D << t)
+    else:
+        ge = (N << (-t)) >= D
+    e_val = E + t if ge else E + t - 1
+    if e_val >= emin:
+        se = E - e_val + frac_bits
+        if se >= 0:
+            num, den = N << se, D
+        else:
+            num, den = N, D << (-se)
+        kept = num // den
+        rem = num - kept * den
+        cmp_half = (2 * rem > den) - (2 * rem < den)
+        inexact = rem != 0
+        if _inc_decision(rm, cmp_half, inexact, kept & 1, sign):
+            kept += 1
+        return _round_finish_normal(sign, kept, inexact, e_val, fmt, rm)
+    se = E - (emin - frac_bits)
+    if se >= 0:
+        num, den = N << se, D
+    else:
+        num, den = N, D << (-se)
+    k = num // den
+    rem = num - k * den
+    cmp_half = (2 * rem > den) - (2 * rem < den)
+    inexact = rem != 0
+    if _inc_decision(rm, cmp_half, inexact, k & 1, sign):
+        k += 1
+    return _round_finish_subnormal(sign, k, inexact, fmt)
+
+
+def _sqrt_round_int(M, E, fmt, rm):
+    """Round sqrt(M * 2**E) (M > 0 int) into ``fmt``; result positive.
+
+    Integer form of ``_sqrt_round``: the candidate mantissa is ``isqrt``
+    of the scaled exact value; the midpoint comparison 4T vs (2*m0+1)**2
+    is exact integer arithmetic. Returns (bits, flags)."""
+    frac_bits = fmt["frac_bits"]
+    bias = fmt["bias"]
+    emin = fmt["emin"]
+    bl = M.bit_length()
+    e_val = E + bl - 1
+    adj = e_val % 2
+    es = (e_val - adj) // 2
+    if es >= emin:
+        T = M << (adj + 2 * frac_bits - (bl - 1))
+        m0 = math.isqrt(T)
+        inexact = m0 * m0 != T
+        above = 4 * T > (2 * m0 + 1) * (2 * m0 + 1)
+        tie = 4 * T == (2 * m0 + 1) * (2 * m0 + 1)
+        m = m0 + (1 if _sqrt_inc(rm, inexact, above, tie, m0) else 0)
+        if m == (1 << (frac_bits + 1)):
+            m = 1 << frac_bits
+            es += 1
+        bits = ((es + bias) << frac_bits) | (m - (1 << frac_bits))
+        return (bits, FFLAG_NX if inexact else 0)
+    T = M << (E + 2 * (frac_bits - emin))
+    m0 = math.isqrt(T)
+    inexact = m0 * m0 != T
+    above = 4 * T > (2 * m0 + 1) * (2 * m0 + 1)
+    tie = 4 * T == (2 * m0 + 1) * (2 * m0 + 1)
+    k = m0 + (1 if _sqrt_inc(rm, inexact, above, tie, m0) else 0)
+    flags = (FFLAG_UF | FFLAG_NX) if inexact else 0
+    if k == 0:
+        return (0, flags)
+    if k >= (1 << frac_bits):
+        return (1 << frac_bits, FFLAG_NX if inexact else 0)
+    return (k, flags)
+
+
 def _ieee_round(q, fmt, rm=RM_RNE):
     """Round an exact signed Fraction q to the IEEE format in ``fmt``.
 
     Mode-parameterized (SIG-B): ``rm`` is one of RM_RNE/RM_RTZ/RM_RDN/
     RM_RUP/RM_RMM (default RNE, preserving every pre-SIG-B caller).
     Returns (bits, flags) with flags subset of {OF, UF, NX}. Assumes q is
-    finite (no NaN/Inf). The overflow disposition is applied AFTER the
-    rounding decision (directed modes can round a just-over-max value
-    back to max-finite, and RUP can push a just-under value to Inf).
-    A zero q returns +0 bits; callers own the sign of exact-zero results
-    (RDN cancellation rule, SS4.1 of the SIG-B design).
+    finite (no NaN/Inf). A zero q returns +0 bits; callers own the sign of
+    exact-zero results (RDN cancellation rule, SS4.1 of the SIG-B design).
+
+    WS-C: implemented on the exact integer core (``_round_ratio`` on
+    q.numerator / q.denominator) -- bit-identical to the former Fraction
+    walk for every q, with no Fraction arithmetic performed.
     """
-    nbits = fmt["nbits"]
-    frac_bits = fmt["frac_bits"]
-    bias = fmt["bias"]
-    emin = fmt["emin"]
-    emax = fmt["emax"]
-    sign_shift = nbits - 1
     if q == 0:
         return (0, 0)
     sign = 1 if q < 0 else 0
-    q = abs(q)
-    q, e = _frac_norm(q)
-    if e < emin:
-        # Subnormal path: round q to the nearest multiple of the subnormal
-        # LSB 2^(emin-frac_bits). k = value / LSB is a Fraction.
-        k = q * (Fraction(2) ** (e - emin + frac_bits))
-        ki = k.numerator // k.denominator
-        rem = k - ki
-        if _round_inc(rm, rem, ki, sign):
-            ki += 1
-        inexact = rem != 0
-        if ki == 0:
-            return (
-                sign << sign_shift,
-                (FFLAG_UF | FFLAG_NX) if inexact else 0,
-            )
-        if ki >= (1 << frac_bits):
-            # Rounded up to the minimum normal: RISC-V detects tininess
-            # AFTER rounding, so no UF (ACT4 fmadd.d-06 test 6422).
-            return (
-                (sign << sign_shift) | (1 << frac_bits),
-                FFLAG_NX if inexact else 0,
-            )
-        return (
-            (sign << sign_shift) | ki,
-            (FFLAG_UF | FFLAG_NX) if inexact else 0,
-        )
-    # Normal path: M = q * 2^frac_bits in [2^frac_bits, 2^(frac_bits+1)).
-    M = q * (1 << frac_bits)
-    mi = M.numerator // M.denominator
-    rem = M - mi
-    if _round_inc(rm, rem, mi, sign):
-        mi += 1
-    inexact = rem != 0
-    if mi == (1 << (frac_bits + 1)):
-        # Mantissa carry into the exponent.
-        mi = 1 << frac_bits
-        e += 1
-    if e > emax:
-        return _overflow_bits(rm, sign, fmt)
-    mant = mi - (1 << frac_bits)
-    exp = e + bias
-    bits = (sign << sign_shift) | (exp << frac_bits) | mant
-    return (bits, FFLAG_NX if inexact else 0)
+    return _round_ratio(sign, abs(q.numerator), q.denominator, 0, fmt, rm)
 
 
 def _arith2_bits(a_bits, b_bits, fmt, op, rm=RM_RNE):
@@ -1323,16 +1477,24 @@ def _arith2_bits(a_bits, b_bits, fmt, op, rm=RM_RNE):
             # e.g. Inf + -Inf.
             return _FpResult(fmt["default_nan"], FFLAG_NV)
         return _FpResult(fmt["float_to_bits"](r), 0)
-    # Both finite (incl. zeros and subnormals): exact Fraction path.
-    af = fmt["bits_to_fraction"](a_bits)
-    bf = fmt["bits_to_fraction"](b_bits)
-    if op == "add":
-        exact = af + bf
-    elif op == "sub":
-        exact = af - bf
+    # Both finite (incl. zeros and subnormals): exact integer path (WS-C).
+    sa, ma, ea = _decode_finite(a_bits, fmt)
+    sb, mb, eb = _decode_finite(b_bits, fmt)
+    if op == "mul":
+        exact_zero = ma == 0 or mb == 0
+        sign = sa ^ sb
+        M = ma * mb
+        E = ea + eb
     else:
-        exact = af * bf
-    if exact == 0:
+        sb_eff = sb if op == "add" else (sb ^ 1)
+        E = ea if ea < eb else eb
+        va = -ma if sa else ma
+        vb = -mb if sb_eff else mb
+        S = (va << (ea - E)) + (vb << (eb - E))
+        exact_zero = S == 0
+        sign = 1 if S < 0 else 0
+        M = -S if S < 0 else S
+    if exact_zero:
         # Exact-zero sign (SIG-B SS4.2): mul -> XOR of operand signs;
         # add/sub -> like-sign zeros keep their sign, mixed-sign zeros
         # and nonzero cancellation give -0 only under RDN.
@@ -1347,7 +1509,7 @@ def _arith2_bits(a_bits, b_bits, fmt, op, rm=RM_RNE):
             else:
                 zsign = 1 if rm == RM_RDN else 0
         return _FpResult(zsign << sign_shift, 0)
-    result_bits, flags = _ieee_round(exact, fmt, rm)
+    result_bits, flags = _round_int(sign, M, E, fmt, rm)
     return _FpResult(result_bits, flags)
 
 
@@ -1459,8 +1621,8 @@ def _sqrt_bits(a_bits, fmt, rm=RM_RNE):
         return _FpResult(sign << sign_shift, 0)  # sqrt(±0) = ±0
     if sign:
         return _FpResult(fmt["default_nan"], FFLAG_NV)  # negative → NaN + NV
-    exact = fmt["bits_to_fraction"](a_bits)
-    result_bits, flags = _sqrt_round(exact, fmt, rm)
+    _ss, _M, _E = _decode_finite(a_bits, fmt)
+    result_bits, flags = _sqrt_round_int(_M, _E, fmt, rm)
     return _FpResult(result_bits, flags)
 
 
@@ -1527,23 +1689,22 @@ def _fma_bits(a_bits, b_bits, c_bits, fmt, sp, sc, rm=RM_RNE):
         return _FpResult(
             (c_eff_sign << sign_shift) | (inf_exp << frac_bits), 0
         )
-    # Finite path: exact Fraction fused value, single rounding.
-    af = fmt["bits_to_fraction"](a_bits)
-    bf = fmt["bits_to_fraction"](b_bits)
-    cf = fmt["bits_to_fraction"](c_bits)
-    prod = af * bf
-    if sp == -1:
-        prod = -prod
-    addend = cf
-    if sc == -1:
-        addend = -addend
-    fused = prod + addend
-    if fused == 0:
+    # Finite path: exact integer fused value, single rounding (WS-C).
+    _fsa, ma, ea = _decode_finite(a_bits, fmt)
+    _fsb, mb, eb = _decode_finite(b_bits, fmt)
+    _fsc, mc, ec = _decode_finite(c_bits, fmt)
+    Mp = ma * mb
+    Ep = ea + eb
+    addend_neg = (c_sign == 1) ^ (sc == -1)
+    E = Ep if Ep < ec else ec
+    vp = -Mp if prod_sign else Mp
+    vc = -mc if addend_neg else mc
+    S = (vp << (Ep - E)) + (vc << (ec - E))
+    if S == 0:
         # Exact zero (SIG-B SS4.5): both-zero case keeps its sign when
         # product and addend zeros share it; mixed-sign zeros and
         # nonzero cancellation give -0 only under RDN.
         if (a_zero or b_zero) and c_zero:
-            addend_neg = (c_sign == 1) ^ (sc == -1)
             if prod_sign == 1 and addend_neg:
                 return _FpResult(1 << sign_shift, 0)
             if prod_sign == 0 and not addend_neg:
@@ -1552,31 +1713,42 @@ def _fma_bits(a_bits, b_bits, c_bits, fmt, sp, sc, rm=RM_RNE):
                 (1 if rm == RM_RDN else 0) << sign_shift, 0
             )
         return _FpResult((1 if rm == RM_RDN else 0) << sign_shift, 0)
-    bits, flags = _ieee_round(fused, fmt, rm)
-    # FMA tininess at the min-normal boundary (ACT4 fmadd.d-06 test
-    # 6422 vs fmadd.d-07 test 7286 / fmsub.d-07 test 7124): when the
-    # exact value is tiny but rounds UP to min normal, UF is raised
-    # iff the dominant operand (product vs effective addend) is itself
-    # subnormal-range -- i.e. tininess follows the dominant operand's
-    # exponent, not the rounded result. A normal min-normal addend
-    # suppresses UF; a subnormal addend raises it.
-    if (
-        flags & FFLAG_NX
-        and (bits & fmt["exp_mask"] << frac_bits) == (1 << frac_bits)
-        and (bits & frac_mask) == 0
-    ):
-        _, e_fused = _frac_norm(fused if fused > 0 else -fused)
-        if e_fused < fmt["emin"]:
-            if c_zero:
-                e_dom = None
-            elif c_exp == 0:
-                e_dom = fmt["emin"] - 1
+    sign = 1 if S < 0 else 0
+    M = -S if S < 0 else S
+    bits, flags = _round_int(sign, M, E, fmt, rm)
+    if flags & FFLAG_NX:
+        # FMA underflow at the min-normal boundary (ACT4 FMA *-07 family;
+        # F-fnmadd.s-07 case 114 is the failing vector of run 45953011587):
+        # for an inexact fused result the reference model (Sail) judges
+        # tininess on the EXACT value rounded to nearest-even onto the
+        # subnormal grid -- UF is raised iff that RNE grid rounding of
+        # |fused| is still tiny (< min normal) -- in addition to the
+        # ordinary after-rounding rule for subnormal/zero results, which
+        # _round_int has already applied. A directed rounding mode that
+        # pushes a grid-tiny exact value up to min normal therefore still
+        # raises UF, while an exact value whose RNE grid rounding reaches
+        # min normal does not. (Replaces the earlier dominant-operand
+        # exponent heuristic, which misjudged the case where the product
+        # contributes a substantial fraction of a subnormal LSB against a
+        # largest-subnormal addend.)
+        # WS-C2: WS-B's rule expressed on the integer core -- |fused| is
+        # M * 2**E, so its count in subnormal-LSB units is M * 2**(-shift)
+        # with shift = (emin - frac_bits) - E; the RNE grid rounding below
+        # is the exact integer form of the Fraction computation it
+        # replaces (floor, remainder vs exactly one half, ties-to-even).
+        if ((bits >> frac_bits) & exp_mask) == 0:
+            flags |= FFLAG_UF
+        else:
+            shift = (fmt["emin"] - frac_bits) - E
+            if shift <= 0:
+                ki = M << (-shift)
             else:
-                e_dom = c_exp - fmt["bias"]
-            if prod != 0:
-                _, e_prod = _frac_norm(prod if prod > 0 else -prod)
-                e_dom = e_prod if e_dom is None else max(e_dom, e_prod)
-            if e_dom is not None and e_dom < fmt["emin"]:
+                ki = M >> shift
+                rem = M & ((1 << shift) - 1)
+                half = 1 << (shift - 1)
+                if rem > half or (rem == half and (ki & 1)):
+                    ki += 1
+            if ki < (1 << frac_bits):
                 flags |= FFLAG_UF
             else:
                 flags &= ~FFLAG_UF
@@ -1981,24 +2153,36 @@ def f_to_int_rm(fs_bits, src_sew, rm, is_signed, nbits, sext_result):
         else:
             result = pos_max
     else:
-        v = fmt["bits_to_fraction"](fs_bits)
-        fl = v.numerator // v.denominator  # floor(v)
-        rem = v - fl  # in [0, 1)
+        _sgn, _M, _E = _decode_finite(fs_bits, fmt)
+        _S = -_M if _sgn else _M
+        if _E >= 0:
+            fl = _S << _E
+            rem_n = 0
+            _sh = 0
+        else:
+            _sh = -_E
+            fl = _S >> _sh  # floor division, also for negative _S
+            rem_n = _S - (fl << _sh)  # in [0, 2**_sh)
+        inexact = rem_n != 0
+        if _sh:
+            _cmp = (2 * rem_n > (1 << _sh)) - (2 * rem_n < (1 << _sh))
+        else:
+            _cmp = -1
         if rm == RM_RTZ:
-            r = fl if (v >= 0 or rem == 0) else fl + 1
+            r = fl if (_S >= 0 or not inexact) else fl + 1
         elif rm == RM_RDN:
             r = fl
         elif rm == RM_RUP:
-            r = fl + (1 if rem != 0 else 0)
+            r = fl + (1 if inexact else 0)
         elif rm == RM_RMM:
-            if rem > Fraction(1, 2):
+            if _cmp > 0:
                 r = fl + 1
-            elif rem == Fraction(1, 2):
-                r = fl + 1 if v >= 0 else fl
+            elif _cmp == 0:
+                r = fl + 1 if _S >= 0 else fl
             else:
                 r = fl
         else:  # RM_RNE
-            if rem > Fraction(1, 2) or (rem == Fraction(1, 2) and (fl & 1)):
+            if _cmp > 0 or (_cmp == 0 and (fl & 1)):
                 r = fl + 1
             else:
                 r = fl
@@ -2006,7 +2190,7 @@ def f_to_int_rm(fs_bits, src_sew, rm, is_signed, nbits, sext_result):
             flags = FFLAG_NV
             result = pos_max if r > pos_max else neg_min
         else:
-            flags = FFLAG_NX if Fraction(r) != v else 0
+            flags = FFLAG_NX if inexact else 0
             result = r
     if sext_result:
         mask = (1 << nbits) - 1
@@ -2110,9 +2294,8 @@ def float_to_bits_cvt(Fs1_bits, src_sew, dest_sew, rm=RM_RNE):
         if fs == 0.0:
             sign = (Fs1_bits >> (src_sew - 1)) & 1
             return (sign << (dest_sew - 1), flags)
-        bits, cvt_flags = _ieee_round(
-            src_fmt["bits_to_fraction"](Fs1_bits), dest_fmt, rm
-        )
+        _csgn, _cM, _cE = _decode_finite(Fs1_bits, src_fmt)
+        bits, cvt_flags = _round_int(_csgn, _cM, _cE, dest_fmt, rm)
         return (bits, flags | cvt_flags)
     if dest_sew == 16:
         bits = float16_to_bits(fs)
@@ -2153,4 +2336,5 @@ def int_to_float_cvt(i, dest_sew, rm=RM_RNE):
         exception-flag bits for the fflags chain.
     """
     fmt = {16: _F16_FMT, 32: _F32_FMT, 64: _F64_FMT}[dest_sew]
-    return _ieee_round(Fraction(int(i)), fmt, rm)
+    _iv = int(i)
+    return _round_int(1 if _iv < 0 else 0, abs(_iv), 0, fmt, rm)
