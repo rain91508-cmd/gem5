@@ -470,11 +470,11 @@ class TestP16P17CsrWarlLegalization:
         assert dut.read(tid=0, csr_num=0x302) == 0xB109
 
     def test_medeleg_masks_to_delegable_set(self):
-        """Non-delegable bits are dropped (gold mask 0x8B3FE with C set)."""
+        """Non-delegable bits are dropped (gold mask 0xF8B3FE with C set)."""
         dut = make_csr_file()
         dut.write(tid=0, csr_num=0x302, value=0xFFFFFFFFFFFFFFFF)
         dut.sim_tick()
-        assert dut.read(tid=0, csr_num=0x302) == 0x8B3FE
+        assert dut.read(tid=0, csr_num=0x302) == 0xF8B3FE
 
     def test_misa_write_preserves_unwritable_letters(self):
         """I/E/S/U/MXL come from the old value; writable letters MABFDQCHV

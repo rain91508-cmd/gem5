@@ -1640,6 +1640,19 @@ class FUPoolCL(Component):
 
             od = operands_data  # shorthand
 
+            # SIG-B transport (design SS3, option i): the dynamic frm for
+            # the FPU categories rides the D9 implicit fflags source --
+            # the LAST operands_data slot (same slot/expression FUPool
+            # uses post-compute for the fflags dest). Its bits [7:5] are
+            # the speculative, program-order-correct frm. Default 0
+            # (= RNE) when the slot is absent.
+            _fflags_idx = max(0, getattr(inst, "numSrcRegs", 1) - 1)
+            _frm = (
+                (od[_fflags_idx] >> 5) & 0x7
+                if 0 <= _fflags_idx < len(od)
+                else 0
+            )
+
             # --- Int cluster ---
             if category == "INT_ALU_RR":
                 return IntAluRROperands(
@@ -1773,6 +1786,7 @@ class FUPoolCL(Component):
                     src_val_1=_nan_box_fp_operand(
                         od[1] if len(od) > 1 else 0, _fp_w
                     ),
+                    frm=_frm,
                 )
             elif category == "FPU_RI":
                 _fp_w = _fp_inst_read_width(inst)
@@ -1780,6 +1794,7 @@ class FUPoolCL(Component):
                     src_val_0=_nan_box_fp_operand(
                         od[0] if len(od) > 0 else 0, _fp_w
                     ),
+                    frm=_frm,
                 )
             elif category == "FPU_FMA":
                 _fp_w = _fp_inst_read_width(inst)
@@ -1793,6 +1808,7 @@ class FUPoolCL(Component):
                     src_val_2=_nan_box_fp_operand(
                         od[2] if len(od) > 2 else 0, _fp_w
                     ),
+                    frm=_frm,
                 )
             elif category == "FPU_COMPARE":
                 _fp_w = _fp_inst_read_width(inst)
@@ -1820,10 +1836,12 @@ class FUPoolCL(Component):
                         od[0] if len(od) > 0 else 0,
                         _fp_inst_read_width(inst),
                     ),
+                    frm=_frm,
                 )
             elif category == "FPU_INT_TO_FLOAT":
                 return FpuIntToFloatOperands(
                     src_val_0=od[0] if len(od) > 0 else 0,
+                    frm=_frm,
                 )
             elif category == "FPU_FLI":
                 return FpuFliOperands(imm=getattr(inst, "imm", 0))

@@ -532,19 +532,56 @@ def main():
         )
         return 2
 
+    # The arch runner's per-test intermediates (results/rows/row-*.txt,
+    # written by run_all_arch_tests.sh) are NOT standalone suite files:
+    # persist_results() copies every one of those lines verbatim into the
+    # combined suite file (results/arch-test-<shard>.txt, carrying its
+    # `# suite=arch-test-p` header), and the CI artifacts upload the whole
+    # results/ tree. Parsing the row-*.txt files as suites therefore counted
+    # every arch test twice -- and the duplicate carried the filename as its
+    # suite (`row-<test>.txt`, from parse_file's default), which does not
+    # match the gate's report-only /^arch-test-/ suite exclusion, so
+    # report-only arch failures leaked into the gating count.
+    #
+    # Fix: parse the real suite files first, then drop a row-*.txt row only
+    # when the same test is already present under an arch-test-* suite (the
+    # combined file is authoritative -- persist_results() cats the row lines
+    # into it verbatim). A row-*.txt row with no combined-file counterpart is
+    # KEPT (under its filename suite): if a combined file is ever lost from
+    # an artifact, its tests stay visible and counted once instead of
+    # silently vanishing (or, for a rows-only tree, emptying the report).
+    # No other runner emits row-*.txt files (checked run_*.sh: only
+    # run_all_arch_tests.sh does; block tests are JUnit XML, the -p-/-v-/
+    # cosim runners persist one combined file each), and a hypothetical
+    # non-arch row-*.txt row is kept unless its test is an arch-test row.
+    def _is_row_intermediate(path):
+        base = os.path.basename(path)
+        return base.startswith("row-") and base.endswith(".txt")
+
+    core_paths = [p for p in paths if not _is_row_intermediate(p)]
+    row_paths = [p for p in paths if _is_row_intermediate(p)]
+
     rows, metas = [], []
-    for p in paths:
-        parse = parse_junit if p.endswith((".xml", ".junit")) else parse_file
+
+    def _parse_into(path, keep):
+        parse = parse_junit if path.endswith((".xml", ".junit")) else parse_file
         try:
-            meta, rs = parse(p)
+            meta, rs = parse(path)
         except ET.ParseError as exc:
             print(
-                f"::warning::could not parse {p} as junit xml: {exc}",
+                f"::warning::could not parse {path} as junit xml: {exc}",
                 file=sys.stderr,
             )
-            continue
+            return
+        rs = [r for r in rs if keep(r)]
         metas.append(meta)
-        rows += rs
+        rows.extend(rs)
+
+    for p in core_paths:
+        _parse_into(p, lambda r: True)
+    arch_tests = {r["test"] for r in rows if r["suite"].startswith("arch-test-")}
+    for p in row_paths:
+        _parse_into(p, lambda r: r["test"] not in arch_tests)
 
     if not rows:
         print(

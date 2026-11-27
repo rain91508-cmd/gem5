@@ -100,6 +100,8 @@ from .fp import (
     f64_to_i64,
     f64_to_ui32,
     f64_to_ui64,
+    effective_rm,
+    f_to_int_rm,
     f_to_int_rtz,
     float16_to_bits,
     float32_to_bits,
@@ -928,9 +930,9 @@ def divu(a: int, b: int, width: int = 64) -> int:
     """Unsigned division.
     Returns ~0 on division by zero.
     """
-    if b == 0:
-        return (1 << width) - 1
     mask = (1 << width) - 1
+    if (b & mask) == 0:
+        return mask
     return (a & mask) // (b & mask)
 
 
@@ -956,9 +958,9 @@ def remu(a: int, b: int, width: int = 64) -> int:
     """Unsigned remainder.
     Returns a on division by zero.
     """
-    if b == 0:
-        return a & ((1 << width) - 1)
     mask = (1 << width) - 1
+    if (b & mask) == 0:
+        return a & mask
     return (a & mask) % (b & mask)
 
 

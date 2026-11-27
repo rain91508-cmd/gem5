@@ -118,12 +118,14 @@ def legalize_mstatus_storage(cur, value):
 
 # medeleg(0x302) delegable mask for the gold ISA config (Spike
 # medeleg_csr_t::unlogged_write): {1-9} | MMU {12,13,15} | Zicntr {19}
-# = 0x8B3FE with misa.C set; H {10,20-23} / Zicfi{ss,lp} {18} are absent
-# from the config so their bits are not delegable.  Bit 0 (misaligned
+# | H {10,20-23} = 0xF8B3FE with misa.C set.  The H bits are Spike's
+# hypervisor_exceptions, OR-ed in whenever H is enabled -- and this
+# model implements H, so they are delegable; only Zicfi{ss,lp} {18}
+# is absent from the config.  Bit 0 (misaligned
 # fetch) is delegable only when misa.C == 0 (ZCA disabled): with RVC on,
 # IALIGN=16 makes a misaligned fetch impossible (priv §3.1.8 WARL).
-_MEDELEG_MASK_C_SET = 0x8B3FE
-_MEDELEG_MASK_C_CLEAR = 0x8B3FF
+_MEDELEG_MASK_C_SET = 0xF8B3FE
+_MEDELEG_MASK_C_CLEAR = 0xF8B3FF
 
 
 def legalize_medeleg_storage(value, misa_val):

@@ -16,6 +16,13 @@ FFLAG_OF = 0x04  # Overflow
 FFLAG_UF = 0x02  # Underflow
 FFLAG_NX = 0x01  # Inexact
 
+# Rounding modes (rm field / frm encodings)
+RM_RNE = 0  # Round to Nearest, ties to Even
+RM_RTZ = 1  # Round towards Zero
+RM_RDN = 2  # Round Down (towards -Infinity)
+RM_RUP = 3  # Round Up (towards +Infinity)
+RM_RMM = 4  # Round to Nearest, ties to Max Magnitude
+
 
 # FPU status field values (in mstatus.fs)
 class FPUStatus:
@@ -80,7 +87,13 @@ def _f32_bits_to_float(bits):
 
 def _f32_float_to_bits(f):
     """Convert Python float to 32-bit IEEE 754."""
-    return struct.unpack(">I", struct.pack(">f", f))[0]
+    try:
+        return struct.unpack(">I", struct.pack(">f", f))[0]
+    except OverflowError:
+        # Finite value beyond the f32 range: struct refuses to pack it,
+        # but IEEE RNE conversion yields +-Inf (or the max finite value
+        # just below the overflow threshold) -- round exactly.
+        return _ieee_round(Fraction(f), _F32_FMT)[0]
 
 
 def _f64_bits_to_float(bits):
@@ -293,188 +306,98 @@ def _fdiv_diag(op, a_bits, b_bits, result, flags):
         )
 
 
-def _f32_div_bits(a_bits, b_bits):
-    """IEEE-754 f32 division over raw bit patterns (RNE).
+def _is_snan_fmt(bits, fmt):
+    """True iff the raw bits are a signaling NaN in format ``fmt``."""
+    frac_bits = fmt["frac_bits"]
+    exp = (bits >> frac_bits) & fmt["exp_mask"]
+    frac = bits & fmt["frac_mask"]
+    return (
+        exp == fmt["inf_exp"]
+        and frac != 0
+        and ((frac >> (frac_bits - 1)) & 1) == 0
+    )
 
-    Returns ``_FpResult(result_bits, flags)``. The sign of a zero/inf result
-    is the XOR of the RAW input sign bits (bit-level, not float equality);
-    0/0 and inf/0 produce the canonical NaN (0x7FC00000). Flags carry the 5
-    IEEE exception bits for D3.
+
+def _div_bits(a_bits, b_bits, fmt, rm=RM_RNE):
+    """IEEE-754 division over raw bit patterns (mode-parameterized).
+
+    Generic core for f16/f32/f64 (SIG-B SS4.3): the special-case preamble
+    (NaN / 0/0 / x/0 / Inf) is mode-independent; the finite path rounds
+    the exact Fraction quotient through ``_ieee_round(..., rm)``.
     """
-    sign_a = (a_bits >> 31) & 1
-    sign_b = (b_bits >> 31) & 1
-    sign = sign_a ^ sign_b
-    exp_a = (a_bits >> 23) & 0xFF
-    exp_b = (b_bits >> 23) & 0xFF
-    frac_a = a_bits & 0x7FFFFF
-    frac_b = b_bits & 0x7FFFFF
-    INF_EXP = 0xFF
-    a_zero = (exp_a == 0) and (frac_a == 0)
-    b_zero = (exp_b == 0) and (frac_b == 0)
-    a_inf = (exp_a == INF_EXP) and (frac_a == 0)
-    b_inf = (exp_b == INF_EXP) and (frac_b == 0)
-    a_nan = (exp_a == INF_EXP) and (frac_a != 0)
-    b_nan = (exp_b == INF_EXP) and (frac_b != 0)
-
+    nbits = fmt["nbits"]
+    frac_bits = fmt["frac_bits"]
+    inf_exp = fmt["inf_exp"]
+    sign_shift = nbits - 1
+    exp_mask = fmt["exp_mask"]
+    frac_mask = fmt["frac_mask"]
+    sign = ((a_bits >> sign_shift) & 1) ^ ((b_bits >> sign_shift) & 1)
+    a_exp = (a_bits >> frac_bits) & exp_mask
+    b_exp = (b_bits >> frac_bits) & exp_mask
+    a_frac = a_bits & frac_mask
+    b_frac = b_bits & frac_mask
+    a_zero = a_exp == 0 and a_frac == 0
+    b_zero = b_exp == 0 and b_frac == 0
+    a_inf = a_exp == inf_exp and a_frac == 0
+    b_inf = b_exp == inf_exp and b_frac == 0
+    a_nan = a_exp == inf_exp and a_frac != 0
+    b_nan = b_exp == inf_exp and b_frac != 0
+    nan_bits = fmt["default_nan"]
     if a_nan or b_nan:
-        _fdiv_diag("f32_div", a_bits, b_bits, defaultNaNF32UI, FFLAG_NV)
-        return _FpResult(defaultNaNF32UI, FFLAG_NV)
+        # NV only for a signaling-NaN input; a quiet NaN propagates
+        # quietly (IEEE 754 / RISC-V: NV is sNaN-only for propagation).
+        nv = (
+            FFLAG_NV
+            if (_is_snan_fmt(a_bits, fmt) or _is_snan_fmt(b_bits, fmt))
+            else 0
+        )
+        _fdiv_diag("div", a_bits, b_bits, nan_bits, nv)
+        return _FpResult(nan_bits, nv)
     if a_zero and b_zero:
-        _fdiv_diag("f32_div", a_bits, b_bits, defaultNaNF32UI, FFLAG_NV)
-        return _FpResult(defaultNaNF32UI, FFLAG_NV)  # 0/0 -> canonical NaN
+        _fdiv_diag("div", a_bits, b_bits, nan_bits, FFLAG_NV)
+        return _FpResult(nan_bits, FFLAG_NV)  # 0/0 -> canonical NaN
     if b_zero:
-        if a_inf:
-            _fdiv_diag("f32_div", a_bits, b_bits, defaultNaNF32UI, FFLAG_NV)
-            return _FpResult(defaultNaNF32UI, FFLAG_NV)  # inf/0 -> NaN
+        # Finite nonzero x/0 -> +-Inf + DZ; Inf/0 -> +-Inf with NO
+        # flags (DZ is defined for finite dividends only). The
+        # pre-SIG-B code returned NaN+NV for Inf/0; ACT4 fdiv.d-03
+        # test 3253 pins the IEEE result +-Inf, flags 0.
+        _dz = 0 if a_inf else FFLAG_DZ
         _fdiv_diag(
-            "f32_div",
+            "div",
             a_bits,
             b_bits,
-            (sign << 31) | (INF_EXP << 23),
-            FFLAG_DZ,
+            (sign << sign_shift) | (inf_exp << frac_bits),
+            _dz,
         )
-        return _FpResult((sign << 31) | (INF_EXP << 23), FFLAG_DZ)  # +-Inf
+        return _FpResult((sign << sign_shift) | (inf_exp << frac_bits), _dz)
+    if a_inf and b_inf:
+        return _FpResult(nan_bits, FFLAG_NV)  # Inf/Inf -> NaN
     if a_inf:
-        return _FpResult((sign << 31) | (INF_EXP << 23), 0)  # +-Inf
+        return _FpResult((sign << sign_shift) | (inf_exp << frac_bits), 0)
     if b_inf:
-        return _FpResult(sign << 31, 0)  # +-0
+        return _FpResult(sign << sign_shift, 0)  # +-0
     if a_zero:
-        return _FpResult(sign << 31, 0)  # +-0
-
-    # Finite / finite: RNE division via the struct round-trip.
-    fa = _f32_bits_to_float(a_bits)
-    fb = _f32_bits_to_float(b_bits)
-    result_bits = _f32_float_to_bits(fa / fb)
-
-    flags = 0
-    exp_r = (result_bits >> 23) & 0xFF
-    frac_r = result_bits & 0x7FFFFF
-    if exp_r == INF_EXP and frac_r == 0:
-        flags |= FFLAG_OF | FFLAG_NX  # overflow to +-Inf
-    else:
-        q_exact = _f32_bits_to_fraction(a_bits) / _f32_bits_to_fraction(b_bits)
-        q_round = _f32_bits_to_fraction(result_bits)
-        if q_exact != q_round:
-            flags |= FFLAG_NX
-            if abs(q_exact) < Fraction(1, 1 << 126):
-                flags |= FFLAG_UF  # tiny + inexact = underflow
-    _fdiv_diag("f32_div", a_bits, b_bits, result_bits, flags)
+        return _FpResult(sign << sign_shift, 0)  # +-0
+    # Finite / finite: exact quotient, single rounding under rm.
+    q_exact = fmt["bits_to_fraction"](a_bits) / fmt["bits_to_fraction"](b_bits)
+    result_bits, flags = _ieee_round(q_exact, fmt, rm)
+    _fdiv_diag("div", a_bits, b_bits, result_bits, flags)
     return _FpResult(result_bits, flags)
 
 
-def _f64_div_bits(a_bits, b_bits):
-    """IEEE-754 f64 division over raw bit patterns (RNE)."""
-    sign_a = (a_bits >> 63) & 1
-    sign_b = (b_bits >> 63) & 1
-    sign = sign_a ^ sign_b
-    exp_a = (a_bits >> 52) & 0x7FF
-    exp_b = (b_bits >> 52) & 0x7FF
-    frac_a = a_bits & 0xFFFFFFFFFFFFF
-    frac_b = b_bits & 0xFFFFFFFFFFFFF
-    INF_EXP = 0x7FF
-    a_zero = (exp_a == 0) and (frac_a == 0)
-    b_zero = (exp_b == 0) and (frac_b == 0)
-    a_inf = (exp_a == INF_EXP) and (frac_a == 0)
-    b_inf = (exp_b == INF_EXP) and (frac_b == 0)
-    a_nan = (exp_a == INF_EXP) and (frac_a != 0)
-    b_nan = (exp_b == INF_EXP) and (frac_b != 0)
-
-    if a_nan or b_nan:
-        _fdiv_diag("f64_div", a_bits, b_bits, defaultNaNF64UI, FFLAG_NV)
-        return _FpResult(defaultNaNF64UI, FFLAG_NV)
-    if a_zero and b_zero:
-        _fdiv_diag("f64_div", a_bits, b_bits, defaultNaNF64UI, FFLAG_NV)
-        return _FpResult(defaultNaNF64UI, FFLAG_NV)  # 0/0 -> canonical NaN
-    if b_zero:
-        if a_inf:
-            _fdiv_diag("f64_div", a_bits, b_bits, defaultNaNF64UI, FFLAG_NV)
-            return _FpResult(defaultNaNF64UI, FFLAG_NV)  # inf/0 -> NaN
-        _fdiv_diag(
-            "f64_div",
-            a_bits,
-            b_bits,
-            (sign << 63) | (INF_EXP << 52),
-            FFLAG_DZ,
-        )
-        return _FpResult((sign << 63) | (INF_EXP << 52), FFLAG_DZ)  # +-Inf
-    if a_inf:
-        return _FpResult((sign << 63) | (INF_EXP << 52), 0)  # +-Inf
-    if b_inf:
-        return _FpResult(sign << 63, 0)  # +-0
-    if a_zero:
-        return _FpResult(sign << 63, 0)  # +-0
-
-    # Finite / finite: RNE division via the struct round-trip.
-    fa = _f64_bits_to_float(a_bits)
-    fb = _f64_bits_to_float(b_bits)
-    result_bits = _f64_float_to_bits(fa / fb)
-
-    flags = 0
-    exp_r = (result_bits >> 52) & 0x7FF
-    frac_r = result_bits & 0xFFFFFFFFFFFFF
-    if exp_r == INF_EXP and frac_r == 0:
-        flags |= FFLAG_OF | FFLAG_NX  # overflow to +-Inf
-    else:
-        q_exact = _f64_bits_to_fraction(a_bits) / _f64_bits_to_fraction(b_bits)
-        q_round = _f64_bits_to_fraction(result_bits)
-        if q_exact != q_round:
-            flags |= FFLAG_NX
-            if abs(q_exact) < Fraction(1, 1 << 1022):
-                flags |= FFLAG_UF  # tiny + inexact = underflow
-    _fdiv_diag("f64_div", a_bits, b_bits, result_bits, flags)
-    return _FpResult(result_bits, flags)
+def _f32_div_bits(a_bits, b_bits, rm=RM_RNE):
+    """IEEE-754 f32 division over raw bit patterns (see ``_div_bits``)."""
+    return _div_bits(a_bits, b_bits, _F32_FMT, rm)
 
 
-def _f16_div_bits(a_bits, b_bits):
-    """IEEE-754 f16 division over raw bit patterns (RNE, via f32)."""
-    sign_a = (a_bits >> 15) & 1
-    sign_b = (b_bits >> 15) & 1
-    sign = sign_a ^ sign_b
-    exp_a = (a_bits >> 10) & 0x1F
-    exp_b = (b_bits >> 10) & 0x1F
-    frac_a = a_bits & 0x3FF
-    frac_b = b_bits & 0x3FF
-    INF_EXP = 0x1F
-    a_zero = (exp_a == 0) and (frac_a == 0)
-    b_zero = (exp_b == 0) and (frac_b == 0)
-    a_inf = (exp_a == INF_EXP) and (frac_a == 0)
-    b_inf = (exp_b == INF_EXP) and (frac_b == 0)
-    a_nan = (exp_a == INF_EXP) and (frac_a != 0)
-    b_nan = (exp_b == INF_EXP) and (frac_b != 0)
+def _f64_div_bits(a_bits, b_bits, rm=RM_RNE):
+    """IEEE-754 f64 division over raw bit patterns (see ``_div_bits``)."""
+    return _div_bits(a_bits, b_bits, _F64_FMT, rm)
 
-    if a_nan or b_nan:
-        return _FpResult(defaultNaNF16UI, FFLAG_NV)
-    if a_zero and b_zero:
-        return _FpResult(defaultNaNF16UI, FFLAG_NV)  # 0/0 -> canonical NaN
-    if b_zero:
-        if a_inf:
-            return _FpResult(defaultNaNF16UI, FFLAG_NV)  # inf/0 -> NaN
-        return _FpResult((sign << 15) | (INF_EXP << 10), FFLAG_DZ)  # +-Inf
-    if a_inf:
-        return _FpResult((sign << 15) | (INF_EXP << 10), 0)  # +-Inf
-    if b_inf:
-        return _FpResult(sign << 15, 0)  # +-0
-    if a_zero:
-        return _FpResult(sign << 15, 0)  # +-0
 
-    # Finite / finite: RNE division via the f16 round-trip.
-    fa = bits_to_float16(a_bits)
-    fb = bits_to_float16(b_bits)
-    result_bits = float16_to_bits(fa / fb)
-
-    flags = 0
-    exp_r = (result_bits >> 10) & 0x1F
-    frac_r = result_bits & 0x3FF
-    if exp_r == INF_EXP and frac_r == 0:
-        flags |= FFLAG_OF | FFLAG_NX  # overflow to +-Inf
-    else:
-        q_exact = _f16_bits_to_fraction(a_bits) / _f16_bits_to_fraction(b_bits)
-        q_round = _f16_bits_to_fraction(result_bits)
-        if q_exact != q_round:
-            flags |= FFLAG_NX
-            if abs(q_exact) < Fraction(1, 1 << 14):
-                flags |= FFLAG_UF  # tiny + inexact = underflow
-    return _FpResult(result_bits, flags)
+def _f16_div_bits(a_bits, b_bits, rm=RM_RNE):
+    """IEEE-754 f16 division over raw bit patterns (see ``_div_bits``)."""
+    return _div_bits(a_bits, b_bits, _F16_FMT, rm)
 
 
 # Floating-point operations with IEEE 754 compliance.
@@ -483,28 +406,28 @@ def _f16_div_bits(a_bits, b_bits):
 # while ``.flags`` carries the 5 IEEE exception bits for the fflags chain.
 
 
-def f32_add(a, b):
+def f32_add(a, b, rm=RM_RNE):
     """IEEE-754 f32 addition (RNE) with exception flags."""
     return _arith2_bits(
-        _f32_operand_bits(a), _f32_operand_bits(b), _F32_FMT, "add"
+        _f32_operand_bits(a), _f32_operand_bits(b), _F32_FMT, "add", rm
     )
 
 
-def f32_sub(a, b):
+def f32_sub(a, b, rm=RM_RNE):
     """IEEE-754 f32 subtraction (RNE) with exception flags."""
     return _arith2_bits(
-        _f32_operand_bits(a), _f32_operand_bits(b), _F32_FMT, "sub"
+        _f32_operand_bits(a), _f32_operand_bits(b), _F32_FMT, "sub", rm
     )
 
 
-def f32_mul(a, b):
+def f32_mul(a, b, rm=RM_RNE):
     """IEEE-754 f32 multiplication (RNE) with exception flags."""
     return _arith2_bits(
-        _f32_operand_bits(a), _f32_operand_bits(b), _F32_FMT, "mul"
+        _f32_operand_bits(a), _f32_operand_bits(b), _F32_FMT, "mul", rm
     )
 
 
-def f32_div(a, b):
+def f32_div(a, b, rm=RM_RNE):
     """IEEE-754 f32 division (RNE).
 
     Accepts f32/freg wrappers, raw int bits, or Python floats. Never raises:
@@ -512,10 +435,10 @@ def f32_div(a, b):
     Returns an int-compatible result carrying ``.flags`` (the 5 IEEE exception
     bits) for the D3 fflags consumer.
     """
-    return _f32_div_bits(_f32_operand_bits(a), _f32_operand_bits(b))
+    return _f32_div_bits(_f32_operand_bits(a), _f32_operand_bits(b), rm)
 
 
-def f32_mulAdd(a, b, c):
+def f32_mulAdd(a, b, c, rm=RM_RNE):
     """IEEE-754 f32 fused multiply-add (single fused rounding) with flags."""
     return _fma_bits(
         _f32_operand_bits(a),
@@ -524,10 +447,11 @@ def f32_mulAdd(a, b, c):
         _F32_FMT,
         +1,
         +1,
+        rm,
     )
 
 
-def f32_mulSub(a, b, c):
+def f32_mulSub(a, b, c, rm=RM_RNE):
     """IEEE-754 f32 fused multiply-subtract (a*b - c) with flags."""
     return _fma_bits(
         _f32_operand_bits(a),
@@ -536,10 +460,11 @@ def f32_mulSub(a, b, c):
         _F32_FMT,
         +1,
         -1,
+        rm,
     )
 
 
-def f32_nmAdd(a, b, c):
+def f32_nmAdd(a, b, c, rm=RM_RNE):
     """IEEE-754 f32 fused negative-multiply-add: -(a*b) - c (FNMADD) w/ flags."""
     return _fma_bits(
         _f32_operand_bits(a),
@@ -548,10 +473,11 @@ def f32_nmAdd(a, b, c):
         _F32_FMT,
         -1,
         -1,
+        rm,
     )
 
 
-def f32_nmSub(a, b, c):
+def f32_nmSub(a, b, c, rm=RM_RNE):
     """IEEE-754 f32 fused negative-multiply-subtract: -(a*b) + c (FNMSUB)
     with flags."""
     return _fma_bits(
@@ -561,12 +487,13 @@ def f32_nmSub(a, b, c):
         _F32_FMT,
         -1,
         +1,
+        rm,
     )
 
 
-def f32_sqrt(a):
+def f32_sqrt(a, rm=RM_RNE):
     """IEEE-754 f32 square root (RNE) with exception flags."""
-    return _sqrt_bits(_f32_operand_bits(a), _F32_FMT)
+    return _sqrt_bits(_f32_operand_bits(a), _F32_FMT, rm)
 
 
 def f32_min(a, b):
@@ -583,28 +510,28 @@ def f32_max(a, b):
     )
 
 
-def f64_add(a, b):
+def f64_add(a, b, rm=RM_RNE):
     """IEEE-754 f64 addition (RNE) with exception flags."""
     return _arith2_bits(
-        _f64_operand_bits(a), _f64_operand_bits(b), _F64_FMT, "add"
+        _f64_operand_bits(a), _f64_operand_bits(b), _F64_FMT, "add", rm
     )
 
 
-def f64_sub(a, b):
+def f64_sub(a, b, rm=RM_RNE):
     """IEEE-754 f64 subtraction (RNE) with exception flags."""
     return _arith2_bits(
-        _f64_operand_bits(a), _f64_operand_bits(b), _F64_FMT, "sub"
+        _f64_operand_bits(a), _f64_operand_bits(b), _F64_FMT, "sub", rm
     )
 
 
-def f64_mul(a, b):
+def f64_mul(a, b, rm=RM_RNE):
     """IEEE-754 f64 multiplication (RNE) with exception flags."""
     return _arith2_bits(
-        _f64_operand_bits(a), _f64_operand_bits(b), _F64_FMT, "mul"
+        _f64_operand_bits(a), _f64_operand_bits(b), _F64_FMT, "mul", rm
     )
 
 
-def f64_div(a, b):
+def f64_div(a, b, rm=RM_RNE):
     """IEEE-754 f64 division (RNE).
 
     Accepts f64/freg wrappers, raw int bits, or Python floats. Never raises:
@@ -612,10 +539,10 @@ def f64_div(a, b):
     Returns an int-compatible result carrying ``.flags`` (the 5 IEEE exception
     bits) for the D3 fflags consumer.
     """
-    return _f64_div_bits(_f64_operand_bits(a), _f64_operand_bits(b))
+    return _f64_div_bits(_f64_operand_bits(a), _f64_operand_bits(b), rm)
 
 
-def f64_mulAdd(a, b, c):
+def f64_mulAdd(a, b, c, rm=RM_RNE):
     """IEEE-754 f64 fused multiply-add (single fused rounding) with flags."""
     return _fma_bits(
         _f64_operand_bits(a),
@@ -624,10 +551,11 @@ def f64_mulAdd(a, b, c):
         _F64_FMT,
         +1,
         +1,
+        rm,
     )
 
 
-def f64_mulSub(a, b, c):
+def f64_mulSub(a, b, c, rm=RM_RNE):
     """IEEE-754 f64 fused multiply-subtract (a*b - c) with flags."""
     return _fma_bits(
         _f64_operand_bits(a),
@@ -636,10 +564,11 @@ def f64_mulSub(a, b, c):
         _F64_FMT,
         +1,
         -1,
+        rm,
     )
 
 
-def f64_nmAdd(a, b, c):
+def f64_nmAdd(a, b, c, rm=RM_RNE):
     """IEEE-754 f64 fused negative-multiply-add: -(a*b) - c (FNMADD) w/ flags."""
     return _fma_bits(
         _f64_operand_bits(a),
@@ -648,10 +577,11 @@ def f64_nmAdd(a, b, c):
         _F64_FMT,
         -1,
         -1,
+        rm,
     )
 
 
-def f64_nmSub(a, b, c):
+def f64_nmSub(a, b, c, rm=RM_RNE):
     """IEEE-754 f64 fused negative-multiply-subtract: -(a*b) + c (FNMSUB)
     with flags."""
     return _fma_bits(
@@ -661,12 +591,13 @@ def f64_nmSub(a, b, c):
         _F64_FMT,
         -1,
         +1,
+        rm,
     )
 
 
-def f64_sqrt(a):
+def f64_sqrt(a, rm=RM_RNE):
     """IEEE-754 f64 square root (RNE) with exception flags."""
-    return _sqrt_bits(_f64_operand_bits(a), _F64_FMT)
+    return _sqrt_bits(_f64_operand_bits(a), _F64_FMT, rm)
 
 
 def f64_min(a, b):
@@ -683,28 +614,28 @@ def f64_max(a, b):
     )
 
 
-def f16_add(a, b):
+def f16_add(a, b, rm=RM_RNE):
     """IEEE-754 f16 addition (via f32) with exception flags."""
     return _arith2_bits(
-        _f16_operand_bits(a), _f16_operand_bits(b), _F16_FMT, "add"
+        _f16_operand_bits(a), _f16_operand_bits(b), _F16_FMT, "add", rm
     )
 
 
-def f16_sub(a, b):
+def f16_sub(a, b, rm=RM_RNE):
     """IEEE-754 f16 subtraction (via f32) with exception flags."""
     return _arith2_bits(
-        _f16_operand_bits(a), _f16_operand_bits(b), _F16_FMT, "sub"
+        _f16_operand_bits(a), _f16_operand_bits(b), _F16_FMT, "sub", rm
     )
 
 
-def f16_mul(a, b):
+def f16_mul(a, b, rm=RM_RNE):
     """IEEE-754 f16 multiplication (via f32) with exception flags."""
     return _arith2_bits(
-        _f16_operand_bits(a), _f16_operand_bits(b), _F16_FMT, "mul"
+        _f16_operand_bits(a), _f16_operand_bits(b), _F16_FMT, "mul", rm
     )
 
 
-def f16_div(a, b):
+def f16_div(a, b, rm=RM_RNE):
     """IEEE-754 f16 division (RNE, via f32).
 
     Accepts f16/freg wrappers, raw int bits, or Python floats. Never raises:
@@ -712,10 +643,10 @@ def f16_div(a, b):
     Returns an int-compatible result carrying ``.flags`` (the 5 IEEE exception
     bits) for the D3 fflags consumer.
     """
-    return _f16_div_bits(_f16_operand_bits(a), _f16_operand_bits(b))
+    return _f16_div_bits(_f16_operand_bits(a), _f16_operand_bits(b), rm)
 
 
-def f16_mulAdd(a, b, c):
+def f16_mulAdd(a, b, c, rm=RM_RNE):
     """IEEE-754 f16 fused multiply-add (single fused rounding) with flags."""
     return _fma_bits(
         _f16_operand_bits(a),
@@ -724,10 +655,11 @@ def f16_mulAdd(a, b, c):
         _F16_FMT,
         +1,
         +1,
+        rm,
     )
 
 
-def f16_mulSub(a, b, c):
+def f16_mulSub(a, b, c, rm=RM_RNE):
     """IEEE-754 f16 fused multiply-subtract (a*b - c) with flags."""
     return _fma_bits(
         _f16_operand_bits(a),
@@ -736,10 +668,11 @@ def f16_mulSub(a, b, c):
         _F16_FMT,
         +1,
         -1,
+        rm,
     )
 
 
-def f16_nmAdd(a, b, c):
+def f16_nmAdd(a, b, c, rm=RM_RNE):
     """IEEE-754 f16 fused negative-multiply-add: -(a*b) - c (FNMADD) w/ flags."""
     return _fma_bits(
         _f16_operand_bits(a),
@@ -748,10 +681,11 @@ def f16_nmAdd(a, b, c):
         _F16_FMT,
         -1,
         -1,
+        rm,
     )
 
 
-def f16_nmSub(a, b, c):
+def f16_nmSub(a, b, c, rm=RM_RNE):
     """IEEE-754 f16 fused negative-multiply-subtract: -(a*b) + c (FNMSUB)
     with flags."""
     return _fma_bits(
@@ -761,12 +695,13 @@ def f16_nmSub(a, b, c):
         _F16_FMT,
         -1,
         +1,
+        rm,
     )
 
 
-def f16_sqrt(a):
+def f16_sqrt(a, rm=RM_RNE):
     """IEEE-754 f16 square root (RNE, via f32) with exception flags."""
-    return _sqrt_bits(_f16_operand_bits(a), _F16_FMT)
+    return _sqrt_bits(_f16_operand_bits(a), _F16_FMT, rm)
 
 
 def f16_min(a, b):
@@ -845,12 +780,8 @@ i64_to_f16 = _int_to_f16
 ui64_to_f16 = _int_to_f16
 
 
-# Rounding modes
-RM_RNE = 0  # Round to Nearest, ties to Even
-RM_RTZ = 1  # Round towards Zero
-RM_RDN = 2  # Round Down (towards -Infinity)
-RM_RUP = 3  # Round Up (towards +Infinity)
-RM_RMM = 4  # Round to Nearest, ties to Max Magnitude
+# Rounding modes are defined at the top of this module
+# (the SIG-B helper signatures use them as default arguments).
 
 
 def _apply_rounding(val, rm, exact, is_signed=True, bits=32):
@@ -1225,39 +1156,82 @@ def _frac_norm(q):
     return q, e
 
 
-def _ieee_round(q, fmt):
+def _round_inc(rm, rem, ki, sign):
+    """Increment decision for magnitude rounding.
+
+    ``rem`` is the discarded fraction in [0, 1) of the truncated magnitude
+    integer ``ki``; ``sign`` is the result sign bit. Returns True when the
+    magnitude must be incremented by one LSB under mode ``rm``.
+    """
+    if rem == 0:
+        return False
+    if rm == RM_RNE:
+        return rem > Fraction(1, 2) or (rem == Fraction(1, 2) and (ki & 1))
+    if rm == RM_RMM:
+        return rem >= Fraction(1, 2)
+    if rm == RM_RTZ:
+        return False
+    if rm == RM_RDN:
+        return sign == 1
+    if rm == RM_RUP:
+        return sign == 0
+    return False
+
+
+def _overflow_bits(rm, sign, fmt):
+    """(bits, flags) for a result whose magnitude overflowed the format.
+
+    IEEE 754 SS7.4 disposition by mode x sign: RNE/RMM -> +-Inf; RTZ ->
+    +-max-finite; RDN -> +max-finite / -Inf; RUP -> +Inf / -max-finite.
+    OF|NX in every overflow case.
+    """
+    sign_shift = fmt["nbits"] - 1
+    frac_bits = fmt["frac_bits"]
+    inf_bits = (sign << sign_shift) | (fmt["inf_exp"] << frac_bits)
+    maxfin_bits = (sign << sign_shift) | fmt["max_finite_bits"]
+    if rm in (RM_RNE, RM_RMM):
+        bits = inf_bits
+    elif rm == RM_RTZ:
+        bits = maxfin_bits
+    elif rm == RM_RDN:
+        bits = inf_bits if sign else maxfin_bits
+    elif rm == RM_RUP:
+        bits = maxfin_bits if sign else inf_bits
+    else:
+        bits = inf_bits
+    return (bits, FFLAG_OF | FFLAG_NX)
+
+
+def _ieee_round(q, fmt, rm=RM_RNE):
     """Round an exact signed Fraction q to the IEEE format in ``fmt``.
 
-    RNE ties-to-even, full normal + subnormal + overflow. Returns
-    (bits, flags) with flags ⊆ {OF, UF, NX}. Assumes q is finite (no NaN/Inf).
-    The overflow check fires when e > emax BEFORE mantissa rounding — this is
-    what prevents garbage exponents for large exact products (R2-A).
+    Mode-parameterized (SIG-B): ``rm`` is one of RM_RNE/RM_RTZ/RM_RDN/
+    RM_RUP/RM_RMM (default RNE, preserving every pre-SIG-B caller).
+    Returns (bits, flags) with flags subset of {OF, UF, NX}. Assumes q is
+    finite (no NaN/Inf). The overflow disposition is applied AFTER the
+    rounding decision (directed modes can round a just-over-max value
+    back to max-finite, and RUP can push a just-under value to Inf).
+    A zero q returns +0 bits; callers own the sign of exact-zero results
+    (RDN cancellation rule, SS4.1 of the SIG-B design).
     """
     nbits = fmt["nbits"]
     frac_bits = fmt["frac_bits"]
     bias = fmt["bias"]
     emin = fmt["emin"]
     emax = fmt["emax"]
-    inf_exp = fmt["inf_exp"]
     sign_shift = nbits - 1
     if q == 0:
         return (0, 0)
     sign = 1 if q < 0 else 0
     q = abs(q)
     q, e = _frac_norm(q)
-    # Overflow check BEFORE rounding (e > emax → rounds to +-Inf).
-    if e > emax:
-        return (
-            (sign << sign_shift) | (inf_exp << frac_bits),
-            FFLAG_OF | FFLAG_NX,
-        )
     if e < emin:
         # Subnormal path: round q to the nearest multiple of the subnormal
         # LSB 2^(emin-frac_bits). k = value / LSB is a Fraction.
         k = q * (Fraction(2) ** (e - emin + frac_bits))
         ki = k.numerator // k.denominator
         rem = k - ki
-        if rem > Fraction(1, 2) or (rem == Fraction(1, 2) and (ki & 1)):
+        if _round_inc(rm, rem, ki, sign):
             ki += 1
         inexact = rem != 0
         if ki == 0:
@@ -1266,10 +1240,11 @@ def _ieee_round(q, fmt):
                 (FFLAG_UF | FFLAG_NX) if inexact else 0,
             )
         if ki >= (1 << frac_bits):
-            # Rounded up to the minimum normal.
+            # Rounded up to the minimum normal: RISC-V detects tininess
+            # AFTER rounding, so no UF (ACT4 fmadd.d-06 test 6422).
             return (
                 (sign << sign_shift) | (1 << frac_bits),
-                (FFLAG_UF | FFLAG_NX) if inexact else 0,
+                FFLAG_NX if inexact else 0,
             )
         return (
             (sign << sign_shift) | ki,
@@ -1279,36 +1254,33 @@ def _ieee_round(q, fmt):
     M = q * (1 << frac_bits)
     mi = M.numerator // M.denominator
     rem = M - mi
-    if rem > Fraction(1, 2) or (rem == Fraction(1, 2) and (mi & 1)):
+    if _round_inc(rm, rem, mi, sign):
         mi += 1
     inexact = rem != 0
     if mi == (1 << (frac_bits + 1)):
         # Mantissa carry into the exponent.
         mi = 1 << frac_bits
         e += 1
-        if e > emax:
-            return (
-                (sign << sign_shift) | (inf_exp << frac_bits),
-                FFLAG_OF | FFLAG_NX,
-            )
+    if e > emax:
+        return _overflow_bits(rm, sign, fmt)
     mant = mi - (1 << frac_bits)
     exp = e + bias
     bits = (sign << sign_shift) | (exp << frac_bits) | mant
     return (bits, FFLAG_NX if inexact else 0)
 
 
-def _arith2_bits(a_bits, b_bits, fmt, op):
-    """IEEE-754 add/sub/mul over raw bit patterns (RNE).
+def _arith2_bits(a_bits, b_bits, fmt, op, rm=RM_RNE):
+    """IEEE-754 add/sub/mul over raw bit patterns (mode-parameterized).
 
     Returns ``_FpResult(bits, flags)``. op in {'add','sub','mul'}. Any NaN
-    input → canonical NaN + NV; real overflow → +-Inf with OF|NX; inexact
-    tiny result → UF|NX. Inf-from-Inf-input is legit (no flags).
+    input → canonical NaN + NV; overflow disposition per mode (SS4.1);
+    inexact tiny result → UF|NX. Inf-from-Inf-input is legit (no flags).
 
-    LOAD-BEARING INVARIANT (F4.2): this is a two-path design — the result
-    bits come from a host-double round-trip (``struct`` pack/unpack), the
-    flags from an exact ``Fraction`` comparison. Correctness relies on the
-    host double being exact for f32/f16 and a no-op repack for f64. Do not
-    change the format widths without re-examining this assumption.
+    SIG-B: the finite path rounds the exact Fraction through
+    ``_ieee_round(..., rm)`` — the pre-SIG-B host-double result-bits path
+    (the old F4.2 invariant) was RNE-only and is retired. The sign of an
+    exact-zero result is decided here (cancellation / +0 + -0 -> -0 only
+    under RDN; like-sign zeros keep their sign; mul zero = XOR of signs).
     """
     nbits = fmt["nbits"]
     frac_bits = fmt["frac_bits"]
@@ -1325,7 +1297,13 @@ def _arith2_bits(a_bits, b_bits, fmt, op):
     a_inf = a_exp == inf_exp and a_frac == 0
     b_inf = b_exp == inf_exp and b_frac == 0
     if a_nan or b_nan:
-        return _FpResult(fmt["default_nan"], FFLAG_NV)
+        # NV only for a signaling-NaN input; qNaN propagates quietly.
+        nv = (
+            FFLAG_NV
+            if (_is_snan_fmt(a_bits, fmt) or _is_snan_fmt(b_bits, fmt))
+            else 0
+        )
+        return _FpResult(fmt["default_nan"], nv)
     if op == "mul":
         a_zero = a_exp == 0 and a_frac == 0
         b_zero = b_exp == 0 and b_frac == 0
@@ -1345,15 +1323,7 @@ def _arith2_bits(a_bits, b_bits, fmt, op):
             # e.g. Inf + -Inf.
             return _FpResult(fmt["default_nan"], FFLAG_NV)
         return _FpResult(fmt["float_to_bits"](r), 0)
-    # Both finite (incl. zeros and subnormals).
-    fa = fmt["bits_to_float"](a_bits)
-    fb = fmt["bits_to_float"](b_bits)
-    if op == "add":
-        r = fa + fb
-    elif op == "sub":
-        r = fa - fb
-    else:
-        r = fa * fb
+    # Both finite (incl. zeros and subnormals): exact Fraction path.
     af = fmt["bits_to_fraction"](a_bits)
     bf = fmt["bits_to_fraction"](b_bits)
     if op == "add":
@@ -1362,48 +1332,109 @@ def _arith2_bits(a_bits, b_bits, fmt, op):
         exact = af - bf
     else:
         exact = af * bf
-    flags = 0
-    try:
-        result_bits = fmt["float_to_bits"](r)
-    except OverflowError:
-        # The double result is beyond the format's finite range (only f32/f16
-        # packs raise). Round to +-Inf (>= boundary) or +-max_finite per RNE.
-        boundary = (Fraction(2) ** (fmt["emax"] + 1)) - (
-            Fraction(2) ** (fmt["emax"] - frac_bits - 1)
-        )
-        sgn = 1 if exact < 0 else 0
-        if abs(exact) >= boundary:
-            result_bits = (sgn << sign_shift) | (inf_exp << frac_bits)
-            flags |= FFLAG_OF | FFLAG_NX
+    if exact == 0:
+        # Exact-zero sign (SIG-B SS4.2): mul -> XOR of operand signs;
+        # add/sub -> like-sign zeros keep their sign, mixed-sign zeros
+        # and nonzero cancellation give -0 only under RDN.
+        a_sign = (a_bits >> sign_shift) & 1
+        b_sign = (b_bits >> sign_shift) & 1
+        if op == "mul":
+            zsign = a_sign ^ b_sign
         else:
-            result_bits = (sgn << sign_shift) | fmt["max_finite_bits"]
-            flags |= FFLAG_NX
-    else:
-        exp_r = (result_bits >> frac_bits) & exp_mask
-        frac_r = result_bits & frac_mask
-        if exp_r == inf_exp and frac_r == 0:
-            # Finite inputs but the result overflows to +-Inf (f64 double
-            # overflow) → OF|NX.
-            flags |= FFLAG_OF | FFLAG_NX
-        else:
-            rounded = fmt["bits_to_fraction"](result_bits)
-            if exact != rounded:
-                flags |= FFLAG_NX
-                if abs(exact) < fmt["min_normal"]:
-                    flags |= FFLAG_UF
+            b_eff = b_sign if op == "add" else (b_sign ^ 1)
+            if a_sign == b_eff:
+                zsign = a_sign
+            else:
+                zsign = 1 if rm == RM_RDN else 0
+        return _FpResult(zsign << sign_shift, 0)
+    result_bits, flags = _ieee_round(exact, fmt, rm)
     return _FpResult(result_bits, flags)
 
 
-def _sqrt_bits(a_bits, fmt):
-    """IEEE-754 square root over raw bits (RNE).
+def _sqrt_cand(T):
+    """Candidate analysis for sqrt rounding.
+
+    ``T`` is the exact Fraction whose square root is the scaled result
+    mantissa (a positive Fraction). Returns (m0, inexact, above, tie):
+    m0 = floor(sqrt(T)); inexact iff sqrt(T) is not an integer; above iff
+    sqrt(T) is strictly above the midpoint m0 + 1/2; tie iff exactly on
+    it. All comparisons are exact (4T vs (2*m0+1)^2).
+    """
+    m0 = math.isqrt(T.numerator // T.denominator)
+    inexact = Fraction(m0 * m0) != T
+    four_t = 4 * T
+    mid_sq = Fraction((2 * m0 + 1) * (2 * m0 + 1))
+    above = four_t > mid_sq
+    tie = four_t == mid_sq
+    return (m0, inexact, above, tie)
+
+
+def _sqrt_inc(rm, inexact, above, tie, m0):
+    """Increment decision for a positive sqrt result under mode ``rm``."""
+    if not inexact:
+        return False
+    if rm == RM_RNE:
+        return above or (tie and (m0 & 1))
+    if rm == RM_RMM:
+        return above or tie
+    if rm in (RM_RTZ, RM_RDN):
+        return False  # positive result: down == towards zero
+    if rm == RM_RUP:
+        return True
+    return above or (tie and (m0 & 1))
+
+
+def _sqrt_round(q, fmt, rm):
+    """Round sqrt(q) (q an exact positive Fraction) into ``fmt``.
+
+    Exact integer arithmetic (SIG-B SS4.4): the candidate mantissa is
+    ``isqrt`` of the scaled exact value; the increment decision compares
+    q against the squared midpoint. Returns (bits, flags); the result is
+    always positive (sign 0) and can never overflow.
+    """
+    frac_bits = fmt["frac_bits"]
+    bias = fmt["bias"]
+    emin = fmt["emin"]
+    # Normalize: q = qn * 2^e with qn in [1, 2); make e even so that
+    # sqrt(q) = sqrt(qn') * 2^(e/2) with qn' in [1, 4) and root in [1, 2).
+    qn, e = _frac_norm(q)
+    if e % 2 != 0:
+        qn = qn * 2
+        e -= 1
+    es = e // 2
+    if es >= emin:
+        # Normal result: T = qn' * 2^(2*frac_bits); root in
+        # [2^frac_bits, 2^(frac_bits+1)).
+        T = qn * (Fraction(2) ** (2 * frac_bits))
+        m0, inexact, above, tie = _sqrt_cand(T)
+        m = m0 + (1 if _sqrt_inc(rm, inexact, above, tie, m0) else 0)
+        if m == (1 << (frac_bits + 1)):
+            m = 1 << frac_bits
+            es += 1
+        bits = ((es + bias) << frac_bits) | (m - (1 << frac_bits))
+        return (bits, FFLAG_NX if inexact else 0)
+    # Subnormal result: scale by the subnormal LSB 2^(emin-frac_bits):
+    # k_real^2 = q * 2^(2*(frac_bits-emin)).
+    T = q * (Fraction(2) ** (2 * (frac_bits - emin)))
+    m0, inexact, above, tie = _sqrt_cand(T)
+    k = m0 + (1 if _sqrt_inc(rm, inexact, above, tie, m0) else 0)
+    flags = (FFLAG_UF | FFLAG_NX) if inexact else 0
+    if k == 0:
+        return (0, flags)
+    if k >= (1 << frac_bits):
+        # Rounded up to the minimum normal: tininess after rounding,
+        # so no UF (same rule as _ieee_round).
+        return (1 << frac_bits, FFLAG_NX if inexact else 0)
+    return (k, flags)
+
+
+def _sqrt_bits(a_bits, fmt, rm=RM_RNE):
+    """IEEE-754 square root over raw bits (mode-parameterized).
 
     NaN/±Inf/±0 propagate; a signaling NaN input → NV; negative input →
-    canonical NaN + NV (no math.sqrt crash); NX iff rval² != exact.
-
-    NOTE (F4.1): the result bits go through host-double ``math.sqrt`` (a
-    correctly-rounded reference for f64, exact for f32/f16), NOT a bit-level
-    algorithm. This is a host-float golden reference, not an RTL spec — a
-    hardware sqrt needs digit-recurrence / Newton-Raphson (ADR 0037).
+    canonical NaN + NV (no math.sqrt crash); NX iff the result is
+    inexact. SIG-B: the finite positive path is exact integer arithmetic
+    (``_sqrt_round``), replacing the RNE-only host-double ``math.sqrt``.
     """
     nbits = fmt["nbits"]
     frac_bits = fmt["frac_bits"]
@@ -1428,20 +1459,12 @@ def _sqrt_bits(a_bits, fmt):
         return _FpResult(sign << sign_shift, 0)  # sqrt(±0) = ±0
     if sign:
         return _FpResult(fmt["default_nan"], FFLAG_NV)  # negative → NaN + NV
-    fa = fmt["bits_to_float"](a_bits)
-    result_bits = fmt["float_to_bits"](math.sqrt(fa))
-    flags = 0
-    rval = fmt["bits_to_fraction"](result_bits)
     exact = fmt["bits_to_fraction"](a_bits)
-    if rval * rval != exact:
-        flags |= FFLAG_NX
-        # sqrt(|exact|) < min_normal == 2^emin  ⟺  |exact| < 2^(2*emin).
-        if abs(exact) < Fraction(1, 1 << (2 * (-fmt["emin"]))):
-            flags |= FFLAG_UF
+    result_bits, flags = _sqrt_round(exact, fmt, rm)
     return _FpResult(result_bits, flags)
 
 
-def _fma_bits(a_bits, b_bits, c_bits, fmt, sp, sc):
+def _fma_bits(a_bits, b_bits, c_bits, fmt, sp, sc, rm=RM_RNE):
     """IEEE-754 fused multiply-add over raw bit patterns: sp*(a*b) + sc*c.
 
     sp/sc ∈ {+1,-1}. Single fused rounding via ``_ieee_round`` on the exact
@@ -1463,8 +1486,6 @@ def _fma_bits(a_bits, b_bits, c_bits, fmt, sp, sc):
     a_nan = a_exp == inf_exp and a_frac != 0
     b_nan = b_exp == inf_exp and b_frac != 0
     c_nan = c_exp == inf_exp and c_frac != 0
-    if a_nan or b_nan or c_nan:
-        return _FpResult(fmt["default_nan"], FFLAG_NV)
     a_inf = a_exp == inf_exp and a_frac == 0
     b_inf = b_exp == inf_exp and b_frac == 0
     c_inf = c_exp == inf_exp and c_frac == 0
@@ -1474,7 +1495,22 @@ def _fma_bits(a_bits, b_bits, c_bits, fmt, sp, sc):
     a_sign = (a_bits >> sign_shift) & 1
     b_sign = (b_bits >> sign_shift) & 1
     c_sign = (c_bits >> sign_shift) & 1
-    prod_sign = a_sign ^ b_sign
+    prod_sign = a_sign ^ b_sign ^ (1 if sp == -1 else 0)
+    if a_nan or b_nan or c_nan:
+        # NV iff any input is sNaN, or the product is 0*Inf (invalid
+        # regardless of the addend being a quiet NaN).
+        nv = (
+            FFLAG_NV
+            if (
+                _is_snan_fmt(a_bits, fmt)
+                or _is_snan_fmt(b_bits, fmt)
+                or _is_snan_fmt(c_bits, fmt)
+                or (a_inf and b_zero)
+                or (b_inf and a_zero)
+            )
+            else 0
+        )
+        return _FpResult(fmt["default_nan"], nv)
     if a_inf or b_inf:
         if (a_inf and b_zero) or (b_inf and a_zero):
             return _FpResult(fmt["default_nan"], FFLAG_NV)  # 0 * Inf
@@ -1503,13 +1539,47 @@ def _fma_bits(a_bits, b_bits, c_bits, fmt, sp, sc):
         addend = -addend
     fused = prod + addend
     if fused == 0:
-        # Exact zero: -0 only when both product and addend are -0.
+        # Exact zero (SIG-B SS4.5): both-zero case keeps its sign when
+        # product and addend zeros share it; mixed-sign zeros and
+        # nonzero cancellation give -0 only under RDN.
         if (a_zero or b_zero) and c_zero:
             addend_neg = (c_sign == 1) ^ (sc == -1)
-            zsign = 1 if (prod_sign == 1 and addend_neg) else 0
-            return _FpResult(zsign << sign_shift, 0)
-        return _FpResult(0, 0)
-    bits, flags = _ieee_round(fused, fmt)
+            if prod_sign == 1 and addend_neg:
+                return _FpResult(1 << sign_shift, 0)
+            if prod_sign == 0 and not addend_neg:
+                return _FpResult(0, 0)
+            return _FpResult(
+                (1 if rm == RM_RDN else 0) << sign_shift, 0
+            )
+        return _FpResult((1 if rm == RM_RDN else 0) << sign_shift, 0)
+    bits, flags = _ieee_round(fused, fmt, rm)
+    # FMA tininess at the min-normal boundary (ACT4 fmadd.d-06 test
+    # 6422 vs fmadd.d-07 test 7286 / fmsub.d-07 test 7124): when the
+    # exact value is tiny but rounds UP to min normal, UF is raised
+    # iff the dominant operand (product vs effective addend) is itself
+    # subnormal-range -- i.e. tininess follows the dominant operand's
+    # exponent, not the rounded result. A normal min-normal addend
+    # suppresses UF; a subnormal addend raises it.
+    if (
+        flags & FFLAG_NX
+        and (bits & fmt["exp_mask"] << frac_bits) == (1 << frac_bits)
+        and (bits & frac_mask) == 0
+    ):
+        _, e_fused = _frac_norm(fused if fused > 0 else -fused)
+        if e_fused < fmt["emin"]:
+            if c_zero:
+                e_dom = None
+            elif c_exp == 0:
+                e_dom = fmt["emin"] - 1
+            else:
+                e_dom = c_exp - fmt["bias"]
+            if prod != 0:
+                _, e_prod = _frac_norm(prod if prod > 0 else -prod)
+                e_dom = e_prod if e_dom is None else max(e_dom, e_prod)
+            if e_dom is not None and e_dom < fmt["emin"]:
+                flags |= FFLAG_UF
+            else:
+                flags &= ~FFLAG_UF
     return _FpResult(bits, flags)
 
 
@@ -1531,7 +1601,8 @@ def _minmax_bits(a_bits, b_bits, fmt, is_min):
 
     One NaN → return the OTHER operand's raw bits; both NaN → canonical NaN;
     flags = NV iff either NaN is signaling (quiet bit = MSB of frac); both
-    zeros → fmin -0 / fmax +0; else sign-magnitude total order.
+    zeros → the sign follows the operands (fmin: -0 unless both are +0;
+    fmax: +0 unless both are -0); else sign-magnitude total order.
     """
     nbits = fmt["nbits"]
     frac_bits = fmt["frac_bits"]
@@ -1559,9 +1630,14 @@ def _minmax_bits(a_bits, b_bits, fmt, is_min):
     a_zero = a_exp == 0 and a_frac == 0
     b_zero = b_exp == 0 and b_frac == 0
     if a_zero and b_zero:
+        # Both zeros: the result sign is derived from the operand signs
+        # (IEEE 754-2019 min/max): min keeps the sign if EITHER operand
+        # is -0 (a|b), max keeps it only if BOTH are -0 (a&b). Hence
+        # fmin(+0,+0) = +0 and fmax(-0,-0) = -0, while the mixed pair
+        # gives fmin -0 / fmax +0.
         if is_min:
-            return _FpResult(1 << sign_shift, 0)  # fmin(-0,+0) = -0
-        return _FpResult(0, 0)  # fmax(-0,+0) = +0
+            return _FpResult(a_bits | b_bits, 0)
+        return _FpResult(a_bits & b_bits, 0)
     if _sm_less(a_bits, b_bits, sign_shift):
         return _FpResult(a_bits, 0) if is_min else _FpResult(b_bits, 0)
     return _FpResult(b_bits, 0) if is_min else _FpResult(a_bits, 0)
@@ -1715,7 +1791,14 @@ def bits_to_float(b, sew=64):
 
 def float32_to_bits(f):
     """Convert Python float to 32-bit IEEE 754 bits."""
-    return struct.unpack("<I", struct.pack("<f", f))[0]
+    try:
+        return struct.unpack("<I", struct.pack("<f", f))[0]
+    except OverflowError:
+        # Finite value beyond the f32 range (e.g. fcvt.s.d narrowing):
+        # IEEE RNE conversion yields +-Inf (or the max finite value just
+        # below the overflow threshold) -- round exactly instead of
+        # raising.
+        return _ieee_round(Fraction(f), _F32_FMT)[0]
 
 
 def bits_to_float32(b):
@@ -1836,6 +1919,103 @@ _F16_FMT = {
 # ---------------------------------------------------------------------------
 
 
+def effective_rm(rm_field, frm):
+    """Resolve the effective rounding mode for an FP instruction.
+
+    ``rm_field`` is the instruction rm field (bits [14:12]), or None for
+    rm-less ops (FP->FP conversions), which are dynamic-only. ``frm`` is
+    the dynamic mode from fcsr bits [7:5]. Returns a concrete mode
+    RM_RNE..RM_RMM (0..4). Raises IllegalInstFault on a reserved rm
+    encoding (101/110) or a reserved dynamic frm (101/110/111) — the
+    raise happens in compute() before any helper call, per the FUPool
+    SS3.5 precedent (SIG-B SS3).
+    """
+    if rm_field is None or rm_field == 7:  # DYN (or no field)
+        if frm > 4:
+            from .runtime import IllegalInstFault
+
+            raise IllegalInstFault(
+                f"reserved dynamic rounding mode frm={frm}"
+            )
+        return frm
+    if rm_field > 4:  # 101 / 110 reserved
+        from .runtime import IllegalInstFault
+
+        raise IllegalInstFault(f"reserved rounding mode rm={rm_field}")
+    return rm_field
+
+
+def f_to_int_rm(fs_bits, src_sew, rm, is_signed, nbits, sext_result):
+    """RISC-V fcvt float->int under an explicit rounding mode -> (int, flags).
+
+    Exact-Fraction version of ``f_to_int_rtz`` (SIG-B SS4.6a): the source
+    is given as raw bits in the ``src_sew`` format; the exact value is
+    rounded to an integer per ``rm`` (RNE ties-to-even, RMM ties-away,
+    RTZ trunc, RDN floor, RUP ceil). NaN/+-Inf -> NV + saturation (the
+    RTZ helper's table, preserved). For finite values NV is judged on
+    the ROUNDED result; NX iff the rounded result is in range and
+    inexact. ``sext_result`` sign-extends the nbits pattern to XLEN as
+    in ``f_to_int_rtz``.
+    """
+    fmt = {16: _F16_FMT, 32: _F32_FMT, 64: _F64_FMT}[src_sew]
+    frac_bits = fmt["frac_bits"]
+    inf_exp = fmt["inf_exp"]
+    exp_mask = fmt["exp_mask"]
+    frac_mask = fmt["frac_mask"]
+    sign = (fs_bits >> (fmt["nbits"] - 1)) & 1
+    exp = (fs_bits >> frac_bits) & exp_mask
+    frac = fs_bits & frac_mask
+    if is_signed:
+        pos_max = (1 << (nbits - 1)) - 1
+        neg_min = -(1 << (nbits - 1))
+    else:
+        pos_max = (1 << nbits) - 1
+        neg_min = 0
+    if exp == inf_exp:
+        # NaN or +-Inf: NV + saturation (NaN -> pos_max, as f_to_int_rtz).
+        flags = FFLAG_NV
+        if frac != 0:
+            result = pos_max
+        elif sign:
+            result = neg_min if is_signed else 0
+        else:
+            result = pos_max
+    else:
+        v = fmt["bits_to_fraction"](fs_bits)
+        fl = v.numerator // v.denominator  # floor(v)
+        rem = v - fl  # in [0, 1)
+        if rm == RM_RTZ:
+            r = fl if (v >= 0 or rem == 0) else fl + 1
+        elif rm == RM_RDN:
+            r = fl
+        elif rm == RM_RUP:
+            r = fl + (1 if rem != 0 else 0)
+        elif rm == RM_RMM:
+            if rem > Fraction(1, 2):
+                r = fl + 1
+            elif rem == Fraction(1, 2):
+                r = fl + 1 if v >= 0 else fl
+            else:
+                r = fl
+        else:  # RM_RNE
+            if rem > Fraction(1, 2) or (rem == Fraction(1, 2) and (fl & 1)):
+                r = fl + 1
+            else:
+                r = fl
+        if r < neg_min or r > pos_max:
+            flags = FFLAG_NV
+            result = pos_max if r > pos_max else neg_min
+        else:
+            flags = FFLAG_NX if Fraction(r) != v else 0
+            result = r
+    if sext_result:
+        mask = (1 << nbits) - 1
+        result &= mask
+        if result & (1 << (nbits - 1)):
+            result |= ~mask
+    return (result, flags)
+
+
 def f_to_int_rtz(fs, is_signed, nbits, sext_result):
     """RISC-V fcvt float->int, round-towards-zero (§11.6) -> (int, flags).
 
@@ -1884,17 +2064,26 @@ def f_to_int_rtz(fs, is_signed, nbits, sext_result):
     return (result, flags)
 
 
-def float_to_bits_cvt(Fs1_bits, src_sew, dest_sew):
+def float_to_bits_cvt(Fs1_bits, src_sew, dest_sew, rm=RM_RNE):
     """RISC-V fcvt float->float: convert source-format bits to dest bits.
 
-    Returns (bits, flags). A qNaN/finite source converts normally (RNE via
-    the struct round-trip, matching the reference ``float32_to_bits`` etc.),
-    with a NaN source yielding the IEEE DEFAULT NaN of the destination format
+    Returns (bits, flags). A qNaN/finite source converts normally, with
+    a NaN source yielding the IEEE DEFAULT NaN of the destination format
     (0x7FC00000 / 0x7FF8000000000000 / 0x7E00 for s/d/h — Spike gold:
     fcvt.s.d of a non-canonical NaN -> 0x7fc00000, fcvt.d.s -> 0x7ff8...
     canonical). An sNaN source (detected from the SOURCE bits, since the
     host widening in bits_to_float16/32/64 quiets the signaling bit) also
-    yields the destination default NaN but sets FFLAG_NV (RISC-V §8.4).
+    yields the destination default NaN but sets FFLAG_NV (RISC-V SS8.4).
+
+    SIG-B (SS4.6c, coordinator decision): FP->FP conversions are
+    dynamic-only (no rm field; the caller resolves ``frm``), and
+    narrowing conversions go through the exact core
+    ``_ieee_round(..., rm)`` — correct bits under every mode AND correct
+    OF/UF/NX flags (closing the FUPool SS3.5 recorded OPEN gap for
+    FP->FP narrowing flags). Widening is exact under every mode and
+    keeps the struct round-trip. This preserves the SIG-A1 behavior:
+    a finite source beyond the destination range yields +-Inf (or the
+    mode-directed max-finite) with OF|NX, never an exception.
     """
     flags = 0
     if is_signaling_nan_bits(Fs1_bits, src_sew):
@@ -1911,14 +2100,38 @@ def float_to_bits_cvt(Fs1_bits, src_sew, dest_sew):
         if dest_sew == 32:
             return (defaultNaNF32UI, flags)
         return (defaultNaNF64UI, flags)
+    if dest_sew < src_sew:
+        # Narrowing: exact Fraction of the source through the core.
+        src_fmt = {16: _F16_FMT, 32: _F32_FMT, 64: _F64_FMT}[src_sew]
+        dest_fmt = {16: _F16_FMT, 32: _F32_FMT, 64: _F64_FMT}[dest_sew]
+        if math.isinf(fs):
+            sign = (Fs1_bits >> (src_sew - 1)) & 1
+            return ((sign << (dest_sew - 1)) | dest_fmt["inf_exp"] << dest_fmt["frac_bits"], flags)
+        if fs == 0.0:
+            sign = (Fs1_bits >> (src_sew - 1)) & 1
+            return (sign << (dest_sew - 1), flags)
+        bits, cvt_flags = _ieee_round(
+            src_fmt["bits_to_fraction"](Fs1_bits), dest_fmt, rm
+        )
+        return (bits, flags | cvt_flags)
     if dest_sew == 16:
-        return (float16_to_bits(fs), flags)
-    if dest_sew == 32:
-        return (float32_to_bits(fs), flags)
-    return (float64_to_bits(fs), flags)
+        bits = float16_to_bits(fs)
+        inf_bits = 0x7C00
+    elif dest_sew == 32:
+        bits = float32_to_bits(fs)
+        inf_bits = 0x7F800000
+    else:
+        bits = float64_to_bits(fs)
+        inf_bits = 0x7FF0000000000000
+    if not math.isinf(fs) and (bits & ~(1 << (dest_sew - 1))) == inf_bits:
+        # Finite source beyond the destination range converted to +-Inf:
+        # overflow + inexact (a +-Inf result from an infinite source is
+        # exact and raises nothing).
+        flags |= FFLAG_OF | FFLAG_NX
+    return (bits, flags)
 
 
-def int_to_float_cvt(i, dest_sew):
+def int_to_float_cvt(i, dest_sew, rm=RM_RNE):
     """RISC-V fcvt int->float (RNE) -> (bits, flags).
 
     Converts the exact mathematical integer ``i`` to the destination
@@ -1940,4 +2153,4 @@ def int_to_float_cvt(i, dest_sew):
         exception-flag bits for the fflags chain.
     """
     fmt = {16: _F16_FMT, 32: _F32_FMT, 64: _F64_FMT}[dest_sew]
-    return _ieee_round(Fraction(int(i)), fmt)
+    return _ieee_round(Fraction(int(i)), fmt, rm)
