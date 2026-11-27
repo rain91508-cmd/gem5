@@ -136,7 +136,7 @@ EXPECTED_ROWS = [
         "dir": "in",
         "transport": "CalleeIfcCL",
         "sig": [
-            "(tag, paddr, fault, l1_hit, l1_data, memory_type, epoch, "
+            "(tag, paddr, fault, l1_hit, l1_data, memory_type, "
             "tlb_hint)",
         ],
     },
@@ -235,7 +235,7 @@ EXPECTED_ROWS = [
         "dir": "out",
         "transport": "CallerIfcCL",
         "sig": [
-            "(tag, vaddr, tid, cmd ∈ {ld, st, atom_w}, epoch, tlb_hint, "
+            "(tag, vaddr, tid, cmd ∈ {ld, st, atom_w}, tlb_hint, "
             "force_virt)",
         ],
     },

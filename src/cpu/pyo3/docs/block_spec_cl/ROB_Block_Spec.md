@@ -880,7 +880,7 @@ When the active thread set changes, the ROB recomputes `maxEntries[tid]` per Sec
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `ROBSize` | 128–512 | Total ROB entries |
+| `ROBSize` | 256 (range 128–512) | Total ROB entries |
 | `MaxWidth` | 4–8 | Max instructions per pipeline stage per cycle |
 | `InsertWidth` | min(MaxWidth, RenameWidth) | Max instructions inserted per cycle per thread |
 | `commitWidth` | 4–8 | Max instructions retired per cycle per thread |
