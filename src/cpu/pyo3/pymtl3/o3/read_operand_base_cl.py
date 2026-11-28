@@ -130,11 +130,15 @@ class ReadOperandBaseCL(Component):
         # _make_bpu_req/_make_dr_pop_resp).  Fresh object per call — WB
         # stores the bundle reference in state_completion_buf, so a
         # shared pre-allocated bundle would alias across cycles.
-        def _make_direct_fault_info(fault_code, fault_addr):
+        def _make_direct_fault_info(
+            fault_code, fault_addr, fault_addr2=0, fault_inst=0
+        ):
             return FaultInfo(
                 fault_valid=True,
                 fault_code=fault_code,
                 fault_addr=fault_addr,
+                fault_addr2=fault_addr2,
+                fault_inst=fault_inst,
             )
 
         def _make_direct_complete_bundle(
@@ -154,7 +158,11 @@ class ReadOperandBaseCL(Component):
                 fault_type=fault if fault is not None else 0,
                 fault_info=(
                     _make_direct_fault_info(
-                        fault, getattr(inst, "pc", 0)
+                        fault,
+                        getattr(inst, "fault_addr", 0)
+                        or getattr(inst, "pc", 0),
+                        getattr(inst, "fault_addr2", 0),
+                        getattr(inst, "fault_inst", 0),
                     )
                     if fault is not None
                     else None
@@ -539,8 +547,18 @@ class ReadOperandBaseCL(Component):
                 # carries mtval = the faulting PC (Spike mmu.cc:64 → mtval=virt;
                 # Rob_insert DECISION 1 already falls back to entry.pc).  Fill
                 # fault_info so WriteBack's F3 path (write_back_cl.py:787-805)
-                # forwards fault_addr=inst.pc (e.g. 0x2a00) instead of the
-                # legacy actual_target=0 zeroing mtval.
+                # forwards the fault_addr instead of the legacy
+                # actual_target=0 zeroing mtval.
+                # Step-4 (mtval): the forwarded addr is the DETECTOR-STAMPED
+                # tval whenever one was stamped (Dispatch threads
+                # ri_inst_fault_addr -> inst.fault_addr for every fd/ri-routed
+                # pre-exec fault): the faulting VA for fetch faults, and the
+                # zero-extended insn encoding for the decode-legality cause-2
+                # fault, whose PC-valued tval was the step-4 defect.  The
+                # dispatch malformed-mem-size illegal stamps its encoding
+                # the same way (step-4b).  inst.pc remains only as the
+                # fallback for pre-exec faults stamped without a tval,
+                # preserving their delivered tval exactly.
                 # R32: construction moved to _make_direct_complete_bundle
                 # (construct-local helper).
                 bundle = _make_direct_complete_bundle(
