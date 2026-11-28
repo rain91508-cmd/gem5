@@ -40,6 +40,7 @@ ACT_DIR="${ACT_DIR:-$SCRIPT_DIR/riscv-arch-test}"
 ACT_CFG_DIR="${ACT_CFG_DIR:-$SCRIPT_DIR/arch-test-config/pyo3-o3cl-rv64}"
 ACT_TEST_CONFIG="${ACT_TEST_CONFIG:-$ACT_CFG_DIR/test_config.yaml}"
 WORKDIR="${WORKDIR:-work}"                 # relative to ACT_DIR (ACT4 default)
+UDB_E_PATCH="${UDB_E_PATCH:-$SCRIPT_DIR/udb-e-view-adapter.patch}"  # UDB-E view adapter (riscv-unified-db#2643 bridge)
 ACT_WORK="${ACT_WORK:-$ACT_DIR/$WORKDIR/pyo3-o3cl-rv64}"
 
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-$SCRIPT_DIR/toolchain}"
@@ -234,6 +235,46 @@ PYEOF
   fi
 }
 
+apply_udb_e_adapter() {
+  # Temporary bridge for riscv-unified-db#2643: the UDB pinned by the
+  # riscv-arch-test submodule (0.1.18) has no E extension in its catalog,
+  # so the framework cannot process the RV64E DUT config. The versioned
+  # patch in this tree (udb-e-view-adapter.patch) teaches
+  # parse_udb_config.py to present E configs to UDB as I and translate
+  # the generated artifacts back. Apply it to the submodule checkout
+  # idempotently: apply if it applies cleanly, proceed if it is already
+  # applied, fail loudly otherwise (upstream drift). The submodule pin
+  # and .gitmodules stay untouched; only the checkout is patched.
+  # RETIREMENT: when an E-carrying UDB ships via an upstream ACT bump,
+  # delete the patch file, this step, and check_udb_e_adapter.sh; the
+  # DUT config needs no change at retirement.
+  [ -f "$UDB_E_PATCH" ] || die "UDB-E view adapter patch missing: $UDB_E_PATCH"
+  if git -C "$ACT_DIR" apply --check "$UDB_E_PATCH" 2>/dev/null; then
+    git -C "$ACT_DIR" apply "$UDB_E_PATCH" \
+      || die "failed to apply UDB-E view adapter patch: $UDB_E_PATCH"
+    log "UDB-E view adapter patch applied to the riscv-arch-test checkout"
+  elif git -C "$ACT_DIR" apply --reverse --check "$UDB_E_PATCH" 2>/dev/null; then
+    log "UDB-E view adapter patch already applied to the riscv-arch-test checkout"
+  else
+    die "UDB-E view adapter patch neither applies cleanly nor is already applied in $ACT_DIR -- the submodule has drifted from the patch base (upstream ACT/UDB change?); refresh udb-e-view-adapter.patch, or retire it if UDB now carries E (riscv-unified-db#2643)"
+  fi
+}
+
+check_udb_e_adapter() {
+  # For E DUT configs only: verify the adapter's back-translations took
+  # in the generated artifacts (extensions.txt + DUT headers under
+  # $ACT_WORK/env). A silent anchor miss would otherwise ship an
+  # I-flavored rv64e build. rv64i configs skip this entirely.
+  local udb_yaml
+  udb_yaml=$(awk '/^udb_config:/ {print $2}' "$ACT_TEST_CONFIG")
+  [ -n "$udb_yaml" ] || die "no udb_config entry in $ACT_TEST_CONFIG"
+  if grep -Eq '^[[:space:]]*-[[:space:]]*\{[[:space:]]*name:[[:space:]]*E[[:space:]]*,' "$ACT_CFG_DIR/$udb_yaml"; then
+    log "E DUT config ($udb_yaml): running UDB-E view adapter assertions ..."
+    "$SCRIPT_DIR/check_udb_e_adapter.sh" "$ACT_WORK" \
+      || die "UDB-E view adapter assertions failed for $ACT_WORK (see above)"
+  fi
+}
+
 run_make() {
   log "Building ACT4 ELFs (EXTENSIONS='$EXTENSIONS', jobs=$JOBS) ..."
   (
@@ -276,6 +317,7 @@ fi
 
 [ -d "$ACT_DIR" ] || { git -C "$SCRIPT_DIR/.." submodule update --init --recursive -- src/cpu/pyo3/riscv-arch-test || die "riscv-arch-test submodule missing"; }
 
+apply_udb_e_adapter
 setup_toolchain
 ensure_canonical_prefix
 setup_sail
@@ -283,6 +325,7 @@ setup_mise
 setup_act_env
 wsl1_fork_guard
 run_make
+check_udb_e_adapter
 collect_summary
 
 log "Done. ELFs: $ACT_WORK/elfs"
