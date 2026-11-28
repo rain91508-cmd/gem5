@@ -1948,6 +1948,7 @@ def get_new_vl(avl, vlmax, vtype, rd_bits=None, rs1_bits=None):
 # Bit manipulation helper functions for Zbb extension
 def clz32(x):
     """Count leading zeros in 32-bit integer."""
+    x &= 0xFFFFFFFF
     if x == 0:
         return 32
     return 32 - x.bit_length()
@@ -1962,6 +1963,7 @@ def clz64(x):
 
 def ctz32(x):
     """Count trailing zeros in 32-bit integer."""
+    x &= 0xFFFFFFFF
     if x == 0:
         return 32
     return (x & -x).bit_length() - 1

@@ -1031,7 +1031,7 @@ class C_sb(Instruction):
     # Instruction category
     category = "LSU_INT_STORE"
     # Memory access size (bytes)
-    mem_size = 8
+    mem_size = 1
 
     def __init__(self, machInst):
         super().__init__("c_sb", machInst)
@@ -1088,7 +1088,7 @@ class C_sh(Instruction):
     # Instruction category
     category = "LSU_INT_STORE"
     # Memory access size (bytes)
-    mem_size = 8
+    mem_size = 2
 
     def __init__(self, machInst):
         super().__init__("c_sh", machInst)

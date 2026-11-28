@@ -120,14 +120,14 @@ decode QUADRANT default Unknown::unknown() {
                     Mem_ub = Rp2_ub
                 }}, ea_code={{
                     EA = rvSext(Rp1 + offset)
-                }});
+                }}, mem_flags=['Byte']);
                 0x3: c_sh({{
                     offset = (CIMM2<0:0> << 1)
                 }}, {{
                     Mem_uh = Rp2_uh
                 }}, ea_code={{
                     EA = rvSext(Rp1 + offset)
-                }});
+                }}, mem_flags=['HalfWord']);
             }
         }
         format CompressedStore {

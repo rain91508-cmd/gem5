@@ -267,6 +267,11 @@ def _extract_mem_size(machInst):
       2 (C.LW / C.LWSP) -> 4, 3 (C.LD / C.LDSP) -> 8,
       4 (C.FLW / C.FLWSP) -> 4, 5 (C.FSD / C.FSDSP) -> 8,
       6 (C.SW / C.SWSP) -> 4, 7 (C.SD / C.SDSP) -> 8.
+    Quadrant 0 with COPCODE 4 is the Zcb load/store space instead:
+    bits[12:10] select C.LBU (0) -> 1, C.LHU/C.LH (1) -> 2,
+    C.SB (2) -> 1, C.SH (3) -> 2 (pyisa decoder.isa: c_lbu carries
+    mem_flags Byte, c_lhu/c_lh carry mem_flags HalfWord, and
+    c_sb/c_sh write Mem_ub/Mem_uh respectively).
     cop=1 is C.FLD/C.FLDSP (float load, 8B, quadrants 0/2); cop=5 is
     C.FSD/C.FSDSP (float store, 8B) — NOT C.FLD/C.FLDSP.  This matches
     standard RVC and the generated pyisa mem_size semantics
@@ -279,6 +284,27 @@ def _extract_mem_size(machInst):
         quad = machInst & 0x3
         if quad in (0, 2):  # loads/stores only exist in quadrants 0 and 2
             cop = (machInst >> 13) & 0x7
+            if cop == 4 and quad == 0:
+                # Zcb (quadrant 0, funct3=100): the sub-opcode in
+                # bits[12:10] (CFUNCT6LOW3 in pyisa decoder.isa)
+                # selects the access size -- this encoding space is
+                # NOT C.FLW (that is quadrant 2, cop=4):
+                #   0 -> C.LBU (mem_flags Byte)      -> 1
+                #   1 -> C.LHU / C.LH (HalfWord; bit 6 selects
+                #        unsigned/signed)           -> 2
+                #   2 -> C.SB (Mem_ub)               -> 1
+                #   3 -> C.SH (Mem_uh)               -> 2
+                #   4-7 -> not load/store ops        -> 0
+                sub = (machInst >> 10) & 0x7
+                if sub == 0:
+                    return 1
+                if sub == 1:
+                    return 2
+                if sub == 2:
+                    return 1
+                if sub == 3:
+                    return 2
+                return 0
             if cop in (2, 4, 6):  # C.LW/C.FLW/C.SW (+SP forms) -> word
                 return 4
             if cop in (1, 3, 5, 7):  # C.FLD/C.LD/C.FSD/C.SD (+SP) -> dword
@@ -348,7 +374,8 @@ def _extract_is_signed(machInst):
       funct3 4,5,6   = unsigned (lbu, lhu, lwu)
     Compressed (RVC) integer loads (C.LW/C.LD/C.LWSP/C.LDSP) are all
     sign-extending; there are no unsigned compressed loads in the C
-    extension.
+    extension.  Zcb adds the byte/halfword loads in quadrant 0,
+    COPCODE 4: C.LBU and C.LHU are unsigned, C.LH is sign-extending.
     Returns False for non-load instructions.
     """
     if (machInst & 0x3) != 0x3:
@@ -356,6 +383,12 @@ def _extract_is_signed(machInst):
         quad = machInst & 0x3
         if quad in (0, 2):
             cop = (machInst >> 13) & 0x7
+            if cop == 4 and quad == 0:
+                # Zcb loads: C.LBU (sub=0) and C.LHU (sub=1, bit 6 = 0)
+                # are unsigned; C.LH (sub=1, bit 6 = 1, CFUNCT1BIT6 in
+                # pyisa decoder.isa) is the sign-extending halfword load.
+                sub = (machInst >> 10) & 0x7
+                return sub == 1 and ((machInst >> 6) & 0x1) == 1
             return cop in (2, 3)  # C.LW / C.LD (+ SP forms), sign-extending
         return False
     opcode = machInst & 0x7F
