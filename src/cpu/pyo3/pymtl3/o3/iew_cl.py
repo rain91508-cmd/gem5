@@ -167,6 +167,9 @@ class IEWCL(Component):
         # -1 keeps the derived L*_HIT_LAT - ISS_LAT wake-chain depth.
         cfg_l1_shift_depth_override=-1,
         cfg_l2_shift_depth_override=-1,
+        # WS-2: WS-1's resolved int count, forwarded from O3CoreCL to
+        # CSRFileCL (misa seed) and FUPoolCL (misa/mstatus legalizers).
+        cfg_num_arch_int_regs=P.NumArchIntRegs,
     ):
         s.cfg_max_threads = cfg_max_threads
         # Per-cluster IQ sizes, forwarded to IQCL (OPT_A: IEW's max_sn scan
@@ -354,7 +357,9 @@ class IEWCL(Component):
         s.ro_mem = ReadOperandMemCL(
             cfg_lsq_execute_store_data=s.lsq_execute_store_data.method,
         )
-        s.fu_pool = FUPoolCL()  # cl_check: allow=R30
+        s.fu_pool = FUPoolCL(
+            cfg_num_arch_int_regs=cfg_num_arch_int_regs
+        )  # cl_check: allow=R30
         s.write_back = WriteBackCL(  # cl_check: allow=R30
             cfg_max_threads=cfg_max_threads,
             cfg_wb_mispredict_handler=_wb_mispredict_handler,
@@ -530,7 +535,8 @@ class IEWCL(Component):
         # (wb_csr_write) wired from WriteBack at commit time (internal —
         # was external CallerIfcCL before ADR 0011).
         s.csr_file = CSRFileCL(
-            cfg_max_threads=cfg_max_threads
+            cfg_max_threads=cfg_max_threads,
+            cfg_num_arch_int_regs=cfg_num_arch_int_regs,
         )  # cl_check: allow=R30
         s.write_back.wb_csr_write //= s.csr_file.write
         # ADR 0040 FINAL DESIGN (2026-08-21): the per-CSR trap/return update

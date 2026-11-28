@@ -68,6 +68,7 @@ from .interfaces.fetch_decode_ifc import (
 )
 from .interfaces.types import (
     REG_CLASS_FFLAGS,
+    REG_CLASS_INT,
     RegId,
 )
 from .params import O3Params as P
@@ -549,7 +550,13 @@ class DecodeCL(Component):
         cfg_rename_width=P.MaxWidth,  # Spec Section 7: rename pipeline width
         cfg_total_preload_slots=None,
         cfg_total_dr_slots=None,
+        # RV64E WS-1 (ruling (a)): integer architectural register count,
+        # derived by O3CoreCL from the single top-level source
+        # (params.NumArchIntRegs).  32 = RV64I/G (check inert: no 5-bit
+        # field can name a register >= 32); 16 = RV64E legality.
+        cfg_num_arch_int_regs=P.NumArchIntRegs,
     ):
+        s._cfg_num_arch_int_regs = cfg_num_arch_int_regs
         s._cfg_decode_width = cfg_decode_width
         s._cfg_max_threads = cfg_max_threads
         s._cfg_preload_buf_size = cfg_preload_buf_size
@@ -1490,6 +1497,73 @@ class DecodeCL(Component):
                 inst.fd_inst_branch_type = BranchType.IndirectUncond
             else:
                 inst.fd_inst_branch_type = BranchType.NoBranch
+
+            # -------------------------------------------------------------
+            # RV64E WS-1 (ruling (a), 2026-11-27): E legality at decode.
+            # AFTER pyisa per-field decode, any decoded INT-class source
+            # or destination arch index >= the configured count makes
+            # this record an illegal instruction.  pyisa itself stays
+            # base-agnostic; the check is on the decoded numbers on the
+            # record (fd_inst_flat_src_reg / fd_inst_flat_dest_reg, which
+            # already carry compressed instructions' expanded register
+            # numbers), so R/I/S/B/U/J and compressed forms are all
+            # covered by the same test.  No live-misa read is involved:
+            # the count is static construction config.
+            #
+            # Fault marking mirrors the model's illegal-instruction
+            # semantics exactly: fd_inst_fault is the mcause code
+            # (2 = illegal instruction, RiscvISA.FAULT_TYPE_ILLEGAL_
+            # INSTRUCTION -- the code FUPool stamps when compute()
+            # raises IllegalInstFault for an unknown/reserved encoding),
+            # and fd_inst_fault_addr carries the F1 illegal-class tval,
+            # the zero-extended instruction encoding (16-bit pattern
+            # for RVC).  ROB insert turns this pair into
+            # FaultInfo(valid, code=2, addr=encoding) and Commit traps
+            # precisely at this instruction's head slot.
+            #
+            # The operand counts are zeroed and the memory-class flags
+            # cleared so the faulting record has the same shape as a
+            # fetch-fault record (which carries no operands): rename
+            # must never see an arch index >= its per-class count -- its
+            # invalid-lookup guard would stall the batch in Rename
+            # (all_valid=False -> Blocked, retried forever) and the
+            # record would never reach the ROB/commit trap.  The flat
+            # reg lists themselves are left intact for observability.
+            # At the default count of 32 this can never fire (indices
+            # are 5-bit, max 31), so default behaviour is unchanged.
+            # -------------------------------------------------------------
+            _e_illegal = False
+            for _i in range(inst.fd_inst_num_srcs):
+                _r = inst.fd_inst_flat_src_reg[_i]
+                if (
+                    _r.reg_class == REG_CLASS_INT
+                    and _r.index >= s._cfg_num_arch_int_regs
+                ):
+                    _e_illegal = True
+                    break
+            if not _e_illegal:
+                for _i in range(inst.fd_inst_num_dests):
+                    _r = inst.fd_inst_flat_dest_reg[_i]
+                    if (
+                        _r.reg_class == REG_CLASS_INT
+                        and _r.index >= s._cfg_num_arch_int_regs
+                    ):
+                        _e_illegal = True
+                        break
+            if _e_illegal:
+                inst.fd_inst_fault = 2  # mcause: illegal instruction
+                inst.fd_inst_fault_addr = (
+                    machInst & 0xFFFF
+                    if inst.fd_inst_size == 2
+                    else machInst
+                )
+                inst.fd_inst_num_srcs = 0
+                inst.fd_inst_num_dests = 0
+                inst.fd_inst_is_load = False
+                inst.fd_inst_is_store = False
+                inst.fd_inst_is_atomic = False
+                inst.fd_inst_is_store_conditional = False
+                inst.fd_inst_force_virt = False
 
             return flags
 

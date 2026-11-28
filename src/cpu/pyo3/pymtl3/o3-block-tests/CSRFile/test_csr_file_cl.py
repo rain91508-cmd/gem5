@@ -631,3 +631,54 @@ class TestP24IdRegisterSeeds:
         assert dut.read(tid=0, csr_num=0xF11) == 0
         assert dut.read(tid=0, csr_num=0xF13) == 0
         assert dut.read(tid=0, csr_num=0xF14) == 0
+
+
+class TestWS2MisaEConfiguration:
+    """RV64E WS-2 (2026-11-27): the misa seed is configuration-dependent.
+
+    The E configuration is selected through the SAME cfg channel the
+    model uses: CSRFileCL's cfg_num_arch_int_regs (fed by
+    O3CoreCL -> IEWCL from WS-1's resolved count); 16 == RV64E.
+    The E seed 0x800000000014103F was read from the vendored Spike
+    (--isa=rv64emafdc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_
+    zicntr_zicboz, csrr misa probe under --log-commits), not computed.
+    """
+
+    def test_read_misa_returns_e_default_after_reset(self):
+        """Under E, reset misa = Spike E value: E set, I clear, the
+        rest of the gold letter set unchanged."""
+        dut = make_csr_file(cfg_num_arch_int_regs=16)
+        val = dut.read(tid=0, csr_num=0x301)
+        assert val == 0x800000000014103F
+        assert (val >> 4) & 0x1 == 1  # E
+        assert (val >> 8) & 0x1 == 0  # I
+
+    def test_medeleg_legalization_under_e(self):
+        """medeleg legalization under E reads the LIVE E misa: its C
+        bit is set, so bit 0 is dropped exactly as under gold, and the
+        all-ones mask is the same delegable set (Spike: csrw medeleg,-1
+        stores the same mask under the E ISA as under gold)."""
+        dut = make_csr_file(cfg_num_arch_int_regs=16)
+        dut.write(tid=0, csr_num=0x302, value=0xB109)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x302) == 0xB108
+        dut.write(tid=0, csr_num=0x302, value=0xFFFFFFFFFFFFFFFF)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x302) == 0xF8B3FE
+
+    def test_misa_write_under_e(self):
+        """misa writes under E mirror gold with E in I's place: E is
+        preserved from the old value (never writable), I can never be
+        set, and writable letters come from the write (mask = E seed
+        & writable letters = 0x102F, same as gold)."""
+        dut = make_csr_file(cfg_num_arch_int_regs=16)
+        # Write 0: writable letters clear; E/S/U/MXL preserved.
+        dut.write(tid=0, csr_num=0x301, value=0)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x301) == 0x8000000000140010
+        # Write all-ones (incl. the I bit): I must NOT appear; the
+        # result is the E seed, the legalizer's fixed point -- the
+        # vendored Spike reads back its E seed for csrw misa,-1 too.
+        dut.write(tid=0, csr_num=0x301, value=0xFFFFFFFFFFFFFFFF)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x301) == 0x800000000014103F

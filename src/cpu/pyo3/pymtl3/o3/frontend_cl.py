@@ -88,8 +88,12 @@ class FrontendV2(Component):
         cfg_l2_enable=False,
         cfg_predict_latency=2,
         cfg_cpred_l2_type="gshare",
+        # RV64E WS-1: int arch count (from O3CoreCL's single-source
+        # resolution) forwarded to DecodeCL for E legality.
+        cfg_num_arch_int_regs=P.NumArchIntRegs,
     ):
         s._cfg_max_threads = cfg_max_threads
+        s._cfg_num_arch_int_regs = cfg_num_arch_int_regs
         s._cfg_ftq_entries = cfg_ftq_entries
         s._cfg_trace_enabled = False
         # cl_check: allow=R_VAR
@@ -169,6 +173,7 @@ class FrontendV2(Component):
                     cfg_preload_buf_size=cfg_preload_buf_size,
                     cfg_decode_rename_buf_size=cfg_decode_rename_buf_size,
                     cfg_rename_width=cfg_rename_width,
+                    cfg_num_arch_int_regs=cfg_num_arch_int_regs,
                 ),
             )
 

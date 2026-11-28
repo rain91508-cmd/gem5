@@ -52,12 +52,36 @@ class O3Params:
     # PhysRegFileCL — to avoid pipeline-wide port fan-out. This is a
     # pymtl3 parameter (default 64).
     NumPhysFFlagsRegs = 64
+    # RV64E WS-1 (ruling (a), 2026-11-27): NumArchIntRegs is the SINGLE
+    # top-level source of the integer architectural register count.
+    # Default 32 (RV64I/G); an RV64E configuration sets it to 16 (via
+    # O3CoreCL cfg_num_arch_int_regs, or the bare-metal TB's
+    # cfg_num_arch_int_regs / PYO3_ARCH_INT_REGS selection).  Every
+    # consumer DERIVES from it -- the per-class list handed to rename
+    # (arch_regs_per_class below) and the count handed to decode for
+    # E legality -- so no second literal for the int count exists in
+    # the model path.
     NumArchIntRegs = 32
     NumArchFloatRegs = 32
     # D9: single architectural fflags register (RISC-V fcsr/fflags/frm
     # aliased 8-bit composite at CSR 0x003).
     NumArchFFlagsRegs = 1
     NumRegClasses = 9
+
+    @classmethod
+    def arch_regs_per_class(cls, num_arch_int_regs=None):
+        """Per-class architectural register counts for rename.
+
+        Class order follows interfaces/types.py REG_CLASS_* (INT, FLOAT,
+        VEC, VEC_ELEM, VEC_PRED, MAT, CC, FFLAGS).  The INT entry is the
+        single-source count (cls.NumArchIntRegs unless an explicit
+        configuration value is given); all other classes are unchanged
+        from the historical production list.  This is the ONE derivation
+        site: O3CoreCL, RenameCL and RenameMapCL all build their list
+        here instead of restating literals.
+        """
+        n = cls.NumArchIntRegs if num_arch_int_regs is None else num_arch_int_regs
+        return [n, cls.NumArchFloatRegs, 32, 32, 32, 2, 0, cls.NumArchFFlagsRegs]
     SeqNumWidth = 48
     PCStateWidth = 64
     FTSeqNumWidth = 16
