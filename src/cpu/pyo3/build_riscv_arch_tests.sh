@@ -43,6 +43,11 @@ WORKDIR="${WORKDIR:-work}"                 # relative to ACT_DIR (ACT4 default)
 UDB_E_PATCH="${UDB_E_PATCH:-$SCRIPT_DIR/udb-e-view-adapter.patch}"  # UDB-E view adapter (riscv-unified-db#2643 bridge)
 ACT_WORK="${ACT_WORK:-$ACT_DIR/$WORKDIR/pyo3-o3cl-rv64}"
 
+BUILD_RV64E="${BUILD_RV64E:-0}"
+RV64E_CFG_DIR="${RV64E_CFG_DIR:-$SCRIPT_DIR/arch-test-config/pyo3-o3cl-rv64e}"
+RV64E_TEST_CONFIG="${RV64E_TEST_CONFIG:-$RV64E_CFG_DIR/test_config.yaml}"
+RV64E_WORK="${RV64E_WORK:-$ACT_DIR/$WORKDIR/pyo3-o3cl-rv64e}"
+
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-$SCRIPT_DIR/toolchain}"
 DIST_DIR="${DIST_DIR:-$SCRIPT_DIR/toolchain_dist}"
 UBUNTU_VER="${UBUNTU_VER:-24.04}"
@@ -80,6 +85,7 @@ Options:
 
 Environment overrides:
   EXTENSIONS (I,M,A,F,D,C)  comma list of suites; empty = all in UDB config
+  BUILD_RV64E (0)           also build the rv64e ELFs alongside rv64i (1 = yes)
   WORKDIR (work)            ACT4 workdir (relative to the submodule root)
   ACT_DIR / ACT_CFG_DIR / ACT_TEST_CONFIG / ACT_WORK
   TOOLCHAIN_DIR / DIST_DIR / UBUNTU_VER
@@ -263,16 +269,37 @@ apply_udb_e_adapter() {
 check_udb_e_adapter() {
   # For E DUT configs only: verify the adapter's back-translations took
   # in the generated artifacts (extensions.txt + DUT headers under
-  # $ACT_WORK/env). A silent anchor miss would otherwise ship an
+  # <work>/env). A silent anchor miss would otherwise ship an
   # I-flavored rv64e build. rv64i configs skip this entirely.
+  # Args (all optional, defaulting to the main rv64i pass):
+  #   $1 = test_config.yaml, $2 = its config dir, $3 = its ACT work dir.
+  local test_config="${1:-$ACT_TEST_CONFIG}"
+  local cfg_dir="${2:-$ACT_CFG_DIR}"
+  local work="${3:-$ACT_WORK}"
   local udb_yaml
-  udb_yaml=$(awk '/^udb_config:/ {print $2}' "$ACT_TEST_CONFIG")
-  [ -n "$udb_yaml" ] || die "no udb_config entry in $ACT_TEST_CONFIG"
-  if grep -Eq '^[[:space:]]*-[[:space:]]*\{[[:space:]]*name:[[:space:]]*E[[:space:]]*,' "$ACT_CFG_DIR/$udb_yaml"; then
+  udb_yaml=$(awk '/^udb_config:/ {print $2}' "$test_config")
+  [ -n "$udb_yaml" ] || die "no udb_config entry in $test_config"
+  if grep -Eq '^[[:space:]]*-[[:space:]]*\{[[:space:]]*name:[[:space:]]*E[[:space:]]*,' "$cfg_dir/$udb_yaml"; then
     log "E DUT config ($udb_yaml): running UDB-E view adapter assertions ..."
-    "$SCRIPT_DIR/check_udb_e_adapter.sh" "$ACT_WORK" \
-      || die "UDB-E view adapter assertions failed for $ACT_WORK (see above)"
+    "$SCRIPT_DIR/check_udb_e_adapter.sh" "$work" \
+      || die "UDB-E view adapter assertions failed for $work (see above)"
   fi
+}
+
+run_make_e() {
+  # Second ACT4 pass for the RV64E DUT config (BUILD_RV64E=1 only).
+  # EXTENSIONS: the global default (I,M,A,F,D,C) is the rv64i suite list
+  # and must NOT leak into this pass, and the ${EXTENSIONS:-...} default
+  # above swallows an empty value, so "all suites" cannot be requested
+  # by clearing it. Pass the E config's full suite list explicitly --
+  # exactly the list the Phase A in-tree rv64e build was validated with.
+  [ -f "$RV64E_TEST_CONFIG" ] || die "RV64E DUT config missing: $RV64E_TEST_CONFIG"
+  local ext_e="E,M,Zmmul,Zba,Zbb,Zbs,Zca,Zcb"
+  log "Building ACT4 rv64e ELFs (EXTENSIONS='$ext_e', jobs=$JOBS) ..."
+  (
+    cd "$ACT_DIR"
+    make CONFIG_FILES="$RV64E_TEST_CONFIG" EXTENSIONS="$ext_e" -j"$JOBS"
+  ) || die "ACT4 rv64e build failed (see output above)"
 }
 
 run_make() {
@@ -293,6 +320,13 @@ collect_summary() {
   log "Build complete: $n ELFs in $ACT_WORK/elfs"
   [ "$n" -eq 0 ] && die "no ELFs produced"
   log "Suites: $(ls -1 "$ACT_WORK/elfs/rv64i" 2>/dev/null | tr '\n' ' ')"
+  if [ "$BUILD_RV64E" = "1" ]; then
+    local ne
+    ne=$(find "$RV64E_WORK/elfs" -name '*.elf' 2>/dev/null | wc -l)
+    log "Build complete (rv64e): $ne ELFs in $RV64E_WORK/elfs"
+    [ "$ne" -eq 0 ] && die "no rv64e ELFs produced"
+    log "Suites (rv64e): $(ls -1 "$RV64E_WORK/elfs/rv64e" 2>/dev/null | tr '\n' ' ')"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -326,6 +360,10 @@ setup_act_env
 wsl1_fork_guard
 run_make
 check_udb_e_adapter
+if [ "$BUILD_RV64E" = "1" ]; then
+  run_make_e
+  check_udb_e_adapter "$RV64E_TEST_CONFIG" "$RV64E_CFG_DIR" "$RV64E_WORK"
+fi
 collect_summary
 
 log "Done. ELFs: $ACT_WORK/elfs"
