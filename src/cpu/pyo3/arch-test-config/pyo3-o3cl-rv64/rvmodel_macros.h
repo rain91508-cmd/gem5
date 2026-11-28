@@ -79,14 +79,13 @@
   lbu _R1, 0(_STR_PTR)        ;/* Load byte */        \
   beqz _R1, 3f                ;/* Exit if null */     \
 2: /* console_putc */        ;                      \
-  li _R2, CONSOLE_BUF         ;/* buffer base */      \
-  li _R3, CONSOLE_MAX         ;/* remaining budget */ \
+  li _R2, CONSOLE_BUF         ;/* buffer base/cursor */ \
 4: /* scan to NUL */         ;                      \
-  lbu _R2, 0(_R2)             ;/* read cursor byte into _R2 */ \
-  beqz _R2, 5f                ;/* NUL found: _R2 IS the slot */ \
+  lbu _R3, 0(_R2)             ;/* read cursor byte into _R3 scratch */ \
+  beqz _R3, 5f                ;/* NUL found: _R2 IS the slot */ \
   addi _R2, _R2, 1            ;/* advance cursor */   \
-  addi _R3, _R3, -1           ;/* decrement budget */ \
-  bnez _R3, 4b                ;/* budget left: keep scanning */ \
+  li _R3, CONSOLE_BUF+CONSOLE_MAX ;/* buffer end */  \
+  bne _R2, _R3, 4b            ;/* before end: keep scanning */ \
   j 1b                        ;/* buffer full: drop this char */ \
 5: /* _R2 = append slot */    ;                      \
   sb _R1, 0(_R2)              ;/* write the char */   \
