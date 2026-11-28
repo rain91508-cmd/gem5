@@ -58,7 +58,7 @@ SAIL_DIR="${SAIL_DIR:-$SCRIPT_DIR/sail-dist}"
 SAIL_VERSION="${SAIL_VERSION:-0.16}"
 SAIL_ASSET="sail-riscv-Linux-x86_64.tar.gz"
 
-EXTENSIONS="${EXTENSIONS:-I,M,A,F,D,C}"    # empty = all suites in the UDB config
+EXTENSIONS="${EXTENSIONS-I,M,A,F,D,C}"    # empty = all suites in the UDB config
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 CLEAN=0
 NO_SAIL=0                                   # sail_riscv_sim already on PATH
@@ -289,9 +289,9 @@ check_udb_e_adapter() {
 run_make_e() {
   # Second ACT4 pass for the RV64E DUT config (BUILD_RV64E=1 only).
   # EXTENSIONS: the global default (I,M,A,F,D,C) is the rv64i suite list
-  # and must NOT leak into this pass, and the ${EXTENSIONS:-...} default
-  # above swallows an empty value, so "all suites" cannot be requested
-  # by clearing it. Pass the E config's full suite list explicitly --
+  # and must NOT leak into this pass, whatever the caller set (a list, or
+  # empty = all suites in the rv64i config). Pass the E config's full
+  # suite list explicitly --
   # exactly the list the Phase A in-tree rv64e build was validated with.
   [ -f "$RV64E_TEST_CONFIG" ] || die "RV64E DUT config missing: $RV64E_TEST_CONFIG"
   local ext_e="E,M,Zmmul,Zba,Zbb,Zbs,Zca,Zcb"
