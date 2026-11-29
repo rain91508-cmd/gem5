@@ -461,6 +461,21 @@ class ReadOperandBaseCL(Component):
                     _tid = getattr(inst, "tid", 0)
                     inst.mstatus_fs = (s.csr_read(_tid, 0x300) >> 13) & 0x3
 
+            # R6: stamp the raw-read marker for the FMV.X family. These
+            # are raw bit transfers (not FP reads), so FUPool must not
+            # apply D8 NaN-box unboxing to their source. Class identity
+            # against the generated classes -- no mnemonic matching --
+            # and the marker defaults OFF on the Instruction base class.
+            if inst is not None and getattr(inst, "category", "") == "FPU_FLOAT_TO_INT":
+                try:
+                    from riscv.isa_header import Fmv_x_d, Fmv_x_h, Fmv_x_w
+
+                    inst.fp_raw_read = isinstance(
+                        inst, (Fmv_x_h, Fmv_x_w, Fmv_x_d)
+                    )
+                except Exception:
+                    inst.fp_raw_read = False
+
             # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: pre-read
             # misa.C for control-flow instructions (branches/jumps/calls/
             # returns) so FUPool can raise the instruction-address-misaligned

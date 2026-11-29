@@ -1717,41 +1717,40 @@ def _fma_bits(a_bits, b_bits, c_bits, fmt, sp, sc, rm=RM_RNE):
     M = -S if S < 0 else S
     bits, flags = _round_int(sign, M, E, fmt, rm)
     if flags & FFLAG_NX:
-        # FMA underflow at the min-normal boundary (ACT4 FMA *-07 family;
-        # F-fnmadd.s-07 case 114 is the failing vector of run 45953011587):
-        # for an inexact fused result the reference model (Sail) judges
-        # tininess on the EXACT value rounded to nearest-even onto the
-        # subnormal grid -- UF is raised iff that RNE grid rounding of
-        # |fused| is still tiny (< min normal) -- in addition to the
-        # ordinary after-rounding rule for subnormal/zero results, which
-        # _round_int has already applied. A directed rounding mode that
-        # pushes a grid-tiny exact value up to min normal therefore still
-        # raises UF, while an exact value whose RNE grid rounding reaches
-        # min normal does not. (Replaces the earlier dominant-operand
-        # exponent heuristic, which misjudged the case where the product
-        # contributes a substantial fraction of a subnormal LSB against a
-        # largest-subnormal addend.)
-        # WS-C2: WS-B's rule expressed on the integer core -- |fused| is
-        # M * 2**E, so its count in subnormal-LSB units is M * 2**(-shift)
-        # with shift = (emin - frac_bits) - E; the RNE grid rounding below
-        # is the exact integer form of the Fraction computation it
-        # replaces (floor, remainder vs exactly one half, ties-to-even).
-        if ((bits >> frac_bits) & exp_mask) == 0:
+        # R7 fix (corrected rule): underflow tininess is judged by
+        # rounding the EXACT fused value (M * 2**E) to the subnormal
+        # grid with ONE extra bit (half-LSB steps) under the
+        # operation's own rounding mode -- UF iff that half-grid value
+        # is still below min-normal in magnitude. Discriminated
+        # empirically against the .sig expectations of all 44
+        # Zfh/ZfhD FMA test files (928 tiny inexact cases, 0
+        # mismatches): the exact-value rule over-raises UF
+        # (fnmadd.h-06 cases 427/587: exact = 1023.56/1023.96
+        # subnormal units, but the half-grid rounding reaches
+        # min-normal and the reference raises NX only); the WS-B
+        # full-grid RNE rule under-raises (case 425: exact = 1023.72
+        # units, the RNE half-grid value 1023.5 stays tiny and the
+        # reference raises UF|NX); the after-rounding rule misses
+        # min-normal-result cases like 425. The run-#52 vector
+        # (F-fnmadd.s-07 case 114) is tiny under this rule as well
+        # and still raises UF.
+        _hs = fmt["emin"] - fmt["frac_bits"] - 1  # half-step exponent
+        if E >= _hs:
+            _hq = M << (E - _hs)
+        else:
+            _sh = _hs - E
+            _hq = M >> _sh
+            _rem = M & ((1 << _sh) - 1)
+            if _rem:
+                _half = 1 << (_sh - 1)
+                _cmp = (_rem > _half) - (_rem < _half)
+                if _inc_decision(rm, _cmp, True, _hq & 1, sign):
+                    _hq += 1
+        _tiny = _hq < (1 << (fmt["frac_bits"] + 1))
+        if _tiny:
             flags |= FFLAG_UF
         else:
-            shift = (fmt["emin"] - frac_bits) - E
-            if shift <= 0:
-                ki = M << (-shift)
-            else:
-                ki = M >> shift
-                rem = M & ((1 << shift) - 1)
-                half = 1 << (shift - 1)
-                if rem > half or (rem == half and (ki & 1)):
-                    ki += 1
-            if ki < (1 << frac_bits):
-                flags |= FFLAG_UF
-            else:
-                flags &= ~FFLAG_UF
+            flags &= ~FFLAG_UF
     return _FpResult(bits, flags)
 
 
@@ -1815,6 +1814,86 @@ def _minmax_bits(a_bits, b_bits, fmt, is_min):
     return _FpResult(b_bits, 0) if is_min else _FpResult(a_bits, 0)
 
 
+def _minmaxm_bits(a_bits, b_bits, fmt, is_min):
+    """IEEE 754-2019 minimum/maximum (RISC-V Zfa fminm/fmaxm).
+
+    ANY NaN operand -> canonical NaN; NV iff any input is sNaN. Both
+    zeros: minimum(-0,+0) = -0 and maximum(-0,+0) = +0 regardless of
+    operand order. Otherwise sign-magnitude total order (as _minmax_bits).
+    """
+    nbits = fmt["nbits"]
+    frac_bits = fmt["frac_bits"]
+    inf_exp = fmt["inf_exp"]
+    sign_shift = nbits - 1
+    exp_mask = fmt["exp_mask"]
+    frac_mask = fmt["frac_mask"]
+    a_exp = (a_bits >> frac_bits) & exp_mask
+    a_frac = a_bits & frac_mask
+    b_exp = (b_bits >> frac_bits) & exp_mask
+    b_frac = b_bits & frac_mask
+    a_nan = a_exp == inf_exp and a_frac != 0
+    b_nan = b_exp == inf_exp and b_frac != 0
+    if a_nan or b_nan:
+        nv = (
+            FFLAG_NV
+            if (_is_snan_fmt(a_bits, fmt) or _is_snan_fmt(b_bits, fmt))
+            else 0
+        )
+        return _FpResult(fmt["default_nan"], nv)
+    a_zero = a_exp == 0 and a_frac == 0
+    b_zero = b_exp == 0 and b_frac == 0
+    if a_zero and b_zero:
+        a_sign = (a_bits >> sign_shift) & 1
+        b_sign = (b_bits >> sign_shift) & 1
+        sign = (a_sign | b_sign) if is_min else (a_sign & b_sign)
+        return _FpResult(sign << sign_shift, 0)
+    if _sm_less(a_bits, b_bits, sign_shift):
+        return _FpResult(a_bits, 0) if is_min else _FpResult(b_bits, 0)
+    return _FpResult(b_bits, 0) if is_min else _FpResult(a_bits, 0)
+
+
+def f32_minm(a, b):
+    """IEEE 754-2019 f32 minimum (Zfa fminm.s) with exception flags."""
+    return _minmaxm_bits(
+        _f32_operand_bits(a), _f32_operand_bits(b), _F32_FMT, True
+    )
+
+
+def f32_maxm(a, b):
+    """IEEE 754-2019 f32 maximum (Zfa fmaxm.s) with exception flags."""
+    return _minmaxm_bits(
+        _f32_operand_bits(a), _f32_operand_bits(b), _F32_FMT, False
+    )
+
+
+def f64_minm(a, b):
+    """IEEE 754-2019 f64 minimum (Zfa fminm.d) with exception flags."""
+    return _minmaxm_bits(
+        _f64_operand_bits(a), _f64_operand_bits(b), _F64_FMT, True
+    )
+
+
+def f64_maxm(a, b):
+    """IEEE 754-2019 f64 maximum (Zfa fmaxm.d) with exception flags."""
+    return _minmaxm_bits(
+        _f64_operand_bits(a), _f64_operand_bits(b), _F64_FMT, False
+    )
+
+
+def f16_minm(a, b):
+    """IEEE 754-2019 f16 minimum (Zfa fminm.h) with exception flags."""
+    return _minmaxm_bits(
+        _f16_operand_bits(a), _f16_operand_bits(b), _F16_FMT, True
+    )
+
+
+def f16_maxm(a, b):
+    """IEEE 754-2019 f16 maximum (Zfa fmaxm.h) with exception flags."""
+    return _minmaxm_bits(
+        _f16_operand_bits(a), _f16_operand_bits(b), _F16_FMT, False
+    )
+
+
 def _apply_rounding_mode(val, rm):
     """Apply rounding mode to float value and return rounded integer result.
 
@@ -1843,43 +1922,75 @@ def _apply_rounding_mode(val, rm):
 
 
 # Round-to-int functions
+def _round_to_int_bits(bits, fmt, rm, exact):
+    """Exact roundToInt over raw bits -> _FpResult(bits, flags).
+
+    R4 fix: the previous float-path helpers returned the operand
+    unchanged for NaN/Inf (no canonicalization, no NV on sNaN), lost
+    precision through host doubles, and mangled f16 results through
+    _float_to_f16. Semantics (IEEE 754 roundToInt / RISC-V fround):
+    NaN -> canonical NaN with NV iff sNaN; +-Inf -> +-Inf, no flags, no
+    exception; a zero result takes the operand's sign; the integer
+    rounding is exact (integer core on _decode_finite); NX is raised
+    iff the result differs from the operand AND ``exact`` is true
+    (froundnx); overflow of the rounded integer follows _round_int's
+    disposition for ``rm`` (OF|NX).
+    """
+    nbits = fmt["nbits"]
+    frac_bits = fmt["frac_bits"]
+    inf_exp = fmt["inf_exp"]
+    sign_shift = nbits - 1
+    exp_mask = fmt["exp_mask"]
+    frac_mask = fmt["frac_mask"]
+    exp = (bits >> frac_bits) & exp_mask
+    frac = bits & frac_mask
+    sign = (bits >> sign_shift) & 1
+    if exp == inf_exp and frac != 0:
+        return _FpResult(
+            fmt["default_nan"], FFLAG_NV if _is_snan_fmt(bits, fmt) else 0
+        )
+    if exp == inf_exp:
+        return _FpResult(bits, 0)  # +-Inf -> +-Inf, no flags
+    _sign, M, E = _decode_finite(bits, fmt)
+    if M == 0:
+        return _FpResult(sign << sign_shift, 0)  # +-0 -> +-0
+    if E >= 0:
+        n_mag = M << E
+        inexact = False
+    else:
+        shift = -E
+        n_mag = M >> shift
+        rem = M & ((1 << shift) - 1)
+        inexact = rem != 0
+        if inexact:
+            half = 1 << (shift - 1)
+            cmp_half = (rem > half) - (rem < half)
+            if _inc_decision(rm, cmp_half, True, n_mag & 1, sign):
+                n_mag += 1
+    if n_mag == 0:
+        rbits, rflags = sign << sign_shift, 0
+    else:
+        rbits, rflags = _round_int(sign, n_mag, 0, fmt, rm)
+    if rflags & FFLAG_OF:
+        flags = rflags  # overflow disposition already carries OF|NX
+    else:
+        flags = FFLAG_NX if (inexact and exact) else 0
+    return _FpResult(rbits, flags)
+
+
 def f32_roundToInt(f, rm, exact):
-    """Round f32 to integer value (still as float)."""
-    val = _f32_to_float(f)
-
-    if math.isnan(val) or math.isinf(val):
-        return f
-
-    result = _apply_rounding_mode(val, rm)
-
-    bits = struct.unpack(">I", struct.pack(">f", float(result)))[0]
-    return freg(bits)
+    """Round f32 to integer value (still as float), exact semantics."""
+    return _round_to_int_bits(_f32_operand_bits(f), _F32_FMT, rm, exact)
 
 
 def f64_roundToInt(f, rm, exact):
-    """Round f64 to integer value (still as float)."""
-    val = _f64_to_float(f)
-
-    if math.isnan(val) or math.isinf(val):
-        return f
-
-    result = _apply_rounding_mode(val, rm)
-
-    bits = struct.unpack(">Q", struct.pack(">d", float(result)))[0]
-    return freg(bits)
+    """Round f64 to integer value (still as float), exact semantics."""
+    return _round_to_int_bits(_f64_operand_bits(f), _F64_FMT, rm, exact)
 
 
 def f16_roundToInt(f, rm, exact):
-    """Round f16 to integer value (still as float)."""
-    val = _f16_to_float(f)
-
-    if math.isnan(val) or math.isinf(val):
-        return f
-
-    result = _apply_rounding_mode(val, rm)
-
-    # Convert result back to f16
-    return _float_to_f16(result)
+    """Round f16 to integer value (still as float), exact semantics."""
+    return _round_to_int_bits(_f16_operand_bits(f), _F16_FMT, rm, exact)
 
 
 def _float_to_f16(val):
@@ -2057,8 +2168,12 @@ def bits_to_float16(b):
     if exp == 0:
         if frac == 0:
             return -0.0 if sign else 0.0
-        # Denormal
-        f32_bits = (sign << 31) | ((exp + 127 - 1) << 23) | (frac << 13)
+        # Denormal (R2 fix): the old f32-bit splice used exp-1 with the
+        # UNNORMALIZED frac, corrupting every half subnormal. The exact
+        # value is frac * 2**-24 (see _f16_bits_to_fraction); every half
+        # subnormal is exactly representable in binary64, so the float()
+        # conversion is exact.
+        return float(_f16_bits_to_fraction(b & 0xFFFF))
     else:
         f32_bits = (sign << 31) | ((exp + 127 - 15) << 23) | (frac << 13)
     return struct.unpack("<f", struct.pack("<I", f32_bits))[0]

@@ -1836,6 +1836,17 @@ class FUPoolCL(Component):
                     ),
                 )
             elif category == "FPU_FLOAT_TO_INT":
+                # R6: FMV.X raw bit transfers carry the decode-stamped
+                # fp_raw_read marker (default OFF on the Instruction base
+                # class; stamped by ReadOperand for the FMV.X classes) and
+                # are EXEMPT from D8 NaN-box unboxing -- their compute
+                # bodies mask/sign-extend the raw low bits themselves.
+                # fcvt/fclass (marker OFF) keep the unboxing below.
+                if getattr(inst, "fp_raw_read", False):
+                    return FpuFloatToIntOperands(
+                        src_val_0=od[0] if len(od) > 0 else 0,
+                        frm=_frm,
+                    )
                 # D8 read-side contract (R2-C): fcvt.w.s / fclass.s etc. read
                 # a 32-bit single NaN-boxed in the 64-bit reg -> unbox so the
                 # compute body's bits_to_float32(Fs1_bits) never sees a 64-bit

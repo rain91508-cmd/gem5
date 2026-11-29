@@ -46,6 +46,8 @@ from .fp import (
     f16_div,
     f16_max,
     f16_min,
+    f16_minm,
+    f16_maxm,
     f16_mul,
     f16_mulAdd,
     f16_mulSub,
@@ -66,6 +68,8 @@ from .fp import (
     f32_div,
     f32_max,
     f32_min,
+    f32_minm,
+    f32_maxm,
     f32_mul,
     f32_mulAdd,
     f32_mulSub,
@@ -86,6 +90,8 @@ from .fp import (
     f64_div,
     f64_max,
     f64_min,
+    f64_minm,
+    f64_maxm,
     f64_mul,
     f64_mulAdd,
     f64_mulSub,
@@ -609,6 +615,13 @@ class Instruction:
 
     # Operation class for FU selection (set by generated subclasses)
     opClass: str = "No_OpClass"
+
+    # R6: raw FP-register read marker. When True, the instruction's FP
+    # source is a raw bit transfer (FMV.X family) and FUPool operand
+    # preparation must NOT apply D8 NaN-box unboxing to it. Defaults OFF
+    # for every instruction; ReadOperand stamps it True at execute time
+    # for the FMV.X classes (class identity, not mnemonic matching).
+    fp_raw_read: bool = False
 
     # Register operand counts (set by generated subclasses)
     numSrcRegs: int = 0

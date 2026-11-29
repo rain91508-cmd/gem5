@@ -93,10 +93,10 @@ done < <(find "$ELF_DIR" -name '*.elf' | sort)
 # (exit=3 self-check mismatch, completing at 509k-727k cycles) -- genuine
 # FP bugs in the fround/fminm/fmaxm/compare/fcvt/fmv families, not cap
 # artifacts (full table: /Local/chenpeng/cl1/phase1-table.tsv on whss5).
-# They are filtered out of discovery until those bugs are fixed, so they
-# produce no report rows. PYO3_ARCH_EXCLUDED_TESTS= (empty) disables the
-# exclusion; a caller value replaces the list.
-EXCLUDED_TESTS="${PYO3_ARCH_EXCLUDED_TESTS:-Zfa-Zfa-fleq.s-00 Zfa-Zfa-fltq.s-00 Zfa-Zfa-fmaxm.s-00 Zfa-Zfa-fminm.s-00 Zfa-Zfa-fround.s-00 Zfa-Zfa-froundnx.s-00 Zfa-ZfaD-fcvtmod.w.d-00 Zfa-ZfaD-fleq.d-00 Zfa-ZfaD-fltq.d-00 Zfa-ZfaD-fmaxm.d-00 Zfa-ZfaD-fminm.d-00 Zfa-ZfaD-fround.d-00 Zfa-ZfaD-fround.s-00 Zfa-ZfaD-froundnx.d-00 Zfa-ZfaD-froundnx.s-00 Zfa-ZfaZfh-fleq.h-00 Zfa-ZfaZfh-fltq.h-00 Zfa-ZfaZfh-fmaxm.h-00 Zfa-ZfaZfh-fminm.h-00 Zfa-ZfaZfh-fround.h-00 Zfa-ZfaZfh-froundnx.h-00 Zfh-Zfh-fcvt.s.h-00 Zfh-Zfh-fle.h-00 Zfh-Zfh-flt.h-00 Zfh-Zfh-fmv.x.h-00 Zfh-Zfh-fnmadd.h-06 Zfh-ZfhD-fcvt.d.h-00 Zfh-ZfhD-fmv.x.h-00 Zfhmin-Zfhmin-fcvt.s.h-00 Zfhmin-Zfhmin-fmv.x.h-00 Zfhmin-ZfhminD-fcvt.d.h-00 Zfhmin-ZfhminD-fmv.x.h-00}"
+# The FP bugs were fixed and landed 2026-11-29 (FP fix program, 7 roots),
+# so the default exclusion is now EMPTY and all 32 tests run again.
+# PYO3_ARCH_EXCLUDED_TESTS=<list> reinstates an exclusion.
+EXCLUDED_TESTS="${PYO3_ARCH_EXCLUDED_TESTS:-}"
 if [ -n "$EXCLUDED_TESTS" ]; then
   T_OUT=(); E_OUT=(); NEXC=0
   for (( i = 0; i < ${#TESTS[@]}; i++ )); do
