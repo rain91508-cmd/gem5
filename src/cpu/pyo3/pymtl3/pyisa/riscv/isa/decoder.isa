@@ -441,7 +441,7 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x1: c_fsdsp({{
-                    offset = CIMM5<4:2> << 3 | CIMM2<1:0> << 6
+                    offset = CIMM6<5:3> << 3 | CIMM6<2:0> << 6
                 }}, {{
                     Mem_ud = Fc2_bits & 0xFFFFFFFFFFFFFFFF
                 }}, {{

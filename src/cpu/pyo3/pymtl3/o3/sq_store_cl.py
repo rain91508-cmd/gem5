@@ -348,6 +348,38 @@ class SQStoreCL(Component):
         def _as_fault_info(f):
             return as_fault_info(f)
 
+        def _violation_push_cost(entry, is_frag1, fault):
+            # CL-4 rework (2026-11-29): exact mirror of the staging
+            # conditions in up_process_insert's set_phys_addr drain --
+            # how many violation pushes applying this translation result
+            # would stage (0, 1, or 2).  Used ONLY by the staging-full
+            # backstop; must agree with the drain's branch conditions.
+            if entry["split"] is not None:
+                sp = entry["split"]
+                if is_frag1:
+                    if not sp.get("frag0_valid", False):
+                        return 0
+                    other_fault = sp.get("frag0_fault", 0)
+                else:
+                    if not sp.get("frag1_valid", False):
+                        return 0
+                    other_fault = sp.get("frag1_fault", 0)
+                if _fault_code(other_fault) != 0 or _fault_code(fault) != 0:
+                    return 0
+                if entry["cache_maintenance"]:
+                    return 0
+                return 2
+            if is_frag1:
+                return 0
+            if fault.fault_code != 0:
+                return 0
+            if (
+                entry["cache_maintenance"]
+                and entry["cbo_type"] != CboType.ZERO.value
+            ):
+                return 0
+            return 1
+
         # R_FV04: diag scratch for the LRSC_BCAST dump.  A per-cycle local
         # would be a dynamic allocation; a fixed construct-local buffer is
         # re-entered from scratch every call (count-based).
@@ -693,6 +725,30 @@ class SQStoreCL(Component):
         # assert is valid only while the store is unissued, §13.1).
         s.pending_violation_push_sq_allocs = [0] * (s.cfg_sq_size * 2)
         s.pending_violation_push_canwbs = [False] * (s.cfg_sq_size * 2)
+
+        # CL-4 fix (2026-11-29): producer-side FIFO serializing the
+        # violation scans.  Previously every staged payload was fired in
+        # the translation-landing cycle, and LQCoreCL's single pending
+        # slot silently dropped all but the last -- a split store's frag0
+        # scan was lost.
+        #
+        # REWORK (2026-11-29, user ruling): the FIFO is BOUNDED at 2
+        # entries.  up_once_violation_push transfers staged payloads
+        # into it only while it has room and issues exactly ONE
+        # violation_check per cycle from its head; payloads that do not
+        # fit stay in the staging buffer above, which now persists
+        # across cycles (see up_once_violation_push).  Nothing is ever
+        # dropped: the drain is unconditional (one issue per cycle
+        # whenever the FIFO is non-empty), so a full FIFO only delays
+        # transfers, and the staging buffer -- sized cfg_sq_size * 2,
+        # a full SQ's worth of scans -- absorbs the backlog.  Entries
+        # are (paddr, size, idx, seqnum, pc, tid, sq_alloc, canwb)
+        # tuples in staging order.  A store whose scan is still staged
+        # or queued counts as UN-SCANNED for the sq_oldest_unscanned
+        # watermark (see up_once_oldest_unscanned_push) until its scan
+        # issues, so the added delay can only over-hold younger loads,
+        # never release one before its scan ran.
+        s.violation_push_fifo = []
 
         # CallerIfcCL outputs
         # ADR 0022 (G5): dcache_store_pa_req now carries a 5th `tag` arg
@@ -1594,10 +1650,15 @@ class SQStoreCL(Component):
             # Revision 7 (2026-08-31, plan-set vv-lrsc): the store-on-load
             # violation scan is buffered here (at the TLB-response application,
             # eff_addr_valid set) instead of in up_once_store_translated (which
-            # requires fsm=='translated').  Count-clear once per cycle BEFORE the
-            # set_phys_addr buffering below; up_once_violation_push (constrained
-            # to run after up_process_insert) reads the buffer this same cycle.
-            s.pending_violation_push_count = 0
+            # requires fsm=='translated').
+            # CL-4 rework (2026-11-29): the count is NO LONGER cleared here.
+            # With the bounded (2-entry) violation_push_fifo, payloads the
+            # FIFO could not accept last cycle are retained at the head of
+            # the staging arrays (up_once_violation_push compacts them down
+            # on transfer), and this cycle's landings append after them --
+            # staging order is global FIFO order.  The count therefore
+            # enters this block as the retained count; only the reset
+            # branch of up_clear zeroes it.
             # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
             # ADR 0024 D1: sq_idx is passed in from the parent (dispatch-time
             # allocation).  state_store_tail is kept as a mirror (advanced in
@@ -1728,10 +1789,47 @@ class SQStoreCL(Component):
             # paths the parent used to write directly to state_sq.
             # Batch 5: drain the whole queue — up to cfg_DTLBPorts results
             # arrive per cycle from the multi-port DTLBProbe result FIFO.
-            for _spa in s.pending_set_phys_addrs:
+            _spa_deferred_from = -1
+            for _spa_pos in range(len(s.pending_set_phys_addrs)):
+                _spa = s.pending_set_phys_addrs[_spa_pos]
                 idx = _spa["idx"]
                 if idx < s.cfg_sq_size and s.next_sq_A[idx]["valid"]:
                     entry = s.next_sq_A[idx]
+                    # CL-4 rework backstop (2026-11-29): a request deferred
+                    # by an earlier staging-full stall carries a seqnum
+                    # snapshot of its entry; if the entry has since been
+                    # recycled by a different store, the request belongs
+                    # to a dead incarnation -- consume it silently (its
+                    # store needs no translation) rather than applying a
+                    # stale PA to the new entry.
+                    if (
+                        "seqnum_guard" in _spa
+                        and entry["seqnum"] != _spa["seqnum_guard"]
+                    ):
+                        continue
+                    # Staging-full backstop: the ONLY case where a landing
+                    # is deferred.  Fires only when the retained + staged
+                    # payloads already fill the whole staging buffer
+                    # (cfg_sq_size * 2 -- a full SQ's worth of un-issued
+                    # scans); the request and everything behind it (queue
+                    # order is staging order) wait for a later cycle.  The
+                    # scan drain retires >= 1 payload per cycle whenever
+                    # the buffer is non-empty, so the wait is bounded and
+                    # self-clearing.  A deferred store still has
+                    # eff_addr_valid == 0, so the watermark entry scan
+                    # counts it un-scanned -- no fold-in needed for it.
+                    _vp_cost = _violation_push_cost(
+                        entry, _spa["is_frag1"], _spa["fault"]
+                    )
+                    if (
+                        _vp_cost > 0
+                        and s.pending_violation_push_count + _vp_cost
+                        > s.cfg_sq_size * 2
+                    ):
+                        if "seqnum_guard" not in _spa:
+                            _spa["seqnum_guard"] = entry["seqnum"]
+                        _spa_deferred_from = _spa_pos
+                        break
                     paddr = _spa["paddr"]
                     fault = _spa["fault"]
                     is_frag1 = _spa["is_frag1"]
@@ -1999,8 +2097,15 @@ class SQStoreCL(Component):
             # Batch 5: the queue is cleared HERE (consumer side), not in
             # up_clear -- @update_ff runs before @update_once in a tick,
             # so an up_clear-side clear would drop requests appended
-            # since the previous tick.
-            s.pending_set_phys_addrs = []
+            # since the previous tick.  CL-4 rework: when the staging-full
+            # backstop deferred a request, it and everything behind it
+            # stay queued for the next cycle instead of being cleared.
+            if _spa_deferred_from >= 0:
+                s.pending_set_phys_addrs = s.pending_set_phys_addrs[
+                    _spa_deferred_from:
+                ]
+            else:
+                s.pending_set_phys_addrs = []
 
             # P1 class B: Process non_spec_release — CAM-search next_sq_A for
             # the matching entry and clear non_spec (SC: also
@@ -2318,24 +2423,84 @@ class SQStoreCL(Component):
         # up_process_insert → up_once_store_translated chain.
         @update_once
         def up_once_violation_push():
-            # R_FV02/R23: bound must be a compile-time constant.  Loop over the
-            # full fixed buffer size (cfg_sq_size * 2 — max 2 per entry for
-            # split stores) and break once past the count written this cycle.
+            # CL-4 fix (2026-11-29): serialize the scans through
+            # violation_push_fifo, issuing exactly ONE violation_check
+            # per cycle from the FIFO head -- the rate LQCoreCL's single
+            # pending slot can consume.  A payload staged this cycle with
+            # an empty FIFO still issues this cycle, so the common
+            # single-push path gains no latency.
+            #
+            # REWORK (2026-11-29, user ruling): the FIFO holds at most 2
+            # payloads.  Transfer staged payloads only while the FIFO
+            # has room; the rest STAY STAGED (the transfer stalls --
+            # nothing is dropped) and are compacted to the head of the
+            # staging arrays for later cycles.  Occupancy invariant:
+            # the FIFO starts a cycle with at most 1 entry (transfer
+            # caps it at 2 and the unconditional issue below removes 1
+            # whenever it is non-empty), so at least one staged payload
+            # transfers every cycle and the backlog drains at 1/cycle.
+            # R_FV02/R23: loop bounds are compile-time constants (the
+            # full fixed buffer size, cfg_sq_size * 2).
+            _vp_staged = s.pending_violation_push_count
+            _vp_moved = 0
             for i in range(s.cfg_sq_size * 2):
-                if i >= s.pending_violation_push_count:
+                if i >= _vp_staged or len(s.violation_push_fifo) >= 2:
                     break
+                s.violation_push_fifo.append(
+                    (
+                        s.pending_violation_push_paddrs[i],
+                        s.pending_violation_push_sizes[i],
+                        s.pending_violation_push_idxs[i],
+                        s.pending_violation_push_seqnums[i],
+                        s.pending_violation_push_pcs[i],
+                        s.pending_violation_push_tids[i],
+                        # Design B (2026-09-26): the store's own monotone SQ
+                        # allocation index (FUNCTIONAL age key) + its canWB
+                        # flag (assert-only qualifier for the distance bound).
+                        s.pending_violation_push_sq_allocs[i],
+                        s.pending_violation_push_canwbs[i],
+                    )
+                )
+                _vp_moved += 1
+            if _vp_moved:
+                # Compact the staging arrays: untransferred payloads
+                # shift to the head, staging order preserved.
+                _vp_arrays = (
+                    s.pending_violation_push_paddrs,
+                    s.pending_violation_push_sizes,
+                    s.pending_violation_push_idxs,
+                    s.pending_violation_push_seqnums,
+                    s.pending_violation_push_pcs,
+                    s.pending_violation_push_tids,
+                    s.pending_violation_push_sq_allocs,
+                    s.pending_violation_push_canwbs,
+                )
+                for i in range(s.cfg_sq_size * 2):
+                    if i + _vp_moved >= _vp_staged:
+                        break
+                    for _arr in _vp_arrays:
+                        _arr[i] = _arr[i + _vp_moved]
+                s.pending_violation_push_count = _vp_staged - _vp_moved
+            if s.violation_push_fifo:
+                (
+                    _vp_paddr,
+                    _vp_size,
+                    _vp_idx,
+                    _vp_seqnum,
+                    _vp_pc,
+                    _vp_tid,
+                    _vp_sq_alloc,
+                    _vp_canwb,
+                ) = s.violation_push_fifo.pop(0)
                 s.violation_check(
-                    s.pending_violation_push_paddrs[i],
-                    s.pending_violation_push_sizes[i],
-                    s.pending_violation_push_idxs[i],
-                    s.pending_violation_push_seqnums[i],
-                    s.pending_violation_push_pcs[i],
-                    s.pending_violation_push_tids[i],
-                    # Design B (2026-09-26): the store's own monotone SQ
-                    # allocation index (FUNCTIONAL age key) + its canWB flag
-                    # (assert-only qualifier for the distance bound).
-                    store_sq_alloc=s.pending_violation_push_sq_allocs[i],
-                    store_canwb=s.pending_violation_push_canwbs[i],
+                    _vp_paddr,
+                    _vp_size,
+                    _vp_idx,
+                    _vp_seqnum,
+                    _vp_pc,
+                    _vp_tid,
+                    store_sq_alloc=_vp_sq_alloc,
+                    store_canwb=_vp_canwb,
                 )
 
         s.up_once_violation_push = up_once_violation_push
@@ -2385,6 +2550,41 @@ class SQStoreCL(Component):
                         continue
                     if oldest < 0 or alloc < oldest:
                         oldest = alloc
+                # CL-4 fix (2026-11-29): a store whose violation scan
+                # has not issued yet is UN-SCANNED even though its
+                # eff_addr_valid has already committed -- with serialized
+                # pushes the scan no longer issues in the
+                # translation-landing cycle, and this watermark is what
+                # holds younger loads (and keeps them scan candidates)
+                # until it does.  Fold the oldest un-issued allocation
+                # for this thread into the watermark, from BOTH places a
+                # payload can wait: the violation_push_fifo and the
+                # retained staging buffer.  A staged payload's store HAS
+                # eff_addr_valid set (its landing applied on time; only
+                # the FIFO transfer stalled), so the entry scan above
+                # skips it and this fold-in is load-bearing.  (The one
+                # case NOT covered here -- a landing deferred by the
+                # staging-full backstop -- needs no fold-in: that store
+                # still has eff_addr_valid == 0 and is counted by the
+                # entry scan.)  Sound under either block order: every
+                # un-issued payload sits in exactly one of the two
+                # structures at any block boundary, and a payload staged
+                # this very cycle is also counted by the entry scan
+                # (its eff_addr_valid commits at end of cycle), so the
+                # fold-in can only over-hold, never release early.
+                for _q in s.violation_push_fifo:
+                    if _q[5] != tid:
+                        continue
+                    if oldest < 0 or _q[6] < oldest:
+                        oldest = _q[6]
+                for _i in range(s.cfg_sq_size * 2):
+                    if _i >= s.pending_violation_push_count:
+                        break
+                    if s.pending_violation_push_tids[_i] != tid:
+                        continue
+                    _a = s.pending_violation_push_sq_allocs[_i]
+                    if oldest < 0 or _a < oldest:
+                        oldest = _a
                 if oldest != s.state_sq_oldest_unscanned_sent[tid]:
                     # Stage the new change-detect value (committed in
                     # up_clear) and tell the LQ.  The LQ applies it one cycle
@@ -3374,6 +3574,16 @@ class SQStoreCL(Component):
             # old store_translated < violation_push edge is gone; the buffering
             # moved out of up_once_store_translated.)
             U(up_process_insert) < U(up_once_violation_push),
+            # CL-4 fix (2026-11-29): NO explicit edge from
+            # up_once_violation_push to up_once_oldest_unscanned_push,
+            # deliberately.  The watermark block folds the scan FIFO into
+            # its result (a store with a queued scan counts as un-scanned),
+            # and that stays sound under either relative order: if the
+            # watermark block runs first in a cycle it sees the FIFO one
+            # transfer staler, which can only over-hold younger loads by a
+            # cycle, never release one before its scan ran.  An explicit
+            # edge is also not schedulable: it closes an update_once cycle
+            # in the standalone SQStore elaboration.
             # --- Legacy data-dependency orderings (subsumed by the chain) ---
             # ADR 0024 D3 (C3): store_translated sets fsm='executed' before
             # dependents_broadcast checks it.
@@ -3627,12 +3837,13 @@ class SQStoreCL(Component):
                 # C1: reset dependents broadcast scan cursor
                 s.state_dependents_scan_cursor = 0
                 s.next_dependents_scan_cursor = 0
-                # B3 fix Step 5 + Revision 7: reset violation push buffer.  The
-                # arrays are count-cleared every cycle (up_process_insert resets
-                # the count; entries past count are garbage and ignored), so
-                # reset just restores the pre-allocated zeroed arrays (R17:
-                # every pending_/state_/next_ var must appear in a reset branch
-                # — same treatment as pending_stale_mark_indices above).
+                # B3 fix Step 5 + Revision 7: reset violation push buffer.
+                # Entries past the count are garbage and ignored; reset
+                # zeroes the count (retained staged payloads are dropped
+                # with the rest of the machine state) and restores the
+                # pre-allocated zeroed arrays (R17: every pending_/state_/
+                # next_ var must appear in a reset branch — same treatment
+                # as pending_stale_mark_indices above).
                 s.pending_violation_push_count = 0
                 s.pending_violation_push_paddrs = [0] * (s.cfg_sq_size * 2)
                 s.pending_violation_push_sizes = [0] * (s.cfg_sq_size * 2)
@@ -3643,6 +3854,8 @@ class SQStoreCL(Component):
                 # Design B: reset the two new parallel payload arrays.
                 s.pending_violation_push_sq_allocs = [0] * (s.cfg_sq_size * 2)
                 s.pending_violation_push_canwbs = [False] * (s.cfg_sq_size * 2)
+                # CL-4 fix: reset the serialized-scan FIFO (R17).
+                s.violation_push_fifo = []
             else:
                 # ANALYZER-DIAG (env-gated): cycle counter for LRSC debug
                 # traces.  Written here (the sole @update_ff) so the prefix

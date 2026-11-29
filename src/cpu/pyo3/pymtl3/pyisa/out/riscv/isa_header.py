@@ -4069,8 +4069,8 @@ class C_fsdsp(Instruction):
         EA = 0
 
         offset = (
-            bits(CIMM5(self.machInst), 4, 2) << 3
-            | bits(CIMM2(self.machInst), 1, 0) << 6
+            bits(CIMM6(self.machInst), 5, 3) << 3
+            | bits(CIMM6(self.machInst), 2, 0) << 6
         )
 
         sp = unsigned_dword(xc.get_int_reg(StackPointerReg(self.machInst)))
@@ -4092,8 +4092,8 @@ class C_fsdsp(Instruction):
         EA = 0
 
         offset = (
-            bits(CIMM5(self.machInst), 4, 2) << 3
-            | bits(CIMM2(self.machInst), 1, 0) << 6
+            bits(CIMM6(self.machInst), 5, 3) << 3
+            | bits(CIMM6(self.machInst), 2, 0) << 6
         )
 
         EA = rvSext(sp + offset)
