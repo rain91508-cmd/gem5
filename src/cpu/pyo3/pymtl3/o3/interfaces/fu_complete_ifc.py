@@ -211,6 +211,16 @@ class FUCompleteBundle:
     # can_commit; the SC's ROB completion comes from its SQ writeback ack
     # (the dest-writing load vehicle, dest_count=1).
     is_sc: bool = False
+    # CL-3 fix (2026-11-28): True ONLY for an SC's executed-time store
+    # bypass (an LSQExecuteRespBundle from create_store_bypass, stamped
+    # by to_fu_complete_bundle from the resp's own dest_count==0).
+    # WriteBack's can_commit skip keys on this bit, not on dest_count:
+    # an SC completion vehicle (SQ writeback ack or SC-failure
+    # fast-complete) whose dest was discarded at Decode converts with
+    # dest_count=0 yet MUST mark its ROB entry — keying the skip on
+    # dest_count==0 suppressed exactly those completions and wedged a
+    # dest-less SC at the ROB head.
+    sc_bypass: bool = False
     # ADR 0040: the CSR SFU's trap/return redirect PC. For exceptions
     # (ECALL/EBREAK/illegal) this is the mode-aware trap vector target
     # (mtvec/stvec base + 4*cause for vectored mode); for return-from-trap
@@ -268,6 +278,7 @@ class FUCompleteBundle:
             "wbinfo": self.wbinfo.to_dict(),
             "fp_flags": int(self.fp_flags),
             "is_sc": bool(self.is_sc),
+            "sc_bypass": bool(self.sc_bypass),
             "fault_info": self.fault_info.to_dict(),
             "trap_updates": (
                 dict(self.trap_updates) if self.trap_updates else None
@@ -316,6 +327,7 @@ class FUCompleteBundle:
             wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
             fp_flags=d.get("fp_flags", 0),
             is_sc=bool(d.get("is_sc", False)),
+            sc_bypass=bool(d.get("sc_bypass", False)),
             fault_info=FaultInfo.from_dict(d.get("fault_info", {})),
             trap_updates=(
                 dict(d["trap_updates"]) if d.get("trap_updates") else None
@@ -449,6 +461,13 @@ class LSQExecuteRespBundle:
         Phase C performs no rf_write from this resp (the phys field is
         don't-care).  dest_valid=True preserves the class dest_count
         (1 for load/AMO/SC, 0 for store) exactly as before.
+
+        CL-3 fix (2026-11-28): the converted bundle's sc_bypass marks
+        ONLY the executed-time store bypass (this resp's own dest_count
+        is 0 — the create_store_bypass shape).  Completion vehicles
+        (dest_count=1 at this level, whatever dest_valid makes of the
+        converted count) carry sc_bypass=False so WriteBack marks
+        their ROB entry.
         """
         _eff_dest_count = self.dest_count if self.dest_valid else 0
         bundle = FUCompleteBundle(
@@ -468,6 +487,7 @@ class LSQExecuteRespBundle:
             # (an SC's FU-result path sets NO can_commit — the SC completes
             # at its SQ writeback ack).
             is_sc=self.is_sc,
+            sc_bypass=bool(self.is_sc and self.dest_count == 0),
         )
         # ADR 0033 §10: forward cluster_id + iq_local_id to wbinfo so
         # WriteBack (narrowed role) can route fu_real_complete if needed.

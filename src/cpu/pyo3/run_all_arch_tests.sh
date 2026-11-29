@@ -28,6 +28,11 @@ PYO3="$(pwd)"
 ELF_DIR="${PYO3_ARCH_ELF_DIR:-$PYO3/riscv-arch-test/work/pyo3-o3cl-rv64/elfs/rv64i}"
 # Forward an isolated-model copy if the caller set one (see make_pymtl3_copy.sh).
 [ -n "${PYO3_PYMTL3_COPY:-}" ] && export PYO3_PYMTL3_COPY
+# LR/SC reservation-set granularity: both ACT DUT configs (rv64 + rv64e)
+# declare reservation_set_size_exp=3 (8B granule) in their sail.json, so
+# ACT runs select the declared config on the TB env route (the model
+# default is 6 = 64B).  An explicit caller value wins.
+export PYO3_LRSC_RESERVATION_SET_SIZE_EXP="${PYO3_LRSC_RESERVATION_SET_SIZE_EXP:-3}"
 WORKER="$PYO3/_run_one_test_worker.py"
 TIMEOUT=${1:-1800}
 MAX_CYCLES=${2:-300000}

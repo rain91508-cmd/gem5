@@ -108,6 +108,9 @@ class SQStoreCL(Component):
         # INDEPENDENT parameter, deliberately DECOUPLED from LoadPorts.
         cfg_DependentBroadcastWidth=4,
         cfg_DcacheWritePorts=1,  # Batch 7: TSO W-wide issue cap (spec §3.5)
+        # LR/SC reservation-set granularity exponent (ruling
+        # 2026-11-28): granule = aligned 2^exp bytes, exp <= 6 (<= 64B).
+        cfg_lrsc_reservation_set_size_exp=P.LRSCReservationSetSizeExp,
     ):  # GAP-R3-7
         # ADR 0028: cfg_done_notify_gate removed (C5 fu_or_lsq_done scan eliminated;
         # SQ pop no longer needs to defer for done_notified).
@@ -137,6 +140,17 @@ class SQStoreCL(Component):
         # up_ff_store_complete (Spec §3.11, ADR 0021 C7).  The value is
         # SQStore's own, no longer the deleted global writeback cap's.
         s.cfg_sq_complete_pop_width = cfg_sq_complete_pop_width
+        # Reservation-set granule (ruling 2026-11-28): both reservation
+        # match sites (the SC success predicate and the address-aware
+        # clear) compare addresses masked to this aligned 2^exp range,
+        # so the set has ONE definition.  The helper enforces exp <= 6.
+        s.cfg_lrsc_reservation_set_size_exp = (
+            cfg_lrsc_reservation_set_size_exp
+        )
+        s.cfg_lrsc_reservation_mask = ~(
+            P.lrsc_reservation_granule(cfg_lrsc_reservation_set_size_exp)
+            - 1
+        )
         # ADR 0022 (G5): bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
         # N = ceil(log2(cfg_sq_size)).  For non-split stores, the tag is
         # (1 << (N+1)) | idx (is_sq=1, is_frag1=0).  Decoded by the parent's
@@ -1418,8 +1432,8 @@ class SQStoreCL(Component):
         # G4: clear_reservation CalleeIfcCL (Spec §3.7, ADR 0021 C4).
         # Clears state_reservation_valid[tid] via pending buffer processed
         # in up_clear (@update_ff).  rv64ua: address-aware — a store/AMO only
-        # clears the reservation when its cache line matches the reserved line
-        # (matches runtime.atomic_rmw lr_reservation cache-line comparison).
+        # clears the reservation when its reservation granule matches the
+        # reserved granule (runtime.atomic_rmw lr_reservation comparison).
         # R26: internal callers (up_once_writeback_stores SC-fail/AMO/SC-ok
         # paths) use the shared _clear_reservation helper DIRECTLY instead of
         # calling s.clear_reservation — calling the component's own
@@ -2809,7 +2823,7 @@ class SQStoreCL(Component):
                     continue  # do not advance WBIt — retry next cycle
                 # SC reservation check (Spec §3.9) — per-thread.
                 # rv64ua: the reservation only counts if (1) valid, (2) its
-                # cache line matches the SC's address, and (3) set by an LR that
+                # reservation granule matches the SC's address, and (3) set by an LR that
                 # is program-order-OLDER than the SC (state_reservation_pc < SC
                 # pc).  A younger speculatively-executed LR (e.g. a later loop
                 # iteration) must NOT grant the reservation to an older
@@ -2831,8 +2845,9 @@ class SQStoreCL(Component):
                 if entry["is_sc"] and not (
                     s.state_reservation_valid[tid]
                     and (
-                        s.state_reservation_addr[tid] & ~0x3F
-                        == entry["phys_addr"] & ~0x3F
+                        s.state_reservation_addr[tid]
+                        & s.cfg_lrsc_reservation_mask
+                        == entry["phys_addr"] & s.cfg_lrsc_reservation_mask
                     )
                     and s.state_reservation_pc[tid] < entry["pc"]
                 ):
@@ -2852,27 +2867,34 @@ class SQStoreCL(Component):
                     # SC failure: fast-complete, no D-Cache write
                     # rv64ua: write result 1 to dest + wake IQ + scoreboard
                     # (SC write dependency — the dest 0/1 completes here).
-                    # ACT4 x0-poison fix (ruled (a)): the gate is the
-                    # dest_valid bit, NOT the old `if dest_phys_reg:`
-                    # phys==0 test — a dest-less SC (rd=x0, discarded at
-                    # Decode) has no dest to complete; it retires via the
-                    # store path below exactly as a plain store does.
+                    # CL-3 fix (2026-11-28): the resp + fu_real_complete
+                    # fire regardless of dest_valid. This resp is the
+                    # failed SC's ROB-completion carrier, and a failed SC
+                    # issues no store, so no other vehicle ever marks its
+                    # ROB entry executed — the ACT4 x0-poison gate that
+                    # fired this resp only for a dest-ful SC wedged a
+                    # dest-less failed SC's ROB entry at the head
+                    # forever. The x0-poison rule itself is preserved by
+                    # the resp: it carries dest_valid, WriteBack derives
+                    # dest_count=0 from dest_valid=False (no rf_write to
+                    # the don't-care phys field), and sb_setReg stays
+                    # gated on a real dest below.
+                    s.lsq_execute_resp(
+                        LSQExecuteRespBundle.create_load(
+                            entry["seqnum"],
+                            tid,
+                            1,
+                            entry["dest_phys_reg"],
+                            is_sc=True,
+                            rob_idx=entry["rob_idx"],
+                            alloc_no=entry.get("alloc_no", 0),
+                            dest_valid=entry["dest_valid"],
+                        )
+                    )
+                    s.fu_real_complete(
+                        entry["cluster_id"], entry["iq_local_id"]
+                    )
                     if entry["dest_valid"]:
-                        s.lsq_execute_resp(
-                            LSQExecuteRespBundle.create_load(
-                                entry["seqnum"],
-                                tid,
-                                1,
-                                entry["dest_phys_reg"],
-                                is_sc=True,
-                                rob_idx=entry["rob_idx"],
-                                alloc_no=entry.get("alloc_no", 0),
-                                dest_valid=entry["dest_valid"],
-                            )
-                        )
-                        s.fu_real_complete(
-                            entry["cluster_id"], entry["iq_local_id"]
-                        )
                         s.sb_setReg(entry["dest_phys_reg"])
                     entry["completed"] = True
                     # P3 round-5 (G2a): SC-fail releases the mem-IQ slot —
@@ -3029,7 +3051,7 @@ class SQStoreCL(Component):
                     )
                 )
                 # rv64ua: an AMO's ISSUED writeback clears the LR
-                # reservation (cache-line match, like runtime.atomic_rmw).
+                # reservation (granule match, like runtime.atomic_rmw).
                 # This fires ONLY for issued AMOs (canWB gated) — a
                 # SPECULATIVE AMO re-execution (squashed before commit)
                 # must not clear a younger LR's reservation (lrsc loop).
@@ -3938,14 +3960,20 @@ class SQStoreCL(Component):
                 s.pending_squash_entries.clear()
 
                 # G4: Process clear_reservation (Spec §3.7, ADR 0021 C4).
-                # rv64ua: address-aware — only clear when the store's cache line
-                # matches the reserved line (matches runtime.atomic_rmw).
+                # rv64ua: address-aware — only clear when the store's
+                # reservation granule matches the reserved granule.
                 if s.pending_clear_reservation:
                     clr_tid = s.pending_clear_reservation_tid
                     if s.state_reservation_valid[clr_tid]:
-                        clr_line = s.pending_clear_reservation_addr & ~0x3F
-                        resv_line = s.state_reservation_addr[clr_tid] & ~0x3F
-                        if clr_line == resv_line:
+                        clr_granule = (
+                            s.pending_clear_reservation_addr
+                            & s.cfg_lrsc_reservation_mask
+                        )
+                        resv_granule = (
+                            s.state_reservation_addr[clr_tid]
+                            & s.cfg_lrsc_reservation_mask
+                        )
+                        if clr_granule == resv_granule:
                             s.state_reservation_valid[clr_tid] = False
                     s.pending_clear_reservation = False
                     s.pending_clear_reservation_tid = 0

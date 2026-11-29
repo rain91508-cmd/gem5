@@ -90,6 +90,9 @@ class LSQParentCL(Component):
         # keeps the derived L*_HIT_LAT - ISS_LAT wake-chain depth.
         cfg_l1_shift_depth_override=-1,
         cfg_l2_shift_depth_override=-1,
+        # LR/SC reservation-set granularity exponent, forwarded to
+        # SQStoreCL (ruling 2026-11-28).
+        cfg_lrsc_reservation_set_size_exp=P.LRSCReservationSetSizeExp,
     ):  # ADR 0033 §12 Q15
         s.cfg_lq_size = cfg_lq_size
         s.cfg_sq_size = cfg_sq_size
@@ -140,6 +143,9 @@ class LSQParentCL(Component):
             cfg_max_threads,
             cfg_DependentBroadcastWidth=P.DependentBroadcastWidth,
             cfg_DcacheWritePorts=P.DcacheWritePorts,  # Batch 7: TSO W-wide cap
+            cfg_lrsc_reservation_set_size_exp=(
+                cfg_lrsc_reservation_set_size_exp
+            ),
         )
         s.lq_core = LQCoreCL(
             cfg_lq_size,

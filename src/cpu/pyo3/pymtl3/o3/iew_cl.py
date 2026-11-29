@@ -170,6 +170,9 @@ class IEWCL(Component):
         # WS-2: WS-1's resolved int count, forwarded from O3CoreCL to
         # CSRFileCL (misa seed) and FUPoolCL (misa/mstatus legalizers).
         cfg_num_arch_int_regs=P.NumArchIntRegs,
+        # LR/SC reservation-set granularity exponent, forwarded to
+        # LSQParentCL -> SQStoreCL (ruling 2026-11-28).
+        cfg_lrsc_reservation_set_size_exp=P.LRSCReservationSetSizeExp,
     ):
         s.cfg_max_threads = cfg_max_threads
         # Per-cluster IQ sizes, forwarded to IQCL (OPT_A: IEW's max_sn scan
@@ -284,6 +287,9 @@ class IEWCL(Component):
 
         s.lsq = LSQParentCL(
             cfg_max_threads=cfg_max_threads,
+            cfg_lrsc_reservation_set_size_exp=(
+                cfg_lrsc_reservation_set_size_exp
+            ),
             cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
             cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
         )  # cl_check: allow=R30

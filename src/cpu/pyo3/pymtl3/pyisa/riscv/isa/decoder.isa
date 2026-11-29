@@ -2616,7 +2616,7 @@ decode QUADRANT default Unknown::unknown() {
                         Fd_bits = int(_r)
                         flags = int(_r.flags)
                     }}, FloatCmpOp);
-                    0x3: fminm_h({{
+                    0x2: fminm_h({{
                         fs1 = bits_to_float16(Fs1_bits)
                         fs2 = bits_to_float16(Fs2_bits)
                         if fs1 != fs1 or fs2 != fs2:
@@ -2624,7 +2624,7 @@ decode QUADRANT default Unknown::unknown() {
                         else:
                             Fd_bits = float16_to_bits(min(fs1, fs2))
                     }}, FloatCmpOp);
-                    0x4: fmaxm_h({{
+                    0x3: fmaxm_h({{
                         fs1 = bits_to_float16(Fs1_bits)
                         fs2 = bits_to_float16(Fs2_bits)
                         if fs1 != fs1 or fs2 != fs2:

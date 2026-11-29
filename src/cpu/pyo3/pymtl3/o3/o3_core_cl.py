@@ -81,6 +81,11 @@ class O3CoreCL(Component):
         # is taken from that list's INT entry so rename and decode can
         # never disagree.
         cfg_num_arch_int_regs=None,
+        # LR/SC reservation-set granularity exponent (ruling
+        # 2026-11-28).  None -> P.LRSCReservationSetSizeExp (6 = 64B,
+        # the historical behavior); resolved ONCE here and forwarded
+        # to IEWCL -> LSQParentCL -> SQStoreCL.
+        cfg_lrsc_reservation_set_size_exp=None,
         cfg_initial_pc=0,
         cfg_l2_enable=False,
         cfg_predict_latency=2,
@@ -106,6 +111,16 @@ class O3CoreCL(Component):
             )
             _arch_regs_per_class = P.arch_regs_per_class(_num_arch_int_regs)
         s._cfg_num_arch_int_regs = _num_arch_int_regs
+        _lrsc_reservation_set_size_exp = (
+            P.LRSCReservationSetSizeExp
+            if cfg_lrsc_reservation_set_size_exp is None
+            else cfg_lrsc_reservation_set_size_exp
+        )
+        # Enforces the ruling's bound (granule <= 64B) at resolution.
+        P.lrsc_reservation_granule(_lrsc_reservation_set_size_exp)
+        s._cfg_lrsc_reservation_set_size_exp = (
+            _lrsc_reservation_set_size_exp
+        )
         s._cfg_num_arch_regs_per_class = list(_arch_regs_per_class)
 
         # ------------------------------------------------------------------
@@ -155,6 +170,9 @@ class O3CoreCL(Component):
             cfg_dispatch_width=cfg_dispatch_width,
             cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
             cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
+            cfg_lrsc_reservation_set_size_exp=(
+                _lrsc_reservation_set_size_exp
+            ),
         )
 
         # ADR 0010: ScoreboardCL lives inside IEWCL (peer of PhysRegFile).
