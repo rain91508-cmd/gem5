@@ -291,6 +291,18 @@ FP_FFLAGS = 0x001
 FP_FRM = 0x002
 FP_FCSR = 0x003
 
+# CL-5 (2026-11-28): base counter CSRs (Zicntr + their machine mirrors).
+# These are NOT storage CSRs: reads are computed from the model's own
+# tick / retired-count state (see _read_method), and writes rebase the
+# composed value instead of landing in _state_csr (see up_csr_write).
+# The HPM counters (0xC03..0xC1F and mirrors) deliberately remain
+# absent/storage-0, exactly as before.
+CSR_CYCLE = 0xC00
+CSR_TIME = 0xC01
+CSR_INSTRET = 0xC02
+CSR_MCYCLE = 0xB00
+CSR_MINSTRET = 0xB02
+
 
 # Fixed key table for the ADR 0040 trap_write payload (R23: loops iterate
 # range(N) over this table, never a dict iterable).  These are ALL the int
@@ -455,6 +467,25 @@ class CSRFileCL(Component):
         # and must not be architected (MMU_Block_Spec delta: CSR-capture
         # contract).  Starts at 1 so 0 is the "unstamped" legacy sentinel.
         s._state_tcsr_gen = [1] * s._cfg_max_threads
+
+        # CL-5 (2026-11-28): base-counter state. _state_tick counts this
+        # component's own @update_ff ticks since reset -- the cycle
+        # source; time advances 1:1 with it. The two writable counters
+        # are composed values, never stored:
+        #   mcycle   = _cycle_base[tid]   + (_state_tick - _cycle_base_tick[tid])
+        #   minstret = _instret_base[tid] + (retired(tid) - _instret_base_count[tid])
+        # where retired(tid) is Commit's cumulative retired-instruction
+        # count via the instret_count_read mapped read. A write rebases
+        # (see up_csr_write) so the written value is the counter's value
+        # at the writing instruction's retirement point, with increments
+        # composing from there (Spike: a counter write suppresses the
+        # writing instruction's own increment). Only up_csr_write
+        # (@update_ff) mutates these (R17: its reset matches this init).
+        s._state_tick = 0
+        s._cycle_base = [0] * s._cfg_max_threads
+        s._cycle_base_tick = [0] * s._cfg_max_threads
+        s._instret_base = [0] * s._cfg_max_threads
+        s._instret_base_count = [0] * s._cfg_max_threads
 
         # D9: physical fflags SRAM — _state_fflags[phys_idx] holds the
         # speculative 8-bit fcsr composite. Index 0 is the initial mapping
@@ -661,6 +692,31 @@ class CSRFileCL(Component):
                 v |= 1 << 63
             return v
 
+        def _committed_inst_count(tid=0):
+            # CL-5: mapped read of Commit's cumulative retired-instruction
+            # count (instret_count_read -> CommitCL, wired in o3_core_cl;
+            # ADR-0050 fflags precedent, mirroring
+            # _committed_fflags_composite's defensive shape). CSR
+            # instructions serialize at ROB head, so when a counter read
+            # is stamped every older instruction has retired and this is
+            # exactly "instructions retired before this instruction".
+            # Port unwired (standalone block tests): freeze the delta at
+            # the rebase anchor, so reads return the last written base
+            # (0 if never written) -- the pre-CL-5 storage behaviour,
+            # harmless in unit scope.
+            _p = getattr(s.instret_count_read, "method", None)
+            _fn = None
+            if _p is not None:
+                _fn = _p.method if hasattr(_p, "method") else _p
+            if _fn is not None:
+                try:
+                    _v = _fn(tid)
+                    if _v is not None:
+                        return _v
+                except Exception:
+                    pass
+            return s._instret_base_count[tid]
+
         def _read_method(tid=0, csr_num=0):
             # Return committed CSR value only (no write-forwarding).
             # CSR instructions are non-speculative (IsNonSpeculative=True,
@@ -690,6 +746,29 @@ class CSRFileCL(Component):
                 return s._state_triggers[tid][s._state_tselect[tid]]["tdata3"]
             if csr_num == TRIGGER_TINFO:
                 return TINFO_DEFAULT
+            # CL-5: the base counters are computed, never stored (the
+            # DUT config declares TIME_CSR_IMPLEMENTED: true). cycle is
+            # the user shadow of mcycle (one composed value); time
+            # advances 1:1 with the tick count and is independent of
+            # mcycle writes (this model has no CLINT, so the CSR block
+            # is time's only home); instret is the user shadow of
+            # minstret, composed over Commit's retired count. The HPM
+            # range (0xC03+) deliberately falls through to storage-0.
+            if csr_num == CSR_MCYCLE or csr_num == CSR_CYCLE:
+                return (
+                    s._cycle_base[tid]
+                    + (s._state_tick - s._cycle_base_tick[tid])
+                ) & 0xFFFFFFFFFFFFFFFF
+            if csr_num == CSR_TIME:
+                return s._state_tick & 0xFFFFFFFFFFFFFFFF
+            if csr_num == CSR_MINSTRET or csr_num == CSR_INSTRET:
+                return (
+                    s._instret_base[tid]
+                    + (
+                        _committed_inst_count(tid)
+                        - s._instret_base_count[tid]
+                    )
+                ) & 0xFFFFFFFFFFFFFFFF
             _val = s._state_csr[tid].get(csr_num, 0)
             # sstatus (0x100) is the S-mode view of mstatus (0x300) —
             # RISC-V privileged spec §4.1.1. No 0x100 key exists (writes
@@ -744,6 +823,11 @@ class CSRFileCL(Component):
         # ARCH map's committed fflags phys-reg flat index for the FP-CSR
         # view reads above.
         s.fflags_arch_read = CallerIfcCL(Type=int)
+
+        # CL-5: mapped retired-count read for minstret/instret --
+        # CallerIfcCL to CommitCL.instret_count_read (wired in
+        # o3_core_cl), the same ADR-0050 pattern as fflags_arch_read.
+        s.instret_count_read = CallerIfcCL(Type=int)
 
         # ------------------------------------------------------------------
         # DECISION 1 (2026-08-13): read_vm_context — per-request VM context
@@ -1158,6 +1242,13 @@ class CSRFileCL(Component):
                 # Gap 2: reset the translation-CSR generation counters
                 # (R17: match construct init — start at 1, 0 = unstamped).
                 s._state_tcsr_gen = [1] * s._cfg_max_threads
+                # CL-5: reset the base-counter state (R17: match
+                # construct init).
+                s._state_tick = 0
+                s._cycle_base = [0] * s._cfg_max_threads
+                s._cycle_base_tick = [0] * s._cfg_max_threads
+                s._instret_base = [0] * s._cfg_max_threads
+                s._instret_base_count = [0] * s._cfg_max_threads
                 for tid in range(s._cfg_max_threads):
                     s._state_csr[tid] = {
                         0x301: s._cfg_misa_default,  # misa (WS-2 config seed)
@@ -1192,6 +1283,13 @@ class CSRFileCL(Component):
                         0xF12: 5,  # marchid (Spike gold)
                     }
             else:
+                # CL-5: this component's own cycle tick -- one per
+                # @update_ff (the cycle/time source for the base
+                # counters). Incremented before the pending-write apply
+                # below so a counter write landing at this edge anchors
+                # at the tick readers see from the next cycle (its first
+                # later read returns exactly the written value).
+                s._state_tick = s._state_tick + 1
                 # D9: commit the physical fflags SRAM writes (registered —
                 # visible to readers next cycle's @update_once).
                 for _w in range(s._cfg_num_fflags_write_ports):
@@ -1246,6 +1344,25 @@ class CSRFileCL(Component):
                             s._state_triggers[tid][_slot]["tdata2"] = value
                         else:
                             s._state_triggers[tid][_slot]["tdata3"] = value
+                    elif csr_num == CSR_MCYCLE or csr_num == CSR_CYCLE:
+                        # CL-5: a counter write rebases the composed
+                        # value instead of landing in storage; the
+                        # counter itself is never in _state_csr.
+                        s._cycle_base[tid] = value & 0xFFFFFFFFFFFFFFFF
+                        s._cycle_base_tick[tid] = s._state_tick
+                    elif csr_num == CSR_MINSTRET or csr_num == CSR_INSTRET:
+                        # CL-5: rebase over Commit's retired count. The
+                        # +1 accounts for the writing instruction itself:
+                        # it is not yet counted at this apply edge (its
+                        # retirement lands at this edge at the earliest
+                        # and the channel reads pre-edge state), but every
+                        # later reader serializes at ROB head behind it,
+                        # so it must be inside the anchor (Spike: the
+                        # write suppresses the writer's own increment).
+                        s._instret_base[tid] = value & 0xFFFFFFFFFFFFFFFF
+                        s._instret_base_count[tid] = (
+                            _committed_inst_count(tid) + 1
+                        )
                     else:
                         s._state_csr[tid][csr_num] = value
                         # Gap 2: translation-affecting CSR writes bump the

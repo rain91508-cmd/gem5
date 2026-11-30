@@ -262,6 +262,12 @@ class O3CoreCL(Component):
         s.iew.csr_file.fflags_arch_read //= (
             s.control.rename.rename_map.fflags_arch_read
         )
+        # CL-5 (2026-11-28): CSRFile's mapped retired-count read for
+        # minstret/instret -> Commit's cumulative retirement counter
+        # (ADR-0050 mapped-read precedent, same shape as fflags above).
+        s.iew.csr_file.instret_count_read //= (
+            s.control.commit.instret_count_read
+        )
         # ADR 0040 FINAL DESIGN (2026-08-21): Commit applies the ROB-head
         # trap/return update dict via CSRFile.trap_write — routed through
         # IEW (which owns the CSRFile instance).
