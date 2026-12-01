@@ -1222,16 +1222,16 @@ PyMTL3 的 Verilog 翻译只支持 RTL 子集：
 
 ## Codon 翻译（CL 模型原生加速）
 
-`src/cpu/pyo3/tools/codon_cl/gen_engine.py` 把一个 CL 模型的**解释部分**
+`pymtl3_submodule/tools/codon_cl/gen_engine.py` 把一个 CL 模型的**解释部分**
 （调度、更新块、接口方法）机械地翻译为 Codon 原生引擎；模型本身仍纯
 PyMTL3 编写，elaboration 仍在 CPython 中。设计与方言（dialect）约定见
-`tools/codon_cl/DESIGN.md`（Grills 1–14）与 `README.md`。只需模型类，
+`pymtl3_submodule/tools/codon_cl/DESIGN.md`（Grills 1–14）与 `README.md`。只需模型类，
 不需要 testbench：
 
 ```sh
 # 1. 生成 Codon 引擎（--param 传 construct 标量参数，可重复）
 PYTHONPATH=~/gem5/pymtl3_submodule:~/gem5/src/cpu/pyo3/pymtl3 \
-  ~/gem5/venv/bin/python ~/gem5/src/cpu/pyo3/tools/codon_cl/gen_engine.py \
+  ~/gem5/venv/bin/python ~/gem5/pymtl3_submodule/tools/codon_cl/gen_engine.py \
   --module o3.ftq_cl --class FTQCL --param cfg_ftq_entries=8 \
   --out gen_engine.codon --fields fields.json \
   --report gen_report.txt --map gen_engine.map.json
@@ -1242,7 +1242,7 @@ PYTHONPATH=~/gem5/pymtl3_submodule:~/gem5/src/cpu/pyo3/pymtl3 \
 
 产物经 ctypes 以句柄 ABI 驱动（`eng_create/eng_configure/eng_reset/
 eng_tick` + 每接口方法/字段表读写导出）；参数在运行时经 `eng_configure`
-设置。验证用锁步差分（demo 见 `tools/codon_cl/gen_tb.py`：与 PyMTL3
+设置。验证用锁步差分（demo 见 `pymtl3_submodule/tools/codon_cl/gen_tb.py`：与 PyMTL3
 逐 tick 比对输出、检查点比对全状态，含强制的 reset 后检查点）。
 
 **问题报告**：翻译不了的构造不静默跳过——全部收集进 `--report` 报告，
