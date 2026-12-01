@@ -106,6 +106,22 @@ class O3CoreBareMetalTbCL(Component):
         # TB responder) so the term is tied to 0 unless the subclass wires
         # the real L1D status (cachehier TB passes True here).
         cfg_stores_pending_ext_external=False,
+        # RV64E WS-1 (ruling (a)): integer arch register count selection.
+        # Precedence: explicit construction argument > process env
+        # PYO3_ARCH_INT_REGS > O3CoreCL default (params.NumArchIntRegs).
+        # The env route fits this TB's existing PYO3_* env idiom
+        # (PYO3_TB, PYO3_IC_RAND) and the arch-test runner's
+        # one-process-per-ELF shape: a whole run selects E by exporting
+        # PYO3_ARCH_INT_REGS=16, with no runner/worker change.
+        cfg_num_arch_int_regs=None,
+        # LR/SC reservation-set granularity exponent selection (ruling
+        # 2026-11-28).  Precedence: explicit construction argument >
+        # process env PYO3_LRSC_RESERVATION_SET_SIZE_EXP > O3CoreCL
+        # default (params.LRSCReservationSetSizeExp = 6, 64B).  The ACT
+        # DUT configs declare 8B (exp 3) in sail.json; the arch-test
+        # runner exports the env so ACT runs exercise the declared
+        # config, same idiom as PYO3_ARCH_INT_REGS above.
+        cfg_lrsc_reservation_set_size_exp=None,
     ):
         s._cfg_exit_addr = exit_addr
         s._cfg_max_threads = max_threads
@@ -117,6 +133,29 @@ class O3CoreBareMetalTbCL(Component):
         # ------------------------------------------------------------------
         # O3CoreCL instantiation
         # ------------------------------------------------------------------
+        _num_arch_int_regs = cfg_num_arch_int_regs
+        if _num_arch_int_regs is None:
+            _env_n = os.environ.get("PYO3_ARCH_INT_REGS", "")
+            if _env_n:
+                _num_arch_int_regs = int(_env_n)
+        s._cfg_num_arch_int_regs = _num_arch_int_regs
+        _core_kwargs = {}
+        if _num_arch_int_regs is not None:
+            _core_kwargs["cfg_num_arch_int_regs"] = _num_arch_int_regs
+        _lrsc_reservation_set_size_exp = cfg_lrsc_reservation_set_size_exp
+        if _lrsc_reservation_set_size_exp is None:
+            _env_e = os.environ.get(
+                "PYO3_LRSC_RESERVATION_SET_SIZE_EXP", ""
+            )
+            if _env_e:
+                _lrsc_reservation_set_size_exp = int(_env_e)
+        s._cfg_lrsc_reservation_set_size_exp = (
+            _lrsc_reservation_set_size_exp
+        )
+        if _lrsc_reservation_set_size_exp is not None:
+            _core_kwargs["cfg_lrsc_reservation_set_size_exp"] = (
+                _lrsc_reservation_set_size_exp
+            )
         s.core = O3CoreCL(
             cfg_max_threads=max_threads,
             cfg_initial_pc=cfg_initial_pc,
@@ -125,6 +164,7 @@ class O3CoreBareMetalTbCL(Component):
             cfg_cpred_l2_type=cfg_cpred_l2_type,
             cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
             cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
+            **_core_kwargs,
         )  # cl_check: allow=R30
         # ADR 0045 (PSQ §3.5 amendment): net writer for the stores_pending_ext
         # chain (core -> IEW -> LSQParent).  Without one pymtl3 raises

@@ -120,14 +120,14 @@ decode QUADRANT default Unknown::unknown() {
                     Mem_ub = Rp2_ub
                 }}, ea_code={{
                     EA = rvSext(Rp1 + offset)
-                }});
+                }}, mem_flags=['Byte']);
                 0x3: c_sh({{
                     offset = (CIMM2<0:0> << 1)
                 }}, {{
                     Mem_uh = Rp2_uh
                 }}, ea_code={{
                     EA = rvSext(Rp1 + offset)
-                }});
+                }}, mem_flags=['HalfWord']);
             }
         }
         format CompressedStore {
@@ -441,7 +441,7 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x1: c_fsdsp({{
-                    offset = CIMM5<4:2> << 3 | CIMM2<1:0> << 6
+                    offset = CIMM6<5:3> << 3 | CIMM6<2:0> << 6
                 }}, {{
                     Mem_ud = Fc2_bits & 0xFFFFFFFFFFFFFFFF
                 }}, {{
@@ -2133,9 +2133,9 @@ decode QUADRANT default Unknown::unknown() {
                     }});
                     0x1: div({{
                         if self.machInst.rv_type == RiscvISA.RV32:
-                            Rd = div(Rs1, Rs2)
+                            Rd = div(Rs1_sd, Rs2_sd)
                         else:
-                            Rd = div(Rs1, Rs2)
+                            Rd = div(Rs1_sd, Rs2_sd)
                     }}, IntDivOp);
                     0x4: pack({{
                         xlen = rvSelect(32, 64, xc.isa.rv_type)
@@ -2215,9 +2215,9 @@ decode QUADRANT default Unknown::unknown() {
                     }});
                     0x1: rem({{
                         if self.machInst.rv_type == RiscvISA.RV32:
-                            Rd = rem(Rs1, Rs2)
+                            Rd = rem(Rs1_sd, Rs2_sd)
                         else:
-                            Rd = rem(Rs1, Rs2)
+                            Rd = rem(Rs1_sd, Rs2_sd)
                     }}, IntDivOp);
                     0x5: max({{
                         Rd = rvSext(max(Rs1_sd, Rs2_sd))
@@ -2351,34 +2351,34 @@ decode QUADRANT default Unknown::unknown() {
                     # IEEE-754 single-fused-rounding FMA (R2-A): exact-Fraction
                     # fused value rounded once, flags NV/OF/UF/NX carried into
                     # fflags (see fp.py f32_mulAdd / _fma_bits).
-                    _r = f32_mulAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+                    _r = f32_mulAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x1: fmadd_d({{
-                    _r = f64_mulAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+                    _r = f64_mulAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x2: fmadd_h({{
-                    _r = f16_mulAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+                    _r = f16_mulAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
             }
             0x11: decode FUNCT2 {
                 0x0: fmsub_s({{
-                    _r = f32_mulSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+                    _r = f32_mulSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x1: fmsub_d({{
-                    _r = f64_mulSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+                    _r = f64_mulSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x2: fmsub_h({{
-                    _r = f16_mulSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+                    _r = f16_mulSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
@@ -2386,17 +2386,17 @@ decode QUADRANT default Unknown::unknown() {
             0x12: decode FUNCT2 {
                 0x0: fnmsub_s({{
                     # FNMSUB = -(a*b) + c (single fused rounding).
-                    _r = f32_nmSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+                    _r = f32_nmSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x1: fnmsub_d({{
-                    _r = f64_nmSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+                    _r = f64_nmSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x2: fnmsub_h({{
-                    _r = f16_nmSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+                    _r = f16_nmSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
@@ -2404,17 +2404,17 @@ decode QUADRANT default Unknown::unknown() {
             0x13: decode FUNCT2 {
                 0x0: fnmadd_s({{
                     # FNMADD = -(a*b) - c (single fused rounding).
-                    _r = f32_nmAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+                    _r = f32_nmAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x1: fnmadd_d({{
-                    _r = f64_nmAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+                    _r = f64_nmAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x2: fnmadd_h({{
-                    _r = f16_nmAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+                    _r = f16_nmAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultAccOp);
@@ -2424,47 +2424,47 @@ decode QUADRANT default Unknown::unknown() {
                     # IEEE-754 bit-level add (R2-A): result via the double
                     # struct round-trip (exact for f32+f32), flags
                     # NV/OF/UF/NX carried into fflags (see fp.py f32_add).
-                    _r = f32_add(f32(Fs1_bits), f32(Fs2_bits))
+                    _r = f32_add(f32(Fs1_bits), f32(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x1: fadd_d({{
-                    _r = f64_add(f64(Fs1_bits), f64(Fs2_bits))
+                    _r = f64_add(f64(Fs1_bits), f64(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x2: fadd_h({{
-                    _r = f16_add(f16(Fs1_bits), f16(Fs2_bits))
+                    _r = f16_add(f16(Fs1_bits), f16(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x4: fsub_s({{
-                    _r = f32_sub(f32(Fs1_bits), f32(Fs2_bits))
+                    _r = f32_sub(f32(Fs1_bits), f32(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x5: fsub_d({{
-                    _r = f64_sub(f64(Fs1_bits), f64(Fs2_bits))
+                    _r = f64_sub(f64(Fs1_bits), f64(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x6: fsub_h({{
-                    _r = f16_sub(f16(Fs1_bits), f16(Fs2_bits))
+                    _r = f16_sub(f16(Fs1_bits), f16(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x8: fmul_s({{
-                    _r = f32_mul(f32(Fs1_bits), f32(Fs2_bits))
+                    _r = f32_mul(f32(Fs1_bits), f32(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultOp);
                 0x9: fmul_d({{
-                    _r = f64_mul(f64(Fs1_bits), f64(Fs2_bits))
+                    _r = f64_mul(f64(Fs1_bits), f64(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultOp);
                 0xa: fmul_h({{
-                    _r = f16_mul(f16(Fs1_bits), f16(Fs2_bits))
+                    _r = f16_mul(f16(Fs1_bits), f16(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatMultOp);
@@ -2474,17 +2474,17 @@ decode QUADRANT default Unknown::unknown() {
                     # 0/0 -> canonical NaN, never raises (see fp.py f32_div).
                     # The helper returns _FpResult(bits, flags); carry the
                     # IEEE-754 exception flags (NV/DZ/OF/UF/NX) into fflags (D3).
-                    _fdiv = f32_div(f32(Fs1_bits), f32(Fs2_bits))
+                    _fdiv = f32_div(f32(Fs1_bits), f32(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_fdiv)
                     flags = int(_fdiv.flags)
                 }}, FloatDivOp);
                 0xd: fdiv_d({{
-                    _fdiv = f64_div(f64(Fs1_bits), f64(Fs2_bits))
+                    _fdiv = f64_div(f64(Fs1_bits), f64(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_fdiv)
                     flags = int(_fdiv.flags)
                 }}, FloatDivOp);
                 0xe: fdiv_h({{
-                    _fdiv = f16_div(f16(Fs1_bits), f16(Fs2_bits))
+                    _fdiv = f16_div(f16(Fs1_bits), f16(Fs2_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_fdiv)
                     flags = int(_fdiv.flags)
                 }}, FloatDivOp);
@@ -2549,7 +2549,8 @@ decode QUADRANT default Unknown::unknown() {
                     0x0: fmin_s({{
                         # IEEE-754 bit-level fmin (R2-B, RISC-V §8.4): one NaN
                         # -> other operand's raw bits; sNaN -> NV; both zeros
-                        # -> -0; sign-magnitude order (see fp.py f32_min).
+                        # -> sign follows the operands (-0 unless both +0);
+                        # sign-magnitude order (see fp.py f32_min).
                         _r = f32_min(f32(Fs1_bits), f32(Fs2_bits))
                         Fd_bits = int(_r)
                         flags = int(_r.flags)
@@ -2560,20 +2561,14 @@ decode QUADRANT default Unknown::unknown() {
                         flags = int(_r.flags)
                     }}, FloatCmpOp);
                     0x2: fminm_s({{
-                        fs1 = bits_to_float32(Fs1_bits)
-                        fs2 = bits_to_float32(Fs2_bits)
-                        if fs1 != fs1 or fs2 != fs2:
-                            Fd_bits = 0x7FC00000
-                        else:
-                            Fd_bits = float32_to_bits(min(fs1, fs2))
+                        _r = f32_minm(f32(Fs1_bits), f32(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                     0x3: fmaxm_s({{
-                        fs1 = bits_to_float32(Fs1_bits)
-                        fs2 = bits_to_float32(Fs2_bits)
-                        if fs1 != fs1 or fs2 != fs2:
-                            Fd_bits = 0x7FC00000
-                        else:
-                            Fd_bits = float32_to_bits(max(fs1, fs2))
+                        _r = f32_maxm(f32(Fs1_bits), f32(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                 }
                 0x15: decode ROUND_MODE {
@@ -2588,20 +2583,14 @@ decode QUADRANT default Unknown::unknown() {
                         flags = int(_r.flags)
                     }}, FloatCmpOp);
                     0x2: fminm_d({{
-                        fs1 = bits_to_float64(Fs1_bits)
-                        fs2 = bits_to_float64(Fs2_bits)
-                        if fs1 != fs1 or fs2 != fs2:
-                            Fd_bits = 0x7FF8000000000000
-                        else:
-                            Fd_bits = float64_to_bits(min(fs1, fs2))
+                        _r = f64_minm(f64(Fs1_bits), f64(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                     0x3: fmaxm_d({{
-                        fs1 = bits_to_float64(Fs1_bits)
-                        fs2 = bits_to_float64(Fs2_bits)
-                        if fs1 != fs1 or fs2 != fs2:
-                            Fd_bits = 0x7FF8000000000000
-                        else:
-                            Fd_bits = float64_to_bits(max(fs1, fs2))
+                        _r = f64_maxm(f64(Fs1_bits), f64(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                 }
                 0x16: decode ROUND_MODE {
@@ -2615,133 +2604,97 @@ decode QUADRANT default Unknown::unknown() {
                         Fd_bits = int(_r)
                         flags = int(_r.flags)
                     }}, FloatCmpOp);
-                    0x3: fminm_h({{
-                        fs1 = bits_to_float16(Fs1_bits)
-                        fs2 = bits_to_float16(Fs2_bits)
-                        if fs1 != fs1 or fs2 != fs2:
-                            Fd_bits = 0x7E00
-                        else:
-                            Fd_bits = float16_to_bits(min(fs1, fs2))
+                    0x2: fminm_h({{
+                        _r = f16_minm(f16(Fs1_bits), f16(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
-                    0x4: fmaxm_h({{
-                        fs1 = bits_to_float16(Fs1_bits)
-                        fs2 = bits_to_float16(Fs2_bits)
-                        if fs1 != fs1 or fs2 != fs2:
-                            Fd_bits = 0x7E00
-                        else:
-                            Fd_bits = float16_to_bits(max(fs1, fs2))
+                    0x3: fmaxm_h({{
+                        _r = f16_maxm(f16(Fs1_bits), f16(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                 }
                 0x20: decode CONV_SGN {
                     0x1: fcvt_s_d({{
-                        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 32)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt_result[0]
                         flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x2: fcvt_s_h({{
-                        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 32)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt_result[0]
                         flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x4: fround_s({{
-                        import math
-                        fs1 = bits_to_float32(Fs1_bits)
-                        if fs1 != fs1:
-                            Fd_bits = Fs1_bits
-                        elif fs1 > 0:
-                            Fd_bits = float32_to_bits(math.floor(fs1 + 0.5))
-                        else:
-                            Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
+                        _r = f32_roundToInt(f32(Fs1_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm), False)
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCvtOp);
                     0x5: froundnx_s({{
-                        import math
-                        fs1 = bits_to_float32(Fs1_bits)
-                        if fs1 != fs1:
-                            Fd_bits = Fs1_bits
-                        elif fs1 > 0:
-                            Fd_bits = float32_to_bits(math.floor(fs1 + 0.5))
-                        else:
-                            Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
+                        _r = f32_roundToInt(f32(Fs1_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm), True)
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCvtOp);
                 }
                 0x21: decode CONV_SGN {
                     0x0: fcvt_d_s({{
-                        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 64)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt_result[0]
                         flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x2: fcvt_d_h({{
-                        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 64)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt_result[0]
                         flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x4: fround_d({{
-                        import math
-                        fs1 = bits_to_float64(Fs1_bits)
-                        if fs1 != fs1:
-                            Fd_bits = Fs1_bits
-                        elif fs1 > 0:
-                            Fd_bits = float64_to_bits(math.floor(fs1 + 0.5))
-                        else:
-                            Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
+                        _r = f64_roundToInt(f64(Fs1_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm), False)
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCvtOp);
                     0x5: froundnx_d({{
-                        import math
-                        fs1 = bits_to_float64(Fs1_bits)
-                        if fs1 != fs1:
-                            Fd_bits = Fs1_bits
-                        elif fs1 > 0:
-                            Fd_bits = float64_to_bits(math.floor(fs1 + 0.5))
-                        else:
-                            Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
+                        _r = f64_roundToInt(f64(Fs1_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm), True)
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCvtOp);
                 }
                 0x22: decode CONV_SGN {
                     0x0: fcvt_h_s({{
-                        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 16)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt_result[0]
                         flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_h_d({{
-                        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 16)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt_result[0]
                         flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x4: fround_h({{
-                        import math
-                        fs1 = bits_to_float16(Fs1_bits)
-                        if fs1 != fs1:
-                            Fd_bits = Fs1_bits & 0xFFFF
-                        elif fs1 > 0:
-                            Fd_bits = float16_to_bits(math.floor(fs1 + 0.5))
-                        else:
-                            Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
+                        _r = f16_roundToInt(f16(Fs1_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm), False)
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCvtOp);
                     0x5: froundnx_h({{
-                        import math
-                        fs1 = bits_to_float16(Fs1_bits)
-                        if fs1 != fs1:
-                            Fd_bits = Fs1_bits & 0xFFFF
-                        elif fs1 > 0:
-                            Fd_bits = float16_to_bits(math.floor(fs1 + 0.5))
-                        else:
-                            Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
+                        _r = f16_roundToInt(f16(Fs1_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm), True)
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCvtOp);
                 }
                 0x2c: fsqrt_s({{
                     # IEEE-754 bit-level sqrt (R2-A): negative -> canonical NaN
                     # + NV (no math.sqrt crash); NX iff rval^2 != exact.
-                    _r = f32_sqrt(f32(Fs1_bits))
+                    _r = f32_sqrt(f32(Fs1_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatSqrtOp);
                 0x2d: fsqrt_d({{
-                    _r = f64_sqrt(f64(Fs1_bits))
+                    _r = f64_sqrt(f64(Fs1_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatSqrtOp);
                 0x2e: fsqrt_h({{
-                    _r = f16_sqrt(f16(Fs1_bits))
+                    _r = f16_sqrt(f16(Fs1_bits), effective_rm(ROUND_MODE(self.machInst), operands.frm))
                     Fd_bits = int(_r)
                     flags = int(_r.flags)
                 }}, FloatSqrtOp);
@@ -2789,6 +2742,12 @@ decode QUADRANT default Unknown::unknown() {
                     0x4: fleq_s({{
                         fs1 = bits_to_float32(Fs1_bits)
                         fs2 = bits_to_float32(Fs2_bits)
+                        # Quiet predicate (Zfa): NV iff either operand is an
+                        # sNaN (raw bits); a qNaN raises nothing.
+                        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0 and (Fs1_bits & 0x00400000) == 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0 and (Fs2_bits & 0x00400000) == 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2797,6 +2756,12 @@ decode QUADRANT default Unknown::unknown() {
                     0x5: fltq_s({{
                         fs1 = bits_to_float32(Fs1_bits)
                         fs2 = bits_to_float32(Fs2_bits)
+                        # Quiet predicate (Zfa): NV iff either operand is an
+                        # sNaN (raw bits); a qNaN raises nothing.
+                        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0 and (Fs1_bits & 0x00400000) == 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0 and (Fs2_bits & 0x00400000) == 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2847,6 +2812,12 @@ decode QUADRANT default Unknown::unknown() {
                     0x4: fleq_d({{
                         fs1 = bits_to_float64(Fs1_bits)
                         fs2 = bits_to_float64(Fs2_bits)
+                        # Quiet predicate (Zfa): NV iff either operand is an
+                        # sNaN (raw bits); a qNaN raises nothing.
+                        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0 and (Fs1_bits & 0x0008000000000000) == 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0 and (Fs2_bits & 0x0008000000000000) == 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2855,6 +2826,12 @@ decode QUADRANT default Unknown::unknown() {
                     0x5: fltq_d({{
                         fs1 = bits_to_float64(Fs1_bits)
                         fs2 = bits_to_float64(Fs2_bits)
+                        # Quiet predicate (Zfa): NV iff either operand is an
+                        # sNaN (raw bits); a qNaN raises nothing.
+                        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0 and (Fs1_bits & 0x0008000000000000) == 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0 and (Fs2_bits & 0x0008000000000000) == 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2904,6 +2881,12 @@ decode QUADRANT default Unknown::unknown() {
                     0x4: fleq_h({{
                         fs1 = bits_to_float16(Fs1_bits)
                         fs2 = bits_to_float16(Fs2_bits)
+                        # Quiet predicate (Zfa): NV iff either operand is an
+                        # sNaN (raw bits); a qNaN raises nothing.
+                        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0 and (Fs1_bits & 0x0200) == 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0 and (Fs2_bits & 0x0200) == 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2912,6 +2895,12 @@ decode QUADRANT default Unknown::unknown() {
                     0x5: fltq_h({{
                         fs1 = bits_to_float16(Fs1_bits)
                         fs2 = bits_to_float16(Fs2_bits)
+                        # Quiet predicate (Zfa): NV iff either operand is an
+                        # sNaN (raw bits); a qNaN raises nothing.
+                        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0 and (Fs1_bits & 0x0200) == 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0 and (Fs2_bits & 0x0200) == 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2927,29 +2916,25 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x60: decode CONV_SGN {
                     0x0: fcvt_w_s({{
-                        fs1 = bits_to_float32(Fs1_bits)
-                        _cvt = f_to_int_rtz(fs1, True, 32, True)
+                        _cvt = f_to_int_rm(Fs1_bits, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm), True, 32, True)
                         Rd = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_wu_s({{
-                        fs1 = bits_to_float32(Fs1_bits)
-                        _cvt = f_to_int_rtz(fs1, False, 32, True)
+                        _cvt = f_to_int_rm(Fs1_bits, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm), False, 32, True)
                         Rd = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_l_s({{
-                            fs1 = bits_to_float32(Fs1_bits)
-                            _cvt = f_to_int_rtz(fs1, True, 64, False)
+                            _cvt = f_to_int_rm(Fs1_bits, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm), True, 64, False)
                             Rd = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_lu_s({{
-                            fs1 = bits_to_float32(Fs1_bits)
-                            _cvt = f_to_int_rtz(fs1, False, 64, False)
+                            _cvt = f_to_int_rm(Fs1_bits, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm), False, 64, False)
                             Rd = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
@@ -2957,65 +2942,74 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x61: decode CONV_SGN {
                     0x0: fcvt_w_d({{
-                        fs1 = bits_to_float64(Fs1_bits)
-                        _cvt = f_to_int_rtz(fs1, True, 32, True)
+                        _cvt = f_to_int_rm(Fs1_bits, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm), True, 32, True)
                         Rd = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_wu_d({{
-                        fs1 = bits_to_float64(Fs1_bits)
-                        _cvt = f_to_int_rtz(fs1, False, 32, True)
+                        _cvt = f_to_int_rm(Fs1_bits, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm), False, 32, True)
                         Rd = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_l_d({{
-                            fs1 = bits_to_float64(Fs1_bits)
-                            _cvt = f_to_int_rtz(fs1, True, 64, False)
+                            _cvt = f_to_int_rm(Fs1_bits, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm), True, 64, False)
                             Rd = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_lu_d({{
-                            fs1 = bits_to_float64(Fs1_bits)
-                            _cvt = f_to_int_rtz(fs1, False, 64, False)
+                            _cvt = f_to_int_rm(Fs1_bits, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm), False, 64, False)
                             Rd = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x8: fcvtmod_w_d({{
+                        # fcvtmod (Zfa): truncate toward zero, keep the low
+                        # 32 bits (wrap mod 2**32), sign-extend. NV iff the
+                        # input is NaN, infinite, or the truncated result
+                        # is out of int32 range; NX (inexact truncation) is
+                        # suppressed when NV is raised; NaN/Inf -> 0.
+                        # Cross-checked vs vendored Spike fcvtmod_w_d.h.
+                        import math
                         fs1 = bits_to_float64(Fs1_bits)
-                        _cvt = f_to_int_rtz(fs1, True, 32, True)
-                        Rd = _cvt[0]
-                        flags = _cvt[1]
+                        if fs1 != fs1 or fs1 in (float("inf"), float("-inf")):
+                            Rd = 0
+                            flags = 0x10
+                        else:
+                            _t = math.trunc(fs1)
+                            if _t > 0x7FFFFFFF or _t < -0x80000000:
+                                flags = 0x10
+                            elif fs1 != _t:
+                                flags = 0x01
+                            else:
+                                flags = 0
+                            _w = _t & 0xFFFFFFFF
+                            Rd = _w - 0x100000000 if _w & 0x80000000 else _w
                     }}, FloatCvtOp);
                 }
                 0x62: decode CONV_SGN {
                     0x0: fcvt_w_h({{
-                        fs1 = bits_to_float16(Fs1_bits)
-                        _cvt = f_to_int_rtz(fs1, True, 32, True)
+                        _cvt = f_to_int_rm(Fs1_bits, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm), True, 32, True)
                         Rd = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_wu_h({{
-                        fs1 = bits_to_float16(Fs1_bits)
-                        _cvt = f_to_int_rtz(fs1, False, 32, True)
+                        _cvt = f_to_int_rm(Fs1_bits, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm), False, 32, True)
                         Rd = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_l_h({{
-                            fs1 = bits_to_float16(Fs1_bits)
-                            _cvt = f_to_int_rtz(fs1, True, 64, False)
+                            _cvt = f_to_int_rm(Fs1_bits, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm), True, 64, False)
                             Rd = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_lu_h({{
-                            fs1 = bits_to_float16(Fs1_bits)
-                            _cvt = f_to_int_rtz(fs1, False, 64, False)
+                            _cvt = f_to_int_rm(Fs1_bits, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm), False, 64, False)
                             Rd = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
@@ -3023,25 +3017,25 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x68: decode CONV_SGN {
                     0x0: fcvt_s_w({{
-                        _cvt = int_to_float_cvt(Rs1_sw, 32)
+                        _cvt = int_to_float_cvt(Rs1_sw, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_s_wu({{
-                        _cvt = int_to_float_cvt(Rs1_uw & 0xFFFFFFFF, 32)
+                        _cvt = int_to_float_cvt(Rs1_uw & 0xFFFFFFFF, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_s_l({{
-                            _cvt = int_to_float_cvt(Rs1_ud, 32)
+                            _cvt = int_to_float_cvt(Rs1_sd, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                             Fd_bits = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_s_lu({{
-                            _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 32)
+                            _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                             Fd_bits = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
@@ -3049,25 +3043,25 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x69: decode CONV_SGN {
                     0x0: fcvt_d_w({{
-                        _cvt = int_to_float_cvt(Rs1_sw, 64)
+                        _cvt = int_to_float_cvt(Rs1_sw, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_d_wu({{
-                        _cvt = int_to_float_cvt(Rs1_uw & 0xFFFFFFFF, 64)
+                        _cvt = int_to_float_cvt(Rs1_uw & 0xFFFFFFFF, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_d_l({{
-                            _cvt = int_to_float_cvt(Rs1_sd, 64)
+                            _cvt = int_to_float_cvt(Rs1_sd, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                             Fd_bits = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_d_lu({{
-                            _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 64)
+                            _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                             Fd_bits = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
@@ -3075,25 +3069,25 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x6a: decode CONV_SGN {
                     0x0: fcvt_h_w({{
-                        _cvt = int_to_float_cvt(Rs1_sw, 16)
+                        _cvt = int_to_float_cvt(Rs1_sw, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_h_wu({{
-                        _cvt = int_to_float_cvt(Rs1_uw & 0xFFFFFFFF, 16)
+                        _cvt = int_to_float_cvt(Rs1_uw & 0xFFFFFFFF, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                         Fd_bits = _cvt[0]
                         flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_h_l({{
-                            _cvt = int_to_float_cvt(Rs1_ud, 16)
+                            _cvt = int_to_float_cvt(Rs1_sd, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                             Fd_bits = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_h_lu({{
-                            _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 16)
+                            _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm))
                             Fd_bits = _cvt[0]
                             flags = _cvt[1]
                         }}, FloatCvtOp);

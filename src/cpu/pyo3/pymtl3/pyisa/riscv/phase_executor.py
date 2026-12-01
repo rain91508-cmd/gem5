@@ -253,12 +253,14 @@ def _read_fpu_rr(inst, xc):
     return FpuRROperands(
         src_val_0=xc.get_float_reg(inst.get_src_reg_idx(0)),
         src_val_1=xc.get_float_reg(inst.get_src_reg_idx(1)),
+        frm=xc.read_csr(0x002) & 0x7,
     )
 
 
 def _read_fpu_ri(inst, xc):
     return FpuRIOperands(
         src_val_0=xc.get_float_reg(inst.get_src_reg_idx(0)),
+        frm=xc.read_csr(0x002) & 0x7,
     )
 
 
@@ -267,6 +269,7 @@ def _read_fpu_fma(inst, xc):
         src_val_0=xc.get_float_reg(inst.get_src_reg_idx(0)),
         src_val_1=xc.get_float_reg(inst.get_src_reg_idx(1)),
         src_val_2=xc.get_float_reg(inst.get_src_reg_idx(2)),
+        frm=xc.read_csr(0x002) & 0x7,
     )
 
 
@@ -280,12 +283,14 @@ def _read_fpu_compare(inst, xc):
 def _read_fpu_float_to_int(inst, xc):
     return FpuFloatToIntOperands(
         src_val_0=xc.get_float_reg(inst.get_src_reg_idx(0)),
+        frm=xc.read_csr(0x002) & 0x7,
     )
 
 
 def _read_fpu_int_to_float(inst, xc):
     return FpuIntToFloatOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
+        frm=xc.read_csr(0x002) & 0x7,
     )
 
 

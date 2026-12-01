@@ -217,6 +217,14 @@ class CommitCL(Component):
         # R17: construct init must match reset value (uses _cfg_initial_pc).
         s._state_pc = [s._cfg_initial_pc] * s._cfg_max_threads
         s._state_last_committed_seqnum = [0] * s._cfg_max_threads
+        # CL-5 (2026-11-28): cumulative architecturally-retired instruction
+        # count per thread -- the minstret source, exposed to CSRFileCL
+        # over the instret_count_read mapped-read channel (ADR-0050
+        # fflags precedent). Incremented ONLY on the normal batch-retire
+        # path in commitInsts: trap/interrupt head drops and the
+        # squashed-head drain pop ROB entries without architecturally
+        # retiring them and never count (Spike minstret semantics).
+        s._state_committed_inst_count = [0] * s._cfg_max_threads
         s._state_trap_in_flight = [False] * s._cfg_max_threads
         s._state_trap_pending = [False] * s._cfg_max_threads
         s._state_trap_count = [0] * s._cfg_max_threads
@@ -302,6 +310,7 @@ class CommitCL(Component):
         # R17: construct init must match reset value (uses _cfg_initial_pc).
         s._next_pc = [s._cfg_initial_pc] * s._cfg_max_threads
         s._next_last_committed_seqnum = [0] * s._cfg_max_threads
+        s._next_committed_inst_count = [0] * s._cfg_max_threads
         s._next_trap_in_flight = [False] * s._cfg_max_threads
         s._next_trap_pending = [False] * s._cfg_max_threads
         s._next_trap_count = [0] * s._cfg_max_threads
@@ -526,6 +535,25 @@ class CommitCL(Component):
         s.fip_write = CalleeIfcCL(
             method=_fip_write_method,
             rdy=lambda: s._pending_fip is None,
+        )
+
+        # ------------------------------------------------------------------
+        # instret_count_read -- CL-5 (2026-11-28): combinational mapped
+        # read of the cumulative retired-instruction count, consumed by
+        # CSRFileCL for minstret/instret (ADR-0050 fflags_arch_read
+        # precedent: a CallerIfcCL on the reader side, wired in
+        # o3_core_cl). Reads _state_* only (Layer discipline): the value
+        # is the number of instructions retired before the current cycle.
+        # ------------------------------------------------------------------
+
+        def _instret_count_read_method(tid=0):
+            if 0 <= tid < s._cfg_max_threads:
+                return s._state_committed_inst_count[tid]
+            return 0
+
+        s.instret_count_read = CalleeIfcCL(
+            method=_instret_count_read_method,
+            rdy=lambda: True,
         )
 
         # ------------------------------------------------------------------
@@ -889,6 +917,9 @@ class CommitCL(Component):
                 s._next_pc[tid] = s._state_pc[tid]
                 s._next_last_committed_seqnum[tid] = (
                     s._state_last_committed_seqnum[tid]
+                )
+                s._next_committed_inst_count[tid] = (
+                    s._state_committed_inst_count[tid]
                 )
                 s._next_trap_in_flight[tid] = s._state_trap_in_flight[tid]
                 s._next_trap_pending[tid] = s._state_trap_pending[tid]
@@ -3375,6 +3406,13 @@ class CommitCL(Component):
                                 s._next_bc_done_seqnum[selected_tid] = (
                                     head.robhi_seqnum
                                 )
+                                # CL-5: this batch architecturally retires
+                                # _batch_count instructions (the ROB drops
+                                # exactly this many head entries) -- the one
+                                # and only minstret increment site.
+                                s._next_committed_inst_count[selected_tid] += (
+                                    _batch_count
+                                )
                                 s._next_last_committed_seqnum[selected_tid] = (
                                     head.robhi_seqnum
                                 )
@@ -4188,6 +4226,7 @@ class CommitCL(Component):
                 s._state_commit_status = [0] * s._cfg_max_threads
                 s._state_pc = [s._cfg_initial_pc] * s._cfg_max_threads
                 s._state_last_committed_seqnum = [0] * s._cfg_max_threads
+                s._state_committed_inst_count = [0] * s._cfg_max_threads
                 s._state_trap_in_flight = [False] * s._cfg_max_threads
                 s._state_trap_pending = [False] * s._cfg_max_threads
                 s._state_trap_count = [0] * s._cfg_max_threads
@@ -4237,6 +4276,7 @@ class CommitCL(Component):
                 s._next_commit_status = [0] * s._cfg_max_threads
                 s._next_pc = [s._cfg_initial_pc] * s._cfg_max_threads
                 s._next_last_committed_seqnum = [0] * s._cfg_max_threads
+                s._next_committed_inst_count = [0] * s._cfg_max_threads
                 s._next_trap_in_flight = [False] * s._cfg_max_threads
                 s._next_trap_pending = [False] * s._cfg_max_threads
                 s._next_trap_count = [0] * s._cfg_max_threads
@@ -4351,6 +4391,9 @@ class CommitCL(Component):
                     s._state_pc[tid] = s._next_pc[tid]
                     s._state_last_committed_seqnum[tid] = (
                         s._next_last_committed_seqnum[tid]
+                    )
+                    s._state_committed_inst_count[tid] = (
+                        s._next_committed_inst_count[tid]
                     )
                     s._state_trap_in_flight[tid] = s._next_trap_in_flight[tid]
                     s._state_trap_pending[tid] = s._next_trap_pending[tid]

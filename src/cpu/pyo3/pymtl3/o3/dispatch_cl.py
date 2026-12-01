@@ -529,6 +529,20 @@ class DispatchCL(Component):
             )
             if _ri_fault:
                 inst.fault = _ri_fault
+                # Step-4 (mtval): carry the detector-stamped tval tail
+                # alongside the code.  ROB insert stamps these same
+                # fields into entry.fault (DECISION 1), but WriteBack
+                # overwrites entry.fault from the completion bundle, so
+                # ReadOperand's direct-complete bundle must carry the
+                # stamped values verbatim (F1: detector stamps, Commit
+                # writes verbatim) -- the encoding for cause 2, the
+                # faulting VA for fetch faults (which is NOT inst.pc in
+                # the window-straddle case, P13).
+                inst.fault_addr = inst_dict.get(
+                    "ri_inst_fault_addr", inst_dict.get("fault_addr", 0)
+                )
+                inst.fault_addr2 = inst_dict.get("ri_inst_fault_addr2", 0)
+                inst.fault_inst = inst_dict.get("ri_inst_fault_inst", 0)
 
             return IQDispatchReq(
                 inst=inst,
@@ -1025,6 +1039,24 @@ class DispatchCL(Component):
 
                             _inst.fault = (
                                 RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+                            )
+                            # Step-4b (mtval): stamp the tval alongside the
+                            # code -- the zero-extended insn encoding, per
+                            # the F1 cause-2 row (detector stamps, Commit
+                            # writes verbatim).  The encoding is the same
+                            # machInst word the size derivation above
+                            # consumed (same key priority as _build_iq_req).
+                            # ReadOperand's direct-complete forwards
+                            # inst.fault_addr instead of falling back to
+                            # inst.pc.  Inside the same guard: a fetch fault
+                            # already stamped on the inst owns the record
+                            # AND its tval.
+                            _inst.fault_addr = head_inst.get(
+                                "ri_inst_static_opcode",
+                                head_inst.get(
+                                    "dr_inst_static_opcode",
+                                    head_inst.get("static_opcode", 0),
+                                ),
                             )
                     if _is_load and head_mem_size > 0:
                         _mi = head_inst.get(

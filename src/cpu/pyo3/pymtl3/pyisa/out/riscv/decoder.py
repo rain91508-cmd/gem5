@@ -2569,11 +2569,11 @@ class Decoder:
 
                         return Fmax_h(machInst)
 
-                    elif ROUND_MODE(machInst) == 3:
+                    elif ROUND_MODE(machInst) == 2:
 
                         return Fminm_h(machInst)
 
-                    elif ROUND_MODE(machInst) == 4:
+                    elif ROUND_MODE(machInst) == 3:
 
                         return Fmaxm_h(machInst)
 
@@ -7259,11 +7259,11 @@ def decode_opClass(machInst, rv_type=1):
 
                     return "FloatCmpOp"
 
-                elif ROUND_MODE(machInst) == 3:
+                elif ROUND_MODE(machInst) == 2:
 
                     return "FloatCmpOp"
 
-                elif ROUND_MODE(machInst) == 4:
+                elif ROUND_MODE(machInst) == 3:
 
                     return "FloatCmpOp"
 
@@ -11944,11 +11944,11 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                     return 2
 
-                elif ROUND_MODE(machInst) == 3:
+                elif ROUND_MODE(machInst) == 2:
 
                     return 2
 
-                elif ROUND_MODE(machInst) == 4:
+                elif ROUND_MODE(machInst) == 3:
 
                     return 2
 
@@ -16629,11 +16629,11 @@ def decode_numDestRegs(machInst, rv_type=1):
 
                     return 1
 
-                elif ROUND_MODE(machInst) == 3:
+                elif ROUND_MODE(machInst) == 2:
 
                     return 1
 
-                elif ROUND_MODE(machInst) == 4:
+                elif ROUND_MODE(machInst) == 3:
 
                     return 1
 
@@ -21368,11 +21368,11 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                     return [(FS1(machInst), 1), (FS2(machInst), 1)]
 
-                elif ROUND_MODE(machInst) == 3:
+                elif ROUND_MODE(machInst) == 2:
 
                     return [(FS1(machInst), 1), (FS2(machInst), 1)]
 
-                elif ROUND_MODE(machInst) == 4:
+                elif ROUND_MODE(machInst) == 3:
 
                     return [(FS1(machInst), 1), (FS2(machInst), 1)]
 
@@ -26053,11 +26053,11 @@ def decode_destRegIdx(machInst, rv_type=1):
 
                     return [(FD(machInst), 1)]
 
-                elif ROUND_MODE(machInst) == 3:
+                elif ROUND_MODE(machInst) == 2:
 
                     return [(FD(machInst), 1)]
 
-                elif ROUND_MODE(machInst) == 4:
+                elif ROUND_MODE(machInst) == 3:
 
                     return [(FD(machInst), 1)]
 
@@ -34541,7 +34541,7 @@ def decode_branch_flag(machInst, rv_type=1):
                         isIndirectControl=False,
                     )
 
-                elif ROUND_MODE(machInst) == 3:
+                elif ROUND_MODE(machInst) == 2:
 
                     return BranchFlags(
                         isBranch=False,
@@ -34553,7 +34553,7 @@ def decode_branch_flag(machInst, rv_type=1):
                         isIndirectControl=False,
                     )
 
-                elif ROUND_MODE(machInst) == 4:
+                elif ROUND_MODE(machInst) == 3:
 
                     return BranchFlags(
                         isBranch=False,

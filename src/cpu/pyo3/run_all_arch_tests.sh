@@ -28,9 +28,26 @@ PYO3="$(pwd)"
 ELF_DIR="${PYO3_ARCH_ELF_DIR:-$PYO3/riscv-arch-test/work/pyo3-o3cl-rv64/elfs/rv64i}"
 # Forward an isolated-model copy if the caller set one (see make_pymtl3_copy.sh).
 [ -n "${PYO3_PYMTL3_COPY:-}" ] && export PYO3_PYMTL3_COPY
+# LR/SC reservation-set granularity: both ACT DUT configs (rv64 + rv64e)
+# declare reservation_set_size_exp=3 (8B granule) in their sail.json, so
+# ACT runs select the declared config on the TB env route (the model
+# default is 6 = 64B).  An explicit caller value wins.
+export PYO3_LRSC_RESERVATION_SET_SIZE_EXP="${PYO3_LRSC_RESERVATION_SET_SIZE_EXP:-3}"
 WORKER="$PYO3/_run_one_test_worker.py"
 TIMEOUT=${1:-1800}
 MAX_CYCLES=${2:-300000}
+
+# Per-population caps for the FP16/Zfa suites (CL-1, 2026-11-29). Measured
+# at a 20M-cycle budget, every completing test in Zfh/Zfhmin/Zfa finishes
+# within 727,274 cycles (max over the 179 tests of those suites; the max
+# itself is a result-FAIL test). BIG_MAX_CYCLES = ceil(1.5 x 727,274 to the
+# 0.5M grid) = 1,500,000. BIG_TIMEOUT: the slowest PASSING test (146,914
+# cycles) projects to ~658 s on a CI runner (calibrated on pyo3-ci run
+# 46216290799); ceil(1.5 x 658 / 300) x 300 = 1200 s. All other suites keep
+# the caller TIMEOUT/MAX_CYCLES unchanged.
+BIG_SUITES="${PYO3_ARCH_BIG_SUITES:-Zfh Zfhmin Zfa}"
+BIG_MAX_CYCLES="${PYO3_ARCH_BIG_MAX_CYCLES:-1500000}"
+BIG_TIMEOUT="${PYO3_ARCH_BIG_TIMEOUT:-1200}"
 JOBS=""
 POSITIONALS=()
 while [ $# -gt 0 ]; do
@@ -70,6 +87,28 @@ while IFS= read -r p; do
   TESTS+=("${suite}-${stem}")
   ELFS+=("$p")
 done < <(find "$ELF_DIR" -name '*.elf' | sort)
+
+# CL-1 result-FAIL exclusions (2026-11-29): the 32 tests below were
+# measured at a 20M-cycle budget and FAIL on architectural results
+# (exit=3 self-check mismatch, completing at 509k-727k cycles) -- genuine
+# FP bugs in the fround/fminm/fmaxm/compare/fcvt/fmv families, not cap
+# artifacts (full table: /Local/chenpeng/cl1/phase1-table.tsv on whss5).
+# The FP bugs were fixed and landed 2026-11-29 (FP fix program, 7 roots),
+# so the default exclusion is now EMPTY and all 32 tests run again.
+# PYO3_ARCH_EXCLUDED_TESTS=<list> reinstates an exclusion.
+EXCLUDED_TESTS="${PYO3_ARCH_EXCLUDED_TESTS:-}"
+if [ -n "$EXCLUDED_TESTS" ]; then
+  T_OUT=(); E_OUT=(); NEXC=0
+  for (( i = 0; i < ${#TESTS[@]}; i++ )); do
+    skip=0
+    for x in $EXCLUDED_TESTS; do
+      if [ "${TESTS[$i]}" = "$x" ]; then skip=1; break; fi
+    done
+    if [ "$skip" -eq 1 ]; then NEXC=$((NEXC+1)); else T_OUT+=("${TESTS[$i]}"); E_OUT+=("${ELFS[$i]}"); fi
+  done
+  TESTS=("${T_OUT[@]}"); ELFS=("${E_OUT[@]}")
+  echo "CL-1 exclusions: $NEXC result-FAIL test(s) filtered from discovery"
+fi
 
 # Optional deterministic shard (same arithmetic as run_regression_status.sh).
 if [ -n "${PYO3_SHARD:-}" ]; then
@@ -144,7 +183,11 @@ run_one() {
     perm="$(perm_seed "$name")"
     permargs+=("PYMTL3_SCHED_PERM_SEED=$perm")
   fi
-  out=$(env "${permargs[@]}" timeout "$TIMEOUT" python3 "$WORKER" "$elf" --max-cycles "$MAX_CYCLES" 2>&1)
+  local cap="$MAX_CYCLES" tmo="$TIMEOUT" suite="${name%%-*}"
+  case " $BIG_SUITES " in
+    *" $suite "*) cap="$BIG_MAX_CYCLES"; tmo="$BIG_TIMEOUT" ;;
+  esac
+  out=$(env "${permargs[@]}" timeout "$tmo" python3 "$WORKER" "$elf" --max-cycles "$cap" 2>&1)
   rc=$?
   t1=$(date +%s)
   el=$((t1-t0))
@@ -171,10 +214,11 @@ run_one() {
   fi
 }
 export -f run_one perm_seed
-export WORKER TIMEOUT MAX_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY BASE_SEED PYO3_SCHED_PERM
+export WORKER TIMEOUT MAX_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY BASE_SEED PYO3_SCHED_PERM BIG_SUITES BIG_MAX_CYCLES BIG_TIMEOUT
 
 echo "=== ACT4 arch-test regression (PYMTL3_SEED=0 PYTHONHASHSEED=0, perm_base=${BASE_SEED}) ==="
 echo "tests=${#TESTS[@]} timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} elf_dir=$ELF_DIR copy=${PYO3_PYMTL3_COPY:-<unset/canonical>}"
+echo "big_suites=[$BIG_SUITES] big_max_cycles=${BIG_MAX_CYCLES} big_timeout=${BIG_TIMEOUT}s"
 echo ""
 
 run_all() {

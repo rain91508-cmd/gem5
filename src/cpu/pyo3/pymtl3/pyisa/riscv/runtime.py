@@ -46,6 +46,8 @@ from .fp import (
     f16_div,
     f16_max,
     f16_min,
+    f16_minm,
+    f16_maxm,
     f16_mul,
     f16_mulAdd,
     f16_mulSub,
@@ -66,6 +68,8 @@ from .fp import (
     f32_div,
     f32_max,
     f32_min,
+    f32_minm,
+    f32_maxm,
     f32_mul,
     f32_mulAdd,
     f32_mulSub,
@@ -86,6 +90,8 @@ from .fp import (
     f64_div,
     f64_max,
     f64_min,
+    f64_minm,
+    f64_maxm,
     f64_mul,
     f64_mulAdd,
     f64_mulSub,
@@ -100,6 +106,8 @@ from .fp import (
     f64_to_i64,
     f64_to_ui32,
     f64_to_ui64,
+    effective_rm,
+    f_to_int_rm,
     f_to_int_rtz,
     float16_to_bits,
     float32_to_bits,
@@ -608,6 +616,13 @@ class Instruction:
     # Operation class for FU selection (set by generated subclasses)
     opClass: str = "No_OpClass"
 
+    # R6: raw FP-register read marker. When True, the instruction's FP
+    # source is a raw bit transfer (FMV.X family) and FUPool operand
+    # preparation must NOT apply D8 NaN-box unboxing to it. Defaults OFF
+    # for every instruction; ReadOperand stamps it True at execute time
+    # for the FMV.X classes (class identity, not mnemonic matching).
+    fp_raw_read: bool = False
+
     # Register operand counts (set by generated subclasses)
     numSrcRegs: int = 0
     numDestRegs: int = 0
@@ -928,9 +943,9 @@ def divu(a: int, b: int, width: int = 64) -> int:
     """Unsigned division.
     Returns ~0 on division by zero.
     """
-    if b == 0:
-        return (1 << width) - 1
     mask = (1 << width) - 1
+    if (b & mask) == 0:
+        return mask
     return (a & mask) // (b & mask)
 
 
@@ -956,9 +971,9 @@ def remu(a: int, b: int, width: int = 64) -> int:
     """Unsigned remainder.
     Returns a on division by zero.
     """
-    if b == 0:
-        return a & ((1 << width) - 1)
     mask = (1 << width) - 1
+    if (b & mask) == 0:
+        return a & mask
     return (a & mask) % (b & mask)
 
 
@@ -1946,6 +1961,7 @@ def get_new_vl(avl, vlmax, vtype, rd_bits=None, rs1_bits=None):
 # Bit manipulation helper functions for Zbb extension
 def clz32(x):
     """Count leading zeros in 32-bit integer."""
+    x &= 0xFFFFFFFF
     if x == 0:
         return 32
     return 32 - x.bit_length()
@@ -1960,6 +1976,7 @@ def clz64(x):
 
 def ctz32(x):
     """Count trailing zeros in 32-bit integer."""
+    x &= 0xFFFFFFFF
     if x == 0:
         return 32
     return (x & -x).bit_length() - 1

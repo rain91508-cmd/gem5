@@ -68,6 +68,7 @@ from .interfaces.fetch_decode_ifc import (
 )
 from .interfaces.types import (
     REG_CLASS_FFLAGS,
+    REG_CLASS_INT,
     RegId,
 )
 from .params import O3Params as P
@@ -266,6 +267,11 @@ def _extract_mem_size(machInst):
       2 (C.LW / C.LWSP) -> 4, 3 (C.LD / C.LDSP) -> 8,
       4 (C.FLW / C.FLWSP) -> 4, 5 (C.FSD / C.FSDSP) -> 8,
       6 (C.SW / C.SWSP) -> 4, 7 (C.SD / C.SDSP) -> 8.
+    Quadrant 0 with COPCODE 4 is the Zcb load/store space instead:
+    bits[12:10] select C.LBU (0) -> 1, C.LHU/C.LH (1) -> 2,
+    C.SB (2) -> 1, C.SH (3) -> 2 (pyisa decoder.isa: c_lbu carries
+    mem_flags Byte, c_lhu/c_lh carry mem_flags HalfWord, and
+    c_sb/c_sh write Mem_ub/Mem_uh respectively).
     cop=1 is C.FLD/C.FLDSP (float load, 8B, quadrants 0/2); cop=5 is
     C.FSD/C.FSDSP (float store, 8B) — NOT C.FLD/C.FLDSP.  This matches
     standard RVC and the generated pyisa mem_size semantics
@@ -278,6 +284,27 @@ def _extract_mem_size(machInst):
         quad = machInst & 0x3
         if quad in (0, 2):  # loads/stores only exist in quadrants 0 and 2
             cop = (machInst >> 13) & 0x7
+            if cop == 4 and quad == 0:
+                # Zcb (quadrant 0, funct3=100): the sub-opcode in
+                # bits[12:10] (CFUNCT6LOW3 in pyisa decoder.isa)
+                # selects the access size -- this encoding space is
+                # NOT C.FLW (that is quadrant 2, cop=4):
+                #   0 -> C.LBU (mem_flags Byte)      -> 1
+                #   1 -> C.LHU / C.LH (HalfWord; bit 6 selects
+                #        unsigned/signed)           -> 2
+                #   2 -> C.SB (Mem_ub)               -> 1
+                #   3 -> C.SH (Mem_uh)               -> 2
+                #   4-7 -> not load/store ops        -> 0
+                sub = (machInst >> 10) & 0x7
+                if sub == 0:
+                    return 1
+                if sub == 1:
+                    return 2
+                if sub == 2:
+                    return 1
+                if sub == 3:
+                    return 2
+                return 0
             if cop in (2, 4, 6):  # C.LW/C.FLW/C.SW (+SP forms) -> word
                 return 4
             if cop in (1, 3, 5, 7):  # C.FLD/C.LD/C.FSD/C.SD (+SP) -> dword
@@ -347,7 +374,8 @@ def _extract_is_signed(machInst):
       funct3 4,5,6   = unsigned (lbu, lhu, lwu)
     Compressed (RVC) integer loads (C.LW/C.LD/C.LWSP/C.LDSP) are all
     sign-extending; there are no unsigned compressed loads in the C
-    extension.
+    extension.  Zcb adds the byte/halfword loads in quadrant 0,
+    COPCODE 4: C.LBU and C.LHU are unsigned, C.LH is sign-extending.
     Returns False for non-load instructions.
     """
     if (machInst & 0x3) != 0x3:
@@ -355,6 +383,12 @@ def _extract_is_signed(machInst):
         quad = machInst & 0x3
         if quad in (0, 2):
             cop = (machInst >> 13) & 0x7
+            if cop == 4 and quad == 0:
+                # Zcb loads: C.LBU (sub=0) and C.LHU (sub=1, bit 6 = 0)
+                # are unsigned; C.LH (sub=1, bit 6 = 1, CFUNCT1BIT6 in
+                # pyisa decoder.isa) is the sign-extending halfword load.
+                sub = (machInst >> 10) & 0x7
+                return sub == 1 and ((machInst >> 6) & 0x1) == 1
             return cop in (2, 3)  # C.LW / C.LD (+ SP forms), sign-extending
         return False
     opcode = machInst & 0x7F
@@ -549,7 +583,13 @@ class DecodeCL(Component):
         cfg_rename_width=P.MaxWidth,  # Spec Section 7: rename pipeline width
         cfg_total_preload_slots=None,
         cfg_total_dr_slots=None,
+        # RV64E WS-1 (ruling (a)): integer architectural register count,
+        # derived by O3CoreCL from the single top-level source
+        # (params.NumArchIntRegs).  32 = RV64I/G (check inert: no 5-bit
+        # field can name a register >= 32); 16 = RV64E legality.
+        cfg_num_arch_int_regs=P.NumArchIntRegs,
     ):
+        s._cfg_num_arch_int_regs = cfg_num_arch_int_regs
         s._cfg_decode_width = cfg_decode_width
         s._cfg_max_threads = cfg_max_threads
         s._cfg_preload_buf_size = cfg_preload_buf_size
@@ -1490,6 +1530,73 @@ class DecodeCL(Component):
                 inst.fd_inst_branch_type = BranchType.IndirectUncond
             else:
                 inst.fd_inst_branch_type = BranchType.NoBranch
+
+            # -------------------------------------------------------------
+            # RV64E WS-1 (ruling (a), 2026-11-27): E legality at decode.
+            # AFTER pyisa per-field decode, any decoded INT-class source
+            # or destination arch index >= the configured count makes
+            # this record an illegal instruction.  pyisa itself stays
+            # base-agnostic; the check is on the decoded numbers on the
+            # record (fd_inst_flat_src_reg / fd_inst_flat_dest_reg, which
+            # already carry compressed instructions' expanded register
+            # numbers), so R/I/S/B/U/J and compressed forms are all
+            # covered by the same test.  No live-misa read is involved:
+            # the count is static construction config.
+            #
+            # Fault marking mirrors the model's illegal-instruction
+            # semantics exactly: fd_inst_fault is the mcause code
+            # (2 = illegal instruction, RiscvISA.FAULT_TYPE_ILLEGAL_
+            # INSTRUCTION -- the code FUPool stamps when compute()
+            # raises IllegalInstFault for an unknown/reserved encoding),
+            # and fd_inst_fault_addr carries the F1 illegal-class tval,
+            # the zero-extended instruction encoding (16-bit pattern
+            # for RVC).  ROB insert turns this pair into
+            # FaultInfo(valid, code=2, addr=encoding) and Commit traps
+            # precisely at this instruction's head slot.
+            #
+            # The operand counts are zeroed and the memory-class flags
+            # cleared so the faulting record has the same shape as a
+            # fetch-fault record (which carries no operands): rename
+            # must never see an arch index >= its per-class count -- its
+            # invalid-lookup guard would stall the batch in Rename
+            # (all_valid=False -> Blocked, retried forever) and the
+            # record would never reach the ROB/commit trap.  The flat
+            # reg lists themselves are left intact for observability.
+            # At the default count of 32 this can never fire (indices
+            # are 5-bit, max 31), so default behaviour is unchanged.
+            # -------------------------------------------------------------
+            _e_illegal = False
+            for _i in range(inst.fd_inst_num_srcs):
+                _r = inst.fd_inst_flat_src_reg[_i]
+                if (
+                    _r.reg_class == REG_CLASS_INT
+                    and _r.index >= s._cfg_num_arch_int_regs
+                ):
+                    _e_illegal = True
+                    break
+            if not _e_illegal:
+                for _i in range(inst.fd_inst_num_dests):
+                    _r = inst.fd_inst_flat_dest_reg[_i]
+                    if (
+                        _r.reg_class == REG_CLASS_INT
+                        and _r.index >= s._cfg_num_arch_int_regs
+                    ):
+                        _e_illegal = True
+                        break
+            if _e_illegal:
+                inst.fd_inst_fault = 2  # mcause: illegal instruction
+                inst.fd_inst_fault_addr = (
+                    machInst & 0xFFFF
+                    if inst.fd_inst_size == 2
+                    else machInst
+                )
+                inst.fd_inst_num_srcs = 0
+                inst.fd_inst_num_dests = 0
+                inst.fd_inst_is_load = False
+                inst.fd_inst_is_store = False
+                inst.fd_inst_is_atomic = False
+                inst.fd_inst_is_store_conditional = False
+                inst.fd_inst_force_virt = False
 
             return flags
 

@@ -453,6 +453,8 @@ These categories fall back to `inst.execute(xc)` because they have impure `compu
 - `BranchOperands(src_val_0, src_val_1, pc_val, npc_val, imm)`
 - `FpuRROperands(src_val_0, src_val_1)`, etc.
 
+**Rounding-mode field (2026-11-27):** the five FPU operands dataclasses — `FpuRROperands`, `FpuRIOperands`, `FpuFMAOperands`, `FpuFloatToIntOperands`, `FpuIntToFloatOperands` — each carry a `frm` field that the shorthand above predates. The field transports the dynamic rounding-mode value to the FU: it is read from the renamed fcsr under the D9 fcsr-family flow and packaged upstream with the operands. A compute body takes the effective rounding mode from the instruction's static rm field when that field encodes a mode, and from this `frm` field when it encodes dynamic rounding. `FpuCompareOperands` carries no such field — compares do not round.
+
 **Result Dataclasses** (Phase B → Phase C):
 - `IntAluRRResult(result_0)`
 - `LsuEaResult(eff_addr)` — Phase B output for loads

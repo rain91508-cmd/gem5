@@ -1,0 +1,13 @@
+# ACT4 framework configuration for the pyo3 O3CoreCL out-of-order model.
+# The DUT config lives OUT of the riscv-arch-test submodule (gem5 tree side)
+# so the submodule stays pristine upstream; CONFIG_FILES points here.
+name: pyo3-o3cl-rv64e
+compiler_exe: riscv64-unknown-elf-gcc
+objdump_exe: riscv64-unknown-elf-objdump
+ref_model_exe: sail_riscv_sim
+udb_config: pyo3-o3cl-rv64e.yaml
+linker_script: link.ld
+dut_include_dir: .
+# The bare-metal TB boots in M-mode and implements no S/U/H state; the
+# privileged test suites are out of scope for the pyo3 gate.
+include_priv_tests: False

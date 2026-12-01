@@ -207,16 +207,9 @@ class RenameMapCL(Component):
         s._cfg_num_phys_regs_per_class = list(cfg_num_phys_regs_per_class)
 
         if cfg_num_arch_regs_per_class is None:
-            cfg_num_arch_regs_per_class = [
-                32,
-                32,
-                32,
-                32,
-                32,
-                2,
-                0,
-                P.NumArchFFlagsRegs,
-            ]
+            # RV64E WS-1: derive from the single top-level source
+            # (params.arch_regs_per_class -> NumArchIntRegs), not literals.
+            cfg_num_arch_regs_per_class = P.arch_regs_per_class()
         s._cfg_num_arch_regs_per_class = list(cfg_num_arch_regs_per_class)
 
         s._cfg_max_threads = cfg_max_threads

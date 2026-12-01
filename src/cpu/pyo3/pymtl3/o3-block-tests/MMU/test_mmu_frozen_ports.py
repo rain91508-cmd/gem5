@@ -47,7 +47,7 @@ EXPECTED = [
         "1.1",
         "translate_req",
         "CalleeIfcCL",
-        "(tag, vaddr, tid, cmd, epoch, tlb_hint, force_virt)",
+        "(tag, vaddr, tid, cmd, tlb_hint, force_virt)",
         [
             "DTLBPorts = 7",
             "(size, cur_priv, mprv, mpp, sum, mxr, v, satp, vsatp, hgatp, hade_m, hade_h)",
@@ -57,9 +57,9 @@ EXPECTED = [
         "1.2",
         "translate_result",
         "CallerIfcCL",
-        "(tag, paddr, fault, l1_hit, l1_data, memory_type, epoch, tlb_hint)",
+        "(tag, paddr, fault, l1_hit, l1_data, memory_type, tlb_hint)",
         [
-            "Eight fields",
+            "Seven fields",
             "one response per outstanding translate_req",
             "FaultInfo",
         ],
@@ -249,8 +249,8 @@ class TestSpecText:
         mutated = _mutate_subsection(
             _read_spec(),
             "1.2",
-            "(tag, paddr, fault, l1_hit, l1_data, memory_type, epoch, tlb_hint)",
-            "(tag, paddr, fault, l1_hit, l1_data, memory_type, epoch)",
+            "(tag, paddr, fault, l1_hit, l1_data, memory_type, tlb_hint)",
+            "(tag, paddr, fault, l1_hit, l1_data, memory_type)",
         )
         violations = check_spec_text(mutated)
         assert violations, "BLIND: dropping a translate_result field passed"

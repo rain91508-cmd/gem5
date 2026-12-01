@@ -1,0 +1,152 @@
+UDB-E view adapter for the riscv-arch-test ACT4 framework
+==========================================================
+
+Temporary bridge for riscv-unified-db#2643: the UDB version pinned by the
+riscv-arch-test submodule (0.1.18, the latest published) has no E base
+extension in its catalog, so the framework cannot validate or generate
+for the RV64E DUT config (arch-test-config/pyo3-o3cl-rv64e/) at all.
+
+This patch adapts framework/src/act/parse_udb_config.py inside the
+riscv-arch-test submodule checkout (paths below are relative to the
+submodule root):
+
+  * When a DUT config lists the E base extension (flow-style entry
+    `- { name: E, version: "..." }`), a temporary view of the config
+    with that entry rewritten to `- { name: I, version: "= 2.1" }` is
+    written under $TMPDIR/act-udb-eview/<sha256(abs config path)[:16]>/
+    and substituted at all three UDB touchpoints (validate_udb_config,
+    generate_extension_list, _generate_one_dut_header).
+  * Generated artifacts are translated back, for E configs only:
+    extensions.txt lines exactly "I" become "E"; generated headers get
+    `#define I_SUPPORTED` -> `#define E_SUPPORTED`,
+    `#define I2P1_SUPPORTED` -> `#define E2P0_SUPPORTED`, plus the
+    SystemVerilog backtick forms.
+  * Configs without an E entry take the upstream code path unchanged,
+    so rv64i builds are unaffected.
+
+The patch is applied idempotently by build_riscv_arch_tests.sh before
+every build (apply if it applies cleanly, proceed if already applied,
+fail loudly otherwise); post-generation assertions in
+check_udb_e_adapter.sh fail the build if the back-translations did not
+take, so upstream drift in the string anchors cannot silently produce
+an I-flavored rv64e build.
+
+RETIREMENT: when an E-carrying UDB ships via an upstream ACT bump of
+the submodule, delete this patch file, the apply step and the assertion
+call in build_riscv_arch_tests.sh, and check_udb_e_adapter.sh. The DUT
+config needs no change at retirement.
+
+diff --git a/framework/src/act/parse_udb_config.py b/framework/src/act/parse_udb_config.py
+index 0ce952449..7e62c53e7 100644
+--- a/framework/src/act/parse_udb_config.py
++++ b/framework/src/act/parse_udb_config.py
+@@ -9,8 +9,11 @@
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import importlib.resources
+ import os
++import re
++import tempfile
+ import shutil
+ import subprocess
+ import sys
+@@ -29,6 +32,43 @@ if TYPE_CHECKING:
+     from act.config import Config
+ 
+ 
++# --- UDB-E view adapter (gem5-local, not upstream) ---------------------------
++# Temporary bridge for riscv-unified-db#2643: the pinned UDB (0.1.18) has
++# no E extension in its catalog, so E configs are presented to UDB as I
++# and the generated artifacts are translated back. Applied to this
++# submodule checkout by src/cpu/pyo3/build_riscv_arch_tests.sh from
++# src/cpu/pyo3/udb-e-view-adapter.patch; retire both when an E-carrying
++# UDB ships via an upstream ACT bump.
++_E_ENTRY_RE = re.compile(r"-\s*\{\s*name:\s*E\s*,\s*version:\s*\"[^\"]*\"\s*\}")
++_E_ENTRY_VIEW = "- { name: I, version: \"= 2.1\" }"
++
++
++def _config_has_e(udb_config_file: Path) -> bool:
++    """Whether the DUT config lists the E base extension."""
++    return bool(_E_ENTRY_RE.search(udb_config_file.read_text()))
++
++
++def _udb_view_config(udb_config_file: Path) -> Path:
++    """Return a config path the pinned UDB can read.
++
++    UDB 0.1.18 does not know the E extension. If the DUT config lists E,
++    write a temporary view with E rewritten to I and return its path;
++    otherwise return the config unchanged.
++    """
++    text = udb_config_file.read_text()
++    if not _E_ENTRY_RE.search(text):
++        return udb_config_file
++    # Key the view directory by a hash of the config's absolute path so
++    # concurrent builds of different configs that share a file name do
++    # not collide on one view file.
++    key = hashlib.sha256(str(udb_config_file.resolve()).encode()).hexdigest()[:16]
++    tmpdir = Path(tempfile.gettempdir()) / "act-udb-eview" / key
++    tmpdir.mkdir(parents=True, exist_ok=True)
++    tmp = tmpdir / udb_config_file.name
++    tmp.write_text(_E_ENTRY_RE.sub(_E_ENTRY_VIEW, text))
++    return tmp
++
++
+ def _find_gemfile() -> Path:
+     """Locate the Gemfile bundled with the act package."""
+     gemfile_path = Path(str(importlib.resources.files("act"))) / "data" / "Gemfile"
+@@ -103,7 +143,7 @@ def validate_udb_config(udb_config_file: Path, marker: Path) -> None:
+     corrupt that widget and scramble the output.
+     """
+     try:
+-        _bundle_exec(["udb", "validate", "cfg", str(udb_config_file)], check=True, capture_output=True)
++        _bundle_exec(["udb", "validate", "cfg", str(_udb_view_config(udb_config_file))], check=True, capture_output=True)
+     except subprocess.CalledProcessError as e:
+         # udb writes its info log to stderr *before* the validation result
+         # on stdout; keep that order so the message reads as it does when
+@@ -208,11 +248,18 @@ def generate_extension_list(udb_config_file: Path, output_dir: Path) -> None:
+         "list",
+         "extensions",
+         "--config",
+-        str(udb_config_file),
++        str(_udb_view_config(udb_config_file)),
+         "--output",
+         str(extension_list_file),
+     ]
+     _bundle_exec(generate_cmd, check=True, capture_output=True)
++    if _config_has_e(udb_config_file):
++        # The view listed I for the E base; translate it back so test
++        # selection matches the rv64e tree, not the rv64i tree.
++        lines = extension_list_file.read_text().splitlines()
++        extension_list_file.write_text(
++            "\n".join("E" if line == "I" else line for line in lines) + "\n"
++        )
+ 
+ 
+ def get_implemented_extensions(extension_list_file: Path) -> frozenset[str]:
+@@ -228,7 +275,7 @@ def _generate_one_dut_header(udb_config_file: Path, output_file: Path, subcomman
+     transient progress widget owns the terminal, so writing to
+     stdout/stderr here would scramble the output.
+     """
+-    cmd = ["udb-gen", subcommand, "-c", str(udb_config_file), "-o", str(output_file)]
++    cmd = ["udb-gen", subcommand, "-c", str(_udb_view_config(udb_config_file)), "-o", str(output_file)]
+     try:
+         _bundle_exec(cmd, check=True, capture_output=True)
+     except subprocess.CalledProcessError as e:
+@@ -238,5 +285,15 @@ def _generate_one_dut_header(udb_config_file: Path, output_file: Path, subcomman
+         message = f"Failed to generate {output_file.name} for {udb_config_file.stem}"
+         raise RuntimeError(f"{message}\n{details}" if details else message) from e
+ 
++    if _config_has_e(udb_config_file):
++        # The view generated I defines; the env headers key the reduced
++        # register file off E_SUPPORTED (see module adapter note).
++        text = output_file.read_text()
++        text = text.replace("#define I_SUPPORTED", "#define E_SUPPORTED")
++        text = text.replace("#define I2P1_SUPPORTED", "#define E2P0_SUPPORTED")
++        text = text.replace("`define I_SUPPORTED", "`define E_SUPPORTED")
++        text = text.replace("`define I2P1_SUPPORTED", "`define E2P0_SUPPORTED")
++        output_file.write_text(text)
++
+ 
+ # TODO: Generate Sail config file from UDB

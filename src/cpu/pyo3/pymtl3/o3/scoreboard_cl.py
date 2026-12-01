@@ -1046,51 +1046,52 @@ class ScoreboardCL(Component):
                         s.state_producer_id[idx] = s.pending_set_producer[
                             j
                         ].producer_global_id
-                for e in range(s.cfg_num_phys_regs):
+                # WS-C (2026-11-27): exact-equivalent fast form of the
+                # per-register tier scan below it in git history. A register
+                # can only change state when a valid pending entry names it,
+                # so collect the named indices per tier (one pass over the
+                # pending arrays) and apply the SAME priority
+                # (squash > unset > wb) to exactly those registers. Registers
+                # named by no pending entry receive no assignment in either
+                # form; always-ready registers are skipped in both forms.
+                _sq_idx = set()
+                for j in range(s.cfg_pending_sq_set_size):
+                    if s.pending_sq_set[j].valid:
+                        _idx = s.pending_sq_set[j].phys_reg.flat_index
+                        if 0 <= _idx < s.cfg_num_phys_regs:
+                            _sq_idx.add(_idx)
+                _unset_idx = set()
+                for j in range(s.cfg_pending_unset_size):
+                    if s.pending_unset[j].valid:
+                        _idx = s.pending_unset[j].phys_reg.flat_index
+                        if 0 <= _idx < s.cfg_num_phys_regs:
+                            _unset_idx.add(_idx)
+                _wb_idx = set()
+                for j in range(s.cfg_pending_wb_set_size):
+                    if s.pending_wb_set[j].valid:
+                        _idx = s.pending_wb_set[j].phys_reg.flat_index
+                        if 0 <= _idx < s.cfg_num_phys_regs:
+                            _wb_idx.add(_idx)
+                for e in _sq_idx | _unset_idx | _wb_idx:
                     # Spec §2.3: serializing registers never updated
                     if s.cfg_is_always_ready[e]:
                         continue
                     # Tier 1: squash-set (state=1, clear producer_id)
-                    sq_hit = 0
-                    for j in range(s.cfg_pending_sq_set_size):
-                        if (
-                            s.pending_sq_set[j].valid
-                            and s.pending_sq_set[j].phys_reg.flat_index == e
-                        ):
-                            sq_hit = 1
-                            break
-                    if sq_hit:
+                    if e in _sq_idx:
                         s.state_reg_scoreboard[e] = 1
                         # ADR 0033 §2, §8: squash restore clears producer_id.
                         s.state_producer_id[e] = 0
                         continue
                     # Tier 2: unset (state=0, preserve producer_id per ADR 0033 §2)
-                    unset_hit = 0
-                    for j in range(s.cfg_pending_unset_size):
-                        if (
-                            s.pending_unset[j].valid
-                            and s.pending_unset[j].phys_reg.flat_index == e
-                        ):
-                            unset_hit = 1
-                            break
-                    if unset_hit:
+                    if e in _unset_idx:
                         s.state_reg_scoreboard[e] = 0
                         # ADR 0033 §2: unset does NOT clear producer_id.
                         continue
                     # Tier 3: wb-set (state=1, clear producer_id)
-                    wb_hit = 0
-                    for j in range(s.cfg_pending_wb_set_size):
-                        if (
-                            s.pending_wb_set[j].valid
-                            and s.pending_wb_set[j].phys_reg.flat_index == e
-                        ):
-                            wb_hit = 1
-                            break
-                    if wb_hit:
-                        s.state_reg_scoreboard[e] = 1
-                        # ADR 0033 §2: WriteBack clears producer_id.
-                        s.state_producer_id[e] = 0
-                        # else: retain current value (no assignment)
+                    s.state_reg_scoreboard[e] = 1
+                    # ADR 0033 §2: WriteBack clears producer_id.
+                    s.state_producer_id[e] = 0
+                    # else: retain current value (no assignment)
                 # Clear all consumed pending_* slots (Layer 5 clears)
                 for j in range(s.cfg_pending_unset_size):
                     s.pending_unset[j].valid = False

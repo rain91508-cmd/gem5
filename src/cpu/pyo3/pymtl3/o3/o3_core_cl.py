@@ -74,6 +74,18 @@ class O3CoreCL(Component):
         cfg_decode_rename_buf_size=16,
         cfg_num_phys_regs_per_class=None,
         cfg_num_arch_regs_per_class=None,
+        # RV64E WS-1 (ruling (a)): the integer architectural register
+        # count from the SINGLE top-level source.  None -> P.NumArchIntRegs
+        # (32 default; 16 selects RV64E).  Ignored when an explicit
+        # cfg_num_arch_regs_per_class is given -- in that case the count
+        # is taken from that list's INT entry so rename and decode can
+        # never disagree.
+        cfg_num_arch_int_regs=None,
+        # LR/SC reservation-set granularity exponent (ruling
+        # 2026-11-28).  None -> P.LRSCReservationSetSizeExp (6 = 64B,
+        # the historical behavior); resolved ONCE here and forwarded
+        # to IEWCL -> LSQParentCL -> SQStoreCL.
+        cfg_lrsc_reservation_set_size_exp=None,
         cfg_initial_pc=0,
         cfg_l2_enable=False,
         cfg_predict_latency=2,
@@ -83,6 +95,34 @@ class O3CoreCL(Component):
         cfg_l1_shift_depth_override=-1,
         cfg_l2_shift_depth_override=-1,
     ):
+        # ------------------------------------------------------------------
+        # RV64E WS-1: resolve the effective arch-reg configuration ONCE.
+        # The per-class list handed to rename and the int count handed
+        # to decode both derive here from the same resolved value.
+        # ------------------------------------------------------------------
+        if cfg_num_arch_regs_per_class is not None:
+            _arch_regs_per_class = list(cfg_num_arch_regs_per_class)
+            _num_arch_int_regs = _arch_regs_per_class[0]
+        else:
+            _num_arch_int_regs = (
+                P.NumArchIntRegs
+                if cfg_num_arch_int_regs is None
+                else cfg_num_arch_int_regs
+            )
+            _arch_regs_per_class = P.arch_regs_per_class(_num_arch_int_regs)
+        s._cfg_num_arch_int_regs = _num_arch_int_regs
+        _lrsc_reservation_set_size_exp = (
+            P.LRSCReservationSetSizeExp
+            if cfg_lrsc_reservation_set_size_exp is None
+            else cfg_lrsc_reservation_set_size_exp
+        )
+        # Enforces the ruling's bound (granule <= 64B) at resolution.
+        P.lrsc_reservation_granule(_lrsc_reservation_set_size_exp)
+        s._cfg_lrsc_reservation_set_size_exp = (
+            _lrsc_reservation_set_size_exp
+        )
+        s._cfg_num_arch_regs_per_class = list(_arch_regs_per_class)
+
         # ------------------------------------------------------------------
         # Sub-components (ADR 0001)
         # ------------------------------------------------------------------
@@ -103,6 +143,7 @@ class O3CoreCL(Component):
             cfg_l2_enable=cfg_l2_enable,
             cfg_predict_latency=cfg_predict_latency,
             cfg_cpred_l2_type=cfg_cpred_l2_type,
+            cfg_num_arch_int_regs=_num_arch_int_regs,
         )
 
         _control_kwargs = {
@@ -116,18 +157,22 @@ class O3CoreCL(Component):
             _control_kwargs["cfg_num_phys_regs_per_class"] = (
                 cfg_num_phys_regs_per_class
             )
-        if cfg_num_arch_regs_per_class is not None:
-            _control_kwargs["cfg_num_arch_regs_per_class"] = (
-                cfg_num_arch_regs_per_class
-            )
+        # RV64E WS-1: the production path ALWAYS hands rename the
+        # resolved per-class list (derived above), instead of relying
+        # on RenameCL/RenameMapCL literal defaults.
+        _control_kwargs["cfg_num_arch_regs_per_class"] = _arch_regs_per_class
         s.control = O3ControlCL(**_control_kwargs)
 
         # cl_check: allow=R30
         s.iew = IEWCL(
             cfg_max_threads=cfg_max_threads,
+            cfg_num_arch_int_regs=_num_arch_int_regs,
             cfg_dispatch_width=cfg_dispatch_width,
             cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
             cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
+            cfg_lrsc_reservation_set_size_exp=(
+                _lrsc_reservation_set_size_exp
+            ),
         )
 
         # ADR 0010: ScoreboardCL lives inside IEWCL (peer of PhysRegFile).
@@ -216,6 +261,12 @@ class O3CoreCL(Component):
         # view read pulls the committed phys fflags index from the ARCH map.
         s.iew.csr_file.fflags_arch_read //= (
             s.control.rename.rename_map.fflags_arch_read
+        )
+        # CL-5 (2026-11-28): CSRFile's mapped retired-count read for
+        # minstret/instret -> Commit's cumulative retirement counter
+        # (ADR-0050 mapped-read precedent, same shape as fflags above).
+        s.iew.csr_file.instret_count_read //= (
+            s.control.commit.instret_count_read
         )
         # ADR 0040 FINAL DESIGN (2026-08-21): Commit applies the ROB-head
         # trap/return update dict via CSRFile.trap_write — routed through

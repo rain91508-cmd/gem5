@@ -130,19 +130,34 @@ def make_iew_squash_req(
     include_squash_inst=False,
     next_pc=0,
     branch_taken=False,
+    rob_idx=0,
 ):
-    """Create an IEWToCommitReq with a squash request."""
-    from o3.interfaces.iew_commit_ifc import IEWToCommitReq
+    """Create an IEWToCommitReq with a squash request (ADR-0057 slots).
+
+    The pre-ADR flat ic_squash fields are deleted; the request rides the
+    per-source branch slot, whose identity carries the old
+    include=False semantics (keep the branch, squash younger), so
+    ``include_squash_inst`` is accepted for call-site compatibility but
+    no longer selects a different carrier.  ``rob_idx`` names the ROB
+    slot of the squashing instruction and must match the entry the test
+    inserted.  Every squash report names an SRE; 0 is a legal epoch
+    (the ROB's SREs are IDLE at these tests' start, so the cancel test
+    accepts); the -1 sentinel hard-errors at Commit's guard.
+    """
+    from o3.interfaces.iew_commit_ifc import (
+        IEWCommitBranchSquash,
+        IEWToCommitReq,
+    )
 
     req = IEWToCommitReq()
-    req.ic_squash[tid] = True
-    req.ic_squash_seqnum[tid] = squash_seqnum
-    req.ic_include_squash_inst[tid] = include_squash_inst
-    req.ic_next_pc[tid] = next_pc
-    req.ic_branch_taken[tid] = branch_taken
-    # Design A'/B: every squash report names an SRE; 0 is a legal epoch (the
-    # ROB's SREs are IDLE at these tests' start, so the cancel test accepts).
-    req.ic_squash_sre_id[tid] = 0
+    req.ic_squash_branch[tid] = IEWCommitBranchSquash(
+        seqnum=squash_seqnum,
+        tid=tid,
+        next_pc=next_pc,
+        branch_taken=branch_taken,
+        rob_idx=rob_idx,
+        sre_id=0,
+    )
     return req
 
 
@@ -441,7 +456,7 @@ class TestSquashFlow:
         assert dut.rob.get_count(0) == 3
         # Squash signal reaches commit
         req = make_iew_squash_req(
-            tid=0, squash_seqnum=2, include_squash_inst=True
+            tid=0, squash_seqnum=2, include_squash_inst=True, rob_idx=1
         )
         dut.iew_from(req)
         wrapper.sim_tick()

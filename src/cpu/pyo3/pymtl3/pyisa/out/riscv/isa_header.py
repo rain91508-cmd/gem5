@@ -97,43 +97,54 @@ from pyisa.riscv.runtime import (  # Bit manipulation functions (Zbb); Multiply/
     ctz64,
     div,
     divu,
+    effective_rm,
     elem_mask,
     f16,
     f16_add,
     f16_div,
     f16_max,
+    f16_maxm,
     f16_min,
+    f16_minm,
     f16_mul,
     f16_mulAdd,
     f16_mulSub,
     f16_nmAdd,
     f16_nmSub,
+    f16_roundToInt,
     f16_sqrt,
     f16_sub,
     f32,
     f32_add,
     f32_div,
     f32_max,
+    f32_maxm,
     f32_min,
+    f32_minm,
     f32_mul,
     f32_mulAdd,
     f32_mulSub,
     f32_nmAdd,
     f32_nmSub,
+    f32_roundToInt,
     f32_sqrt,
     f32_sub,
     f64,
     f64_add,
     f64_div,
     f64_max,
+    f64_maxm,
     f64_min,
+    f64_minm,
     f64_mul,
     f64_mulAdd,
     f64_mulSub,
     f64_nmAdd,
     f64_nmSub,
+    f64_roundToInt,
     f64_sqrt,
     f64_sub,
+    f_to_int_rm,
     f_to_int_rtz,
     float16_to_bits,
     float32_to_bits,
@@ -1029,7 +1040,7 @@ class C_sb(Instruction):
     # Instruction category
     category = "LSU_INT_STORE"
     # Memory access size (bytes)
-    mem_size = 8
+    mem_size = 1
 
     def __init__(self, machInst):
         super().__init__("c_sb", machInst)
@@ -1086,7 +1097,7 @@ class C_sh(Instruction):
     # Instruction category
     category = "LSU_INT_STORE"
     # Memory access size (bytes)
-    mem_size = 8
+    mem_size = 2
 
     def __init__(self, machInst):
         super().__init__("c_sh", machInst)
@@ -4067,8 +4078,8 @@ class C_fsdsp(Instruction):
         EA = 0
 
         offset = (
-            bits(CIMM5(self.machInst), 4, 2) << 3
-            | bits(CIMM2(self.machInst), 1, 0) << 6
+            bits(CIMM6(self.machInst), 5, 3) << 3
+            | bits(CIMM6(self.machInst), 2, 0) << 6
         )
 
         sp = unsigned_dword(xc.get_int_reg(StackPointerReg(self.machInst)))
@@ -4090,8 +4101,8 @@ class C_fsdsp(Instruction):
         EA = 0
 
         offset = (
-            bits(CIMM5(self.machInst), 4, 2) << 3
-            | bits(CIMM2(self.machInst), 1, 0) << 6
+            bits(CIMM6(self.machInst), 5, 3) << 3
+            | bits(CIMM6(self.machInst), 2, 0) << 6
         )
 
         EA = rvSext(sp + offset)
@@ -12575,7 +12586,7 @@ class Slli_uw(Instruction):
 
         # Execute
 
-        Rd = ((Rs1)) << imm
+        Rd = (Rs1) << imm
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12589,7 +12600,7 @@ class Slli_uw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = ((Rs1)) << imm
+        Rd = (Rs1) << imm
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd)
@@ -19786,8 +19797,8 @@ class Div(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = unsigned_dword(xc.get_int_reg(RS1(self.machInst)))
-        Rs2 = unsigned_dword(xc.get_int_reg(RS2(self.machInst)))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -19803,8 +19814,8 @@ class Div(Instruction):
 
     def compute(self, operands):
         # Read from operand dataclass
-        Rs1 = operands.src_val_0
-        Rs2 = operands.src_val_1
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
 
         # Execute (using phased_code with xc refs replaced)
 
@@ -20520,8 +20531,8 @@ class Rem(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = unsigned_dword(xc.get_int_reg(RS1(self.machInst)))
-        Rs2 = unsigned_dword(xc.get_int_reg(RS2(self.machInst)))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs2 = signed_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
@@ -20537,8 +20548,8 @@ class Rem(Instruction):
 
     def compute(self, operands):
         # Read from operand dataclass
-        Rs1 = operands.src_val_0
-        Rs2 = operands.src_val_1
+        Rs1 = signed_dword(operands.src_val_0)
+        Rs2 = signed_dword(operands.src_val_1)
 
         # Execute (using phased_code with xc refs replaced)
 
@@ -21883,7 +21894,12 @@ class Fmadd_s(Instruction):
         # IEEE-754 single-fused-rounding FMA (R2-A): exact-Fraction
         # fused value rounded once, flags NV/OF/UF/NX carried into
         # fflags (see fp.py f32_mulAdd / _fma_bits).
-        _r = f32_mulAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        _r = f32_mulAdd(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            f32(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -21907,7 +21923,12 @@ class Fmadd_s(Instruction):
         # IEEE-754 single-fused-rounding FMA (R2-A): exact-Fraction
         # fused value rounded once, flags NV/OF/UF/NX carried into
         # fflags (see fp.py f32_mulAdd / _fma_bits).
-        _r = f32_mulAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        _r = f32_mulAdd(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            f32(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -21953,7 +21974,12 @@ class Fmadd_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_mulAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        _r = f64_mulAdd(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            f64(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -21974,7 +22000,12 @@ class Fmadd_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_mulAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        _r = f64_mulAdd(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            f64(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22020,7 +22051,12 @@ class Fmadd_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_mulAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        _r = f16_mulAdd(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            f16(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22041,7 +22077,12 @@ class Fmadd_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_mulAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        _r = f16_mulAdd(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            f16(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22087,7 +22128,12 @@ class Fmsub_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f32_mulSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        _r = f32_mulSub(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            f32(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22108,7 +22154,12 @@ class Fmsub_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f32_mulSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        _r = f32_mulSub(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            f32(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22154,7 +22205,12 @@ class Fmsub_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_mulSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        _r = f64_mulSub(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            f64(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22175,7 +22231,12 @@ class Fmsub_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_mulSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        _r = f64_mulSub(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            f64(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22221,7 +22282,12 @@ class Fmsub_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_mulSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        _r = f16_mulSub(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            f16(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22242,7 +22308,12 @@ class Fmsub_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_mulSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        _r = f16_mulSub(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            f16(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22289,7 +22360,12 @@ class Fnmsub_s(Instruction):
         flags = 0
 
         # FNMSUB = -(a*b) + c (single fused rounding).
-        _r = f32_nmSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        _r = f32_nmSub(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            f32(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22311,7 +22387,12 @@ class Fnmsub_s(Instruction):
         flags = 0
 
         # FNMSUB = -(a*b) + c (single fused rounding).
-        _r = f32_nmSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        _r = f32_nmSub(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            f32(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22357,7 +22438,12 @@ class Fnmsub_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_nmSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        _r = f64_nmSub(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            f64(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22378,7 +22464,12 @@ class Fnmsub_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_nmSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        _r = f64_nmSub(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            f64(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22424,7 +22515,12 @@ class Fnmsub_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_nmSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        _r = f16_nmSub(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            f16(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22445,7 +22541,12 @@ class Fnmsub_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_nmSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        _r = f16_nmSub(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            f16(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22492,7 +22593,12 @@ class Fnmadd_s(Instruction):
         flags = 0
 
         # FNMADD = -(a*b) - c (single fused rounding).
-        _r = f32_nmAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        _r = f32_nmAdd(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            f32(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22514,7 +22620,12 @@ class Fnmadd_s(Instruction):
         flags = 0
 
         # FNMADD = -(a*b) - c (single fused rounding).
-        _r = f32_nmAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        _r = f32_nmAdd(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            f32(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22560,7 +22671,12 @@ class Fnmadd_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_nmAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        _r = f64_nmAdd(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            f64(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22581,7 +22697,12 @@ class Fnmadd_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_nmAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        _r = f64_nmAdd(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            f64(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22627,7 +22748,12 @@ class Fnmadd_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_nmAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        _r = f16_nmAdd(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            f16(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22648,7 +22774,12 @@ class Fnmadd_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_nmAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        _r = f16_nmAdd(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            f16(Fs3_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22695,7 +22826,11 @@ class Fadd_s(Instruction):
         # IEEE-754 bit-level add (R2-A): result via the double
         # struct round-trip (exact for f32+f32), flags
         # NV/OF/UF/NX carried into fflags (see fp.py f32_add).
-        _r = f32_add(f32(Fs1_bits), f32(Fs2_bits))
+        _r = f32_add(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22718,7 +22853,11 @@ class Fadd_s(Instruction):
         # IEEE-754 bit-level add (R2-A): result via the double
         # struct round-trip (exact for f32+f32), flags
         # NV/OF/UF/NX carried into fflags (see fp.py f32_add).
-        _r = f32_add(f32(Fs1_bits), f32(Fs2_bits))
+        _r = f32_add(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22762,7 +22901,11 @@ class Fadd_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_add(f64(Fs1_bits), f64(Fs2_bits))
+        _r = f64_add(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22782,7 +22925,11 @@ class Fadd_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_add(f64(Fs1_bits), f64(Fs2_bits))
+        _r = f64_add(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22826,7 +22973,11 @@ class Fadd_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_add(f16(Fs1_bits), f16(Fs2_bits))
+        _r = f16_add(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22846,7 +22997,11 @@ class Fadd_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_add(f16(Fs1_bits), f16(Fs2_bits))
+        _r = f16_add(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22890,7 +23045,11 @@ class Fsub_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f32_sub(f32(Fs1_bits), f32(Fs2_bits))
+        _r = f32_sub(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22910,7 +23069,11 @@ class Fsub_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f32_sub(f32(Fs1_bits), f32(Fs2_bits))
+        _r = f32_sub(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22954,7 +23117,11 @@ class Fsub_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_sub(f64(Fs1_bits), f64(Fs2_bits))
+        _r = f64_sub(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -22974,7 +23141,11 @@ class Fsub_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_sub(f64(Fs1_bits), f64(Fs2_bits))
+        _r = f64_sub(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -23018,7 +23189,11 @@ class Fsub_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_sub(f16(Fs1_bits), f16(Fs2_bits))
+        _r = f16_sub(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -23038,7 +23213,11 @@ class Fsub_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_sub(f16(Fs1_bits), f16(Fs2_bits))
+        _r = f16_sub(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -23082,7 +23261,11 @@ class Fmul_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f32_mul(f32(Fs1_bits), f32(Fs2_bits))
+        _r = f32_mul(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -23102,7 +23285,11 @@ class Fmul_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f32_mul(f32(Fs1_bits), f32(Fs2_bits))
+        _r = f32_mul(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -23146,7 +23333,11 @@ class Fmul_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_mul(f64(Fs1_bits), f64(Fs2_bits))
+        _r = f64_mul(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -23166,7 +23357,11 @@ class Fmul_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_mul(f64(Fs1_bits), f64(Fs2_bits))
+        _r = f64_mul(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -23210,7 +23405,11 @@ class Fmul_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_mul(f16(Fs1_bits), f16(Fs2_bits))
+        _r = f16_mul(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -23230,7 +23429,11 @@ class Fmul_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_mul(f16(Fs1_bits), f16(Fs2_bits))
+        _r = f16_mul(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -23280,7 +23483,11 @@ class Fdiv_s(Instruction):
         # 0/0 -> canonical NaN, never raises (see fp.py f32_div).
         # The helper returns _FpResult(bits, flags); carry the
         # IEEE-754 exception flags (NV/DZ/OF/UF/NX) into fflags (D3).
-        _fdiv = f32_div(f32(Fs1_bits), f32(Fs2_bits))
+        _fdiv = f32_div(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_fdiv)
         flags = int(_fdiv.flags)
 
@@ -23306,7 +23513,11 @@ class Fdiv_s(Instruction):
         # 0/0 -> canonical NaN, never raises (see fp.py f32_div).
         # The helper returns _FpResult(bits, flags); carry the
         # IEEE-754 exception flags (NV/DZ/OF/UF/NX) into fflags (D3).
-        _fdiv = f32_div(f32(Fs1_bits), f32(Fs2_bits))
+        _fdiv = f32_div(
+            f32(Fs1_bits),
+            f32(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_fdiv)
         flags = int(_fdiv.flags)
 
@@ -23350,7 +23561,11 @@ class Fdiv_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _fdiv = f64_div(f64(Fs1_bits), f64(Fs2_bits))
+        _fdiv = f64_div(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_fdiv)
         flags = int(_fdiv.flags)
 
@@ -23370,7 +23585,11 @@ class Fdiv_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _fdiv = f64_div(f64(Fs1_bits), f64(Fs2_bits))
+        _fdiv = f64_div(
+            f64(Fs1_bits),
+            f64(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_fdiv)
         flags = int(_fdiv.flags)
 
@@ -23414,7 +23633,11 @@ class Fdiv_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _fdiv = f16_div(f16(Fs1_bits), f16(Fs2_bits))
+        _fdiv = f16_div(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_fdiv)
         flags = int(_fdiv.flags)
 
@@ -23434,7 +23657,11 @@ class Fdiv_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _fdiv = f16_div(f16(Fs1_bits), f16(Fs2_bits))
+        _fdiv = f16_div(
+            f16(Fs1_bits),
+            f16(Fs2_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_fdiv)
         flags = int(_fdiv.flags)
 
@@ -24072,7 +24299,8 @@ class Fmin_s(Instruction):
 
         # IEEE-754 bit-level fmin (R2-B, RISC-V §8.4): one NaN
         # -> other operand's raw bits; sNaN -> NV; both zeros
-        # -> -0; sign-magnitude order (see fp.py f32_min).
+        # -> sign follows the operands (-0 unless both +0);
+        # sign-magnitude order (see fp.py f32_min).
         _r = f32_min(f32(Fs1_bits), f32(Fs2_bits))
         Fd_bits = int(_r)
         flags = int(_r.flags)
@@ -24095,7 +24323,8 @@ class Fmin_s(Instruction):
 
         # IEEE-754 bit-level fmin (R2-B, RISC-V §8.4): one NaN
         # -> other operand's raw bits; sNaN -> NV; both zeros
-        # -> -0; sign-magnitude order (see fp.py f32_min).
+        # -> sign follows the operands (-0 unless both +0);
+        # sign-magnitude order (see fp.py f32_min).
         _r = f32_min(f32(Fs1_bits), f32(Fs2_bits))
         Fd_bits = int(_r)
         flags = int(_r.flags)
@@ -24204,12 +24433,9 @@ class Fminm_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FC00000
-        else:
-            Fd_bits = float32_to_bits(min(fs1, fs2))
+        _r = f32_minm(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24227,12 +24453,9 @@ class Fminm_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FC00000
-        else:
-            Fd_bits = float32_to_bits(min(fs1, fs2))
+        _r = f32_minm(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -24274,12 +24497,9 @@ class Fmaxm_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FC00000
-        else:
-            Fd_bits = float32_to_bits(max(fs1, fs2))
+        _r = f32_maxm(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24297,12 +24517,9 @@ class Fmaxm_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FC00000
-        else:
-            Fd_bits = float32_to_bits(max(fs1, fs2))
+        _r = f32_maxm(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -24472,12 +24689,9 @@ class Fminm_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FF8000000000000
-        else:
-            Fd_bits = float64_to_bits(min(fs1, fs2))
+        _r = f64_minm(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24495,12 +24709,9 @@ class Fminm_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FF8000000000000
-        else:
-            Fd_bits = float64_to_bits(min(fs1, fs2))
+        _r = f64_minm(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -24542,12 +24753,9 @@ class Fmaxm_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FF8000000000000
-        else:
-            Fd_bits = float64_to_bits(max(fs1, fs2))
+        _r = f64_maxm(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24565,12 +24773,9 @@ class Fmaxm_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7FF8000000000000
-        else:
-            Fd_bits = float64_to_bits(max(fs1, fs2))
+        _r = f64_maxm(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -24740,12 +24945,9 @@ class Fminm_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7E00
-        else:
-            Fd_bits = float16_to_bits(min(fs1, fs2))
+        _r = f16_minm(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24763,12 +24965,9 @@ class Fminm_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7E00
-        else:
-            Fd_bits = float16_to_bits(min(fs1, fs2))
+        _r = f16_minm(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -24810,12 +25009,9 @@ class Fmaxm_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7E00
-        else:
-            Fd_bits = float16_to_bits(max(fs1, fs2))
+        _r = f16_maxm(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24833,12 +25029,9 @@ class Fmaxm_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        if fs1 != fs1 or fs2 != fs2:
-            Fd_bits = 0x7E00
-        else:
-            Fd_bits = float16_to_bits(max(fs1, fs2))
+        _r = f16_maxm(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -24878,7 +25071,12 @@ class Fcvt_s_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 32)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            64,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -24897,7 +25095,12 @@ class Fcvt_s_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 32)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            64,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -24939,7 +25142,12 @@ class Fcvt_s_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 32)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            16,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -24958,7 +25166,12 @@ class Fcvt_s_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 32)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            16,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -25000,15 +25213,13 @@ class Fround_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float32_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
+        _r = f32_roundToInt(
+            f32(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -25025,15 +25236,13 @@ class Fround_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float32_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
+        _r = f32_roundToInt(
+            f32(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -25073,15 +25282,13 @@ class Froundnx_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float32_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
+        _r = f32_roundToInt(
+            f32(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -25098,15 +25305,13 @@ class Froundnx_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float32_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
+        _r = f32_roundToInt(
+            f32(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -25146,7 +25351,12 @@ class Fcvt_d_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 64)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            32,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -25165,7 +25375,12 @@ class Fcvt_d_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 64)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            32,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -25207,7 +25422,12 @@ class Fcvt_d_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 64)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            16,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -25226,7 +25446,12 @@ class Fcvt_d_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 64)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            16,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -25268,15 +25493,13 @@ class Fround_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float64_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
+        _r = f64_roundToInt(
+            f64(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -25293,15 +25516,13 @@ class Fround_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float64_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
+        _r = f64_roundToInt(
+            f64(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -25341,15 +25562,13 @@ class Froundnx_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float64_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
+        _r = f64_roundToInt(
+            f64(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -25366,15 +25585,13 @@ class Froundnx_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits
-        elif fs1 > 0:
-            Fd_bits = float64_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
+        _r = f64_roundToInt(
+            f64(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -25414,7 +25631,12 @@ class Fcvt_h_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 16)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            32,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -25433,7 +25655,12 @@ class Fcvt_h_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 16)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            32,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -25475,7 +25702,12 @@ class Fcvt_h_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 16)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            64,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -25494,7 +25726,12 @@ class Fcvt_h_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 16)
+        _cvt_result = float_to_bits_cvt(
+            Fs1_bits,
+            64,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt_result[0]
         flags |= _cvt_result[1]
 
@@ -25536,15 +25773,13 @@ class Fround_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits & 0xFFFF
-        elif fs1 > 0:
-            Fd_bits = float16_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
+        _r = f16_roundToInt(
+            f16(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -25561,15 +25796,13 @@ class Fround_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits & 0xFFFF
-        elif fs1 > 0:
-            Fd_bits = float16_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
+        _r = f16_roundToInt(
+            f16(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -25609,15 +25842,13 @@ class Froundnx_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits & 0xFFFF
-        elif fs1 > 0:
-            Fd_bits = float16_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
+        _r = f16_roundToInt(
+            f16(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -25634,15 +25865,13 @@ class Froundnx_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-
-        fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Fd_bits = Fs1_bits & 0xFFFF
-        elif fs1 > 0:
-            Fd_bits = float16_to_bits(math.floor(fs1 + 0.5))
-        else:
-            Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
+        _r = f16_roundToInt(
+            f16(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+        )
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -25684,7 +25913,10 @@ class Fsqrt_s(Instruction):
 
         # IEEE-754 bit-level sqrt (R2-A): negative -> canonical NaN
         # + NV (no math.sqrt crash); NX iff rval^2 != exact.
-        _r = f32_sqrt(f32(Fs1_bits))
+        _r = f32_sqrt(
+            f32(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -25705,7 +25937,10 @@ class Fsqrt_s(Instruction):
 
         # IEEE-754 bit-level sqrt (R2-A): negative -> canonical NaN
         # + NV (no math.sqrt crash); NX iff rval^2 != exact.
-        _r = f32_sqrt(f32(Fs1_bits))
+        _r = f32_sqrt(
+            f32(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -25747,7 +25982,10 @@ class Fsqrt_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_sqrt(f64(Fs1_bits))
+        _r = f64_sqrt(
+            f64(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -25766,7 +26004,10 @@ class Fsqrt_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f64_sqrt(f64(Fs1_bits))
+        _r = f64_sqrt(
+            f64(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -25808,7 +26049,10 @@ class Fsqrt_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_sqrt(f16(Fs1_bits))
+        _r = f16_sqrt(
+            f16(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -25827,7 +26071,10 @@ class Fsqrt_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _r = f16_sqrt(f16(Fs1_bits))
+        _r = f16_sqrt(
+            f16(Fs1_bits),
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = int(_r)
         flags = int(_r.flags)
 
@@ -26151,6 +26398,20 @@ class Fleq_s(Instruction):
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7F800000) == 0x7F800000
+            and (Fs1_bits & 0x007FFFFF) != 0
+            and (Fs1_bits & 0x00400000) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7F800000) == 0x7F800000
+            and (Fs2_bits & 0x007FFFFF) != 0
+            and (Fs2_bits & 0x00400000) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -26174,6 +26435,20 @@ class Fleq_s(Instruction):
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7F800000) == 0x7F800000
+            and (Fs1_bits & 0x007FFFFF) != 0
+            and (Fs1_bits & 0x00400000) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7F800000) == 0x7F800000
+            and (Fs2_bits & 0x007FFFFF) != 0
+            and (Fs2_bits & 0x00400000) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -26222,6 +26497,20 @@ class Fltq_s(Instruction):
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7F800000) == 0x7F800000
+            and (Fs1_bits & 0x007FFFFF) != 0
+            and (Fs1_bits & 0x00400000) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7F800000) == 0x7F800000
+            and (Fs2_bits & 0x007FFFFF) != 0
+            and (Fs2_bits & 0x00400000) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -26245,6 +26534,20 @@ class Fltq_s(Instruction):
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7F800000) == 0x7F800000
+            and (Fs1_bits & 0x007FFFFF) != 0
+            and (Fs1_bits & 0x00400000) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7F800000) == 0x7F800000
+            and (Fs2_bits & 0x007FFFFF) != 0
+            and (Fs2_bits & 0x00400000) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -26570,6 +26873,20 @@ class Fleq_d(Instruction):
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7FF0000000000000) == 0x7FF0000000000000
+            and (Fs1_bits & 0x000FFFFFFFFFFFFF) != 0
+            and (Fs1_bits & 0x0008000000000000) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7FF0000000000000) == 0x7FF0000000000000
+            and (Fs2_bits & 0x000FFFFFFFFFFFFF) != 0
+            and (Fs2_bits & 0x0008000000000000) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -26593,6 +26910,20 @@ class Fleq_d(Instruction):
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7FF0000000000000) == 0x7FF0000000000000
+            and (Fs1_bits & 0x000FFFFFFFFFFFFF) != 0
+            and (Fs1_bits & 0x0008000000000000) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7FF0000000000000) == 0x7FF0000000000000
+            and (Fs2_bits & 0x000FFFFFFFFFFFFF) != 0
+            and (Fs2_bits & 0x0008000000000000) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -26641,6 +26972,20 @@ class Fltq_d(Instruction):
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7FF0000000000000) == 0x7FF0000000000000
+            and (Fs1_bits & 0x000FFFFFFFFFFFFF) != 0
+            and (Fs1_bits & 0x0008000000000000) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7FF0000000000000) == 0x7FF0000000000000
+            and (Fs2_bits & 0x000FFFFFFFFFFFFF) != 0
+            and (Fs2_bits & 0x0008000000000000) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -26664,6 +27009,20 @@ class Fltq_d(Instruction):
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7FF0000000000000) == 0x7FF0000000000000
+            and (Fs1_bits & 0x000FFFFFFFFFFFFF) != 0
+            and (Fs1_bits & 0x0008000000000000) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7FF0000000000000) == 0x7FF0000000000000
+            and (Fs2_bits & 0x000FFFFFFFFFFFFF) != 0
+            and (Fs2_bits & 0x0008000000000000) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -26971,6 +27330,20 @@ class Fleq_h(Instruction):
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7C00) == 0x7C00
+            and (Fs1_bits & 0x03FF) != 0
+            and (Fs1_bits & 0x0200) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7C00) == 0x7C00
+            and (Fs2_bits & 0x03FF) != 0
+            and (Fs2_bits & 0x0200) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -26994,6 +27367,20 @@ class Fleq_h(Instruction):
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7C00) == 0x7C00
+            and (Fs1_bits & 0x03FF) != 0
+            and (Fs1_bits & 0x0200) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7C00) == 0x7C00
+            and (Fs2_bits & 0x03FF) != 0
+            and (Fs2_bits & 0x0200) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -27042,6 +27429,20 @@ class Fltq_h(Instruction):
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7C00) == 0x7C00
+            and (Fs1_bits & 0x03FF) != 0
+            and (Fs1_bits & 0x0200) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7C00) == 0x7C00
+            and (Fs2_bits & 0x03FF) != 0
+            and (Fs2_bits & 0x0200) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -27065,6 +27466,20 @@ class Fltq_h(Instruction):
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
+        # Quiet predicate (Zfa): NV iff either operand is an
+        # sNaN (raw bits); a qNaN raises nothing.
+        if (
+            (Fs1_bits & 0x7C00) == 0x7C00
+            and (Fs1_bits & 0x03FF) != 0
+            and (Fs1_bits & 0x0200) == 0
+        ):
+            flags |= 0x10
+        if (
+            (Fs2_bits & 0x7C00) == 0x7C00
+            and (Fs2_bits & 0x03FF) != 0
+            and (Fs2_bits & 0x0200) == 0
+        ):
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -27170,8 +27585,14 @@ class Fcvt_w_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27190,8 +27611,14 @@ class Fcvt_w_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27234,8 +27661,14 @@ class Fcvt_wu_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27254,8 +27687,14 @@ class Fcvt_wu_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27298,8 +27737,14 @@ class Fcvt_l_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27318,8 +27763,14 @@ class Fcvt_l_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27362,8 +27813,14 @@ class Fcvt_lu_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27382,8 +27839,14 @@ class Fcvt_lu_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27426,8 +27889,14 @@ class Fcvt_w_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27446,8 +27915,14 @@ class Fcvt_w_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27490,8 +27965,14 @@ class Fcvt_wu_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27510,8 +27991,14 @@ class Fcvt_wu_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27554,8 +28041,14 @@ class Fcvt_l_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27574,8 +28067,14 @@ class Fcvt_l_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27618,8 +28117,14 @@ class Fcvt_lu_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27638,8 +28143,14 @@ class Fcvt_lu_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27682,10 +28193,28 @@ class Fcvtmod_w_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
+        # fcvtmod (Zfa): truncate toward zero, keep the low
+        # 32 bits (wrap mod 2**32), sign-extend. NV iff the
+        # input is NaN, infinite, or the truncated result
+        # is out of int32 range; NX (inexact truncation) is
+        # suppressed when NV is raised; NaN/Inf -> 0.
+        # Cross-checked vs vendored Spike fcvtmod_w_d.h.
+        import math
+
         fs1 = bits_to_float64(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 32, True)
-        Rd = _cvt[0]
-        flags = _cvt[1]
+        if fs1 != fs1 or fs1 in (float("inf"), float("-inf")):
+            Rd = 0
+            flags = 0x10
+        else:
+            _t = math.trunc(fs1)
+            if _t > 0x7FFFFFFF or _t < -0x80000000:
+                flags = 0x10
+            elif fs1 != _t:
+                flags = 0x01
+            else:
+                flags = 0
+            _w = _t & 0xFFFFFFFF
+            Rd = _w - 0x100000000 if _w & 0x80000000 else _w
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -27702,10 +28231,28 @@ class Fcvtmod_w_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
+        # fcvtmod (Zfa): truncate toward zero, keep the low
+        # 32 bits (wrap mod 2**32), sign-extend. NV iff the
+        # input is NaN, infinite, or the truncated result
+        # is out of int32 range; NX (inexact truncation) is
+        # suppressed when NV is raised; NaN/Inf -> 0.
+        # Cross-checked vs vendored Spike fcvtmod_w_d.h.
+        import math
+
         fs1 = bits_to_float64(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 32, True)
-        Rd = _cvt[0]
-        flags = _cvt[1]
+        if fs1 != fs1 or fs1 in (float("inf"), float("-inf")):
+            Rd = 0
+            flags = 0x10
+        else:
+            _t = math.trunc(fs1)
+            if _t > 0x7FFFFFFF or _t < -0x80000000:
+                flags = 0x10
+            elif fs1 != _t:
+                flags = 0x01
+            else:
+                flags = 0
+            _w = _t & 0xFFFFFFFF
+            Rd = _w - 0x100000000 if _w & 0x80000000 else _w
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -27746,8 +28293,14 @@ class Fcvt_w_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27766,8 +28319,14 @@ class Fcvt_w_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27810,8 +28369,14 @@ class Fcvt_wu_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27830,8 +28395,14 @@ class Fcvt_wu_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            32,
+            True,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27874,8 +28445,14 @@ class Fcvt_l_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27894,8 +28471,14 @@ class Fcvt_l_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            True,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27938,8 +28521,14 @@ class Fcvt_lu_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -27958,8 +28547,14 @@ class Fcvt_lu_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        _cvt = f_to_int_rm(
+            Fs1_bits,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+            False,
+            64,
+            False,
+        )
         Rd = _cvt[0]
         flags = _cvt[1]
 
@@ -28002,7 +28597,9 @@ class Fcvt_s_w(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 32)
+        _cvt = int_to_float_cvt(
+            Rs1, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28021,7 +28618,9 @@ class Fcvt_s_w(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 32)
+        _cvt = int_to_float_cvt(
+            Rs1, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28064,7 +28663,11 @@ class Fcvt_s_wu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 32)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFF,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28083,7 +28686,11 @@ class Fcvt_s_wu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 32)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFF,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28120,13 +28727,15 @@ class Fcvt_s_l(Instruction):
         Rs1 = 0
 
         # Read source operands
-        Rs1 = unsigned_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 32)
+        _cvt = int_to_float_cvt(
+            Rs1, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28137,7 +28746,7 @@ class Fcvt_s_l(Instruction):
 
     def compute(self, operands):
         # Read from operand dataclass
-        Rs1 = operands.src_val_0
+        Rs1 = signed_dword(operands.src_val_0)
 
         # Execute (using phased_code with xc refs replaced)
         # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
@@ -28145,7 +28754,9 @@ class Fcvt_s_l(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 32)
+        _cvt = int_to_float_cvt(
+            Rs1, 32, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28188,7 +28799,11 @@ class Fcvt_s_lu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 32)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFFFFFFFFFF,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28207,7 +28822,11 @@ class Fcvt_s_lu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 32)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFFFFFFFFFF,
+            32,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28250,7 +28869,9 @@ class Fcvt_d_w(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 64)
+        _cvt = int_to_float_cvt(
+            Rs1, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28269,7 +28890,9 @@ class Fcvt_d_w(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 64)
+        _cvt = int_to_float_cvt(
+            Rs1, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28312,7 +28935,11 @@ class Fcvt_d_wu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 64)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFF,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28331,7 +28958,11 @@ class Fcvt_d_wu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 64)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFF,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28374,7 +29005,9 @@ class Fcvt_d_l(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 64)
+        _cvt = int_to_float_cvt(
+            Rs1, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28393,7 +29026,9 @@ class Fcvt_d_l(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 64)
+        _cvt = int_to_float_cvt(
+            Rs1, 64, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28436,7 +29071,11 @@ class Fcvt_d_lu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 64)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFFFFFFFFFF,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28455,7 +29094,11 @@ class Fcvt_d_lu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 64)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFFFFFFFFFF,
+            64,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28498,7 +29141,9 @@ class Fcvt_h_w(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 16)
+        _cvt = int_to_float_cvt(
+            Rs1, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28517,7 +29162,9 @@ class Fcvt_h_w(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 16)
+        _cvt = int_to_float_cvt(
+            Rs1, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28560,7 +29207,11 @@ class Fcvt_h_wu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 16)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFF,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28579,7 +29230,11 @@ class Fcvt_h_wu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFF, 16)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFF,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28616,13 +29271,15 @@ class Fcvt_h_l(Instruction):
         Rs1 = 0
 
         # Read source operands
-        Rs1 = unsigned_dword(xc.get_int_reg(RS1(self.machInst)))
+        Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
         # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 16)
+        _cvt = int_to_float_cvt(
+            Rs1, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28633,7 +29290,7 @@ class Fcvt_h_l(Instruction):
 
     def compute(self, operands):
         # Read from operand dataclass
-        Rs1 = operands.src_val_0
+        Rs1 = signed_dword(operands.src_val_0)
 
         # Execute (using phased_code with xc refs replaced)
         # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
@@ -28641,7 +29298,9 @@ class Fcvt_h_l(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1, 16)
+        _cvt = int_to_float_cvt(
+            Rs1, 16, effective_rm(ROUND_MODE(self.machInst), operands.frm)
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28684,7 +29343,11 @@ class Fcvt_h_lu(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 16)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFFFFFFFFFF,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 
@@ -28703,7 +29366,11 @@ class Fcvt_h_lu(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        _cvt = int_to_float_cvt(Rs1 & 0xFFFFFFFFFFFFFFFF, 16)
+        _cvt = int_to_float_cvt(
+            Rs1 & 0xFFFFFFFFFFFFFFFF,
+            16,
+            effective_rm(ROUND_MODE(self.machInst), operands.frm),
+        )
         Fd_bits = _cvt[0]
         flags = _cvt[1]
 

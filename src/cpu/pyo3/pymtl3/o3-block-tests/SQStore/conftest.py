@@ -66,6 +66,14 @@ def make_sq_store(**kwargs):
     # executed store).  Mock the output so standalone tests run; tests that
     # assert on the fires override .method themselves.
     dut.lsq_execute_resp.method = lambda *a, **k: None
+    # CL-3 fix (2026-11-28): the SC-failure fast-complete now fires
+    # fu_real_complete regardless of dest_valid (it is the failed SC's
+    # ROB-completion carrier); mock it (and sb_setReg) like the other
+    # outputs above so standalone tests run.
+    if hasattr(dut, "fu_real_complete"):
+        dut.fu_real_complete.method = lambda *a, **k: None
+    if hasattr(dut, "sb_setReg"):
+        dut.sb_setReg.method = lambda *a, **k: None
     # M5 (ADR 0024 Decision 4): up_once_writeback_stores now calls
     # dcache_store_pa_req.rdy() before sending.  Default rdy=True so
     # existing tests that don't test backpressure still fire normally.

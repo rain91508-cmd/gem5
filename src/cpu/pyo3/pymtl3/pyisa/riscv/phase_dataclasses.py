@@ -185,11 +185,13 @@ class LsuCmPushPopRetOperands:
 class FpuRROperands:
     src_val_0: int = 0  # float stored as bits
     src_val_1: int = 0
+    frm: int = 0  # dynamic rounding mode (fcsr[7:5]), SIG-B transport
 
 
 @dataclass
 class FpuRIOperands:
     src_val_0: int = 0
+    frm: int = 0  # dynamic rounding mode (fcsr[7:5]), SIG-B transport
 
 
 @dataclass
@@ -197,6 +199,7 @@ class FpuFMAOperands:
     src_val_0: int = 0
     src_val_1: int = 0
     src_val_2: int = 0
+    frm: int = 0  # dynamic rounding mode (fcsr[7:5]), SIG-B transport
 
 
 @dataclass
@@ -208,11 +211,13 @@ class FpuCompareOperands:
 @dataclass
 class FpuFloatToIntOperands:
     src_val_0: int = 0
+    frm: int = 0  # dynamic rounding mode (fcsr[7:5]), SIG-B transport
 
 
 @dataclass
 class FpuIntToFloatOperands:
     src_val_0: int = 0
+    frm: int = 0  # dynamic rounding mode (fcsr[7:5]), SIG-B transport
 
 
 @dataclass

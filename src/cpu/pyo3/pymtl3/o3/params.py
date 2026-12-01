@@ -52,12 +52,61 @@ class O3Params:
     # PhysRegFileCL — to avoid pipeline-wide port fan-out. This is a
     # pymtl3 parameter (default 64).
     NumPhysFFlagsRegs = 64
+    # RV64E WS-1 (ruling (a), 2026-11-27): NumArchIntRegs is the SINGLE
+    # top-level source of the integer architectural register count.
+    # Default 32 (RV64I/G); an RV64E configuration sets it to 16 (via
+    # O3CoreCL cfg_num_arch_int_regs, or the bare-metal TB's
+    # cfg_num_arch_int_regs / PYO3_ARCH_INT_REGS selection).  Every
+    # consumer DERIVES from it -- the per-class list handed to rename
+    # (arch_regs_per_class below) and the count handed to decode for
+    # E legality -- so no second literal for the int count exists in
+    # the model path.
     NumArchIntRegs = 32
     NumArchFloatRegs = 32
+    # LR/SC reservation-set granularity (user ruling 2026-11-28): the
+    # reservation set is an aligned 2^n-byte range and n is this
+    # exponent.  The RISC-V spec leaves the reservation-set size
+    # implementation-defined; the ruling bounds it to no larger than
+    # the 64B cache line (n <= 6).  Default 6 (64B) preserves the
+    # historical line-granularity match.  The ACT DUT configs declare
+    # reservation_set_size_exp=3 (8B) in sail.json; the arch-test run
+    # path selects that value (TB env PYO3_LRSC_RESERVATION_SET_SIZE_EXP
+    # / run_all_arch_tests.sh), mirroring Sail's own parameterization.
+    LRSCReservationSetSizeExp = 6
     # D9: single architectural fflags register (RISC-V fcsr/fflags/frm
     # aliased 8-bit composite at CSR 0x003).
     NumArchFFlagsRegs = 1
     NumRegClasses = 9
+
+    @classmethod
+    def arch_regs_per_class(cls, num_arch_int_regs=None):
+        """Per-class architectural register counts for rename.
+
+        Class order follows interfaces/types.py REG_CLASS_* (INT, FLOAT,
+        VEC, VEC_ELEM, VEC_PRED, MAT, CC, FFLAGS).  The INT entry is the
+        single-source count (cls.NumArchIntRegs unless an explicit
+        configuration value is given); all other classes are unchanged
+        from the historical production list.  This is the ONE derivation
+        site: O3CoreCL, RenameCL and RenameMapCL all build their list
+        here instead of restating literals.
+        """
+        n = cls.NumArchIntRegs if num_arch_int_regs is None else num_arch_int_regs
+        return [n, cls.NumArchFloatRegs, 32, 32, 32, 2, 0, cls.NumArchFFlagsRegs]
+
+    @classmethod
+    def lrsc_reservation_granule(cls, exp=None):
+        """Reservation-set granule in bytes for an exponent value.
+
+        The granule is 2^exp bytes of aligned address range.  The
+        ruling's bound (no larger than 64B) is enforced here so every
+        resolution site fails loudly on an out-of-range exponent.
+        """
+        e = cls.LRSCReservationSetSizeExp if exp is None else exp
+        assert 0 <= e <= 6, (
+            f"LRSC reservation set size exp {e} out of range: the "
+            "granule is 2^n bytes, no larger than 64B (n <= 6)"
+        )
+        return 1 << e
     SeqNumWidth = 48
     PCStateWidth = 64
     FTSeqNumWidth = 16

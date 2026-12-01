@@ -130,11 +130,15 @@ class ReadOperandBaseCL(Component):
         # _make_bpu_req/_make_dr_pop_resp).  Fresh object per call — WB
         # stores the bundle reference in state_completion_buf, so a
         # shared pre-allocated bundle would alias across cycles.
-        def _make_direct_fault_info(fault_code, fault_addr):
+        def _make_direct_fault_info(
+            fault_code, fault_addr, fault_addr2=0, fault_inst=0
+        ):
             return FaultInfo(
                 fault_valid=True,
                 fault_code=fault_code,
                 fault_addr=fault_addr,
+                fault_addr2=fault_addr2,
+                fault_inst=fault_inst,
             )
 
         def _make_direct_complete_bundle(
@@ -154,7 +158,11 @@ class ReadOperandBaseCL(Component):
                 fault_type=fault if fault is not None else 0,
                 fault_info=(
                     _make_direct_fault_info(
-                        fault, getattr(inst, "pc", 0)
+                        fault,
+                        getattr(inst, "fault_addr", 0)
+                        or getattr(inst, "pc", 0),
+                        getattr(inst, "fault_addr2", 0),
+                        getattr(inst, "fault_inst", 0),
                     )
                     if fault is not None
                     else None
@@ -453,6 +461,21 @@ class ReadOperandBaseCL(Component):
                     _tid = getattr(inst, "tid", 0)
                     inst.mstatus_fs = (s.csr_read(_tid, 0x300) >> 13) & 0x3
 
+            # R6: stamp the raw-read marker for the FMV.X family. These
+            # are raw bit transfers (not FP reads), so FUPool must not
+            # apply D8 NaN-box unboxing to their source. Class identity
+            # against the generated classes -- no mnemonic matching --
+            # and the marker defaults OFF on the Instruction base class.
+            if inst is not None and getattr(inst, "category", "") == "FPU_FLOAT_TO_INT":
+                try:
+                    from riscv.isa_header import Fmv_x_d, Fmv_x_h, Fmv_x_w
+
+                    inst.fp_raw_read = isinstance(
+                        inst, (Fmv_x_h, Fmv_x_w, Fmv_x_d)
+                    )
+                except Exception:
+                    inst.fp_raw_read = False
+
             # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: pre-read
             # misa.C for control-flow instructions (branches/jumps/calls/
             # returns) so FUPool can raise the instruction-address-misaligned
@@ -490,14 +513,35 @@ class ReadOperandBaseCL(Component):
                 # set csr_num but not csr_write_valid, the CSR write was
                 # silently skipped.
                 if getattr(inst, "category", "") == "CSR":
-                    if not wbinfo.csr_num:
+                    try:
                         raw_mach = (
                             int(inst.machInst._value)
                             if hasattr(inst.machInst, "_value")
                             else int(inst.machInst)
                         )
+                    except (AttributeError, TypeError, ValueError):
+                        raw_mach = None
+                    if not wbinfo.csr_num and raw_mach is not None:
                         wbinfo.csr_num = (raw_mach >> 20) & 0xFFF
-                    wbinfo.csr_write_valid = True
+                    # Spec (unpriv): CSRRS/CSRRC with rs1=x0 and
+                    # CSRRSI/CSRRCI with uimm=0 do NOT write the CSR;
+                    # they are read-only forms. pyisa's execute()
+                    # derives the same predicate (csr_write_valid =
+                    # RS1(machInst) != 0) but execute() runs after
+                    # this stage, so decode it from the encoding
+                    # here: funct3 010/011/110/111 write iff
+                    # bits[19:15] != 0; CSRRW/CSRRWI (001/101) always
+                    # write. Previously every CSR instruction issued
+                    # a commit-time write carrying the computed RMW
+                    # value (old|0 resp. old&~0) -- value-invisible
+                    # for storage CSRs, but it rebased the CL-5
+                    # counters (mcycle/minstret) on every read.
+                    if raw_mach is None:
+                        wbinfo.csr_write_valid = True
+                    elif ((raw_mach >> 12) & 0x7) in (0b010, 0b011, 0b110, 0b111):
+                        wbinfo.csr_write_valid = ((raw_mach >> 15) & 0x1F) != 0
+                    else:
+                        wbinfo.csr_write_valid = True
                 # ADR 0033 §10: stamp cluster_id + iq_local_id from inst
                 # (set at Dispatch per ADR 0033 §1). Use getattr for default
                 # 0 when inst doesn't carry these fields (older test mocks).
@@ -539,8 +583,18 @@ class ReadOperandBaseCL(Component):
                 # carries mtval = the faulting PC (Spike mmu.cc:64 → mtval=virt;
                 # Rob_insert DECISION 1 already falls back to entry.pc).  Fill
                 # fault_info so WriteBack's F3 path (write_back_cl.py:787-805)
-                # forwards fault_addr=inst.pc (e.g. 0x2a00) instead of the
-                # legacy actual_target=0 zeroing mtval.
+                # forwards the fault_addr instead of the legacy
+                # actual_target=0 zeroing mtval.
+                # Step-4 (mtval): the forwarded addr is the DETECTOR-STAMPED
+                # tval whenever one was stamped (Dispatch threads
+                # ri_inst_fault_addr -> inst.fault_addr for every fd/ri-routed
+                # pre-exec fault): the faulting VA for fetch faults, and the
+                # zero-extended insn encoding for the decode-legality cause-2
+                # fault, whose PC-valued tval was the step-4 defect.  The
+                # dispatch malformed-mem-size illegal stamps its encoding
+                # the same way (step-4b).  inst.pc remains only as the
+                # fallback for pre-exec faults stamped without a tval,
+                # preserving their delivered tval exactly.
                 # R32: construction moved to _make_direct_complete_bundle
                 # (construct-local helper).
                 bundle = _make_direct_complete_bundle(

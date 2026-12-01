@@ -105,6 +105,7 @@ from .csr_file_cl import (
     FP_FRM,
     legalize_misa_storage,
     legalize_mstatus_storage,
+    misa_seed_for_num_arch_int_regs,
     MISCREG_PRV_KEY,
     TRIGGER_TYPE_MCONTROL,
     TRIGGER_TYPE_MCONTROL6,
@@ -383,7 +384,14 @@ class FUPoolCL(Component):
         cfg_max_dest_regs=P.MaxDestRegs,
         cfg_max_op_latency=P.MaxOpLatency,
         cfg_max_threads=P.MaxThreads,
+        cfg_num_arch_int_regs=P.NumArchIntRegs,
     ):
+        # WS-2: config misa seed for the legalizers below (FUPool
+        # applies them at execute, CSRFileCL re-applies at write;
+        # both must legalize against the SAME configuration).
+        s._cfg_misa_default = misa_seed_for_num_arch_int_regs(
+            cfg_num_arch_int_regs
+        )
         # -------------------------------------------------------------------
         # Configuration (Spec §7). cfg_* prefix — only assigned in construct.
         # -------------------------------------------------------------------
@@ -1104,7 +1112,7 @@ class FUPoolCL(Component):
                                 # the CSRFile write paths (re-applied
                                 # idempotently at the trap_write landing).
                                 _new_mst = legalize_mstatus_storage(
-                                    _mst, _new_mst
+                                    _mst, _new_mst, s._cfg_misa_default
                                 )
                                 bundle.trap_updates = {
                                     MISCREG_PRV_KEY: _new_prv,
@@ -1128,7 +1136,7 @@ class FUPoolCL(Component):
                                 # storage-resident legalization as the SRET
                                 # site above (identical at all four P1 sites).
                                 _new_mst = legalize_mstatus_storage(
-                                    _mst, _new_mst
+                                    _mst, _new_mst, s._cfg_misa_default
                                 )
                                 bundle.trap_updates = {
                                     MISCREG_PRV_KEY: _mpp,
@@ -1427,7 +1435,10 @@ class FUPoolCL(Component):
                             _npc = getattr(req.inst, "npc", 0)
                             if _old_c is not None:
                                 _csr_new_val = legalize_misa_storage(
-                                    _old_c, _csr_new_val, _npc
+                                    _old_c,
+                                    _csr_new_val,
+                                    _npc,
+                                    max_isa=s._cfg_misa_default,
                                 )
                         bundle.wbinfo.new_csr_val = _csr_new_val
 
@@ -1640,6 +1651,19 @@ class FUPoolCL(Component):
 
             od = operands_data  # shorthand
 
+            # SIG-B transport (design SS3, option i): the dynamic frm for
+            # the FPU categories rides the D9 implicit fflags source --
+            # the LAST operands_data slot (same slot/expression FUPool
+            # uses post-compute for the fflags dest). Its bits [7:5] are
+            # the speculative, program-order-correct frm. Default 0
+            # (= RNE) when the slot is absent.
+            _fflags_idx = max(0, getattr(inst, "numSrcRegs", 1) - 1)
+            _frm = (
+                (od[_fflags_idx] >> 5) & 0x7
+                if 0 <= _fflags_idx < len(od)
+                else 0
+            )
+
             # --- Int cluster ---
             if category == "INT_ALU_RR":
                 return IntAluRROperands(
@@ -1773,6 +1797,7 @@ class FUPoolCL(Component):
                     src_val_1=_nan_box_fp_operand(
                         od[1] if len(od) > 1 else 0, _fp_w
                     ),
+                    frm=_frm,
                 )
             elif category == "FPU_RI":
                 _fp_w = _fp_inst_read_width(inst)
@@ -1780,6 +1805,7 @@ class FUPoolCL(Component):
                     src_val_0=_nan_box_fp_operand(
                         od[0] if len(od) > 0 else 0, _fp_w
                     ),
+                    frm=_frm,
                 )
             elif category == "FPU_FMA":
                 _fp_w = _fp_inst_read_width(inst)
@@ -1793,6 +1819,7 @@ class FUPoolCL(Component):
                     src_val_2=_nan_box_fp_operand(
                         od[2] if len(od) > 2 else 0, _fp_w
                     ),
+                    frm=_frm,
                 )
             elif category == "FPU_COMPARE":
                 _fp_w = _fp_inst_read_width(inst)
@@ -1809,6 +1836,17 @@ class FUPoolCL(Component):
                     ),
                 )
             elif category == "FPU_FLOAT_TO_INT":
+                # R6: FMV.X raw bit transfers carry the decode-stamped
+                # fp_raw_read marker (default OFF on the Instruction base
+                # class; stamped by ReadOperand for the FMV.X classes) and
+                # are EXEMPT from D8 NaN-box unboxing -- their compute
+                # bodies mask/sign-extend the raw low bits themselves.
+                # fcvt/fclass (marker OFF) keep the unboxing below.
+                if getattr(inst, "fp_raw_read", False):
+                    return FpuFloatToIntOperands(
+                        src_val_0=od[0] if len(od) > 0 else 0,
+                        frm=_frm,
+                    )
                 # D8 read-side contract (R2-C): fcvt.w.s / fclass.s etc. read
                 # a 32-bit single NaN-boxed in the 64-bit reg -> unbox so the
                 # compute body's bits_to_float32(Fs1_bits) never sees a 64-bit
@@ -1820,10 +1858,12 @@ class FUPoolCL(Component):
                         od[0] if len(od) > 0 else 0,
                         _fp_inst_read_width(inst),
                     ),
+                    frm=_frm,
                 )
             elif category == "FPU_INT_TO_FLOAT":
                 return FpuIntToFloatOperands(
                     src_val_0=od[0] if len(od) > 0 else 0,
+                    frm=_frm,
                 )
             elif category == "FPU_FLI":
                 return FpuFliOperands(imm=getattr(inst, "imm", 0))

@@ -53,6 +53,31 @@ from .params import O3Params as P
 # legalize_misa_storage below (Spike misa reset value == max_isa).
 MISA_DEFAULT = 0x800000000014112F
 
+# RV64E WS-2 (2026-11-27): E-configuration misa seed, derived from an
+# ACTUAL run of the vendored Spike (spike-install/bin/spike), not
+# hand-computed.  ISA string = the E analog of the gold string:
+# rv64emafdc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz
+# (G expands to I, which Spike's parser rejects in combination with E,
+# so the G letters are spelled out with E in place of I; every gold
+# underscore extension is carried over unchanged and accepted).  A
+# probe program (csrr a0, misa; csrw mtval, a0) run under
+# --log-commits reported mtval = 0x800000000014103f; the same probe
+# under the gold string reported 0x800000000014112f == MISA_DEFAULT,
+# validating the method.  The E seed is exactly the gold seed with
+# I (bit 8) swapped for E (bit 4); MXL/S/U/M/A/B/C/D/F are unchanged.
+MISA_DEFAULT_E = 0x800000000014103F
+
+
+def misa_seed_for_num_arch_int_regs(num_arch_int_regs):
+    """Reset misa seed for a resolved arch int-reg count.
+
+    WS-1's single source of truth is the resolved int count
+    (O3CoreCL -> IEWCL -> here): E configuration iff count == 16.
+    Every other count keeps the gold I seed, so the default
+    configuration is bit-identical to before WS-2.
+    """
+    return MISA_DEFAULT_E if num_arch_int_regs == 16 else MISA_DEFAULT
+
 # ---------------------------------------------------------------------------
 # P1 (plan-set 2026-11-17, grill G1/G2/G3): STORAGE-RESIDENT mstatus WARL
 # legalization — the raw stored _state_csr[0x300] must equal Spike's
@@ -72,7 +97,7 @@ _MSTATUS_HAS_V = bool((MISA_DEFAULT >> 21) & 0x1)  # misa.V
 _MSTATUS_VS_RAZE_MASK = 0x0 if _MSTATUS_HAS_V else 0x600  # VS = bits 10:9
 
 
-def legalize_mstatus_storage(cur, value):
+def legalize_mstatus_storage(cur, value, misa_val=MISA_DEFAULT):
     """Legalize a mstatus value the way Spike STORES it (RV64).
 
     Applied IDENTICALLY at all four P1 sites (write 0x300, sstatus 0x100
@@ -91,13 +116,22 @@ def legalize_mstatus_storage(cur, value):
          the whole Spike adjust_sd derivation.
     `cur` is the committed storage value (UXL/SXL preservation source).
     """
+    # WS-2: S/U/V presence derives from `misa_val` (the ACTIVE
+    # configuration's misa), not the gold constant.  The default
+    # argument is MISA_DEFAULT, so existing callers are bit-identical.
+    # S/U are not writable misa letters and V is in neither seed's
+    # write mask, so seed and live misa agree on S/U/V at all times;
+    # callers may pass either (CSRFileCL passes its config seed).
+    _has_s = bool((misa_val >> 18) & 0x1)  # misa.S
+    _has_u = bool((misa_val >> 20) & 0x1)  # misa.U
+    _vs_raze_mask = 0x0 if (misa_val >> 21) & 0x1 else 0x600  # misa.V
     value = (value & ~0xA00000000) | (cur & 0xA00000000)  # UXL/SXL WARL
     value &= ~0x8000000000018000  # SD + XS read-only
-    value &= ~_MSTATUS_VS_RAZE_MASK  # VS raze (no V ext)
+    value &= ~_vs_raze_mask  # VS raze (no V ext)
     _mpp = (value >> 11) & 0x3
-    if not _MSTATUS_HAS_U:
+    if not _has_u:
         _mpp = 0x3
-    elif _mpp == 0x2 or (_mpp == 0x1 and not _MSTATUS_HAS_S):
+    elif _mpp == 0x2 or (_mpp == 0x1 and not _has_s):
         _mpp = 0x0
     value = (value & ~0x1800) | (_mpp << 11)
     if (value & 0x6000) == 0x6000:  # FS == Dirty
@@ -118,12 +152,14 @@ def legalize_mstatus_storage(cur, value):
 
 # medeleg(0x302) delegable mask for the gold ISA config (Spike
 # medeleg_csr_t::unlogged_write): {1-9} | MMU {12,13,15} | Zicntr {19}
-# = 0x8B3FE with misa.C set; H {10,20-23} / Zicfi{ss,lp} {18} are absent
-# from the config so their bits are not delegable.  Bit 0 (misaligned
+# | H {10,20-23} = 0xF8B3FE with misa.C set.  The H bits are Spike's
+# hypervisor_exceptions, OR-ed in whenever H is enabled -- and this
+# model implements H, so they are delegable; only Zicfi{ss,lp} {18}
+# is absent from the config.  Bit 0 (misaligned
 # fetch) is delegable only when misa.C == 0 (ZCA disabled): with RVC on,
 # IALIGN=16 makes a misaligned fetch impossible (priv §3.1.8 WARL).
-_MEDELEG_MASK_C_SET = 0x8B3FE
-_MEDELEG_MASK_C_CLEAR = 0x8B3FF
+_MEDELEG_MASK_C_SET = 0xF8B3FE
+_MEDELEG_MASK_C_CLEAR = 0xF8B3FF
 
 
 def legalize_medeleg_storage(value, misa_val):
@@ -148,7 +184,7 @@ MISA_WRITE_MASK_LETTERS = 0x2110AF  # M|A|B|F|D|Q|C|H|V letter bits
 MISA_WRITE_MASK = MISA_DEFAULT & MISA_WRITE_MASK_LETTERS  # = 0x102F
 
 
-def legalize_misa_storage(cur, value, insn_npc=None):
+def legalize_misa_storage(cur, value, insn_npc=None, max_isa=MISA_DEFAULT):
     """Legalize a misa write the way Spike STORES it (misa_csr_t).
 
     Order is Spike-exact (misa_csr_t::unlogged_write):
@@ -176,7 +212,17 @@ def legalize_misa_storage(cur, value, insn_npc=None):
         value &= ~(1 << 3)
     if (value & (1 << 3)) == 0:  # D clear -> clear Q, V
         value &= ~((1 << 16) | (1 << 21))
-    return (value & MISA_WRITE_MASK) | (cur & ~MISA_WRITE_MASK)
+    # WS-2: the write mask is max_isa & the writable letters, with
+    # max_isa the ACTIVE configuration's seed (Spike misa_csr_t ctor
+    # derives its mask the same way from its own max_isa).  Under E
+    # the mask is MISA_DEFAULT_E & 0x2110AF = 0x102F -- the same letter
+    # set as gold, because the E seed differs from gold only in the
+    # non-writable I/E bits; I and E are both preserved from `cur`,
+    # never taken from the write.  Spike check (vendored Spike, E ISA
+    # above): `csrw misa, -1` reads back the E seed unchanged, exactly
+    # as under gold.  Default max_isa keeps old callers bit-identical.
+    _write_mask = max_isa & MISA_WRITE_MASK_LETTERS
+    return (value & _write_mask) | (cur & ~_write_mask)
 
 
 # pmpaddr0-15(0x3B0+) lock-rule constants (Spike encoding.h) and the
@@ -244,6 +290,18 @@ MISCREG_PRV_KEY = 0x80000001
 FP_FFLAGS = 0x001
 FP_FRM = 0x002
 FP_FCSR = 0x003
+
+# CL-5 (2026-11-28): base counter CSRs (Zicntr + their machine mirrors).
+# These are NOT storage CSRs: reads are computed from the model's own
+# tick / retired-count state (see _read_method), and writes rebase the
+# composed value instead of landing in _state_csr (see up_csr_write).
+# The HPM counters (0xC03..0xC1F and mirrors) deliberately remain
+# absent/storage-0, exactly as before.
+CSR_CYCLE = 0xC00
+CSR_TIME = 0xC01
+CSR_INSTRET = 0xC02
+CSR_MCYCLE = 0xB00
+CSR_MINSTRET = 0xB02
 
 
 # Fixed key table for the ADR 0040 trap_write payload (R23: loops iterate
@@ -363,11 +421,20 @@ class CSRFileCL(Component):
     def construct(
         s,
         cfg_max_threads=P.MaxThreads,
+        cfg_num_arch_int_regs=P.NumArchIntRegs,
         cfg_num_phys_fflags=P.NumPhysFFlagsRegs,
         cfg_num_fflags_read_ports=P.ReadPorts_FFlags,
         cfg_num_fflags_write_ports=P.WritePorts_FFlags,
     ):
         s._cfg_max_threads = cfg_max_threads
+        # WS-2: E-ness derives HERE from WS-1's resolved int count --
+        # no second E flag anywhere in the model path.  The seed is
+        # the fixed point of legalize_misa_storage under this config
+        # and the fallback wherever live misa is read before any write.
+        s._cfg_num_arch_int_regs = cfg_num_arch_int_regs
+        s._cfg_misa_default = misa_seed_for_num_arch_int_regs(
+            cfg_num_arch_int_regs
+        )
         # D9: physical fflags SRAM depth + port counts (pymtl3 params).
         s._cfg_num_phys_fflags = cfg_num_phys_fflags
         s._cfg_num_fflags_read_ports = cfg_num_fflags_read_ports
@@ -400,6 +467,25 @@ class CSRFileCL(Component):
         # and must not be architected (MMU_Block_Spec delta: CSR-capture
         # contract).  Starts at 1 so 0 is the "unstamped" legacy sentinel.
         s._state_tcsr_gen = [1] * s._cfg_max_threads
+
+        # CL-5 (2026-11-28): base-counter state. _state_tick counts this
+        # component's own @update_ff ticks since reset -- the cycle
+        # source; time advances 1:1 with it. The two writable counters
+        # are composed values, never stored:
+        #   mcycle   = _cycle_base[tid]   + (_state_tick - _cycle_base_tick[tid])
+        #   minstret = _instret_base[tid] + (retired(tid) - _instret_base_count[tid])
+        # where retired(tid) is Commit's cumulative retired-instruction
+        # count via the instret_count_read mapped read. A write rebases
+        # (see up_csr_write) so the written value is the counter's value
+        # at the writing instruction's retirement point, with increments
+        # composing from there (Spike: a counter write suppresses the
+        # writing instruction's own increment). Only up_csr_write
+        # (@update_ff) mutates these (R17: its reset matches this init).
+        s._state_tick = 0
+        s._cycle_base = [0] * s._cfg_max_threads
+        s._cycle_base_tick = [0] * s._cfg_max_threads
+        s._instret_base = [0] * s._cfg_max_threads
+        s._instret_base_count = [0] * s._cfg_max_threads
 
         # D9: physical fflags SRAM — _state_fflags[phys_idx] holds the
         # speculative 8-bit fcsr composite. Index 0 is the initial mapping
@@ -606,6 +692,31 @@ class CSRFileCL(Component):
                 v |= 1 << 63
             return v
 
+        def _committed_inst_count(tid=0):
+            # CL-5: mapped read of Commit's cumulative retired-instruction
+            # count (instret_count_read -> CommitCL, wired in o3_core_cl;
+            # ADR-0050 fflags precedent, mirroring
+            # _committed_fflags_composite's defensive shape). CSR
+            # instructions serialize at ROB head, so when a counter read
+            # is stamped every older instruction has retired and this is
+            # exactly "instructions retired before this instruction".
+            # Port unwired (standalone block tests): freeze the delta at
+            # the rebase anchor, so reads return the last written base
+            # (0 if never written) -- the pre-CL-5 storage behaviour,
+            # harmless in unit scope.
+            _p = getattr(s.instret_count_read, "method", None)
+            _fn = None
+            if _p is not None:
+                _fn = _p.method if hasattr(_p, "method") else _p
+            if _fn is not None:
+                try:
+                    _v = _fn(tid)
+                    if _v is not None:
+                        return _v
+                except Exception:
+                    pass
+            return s._instret_base_count[tid]
+
         def _read_method(tid=0, csr_num=0):
             # Return committed CSR value only (no write-forwarding).
             # CSR instructions are non-speculative (IsNonSpeculative=True,
@@ -635,6 +746,29 @@ class CSRFileCL(Component):
                 return s._state_triggers[tid][s._state_tselect[tid]]["tdata3"]
             if csr_num == TRIGGER_TINFO:
                 return TINFO_DEFAULT
+            # CL-5: the base counters are computed, never stored (the
+            # DUT config declares TIME_CSR_IMPLEMENTED: true). cycle is
+            # the user shadow of mcycle (one composed value); time
+            # advances 1:1 with the tick count and is independent of
+            # mcycle writes (this model has no CLINT, so the CSR block
+            # is time's only home); instret is the user shadow of
+            # minstret, composed over Commit's retired count. The HPM
+            # range (0xC03+) deliberately falls through to storage-0.
+            if csr_num == CSR_MCYCLE or csr_num == CSR_CYCLE:
+                return (
+                    s._cycle_base[tid]
+                    + (s._state_tick - s._cycle_base_tick[tid])
+                ) & 0xFFFFFFFFFFFFFFFF
+            if csr_num == CSR_TIME:
+                return s._state_tick & 0xFFFFFFFFFFFFFFFF
+            if csr_num == CSR_MINSTRET or csr_num == CSR_INSTRET:
+                return (
+                    s._instret_base[tid]
+                    + (
+                        _committed_inst_count(tid)
+                        - s._instret_base_count[tid]
+                    )
+                ) & 0xFFFFFFFFFFFFFFFF
             _val = s._state_csr[tid].get(csr_num, 0)
             # sstatus (0x100) is the S-mode view of mstatus (0x300) —
             # RISC-V privileged spec §4.1.1. No 0x100 key exists (writes
@@ -689,6 +823,11 @@ class CSRFileCL(Component):
         # ARCH map's committed fflags phys-reg flat index for the FP-CSR
         # view reads above.
         s.fflags_arch_read = CallerIfcCL(Type=int)
+
+        # CL-5: mapped retired-count read for minstret/instret --
+        # CallerIfcCL to CommitCL.instret_count_read (wired in
+        # o3_core_cl), the same ADR-0050 pattern as fflags_arch_read.
+        s.instret_count_read = CallerIfcCL(Type=int)
 
         # ------------------------------------------------------------------
         # DECISION 1 (2026-08-13): read_vm_context — per-request VM context
@@ -779,7 +918,7 @@ class CSRFileCL(Component):
                 # legalization as the 0x300 branch — the sstatus fold lands
                 # in the same storage key (includes the UXL/SXL WARL
                 # preservation this branch previously did inline).
-                value = legalize_mstatus_storage(cur, value)
+                value = legalize_mstatus_storage(cur, value, s._cfg_misa_default)
                 csr_num = 0x300
             elif csr_num == 0x144:
                 # G-E (plan-set 2026-08-25): sip (0x144) is the S-mode view
@@ -821,7 +960,7 @@ class CSRFileCL(Component):
                 # (UXL/SXL preserve + SD/XS clear + VS raze + MPP
                 # legalize_privilege + SD derive-at-write) applied to the
                 # value that lands in raw _state_csr[0x300].
-                value = legalize_mstatus_storage(cur, value)
+                value = legalize_mstatus_storage(cur, value, s._cfg_misa_default)
             elif csr_num == 0x301:
                 # P16 (plan-set 2026-11-24): misa WARL — the shared
                 # legalize_misa_storage (dependency legalization D->F,
@@ -830,13 +969,15 @@ class CSRFileCL(Component):
                 # npc and is resolved by the FUPool guard before WB lands
                 # here (idempotent re-application).
                 value = legalize_misa_storage(
-                    s._state_csr[tid].get(0x301, MISA_DEFAULT), value
+                    s._state_csr[tid].get(0x301, s._cfg_misa_default),
+                    value,
+                    max_isa=s._cfg_misa_default,
                 )
             elif csr_num == 0x302:
                 # P16: medeleg WARL — the delegable mask with bit 0 gated
                 # on the LIVE committed misa.C (legalize_medeleg_storage).
                 value = legalize_medeleg_storage(
-                    value, s._state_csr[tid].get(0x301, MISA_DEFAULT)
+                    value, s._state_csr[tid].get(0x301, s._cfg_misa_default)
                 )
             elif csr_num == 0x344:
                 # P17: mip WARL — Spike mip_csr_t write mask 0x222
@@ -942,7 +1083,7 @@ class CSRFileCL(Component):
                     # SD/XS clear + VS raze + MPP legalize + SD
                     # derive-at-write), so stored trap state is legal too.
                     _cur = s._state_csr[tid].get(0x300, 0)
-                    _val = legalize_mstatus_storage(_cur, _val)
+                    _val = legalize_mstatus_storage(_cur, _val, s._cfg_misa_default)
                 _clean[_csr_num] = _val
             s._pending_trap_write = (tid, _clean)
 
@@ -976,7 +1117,7 @@ class CSRFileCL(Component):
             if tid < 0 or tid >= s._cfg_max_threads:
                 return
             _cur = s._state_csr[tid].get(0x300, 0)
-            _val = legalize_mstatus_storage(_cur, _cur | 0x6000)
+            _val = legalize_mstatus_storage(_cur, _cur | 0x6000, s._cfg_misa_default)
             s._pending_fp_dirty[tid] = (tid, 0x300, _val)
 
         s.fp_dirty = CalleeIfcCL(
@@ -1101,9 +1242,16 @@ class CSRFileCL(Component):
                 # Gap 2: reset the translation-CSR generation counters
                 # (R17: match construct init — start at 1, 0 = unstamped).
                 s._state_tcsr_gen = [1] * s._cfg_max_threads
+                # CL-5: reset the base-counter state (R17: match
+                # construct init).
+                s._state_tick = 0
+                s._cycle_base = [0] * s._cfg_max_threads
+                s._cycle_base_tick = [0] * s._cfg_max_threads
+                s._instret_base = [0] * s._cfg_max_threads
+                s._instret_base_count = [0] * s._cfg_max_threads
                 for tid in range(s._cfg_max_threads):
                     s._state_csr[tid] = {
-                        0x301: MISA_DEFAULT,  # misa
+                        0x301: s._cfg_misa_default,  # misa (WS-2 config seed)
                         # MISCREG indices (used by ReadOperandBaseCL):
                         # MISCREG_PRV is stored at MISCREG_PRV_KEY, NOT key 1
                         # (key 1 = fflags 0x001, owned by the FP CSRs below).
@@ -1135,6 +1283,13 @@ class CSRFileCL(Component):
                         0xF12: 5,  # marchid (Spike gold)
                     }
             else:
+                # CL-5: this component's own cycle tick -- one per
+                # @update_ff (the cycle/time source for the base
+                # counters). Incremented before the pending-write apply
+                # below so a counter write landing at this edge anchors
+                # at the tick readers see from the next cycle (its first
+                # later read returns exactly the written value).
+                s._state_tick = s._state_tick + 1
                 # D9: commit the physical fflags SRAM writes (registered —
                 # visible to readers next cycle's @update_once).
                 for _w in range(s._cfg_num_fflags_write_ports):
@@ -1189,6 +1344,25 @@ class CSRFileCL(Component):
                             s._state_triggers[tid][_slot]["tdata2"] = value
                         else:
                             s._state_triggers[tid][_slot]["tdata3"] = value
+                    elif csr_num == CSR_MCYCLE or csr_num == CSR_CYCLE:
+                        # CL-5: a counter write rebases the composed
+                        # value instead of landing in storage; the
+                        # counter itself is never in _state_csr.
+                        s._cycle_base[tid] = value & 0xFFFFFFFFFFFFFFFF
+                        s._cycle_base_tick[tid] = s._state_tick
+                    elif csr_num == CSR_MINSTRET or csr_num == CSR_INSTRET:
+                        # CL-5: rebase over Commit's retired count. The
+                        # +1 accounts for the writing instruction itself:
+                        # it is not yet counted at this apply edge (its
+                        # retirement lands at this edge at the earliest
+                        # and the channel reads pre-edge state), but every
+                        # later reader serializes at ROB head behind it,
+                        # so it must be inside the anchor (Spike: the
+                        # write suppresses the writer's own increment).
+                        s._instret_base[tid] = value & 0xFFFFFFFFFFFFFFFF
+                        s._instret_base_count[tid] = (
+                            _committed_inst_count(tid) + 1
+                        )
                     else:
                         s._state_csr[tid][csr_num] = value
                         # Gap 2: translation-affecting CSR writes bump the
@@ -1220,7 +1394,9 @@ class CSRFileCL(Component):
                         _fpd_mst = 0x300
                         _cur = s._state_csr[tid].get(_fpd_mst, 0)
                         s._state_csr[tid][_fpd_mst] = (
-                            legalize_mstatus_storage(_cur, _cur | 0x6000)
+                            legalize_mstatus_storage(
+                                _cur, _cur | 0x6000, s._cfg_misa_default
+                            )
                         )
                         s._state_tcsr_gen[tid] = s._state_tcsr_gen[tid] + 1
                         s._pending_fp_dirty[tid] = None

@@ -1207,17 +1207,26 @@ class WriteBackCL(Component):
                     #   completeness but not currently consumed by ROB.
                     # Revision 6a-2 (2026-08-29, rv64ua lrsc): an SC's
                     # FU-result path sets NO can_commit. The executed-time
-                    # store bypass for an SC (is_sc=True, dest_count=0) is
-                    # exactly that FU-result path — the ROB slot stays
-                    # invalid so the entry keeps robhi_executed=False and
-                    # the canonical non-spec release gate (A) at the head
-                    # stays reachable. The SC's ROB completion comes from
-                    # its SQ writeback ack (the dest-writing load vehicle,
-                    # is_sc=True, dest_count=1), which passes this guard.
-                    # Bundle processing (processed flags / in-flight
-                    # counters) continues unchanged — only the ROB marking
-                    # is suppressed.
-                    if not (bundle.is_sc and bundle.dest_count == 0):
+                    # store bypass for an SC (is_sc=True, dest_count=0,
+                    # sc_bypass=True) is exactly that FU-result path — the
+                    # ROB slot stays invalid so the entry keeps
+                    # robhi_executed=False and the canonical non-spec
+                    # release gate (A) at the head stays reachable. The
+                    # SC's ROB completion comes from its SQ writeback ack
+                    # (the dest-writing load vehicle, is_sc=True,
+                    # dest_count=1), which passes this guard.
+                    # CL-3 fix (2026-11-28): the skip keys on sc_bypass,
+                    # not on dest_count alone — a dest-less SC completion
+                    # vehicle (SQ ack or SC-failure fast-complete with
+                    # dest_valid=False) also converts with dest_count=0
+                    # but carries sc_bypass=False and MUST mark the ROB;
+                    # keying on dest_count suppressed it and wedged the
+                    # ROB head. Bundle processing (processed flags /
+                    # in-flight counters) continues unchanged — only the
+                    # ROB marking is suppressed, and only for the bypass.
+                    if not (
+                        bundle.is_sc and bundle.dest_count == 0 and bundle.sc_bypass
+                    ):
                         _rob_update.wb_rob_update_valid[_wb_slot] = True
                         _rob_update.wb_rob_update_seqnum[_wb_slot] = (
                             bundle.seqnum
