@@ -554,10 +554,11 @@ class O3ControlCL(Component):
             # Push to rename (via CallerIfcCL //= rename.backward_ctrl)
             if s.call_rename_bc.rdy():
                 s.call_rename_bc(bus)
-            _any_sq = any(
-                bus.commit_info[tid].squash
-                for tid in range(s._cfg_max_threads)
-            )
+            _any_sq = False
+            for tid in range(s._cfg_max_threads):
+                if bus.commit_info[tid].squash:
+                    _any_sq = True
+                    break
 
             # Export via backward_ctrl_out (Frontend consumer)
             if (

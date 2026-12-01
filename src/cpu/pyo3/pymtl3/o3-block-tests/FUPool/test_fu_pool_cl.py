@@ -338,7 +338,7 @@ class TestPyisaIntegration:
         """Test that real pyisa ADD instruction compute() works."""
         inst = make_add_instruction(rs1_val=100, rs2_val=200)
         operands = make_add_operands(src_val_0=100, src_val_1=200)
-        result = inst.compute(operands)
+        result = inst.pyisa_inst.compute(operands)
         # ADD x10, x10, x11 → 100 + 200 = 300
         assert result.result_0 == 300
 
@@ -353,7 +353,7 @@ class TestPyisaIntegration:
 
         inst = make_add_instruction(rs1_val=100, rs2_val=200)
         operands = make_add_operands(src_val_0=100, src_val_1=200)
-        result = inst.compute(operands)
+        result = inst.pyisa_inst.compute(operands)
         extracted = extract_results(inst.category, result)
         assert extracted.dest_vals[0] == 300
         assert extracted.fault_detect is False
@@ -488,15 +488,14 @@ class TestFaultTvalStampingF1:
     def _run_unknown(self, mach_inst):
         """Drive the decoder-unknown sentinel through fu_operand and return
         the completed bundle's fault fields."""
-        from types import SimpleNamespace
-
         from o3.interfaces.fu_operand_ifc import FUOperandReq
+        from o3.interfaces.inst_snapshot_ifc import InstSnapshot
         from o3.params import O3Params as P
 
         dut = make_fupool()
         resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
-        inst = SimpleNamespace(mnemonic="unknown", machInst=mach_inst)
+        inst = InstSnapshot(mnemonic="unknown", mach_inst=mach_inst)
         req = FUOperandReq(
             valid=True,
             inst=inst,
@@ -536,7 +535,11 @@ class TestFaultTvalStampingF1:
         dut = make_fupool()
         resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
-        inst = Decoder().decode_inst(0x00100073, 1)  # ebreak
+        from o3.interfaces.inst_snapshot_ifc import snapshot_from_pyisa
+
+        inst = snapshot_from_pyisa(
+            Decoder().decode_inst(0x00100073, 1), 0x00100073
+        )  # ebreak
         inst.pc = 0x80000100
         req = FUOperandReq(
             valid=True,
@@ -586,7 +589,11 @@ class TestMisalignedAtomicsC9:
         dut = make_fupool()
         resp = dut.getUnit_mem(P.OpClass_MemRead)
         fu_idx = resp.fu_idx
-        inst = Decoder().decode_inst(mach_inst, 1)
+        from o3.interfaces.inst_snapshot_ifc import snapshot_from_pyisa
+
+        inst = snapshot_from_pyisa(
+            Decoder().decode_inst(mach_inst, 1), mach_inst
+        )
         inst.pc = 0x80000400
         req = FUOperandReq(
             valid=True,

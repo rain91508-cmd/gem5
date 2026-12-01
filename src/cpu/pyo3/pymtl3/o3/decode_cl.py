@@ -1005,14 +1005,13 @@ class DecodeCL(Component):
                     pending_pushes += 1
             effective_count = committed_count + pending_pushes
 
-            import os as _os_pop
 
-            if _os_pop.environ.get("BGE_DEBUG") and pending_pops == 0:
+            if os.environ.get("BGE_DEBUG") and pending_pops == 0:
                 _head_pc = 0
                 if committed_count > 0 and s._state_pb_head[tid] != 0:
                     _h = s._state_pb_data[s._state_pb_head[tid]]
                     if _h is not None:
-                        _head_pc = getattr(_h, "fd_inst_pc", 0)
+                        _head_pc = _h.fd_inst_pc
                 print(
                     f"[PB_POP_HEAD] tid={tid} committed={committed_count} "
                     f"pending_pushes={pending_pushes} "
@@ -1053,9 +1052,8 @@ class DecodeCL(Component):
 
             State mutation deferred to @update_ff (up_decode).
             """
-            import os as _os_flush
 
-            if _os_flush.environ.get("BGE_DEBUG"):
+            if os.environ.get("BGE_DEBUG"):
                 _committed = s._state_pb_count[tid]
                 _pending_p = sum(
                     1
@@ -1251,7 +1249,7 @@ class DecodeCL(Component):
                 dr_inst_pc=inst.fd_inst_pc,
                 # I6 (plan-set 2026-09-22, Fix 3): `None`-preserving.  An
                 # absent index must not become a legal `0` row.
-                dr_inst_bb_idx=getattr(inst, "fd_inst_bb_idx", None),
+                dr_inst_bb_idx=inst.fd_inst_bb_idx,
                 dr_inst_pred_pc=inst.fd_inst_pred_pc,
                 dr_inst_is_macroop=inst.fd_inst_is_macroop,
                 dr_inst_static_opcode=inst.fd_inst_static_opcode,
@@ -1434,9 +1432,8 @@ class DecodeCL(Component):
                 # treats the fflags source/dest as default (INT,x0) regs.
                 inst.fd_inst_flat_src_reg = src_regs[: P.MaxSrcRegs]
                 inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
-                import os as _os_dff
 
-                if _os_dff.environ.get("BGE_DEBUG"):
+                if os.environ.get("BGE_DEBUG"):
                     print(
                         f"[DEC_FFLAGS] seq={inst.fd_inst_seqnum} "
                         f"pc=0x{inst.fd_inst_pc:x} nsrc={inst.fd_inst_num_srcs} "
@@ -1840,17 +1837,15 @@ class DecodeCL(Component):
             # line reads; taking `dec_bpu_branch_taken` down here instead would
             # only hide the phantom while leaving it installed in the BTB.
             bpu_req.dec_bpu_branch_taken = inst.fd_inst_pred_taken or bool(
-                getattr(inst, "fd_inst_is_uncond", False)
+                inst.fd_inst_is_uncond
             )
             bpu_req.dec_bpu_tid = tid
-            bpu_req.dec_bpu_bb_idx = getattr(inst, "fd_inst_bb_idx", 0)
+            bpu_req.dec_bpu_bb_idx = inst.fd_inst_bb_idx
             bpu_req.dec_bpu_next_pc = corrected_pc
             # BTB-miss branch metadata (BPredUnit §3.6 type=2 squash):
             # pc = branch PC, target = dec_bpu_next_pc, plus type/call/uncond.
             bpu_req.dec_bpu_pc = inst.fd_inst_pc
-            bpu_req.dec_bpu_branch_type = getattr(
-                inst, "fd_inst_branch_type", 0
-            )
+            bpu_req.dec_bpu_branch_type = inst.fd_inst_branch_type
             bpu_req.dec_bpu_is_call = inst.fd_inst_is_call
             bpu_req.dec_bpu_is_uncond = inst.fd_inst_is_uncond
 
@@ -2025,9 +2020,8 @@ class DecodeCL(Component):
                         if tid < s._cfg_max_threads:
                             _pb_push_tail(tid, inst)
                             # BGE_DEBUG: trace every push to pb
-                            import os as _os_pb
 
-                            if _os_pb.environ.get("BGE_DEBUG"):
+                            if os.environ.get("BGE_DEBUG"):
                                 _seq_p = getattr(inst, "fd_inst_seqnum", -1)
                                 _pc_p = getattr(inst, "fd_inst_pc", 0)
                                 print(
@@ -2107,14 +2101,13 @@ class DecodeCL(Component):
                         break
 
                     # BGE_DEBUG: trace every instruction popped from pb
-                    import os as _os_dec
 
-                    if _os_dec.environ.get("BGE_DEBUG"):
-                        _seq_d = getattr(inst, "fd_inst_seqnum", -1)
-                        _pc_d = getattr(inst, "fd_inst_pc", 0)
-                        _sq_d = getattr(inst, "fd_inst_squashed", False)
-                        _ftq_br = getattr(inst, "fd_inst_ftq_is_branch", False)
-                        _pred_t = getattr(inst, "fd_inst_pred_taken", False)
+                    if os.environ.get("BGE_DEBUG"):
+                        _seq_d = inst.fd_inst_seqnum
+                        _pc_d = inst.fd_inst_pc
+                        _sq_d = inst.fd_inst_squashed
+                        _ftq_br = inst.fd_inst_ftq_is_branch
+                        _pred_t = inst.fd_inst_pred_taken
                         print(
                             f"[DEC_POP] tid={selected_tid} seq={_seq_d} "
                             f"pc=0x{_pc_d:x} squash={_sq_d} "
@@ -2162,7 +2155,7 @@ class DecodeCL(Component):
                             # be popped from pb but never forwarded, leaving a
                             # "hole" in the seqnum stream and preventing Commit
                             # from making progress.
-                            if _os_dec.environ.get("BGE_DEBUG"):
+                            if os.environ.get("BGE_DEBUG"):
                                 _br_m = bool(
                                     _bpu_req.dec_bpu_branch_mispredict
                                 )
@@ -2343,7 +2336,12 @@ class DecodeCL(Component):
             # since the commit squash takes priority and BPU correction from
             # a wrong-path mispredict is invalid.
             # -----------------------------------------------------------------
-            if _bpu_req.dec_bpu_squash and any(_commit_squash_tid):
+            _any_squash_tid = False
+            for _sqf in _commit_squash_tid:
+                if _sqf:
+                    _any_squash_tid = True
+                    break
+            if _bpu_req.dec_bpu_squash and _any_squash_tid:
                 if _commit_squash_tid[_bpu_req.dec_bpu_tid]:
                     _bpu_req.dec_bpu_squash = False
                     _bpu_req.dec_bpu_branch_mispredict = False

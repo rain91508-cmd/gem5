@@ -67,6 +67,226 @@ from .store_set_cl import StoreSetCL
 class LSQParentCL(Component):
     """LSQ Parent: wires DTLBProbeCL + SQStoreCL + LQCoreCL."""
 
+    def _insert_load(s,
+        seqnum,
+        tid,
+        pc,
+        strictly_ordered=False,
+        is_atomic=False,
+        mem_size=0,
+        is_lr=False,
+        is_data_prefetch=False,
+        # ADR 0041: is_fence_load (ADR 0029) removed — FENCE no
+        # longer allocates an LQ entry at all.
+        dest_phys_reg=0,
+        # ACT4 x0-poison fix (ruled (a)): dest-existence bit,
+        # stamped by Dispatch from the renamed dest list.
+        # Default True = legacy callers (block tests) that pass a
+        # dest_phys_reg without the bit keep today's writeback
+        # behavior; Dispatch always stamps it explicitly.
+        dest_valid=True,
+        is_signed=False,
+        is_acquire=False,  # rv64ua: aq acquire barrier (Tier-2)
+        sq_idx=-1,  # rv64ua: paired AMO SQ entry / ADR 0041: for a
+        # plain aq load, the SQ barrier placeholder's sq_idx (the
+        # AMO-pair analogy — the disable fires from this handle).
+        force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
+        rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
+        alloc_no=0,  # P7: alloc position (range-check key)
+        # Design C: within-bundle program-order slot
+        # (Dispatch's view_idx). -1 = not supplied (loud error
+        # if a same-cycle pair is ever evaluated with it).
+        dispatch_slot=-1,
+        # SRE-cancel (B): the load's SRE id (Dispatch threads it from
+        # the rename bundle; -1 = not supplied).
+        sre_id=-1,
+    ):
+        # LSQ refactor (batch 3): per-thread capacity hard-raise —
+        # the exact enforcement.  #122 rev 2: the base term is the
+        # EXACT committed count (cap - lq_core.state_lq_count), not a
+        # register sampled at the edge, so the guard is exact even
+        # under same-cycle bursts once _outstanding is folded in.
+        _outstanding = sum(
+            1
+            for _sl in s.pending_insert_load_slots
+            if _sl is not None and _sl["tid"] == tid
+        )
+        _free = s.free_lq_entries(tid)
+        if _free - _outstanding < 1:
+            raise RuntimeError(
+                "insert_load: LQ per-thread capacity exceeded "
+                f"(tid={tid} "
+                f"free={_free} "
+                f"outstanding={_outstanding}) — Dispatch must gate "
+                "inserts on the bc_free_lq_entries broadcast"
+            )
+        _slot_p = None
+        for _p in range(s.cfg_load_insert_ports):
+            if s.pending_insert_load_slots[_p] is None:
+                _slot_p = _p
+                break
+        if _slot_p is None:
+            raise RuntimeError(
+                "insert_load: no free pending slot though rdy() "
+                "claimed one (caller ignored rdy)"
+            )
+        # Batch3-fix: same-cycle multi-insert offset — several
+        # inserts may be buffered this cycle before
+        # state_lq_alloc commits in up_clear; without the shift
+        # they would all compute the SAME lq_idx.
+        lq_idx = tid * s.cfg_lq_per_thread + (
+            s.state_lq_alloc[tid] + _outstanding
+        ) % s.cfg_lq_per_thread
+        # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
+        # check_inst is a plain method (combinational SSIT+LFST read),
+        # NOT a CalleeIfcCL — called directly, returns 3-tuple
+        # (valid, ssid, producer_sq_idx) per ADR 0024 D5 REVERSAL
+        # (3rd return is now sq_idx, was seqnum).  The load needs the
+        # producer_sq_idx (for set_dependent direct-index); the producer
+        # seqnum (recycle-guard tag) is snapshotted in up_process from
+        # sq[producer_sq_idx].seqnum (producer guaranteed alive: LFST
+        # valid ⟺ not translated).  The ssid is used by insert_store
+        # → populate_lfst at dispatch.
+        valid, _ssid, producer_sq_idx = s.store_set.check_inst(pc)
+        s.pending_insert_load_slots[_slot_p] = {
+            "lq_idx": lq_idx,
+            "seqnum": seqnum,
+            "tid": tid,
+            "pc": pc,
+            "strictly_ordered": strictly_ordered,
+            "is_atomic": is_atomic,  # H4: ADR 0024 D3
+            "mem_size": mem_size,  # N2: ADR 0024 D6
+            "is_lr": is_lr,  # N2: ADR 0024 D6
+            "is_signed": is_signed,
+            "is_data_prefetch": is_data_prefetch,  # GAP-R3-2
+            "is_acquire": is_acquire,  # rv64ua
+            "sq_idx": sq_idx,  # rv64ua
+            "force_virt": force_virt,  # Hypervisor
+            "dest_phys_reg": dest_phys_reg,  # Bug 5
+            "dest_valid": dest_valid,  # ACT4 x0-poison fix
+            "rob_idx": rob_idx,  # P1
+            "alloc_no": alloc_no,  # P7
+            "dispatch_slot": dispatch_slot,  # Design C
+            "sre_id": sre_id,  # SRE-cancel (B)
+            "producer_sq_idx": producer_sq_idx if valid else 0,
+            "sq_snap": 0,  # Design B; computed in up_process
+            "processed": False,
+        }
+        return lq_idx
+
+
+    def _insert_store(s,
+        seqnum,
+        tid,
+        pc,
+        is_atomic=False,
+        mem_size=0,
+        is_sc=False,
+        is_fence_store=False,
+        cache_maintenance=False,
+        cbo_type=0,
+        is_release=False,  # rv64ua: aq/rl release barrier (Tier-2)
+        barrier=False,  # ADR 0041: SQ barrier anchor bit (FENCE/aq
+        # placeholder: with is_fence_store=True; rl store: on the
+        # real entry — no extra placeholder).
+        dest_phys_reg=0,  # rv64ua: SC result dest (0/1) writeback
+        # ACT4 x0-poison fix (ruled (a)): SC result dest-existence
+        # bit (see insert_load's twin).  Default True = legacy
+        # callers; Dispatch stamps it explicitly (False for
+        # non-SC stores and for an x0-dest SC).
+        dest_valid=True,
+        amo_op="",  # rv64ua: AMO op (from mnemonic at dispatch)
+        force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
+        rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
+        alloc_no=0,  # P7: alloc position (range-check key)
+        # Design C: within-bundle program-order slot
+        # (Dispatch's view_idx). -1 = not supplied (loud error
+        # if a same-cycle pair is ever evaluated with it).
+        dispatch_slot=-1,
+    ):
+        # LSQ refactor (batch 3): per-thread capacity hard-raise
+        # (see insert_load; #122 rev 2: exact committed base term).
+        _outstanding = sum(
+            1
+            for _sl in s.pending_insert_store_slots
+            if _sl is not None and _sl["tid"] == tid
+        )
+        _free = s.free_sq_entries(tid)
+        if _free - _outstanding < 1:
+            raise RuntimeError(
+                "insert_store: SQ per-thread capacity exceeded "
+                f"(tid={tid} "
+                f"free={_free} "
+                f"outstanding={_outstanding}) — Dispatch must gate "
+                "inserts on the bc_free_sq_entries broadcast"
+            )
+        _slot_p = None
+        for _p in range(s.cfg_store_insert_ports):
+            if s.pending_insert_store_slots[_p] is None:
+                _slot_p = _p
+                break
+        if _slot_p is None:
+            raise RuntimeError(
+                "insert_store: no free pending slot though rdy() "
+                "claimed one (caller ignored rdy)"
+            )
+        # Batch3-fix: same-cycle multi-insert offset (see the
+        # insert_load twin comment).
+        sq_idx = tid * s.cfg_sq_per_thread + (
+            s.state_sq_alloc[tid] + _outstanding
+        ) % s.cfg_sq_per_thread
+        # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
+        # check_inst is a plain method (combinational SSIT+LFST read),
+        # NOT a CalleeIfcCL — called directly, returns 3-tuple
+        # (valid, ssid, producer_sq_idx) per ADR 0024 D5 REVERSAL
+        # (3rd return is now sq_idx, was seqnum).  The store needs its
+        # OWN ssid (for populate_lfst at dispatch + clear_lfst at
+        # translation); the producer_sq_idx is informational (stores
+        # don't stall on StoreSet predictions — only loads do).
+        valid, ssid, _producer_sq_idx = s.store_set.check_inst(pc)
+        # SQ entry's predicted_producer_seq is informational-only (not
+        # read by any mechanism); check_inst no longer returns a seqnum,
+        # so this stays 0.  The producer_sq_idx is captured for the SQ
+        # entry's predicted_producer_sq_idx field (debug).
+        # ADR 0024 D5 REVERSAL: store the SSID regardless of valid
+        # (the SSID is needed by clear_lfst at translation even if
+        # LFST is not currently populated — a prior same-SSID store
+        # may have populated it).  ssid=0 means no SSIT entry for this
+        # PC (no prediction possible → populate/clear skipped).
+        # rv64ua (D2): PLAIN atomics are SPECULATIVE — drop the blanket
+        # non_spec. Only SC (dest 0/1 produced at writeback => canWB must
+        # not wait for commit) and fences keep the commit-gated path.
+        s.pending_insert_store_slots[_slot_p] = {
+            "sq_idx": sq_idx,
+            "seqnum": seqnum,
+            "tid": tid,
+            "pc": pc,
+            "is_atomic": is_atomic,
+            "mem_size": mem_size,  # N2: ADR 0024 D6
+            "is_sc": is_sc,  # N2: ADR 0024 D6
+            "is_release": is_release,  # rv64ua
+            "dest_phys_reg": dest_phys_reg,  # rv64ua SC
+            "dest_valid": dest_valid,  # ACT4 x0-poison fix
+            # R33: AMO-op name is a string protocol token shared across
+            # dispatch_cl -> this slot -> sq_store_cl.  cl_check: allow=R33
+            "amo_op": amo_op,  # rv64ua
+            "is_fence_store": is_fence_store,  # ADR 0029
+            "is_barrier": barrier,  # ADR 0041
+            "force_virt": force_virt,  # Hypervisor
+            "rob_idx": rob_idx,  # P1
+            "alloc_no": alloc_no,  # P7
+            "dispatch_slot": dispatch_slot,  # Design C
+            "ssid": ssid,  # ADR 0024 D5 (N1)
+            "non_spec": is_sc or is_fence_store,  # C4 / D2
+            "cache_maintenance": cache_maintenance,  # ADR 0018
+            "cbo_type": cbo_type,  # ADR 0018
+            "producer_seq": 0,  # C2 (informational, stays 0)
+            "producer_sq_idx": _producer_sq_idx if valid else 0,
+            "processed": False,
+        }
+        return sq_idx
+
+
     def construct(
         s,
         cfg_lq_size=P.LQSize,
@@ -755,115 +975,6 @@ class LSQParentCL(Component):
         # LQCoreCL.insert; up_clear commits the alloc increment.
         # sqIt (sq_head) is a dispatch-time field: youngest store at load
         # dispatch = tid * cfg_sq_per_thread + state_sq_alloc[tid].
-        def _insert_load_method():
-            def method(
-                seqnum,
-                tid,
-                pc,
-                strictly_ordered=False,
-                is_atomic=False,
-                mem_size=0,
-                is_lr=False,
-                is_data_prefetch=False,
-                # ADR 0041: is_fence_load (ADR 0029) removed — FENCE no
-                # longer allocates an LQ entry at all.
-                dest_phys_reg=0,
-                # ACT4 x0-poison fix (ruled (a)): dest-existence bit,
-                # stamped by Dispatch from the renamed dest list.
-                # Default True = legacy callers (block tests) that pass a
-                # dest_phys_reg without the bit keep today's writeback
-                # behavior; Dispatch always stamps it explicitly.
-                dest_valid=True,
-                is_signed=False,
-                is_acquire=False,  # rv64ua: aq acquire barrier (Tier-2)
-                sq_idx=-1,  # rv64ua: paired AMO SQ entry / ADR 0041: for a
-                # plain aq load, the SQ barrier placeholder's sq_idx (the
-                # AMO-pair analogy — the disable fires from this handle).
-                force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
-                rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
-                alloc_no=0,  # P7: alloc position (range-check key)
-                # Design C: within-bundle program-order slot
-                # (Dispatch's view_idx). -1 = not supplied (loud error
-                # if a same-cycle pair is ever evaluated with it).
-                dispatch_slot=-1,
-                # SRE-cancel (B): the load's SRE id (Dispatch threads it from
-                # the rename bundle; -1 = not supplied).
-                sre_id=-1,
-            ):
-                # LSQ refactor (batch 3): per-thread capacity hard-raise —
-                # the exact enforcement.  #122 rev 2: the base term is the
-                # EXACT committed count (cap - lq_core.state_lq_count), not a
-                # register sampled at the edge, so the guard is exact even
-                # under same-cycle bursts once _outstanding is folded in.
-                _outstanding = sum(
-                    1
-                    for _sl in s.pending_insert_load_slots
-                    if _sl is not None and _sl["tid"] == tid
-                )
-                _free = s.free_lq_entries(tid)
-                if _free - _outstanding < 1:
-                    raise RuntimeError(
-                        "insert_load: LQ per-thread capacity exceeded "
-                        f"(tid={tid} "
-                        f"free={_free} "
-                        f"outstanding={_outstanding}) — Dispatch must gate "
-                        "inserts on the bc_free_lq_entries broadcast"
-                    )
-                _slot_p = None
-                for _p in range(s.cfg_load_insert_ports):
-                    if s.pending_insert_load_slots[_p] is None:
-                        _slot_p = _p
-                        break
-                if _slot_p is None:
-                    raise RuntimeError(
-                        "insert_load: no free pending slot though rdy() "
-                        "claimed one (caller ignored rdy)"
-                    )
-                # Batch3-fix: same-cycle multi-insert offset — several
-                # inserts may be buffered this cycle before
-                # state_lq_alloc commits in up_clear; without the shift
-                # they would all compute the SAME lq_idx.
-                lq_idx = tid * s.cfg_lq_per_thread + (
-                    s.state_lq_alloc[tid] + _outstanding
-                ) % s.cfg_lq_per_thread
-                # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
-                # check_inst is a plain method (combinational SSIT+LFST read),
-                # NOT a CalleeIfcCL — called directly, returns 3-tuple
-                # (valid, ssid, producer_sq_idx) per ADR 0024 D5 REVERSAL
-                # (3rd return is now sq_idx, was seqnum).  The load needs the
-                # producer_sq_idx (for set_dependent direct-index); the producer
-                # seqnum (recycle-guard tag) is snapshotted in up_process from
-                # sq[producer_sq_idx].seqnum (producer guaranteed alive: LFST
-                # valid ⟺ not translated).  The ssid is used by insert_store
-                # → populate_lfst at dispatch.
-                valid, _ssid, producer_sq_idx = s.store_set.check_inst(pc)
-                s.pending_insert_load_slots[_slot_p] = {
-                    "lq_idx": lq_idx,
-                    "seqnum": seqnum,
-                    "tid": tid,
-                    "pc": pc,
-                    "strictly_ordered": strictly_ordered,
-                    "is_atomic": is_atomic,  # H4: ADR 0024 D3
-                    "mem_size": mem_size,  # N2: ADR 0024 D6
-                    "is_lr": is_lr,  # N2: ADR 0024 D6
-                    "is_signed": is_signed,
-                    "is_data_prefetch": is_data_prefetch,  # GAP-R3-2
-                    "is_acquire": is_acquire,  # rv64ua
-                    "sq_idx": sq_idx,  # rv64ua
-                    "force_virt": force_virt,  # Hypervisor
-                    "dest_phys_reg": dest_phys_reg,  # Bug 5
-                    "dest_valid": dest_valid,  # ACT4 x0-poison fix
-                    "rob_idx": rob_idx,  # P1
-                    "alloc_no": alloc_no,  # P7
-                    "dispatch_slot": dispatch_slot,  # Design C
-                    "sre_id": sre_id,  # SRE-cancel (B)
-                    "producer_sq_idx": producer_sq_idx if valid else 0,
-                    "sq_snap": 0,  # Design B; computed in up_process
-                    "processed": False,
-                }
-                return lq_idx
-
-            return method
 
         # LSQ refactor (batch 3): rdy = any slot free AND per-thread room
         # (exact committed free count minus outstanding uncommitted insert
@@ -881,7 +992,7 @@ class LSQParentCL(Component):
             return True
 
         s.insert_load = CalleeIfcCL(
-            method=_insert_load_method(),
+            method=s._insert_load,
             rdy=lambda: (
                 any(_sl is None for _sl in s.pending_insert_load_slots)
                 and _lq_insert_room()
@@ -894,119 +1005,6 @@ class LSQParentCL(Component):
         # (read of state_* BEFORE increment), buffers dispatch fields to
         # pending_insert_store, and RETURNS sq_idx.  up_process forwards to
         # SQStoreCL.insert; up_clear commits the alloc increment.
-        def _insert_store_method():
-            def method(
-                seqnum,
-                tid,
-                pc,
-                is_atomic=False,
-                mem_size=0,
-                is_sc=False,
-                is_fence_store=False,
-                cache_maintenance=False,
-                cbo_type=0,
-                is_release=False,  # rv64ua: aq/rl release barrier (Tier-2)
-                barrier=False,  # ADR 0041: SQ barrier anchor bit (FENCE/aq
-                # placeholder: with is_fence_store=True; rl store: on the
-                # real entry — no extra placeholder).
-                dest_phys_reg=0,  # rv64ua: SC result dest (0/1) writeback
-                # ACT4 x0-poison fix (ruled (a)): SC result dest-existence
-                # bit (see insert_load's twin).  Default True = legacy
-                # callers; Dispatch stamps it explicitly (False for
-                # non-SC stores and for an x0-dest SC).
-                dest_valid=True,
-                amo_op="",  # rv64ua: AMO op (from mnemonic at dispatch)
-                force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
-                rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
-                alloc_no=0,  # P7: alloc position (range-check key)
-                # Design C: within-bundle program-order slot
-                # (Dispatch's view_idx). -1 = not supplied (loud error
-                # if a same-cycle pair is ever evaluated with it).
-                dispatch_slot=-1,
-            ):
-                # LSQ refactor (batch 3): per-thread capacity hard-raise
-                # (see insert_load; #122 rev 2: exact committed base term).
-                _outstanding = sum(
-                    1
-                    for _sl in s.pending_insert_store_slots
-                    if _sl is not None and _sl["tid"] == tid
-                )
-                _free = s.free_sq_entries(tid)
-                if _free - _outstanding < 1:
-                    raise RuntimeError(
-                        "insert_store: SQ per-thread capacity exceeded "
-                        f"(tid={tid} "
-                        f"free={_free} "
-                        f"outstanding={_outstanding}) — Dispatch must gate "
-                        "inserts on the bc_free_sq_entries broadcast"
-                    )
-                _slot_p = None
-                for _p in range(s.cfg_store_insert_ports):
-                    if s.pending_insert_store_slots[_p] is None:
-                        _slot_p = _p
-                        break
-                if _slot_p is None:
-                    raise RuntimeError(
-                        "insert_store: no free pending slot though rdy() "
-                        "claimed one (caller ignored rdy)"
-                    )
-                # Batch3-fix: same-cycle multi-insert offset (see the
-                # insert_load twin comment).
-                sq_idx = tid * s.cfg_sq_per_thread + (
-                    s.state_sq_alloc[tid] + _outstanding
-                ) % s.cfg_sq_per_thread
-                # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
-                # check_inst is a plain method (combinational SSIT+LFST read),
-                # NOT a CalleeIfcCL — called directly, returns 3-tuple
-                # (valid, ssid, producer_sq_idx) per ADR 0024 D5 REVERSAL
-                # (3rd return is now sq_idx, was seqnum).  The store needs its
-                # OWN ssid (for populate_lfst at dispatch + clear_lfst at
-                # translation); the producer_sq_idx is informational (stores
-                # don't stall on StoreSet predictions — only loads do).
-                valid, ssid, _producer_sq_idx = s.store_set.check_inst(pc)
-                # SQ entry's predicted_producer_seq is informational-only (not
-                # read by any mechanism); check_inst no longer returns a seqnum,
-                # so this stays 0.  The producer_sq_idx is captured for the SQ
-                # entry's predicted_producer_sq_idx field (debug).
-                # ADR 0024 D5 REVERSAL: store the SSID regardless of valid
-                # (the SSID is needed by clear_lfst at translation even if
-                # LFST is not currently populated — a prior same-SSID store
-                # may have populated it).  ssid=0 means no SSIT entry for this
-                # PC (no prediction possible → populate/clear skipped).
-                # rv64ua (D2): PLAIN atomics are SPECULATIVE — drop the blanket
-                # non_spec. Only SC (dest 0/1 produced at writeback => canWB must
-                # not wait for commit) and fences keep the commit-gated path.
-                s.pending_insert_store_slots[_slot_p] = {
-                    "sq_idx": sq_idx,
-                    "seqnum": seqnum,
-                    "tid": tid,
-                    "pc": pc,
-                    "is_atomic": is_atomic,
-                    "mem_size": mem_size,  # N2: ADR 0024 D6
-                    "is_sc": is_sc,  # N2: ADR 0024 D6
-                    "is_release": is_release,  # rv64ua
-                    "dest_phys_reg": dest_phys_reg,  # rv64ua SC
-                    "dest_valid": dest_valid,  # ACT4 x0-poison fix
-                    # R33: AMO-op name is a string protocol token shared across
-                    # dispatch_cl -> this slot -> sq_store_cl.  cl_check: allow=R33
-                    "amo_op": amo_op,  # rv64ua
-                    "is_fence_store": is_fence_store,  # ADR 0029
-                    "is_barrier": barrier,  # ADR 0041
-                    "force_virt": force_virt,  # Hypervisor
-                    "rob_idx": rob_idx,  # P1
-                    "alloc_no": alloc_no,  # P7
-                    "dispatch_slot": dispatch_slot,  # Design C
-                    "ssid": ssid,  # ADR 0024 D5 (N1)
-                    "non_spec": is_sc or is_fence_store,  # C4 / D2
-                    "cache_maintenance": cache_maintenance,  # ADR 0018
-                    "cbo_type": cbo_type,  # ADR 0018
-                    "producer_seq": 0,  # C2 (informational, stays 0)
-                    "producer_sq_idx": _producer_sq_idx if valid else 0,
-                    "processed": False,
-                }
-                return sq_idx
-
-            return method
 
         # LSQ refactor (batch 3): multi-slot rdy (see insert_load).
         def _sq_insert_room():
@@ -1021,7 +1019,7 @@ class LSQParentCL(Component):
             return True
 
         s.insert_store = CalleeIfcCL(
-            method=_insert_store_method(),
+            method=s._insert_store,
             rdy=lambda: (
                 any(_sl is None for _sl in s.pending_insert_store_slots)
                 and _sq_insert_room()
@@ -2273,11 +2271,13 @@ class LSQParentCL(Component):
                         # is_async=False: translation fault is combinational.
                         # DECISION 1 F3: fault_val is a FaultInfo descriptor —
                         # carry it so mtval = faulting VA reaches the trap.
-                        _fi = (
-                            fault_val
-                            if isinstance(fault_val, FaultInfo)
-                            else _make_fault_info_from_code(fault_val)
-                        )
+                        # DECISION 1: the producer (LQCore
+                        # _set_phys_addr) always returns a FaultInfo
+                        # -- its single return carries FaultInfo() or
+                        # a constructed descriptor in every arm, with
+                        # legacy ints normalized by as_fault_info at
+                        # its entry. No consumer-side coercion remains.
+                        _fi = fault_val
                         s.lsq_execute_resp(
                             LSQExecuteRespBundle.create_load(
                                 entry["seqnum"],
@@ -2849,15 +2849,6 @@ class LSQParentCL(Component):
         # read_operand_base_cl._make_direct_fault_info).
         def _make_fault_info():
             return FaultInfo()
-
-        # R32: construct-local factory for the legacy int-fault → FaultInfo
-        # normalization at the execute-resp boundary (fresh object; the
-        # bundle stores the reference).
-        def _make_fault_info_from_code(fault_val):
-            return FaultInfo(
-                fault_valid=(fault_val != 0),
-                fault_code=fault_val or 0,
-            )
 
         @update_ff
         def up_clear():

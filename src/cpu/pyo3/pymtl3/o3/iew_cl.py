@@ -223,9 +223,12 @@ class IEWCL(Component):
             as one beat only on True; on False it holds the bundle.
             """
             if need_resolve:
-                if all(
-                    lane is not None for lane in s.slot_resolve[tid]
-                ):
+                _all_res = True
+                for lane in s.slot_resolve[tid]:
+                    if lane is None:
+                        _all_res = False
+                        break
+                if _all_res:
                     return False
             if need_corrective:
                 if s.slot_squash_branch[tid] is not None:
@@ -263,9 +266,8 @@ class IEWCL(Component):
             its corrective -- which is what lets the single writer (R2)
             train it without the corrective training a second time.
             """
-            import os as _os_r
 
-            if _os_r.environ.get("BGE_DEBUG"):
+            if os.environ.get("BGE_DEBUG"):
                 print(
                     f"[IEW_RESOLVE] tid={tid} rob_idx={rob_idx} "
                     f"taken={taken} target=0x{target:x} mispred={mispredict}",
@@ -1201,10 +1203,10 @@ class IEWCL(Component):
             # one — the in-flight squash covers it or it is presented
             # when the slot frees.
             if s.violation_sink.pending_violation_queue:
-                _best = min(
-                    s.violation_sink.pending_violation_queue,
-                    key=lambda _v: _v[1],
-                )
+                _best = None
+                for _v in s.violation_sink.pending_violation_queue:
+                    if _best is None or _v[1] < _best[1]:
+                        _best = _v
                 if s.slot_squash_lsq[_best[0]] is None:
                     s.violation_sink.pending_violation_queue.remove(_best)
                     (
@@ -1258,12 +1260,15 @@ class IEWCL(Component):
 
             _any = False
             for tid in range(s.cfg_max_threads):
+                _any_res = False
+                for lane in s.slot_resolve[tid]:
+                    if lane is not None:
+                        _any_res = True
+                        break
                 if (
                     s.slot_squash_branch[tid] is not None
                     or s.slot_squash_lsq[tid] is not None
-                    or any(
-                        lane is not None for lane in s.slot_resolve[tid]
-                    )
+                    or _any_res
                 ):
                     _any = True
                     break
@@ -1304,9 +1309,8 @@ class IEWCL(Component):
                         _rob_idx,
                         _sre_id,
                     ) = _bs
-                    import os as _os_mv
 
-                    if _os_mv.environ.get("DF_TRACE_P175"):
+                    if os.environ.get("DF_TRACE_P175"):
                         print(
                             f"[IEW_MISPRED] seq={_seq} target=0x{_target:x}",
                             flush=True,
@@ -1343,9 +1347,8 @@ class IEWCL(Component):
                         _load_sre_id,
                         _kind,
                     ) = _ls
-                    import os as _os_mv2
 
-                    if _os_mv2.environ.get("DF_TRACE_P175"):
+                    if os.environ.get("DF_TRACE_P175"):
                         print(
                             f"[IEW_MEMVIOL] load_seq={_load_seq} "
                             f"load_pc=0x{_load_pc:x}",

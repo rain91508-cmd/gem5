@@ -574,9 +574,8 @@ class ScoreboardCL(Component):
                     if req.sb_unset_valid[slot]:
                         phys = req.sb_unset_phys_reg[slot]
                         idx = phys.flat_index
-                        import os as _os_sb
 
-                        if _os_sb.environ.get("BGE_DEBUG") and (
+                        if os.environ.get("BGE_DEBUG") and (
                             idx >= 800 or idx >= s.cfg_num_phys_regs
                         ):
                             print(
@@ -590,11 +589,10 @@ class ScoreboardCL(Component):
                         buf.valid = True
                         buf.phys_reg = phys
                         if idx == _sb_trace_idx:
-                            import sys as _sys
 
                             print(
                                 f"[SB_TRACE cyc={s._state_sb_trace_cyc}] unsetReg(P{idx}) slot={slot} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}",
-                                file=_sys.stderr,
+                                file=sys.stderr,
                             )
 
         def _unset_req_rdy():
@@ -630,11 +628,10 @@ class ScoreboardCL(Component):
                         buf.valid = True
                         buf.phys_reg = phys
                         if idx == _sb_trace_idx:
-                            import sys as _sys
 
                             print(
                                 f"[SB_TRACE cyc={s._state_sb_trace_cyc}] setRegSquash(P{idx}) slot={slot} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}",
-                                file=_sys.stderr,
+                                file=sys.stderr,
                             )
 
         def _set_req_rdy():
@@ -695,11 +692,10 @@ class ScoreboardCL(Component):
                     ) & ~unset_bypass
                     resp.sb_query_ready[slot] = bool(ready)
                     if idx == _sb_trace_idx:
-                        import sys as _sys
 
                         print(
                             f"[SB_TRACE cyc={s._state_sb_trace_cyc}] query(P{idx}) slot={slot} -> ready={bool(ready)} state={s.state_reg_scoreboard[idx]} sq_bp={sq_bypass} un_bp={unset_bypass} pid={s.state_producer_id[idx]}",
-                            file=_sys.stderr,
+                            file=sys.stderr,
                         )
             return resp
 
@@ -735,11 +731,10 @@ class ScoreboardCL(Component):
             idx = flat
             j = _wb_place(phys_reg, idx)
             if j >= 0 and idx == _sb_trace_idx:
-                import sys as _sys
 
                 print(
                     f"[SB_TRACE cyc={s._state_sb_trace_cyc}] setReg(wb)(P{idx}) slot={j} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}",
-                    file=_sys.stderr,
+                    file=sys.stderr,
                 )
 
         def _wb_set_req_rdy():

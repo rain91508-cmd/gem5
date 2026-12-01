@@ -135,6 +135,7 @@ def format CmPopretz(*flags) {{
             sp = sp + stack_adj
             result_0 = sp
             new_npc = operands.sp + stack_adj  # placeholder
+            NPC = new_npc
             stack_op = 2
             reg_values = [0] * num_regs
             mem_base = 0
@@ -186,6 +187,7 @@ def format CmPopret(*flags) {{
             sp = sp + stack_adj
             result_0 = sp
             new_npc = operands.sp + stack_adj  # placeholder
+            NPC = new_npc
             stack_op = 3
             reg_values = [0] * num_regs
             mem_base = 0

@@ -67,6 +67,7 @@ from .interfaces.bpu_btb_ifc_v2 import (
 )
 from .interfaces.types import BranchType
 from .params import O3Params as P
+import os as _os_pe
 
 # ---------------------------------------------------------------------------
 # Window geometry (spec §7): slots = FT_SIZE / minInstSize, with minInstSize = 2
@@ -1287,7 +1288,6 @@ class BTBBankV2CL(Component):
                 victim = s._next_lru[set_idx][s._cfg_ways - 1 - k]
                 if victim == keep_way:
                     continue
-                import os as _os_pe
 
                 if _os_pe.environ.get("BTB_POOL_EVICT_DEBUG"):
                     # R24: no dynamic allocation even inside a diagnostic — the

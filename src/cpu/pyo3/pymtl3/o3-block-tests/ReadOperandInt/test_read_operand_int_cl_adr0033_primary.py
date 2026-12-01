@@ -40,11 +40,13 @@ def _make_inst(seqnum=42, tid=0, op_class='INT_ALU_RR',
                 for i in range(num_src)]
     dest_regs = [PhysRegId(reg_class=REG_CLASS_INT, index=i+10, flat_index=i+10)
                  for i in range(num_dest)]
-    return type('MockInst', (), {
-        'seqnum': seqnum, 'tid': tid, 'op_class': op_class,
-        'numSrcRegs': num_src, 'numDestRegs': num_dest,
-        'phys_src_reg': src_regs, 'phys_dest_reg': dest_regs,
-    })()
+    from o3.interfaces.inst_snapshot_ifc import InstSnapshot
+
+    return InstSnapshot(
+        seqnum=seqnum, tid=tid, op_class=op_class,
+        num_src_regs=num_src, num_dest_regs=num_dest,
+        phys_src_reg=src_regs, phys_dest_reg=dest_regs,
+    )
 
 
 class TestBypassQueryInterface:

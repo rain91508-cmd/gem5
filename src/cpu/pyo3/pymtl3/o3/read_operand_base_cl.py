@@ -37,6 +37,18 @@ from .interfaces.types import (
 from .params import O3Params as P
 
 
+def _make_direct_fault_info(
+    fault_code, fault_addr, fault_addr2=0, fault_inst=0
+):
+    return FaultInfo(
+        fault_valid=True,
+        fault_code=fault_code,
+        fault_addr=fault_addr,
+        fault_addr2=fault_addr2,
+        fault_inst=fault_inst,
+    )
+
+
 class ReadOperandBaseCL(Component):
     """Base ReadOperand: Phase A operand read + handoff.
 
@@ -50,6 +62,72 @@ class ReadOperandBaseCL(Component):
       - @update_once: process state_fromiq → rf_read → handoff
         (1-tick buffered: fromIQ → pending_fromiq → @update_ff → state_fromiq → @update_once)
     """
+
+    def _make_direct_complete_bundle(s,
+        inst, rob_idx, wbinfo, fault, sre_id=-1
+    ):
+        return FUCompleteBundle(
+            valid=True,
+            seqnum=inst.seqnum if inst else 0,
+            tid=inst.tid if inst else 0,
+            rob_idx=rob_idx,
+            # P7: alloc position (dispatch-stamped inst attribute).
+            alloc_no=getattr(inst, "alloc_no", 0),
+            sre_id=sre_id,
+            dest_count=inst.num_dest_regs if inst else 0,
+            wbinfo=wbinfo,
+            fault_detect=(fault is not None),
+            fault_type=fault if fault is not None else 0,
+            fault_info=(
+                _make_direct_fault_info(
+                    fault,
+                    getattr(inst, "fault_addr", 0)
+                    or getattr(inst, "pc", 0),
+                    getattr(inst, "fault_addr2", 0),
+                    getattr(inst, "fault_inst", 0),
+                )
+                if fault is not None
+                else None
+            ),
+        )
+
+    # --- Layer 1: fromIQ CalleeIfcCL ---
+    # Buffers the IQ issue request. Committed to state_fromiq by
+    # @update_ff, processed by @update_once in the next tick.
+
+    def _stamp_trigger_metadata(s,inst):
+        if inst is None:
+            return
+        _tid = getattr(inst, "tid", 0)
+        inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
+        # ADR 0040 Mechanism 2: stamp the mstatus/medeleg/mtvec snapshot
+        # on EVERY instruction (not just SYSTEM_PRIV) so the FUPool's
+        # fault-update dict (computed for ANY faulted instruction — e.g.
+        # a store page fault) can apply the correct medeleg delegation
+        # (S-mode stvec vs M-mode mtvec) and mstatus MPP/MPIE/MIE update.
+        # rv64si-p-dirty: a delegated S-mode store-page-fault needs
+        # medeleg_pre; without it the fault wrongly takes the M-mode
+        # path (redirect to mtvec instead of stvec). The SYSTEM_PRIV
+        # block below re-reads mstatus into inst.mstatus_pre for the
+        # SFU's return instructions — harmless duplication; the
+        # non-SYSTEM_PRIV stamp here covers faulted loads/stores/ALU.
+        try:
+            _mst_all = s.csr_read(_tid, 0x300)
+            inst.mstatus_pre = _mst_all
+            inst.medeleg_pre = s.csr_read(_tid, 0x302)
+            inst.mtvec_pre = s.csr_read(_tid, 0x305)
+            inst.stvec_pre = s.csr_read(_tid, 0x105)
+        except Exception:
+            pass
+        inst.trigger_snapshot = s.read_triggers(_tid)
+
+    # --- Layer 2-4: @update_once ---
+    # Reads committed state_fromiq (set by @update_ff from previous
+    # tick's fromIQ() calls). This is a 1-tick buffered path.
+    # CL 5-layer pattern: after processing, sets _pending_fromiq_clear
+    # (a next_ variable). @update_ff consumes the flag to clear
+    # state_fromiq, preserving 1-tick back-to-back latency via the
+    # rdy check that includes _pending_fromiq_clear.
 
     def construct(
         s,
@@ -130,49 +208,6 @@ class ReadOperandBaseCL(Component):
         # _make_bpu_req/_make_dr_pop_resp).  Fresh object per call — WB
         # stores the bundle reference in state_completion_buf, so a
         # shared pre-allocated bundle would alias across cycles.
-        def _make_direct_fault_info(
-            fault_code, fault_addr, fault_addr2=0, fault_inst=0
-        ):
-            return FaultInfo(
-                fault_valid=True,
-                fault_code=fault_code,
-                fault_addr=fault_addr,
-                fault_addr2=fault_addr2,
-                fault_inst=fault_inst,
-            )
-
-        def _make_direct_complete_bundle(
-            inst, rob_idx, wbinfo, fault, sre_id=-1
-        ):
-            return FUCompleteBundle(
-                valid=True,
-                seqnum=inst.seqnum if inst else 0,
-                tid=inst.tid if inst else 0,
-                rob_idx=rob_idx,
-                # P7: alloc position (dispatch-stamped inst attribute).
-                alloc_no=getattr(inst, "alloc_no", 0),
-                sre_id=sre_id,
-                dest_count=inst.numDestRegs if inst else 0,
-                wbinfo=wbinfo,
-                fault_detect=(fault is not None),
-                fault_type=fault if fault is not None else 0,
-                fault_info=(
-                    _make_direct_fault_info(
-                        fault,
-                        getattr(inst, "fault_addr", 0)
-                        or getattr(inst, "pc", 0),
-                        getattr(inst, "fault_addr2", 0),
-                        getattr(inst, "fault_inst", 0),
-                    )
-                    if fault is not None
-                    else None
-                ),
-            )
-
-        # --- Layer 1: fromIQ CalleeIfcCL ---
-        # Buffers the IQ issue request. Committed to state_fromiq by
-        # @update_ff, processed by @update_once in the next tick.
-
         def _fromiq_method(req):
             s.pending_fromiq = req
 
@@ -217,9 +252,9 @@ class ReadOperandBaseCL(Component):
                 buf = s.state_fromiq if i == 0 else s.pending_fromiq
                 if buf is not None and buf.inst is not None:
                     inst = buf.inst
-                    if hasattr(inst, "tid") and inst.tid == tid:
+                    if inst.tid == tid:
                         # P7: position-domain mark.
-                        if getattr(inst, "alloc_no", -1) > boundary_pos:
+                        if inst.alloc_no > boundary_pos:
                             buf.squashed = True
 
         s.ic_squash = CalleeIfcCL(
@@ -241,63 +276,11 @@ class ReadOperandBaseCL(Component):
 
         # R32: construct-local helper — stamp priv_mode + MCONTROL trigger
         # snapshot on a dispatched instruction (plan-set Problem 1, GRILL
-        # DECISION 1). Guards against unwired CallerIfcCL ports (block
-        # tests): a CallerPort's inner .method is None when unwired, while
-        # a block-test mock REPLACES .method with a plain lambda. Calling
-        # through the interface (s.csr_read / s.read_triggers) for mocks
-        # and through the CallerPort's inner method for real wiring keeps
-        # R32 happy (interface calls and non-s.attribute calls are exempt).
-        def _stamp_trigger_metadata(inst):
-            if inst is None:
-                return
-            _tid = getattr(inst, "tid", 0)
-            _csr_m = getattr(s.csr_read, "method", None)
-            if _csr_m is not None:
-                if hasattr(_csr_m, "method"):
-                    if _csr_m.method is not None:
-                        inst.priv_mode = _csr_m.method(_tid, MISCREG_PRV_KEY)
-                else:
-                    inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
-            # ADR 0040 Mechanism 2: stamp the mstatus/medeleg/mtvec snapshot
-            # on EVERY instruction (not just SYSTEM_PRIV) so the FUPool's
-            # fault-update dict (computed for ANY faulted instruction — e.g.
-            # a store page fault) can apply the correct medeleg delegation
-            # (S-mode stvec vs M-mode mtvec) and mstatus MPP/MPIE/MIE update.
-            # rv64si-p-dirty: a delegated S-mode store-page-fault needs
-            # medeleg_pre; without it the fault wrongly takes the M-mode
-            # path (redirect to mtvec instead of stvec). The SYSTEM_PRIV
-            # block below re-reads mstatus into inst.mstatus_pre for the
-            # SFU's return instructions — harmless duplication; the
-            # non-SYSTEM_PRIV stamp here covers faulted loads/stores/ALU.
-            if _csr_m is not None:
-                _meth = (
-                    _csr_m.method
-                    if hasattr(_csr_m, "method") and _csr_m.method is not None
-                    else s.csr_read
-                )
-                try:
-                    _mst_all = _meth(_tid, 0x300)
-                    inst.mstatus_pre = _mst_all
-                    inst.medeleg_pre = _meth(_tid, 0x302)
-                    inst.mtvec_pre = _meth(_tid, 0x305)
-                    inst.stvec_pre = _meth(_tid, 0x105)
-                except Exception:
-                    pass
-            _trig_m = getattr(s.read_triggers, "method", None)
-            if _trig_m is not None:
-                if hasattr(_trig_m, "method"):
-                    if _trig_m.method is not None:
-                        inst.trigger_snapshot = _trig_m.method(_tid)
-                else:
-                    inst.trigger_snapshot = s.read_triggers(_tid)
-
-        # --- Layer 2-4: @update_once ---
-        # Reads committed state_fromiq (set by @update_ff from previous
-        # tick's fromIQ() calls). This is a 1-tick buffered path.
-        # CL 5-layer pattern: after processing, sets _pending_fromiq_clear
-        # (a next_ variable). @update_ff consumes the flag to clear
-        # state_fromiq, preserving 1-tick back-to-back latency via the
-        # rdy check that includes _pending_fromiq_clear.
+        # DECISION 1). The csr_read / read_triggers ports are always
+        # connected (IEW wires both to CSRFile for every cluster;
+        # block tests attach mocks to the port itself), so the
+        # calls go directly through the interface - interface
+        # calls are R32-exempt.
         @update_once
         def up_process():
             if s.state_fromiq is None:
@@ -315,7 +298,7 @@ class ReadOperandBaseCL(Component):
             # all actual source registers are processed.
             # R24: pre-allocate to max size (no dynamic append).
             operands = [None] * s.cfg_max_src_regs
-            num_src = inst.numSrcRegs if inst else 0
+            num_src = inst.num_src_regs if inst else 0
             for s_idx in range(s.cfg_max_src_regs):
                 if s_idx >= num_src:
                     break
@@ -338,7 +321,7 @@ class ReadOperandBaseCL(Component):
             # the trigger's m/s/u mode-enable check and the snapshot for
             # address matching — for all op classes, not just CSR/system
             # (the gated priv_mode reads below are a subset of this).
-            _stamp_trigger_metadata(inst)
+            s._stamp_trigger_metadata(inst)
 
             # MRET/SRET/MNRET return-from-trap handling: read mepc/sepc
             # and priv_mode from CSRFile at Execute time so the FU pool
@@ -403,11 +386,7 @@ class ReadOperandBaseCL(Component):
             if inst is not None and getattr(inst, "category", "") == "CSR":
                 if s.csr_read.method is not None:
                     _tid = getattr(inst, "tid", 0)
-                    raw_mach = (
-                        int(inst.machInst._value)
-                        if hasattr(inst.machInst, "_value")
-                        else int(inst.machInst)
-                    )
+                    raw_mach = inst.mach_inst
                     _csr_num = (raw_mach >> 20) & 0xFFF
                     # D9: fcsr-family CSR ops (0x001/0x002/0x003) read the
                     # renamed fflags phys value (operands[fflags_src] — the
@@ -416,7 +395,7 @@ class ReadOperandBaseCL(Component):
                     # the latest spec value, eliminating the WAR-ordering
                     # hazard that the non-renamed CSRFile location caused.
                     if _csr_num in (0x001, 0x002, 0x003):
-                        _fflags_src_idx = inst.numSrcRegs - 1
+                        _fflags_src_idx = inst.num_src_regs - 1
                         inst.csr_val = (
                             operands[_fflags_src_idx]
                             if (
@@ -456,7 +435,7 @@ class ReadOperandBaseCL(Component):
             # Gate to IsFloating (covers LSU_FLOAT_STORE/LSU_FLOAT_LOAD and
             # all FPU_* categories) so non-FP instructions never get the
             # attribute — FUPool's check relies on the getattr default.
-            if inst is not None and getattr(inst, "IsFloating", False):
+            if inst is not None and inst.is_floating:
                 if s.csr_read.method is not None:
                     _tid = getattr(inst, "tid", 0)
                     inst.mstatus_fs = (s.csr_read(_tid, 0x300) >> 13) & 0x3
@@ -483,14 +462,14 @@ class ReadOperandBaseCL(Component):
             # IALIGN=32 (misa.C == 0). Mirror the mstatus_fs / priv_mode
             # patterns. FUPool reads inst.misa_c via getattr default 1.
             # (MRET's own pre-read lives in the SYSTEM_PRIV block above.)
-            if inst is not None and getattr(inst, "IsControl", False):
+            if inst is not None and inst.is_control:
                 if s.csr_read.method is not None:
                     _tid = getattr(inst, "tid", 0)
                     inst.misa_c = (s.csr_read(_tid, 0x301) >> 2) & 0x1
 
             # Build WBInfo from Instruction object (D1)
             # R_FV04: no ListComp — use explicit loop with pre-allocated array.
-            num_dest = inst.numDestRegs if inst else 0
+            num_dest = inst.num_dest_regs if inst else 0
             _dest_phys_reg = [0] * s.cfg_max_dest_regs
             for d in range(s.cfg_max_dest_regs):
                 if d >= num_dest:
@@ -514,11 +493,7 @@ class ReadOperandBaseCL(Component):
                 # silently skipped.
                 if getattr(inst, "category", "") == "CSR":
                     try:
-                        raw_mach = (
-                            int(inst.machInst._value)
-                            if hasattr(inst.machInst, "_value")
-                            else int(inst.machInst)
-                        )
+                        raw_mach = inst.mach_inst
                     except (AttributeError, TypeError, ValueError):
                         raw_mach = None
                     if not wbinfo.csr_num and raw_mach is not None:
@@ -570,12 +545,8 @@ class ReadOperandBaseCL(Component):
             # NOT for squashed instructions (those go through FUPool with
             # squashed=True per the lazy squash design).
             fu_idx = req.fu_idx
-            fault = getattr(inst, "fault", None) if inst else None
-            predicate = (
-                inst.readPredicate()
-                if inst and hasattr(inst, "readPredicate")
-                else True
-            )
+            fault = inst.fault if inst and inst.fault else None
+            predicate = inst.predicate if inst else True
 
             if fu_idx == P.NoNeedFU or (fault is not None) or (not predicate):
                 # Short-circuit: fire direct_complete instead of fu_operand
@@ -597,7 +568,7 @@ class ReadOperandBaseCL(Component):
                 # preserving their delivered tval exactly.
                 # R32: construction moved to _make_direct_complete_bundle
                 # (construct-local helper).
-                bundle = _make_direct_complete_bundle(
+                bundle = s._make_direct_complete_bundle(
                     inst, _rob_idx, wbinfo, fault, _sre_id
                 )
                 s.direct_complete(bundle)
@@ -613,24 +584,12 @@ class ReadOperandBaseCL(Component):
                 # once. Idempotent: the IQ cluster's _fu_real_complete_method
                 # deallocs only if the slot is still valid, so a redundant fire
                 # on a reused/already-leaked slot is a no-op.
-                # Only fire if completion_done is actually connected/wire-able
-                # (it is wired via s.iq.fu_real_complete //= in IEWCL).  Follow
-                # the _stamp_trigger_metadata idiom (above): a real CallerIfcCL's
-                # inner .method is a CallerPort wrapper whose OWN .method is None
-                # when unwired -- so the naive `s.completion_done.method is not
-                # None` is ALWAYS truthy and calling an unwired port raises
-                # TypeError.  Distinguish by hasattr(.method, "method"):
-                #   - CallerPort wrapper: resolvable net lives on .method.method
-                #     (None when unwired, the callee callable when //= wired).
-                #   - plain-lambda block-test mock: fire directly.
-                _cd_m = getattr(s.completion_done, "method", None)
-                if _cd_m is not None:
-                    if (
-                        hasattr(_cd_m, "method") and _cd_m.method is not None
-                    ) or not hasattr(_cd_m, "method"):
-                        s.completion_done(
-                            wbinfo.cluster_id, wbinfo.iq_local_id
-                        )
+                # completion_done is always connected (IEW wires
+                # it to s.iq.fu_real_complete for every cluster),
+                # so fire it directly.
+                s.completion_done(
+                    wbinfo.cluster_id, wbinfo.iq_local_id
+                )
                 # CL 5-layer: signal clear to @update_ff (preserves 1-tick latency)
                 s._pending_fromiq_clear = True
                 return
@@ -646,7 +605,7 @@ class ReadOperandBaseCL(Component):
                     operands_data=operands[:num_src],
                     op_class=inst.op_class if inst else "No_OpClass",
                     seqnum=inst.seqnum if inst else 0,
-                    dest_count=inst.numDestRegs if inst else 0,
+                    dest_count=inst.num_dest_regs if inst else 0,
                     fu_idx=req.fu_idx,
                     squashed=req.squashed,
                     uop_type=req.uop_type,  # ADR 0030

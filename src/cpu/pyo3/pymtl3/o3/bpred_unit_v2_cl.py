@@ -4763,9 +4763,8 @@ class BPredUnitV2CL(Component):
             # train at all.
             arms = taken
             if _is_cond_class(bt) and (resident or arms):
-                import os as _os_res
 
-                if _os_res.environ.get("BGE_DEBUG"):
+                if os.environ.get("BGE_DEBUG"):
                     print(
                         f"[BPU_TRAIN] bb={anchor} pc=0x{pc:x} taken={taken} "
                         f"resident={resident} arms={arms} "

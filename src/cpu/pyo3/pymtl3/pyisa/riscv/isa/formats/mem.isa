@@ -36,19 +36,14 @@
 // Python Load instruction class template
 def template LoadDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -60,27 +55,21 @@ class %(class_name)s(Instruction):
 %(op_wb)s
         return None
 
+
 }};
 
 def template LoadPhasedDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-    # Instruction category
-%(category_attr)s
-    # Memory access size (bytes)
-    mem_size = %(mem_size)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+%(category_attr)s
+        self.mem_size = %(mem_size)s
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -101,24 +90,20 @@ class %(class_name)s(Instruction):
         result = LsuEaResult(eff_addr=EA)
         return result
 
+
 }};
 
 // Python Store instruction class template
 def template StoreDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -130,27 +115,21 @@ class %(class_name)s(Instruction):
 %(op_wb)s
         return None
 
+
 }};
 
 def template StorePhasedDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-    # Instruction category
-%(category_attr)s
-    # Memory access size (bytes)
-    mem_size = %(mem_size)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+%(category_attr)s
+        self.mem_size = %(mem_size)s
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -171,6 +150,7 @@ class %(class_name)s(Instruction):
 %(phased_memacc_code)s
         result = LsuStoreComputeResult(eff_addr=EA, store_data=store_data)
         return result
+
 
 }};
 
@@ -363,19 +343,14 @@ def format HyperStore(memacc_code, ea_code={{EA = rvSext(Rs1 + offset)}},
 // AMO formats
 def template AmoDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -387,25 +362,20 @@ class %(class_name)s(Instruction):
 %(op_wb)s
         return None
 
+
 }};
 
 def template AmoPhasedDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-    # Instruction category
-%(category_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+%(category_attr)s
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -425,6 +395,7 @@ class %(class_name)s(Instruction):
 %(ea_code)s
         result = LsuEaResult(eff_addr=EA)
         return result
+
 
 }};
 

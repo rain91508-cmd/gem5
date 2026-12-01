@@ -392,11 +392,16 @@ decode QUADRANT default Unknown::unknown() {
             0x1: decode RC2 {
                 0x0: decode RC1 {
                     0x0: SystemOp::c_ebreak({{
-                        misa = xc.readMiscReg(MISCREG_ISA)
-                        virtualized = misa.rvh and virtualizationEnabled(xc)
-                        # NB: Semihosting spec requires uncompressed ebreak,
-                        # so this instruction does not check for semihosting.
-                        raise BreakpointFault(xc.pcState(), virtualized)
+                        if 'operands' in dir():
+                            # Pure compute() path: no xc access; the
+                            # fault payload is not consumed anywhere.
+                            raise BreakpointFault(0, False)
+                        else:
+                            misa = xc.readMiscReg(MISCREG_ISA)
+                            virtualized = misa.rvh and virtualizationEnabled(xc)
+                            # NB: Semihosting spec requires uncompressed ebreak,
+                            # so this instruction does not check for semihosting.
+                            raise BreakpointFault(xc.pcState(), virtualized)
                     }}, IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                     default: CJump::c_jalr({{
                         ra = rvSext(NPC)
@@ -414,13 +419,19 @@ decode QUADRANT default Unknown::unknown() {
                 0x0: decode CFUNCT6LOW3 {
                     0x0: decode JTINDEX5TO7 {
                         0x0: CmJalt::cm_jt({{
-                            jvt = xc.read_misc_reg(MISCREG_JVT)
+                            if 'operands' in dir():
+                                jvt = operands.jvt
+                            else:
+                                jvt = xc.read_misc_reg(MISCREG_JVT)
                             base = bits(jvt, 63, 6) << 6
                             imm = JTINDEX(self.machInst) << 3
                             NPC = rvSext((base + imm) & ~0x1)
                         }}, IsIndirectControl, IsUncondControl);
                         default: CmJalt::cm_jalt({{
-                            jvt = xc.read_misc_reg(MISCREG_JVT)
+                            if 'operands' in dir():
+                                jvt = operands.jvt
+                            else:
+                                jvt = xc.read_misc_reg(MISCREG_JVT)
                             base = bits(jvt, 63, 6) << 6
                             imm = JTINDEX(self.machInst) << 3
                             ra = rvSext(NPC)
@@ -640,40 +651,171 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x1: VlIndexOp::vluxei8_v({{
-                    Vd_vu[vdElemIdx] = Mem_vc
+                    # Vector indexed unordered load (8-bit indices)
+                    vd = VD(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 8
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_memory(addr, eewb)
+                        xc.write_vec_element(vd, i, sew, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_ub[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedLoadOp);
                 0x2: decode NF {
                     format VlStrideOp {
                         0x0: vlse8_v({{
-                            Vd_ub[microIdx] = Mem_vc
+                            # Vector strided load (8-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 8
+                            eewb = 1
+                            for i in range(vl):
+                                addr = base_addr + i * stride
+                                elem_val = xc.read_memory(addr, eewb)
+                                xc.write_vec_element(vd, i, eew, elem_val)
                         }}, inst_flags=SimdStridedLoadOp);
                         0x1: vlsseg2e8_v({{
-                            Vd_ub[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=2, 8-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 8
+                            eewb = 1
+                            for i in range(vl):
+                                for f in range(2):
+                                    addr = base_addr + (i * 2 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 2 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x2: vlsseg3e8_v({{
-                            Vd_ub[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=3, 8-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 8
+                            eewb = 1
+                            for i in range(vl):
+                                for f in range(3):
+                                    addr = base_addr + (i * 3 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 3 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x3: vlsseg4e8_v({{
-                            Vd_ub[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=4, 8-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 8
+                            eewb = 1
+                            for i in range(vl):
+                                for f in range(4):
+                                    addr = base_addr + (i * 4 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 4 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x4: vlsseg5e8_v({{
-                            Vd_ub[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=5, 8-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 8
+                            eewb = 1
+                            for i in range(vl):
+                                for f in range(5):
+                                    addr = base_addr + (i * 5 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 5 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x5: vlsseg6e8_v({{
-                            Vd_ub[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=6, 8-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 8
+                            eewb = 1
+                            for i in range(vl):
+                                for f in range(6):
+                                    addr = base_addr + (i * 6 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 6 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x6: vlsseg7e8_v({{
-                            Vd_ub[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=7, 8-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 8
+                            eewb = 1
+                            for i in range(vl):
+                                for f in range(7):
+                                    addr = base_addr + (i * 7 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 7 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x7: vlsseg8e8_v({{
-                            Vd_ub[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=8, 8-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 8
+                            eewb = 1
+                            for i in range(vl):
+                                for f in range(8):
+                                    addr = base_addr + (i * 8 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 8 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                     }
                 }
                 0x3: VlIndexOp::vloxei8_v({{
-                    Vd_vu[vdElemIdx] = Mem_vc
+                    # Vector indexed ordered load (8-bit indices)
+                    vd = VD(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 8
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_memory(addr, eewb)
+                        xc.write_vec_element(vd, i, sew, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_ub[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedLoadOp);
@@ -721,16 +863,52 @@ decode QUADRANT default Unknown::unknown() {
                     0x08: decode NF {
                         format VlWholeOp {
                             0x0: vl1re16_v({{
-                                Vd_uh[i] = Mem_vc
+                                # Vector whole-register load (1 register(s), 16-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 16
+                                eewb = 2
+                                for i in range(8):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                             0x1: vl2re16_v({{
-                                Vd_uh[i] = Mem_vc
+                                # Vector whole-register load (2 register(s), 16-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 16
+                                eewb = 2
+                                for i in range(16):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                             0x3: vl4re16_v({{
-                                Vd_uh[i] = Mem_vc
+                                # Vector whole-register load (4 register(s), 16-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 16
+                                eewb = 2
+                                for i in range(32):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                             0x7: vl8re16_v({{
-                                Vd_uh[i] = Mem_vc
+                                # Vector whole-register load (8 register(s), 16-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 16
+                                eewb = 2
+                                for i in range(64):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                         }
                     }
@@ -781,40 +959,171 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x1: VlIndexOp::vluxei16_v({{
-                    Vd_vu[vdElemIdx] = Mem_vc
+                    # Vector indexed unordered load (16-bit indices)
+                    vd = VD(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 16
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_memory(addr, eewb)
+                        xc.write_vec_element(vd, i, sew, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_uh[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedLoadOp);
                 0x2: decode NF {
                     format VlStrideOp {
                         0x0: vlse16_v({{
-                            Vd_uh = Mem_vc
+                            # Vector strided load (16-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 16
+                            eewb = 2
+                            for i in range(vl):
+                                addr = base_addr + i * stride
+                                elem_val = xc.read_memory(addr, eewb)
+                                xc.write_vec_element(vd, i, eew, elem_val)
                         }}, inst_flags=SimdStridedLoadOp);
                         0x1: vlsseg2e16_v({{
-                            Vd_uh = Mem_vc
+                            # Vector strided segment load (nf=2, 16-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 16
+                            eewb = 2
+                            for i in range(vl):
+                                for f in range(2):
+                                    addr = base_addr + (i * 2 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 2 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x2: vlsseg3e16_v({{
-                            Vd_uh = Mem_vc
+                            # Vector strided segment load (nf=3, 16-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 16
+                            eewb = 2
+                            for i in range(vl):
+                                for f in range(3):
+                                    addr = base_addr + (i * 3 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 3 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x3: vlsseg4e16_v({{
-                            Vd_uh = Mem_vc
+                            # Vector strided segment load (nf=4, 16-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 16
+                            eewb = 2
+                            for i in range(vl):
+                                for f in range(4):
+                                    addr = base_addr + (i * 4 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 4 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x4: vlsseg5e16_v({{
-                            Vd_uh = Mem_vc
+                            # Vector strided segment load (nf=5, 16-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 16
+                            eewb = 2
+                            for i in range(vl):
+                                for f in range(5):
+                                    addr = base_addr + (i * 5 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 5 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x5: vlsseg6e16_v({{
-                            Vd_uh = Mem_vc
+                            # Vector strided segment load (nf=6, 16-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 16
+                            eewb = 2
+                            for i in range(vl):
+                                for f in range(6):
+                                    addr = base_addr + (i * 6 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 6 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x6: vlsseg7e16_v({{
-                            Vd_uh = Mem_vc
+                            # Vector strided segment load (nf=7, 16-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 16
+                            eewb = 2
+                            for i in range(vl):
+                                for f in range(7):
+                                    addr = base_addr + (i * 7 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 7 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x7: vlsseg8e16_v({{
-                            Vd_uh = Mem_vc
+                            # Vector strided segment load (nf=8, 16-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 16
+                            eewb = 2
+                            for i in range(vl):
+                                for f in range(8):
+                                    addr = base_addr + (i * 8 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 8 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                     }
                 }
                 0x3: VlIndexOp::vloxei16_v({{
-                    Vd_vu[vdElemIdx] = Mem_vc
+                    # Vector indexed ordered load (16-bit indices)
+                    vd = VD(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 16
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_memory(addr, eewb)
+                        xc.write_vec_element(vd, i, sew, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_uh[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedLoadOp);
@@ -862,16 +1171,52 @@ decode QUADRANT default Unknown::unknown() {
                     0x08: decode NF {
                         format VlWholeOp {
                             0x0: vl1re32_v({{
-                                Vd_uw = Mem_vc
+                                # Vector whole-register load (1 register(s), 32-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 32
+                                eewb = 4
+                                for i in range(4):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                             0x1: vl2re32_v({{
-                                Vd_uw = Mem_vc
+                                # Vector whole-register load (2 register(s), 32-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 32
+                                eewb = 4
+                                for i in range(8):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                             0x3: vl4re32_v({{
-                                Vd_uw = Mem_vc
+                                # Vector whole-register load (4 register(s), 32-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 32
+                                eewb = 4
+                                for i in range(16):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                             0x7: vl8re32_v({{
-                                Vd_uw = Mem_vc
+                                # Vector whole-register load (8 register(s), 32-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 32
+                                eewb = 4
+                                for i in range(32):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                         }
                     }
@@ -922,40 +1267,171 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x1: VlIndexOp::vluxei32_v({{
-                    Vd_vu[vdElemIdx] = Mem_vc
+                    # Vector indexed unordered load (32-bit indices)
+                    vd = VD(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 32
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_memory(addr, eewb)
+                        xc.write_vec_element(vd, i, sew, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_uw[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedLoadOp);
                 0x2: decode NF {
                     format VlStrideOp {
                         0x0: vlse32_v({{
-                            Vd_uw[microIdx] = Mem_vc
+                            # Vector strided load (32-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 32
+                            eewb = 4
+                            for i in range(vl):
+                                addr = base_addr + i * stride
+                                elem_val = xc.read_memory(addr, eewb)
+                                xc.write_vec_element(vd, i, eew, elem_val)
                         }}, inst_flags=SimdStridedLoadOp);
                         0x1: vlsseg2e32_v({{
-                            Vd_uw[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=2, 32-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 32
+                            eewb = 4
+                            for i in range(vl):
+                                for f in range(2):
+                                    addr = base_addr + (i * 2 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 2 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x2: vlsseg3e32_v({{
-                            Vd_uw[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=3, 32-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 32
+                            eewb = 4
+                            for i in range(vl):
+                                for f in range(3):
+                                    addr = base_addr + (i * 3 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 3 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x3: vlsseg4e32_v({{
-                            Vd_uw[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=4, 32-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 32
+                            eewb = 4
+                            for i in range(vl):
+                                for f in range(4):
+                                    addr = base_addr + (i * 4 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 4 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x4: vlsseg5e32_v({{
-                            Vd_uw[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=5, 32-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 32
+                            eewb = 4
+                            for i in range(vl):
+                                for f in range(5):
+                                    addr = base_addr + (i * 5 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 5 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x5: vlsseg6e32_v({{
-                            Vd_uw[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=6, 32-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 32
+                            eewb = 4
+                            for i in range(vl):
+                                for f in range(6):
+                                    addr = base_addr + (i * 6 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 6 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x6: vlsseg7e32_v({{
-                            Vd_uw[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=7, 32-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 32
+                            eewb = 4
+                            for i in range(vl):
+                                for f in range(7):
+                                    addr = base_addr + (i * 7 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 7 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x7: vlsseg8e32_v({{
-                            Vd_uw[microIdx] = Mem_vc
+                            # Vector strided segment load (nf=8, 32-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 32
+                            eewb = 4
+                            for i in range(vl):
+                                for f in range(8):
+                                    addr = base_addr + (i * 8 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 8 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                     }
                 }
                 0x3: VlIndexOp::vloxei32_v({{
-                    Vd_vu[vdElemIdx] = Mem_vc
+                    # Vector indexed ordered load (32-bit indices)
+                    vd = VD(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 32
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_memory(addr, eewb)
+                        xc.write_vec_element(vd, i, sew, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_uw[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedLoadOp);
@@ -1003,16 +1479,52 @@ decode QUADRANT default Unknown::unknown() {
                     0x08: decode NF {
                         format VlWholeOp {
                             0x0: vl1re64_v({{
-                                Vd_ud = Mem_vc
+                                # Vector whole-register load (1 register(s), 64-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 64
+                                eewb = 8
+                                for i in range(2):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                             0x1: vl2re64_v({{
-                                Vd_ud = Mem_vc
+                                # Vector whole-register load (2 register(s), 64-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 64
+                                eewb = 8
+                                for i in range(4):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                             0x3: vl4re64_v({{
-                                Vd_ud = Mem_vc
+                                # Vector whole-register load (4 register(s), 64-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 64
+                                eewb = 8
+                                for i in range(8):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                             0x7: vl8re64_v({{
-                                Vd_ud = Mem_vc
+                                # Vector whole-register load (8 register(s), 64-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 64
+                                eewb = 8
+                                for i in range(16):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                         }
                     }
@@ -1063,40 +1575,171 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x1: VlIndexOp::vluxei64_v({{
-                    Vd_vu[vdElemIdx] = Mem_vc
+                    # Vector indexed unordered load (64-bit indices)
+                    vd = VD(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 64
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_memory(addr, eewb)
+                        xc.write_vec_element(vd, i, sew, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_ud[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedLoadOp);
                 0x2: decode NF {
                     format VlStrideOp {
                         0x0: vlse64_v({{
-                            Vd_ud = Mem_vc
+                            # Vector strided load (64-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 64
+                            eewb = 8
+                            for i in range(vl):
+                                addr = base_addr + i * stride
+                                elem_val = xc.read_memory(addr, eewb)
+                                xc.write_vec_element(vd, i, eew, elem_val)
                         }}, inst_flags=SimdStridedLoadOp);
                         0x1: vlsseg2e64_v({{
-                            Vd_ud = Mem_vc
+                            # Vector strided segment load (nf=2, 64-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 64
+                            eewb = 8
+                            for i in range(vl):
+                                for f in range(2):
+                                    addr = base_addr + (i * 2 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 2 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x2: vlsseg3e64_v({{
-                            Vd_ud = Mem_vc
+                            # Vector strided segment load (nf=3, 64-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 64
+                            eewb = 8
+                            for i in range(vl):
+                                for f in range(3):
+                                    addr = base_addr + (i * 3 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 3 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x3: vlsseg4e64_v({{
-                            Vd_ud = Mem_vc
+                            # Vector strided segment load (nf=4, 64-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 64
+                            eewb = 8
+                            for i in range(vl):
+                                for f in range(4):
+                                    addr = base_addr + (i * 4 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 4 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x4: vlsseg5e64_v({{
-                            Vd_ud = Mem_vc
+                            # Vector strided segment load (nf=5, 64-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 64
+                            eewb = 8
+                            for i in range(vl):
+                                for f in range(5):
+                                    addr = base_addr + (i * 5 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 5 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x5: vlsseg6e64_v({{
-                            Vd_ud = Mem_vc
+                            # Vector strided segment load (nf=6, 64-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 64
+                            eewb = 8
+                            for i in range(vl):
+                                for f in range(6):
+                                    addr = base_addr + (i * 6 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 6 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x6: vlsseg7e64_v({{
-                            Vd_ud = Mem_vc
+                            # Vector strided segment load (nf=7, 64-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 64
+                            eewb = 8
+                            for i in range(vl):
+                                for f in range(7):
+                                    addr = base_addr + (i * 7 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 7 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                         0x7: vlsseg8e64_v({{
-                            Vd_ud = Mem_vc
+                            # Vector strided segment load (nf=8, 64-bit elements)
+                            vd = VD(self.machInst)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 64
+                            eewb = 8
+                            for i in range(vl):
+                                for f in range(8):
+                                    addr = base_addr + (i * 8 + f) * stride
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i * 8 + f, eew, elem_val)
                         }}, inst_flags=SimdStrideSegmentedLoadOp);
                     }
                 }
                 0x3: VlIndexOp::vloxei64_v({{
-                    Vd_vu[vdElemIdx] = Mem_vc
+                    # Vector indexed ordered load (64-bit indices)
+                    vd = VD(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 64
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_memory(addr, eewb)
+                        xc.write_vec_element(vd, i, sew, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_ud[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedLoadOp);
@@ -6907,25 +7550,115 @@ decode QUADRANT default Unknown::unknown() {
                             xc.write_vec_element(vd, i, sew, result)
                     }}, OPIVX, SimdAddOp);
                     0x4: vminu_vx({{
-                        Vd_vu[i] = min(Vs2_vu[i], Rs1_vu)
+                        # Vector min unsigned VX
+                        vd = VD(self.machInst)
+                        vs2 = VS2(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        vtype = xc.get_vtype()
+                        sew = get_sew_from_vtype(vtype)
+                        mask = (1 << sew) - 1
+                        rs1_val = xc.get_int_reg(rs1) & mask
+                        for i in range(vl):
+                            vs2_val = xc.read_vec_element(vs2, i, sew)
+                            result = min(vs2_val, rs1_val)
+                            xc.write_vec_element(vd, i, sew, result)
                     }}, OPIVX, SimdCmpOp);
                     0x5: vmin_vx({{
-                        Vd_vi[i] = min(Vs2_vi[i], Rs1_vi)
+                        # Vector min signed VX
+                        vd = VD(self.machInst)
+                        vs2 = VS2(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        vtype = xc.get_vtype()
+                        sew = get_sew_from_vtype(vtype)
+                        mask = (1 << sew) - 1
+                        rs1_val = xc.get_int_reg(rs1) & mask
+                        sign_bit = 1 << (sew - 1)
+                        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+                        for i in range(vl):
+                            vs2_val = xc.read_vec_element(vs2, i, sew)
+                            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+                            result = min(vs2_s, rs1_s)
+                            xc.write_vec_element(vd, i, sew, result & mask)
                     }}, OPIVX, SimdCmpOp);
                     0x6: vmaxu_vx({{
-                        Vd_vu[i] = max(Vs2_vu[i], Rs1_vu)
+                        # Vector max unsigned VX
+                        vd = VD(self.machInst)
+                        vs2 = VS2(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        vtype = xc.get_vtype()
+                        sew = get_sew_from_vtype(vtype)
+                        mask = (1 << sew) - 1
+                        rs1_val = xc.get_int_reg(rs1) & mask
+                        for i in range(vl):
+                            vs2_val = xc.read_vec_element(vs2, i, sew)
+                            result = max(vs2_val, rs1_val)
+                            xc.write_vec_element(vd, i, sew, result)
                     }}, OPIVX, SimdCmpOp);
                     0x7: vmax_vx({{
-                        Vd_vi[i] = max(Vs2_vi[i], Rs1_vi)
+                        # Vector max signed VX
+                        vd = VD(self.machInst)
+                        vs2 = VS2(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        vtype = xc.get_vtype()
+                        sew = get_sew_from_vtype(vtype)
+                        mask = (1 << sew) - 1
+                        rs1_val = xc.get_int_reg(rs1) & mask
+                        sign_bit = 1 << (sew - 1)
+                        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+                        for i in range(vl):
+                            vs2_val = xc.read_vec_element(vs2, i, sew)
+                            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+                            result = max(vs2_s, rs1_s)
+                            xc.write_vec_element(vd, i, sew, result & mask)
                     }}, OPIVX, SimdCmpOp);
                     0x9: vand_vx({{
-                        Vd_vu[i] = Vs2_vu[i] & Rs1_vu
+                        # Vector AND VX
+                        vd = VD(self.machInst)
+                        vs2 = VS2(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        vtype = xc.get_vtype()
+                        sew = get_sew_from_vtype(vtype)
+                        mask = (1 << sew) - 1
+                        rs1_val = xc.get_int_reg(rs1) & mask
+                        for i in range(vl):
+                            vs2_val = xc.read_vec_element(vs2, i, sew)
+                            result = vs2_val & rs1_val
+                            xc.write_vec_element(vd, i, sew, result)
                     }}, OPIVX, SimdAluOp);
                     0xa: vor_vx({{
-                        Vd_vu[i] = Vs2_vu[i] | Rs1_vu
+                        # Vector OR VX
+                        vd = VD(self.machInst)
+                        vs2 = VS2(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        vtype = xc.get_vtype()
+                        sew = get_sew_from_vtype(vtype)
+                        mask = (1 << sew) - 1
+                        rs1_val = xc.get_int_reg(rs1) & mask
+                        for i in range(vl):
+                            vs2_val = xc.read_vec_element(vs2, i, sew)
+                            result = vs2_val | rs1_val
+                            xc.write_vec_element(vd, i, sew, result)
                     }}, OPIVX, SimdAluOp);
                     0xb: vxor_vx({{
-                        Vd_vu[i] = Vs2_vu[i] ^ Rs1_vu
+                        # Vector XOR VX
+                        vd = VD(self.machInst)
+                        vs2 = VS2(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        vtype = xc.get_vtype()
+                        sew = get_sew_from_vtype(vtype)
+                        mask = (1 << sew) - 1
+                        rs1_val = xc.get_int_reg(rs1) & mask
+                        for i in range(vl):
+                            vs2_val = xc.read_vec_element(vs2, i, sew)
+                            result = vs2_val ^ rs1_val
+                            xc.write_vec_element(vd, i, sew, result)
                     }}, OPIVX, SimdAluOp);
                     0x0e: vslideup_vx({{
                         # Vector slide up VX
@@ -7086,16 +7819,62 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 format VectorIntVxsatFormat{
                     0x20: vsaddu_vx({{
-                        Vd_vu[i] = sat_addu<vu>(Vs2_vu[i], Rs1_vu,
-                            vxsatptr)
+                        # Vector saturating add unsigned VX
+                        vd = VD(self.machInst)
+                        vs2 = VS2(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        vtype = xc.get_vtype()
+                        sew = get_sew_from_vtype(vtype)
+                        mask = (1 << sew) - 1
+                        rs1_val = xc.get_int_reg(rs1) & mask
+                        for i in range(vl):
+                            vs2_val = xc.read_vec_element(vs2, i, sew)
+                            result = vs2_val + rs1_val
+                            if result > mask:
+                                result = mask
+                            xc.write_vec_element(vd, i, sew, result)
                     }}, OPIVX, SimdAddOp);
                     0x21: vsadd_vx({{
-                        Vd_vu[i] = sat_add<vi>(Vs2_vu[i], Rs1_vu,
-                            vxsatptr)
+                        # Vector saturating add signed VX
+                        vd = VD(self.machInst)
+                        vs2 = VS2(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        vtype = xc.get_vtype()
+                        sew = get_sew_from_vtype(vtype)
+                        mask = (1 << sew) - 1
+                        rs1_val = xc.get_int_reg(rs1) & mask
+                        sign_bit = 1 << (sew - 1)
+                        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+                        for i in range(vl):
+                            vs2_val = xc.read_vec_element(vs2, i, sew)
+                            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+                            max_val = sign_bit - 1
+                            min_val = -sign_bit
+                            result = vs2_s + rs1_s
+                            if result > max_val:
+                                result = max_val
+                            elif result < min_val:
+                                result = min_val
+                            xc.write_vec_element(vd, i, sew, result & mask)
                     }}, OPIVX, SimdAddOp);
                     0x22: vssubu_vx({{
-                        Vd_vu[i] = sat_subu<vu>(Vs2_vu[i], Rs1_vu,
-                            vxsatptr)
+                        # Vector saturating subtract unsigned VX
+                        vd = VD(self.machInst)
+                        vs2 = VS2(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        vtype = xc.get_vtype()
+                        sew = get_sew_from_vtype(vtype)
+                        mask = (1 << sew) - 1
+                        rs1_val = xc.get_int_reg(rs1) & mask
+                        for i in range(vl):
+                            vs2_val = xc.read_vec_element(vs2, i, sew)
+                            result = vs2_val - rs1_val
+                            if result < 0:
+                                result = 0
+                            xc.write_vec_element(vd, i, sew, result)
                     }}, OPIVX, SimdAddOp);
                     0x23: vssub_vx({{
                         # Vector saturating subtract signed VX

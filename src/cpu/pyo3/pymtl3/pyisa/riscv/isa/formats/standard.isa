@@ -41,19 +41,14 @@ def template _DummyTemplate {{
 
 def template ImmDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
         imm = 0
 %(imm_code)s
         self.imm = imm
@@ -68,25 +63,20 @@ class %(class_name)s(Instruction):
 %(op_wb)s
         return None
 
+
 }};
 
 def template ImmPhasedDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-    # Instruction category
-%(category_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+%(category_attr)s
         imm = 0
 %(imm_code)s
         self.imm = imm
@@ -111,6 +101,7 @@ class %(class_name)s(Instruction):
         _result = %(result_class)s(%(phased_op_wb)s)
 %(phased_post_code)s
         return _result
+
 
 }};
 
@@ -196,19 +187,14 @@ def template ImmExecute {{
 
 def template BranchDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
         imm = 0
 %(imm_code)s
         self.imm = imm
@@ -226,25 +212,20 @@ class %(class_name)s(Instruction):
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
+
 }};
 
 def template BranchPhasedDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-    # Instruction category
-%(category_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+%(category_attr)s
         imm = 0
 %(imm_code)s
         self.imm = imm
@@ -273,6 +254,7 @@ class %(class_name)s(Instruction):
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
+
 }};
 
 def template BranchExecute {{
@@ -281,19 +263,14 @@ def template BranchExecute {{
 
 def template JumpDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
         imm = 0
 %(imm_code)s
         self.imm = imm
@@ -314,25 +291,20 @@ class %(class_name)s(Instruction):
         if rs1_val is None:
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
+
 }};
 
 def template JumpPhasedDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-    # Instruction category
-%(category_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+%(category_attr)s
         imm = 0
 %(imm_code)s
         self.imm = imm
@@ -362,6 +334,7 @@ class %(class_name)s(Instruction):
         if rs1_val is None:
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
+
 }};
 
 def template JumpConstructor {{

@@ -405,6 +405,213 @@ instFlagRE = re.compile(r"Is.*")
 opClassRE = re.compile(r".*Op|No_OpClass")
 
 
+def _split_call_args(code, open_paren_idx):
+    """Split the argument list whose '(' sits at open_paren_idx.
+
+    Returns (args, end_idx), end_idx just past the closing ')'.
+    Depth-counts (), [] and {}; argument lists in the vector
+    snippets contain no string literals, so quotes are not tracked.
+    Returns (None, None) on unbalanced input."""
+    args = []
+    depth = 0
+    start = open_paren_idx + 1
+    i = start
+    while i < len(code):
+        c = code[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                if args or code[start:i].strip():
+                    args.append(code[start:i].strip())
+                return args, i + 1
+            depth -= 1
+        elif c == "," and depth == 0:
+            args.append(code[start:i].strip())
+            start = i + 1
+        i += 1
+    return None, None
+
+
+def _rewrite_vec_memory_ops(code):
+    """Rewrite xc.read_memory / xc.write_memory in vector LSU
+    snippets. A load becomes an (address, size) append -- the data
+    itself moves in Phase C; a store additionally appends the data
+    value. When the read sits in an assignment, the assignment
+    target is dropped with it (the loaded value is a placeholder
+    the phased body never consumes)."""
+    import re
+
+    for method, want, make in (
+        (
+            "read_memory",
+            2,
+            lambda a: f"eff_addrs.append({a[0]}); elem_sizes.append({a[1]})",
+        ),
+        (
+            "write_memory",
+            3,
+            lambda a: (
+                f"eff_addrs.append({a[0]}); elem_sizes.append({a[1]}); "
+                f"store_data.append({a[2]})"
+            ),
+        ),
+    ):
+        out = []
+        pos = 0
+        pat = re.compile(r"xc\." + method + r"\(")
+        while True:
+            m = pat.search(code, pos)
+            if not m:
+                out.append(code[pos:])
+                break
+            args, end = _split_call_args(code, m.end() - 1)
+            if args is None or len(args) != want:
+                out.append(code[pos : m.end()])
+                pos = m.end()
+                continue
+            start = m.start()
+            if method == "read_memory":
+                # Drop a simple `target = ` prefix on the same
+                # statement segment, if present.
+                seg_start = (
+                    max(code.rfind("\n", 0, start), code.rfind(";", 0, start))
+                    + 1
+                )
+                prefix = code[seg_start:start]
+                m_assign = re.fullmatch(
+                    r"(\s*)([\w\.]+)\s*=\s*", prefix
+                )
+                if m_assign:
+                    indent, target = m_assign.group(1), m_assign.group(2)
+                    out.append(code[pos:seg_start])
+                    out.append(indent + make(args) + f"; {target} = 0")
+                    pos = end
+                    continue
+            out.append(code[pos:start])
+            out.append(make(args))
+            pos = end
+        code = "".join(out)
+    return code
+
+
+def _rewrite_xc_calls(code, is_memory):
+    """Rewrite the remaining xc.* calls in a vector snippet.
+
+    The historical regex rules accepted only single-word arguments,
+    so any call with an expression argument -- an `i - 1` index, a
+    computed sew, an extractor-call register selector -- survived
+    into the generated body and raised NameError on xc. Arguments
+    are split with _split_call_args instead, so expression forms
+    rewrite identically to word forms."""
+    import re
+
+    out = []
+    pos = 0
+    pat = re.compile(r"xc\.(\w+)\(")
+    while True:
+        m = pat.search(code, pos)
+        if not m:
+            out.append(code[pos:])
+            break
+        method = m.group(1)
+        args, end = _split_call_args(code, m.end() - 1)
+        repl = None
+        if args is not None:
+            if method == "get_vl" and not args:
+                repl = "operands.vl"
+            elif method == "get_vtype" and not args:
+                repl = "operands.vtype"
+            elif method in ("get_int_reg", "get_float_reg") and len(args) == 1:
+                # The argument only selects which scalar register;
+                # the phased operands carry the value. Float forms
+                # read the raw bits and convert in the body.
+                repl = "operands.scalar_val"
+            elif method == "get_vreg" and args == ["0"]:
+                repl = "operands.v0.value"
+            elif method == "read_vec_element" and len(args) == 3:
+                reg, idx, sew = args
+                src = {
+                    "0": "operands.v0",
+                    "vs1": "operands.vec_src_0",
+                    "vs2": "operands.vec_src_1",
+                    "vs3": "operands.vec_src_0"
+                    if is_memory
+                    else "operands.vec_src_2",
+                    # vd as a source is a read-modify-write read;
+                    # map it to the first source (historical rule 8).
+                    "vd": "operands.vec_src_0",
+                }.get(reg)
+                if src is not None:
+                    repl = f"{src}.get_element({idx}, {sew})"
+            elif (
+                method == "write_vec_element"
+                and len(args) == 4
+                and args[0] == "vd"
+            ):
+                _, idx, sew, val = args
+                if is_memory:
+                    # Load data lands in Phase C; the write is dropped.
+                    repl = "None"
+                else:
+                    # VecBits.set_element's declared order is
+                    # (i, val, sew), NOT the xc order (i, sew, val).
+                    repl = f"result_vec.set_element({idx}, {val}, {sew})"
+            elif (
+                method in ("set_int_reg", "set_float_reg")
+                and len(args) == 2
+                and args[0] == "vd"
+            ):
+                repl = f"result_0 = {args[1]}"
+        if repl is None:
+            out.append(code[pos : m.end()])
+            pos = m.end()
+        else:
+            out.append(code[pos : m.start()])
+            out.append(repl)
+            pos = end
+    return "".join(out)
+
+
+_XC_REG_PHANTOM = {
+    "vs1": "Vs1",
+    "vs2": "Vs2",
+    "vs3": "Vs3",
+    "rs1": "Rs1",
+    "rs2": "Rs2",
+}
+
+
+def _vec_idiom_scan_lines(code):
+    """Render xc-dialect vector operand usages in the fragment
+    dialect the operand scanner understands, as scan-only lines:
+    element reads are source reads, an element write is a Vd
+    destination, scalar register reads are sources, and memory
+    calls are Mem usages (read = load, write = store)."""
+    import re
+
+    lines = []
+    for m in re.finditer(r"xc\.read_vec_element\(\s*(\w+)", code):
+        name = _XC_REG_PHANTOM.get(m.group(1).lower())
+        if name:
+            lines.append(f"_scan = {name}[i]")
+        elif m.group(1).lower() == "vd":
+            lines.append("_scan = Vd[i]")
+    for m in re.finditer(r"xc\.write_vec_element\(\s*(vd|Vd)\b", code):
+        lines.append("Vd[i] = 0")
+    for m in re.finditer(
+        r"xc\.(?:get_int_reg|get_float_reg)\(\s*([A-Za-z_][\w\.]*)", code
+    ):
+        name = _XC_REG_PHANTOM.get(m.group(1).lower())
+        if name:
+            lines.append(f"_scan = {name}")
+    if "xc.read_memory(" in code:
+        lines.append("_scan = Mem")
+    if "xc.write_memory(" in code:
+        lines.append("Mem = 0")
+    return lines
+
+
 def _transform_vector_code(code, category):
     """Transform vector instruction code block for pure compute().
 
@@ -413,122 +620,41 @@ def _transform_vector_code(code, category):
     """
     import re
 
-    # 1. Replace xc.get_vl() -> operands.vl
-    code = re.sub(r"xc\.get_vl\(\)", "operands.vl", code)
-
-    # 2. Replace xc.get_vtype() -> operands.vtype
-    code = re.sub(r"xc\.get_vtype\(\)", "operands.vtype", code)
-
-    # 3. Replace xc.get_int_reg(rs1) -> operands.scalar_val
-    code = re.sub(r"xc\.get_int_reg\(rs1\)", "operands.scalar_val", code)
-
-    # 4. Replace xc.read_vec_element(0, i, 1) -> operands.v0.get_element(i, 1)
-    code = re.sub(
-        r"xc\.read_vec_element\(0\s*,\s*(\w+)\s*,\s*(\w+)\)",
-        r"operands.v0.get_element(\1, \2)",
-        code,
-    )
-
-    # 5. Replace xc.read_vec_element(vs1, i, sew) -> operands.vec_src_0.get_element(i, sew)
-    code = re.sub(
-        r"xc\.read_vec_element\(vs1\s*,\s*(\w+)\s*,\s*(\w+)\)",
-        r"operands.vec_src_0.get_element(\1, \2)",
-        code,
-    )
-
-    # 6. Replace xc.read_vec_element(vs2, i, sew) -> operands.vec_src_1.get_element(i, sew)
-    code = re.sub(
-        r"xc\.read_vec_element\(vs2\s*,\s*(\w+)\s*,\s*(\w+)\)",
-        r"operands.vec_src_1.get_element(\1, \2)",
-        code,
-    )
-
-    # 7. Replace xc.read_vec_element(vs3, i, sew) -> operands.vec_src_2.get_element(i, sew)
-    code = re.sub(
-        r"xc\.read_vec_element\(vs3\s*,\s*(\w+)\s*,\s*(\w+)\)",
-        r"operands.vec_src_2.get_element(\1, \2)",
-        code,
-    )
-
-    # 8. Replace xc.read_vec_element(vd, i, sew) -> operands.vec_src_0.get_element(i, sew)
-    #    (vd as source = read-modify-write, map to first source)
-    code = re.sub(
-        r"xc\.read_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\)",
-        r"operands.vec_src_0.get_element(\1, \2)",
-        code,
-    )
-
-    # 9. Replace xc.write_vec_element(vd, i, sew, val) -> result_vec.set_element(i, sew, val)
-    code = re.sub(
-        r"xc\.write_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)",
-        r"result_vec.set_element(\1, \2, \3)",
-        code,
-    )
-
-    # 10. Replace xc.get_vreg(0) -> operands.v0.value
-    code = re.sub(r"xc\.get_vreg\(0\)", "operands.v0.value", code)
-
-    # 11. Replace xc.set_int_reg(vd, val) -> result_0 = val
-    # Capture val as a single word OR a signed_word() call (W-extension). A
-    # bare (\w+) misses `signed_word(Rd & 0xFFFFFFFF)` and would leave the
-    # write out of compute()'s result_0, breaking W-instructions.
-    code = re.sub(
-        r"xc\.set_int_reg\(vd\s*,\s*(signed_word\([^)]*\)|\w+)\)",
-        r"result_0 = \1",
-        code,
-    )
-
-    # 12. Replace xc.set_float_reg(vd, val) -> result_0 = val
-    code = re.sub(
-        r"xc\.set_float_reg\(vd\s*,\s*(\w+)\)", r"result_0 = \1", code
-    )
-
-    # 13. Handle vector memory operations
     is_memory = category in (
         "VEC_LSU_UNIT_STRIDE_LOAD",
         "VEC_LSU_UNIT_STRIDE_STORE",
         "VEC_LSU_STUB",
     )
 
-    if is_memory:
-        # For loads: replace xc.read_memory(addr, size) -> just compute addr
-        # The actual memory access happens in Phase C
-        code = re.sub(
-            r"\w+\s*=\s*xc\.read_memory\((\w+)\s*,\s*(\w+)\)",
-            r"eff_addrs.append(\1); elem_sizes.append(\2)",
-            code,
-        )
+    # Memory operations first: they rewrite whole assignments /
+    # statements (an address append replaces the load entirely --
+    # the data moves in Phase C), which the call-level pass below
+    # cannot express. Presence of the calls, not just the category,
+    # gates this: the Vle*/Vse* unit-stride bodies are categorized
+    # VEC_ALU_VV by the parser but are memory bodies in substance.
+    has_mem_ops = "xc.read_memory(" in code or "xc.write_memory(" in code
+    if is_memory or has_mem_ops:
+        code = _rewrite_vec_memory_ops(code)
 
-        # For stores: replace xc.write_memory(addr, size, val) -> store EA + data
-        code = re.sub(
-            r"xc\.write_memory\((\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)",
-            r"eff_addrs.append(\1); elem_sizes.append(\2); store_data.append(\3)",
-            code,
-        )
+    # Call-level rewrites with full expression arguments.
+    code = _rewrite_xc_calls(code, is_memory)
 
-        # For stores: replace xc.read_vec_element(vs3, i, eew) -> operands.vec_src_0.get_element(i, eew)
-        code = re.sub(
-            r"xc\.read_vec_element\(vs3\s*,\s*(\w+)\s*,\s*(\w+)\)",
-            r"operands.vec_src_0.get_element(\1, \2)",
-            code,
-        )
+    # Bodies read the mask bit as self.machInst.vm; the wrapper
+    # carries no such attribute -- the operands do.
+    code = re.sub(r"(?:self\.)?machInst\.vm\b", "operands.vm", code)
 
-        # Remove xc.write_vec_element for loads (Phase C does the memory access)
-        code = re.sub(
-            r"xc\.write_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)",
-            r"",  # Remove - Phase C handles this
-            code,
-        )
-
-    # 14. Inject result_vec initialization before loops that use it
-    # Find for loops that use result_vec.set_element
-    if re.search(r"result_vec\.set_element", code):
-        code = re.sub(
-            r"for\s+(\w+)\s+in\s+range\((\w+)\):",
-            r"result_vec = VecBits(0, 128, sew)\nfor \1 in range(\2):",
-            code,
-            count=1,  # Only first loop
-        )
+    # 14. Initialize result_vec unconditionally at the top: every
+    # VV result construction reads it, and bodies reach it through
+    # shapes a first-loop injection cannot cover (loop headers over
+    # expressions, straight-line set_element calls, scalar-result
+    # bodies that never write an element). Element writes pass sew
+    # explicitly, so the stored default sew is inert.
+    prologue = "result_vec = VecBits(0, 128, 8)\n"
+    if is_memory or has_mem_ops:
+        # The memory-op rewrites append to these lists and the
+        # result construction below reads them.
+        prologue += "eff_addrs = []\nelem_sizes = []\nstore_data = []\n"
+    code = prologue + code
 
     # 15. Inject _result construction at the end
     # Determine the result class based on category
@@ -570,7 +696,22 @@ class InstObjParams:
         # Default post-code for compute() result modification
         self.phased_post_code = ""
 
-        self.operands = OperandList(parser, compositeCode)
+        # The operand scanner reads the gem5 fragment dialect
+        # (Vd[...] = ..., Vs2 reads, Mem). Vector snippets written
+        # in the xc dialect are invisible to it, so their register
+        # specs, Mem usage, and everything derived from them
+        # (category, opClass, flags) came out empty. When a snippet
+        # uses the xc vector idioms, append scan-only renderings of
+        # those usages; the emitted code is unchanged.
+        scan_code = compositeCode
+        if "xc.read_vec_element(" in scan_code or (
+            "xc.write_vec_element(" in scan_code
+        ):
+            scan_code += "\n" + "\n".join(
+                _vec_idiom_scan_lines(scan_code)
+            )
+
+        self.operands = OperandList(parser, scan_code)
 
         self.srcRegIdxPadding = 0
         self.destRegIdxPadding = 0
@@ -654,18 +795,18 @@ class InstObjParams:
         # These are used in templates like BasicDeclare
         if self.flags:
             flag_lines = [
-                f"    {flag} = True" for flag in sorted(set(self.flags))
+                f"        self.{flag} = True" for flag in sorted(set(self.flags))
             ]
             self.python_flags = "\n".join(flag_lines)
         else:
-            self.python_flags = "    pass  # No flags"
+            self.python_flags = ""
 
         # Generate opClass, numSrcRegs, numDestRegs, srcRegSpecs, destRegSpecs
         # These are needed by the O3 pipeline for FU selection, rename, etc.
-        self.op_class_attr = f"    opClass = '{self.op_class}'"
-        self.num_src_regs_attr = f"    numSrcRegs = {self.operands.numSrcRegs}"
+        self.op_class_attr = f"        self.opClass = '{self.op_class}'"
+        self.num_src_regs_attr = f"        self.numSrcRegs = {self.operands.numSrcRegs}"
         self.num_dest_regs_attr = (
-            f"    numDestRegs = {self.operands.numDestRegs}"
+            f"        self.numDestRegs = {self.operands.numDestRegs}"
         )
 
         # Collect register spec strings for source and dest register operands
@@ -679,11 +820,11 @@ class InstObjParams:
             for op in self.operands.items
             if op.is_dest and op.isReg()
         ]
-        self.src_reg_specs_attr = f"    srcRegSpecs = {src_specs!r}"
-        self.dest_reg_specs_attr = f"    destRegSpecs = {dest_specs!r}"
+        self.src_reg_specs_attr = f"        self.srcRegSpecs = {src_specs!r}"
+        self.dest_reg_specs_attr = f"        self.destRegSpecs = {dest_specs!r}"
 
         # Category attribute for phased execution
-        self.category_attr = f"    category = '{self.category}'"
+        self.category_attr = f"        self.category = '{self.category}'"
 
         # Generate phased read/write code for compute() method
         self.phased_op_rd = self.operands.concatPhasedReadStrings()
@@ -740,6 +881,18 @@ class InstObjParams:
                 "IsIndirectControl": "IsIndirectControl" in self.flags,
             },
         }
+        parser.static_insts.append(
+            {
+                "class_name": class_name,
+                "mnemonic": self.mnemonic,
+                "category": self.category,
+                "flags": sorted(set(self.flags)),
+                "result_class": self.result_class,
+                "phased_code": self.snippets.get("phased_code", ""),
+                "phased_op_rd": self.phased_op_rd,
+                "phased_op_wb": self.phased_op_wb,
+            }
+        )
 
         # if 'IsFloating' is set, add call to the FP enable check
         # function (which should be provided by isa_desc via a declare)
@@ -1049,6 +1202,14 @@ class ISAParser(Grammar):
         # generation. Populated by InstObjParams.__init__().
         self.inst_meta_map = {}
 
+        # Static-backend state (pyisa_parser/static_backend.py): bitfield
+        # definitions for extractor emission, per-instruction records,
+        # and the raw top-level decode body for the class-tag transform.
+        self.bitfield_defs = {}
+        self.bitfield_members = {}
+        self.static_insts = []
+        self.raw_decode_body = None
+
     def operandsRE(self):
         if not self._operandsRE:
             self.buildOperandREs()
@@ -1112,7 +1273,7 @@ class ISAParser(Grammar):
                 "    signed_byte, signed_half, signed_word, signed_dword,\n"
                 "    unsigned_byte, unsigned_half, unsigned_word, unsigned_dword,\n"
                 "    StackPointerReg, ReturnAddrReg,\n"
-                "    IllegalInstFault, NoFault,\n"
+                "    IllegalInstFault, BreakpointFault, NoFault, warn,\n"
                 "    updateFPUStatus,\n"
                 "    VTYPE, get_vflmul, get_sew, get_sew_from_vtype, get_vlmax, get_new_vtype, get_new_vl,\n"
                 "    elem_mask, read_vec_element, write_vec_element,\n"
@@ -1165,7 +1326,10 @@ class ISAParser(Grammar):
                 "    JumpCJResult, JumpCJRResult, JumpCmJaltResult,\n"
                 "    CsrResult, SystemPrivResult, SystemFenceResult,\n"
                 "    SystemFenceIResult, SystemVsetvlResult,\n"
-                "    VecAluVVResult, VecAluVXResult,\n"
+                "    VecAluVVResult, VecAluVXResult, VecBits, VecMaskResult,\n"
+                "    VecWholeRegMoveResult, VecScalarMoveResult,\n"
+                "    VecExtractToScalarResult, VecLsuStubResult,\n"
+                "    VecLsuUnitStrideLoadResult, VecLsuUnitStrideStoreResult,\n"
                 ")\n\n"
             )
         return f
@@ -1562,6 +1726,7 @@ del wrap
         bitfield_name = t[4]
         # Track bitfield name for dynamic substitution
         self.bitfield_names.add(bitfield_name)
+        self.bitfield_defs[bitfield_name] = (hi, lo, t[2] == "signed")
         if t[2] == "signed":
             fn = (
                 f"def {bitfield_name}(machInst):\n"
@@ -1581,6 +1746,7 @@ del wrap
         bitfield_name = t[4]
         # Track bitfield name for dynamic substitution
         self.bitfield_names.add(bitfield_name)
+        self.bitfield_defs[bitfield_name] = (int(bit), int(bit), t[2] == "signed")
         if t[2] == "signed":
             fn = (
                 f"def {bitfield_name}(machInst):\n"
@@ -1607,6 +1773,7 @@ del wrap
         bitfield_name = t[4]
         # Track bitfield name for dynamic substitution
         self.bitfield_names.add(bitfield_name)
+        self.bitfield_members[bitfield_name] = t[5]
         fn = (
             f"def {bitfield_name}(machInst):\n"
             f"    return getattr(machInst, {t[5]!r})\n\n"
@@ -1754,6 +1921,15 @@ del wrap
                 return 2  # REG_CLASS_VEC
         return 0  # REG_CLASS_INT
 
+    def class_tag_map(self):
+        """Stable class-name -> tag map for the static backend.
+
+        Sorted class names, so tags are independent of parse order.
+        The static backend uses this same map for its constants
+        tables, keeping decode_tag leaves and tables in agreement.
+        """
+        return {name: i for i, name in enumerate(sorted(self.inst_meta_map))}
+
     def _transform_decode_body(self, raw_body, field_name):
         """Transform the raw decode body to return only the specified field.
 
@@ -1771,6 +1947,8 @@ del wrap
             "destRegIdx": "[]",
             # Branch flag default — all False for unknown
             "branch_flag": "BranchFlags()",
+            # Static-backend class tag — -1 for unknown
+            "class_tag": "-1",
         }
 
         # Pattern: return ClassName(machInst) or return ClassName('unknown', machInst)
@@ -1810,6 +1988,8 @@ del wrap
                     for s in specs
                 ]
                 return f"return [{', '.join(exprs)}]"
+            elif field_name == "class_tag":
+                return f"return {self.class_tag_map()[class_name]}"
             elif field_name == "branch_flag":
                 bf = m.get("branchFlags", {})
                 args = ", ".join(
@@ -1873,6 +2053,7 @@ del wrap
         "top_level_decode_block : decode_block"
         codeObj = t[1]
         raw_decode_body = codeObj.decode_block  # save before wrapping
+        self.raw_decode_body = raw_decode_body
 
         pre = (
             "\n"

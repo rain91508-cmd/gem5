@@ -3,31 +3,30 @@
 #   riscv/isa/main.isa
 
 from pyisa.riscv.runtime import (
-    VTYPE,
-    BreakpointFault,
+    RiscvISA,
+    Instruction,
     Fault,
     IllegalInstFault,
-    Instruction,
-    RiscvISA,
-    bits_to_float,
-    bits_to_float16,
-    bits_to_float32,
-    bits_to_float64,
-    elem_mask,
-    float16_to_bits,
-    float32_to_bits,
-    float64_to_bits,
-    float_to_bits,
-    get_new_vl,
-    get_new_vtype,
+    BreakpointFault,
+    VTYPE,
+    get_vflmul,
     get_sew,
     get_sew_from_vtype,
-    get_vflmul,
     get_vlmax,
+    get_new_vtype,
+    get_new_vl,
+    elem_mask,
     read_vec_element,
     write_vec_element,
+    bits_to_float,
+    float_to_bits,
+    bits_to_float32,
+    float32_to_bits,
+    bits_to_float64,
+    float64_to_bits,
+    bits_to_float16,
+    float16_to_bits,
 )
-
 from .isa_header import *
 
 
@@ -5145,7 +5144,7 @@ def decode_opClass(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemReadOp"
 
                         elif NF(machInst) == 1:
 
@@ -5205,7 +5204,7 @@ def decode_opClass(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemReadOp"
 
                         elif NF(machInst) == 1:
 
@@ -5293,7 +5292,7 @@ def decode_opClass(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemReadOp"
 
                         elif NF(machInst) == 1:
 
@@ -5349,7 +5348,7 @@ def decode_opClass(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemReadOp"
 
                         elif NF(machInst) == 1:
 
@@ -5437,7 +5436,7 @@ def decode_opClass(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemReadOp"
 
                         elif NF(machInst) == 1:
 
@@ -5493,7 +5492,7 @@ def decode_opClass(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemReadOp"
 
                         elif NF(machInst) == 1:
 
@@ -5581,7 +5580,7 @@ def decode_opClass(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemReadOp"
 
                         elif NF(machInst) == 1:
 
@@ -5637,7 +5636,7 @@ def decode_opClass(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemReadOp"
 
                         elif NF(machInst) == 1:
 
@@ -6083,7 +6082,7 @@ def decode_opClass(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemWriteOp"
 
                         elif NF(machInst) == 1:
 
@@ -6195,7 +6194,7 @@ def decode_opClass(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemWriteOp"
 
                         elif NF(machInst) == 1:
 
@@ -6283,7 +6282,7 @@ def decode_opClass(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemWriteOp"
 
                         elif NF(machInst) == 1:
 
@@ -6371,7 +6370,7 @@ def decode_opClass(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return "SimdAddOp"
+                            return "MemWriteOp"
 
                         elif NF(machInst) == 1:
 
@@ -9928,47 +9927,47 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                 elif MOP(machInst) == 1:
 
-                    return 0
+                    return 2
 
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 1:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 2:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 3:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 4:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 5:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 6:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 7:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
 
                 elif MOP(machInst) == 3:
 
-                    return 0
+                    return 2
 
                 else:
                     return 0
@@ -10014,19 +10013,19 @@ def decode_numSrcRegs(machInst, rv_type=1):
                     elif LUMOP(machInst) == 8:
                         if NF(machInst) == 0:
 
-                            return 0
+                            return 1
 
                         elif NF(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         elif NF(machInst) == 3:
 
-                            return 0
+                            return 1
 
                         elif NF(machInst) == 7:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -10072,47 +10071,47 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                 elif MOP(machInst) == 1:
 
-                    return 0
+                    return 2
 
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 1:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 2:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 3:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 4:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 5:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 6:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 7:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
 
                 elif MOP(machInst) == 3:
 
-                    return 0
+                    return 2
 
                 else:
                     return 0
@@ -10158,19 +10157,19 @@ def decode_numSrcRegs(machInst, rv_type=1):
                     elif LUMOP(machInst) == 8:
                         if NF(machInst) == 0:
 
-                            return 0
+                            return 1
 
                         elif NF(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         elif NF(machInst) == 3:
 
-                            return 0
+                            return 1
 
                         elif NF(machInst) == 7:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -10216,47 +10215,47 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                 elif MOP(machInst) == 1:
 
-                    return 0
+                    return 2
 
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 1:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 2:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 3:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 4:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 5:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 6:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 7:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
 
                 elif MOP(machInst) == 3:
 
-                    return 0
+                    return 2
 
                 else:
                     return 0
@@ -10302,19 +10301,19 @@ def decode_numSrcRegs(machInst, rv_type=1):
                     elif LUMOP(machInst) == 8:
                         if NF(machInst) == 0:
 
-                            return 0
+                            return 1
 
                         elif NF(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         elif NF(machInst) == 3:
 
-                            return 0
+                            return 1
 
                         elif NF(machInst) == 7:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -10360,47 +10359,47 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                 elif MOP(machInst) == 1:
 
-                    return 0
+                    return 2
 
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 1:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 2:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 3:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 4:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 5:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 6:
 
-                        return 0
+                        return 2
 
                     elif NF(machInst) == 7:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
 
                 elif MOP(machInst) == 3:
 
-                    return 0
+                    return 2
 
                 else:
                     return 0
@@ -10768,7 +10767,7 @@ def decode_numSrcRegs(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -10880,7 +10879,7 @@ def decode_numSrcRegs(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -10968,7 +10967,7 @@ def decode_numSrcRegs(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -11056,7 +11055,7 @@ def decode_numSrcRegs(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -12386,56 +12385,56 @@ def decode_numSrcRegs(machInst, rv_type=1):
             if FUNCT3(machInst) == 0:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
@@ -12443,28 +12442,28 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 20:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 21:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif VM(machInst) == 1:
                         if VS2(machInst) == 0:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -12474,60 +12473,60 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
@@ -12535,58 +12534,58 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return 0
+                    return 2
 
                 else:
                     return 0
@@ -12594,53 +12593,53 @@ def decode_numSrcRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 1:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 16:
                     if VS1(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -12651,87 +12650,87 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VS1(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 2:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 3:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 6:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 7:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 8:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 9:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 10:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 11:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 12:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 14:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 15:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 16:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 17:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 18:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 19:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 20:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 21:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 22:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 23:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
@@ -12739,122 +12738,122 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VS1(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 4:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 5:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 16:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return 0
+                    return 3
 
                 else:
                     return 0
@@ -12862,76 +12861,76 @@ def decode_numSrcRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 2:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 13:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 16:
                     if VS1(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
 
                     elif VS1(machInst) == 16:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 17:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
@@ -12939,27 +12938,27 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VS1(machInst) == 2:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 3:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 4:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 5:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 6:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 7:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
@@ -12967,19 +12966,19 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 20:
                     if VS1(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 2:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 3:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 16:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 17:
 
@@ -12990,143 +12989,143 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 23:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 38:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 55:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 58:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 59:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return 0
+                    return 3
 
                 else:
                     return 0
@@ -13134,52 +13133,52 @@ def decode_numSrcRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 3:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) in (20, 21):
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
 
@@ -13190,49 +13189,49 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 39:
                     if VM(machInst) == 1:
                         if SIMM3(machInst) == 0:
 
-                            return 0
+                            return 1
 
                         elif SIMM3(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         elif SIMM3(machInst) == 3:
 
-                            return 0
+                            return 1
 
                         elif SIMM3(machInst) == 7:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -13243,58 +13242,58 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return 0
+                    return 1
 
                 else:
                     return 0
@@ -13302,19 +13301,19 @@ def decode_numSrcRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 4:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 4:
 
@@ -13346,20 +13345,20 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
@@ -13367,28 +13366,28 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 20:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 21:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif VM(machInst) == 1:
                         if VS2(machInst) == 0:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -13410,56 +13409,56 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
@@ -13467,50 +13466,50 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 2
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return 0
+                    return 2
 
                 else:
                     return 0
@@ -13518,45 +13517,45 @@ def decode_numSrcRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 5:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 16:
                     if VS2(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -13567,122 +13566,122 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 2
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return 0
+                    return 4
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 4
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return 0
+                    return 4
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 4
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return 0
+                    return 4
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 4
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return 0
+                    return 4
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 4
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return 0
+                    return 3
 
                 else:
                     return 0
@@ -13690,33 +13689,33 @@ def decode_numSrcRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 6:
                 if VFUNCT6(machInst) == 8:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 13:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 16:
                     if VS2(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -13726,119 +13725,119 @@ def decode_numSrcRegs(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 38:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 55:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 58:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 59:
 
-                    return 0
+                    return 2
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return 0
+                    return 3
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return 0
+                    return 3
 
                 else:
                     return 0
@@ -14515,7 +14514,7 @@ def decode_numDestRegs(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -14575,7 +14574,7 @@ def decode_numDestRegs(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -14663,7 +14662,7 @@ def decode_numDestRegs(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -14719,7 +14718,7 @@ def decode_numDestRegs(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -14807,7 +14806,7 @@ def decode_numDestRegs(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -14863,7 +14862,7 @@ def decode_numDestRegs(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -14951,7 +14950,7 @@ def decode_numDestRegs(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -15007,7 +15006,7 @@ def decode_numDestRegs(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return 1
+                            return 2
 
                         elif NF(machInst) == 1:
 
@@ -17071,56 +17070,56 @@ def decode_numDestRegs(machInst, rv_type=1):
             if FUNCT3(machInst) == 0:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
@@ -17128,28 +17127,28 @@ def decode_numDestRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 20:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 21:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
                         if VS2(machInst) == 0:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -17159,60 +17158,60 @@ def decode_numDestRegs(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
@@ -17220,58 +17219,58 @@ def decode_numDestRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return 0
+                    return 1
 
                 else:
                     return 0
@@ -17279,47 +17278,47 @@ def decode_numDestRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 1:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 16:
                     if VS1(machInst) == 0:
@@ -17336,87 +17335,87 @@ def decode_numDestRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VS1(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 2:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 3:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 6:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 7:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 8:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 9:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 10:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 11:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 12:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 14:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 15:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 16:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 17:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 18:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 19:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 20:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 21:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 22:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 23:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
@@ -17424,122 +17423,122 @@ def decode_numDestRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VS1(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 4:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 5:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 16:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return 0
+                    return 1
 
                 else:
                     return 0
@@ -17547,59 +17546,59 @@ def decode_numDestRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 2:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 13:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 16:
                     if VS1(machInst) == 0:
@@ -17624,27 +17623,27 @@ def decode_numDestRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VS1(machInst) == 2:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 3:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 4:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 5:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 6:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 7:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
@@ -17652,166 +17651,166 @@ def decode_numDestRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 20:
                     if VS1(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 2:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 3:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 16:
 
-                        return 0
+                        return 1
 
                     elif VS1(machInst) == 17:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 23:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 38:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 55:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 58:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 59:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return 0
+                    return 1
 
                 else:
                     return 0
@@ -17819,105 +17818,105 @@ def decode_numDestRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 3:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) in (20, 21):
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 39:
                     if VM(machInst) == 1:
                         if SIMM3(machInst) == 0:
 
-                            return 0
+                            return 1
 
                         elif SIMM3(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         elif SIMM3(machInst) == 3:
 
-                            return 0
+                            return 1
 
                         elif SIMM3(machInst) == 7:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -17928,58 +17927,58 @@ def decode_numDestRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return 0
+                    return 1
 
                 else:
                     return 0
@@ -17987,19 +17986,19 @@ def decode_numDestRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 4:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 4:
 
@@ -18031,20 +18030,20 @@ def decode_numDestRegs(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
@@ -18052,28 +18051,28 @@ def decode_numDestRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 20:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 21:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
                         if VS2(machInst) == 0:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -18095,56 +18094,56 @@ def decode_numDestRegs(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
@@ -18152,50 +18151,50 @@ def decode_numDestRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return 0
+                    return 1
 
                 else:
                     return 0
@@ -18203,45 +18202,45 @@ def decode_numDestRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 5:
                 if VFUNCT6(machInst) == 0:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 16:
                     if VS2(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -18252,122 +18251,122 @@ def decode_numDestRegs(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return 0
+                        return 1
 
                     elif VM(machInst) == 1:
 
-                        return 0
+                        return 1
 
                     else:
                         return 0
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return 0
+                    return 1
 
                 else:
                     return 0
@@ -18375,33 +18374,33 @@ def decode_numDestRegs(machInst, rv_type=1):
             elif FUNCT3(machInst) == 6:
                 if VFUNCT6(machInst) == 8:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 13:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 16:
                     if VS2(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return 0
+                            return 1
 
                         else:
                             return 0
@@ -18411,119 +18410,119 @@ def decode_numDestRegs(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 38:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 55:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 58:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 59:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return 0
+                    return 1
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return 0
+                    return 1
 
                 else:
                     return 0
@@ -19304,47 +19303,47 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                 elif MOP(machInst) == 1:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 1:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 2:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 3:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 4:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 5:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 6:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 7:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     else:
                         return []
 
                 elif MOP(machInst) == 3:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 else:
                     return []
@@ -19390,19 +19389,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 8:
                         if NF(machInst) == 0:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         elif NF(machInst) == 3:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         elif NF(machInst) == 7:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         else:
                             return []
@@ -19448,47 +19447,47 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                 elif MOP(machInst) == 1:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 1:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 2:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 3:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 4:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 5:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 6:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 7:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     else:
                         return []
 
                 elif MOP(machInst) == 3:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 else:
                     return []
@@ -19534,19 +19533,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 8:
                         if NF(machInst) == 0:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         elif NF(machInst) == 3:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         elif NF(machInst) == 7:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         else:
                             return []
@@ -19592,47 +19591,47 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                 elif MOP(machInst) == 1:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 1:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 2:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 3:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 4:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 5:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 6:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 7:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     else:
                         return []
 
                 elif MOP(machInst) == 3:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 else:
                     return []
@@ -19678,19 +19677,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 8:
                         if NF(machInst) == 0:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         elif NF(machInst) == 3:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         elif NF(machInst) == 7:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         else:
                             return []
@@ -19736,47 +19735,47 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                 elif MOP(machInst) == 1:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 1:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 2:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 3:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 4:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 5:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 6:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     elif NF(machInst) == 7:
 
-                        return []
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
 
                     else:
                         return []
 
                 elif MOP(machInst) == 3:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 else:
                     return []
@@ -20144,7 +20143,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(RS1(machInst), 0), (VS3(machInst), 2)]
 
                         elif NF(machInst) == 1:
 
@@ -20256,7 +20255,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(RS1(machInst), 0), (VS3(machInst), 2)]
 
                         elif NF(machInst) == 1:
 
@@ -20344,7 +20343,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(RS1(machInst), 0), (VS3(machInst), 2)]
 
                         elif NF(machInst) == 1:
 
@@ -20432,7 +20431,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(RS1(machInst), 0), (VS3(machInst), 2)]
 
                         elif NF(machInst) == 1:
 
@@ -21810,56 +21809,56 @@ def decode_srcRegIdx(machInst, rv_type=1):
             if FUNCT3(machInst) == 0:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                     else:
                         return []
@@ -21867,28 +21866,28 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 20:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 21:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                     elif VM(machInst) == 1:
                         if VS2(machInst) == 0:
 
-                            return []
+                            return [(VS1(machInst), 2)]
 
                         else:
                             return []
@@ -21898,60 +21897,60 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                     else:
                         return []
@@ -21959,58 +21958,58 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 else:
                     return []
@@ -22018,53 +22017,53 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 1:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VS1(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return []
+                            return [(VS2(machInst), 2)]
 
                         else:
                             return []
@@ -22075,87 +22074,87 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VS1(machInst) == 0:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 1:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 2:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 3:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 6:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 7:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 8:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 9:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 10:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 11:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 12:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 14:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 15:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 16:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 17:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 18:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 19:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 20:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 21:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 22:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 23:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     else:
                         return []
@@ -22163,122 +22162,170 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VS1(machInst) == 0:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 4:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 5:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 16:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return []
+                    return [
+                        (VD(machInst), 2),
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return []
+                    return [
+                        (VD(machInst), 2),
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return []
+                    return [
+                        (VD(machInst), 2),
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return []
+                    return [
+                        (VD(machInst), 2),
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                    ]
 
                 else:
                     return []
@@ -22286,76 +22333,76 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 2:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 13:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VS1(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return []
+                            return [(VS2(machInst), 2)]
 
                         else:
                             return []
 
                     elif VS1(machInst) == 16:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 17:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     else:
                         return []
@@ -22363,27 +22410,27 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VS1(machInst) == 2:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 3:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 4:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 5:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 6:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 7:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     else:
                         return []
@@ -22391,19 +22438,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 20:
                     if VS1(machInst) == 1:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 2:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 3:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 16:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VS1(machInst) == 17:
 
@@ -22414,143 +22461,171 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 23:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 38:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 55:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 58:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 59:
 
-                    return []
+                    return [(VS1(machInst), 2), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 else:
                     return []
@@ -22558,52 +22633,52 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 3:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) in (20, 21):
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
@@ -22614,49 +22689,49 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
                     if VM(machInst) == 1:
                         if SIMM3(machInst) == 0:
 
-                            return []
+                            return [(VS2(machInst), 2)]
 
                         elif SIMM3(machInst) == 1:
 
-                            return []
+                            return [(VS2(machInst), 2)]
 
                         elif SIMM3(machInst) == 3:
 
-                            return []
+                            return [(VS2(machInst), 2)]
 
                         elif SIMM3(machInst) == 7:
 
-                            return []
+                            return [(VS2(machInst), 2)]
 
                         else:
                             return []
@@ -22667,58 +22742,58 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(VS2(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return []
+                    return [(VS2(machInst), 2)]
 
                 else:
                     return []
@@ -22726,19 +22801,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 4:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 4:
 
@@ -22770,20 +22845,20 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                     else:
                         return []
@@ -22791,28 +22866,28 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 20:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 21:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                     elif VM(machInst) == 1:
                         if VS2(machInst) == 0:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         else:
                             return []
@@ -22834,56 +22909,56 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                     else:
                         return []
@@ -22891,50 +22966,50 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 else:
                     return []
@@ -22942,45 +23017,45 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 5:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VS2(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         else:
                             return []
@@ -22991,122 +23066,178 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(RS1(machInst), 0)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return []
+                    return [
+                        (VD(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return []
+                    return [
+                        (VD(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return []
+                    return [
+                        (VD(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return []
+                    return [
+                        (VD(machInst), 2),
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                    ]
 
                 else:
                     return []
@@ -23114,33 +23245,33 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 6:
                 if VFUNCT6(machInst) == 8:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 13:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VS2(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return []
+                            return [(RS1(machInst), 0)]
 
                         else:
                             return []
@@ -23150,119 +23281,151 @@ def decode_srcRegIdx(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 38:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [
+                        (VS1(machInst), 2),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 55:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 58:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 59:
 
-                    return []
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return []
+                    return [
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return []
+                    return [
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return []
+                    return [
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return []
+                    return [
+                        (RS1(machInst), 0),
+                        (VS2(machInst), 2),
+                        (VS3(machInst), 2),
+                    ]
 
                 else:
                     return []
@@ -23939,7 +24102,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(VD(machInst), 2), (RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
@@ -23999,7 +24162,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(VD(machInst), 2), (RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
@@ -24087,7 +24250,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(VD(machInst), 2), (RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
@@ -24143,7 +24306,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(VD(machInst), 2), (RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
@@ -24231,7 +24394,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(VD(machInst), 2), (RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
@@ -24287,7 +24450,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(VD(machInst), 2), (RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
@@ -24375,7 +24538,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(VD(machInst), 2), (RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
@@ -24431,7 +24594,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
 
-                            return [(RS1(machInst), 0)]
+                            return [(VD(machInst), 2), (RS1(machInst), 0)]
 
                         elif NF(machInst) == 1:
 
@@ -26495,56 +26658,56 @@ def decode_destRegIdx(machInst, rv_type=1):
             if FUNCT3(machInst) == 0:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
@@ -26552,28 +26715,28 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 20:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 21:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VM(machInst) == 1:
                         if VS2(machInst) == 0:
 
-                            return []
+                            return [(VD(machInst), 2)]
 
                         else:
                             return []
@@ -26583,60 +26746,60 @@ def decode_destRegIdx(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
@@ -26644,58 +26807,58 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 else:
                     return []
@@ -26703,47 +26866,47 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 1:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VS1(machInst) == 0:
@@ -26760,87 +26923,87 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VS1(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 1:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 2:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 3:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 6:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 7:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 8:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 9:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 10:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 11:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 12:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 14:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 15:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 16:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 17:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 18:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 19:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 20:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 21:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 22:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 23:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
@@ -26848,122 +27011,122 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VS1(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 4:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 5:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 16:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 else:
                     return []
@@ -26971,59 +27134,59 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 2:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 5:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 7:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 13:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VS1(machInst) == 0:
@@ -27048,27 +27211,27 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VS1(machInst) == 2:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 3:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 4:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 5:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 6:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 7:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
@@ -27076,166 +27239,166 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 20:
                     if VS1(machInst) == 1:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 2:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 3:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 16:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VS1(machInst) == 17:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 23:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 38:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 55:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 58:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 59:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 else:
                     return []
@@ -27243,105 +27406,105 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 3:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) in (20, 21):
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
                     if VM(machInst) == 1:
                         if SIMM3(machInst) == 0:
 
-                            return []
+                            return [(VD(machInst), 2)]
 
                         elif SIMM3(machInst) == 1:
 
-                            return []
+                            return [(VD(machInst), 2)]
 
                         elif SIMM3(machInst) == 3:
 
-                            return []
+                            return [(VD(machInst), 2)]
 
                         elif SIMM3(machInst) == 7:
 
-                            return []
+                            return [(VD(machInst), 2)]
 
                         else:
                             return []
@@ -27352,58 +27515,58 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 else:
                     return []
@@ -27411,19 +27574,19 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 4:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 1:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 3:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 4:
 
@@ -27455,20 +27618,20 @@ def decode_destRegIdx(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
@@ -27476,28 +27639,28 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 18:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 20:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 21:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VM(machInst) == 1:
                         if VS2(machInst) == 0:
 
-                            return []
+                            return [(VD(machInst), 2)]
 
                         else:
                             return []
@@ -27519,56 +27682,56 @@ def decode_destRegIdx(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 17:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
@@ -27576,50 +27739,50 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 19:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 26:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 30:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 else:
                     return []
@@ -27627,45 +27790,45 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 5:
                 if VFUNCT6(machInst) == 0:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 2:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 4:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 6:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 8:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VS2(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return []
+                            return [(VD(machInst), 2)]
 
                         else:
                             return []
@@ -27676,122 +27839,122 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif VFUNCT6(machInst) == 23:
                     if VM(machInst) == 0:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     elif VM(machInst) == 1:
 
-                        return []
+                        return [(VD(machInst), 2)]
 
                     else:
                         return []
 
                 elif VFUNCT6(machInst) == 24:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 25:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 27:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 28:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 29:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 31:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 40:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 42:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 44:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 46:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 else:
                     return []
@@ -27799,33 +27962,33 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 6:
                 if VFUNCT6(machInst) == 8:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 9:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 12:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 13:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 14:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 15:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 16:
                     if VS2(machInst) == 0:
                         if VM(machInst) == 1:
 
-                            return []
+                            return [(VD(machInst), 2)]
 
                         else:
                             return []
@@ -27835,119 +27998,119 @@ def decode_destRegIdx(machInst, rv_type=1):
 
                 elif VFUNCT6(machInst) == 10:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 11:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 32:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 33:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 34:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 35:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 36:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 37:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 38:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 39:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 41:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 43:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 45:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 47:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 48:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 49:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 50:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 51:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 52:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 53:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 54:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 55:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 56:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 58:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 59:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 60:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 61:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 62:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 elif VFUNCT6(machInst) == 63:
 
-                    return []
+                    return [(VD(machInst), 2)]
 
                 else:
                     return []
@@ -28204,10 +28367,7 @@ def decode_destRegIdx(machInst, rv_type=1):
 
 def decode_branch_flag(machInst, rv_type=1):
     """Decode only the branch_flag field from machInst."""
-    from pyisa.riscv.runtime import (
-        BranchFlags,
-        MachInstWrapper,
-    )
+    from pyisa.riscv.runtime import MachInstWrapper, BranchFlags
 
     if isinstance(machInst, int):
         machInst = MachInstWrapper(machInst, rv_type)

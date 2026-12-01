@@ -49,8 +49,193 @@ from .vector_iq_cl import VectorIQCL
 # (single source of truth, shared with dispatch_cl.py).
 
 
+def _resolve_producer_cluster(global_id):
+    """ADR 0033 §1: resolve producer_global_id to (cluster_id, local_idx).
+
+    Global ID ranges:
+      Int    0..23   (base 0)
+      Mem    24..35  (base 24)
+      Branch 36..43  (base 36)
+      Float  44..55  (base 44)
+      Vector 56..63  (base 56)
+
+    Returns (cluster_id, local_idx). cluster_id is the Cluster_*
+    enum (0..4), which also indexes the parent's CallerIfcCL fanout
+    arrays; use s._get_cluster_iq(cluster_id) for the cluster object.
+    """
+    if P.Cluster_Base_Int <= global_id < P.Cluster_Base_Mem:
+        return P.Cluster_Int, global_id - P.Cluster_Base_Int
+    elif P.Cluster_Base_Mem <= global_id < P.Cluster_Base_Branch:
+        return P.Cluster_Mem, global_id - P.Cluster_Base_Mem
+    elif P.Cluster_Base_Branch <= global_id < P.Cluster_Base_Float:
+        return P.Cluster_Branch, global_id - P.Cluster_Base_Branch
+    elif P.Cluster_Base_Float <= global_id < P.Cluster_Base_Vector:
+        return P.Cluster_Float, global_id - P.Cluster_Base_Float
+    elif P.Cluster_Base_Vector <= global_id < 64:
+        return P.Cluster_Vector, global_id - P.Cluster_Base_Vector
+    else:
+        return -1, -1  # out of range
+
+# -------------------------------------------------------------------
+# R26: CallerIfcCL pass-through fanout arrays (the "outbound"
+# complement of the inbound CalleeIfcCL ports below). Each element is
+# //=-wired to the corresponding cluster's CalleeIfcCL so ALL
+# child-callee calls go through parent-level CallerIfcCL ports
+# (1-level alias rule, ADR 0033 §2 Q16 house pattern). Indexed by
+# cluster_id enum: P.Cluster_Int=0, P.Cluster_Float=1,
+# P.Cluster_Branch=2, P.Cluster_Vector=3, P.Cluster_Mem=4.
+# -------------------------------------------------------------------
+
+
 class IQCL(Component):
     """Issue Queue parent — composes 5 per-cluster IQs (ADR 0033)."""
+
+    def _iq_set_dependency_method(s,
+        producer_global_id, consumer_global_id, src_idx=0
+    ):
+        # Producer: set bit in consumer_mask. The routing (src_idx)
+        # determines which consumer entry receives the dependency:
+        # src_idx=0 (RS1) -> primary (STA/AMO/SC), src_idx=1 (RS2) ->
+        # paired STD. This lets STA/STD issue independently.
+        producer_cluster_id, producer_local_idx = (
+            _resolve_producer_cluster(producer_global_id)
+        )
+        producer_seqnum = 0
+        producer_in_flight = False
+        # Resolve consumer and apply routing (target consumer entry)
+        consumer_cluster_id, consumer_local_idx = (
+            _resolve_producer_cluster(consumer_global_id)
+        )
+        target_consumer_local_idx = consumer_local_idx
+        target_consumer_global_id = consumer_global_id
+        dual_register_std = False
+        dual_std_local_idx = -1
+        dual_std_global_id = -1
+        if (
+            src_idx == 1
+            and P.Cluster_Base_Mem
+            <= consumer_global_id
+            < P.Cluster_Base_Branch
+        ):
+            c_entry = s.mem_iq.state_entries[consumer_local_idx]
+            if c_entry["valid"]:
+                c_uop = c_entry.get("uop_type")
+                if c_uop == "STA":
+                    std_idx = c_entry["paired_idx"]
+                    if 0 <= std_idx < s.mem_iq.cfg_iq_size:
+                        target_consumer_local_idx = std_idx
+                        target_consumer_global_id = (
+                            s.mem_iq.cfg_cluster_base + std_idx
+                        )
+                elif c_uop in ("AMO", "SC"):
+                    std_idx = c_entry["paired_idx"]
+                    if 0 <= std_idx < s.mem_iq.cfg_iq_size:
+                        dual_register_std = True
+                        dual_std_local_idx = std_idx
+                        dual_std_global_id = (
+                            s.mem_iq.cfg_cluster_base + std_idx
+                        )
+            else:
+                # Same-cycle dispatch: look up paired STD from pending_inserts
+                # R_FV02: range bound is parent-level cfg_ MAX; the count
+                # guard bounds the body.
+                for pit_i in range(s.cfg_max_pending_inserts):
+                    if pit_i >= s.mem_iq.pending_inserts_count:
+                        break
+                    pit = s.mem_iq.pending_inserts[pit_i]
+                    pidx, sidx, preq = pit[0], pit[1], pit[-1]
+                    if pidx == consumer_local_idx and sidx >= 0:
+                        if getattr(preq, "is_store", False):
+                            is_amo = getattr(preq, "is_load", False)
+                            is_sc = getattr(preq, "is_sc", False)
+                            if is_amo or is_sc:
+                                dual_register_std = True
+                                dual_std_local_idx = sidx
+                                dual_std_global_id = (
+                                    s.mem_iq.cfg_cluster_base + sidx
+                                )
+                            else:
+                                target_consumer_local_idx = sidx
+                                target_consumer_global_id = (
+                                    s.mem_iq.cfg_cluster_base + sidx
+                                )
+                        break
+        # Register consumer on producer (set consumer_mask bit). R26:
+        # child-callee calls go through the parent-level CallerIfcCL
+        # pass-throughs (add_consumer_fanout / increment_src_count_fanout).
+        producer_cluster = s._get_cluster_iq(producer_cluster_id)
+        consumer_cluster = s._get_cluster_iq(consumer_cluster_id)
+        if (
+            producer_cluster_id >= 0
+            and 0 <= producer_local_idx < producer_cluster.cfg_iq_size
+        ):
+            s.add_consumer_fanout[producer_cluster_id](
+                producer_local_idx, target_consumer_global_id
+            )
+            if dual_register_std:
+                s.add_consumer_fanout[producer_cluster_id](
+                    producer_local_idx, dual_std_global_id
+                )
+            # Look up producer's seqnum for stale-wakeup filtering.
+            p_entry = producer_cluster.state_entries[producer_local_idx]
+            if p_entry["valid"]:
+                producer_seqnum = p_entry["seqnum"]
+                producer_in_flight = True
+            else:
+                # Check pending_inserts (same-cycle dispatch). R_FV02:
+                # range bound is parent-level cfg_ MAX; the count guard
+                # bounds the body.
+                for pit_i in range(s.cfg_max_pending_inserts):
+                    if pit_i >= producer_cluster.pending_inserts_count:
+                        break
+                    pit = producer_cluster.pending_inserts[pit_i]
+                    pidx = pit[0]
+                    if pidx == producer_local_idx:
+                        preq = pit[-1]  # req is last element
+                        if preq.inst is not None and hasattr(
+                            preq.inst, "seqnum"
+                        ):
+                            producer_seqnum = preq.inst.seqnum
+                        producer_in_flight = True
+                        break
+        # Consumer: increment pending_src_count
+        if producer_in_flight:
+            if (
+                consumer_cluster_id >= 0
+                and 0
+                <= target_consumer_local_idx
+                < consumer_cluster.cfg_iq_size
+            ):
+                s.increment_src_count_fanout[consumer_cluster_id](
+                    target_consumer_local_idx,
+                    producer_global_id,
+                    producer_seqnum,
+                )
+                if (
+                    dual_register_std
+                    and 0
+                    <= dual_std_local_idx
+                    < consumer_cluster.cfg_iq_size
+                ):
+                    s.increment_src_count_fanout[consumer_cluster_id](
+                        dual_std_local_idx,
+                        producer_global_id,
+                        producer_seqnum,
+                    )
+
+    def _get_cluster_iq(s,cluster_id):
+        if cluster_id == P.Cluster_Float:
+            return s.float_iq
+        elif cluster_id == P.Cluster_Branch:
+            return s.branch_iq
+        elif cluster_id == P.Cluster_Vector:
+            return s.vector_iq
+        elif cluster_id == P.Cluster_Mem:
+            return s.mem_iq
+        else:
+            return s.int_iq
+
+    # cl_check: const_func
 
     def construct(
         s,
@@ -127,55 +312,6 @@ class IQCL(Component):
         # Routing helpers
         # -------------------------------------------------------------------
         # cl_check: const_func
-        def _get_cluster_iq(cluster_id):
-            if cluster_id == P.Cluster_Float:
-                return s.float_iq
-            elif cluster_id == P.Cluster_Branch:
-                return s.branch_iq
-            elif cluster_id == P.Cluster_Vector:
-                return s.vector_iq
-            elif cluster_id == P.Cluster_Mem:
-                return s.mem_iq
-            else:
-                return s.int_iq
-
-        # cl_check: const_func
-        def _resolve_producer_cluster(global_id):
-            """ADR 0033 §1: resolve producer_global_id to (cluster_id, local_idx).
-
-            Global ID ranges:
-              Int    0..23   (base 0)
-              Mem    24..35  (base 24)
-              Branch 36..43  (base 36)
-              Float  44..55  (base 44)
-              Vector 56..63  (base 56)
-
-            Returns (cluster_id, local_idx). cluster_id is the Cluster_*
-            enum (0..4), which also indexes the parent's CallerIfcCL fanout
-            arrays; use _get_cluster_iq(cluster_id) for the cluster object.
-            """
-            if P.Cluster_Base_Int <= global_id < P.Cluster_Base_Mem:
-                return P.Cluster_Int, global_id - P.Cluster_Base_Int
-            elif P.Cluster_Base_Mem <= global_id < P.Cluster_Base_Branch:
-                return P.Cluster_Mem, global_id - P.Cluster_Base_Mem
-            elif P.Cluster_Base_Branch <= global_id < P.Cluster_Base_Float:
-                return P.Cluster_Branch, global_id - P.Cluster_Base_Branch
-            elif P.Cluster_Base_Float <= global_id < P.Cluster_Base_Vector:
-                return P.Cluster_Float, global_id - P.Cluster_Base_Float
-            elif P.Cluster_Base_Vector <= global_id < 64:
-                return P.Cluster_Vector, global_id - P.Cluster_Base_Vector
-            else:
-                return -1, -1  # out of range
-
-        # -------------------------------------------------------------------
-        # R26: CallerIfcCL pass-through fanout arrays (the "outbound"
-        # complement of the inbound CalleeIfcCL ports below). Each element is
-        # //=-wired to the corresponding cluster's CalleeIfcCL so ALL
-        # child-callee calls go through parent-level CallerIfcCL ports
-        # (1-level alias rule, ADR 0033 §2 Q16 house pattern). Indexed by
-        # cluster_id enum: P.Cluster_Int=0, P.Cluster_Float=1,
-        # P.Cluster_Branch=2, P.Cluster_Vector=3, P.Cluster_Mem=4.
-        # -------------------------------------------------------------------
         s.wb_wakeup_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
         s.wb_nack_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
         s.iq_dispatch_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
@@ -278,7 +414,7 @@ class IQCL(Component):
                 # Cluster_Int BEFORE the small-CAM bucketing / fanout
                 # indexing, restoring IQ_Block_Spec §5.1 ("Unmapped opClass →
                 # default route to IntIQ") + dispatch_cl.py:818/997 precedent
-                # + baseline _get_cluster_iq(-1) → int_iq.
+                # + baseline s._get_cluster_iq(-1) → int_iq.
                 if cluster_id < 0:
                     cluster_id = P.Cluster_Int
                 # Small-CAM lookup (NumClusters is tiny, ≤5).
@@ -457,144 +593,11 @@ class IQCL(Component):
         # increment_src_count so the consumer can filter stale wakeups from
         # recycled producer slots (same gid, different instruction).
         # -------------------------------------------------------------------
-        def _iq_set_dependency_method(
-            producer_global_id, consumer_global_id, src_idx=0
-        ):
-            # Producer: set bit in consumer_mask. The routing (src_idx)
-            # determines which consumer entry receives the dependency:
-            # src_idx=0 (RS1) -> primary (STA/AMO/SC), src_idx=1 (RS2) ->
-            # paired STD. This lets STA/STD issue independently.
-            producer_cluster_id, producer_local_idx = (
-                _resolve_producer_cluster(producer_global_id)
-            )
-            producer_seqnum = 0
-            producer_in_flight = False
-            # Resolve consumer and apply routing (target consumer entry)
-            consumer_cluster_id, consumer_local_idx = (
-                _resolve_producer_cluster(consumer_global_id)
-            )
-            target_consumer_local_idx = consumer_local_idx
-            target_consumer_global_id = consumer_global_id
-            dual_register_std = False
-            dual_std_local_idx = -1
-            dual_std_global_id = -1
-            if (
-                src_idx == 1
-                and P.Cluster_Base_Mem
-                <= consumer_global_id
-                < P.Cluster_Base_Branch
-            ):
-                c_entry = s.mem_iq.state_entries[consumer_local_idx]
-                if c_entry["valid"]:
-                    c_uop = c_entry.get("uop_type")
-                    if c_uop == "STA":
-                        std_idx = c_entry["paired_idx"]
-                        if 0 <= std_idx < s.mem_iq.cfg_iq_size:
-                            target_consumer_local_idx = std_idx
-                            target_consumer_global_id = (
-                                s.mem_iq.cfg_cluster_base + std_idx
-                            )
-                    elif c_uop in ("AMO", "SC"):
-                        std_idx = c_entry["paired_idx"]
-                        if 0 <= std_idx < s.mem_iq.cfg_iq_size:
-                            dual_register_std = True
-                            dual_std_local_idx = std_idx
-                            dual_std_global_id = (
-                                s.mem_iq.cfg_cluster_base + std_idx
-                            )
-                else:
-                    # Same-cycle dispatch: look up paired STD from pending_inserts
-                    # R_FV02: range bound is parent-level cfg_ MAX; the count
-                    # guard bounds the body.
-                    for pit_i in range(s.cfg_max_pending_inserts):
-                        if pit_i >= s.mem_iq.pending_inserts_count:
-                            break
-                        pit = s.mem_iq.pending_inserts[pit_i]
-                        pidx, sidx, preq = pit[0], pit[1], pit[-1]
-                        if pidx == consumer_local_idx and sidx >= 0:
-                            if getattr(preq, "is_store", False):
-                                is_amo = getattr(preq, "is_load", False)
-                                is_sc = getattr(preq, "is_sc", False)
-                                if is_amo or is_sc:
-                                    dual_register_std = True
-                                    dual_std_local_idx = sidx
-                                    dual_std_global_id = (
-                                        s.mem_iq.cfg_cluster_base + sidx
-                                    )
-                                else:
-                                    target_consumer_local_idx = sidx
-                                    target_consumer_global_id = (
-                                        s.mem_iq.cfg_cluster_base + sidx
-                                    )
-                            break
-            # Register consumer on producer (set consumer_mask bit). R26:
-            # child-callee calls go through the parent-level CallerIfcCL
-            # pass-throughs (add_consumer_fanout / increment_src_count_fanout).
-            producer_cluster = _get_cluster_iq(producer_cluster_id)
-            consumer_cluster = _get_cluster_iq(consumer_cluster_id)
-            if (
-                producer_cluster_id >= 0
-                and 0 <= producer_local_idx < producer_cluster.cfg_iq_size
-            ):
-                s.add_consumer_fanout[producer_cluster_id](
-                    producer_local_idx, target_consumer_global_id
-                )
-                if dual_register_std:
-                    s.add_consumer_fanout[producer_cluster_id](
-                        producer_local_idx, dual_std_global_id
-                    )
-                # Look up producer's seqnum for stale-wakeup filtering.
-                p_entry = producer_cluster.state_entries[producer_local_idx]
-                if p_entry["valid"]:
-                    producer_seqnum = p_entry["seqnum"]
-                    producer_in_flight = True
-                else:
-                    # Check pending_inserts (same-cycle dispatch). R_FV02:
-                    # range bound is parent-level cfg_ MAX; the count guard
-                    # bounds the body.
-                    for pit_i in range(s.cfg_max_pending_inserts):
-                        if pit_i >= producer_cluster.pending_inserts_count:
-                            break
-                        pit = producer_cluster.pending_inserts[pit_i]
-                        pidx = pit[0]
-                        if pidx == producer_local_idx:
-                            preq = pit[-1]  # req is last element
-                            if preq.inst is not None and hasattr(
-                                preq.inst, "seqnum"
-                            ):
-                                producer_seqnum = preq.inst.seqnum
-                            producer_in_flight = True
-                            break
-            # Consumer: increment pending_src_count
-            if producer_in_flight:
-                if (
-                    consumer_cluster_id >= 0
-                    and 0
-                    <= target_consumer_local_idx
-                    < consumer_cluster.cfg_iq_size
-                ):
-                    s.increment_src_count_fanout[consumer_cluster_id](
-                        target_consumer_local_idx,
-                        producer_global_id,
-                        producer_seqnum,
-                    )
-                    if (
-                        dual_register_std
-                        and 0
-                        <= dual_std_local_idx
-                        < consumer_cluster.cfg_iq_size
-                    ):
-                        s.increment_src_count_fanout[consumer_cluster_id](
-                            dual_std_local_idx,
-                            producer_global_id,
-                            producer_seqnum,
-                        )
-
         def _iq_set_dependency_rdy():
             return True
 
         s.iq_set_dependency = CalleeIfcCL(
-            method=_iq_set_dependency_method,
+            method=s._iq_set_dependency_method,
             rdy=_iq_set_dependency_rdy,
         )
 
@@ -765,7 +768,7 @@ class IQCL(Component):
                 # repeated into every shadow entry so clusters (which index
                 # by sre_id) can derive alloc positions locally.  A plain
                 # list-of-dicts (standalone tests) passes through unchanged.
-                if isinstance(_tmeta, dict):
+                if "sres" in _tmeta:
                     row = _tmeta["sres"]
                     _ac = _tmeta.get("alloc_count", 0)
                     _tp = _tmeta.get("tail_ptr", 0)

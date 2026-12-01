@@ -1,0 +1,431 @@
+# ---- stage 2: FP domain prologue (hand-written) ----
+# SBFrac is the exact-rational domain (fp.py's Fraction): the
+# numerator/denominator are Int[4096], wide enough for the exact
+# f64 alignment worst case (FMA/div scaling stays under ~3400
+# bits). No gcd normalization: the value is what matters and the
+# sizes are bounded per operation. den > 0 invariant.
+class SBFrac:
+    num: Int[4096]
+    den: Int[4096]
+
+    def __init__(self, n: Int[4096], d: Int[4096]):
+        if d < Int[4096](0):
+            n = -n
+            d = -d
+        self.num = n
+        self.den = d
+
+    def __add__(self, o: SBFrac) -> SBFrac:
+        return SBFrac(self.num * o.den + o.num * self.den, self.den * o.den)
+
+    def __sub__(self, o: SBFrac) -> SBFrac:
+        return SBFrac(self.num * o.den - o.num * self.den, self.den * o.den)
+
+    def __mul__(self, o: SBFrac) -> SBFrac:
+        return SBFrac(self.num * o.num, self.den * o.den)
+
+    def __truediv__(self, o: SBFrac) -> SBFrac:
+        return SBFrac(self.num * o.den, self.den * o.num)
+
+    def __neg__(self) -> SBFrac:
+        return SBFrac(-self.num, self.den)
+
+    def __abs__(self) -> SBFrac:
+        if self.num < Int[4096](0):
+            return SBFrac(-self.num, self.den)
+        return self
+
+    def __bool__(self) -> bool:
+        return self.num != Int[4096](0)
+
+    def trunc(self) -> Int[4096]:
+        # int(Fraction): truncate toward zero.
+        q = self.num // self.den
+        if self.num < Int[4096](0) and self.num % self.den != Int[4096](0):
+            q = q + Int[4096](1)
+        return q
+
+    def __eq__(self, o: SBFrac) -> bool:
+        return self.num * o.den == o.num * self.den
+
+    def __ne__(self, o: SBFrac) -> bool:
+        return self.num * o.den != o.num * self.den
+
+    def __lt__(self, o: SBFrac) -> bool:
+        return self.num * o.den < o.num * self.den
+
+    def __le__(self, o: SBFrac) -> bool:
+        return self.num * o.den <= o.num * self.den
+
+    def __gt__(self, o: SBFrac) -> bool:
+        return self.num * o.den > o.num * self.den
+
+    def __ge__(self, o: SBFrac) -> bool:
+        return self.num * o.den >= o.num * self.den
+
+
+def sb_pow2(e: Int[4096]) -> SBFrac:
+    if e >= Int[4096](0):
+        return SBFrac(Int[4096](1) << e, Int[4096](1))
+    return SBFrac(Int[4096](1), Int[4096](1) << (-e))
+
+
+def sb_isqrt(x: Int[4096]) -> Int[4096]:
+    if x <= Int[4096](1):
+        return x
+    r = Int[4096](1) << ((x.bit_length() + 1) // 2)
+    y = (r + x // r) // Int[4096](2)
+    while y < r:
+        r = y
+        y = (r + x // r) // Int[4096](2)
+    return r
+
+
+class SBFormat:
+    nbits: Int[4096]
+    frac_bits: Int[4096]
+    exp_bits: Int[4096]
+    bias: Int[4096]
+    emin: Int[4096]
+    emax: Int[4096]
+    inf_exp: Int[4096]
+    frac_mask: Int[4096]
+    exp_mask: Int[4096]
+    default_nan: Int[4096]
+    max_finite_bits: Int[4096]
+    min_normal: SBFrac
+    tag: Int[128]
+
+    def __init__(self, nbits: Int[4096], frac_bits: Int[4096],
+                 exp_bits: Int[4096], bias: Int[4096], emin: Int[4096],
+                 emax: Int[4096], inf_exp: Int[4096], frac_mask: Int[4096],
+                 exp_mask: Int[4096], default_nan: Int[4096],
+                 max_finite_bits: Int[4096],
+                 min_normal: SBFrac, tag: Int[128]):
+        self.nbits = nbits
+        self.frac_bits = frac_bits
+        self.exp_bits = exp_bits
+        self.bias = bias
+        self.emin = emin
+        self.emax = emax
+        self.inf_exp = inf_exp
+        self.frac_mask = frac_mask
+        self.exp_mask = exp_mask
+        self.default_nan = default_nan
+        self.max_finite_bits = max_finite_bits
+        self.min_normal = min_normal
+        self.tag = tag
+
+
+class SBFpResult:
+    v: Int[128]
+    flags: Int[128]
+
+    def __init__(self, v: Int[128], flags: Int[128]):
+        self.v = v
+        self.flags = flags
+
+
+class SBf32:
+    v: Int[128]
+
+    def __init__(self, value: Int[4096]):
+        self.v = Int[128](value) & Int[128](4294967295)
+
+
+class SBf64:
+    v: Int[128]
+
+    def __init__(self, value: Int[4096]):
+        self.v = Int[128](value) & Int[128](18446744073709551615)
+
+
+class SBf16:
+    v: Int[128]
+
+    def __init__(self, value: Int[4096]):
+        self.v = Int[128](value) & Int[128](65535)
+
+
+class SBfreg:
+    v: Int[128]
+
+    def __init__(self, value: Int[4096]):
+        self.v = Int[128](value) & Int[128](18446744073709551615)
+
+
+# SBFloat mirrors a Python float as produced by bits_to_float*:
+# an exact signed rational for finite values, plus inf/NaN kinds.
+# Comparisons implement IEEE semantics (NaN unordered, -0 == +0).
+class SBFloat:
+    frac: SBFrac
+    kind: Int[128]
+    sign: Int[128]
+    tag: Int[128]
+
+    def __init__(self, frac: SBFrac, kind: Int[128], sign: Int[128],
+                 tag: Int[128]):
+        self.frac = frac
+        self.kind = kind
+        self.sign = sign
+        self.tag = tag
+
+    def _cmp_key(self) -> SBFrac:
+        return self.frac
+
+    def __eq__(self, o: SBFloat) -> bool:
+        if self.kind == Int[128](2) or o.kind == Int[128](2):
+            return False
+        if self.kind == Int[128](1) or o.kind == Int[128](1):
+            return (self.kind == o.kind and self.sign == o.sign)
+        return self.frac == o.frac
+
+    def __ne__(self, o: SBFloat) -> bool:
+        return not self.__eq__(o)
+
+    def __lt__(self, o: SBFloat) -> bool:
+        if self.kind == Int[128](2) or o.kind == Int[128](2):
+            return False
+        if self.kind == Int[128](1):
+            return self.sign == Int[128](1) and not (
+                o.kind == Int[128](1) and o.sign == Int[128](1))
+        if o.kind == Int[128](1):
+            return o.sign == Int[128](0)
+        return self.frac < o.frac
+
+    def __le__(self, o: SBFloat) -> bool:
+        return self.__lt__(o) or self.__eq__(o)
+
+    def __gt__(self, o: SBFloat) -> bool:
+        return o.__lt__(self)
+
+    def __ge__(self, o: SBFloat) -> bool:
+        return o.__lt__(self) or self.__eq__(o)
+
+    # Arithmetic is used by fp.py only on the Inf/NaN path of
+    # _arith2_bits (finite values take the exact integer core);
+    # the finite cases are still implemented exactly via SBFrac.
+    def __add__(self, o: SBFloat) -> SBFloat:
+        if self.kind == Int[128](2) or o.kind == Int[128](2):
+            return sb_float_nan()
+        if self.kind == Int[128](1) and o.kind == Int[128](1):
+            if self.sign == o.sign:
+                return self
+            return sb_float_nan()
+        if self.kind == Int[128](1):
+            return self
+        if o.kind == Int[128](1):
+            return o
+        fr = self.frac + o.frac
+        sgn = Int[128](1) if fr.num < Int[4096](0) else Int[128](0)
+        return SBFloat(fr, Int[128](0), sgn, self.tag)
+
+    def __sub__(self, o: SBFloat) -> SBFloat:
+        neg = SBFloat(-o.frac, o.kind,
+                      Int[128](1) - o.sign, o.tag)
+        return self.__add__(neg)
+
+    def __mul__(self, o: SBFloat) -> SBFloat:
+        if self.kind == Int[128](2) or o.kind == Int[128](2):
+            return sb_float_nan()
+        sgn = Int[128](1) if self.sign != o.sign else Int[128](0)
+        if self.kind == Int[128](1) or o.kind == Int[128](1):
+            other = o if self.kind == Int[128](1) else self
+            if other.kind == Int[128](0) and other.frac.num == Int[4096](0):
+                return sb_float_nan()
+            return SBFloat(SBFrac(Int[4096](0), Int[4096](1)),
+                           Int[128](1), sgn, self.tag)
+        fr = self.frac * o.frac
+        return SBFloat(fr, Int[128](0), sgn, self.tag)
+
+
+def sb_float_nan() -> SBFloat:
+    return SBFloat(SBFrac(Int[4096](0), Int[4096](1)), Int[128](2),
+                   Int[128](0), Int[128](64))
+
+
+def sb_float_zero() -> SBFloat:
+    return SBFloat(SBFrac(Int[4096](0), Int[4096](1)), Int[128](0),
+                   Int[128](0), Int[128](64))
+
+
+def sb_float_inf(sign: Int[128]) -> SBFloat:
+    return SBFloat(SBFrac(Int[4096](0), Int[4096](1)), Int[128](1),
+                   sign, Int[128](64))
+
+
+def sb_trunc(f: SBFloat) -> Int[4096]:
+    # math.trunc on a finite SBFloat: truncate the exact rational
+    # toward zero (SBFrac.__int__). Callers guard inf/NaN first,
+    # as the Python bodies do.
+    return f.frac.trunc()
+
+
+def sb_frac_from_bits(bits: Int[4096], fmt: SBFormat) -> SBFrac:
+    # Mirrors fp.py's _f*_bits_to_fraction (via _decode_finite):
+    # value = (-1)^sign * M * 2^E exactly. Finite inputs only.
+    fb = Int[4096](fmt.frac_bits)
+    sign = (bits >> Int[4096](fmt.nbits - Int[128](1))) & Int[4096](1)
+    exp = (bits >> fb) & Int[4096](fmt.exp_mask)
+    frac = bits & Int[4096](fmt.frac_mask)
+    if exp == Int[4096](0):
+        mant = frac
+        e = Int[4096](fmt.emin) - fb
+    else:
+        mant = (Int[4096](1) << fb) | frac
+        e = exp - Int[4096](fmt.bias) - fb
+    if sign == Int[4096](1):
+        mant = -mant
+    if e >= Int[4096](0):
+        return SBFrac(mant << e, Int[4096](1))
+    return SBFrac(mant, Int[4096](1) << (-e))
+
+
+def _f32_bits_to_fraction(bits: Int[4096]) -> SBFrac:
+    return sb_frac_from_bits(bits, SB_FMT32)
+
+
+def _f64_bits_to_fraction(bits: Int[4096]) -> SBFrac:
+    return sb_frac_from_bits(bits, SB_FMT64)
+
+
+def _f16_bits_to_fraction(bits: Int[4096]) -> SBFrac:
+    return sb_frac_from_bits(bits, SB_FMT16)
+
+
+def sb_decode_float(bits: Int[4096], fmt: SBFormat) -> SBFloat:
+    sign = (bits >> Int[4096](fmt.nbits - Int[128](1))) & Int[4096](1)
+    exp = (bits >> Int[4096](fmt.frac_bits)) & Int[4096](fmt.exp_mask)
+    frac = bits & Int[4096](fmt.frac_mask)
+    if exp == Int[4096](fmt.inf_exp):
+        if frac != Int[4096](0):
+            return SBFloat(SBFrac(Int[4096](0), Int[4096](1)),
+                           Int[128](2), Int[128](sign), fmt.tag)
+        return SBFloat(SBFrac(Int[4096](0), Int[4096](1)),
+                       Int[128](1), Int[128](sign), fmt.tag)
+    return SBFloat(sb_frac_from_bits(bits, fmt), Int[128](0),
+                   Int[128](sign), fmt.tag)
+
+
+def bits_to_float32(b: Int[4096]) -> SBFloat:
+    return sb_decode_float(b, SB_FMT32)
+
+
+def bits_to_float64(b: Int[4096]) -> SBFloat:
+    return sb_decode_float(b, SB_FMT64)
+
+
+def bits_to_float16(b: Int[4096]) -> SBFloat:
+    return sb_decode_float(b, SB_FMT16)
+
+
+def sb_float_to_bits_tag(tag: Int[128], f: SBFloat) -> Int[4096]:
+    if tag == Int[128](16):
+        return float16_to_bits(f)
+    if tag == Int[128](32):
+        return float32_to_bits(f)
+    return float64_to_bits(f)
+
+
+def sb_bits_to_float_tag(tag: Int[128], b: Int[4096]) -> SBFloat:
+    if tag == Int[128](16):
+        return bits_to_float16(b)
+    if tag == Int[128](32):
+        return bits_to_float32(b)
+    return bits_to_float64(b)
+
+
+def sb_float_to_bits(f: SBFloat, fmt: SBFormat) -> Int[4096]:
+    if f.kind == Int[128](2):
+        return Int[4096](fmt.default_nan)
+    if f.kind == Int[128](1):
+        return (Int[4096](f.sign) << Int[4096](fmt.nbits - Int[128](1))) | (
+            Int[4096](fmt.inf_exp) << Int[4096](fmt.frac_bits))
+    r = _ieee_round(f.frac, fmt, Int[4096](0))
+    bits = r[0]
+    if f.frac.num < Int[4096](0) or (
+            f.frac.num == Int[4096](0) and f.sign == Int[128](1)):
+        bits = bits | (Int[4096](1) << Int[4096](fmt.nbits - Int[128](1)))
+    return bits
+
+
+def float32_to_bits(f: SBFloat) -> Int[4096]:
+    return sb_float_to_bits(f, SB_FMT32)
+
+
+def float64_to_bits(f: SBFloat) -> Int[4096]:
+    return sb_float_to_bits(f, SB_FMT64)
+
+
+def float16_to_bits(f: SBFloat) -> Int[4096]:
+    return sb_float_to_bits(f, SB_FMT16)
+
+
+def _f32_float_to_bits(f: SBFloat) -> Int[4096]:
+    return sb_float_to_bits(f, SB_FMT32)
+
+
+def _f64_float_to_bits(f: SBFloat) -> Int[4096]:
+    return sb_float_to_bits(f, SB_FMT64)
+
+
+def _f32_operand_bits_w(v: SBf32) -> Int[4096]:
+    return Int[4096](v.v) & Int[4096](4294967295)
+
+
+def _f32_operand_bits_g(v: SBfreg) -> Int[4096]:
+    return Int[4096](v.v) & Int[4096](4294967295)
+
+
+def _f32_operand_bits_r(v: SBFpResult) -> Int[4096]:
+    return Int[4096](v.v) & Int[4096](4294967295)
+
+
+def _f32_operand_bits_i(v: Int[4096]) -> Int[4096]:
+    return v & Int[4096](4294967295)
+
+
+def _f32_operand_bits_f(v: SBFloat) -> Int[4096]:
+    return _f32_float_to_bits(v)
+
+
+def _f64_operand_bits_w(v: SBf64) -> Int[4096]:
+    return Int[4096](v.v) & Int[4096](18446744073709551615)
+
+
+def _f64_operand_bits_g(v: SBfreg) -> Int[4096]:
+    return Int[4096](v.v) & Int[4096](18446744073709551615)
+
+
+def _f64_operand_bits_r(v: SBFpResult) -> Int[4096]:
+    return Int[4096](v.v) & Int[4096](18446744073709551615)
+
+
+def _f64_operand_bits_i(v: Int[4096]) -> Int[4096]:
+    return v & Int[4096](18446744073709551615)
+
+
+def _f64_operand_bits_f(v: SBFloat) -> Int[4096]:
+    return _f64_float_to_bits(v)
+
+
+def _f16_operand_bits_w(v: SBf16) -> Int[4096]:
+    return Int[4096](v.v) & Int[4096](65535)
+
+
+def _f16_operand_bits_g(v: SBfreg) -> Int[4096]:
+    return Int[4096](v.v) & Int[4096](65535)
+
+
+def _f16_operand_bits_r(v: SBFpResult) -> Int[4096]:
+    return Int[4096](v.v) & Int[4096](65535)
+
+
+def _f16_operand_bits_i(v: Int[4096]) -> Int[4096]:
+    return v & Int[4096](65535)
+
+
+def _f16_operand_bits_f(v: SBFloat) -> Int[4096]:
+    return sb_float_to_bits(v, SB_FMT16)
+
+# ---- end FP prologue ----

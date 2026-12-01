@@ -505,21 +505,15 @@ def format AtomicMemOp(code, postacc_code={{ }},
 // Atomic/LR/SC Phased template: full execute, pure EA compute (no xc in compute)
 def template AtomicPhasedDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-    # Instruction category
-%(category_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+%(category_attr)s
         # rv64ua: aq/rl ordering bits (bitfields.isa AQ <26> / RL <25>). Single-core
         # no-ops for ordering (like Spike), but decode-scope metadata for the
         # LSQ's barrier scans (Tier-2 acquire/release).
@@ -563,5 +557,6 @@ class %(class_name)s(Instruction):
                 else RiscvISA.FAULT_TYPE_STORE_ACCESS
             )
         return _result
+
 
 }};

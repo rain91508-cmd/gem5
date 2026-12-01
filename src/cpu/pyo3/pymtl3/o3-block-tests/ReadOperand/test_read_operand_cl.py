@@ -63,7 +63,7 @@ class TestFromIQ:
         req = make_iq_issue_req(inst, fu_idx=1)
         dut.fromIQ(req)
         assert dut.pending_fromiq is not None
-        assert dut.pending_fromiq.inst is inst
+        assert dut.pending_fromiq.inst is req.inst
         assert dut.pending_fromiq.fu_idx == 1
 
     def test_fromiq_rdy_when_empty(self):

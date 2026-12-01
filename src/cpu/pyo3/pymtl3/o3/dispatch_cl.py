@@ -52,6 +52,9 @@ from riscv.decoder import Decoder as _RiscvDecoder
 
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.dispatch_iq_ifc import IQDispatchReq
+from .decode_cl import _extract_cbo_type, _extract_is_signed, _extract_mem_size
+from .interfaces.inst_snapshot_ifc import InstSnapshot, snapshot_from_pyisa
+from .interfaces import static_isa as _static_isa
 from .interfaces.types import PhysRegId
 from .params import O3Params as P
 
@@ -293,6 +296,11 @@ class DispatchCL(Component):
             """
             # --- Retrieve inst object early (needed for num_srcs fallback) ---
             _early_inst = inst_dict.get("inst")
+            _early_snap = (
+                snapshot_from_pyisa(_early_inst)
+                if _early_inst is not None
+                else None
+            )
 
             # --- Physical register sources ---
             phys_src = []
@@ -305,7 +313,7 @@ class DispatchCL(Component):
                 phys_src = [
                     (
                         PhysRegId.from_dict(r)
-                        if isinstance(r, dict)
+                        if "reg_class" in r
                         else PhysRegId()
                     )
                     for r in inst_dict[src_key]
@@ -321,7 +329,7 @@ class DispatchCL(Component):
                 phys_dest = [
                     (
                         PhysRegId.from_dict(r)
-                        if isinstance(r, dict)
+                        if "reg_class" in r
                         else PhysRegId()
                     )
                     for r in inst_dict[dest_key]
@@ -351,16 +359,16 @@ class DispatchCL(Component):
                 num_srcs = inst_dict["ri_inst_num_srcs"]
             elif phys_src:
                 num_srcs = len(phys_src)
-            elif _early_inst is not None:
-                num_srcs = getattr(_early_inst, "numSrcRegs", 0)
+            elif _early_snap is not None:
+                num_srcs = _early_snap.num_src_regs
             else:
                 num_srcs = len(ready_src)
             if "ri_inst_num_dests" in inst_dict:
                 num_dests = inst_dict["ri_inst_num_dests"]
             elif phys_dest:
                 num_dests = len(phys_dest)
-            elif _early_inst is not None:
-                num_dests = getattr(_early_inst, "numDestRegs", 0)
+            elif _early_snap is not None:
+                num_dests = _early_snap.num_dest_regs
             else:
                 num_dests = len(phys_dest)
             # Truncate padded lists to actual counts so downstream
@@ -430,7 +438,6 @@ class DispatchCL(Component):
             # --- Memory size ---
             # Decode from mach_inst if not explicitly provided.
             # RISC-V funct3 field determines access size for load/store ops.
-            from .decode_cl import _extract_mem_size
 
             mem_size = inst_dict.get("mem_size", 0)
             if mem_size == 0 and mach_inst != 0:
@@ -447,6 +454,7 @@ class DispatchCL(Component):
             pred_target = inst_dict.get("ri_inst_pred_pc", npc)
 
             real_inst = inst_dict.get("inst")
+            inst = None
             if real_inst is None:
                 # Re-decode the machInst word to recover a real pyisa
                 # Instruction object with `category` (class attribute, needed
@@ -471,24 +479,44 @@ class DispatchCL(Component):
                 # D3: no try/except — if the decoder raises, it indicates
                 # a real bug (corrupted machInst or decoder gap) and must
                 # propagate rather than be silently swallowed.
-                real_inst = _decoder_singleton.decode_inst(mach_inst)
+                # F2 seam: population from the static
+                # backend, for classes it also computes
+                # statically (the snapshot then carries
+                # no pyisa back-reference).  Anything else
+                # re-decodes through pyisa as before.
+                inst = _static_isa.static_snapshot(mach_inst)
+                if inst is None:
+                    real_inst = _decoder_singleton.decode_inst(mach_inst)
 
             if real_inst is not None:
-                real_inst.seqnum = seqnum
-                real_inst.tid = tid
+                # F1: materialize the static inst snapshot at the
+                # funnel; downstream (IQ / ReadOperand / FUPool)
+                # reads the snapshot, never the pyisa object.
+                inst = (
+                    _early_snap
+                    if real_inst is _early_inst
+                    else snapshot_from_pyisa(real_inst)
+                )
+            if inst is not None:
+                # A dict that carries no mach word (0) must not
+                # clobber the word population recovered from
+                # the Instruction object -- the static compute
+                # reads the encoding from the snapshot.
+                inst.mach_inst = mach_inst or inst.mach_inst
+                inst.seqnum = seqnum
+                inst.tid = tid
                 # P1: ROB slot index stamped on the inst (identity key).
-                real_inst.rob_idx = rob_idx
+                inst.rob_idx = rob_idx
                 # P7: alloc position stamped alongside (range-check key).
-                real_inst.alloc_no = alloc_no
-                real_inst.op_class = op_class_str
-                real_inst.phys_src_reg = phys_src
-                real_inst.phys_dest_reg = phys_dest
-                real_inst.numSrcRegs = num_srcs
-                real_inst.numDestRegs = num_dests
-                real_inst.pc = pc
-                real_inst.npc = npc
-                real_inst.pred_target = pred_target
-                inst = real_inst
+                inst.alloc_no = alloc_no
+                inst.op_class = op_class_str
+                inst.phys_src_reg = phys_src
+                inst.phys_dest_reg = phys_dest
+                inst.num_src_regs = num_srcs
+                inst.num_dest_regs = num_dests
+                inst.pc = pc
+                inst.npc = npc
+                inst.pred_target = pred_target
                 # Check IsNonSpeculative from the re-decoded Instruction
                 # class attribute. The decode stage uses per-field decoders
                 # and doesn't create a full Instruction object, so it can't
@@ -496,10 +524,10 @@ class DispatchCL(Component):
                 # CSR instructions (CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI),
                 # system instructions (ECALL/EBREAK/MRET/SRET/WFI), and
                 # FENCE/SFENCE_VMA all have IsNonSpeculative=True.
-                if getattr(real_inst, "IsNonSpeculative", False):
+                if inst.is_non_speculative:
                     is_non_spec = True
             else:
-                inst = types.SimpleNamespace(
+                inst = InstSnapshot(
                     seqnum=seqnum,
                     tid=tid,
                     rob_idx=rob_idx,
@@ -507,8 +535,8 @@ class DispatchCL(Component):
                     op_class=op_class_str,
                     phys_src_reg=phys_src,
                     phys_dest_reg=phys_dest,
-                    numSrcRegs=num_srcs,
-                    numDestRegs=num_dests,
+                    num_src_regs=num_srcs,
+                    num_dest_regs=num_dests,
                     pc=pc,
                     npc=npc,
                     pred_target=pred_target,
@@ -554,11 +582,11 @@ class DispatchCL(Component):
                 is_load=is_load,
                 is_store=is_store,
                 # rv64ua: memory classification for the MemIQ entry-type split.
-                is_atomic=bool(getattr(inst, "IsAtomic", False))
+                is_atomic=inst.is_atomic
                 or inst_dict.get(
                     "ri_inst_is_atomic", inst_dict.get("IsAtomic", False)
                 ),
-                is_sc=bool(getattr(inst, "IsSC", False))
+                is_sc=inst.is_sc
                 or inst_dict.get(
                     "ri_inst_is_store_conditional",
                     inst_dict.get("IsSC", False),
@@ -1003,7 +1031,6 @@ class DispatchCL(Component):
                             head_inst.get("dr_inst_static_opcode", 0),
                         )
                         if _mi != 0:
-                            from .decode_cl import _extract_mem_size
 
                             # R32 waiver: _extract_mem_size is a pure decoder
                             # helper in decode_cl.py (machInst → mem_size).
@@ -1064,7 +1091,6 @@ class DispatchCL(Component):
                             head_inst.get("dr_inst_static_opcode", 0),
                         )
                         if _mi != 0:
-                            from .decode_cl import _extract_is_signed
 
                             # R32 waiver: _extract_is_signed is a pure decoder
                             # helper in decode_cl.py (machInst → is_signed).
@@ -1087,7 +1113,6 @@ class DispatchCL(Component):
                             head_inst.get("dr_inst_static_opcode", 0),
                         )
                         if _cbo_mi != 0:
-                            from .decode_cl import _extract_cbo_type
 
                             # R32 waiver: _extract_cbo_type is a pure decoder
                             # helper in decode_cl.py (machInst → cbo_type).

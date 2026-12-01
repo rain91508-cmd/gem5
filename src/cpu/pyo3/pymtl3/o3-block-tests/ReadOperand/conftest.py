@@ -78,6 +78,8 @@ def make_read_operand(**kwargs):
     dut.ro_inst_issued.method = lambda *args: None
     dut.direct_complete.method = lambda bundle: None
     dut.csr_read.method = lambda *args: 0
+    dut.read_triggers.method = lambda *args: None
+    dut.completion_done.method = lambda *args: None
     dut.rf_read.method = lambda *args: 0
     # ADR 0033 §10 Primary path: bypass_query default miss → fall through
     # to rf_read. Tests that verify bypass behavior override this mock.
@@ -170,5 +172,24 @@ def make_iq_issue_req(inst, fu_idx=0, squashed=False):
     The new ReadOperandBaseCL uses a single fromIQ(IQIssueReq) port.
     """
     from o3.interfaces.iq_issue_ifc import IQIssueReq
+    from o3.interfaces.inst_snapshot_ifc import InstSnapshot
 
+    if isinstance(inst, MockInstruction):
+        inst = InstSnapshot(
+            seqnum=inst.seqnum,
+            tid=inst.tid,
+            op_class=inst.op_class,
+            num_src_regs=inst.numSrcRegs,
+            num_dest_regs=inst.numDestRegs,
+            phys_src_reg=inst.phys_src_reg,
+            phys_dest_reg=inst.phys_dest_reg,
+            flags=inst.flags,
+            csr_num=inst.csr_num,
+            csr_write_valid=inst.csr_write_valid,
+            fault=inst.fault if isinstance(inst.fault, int) else 0,
+            predicate=inst.readPredicate(),
+            mach_inst=(inst.csr_num & 0xFFF) << 20,
+            cluster_id=getattr(inst, "cluster_id", 0),
+            iq_local_id=getattr(inst, "iq_local_id", 0),
+        )
     return IQIssueReq(inst=inst, fu_idx=fu_idx, squashed=squashed)

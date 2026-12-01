@@ -51,6 +51,15 @@ def main() -> int:
             "PYO3_PYMTL3_COPY when set)"
         ),
     )
+    ap.add_argument(
+        "--static-out",
+        default=None,
+        help=(
+            "Also emit the static-backend (Codon dialect) module to this "
+            "path: decode_tag + extractors + constant tables, generated "
+            "from the same parse state as the Python backend."
+        ),
+    )
     args = ap.parse_args()
 
     out_dir = pathlib.Path(args.out)
@@ -76,6 +85,11 @@ def main() -> int:
     if not isa_desc.is_absolute():
         isa_desc = tree / isa_desc
     parser.parse_isa_desc(str(isa_desc.resolve()))
+
+    if args.static_out:
+        from pyisa_parser.static_backend import emit_static
+
+        emit_static(parser, args.static_out)
     return 0
 
 

@@ -98,6 +98,259 @@ def _amo_compute_new(old, rs2, op, size):
 class SQStoreCL(Component):
     """SQ Store sub-block: SQ entries + forwarding CAM + store buffer."""
 
+    def _forward(s,
+        tag,
+        phys_addr,
+        size,
+        load_sq_snap,
+        tid=0,
+        load_is_atomic=False,
+        load_sq_idx=-1,
+    ):
+        # Synchronous CAM scan (Spec §2.4 — combinational read of state_sq)
+        req_s = phys_addr
+        req_e = phys_addr + size
+        found_hit = False
+        found_partial = False
+        found_data = 0
+        found_stalling_seq = 0
+        # ADR 0027: dynamic dependency on waiting_data store
+        found_waiting_data = False
+        waiting_sq_idx = 0
+        lq_idx = tag  # tag is the caller's LQ index (passed as idx)
+
+        # Per-thread partition scan (Spec §2.1, §3.3 amended).
+        # M5: select OLDER stores by the MONOTONE ALLOC KEY — the age
+        # law the violation CAM already uses (ADR 0042 seqnum-age
+        # keys): a store is older than the load iff
+        # entry["sq_alloc"] < load_sq_snap (the load's SQ allocation
+        # snapshot at dispatch) — NOT by ring positions.  The old
+        # ring window [store_head, sq_head) aliases at the full ring
+        # (head == tail reads as an empty window) and silently drops
+        # older stores.  Stores inserted AFTER the load was dispatched
+        # (sq_alloc >= load_sq_snap) are NOT scanned here —
+        # violation_check handles them when their PA becomes known.
+        # The walk is youngest-first (descending key) so "youngest
+        # match wins" is preserved.
+        base = tid * s.cfg_sq_per_thread
+        older = []
+        for local_idx in range(s.cfg_sq_per_thread):
+            e = s.state_sq[base + local_idx]
+            if e["valid"] and e["sq_alloc"] < load_sq_snap:
+                older.append((e["sq_alloc"], base + local_idx))
+        older.sort(reverse=True)
+        for _age_key, idx in older:
+            entry = s.state_sq[idx]
+            if not entry["eff_addr_valid"]:
+                continue
+            # rv64ua: a FAILED SC (reservation lost) never wrote to
+            # memory — its SQ entry must NOT forward its (never-written)
+            # data to younger loads (lrsc test_3).
+            if os.environ.get("LRSC_DEBUG") and entry.get("is_sc"):
+                print(
+                    f"[LRSC_FWD] cyc={s._state_diag_cycle} lq_tag={tag} load_pa=0x{phys_addr:x} "
+                    f"size={size} sq_idx={idx} seq={entry['seqnum']} "
+                    f"pc=0x{entry['pc']:x} sc_failed={entry.get('sc_failed')} "
+                    f"fsm={entry['fsm']} valid={entry['valid']} "
+                    f"eff={entry['eff_addr_valid']} data=0x{entry.get('store_data'):x}",
+                    flush=True,
+                )
+            if entry.get("sc_failed"):
+                continue
+            # H4 (ADR 0024 D3) + P2 (plan-set 2026-09-05): AMO LQ
+            # skips its OWN SQ entry — the AMO needs the OLD value
+            # from D-Cache, not the new value from its paired SQ.
+            # Identity = the paired SQ slot index (the LQ entry's
+            # sq_idx field, set at dispatch; equality on the live
+            # paired entry is recycle-safe per the P1 argument).
+            if load_is_atomic and idx == load_sq_idx:
+                continue
+            # Skip cache_maintenance stores (Spec §3.3 decision matrix).
+            # R3 (2026-11-01): ZERO carries data — it participates as
+            # an ordinary data store (its data is the zeroed block);
+            # INVAL/CLEAN/FLUSH have no data and stay excluded.
+            if entry["cache_maintenance"] and (
+                entry["cbo_type"] != CboType.ZERO.value
+            ):
+                continue
+            # G2: split stores are non-forwardable (ADR 0021 C10)
+            if entry["split"] is not None:
+                continue
+            st_s = entry["phys_addr"]
+            st_e = entry["phys_addr"] + entry["size"]
+            st_data = entry["store_data"]
+            if entry["cache_maintenance"]:
+                # ZERO block form: zeroes the block CONTAINING
+                # phys_addr — normalize the covered range and the
+                # forwarded payload (zeros).
+                st_s = entry["phys_addr"] & ~(P.CacheBlkSize - 1)
+                st_e = st_s + P.CacheBlkSize
+                st_data = 0
+            if req_s < st_e and req_e > st_s:
+                # ADR 0027: waiting_data store (PA valid, data NOT
+                # valid) — register dynamic dependency instead of
+                # forwarding.  Do NOT set found_hit (no data yet);
+                # break (youngest match wins).
+                # C10: The in-place mutation of state_sq[idx].dependents
+                # has been REMOVED. Dynamic dependency tracking now
+                # lives on the LQ entry (waiting_sq_idx field, set
+                # by LQCoreCL.up_once_load_translated based on the
+                # return value). This breaks Cycle C: forward_query
+                # no longer writes to state_sq, so no M(forward_query)
+                # < U(up_process) constraint is needed.
+                if entry["fsm"] == "waiting_data":
+                    found_waiting_data = True
+                    waiting_sq_idx = idx
+                    break
+                # VALIDATION-FIX (fp-ldst): a COMPLETED normal store
+                # (D-Cache writeback ack'd, data in D-Cache) must NOT
+                # re-stall a PARTIAL-overlapping load. The one-shot
+                # store_complete_notify un-stall re-runs the load's
+                # Stage B in the same cycle the store completes, but
+                # the SQ entry is not popped until @update_ff — without
+                # this, forward_query returns partial again, the load
+                # re-stalls on the same seqnum, and no second notify
+                # ever fires (livelock).  Break the scan so the load
+                # proceeds to Stage C (D-Cache holds the store's data).
+                if entry["completed"] and not (
+                    req_s >= st_s and req_e <= st_e
+                ):
+                    break
+                # Atomic stores: no forward, stall + replay (Spec §3.3)
+                if entry["is_atomic"]:
+                    # rv64ua: a COMPLETED atomic store (writeback ack'd,
+                    # data now in D-Cache) must NOT re-stall the load —
+                    # the un-stall (store_complete_notify) re-runs the
+                    # load's Stage B in the same cycle the store
+                    # completes, but the entry is not popped until
+                    # @update_ff.  Break the scan: the load goes to
+                    # D-Cache, which now holds the atomic store's value.
+                    if entry["completed"]:
+                        break
+                    # C1: capture youngest partial stalling seqnum
+                    if not found_partial:
+                        found_stalling_seq = entry["seqnum"]
+                    found_partial = True
+                    continue
+                # SC stores: no forward, stall + replay (Spec §3.3
+                # matrix extended to SC — vv-lrsc plan-set 2026-08-27).
+                # An SC's memory write is CONDITIONAL (reservation check
+                # happens at writeback); `sc_failed` is only set at
+                # writeback time in up_once_writeback_stores, so a
+                # younger overlapping load must never forward the SC's
+                # (not-yet-known-issued) store_data — it could be a
+                # phantom value if the SC fails.  Mirror the is_atomic
+                # branch: in-flight SC → stall + replay (un-stalled via
+                # store_complete_notify when the SC resolves);
+                # completed SC → break so the load falls through to
+                # D-Cache (which holds the SC's issued value, or the
+                # old value on failure).
+                if entry["is_sc"]:
+                    # rv64ua: a COMPLETED SC store (writeback ack'd,
+                    # value now in D-Cache) must NOT re-stall the load —
+                    # same pattern as the atomic branch above.
+                    if entry["completed"]:
+                        break
+                    # C1: capture youngest partial stalling seqnum
+                    if not found_partial:
+                        found_stalling_seq = entry["seqnum"]
+                    found_partial = True
+                    continue
+                # Normal store: full coverage -> forward
+                if req_s >= st_s and req_e <= st_e:
+                    found_hit = True
+                    # P6 (byte-select, Spec §3.3 line 528):
+                    # store_data is right-aligned to the STORE's
+                    # phys_addr. A load fully contained in the store
+                    # but starting at a non-zero byte offset must
+                    # receive the byte(s) at ITS start address:
+                    # fwd_data = byte_select(store_data,
+                    #                       req_s - st_s, size).
+                    # Without this, the LQ extracts the store's low
+                    # bytes (e.g. sh 0x9b9a @ data+1 then lb @
+                    # data+2 returned 0x9a instead of 0x9b).
+                    _fwd_offset = req_s - st_s
+                    found_data = (
+                        st_data >> (_fwd_offset * 8)
+                    ) & ((1 << (size * 8)) - 1)
+                    break
+                else:
+                    # C1: capture youngest partial stalling seqnum
+                    if not found_partial:
+                        found_stalling_seq = entry["seqnum"]
+                    found_partial = True
+
+        # Keep pending for backward compat
+        s.pending_forward = True
+        s.pending_forward_tag = tag
+        s.pending_forward_phys_addr = phys_addr
+        s.pending_forward_size = size
+        s.pending_forward_sq_snap = load_sq_snap
+        s.pending_forward_tid = tid
+        s.pending_forward_processed = False
+
+        # C1 / rv64ua fix: a younger partial-overlapping store (an
+        # un-completed ATOMIC store, or a size-based partial) BLOCKS
+        # forwarding from older stores — the load must stall and wait
+        # for the partial store's writeback (store_complete_notify →
+        # un-stall → re-run).  Without this, a load whose range also
+        # overlaps an older full-coverage store would (incorrectly)
+        # forward that older store's data past the younger atomic
+        # store, reading a stale value (amomin/amomax test_5 failure).
+        if found_partial:
+            found_hit = False
+            found_data = 0
+
+        if os.environ.get("LRSC_DEBUG") and phys_addr == 0x80002008:
+            # Show the SQ entries scanned (state snapshot) for this LR query.
+            _snap = []
+            for _k_dbg, _i_dbg in older:
+                _e = s.state_sq[_i_dbg]
+                _snap.append(
+                    f"sq{_i_dbg}:seq{_e['seqnum']}sc={_e['is_sc']}"
+                    f"at={_e['is_atomic']}eff={_e['eff_addr_valid']}"
+                    f"cmp={_e['completed']}fsm={_e['fsm']}"
+                    f"fail={_e.get('sc_failed')}"
+                )
+            print(
+                f"[LRSC_FWDRES] cyc={s._state_diag_cycle} "
+                f"tag={tag} lr_pc_query hit={found_hit} part={found_partial} "
+                f"stall_seq={found_stalling_seq} data=0x{found_data:x} "
+                f"| {' '.join(_snap)}",
+                flush=True,
+            )
+
+        return (
+            found_hit,
+            found_partial,
+            found_data,
+            found_stalling_seq,
+            found_waiting_data,
+            waiting_sq_idx,
+        )
+
+
+    def _set_dependent(s,producer_sq_idx, lq_idx):
+        should_set = False
+        if 0 <= producer_sq_idx < s.cfg_sq_size:
+            entry = s.state_sq[producer_sq_idx]
+            if entry["valid"] and not entry["eff_addr_valid"]:
+                # Producer still in-flight (dispatched, not yet
+                # translated): set the dependents bit so the one-shot
+                # dependents_broadcast at fsm='executed' will un-stall
+                # this load.
+                entry["dependents"][lq_idx] = True
+                should_set = True
+        if os.environ.get("LRSC_DEBUG"):
+            print(
+                f"[LRSC_SETDEP] cyc={s._state_diag_cycle} "
+                f"prod_sq={producer_sq_idx} "
+                f"lq={lq_idx} set={should_set}",
+                flush=True,
+            )
+        return should_set
+
+
     def construct(
         s,
         cfg_sq_size=P.SQSize,
@@ -1042,242 +1295,9 @@ class SQStoreCL(Component):
         # the `tag` arg — the LQ's own index). LQCoreCL increments
         # pending_producers and stalls until dependents_broadcast fires.
         # Scans within the load's thread partition only (Spec §2.1, §2.4)
-        def _forward_method():
-            def method(
-                tag,
-                phys_addr,
-                size,
-                load_sq_snap,
-                tid=0,
-                load_is_atomic=False,
-                load_sq_idx=-1,
-            ):
-                # Synchronous CAM scan (Spec §2.4 — combinational read of state_sq)
-                req_s = phys_addr
-                req_e = phys_addr + size
-                found_hit = False
-                found_partial = False
-                found_data = 0
-                found_stalling_seq = 0
-                # ADR 0027: dynamic dependency on waiting_data store
-                found_waiting_data = False
-                waiting_sq_idx = 0
-                lq_idx = tag  # tag is the caller's LQ index (passed as idx)
-
-                # Per-thread partition scan (Spec §2.1, §3.3 amended).
-                # M5: select OLDER stores by the MONOTONE ALLOC KEY — the age
-                # law the violation CAM already uses (ADR 0042 seqnum-age
-                # keys): a store is older than the load iff
-                # entry["sq_alloc"] < load_sq_snap (the load's SQ allocation
-                # snapshot at dispatch) — NOT by ring positions.  The old
-                # ring window [store_head, sq_head) aliases at the full ring
-                # (head == tail reads as an empty window) and silently drops
-                # older stores.  Stores inserted AFTER the load was dispatched
-                # (sq_alloc >= load_sq_snap) are NOT scanned here —
-                # violation_check handles them when their PA becomes known.
-                # The walk is youngest-first (descending key) so "youngest
-                # match wins" is preserved.
-                base = tid * s.cfg_sq_per_thread
-                older = []
-                for local_idx in range(s.cfg_sq_per_thread):
-                    e = s.state_sq[base + local_idx]
-                    if e["valid"] and e["sq_alloc"] < load_sq_snap:
-                        older.append((e["sq_alloc"], base + local_idx))
-                older.sort(reverse=True)
-                for _age_key, idx in older:
-                    entry = s.state_sq[idx]
-                    if not entry["eff_addr_valid"]:
-                        continue
-                    # rv64ua: a FAILED SC (reservation lost) never wrote to
-                    # memory — its SQ entry must NOT forward its (never-written)
-                    # data to younger loads (lrsc test_3).
-                    if os.environ.get("LRSC_DEBUG") and entry.get("is_sc"):
-                        print(
-                            f"[LRSC_FWD] cyc={s._state_diag_cycle} lq_tag={tag} load_pa=0x{phys_addr:x} "
-                            f"size={size} sq_idx={idx} seq={entry['seqnum']} "
-                            f"pc=0x{entry['pc']:x} sc_failed={entry.get('sc_failed')} "
-                            f"fsm={entry['fsm']} valid={entry['valid']} "
-                            f"eff={entry['eff_addr_valid']} data=0x{entry.get('store_data'):x}",
-                            flush=True,
-                        )
-                    if entry.get("sc_failed"):
-                        continue
-                    # H4 (ADR 0024 D3) + P2 (plan-set 2026-09-05): AMO LQ
-                    # skips its OWN SQ entry — the AMO needs the OLD value
-                    # from D-Cache, not the new value from its paired SQ.
-                    # Identity = the paired SQ slot index (the LQ entry's
-                    # sq_idx field, set at dispatch; equality on the live
-                    # paired entry is recycle-safe per the P1 argument).
-                    if load_is_atomic and idx == load_sq_idx:
-                        continue
-                    # Skip cache_maintenance stores (Spec §3.3 decision matrix).
-                    # R3 (2026-11-01): ZERO carries data — it participates as
-                    # an ordinary data store (its data is the zeroed block);
-                    # INVAL/CLEAN/FLUSH have no data and stay excluded.
-                    if entry["cache_maintenance"] and (
-                        entry["cbo_type"] != CboType.ZERO.value
-                    ):
-                        continue
-                    # G2: split stores are non-forwardable (ADR 0021 C10)
-                    if entry["split"] is not None:
-                        continue
-                    st_s = entry["phys_addr"]
-                    st_e = entry["phys_addr"] + entry["size"]
-                    st_data = entry["store_data"]
-                    if entry["cache_maintenance"]:
-                        # ZERO block form: zeroes the block CONTAINING
-                        # phys_addr — normalize the covered range and the
-                        # forwarded payload (zeros).
-                        st_s = entry["phys_addr"] & ~(P.CacheBlkSize - 1)
-                        st_e = st_s + P.CacheBlkSize
-                        st_data = 0
-                    if req_s < st_e and req_e > st_s:
-                        # ADR 0027: waiting_data store (PA valid, data NOT
-                        # valid) — register dynamic dependency instead of
-                        # forwarding.  Do NOT set found_hit (no data yet);
-                        # break (youngest match wins).
-                        # C10: The in-place mutation of state_sq[idx].dependents
-                        # has been REMOVED. Dynamic dependency tracking now
-                        # lives on the LQ entry (waiting_sq_idx field, set
-                        # by LQCoreCL.up_once_load_translated based on the
-                        # return value). This breaks Cycle C: forward_query
-                        # no longer writes to state_sq, so no M(forward_query)
-                        # < U(up_process) constraint is needed.
-                        if entry["fsm"] == "waiting_data":
-                            found_waiting_data = True
-                            waiting_sq_idx = idx
-                            break
-                        # VALIDATION-FIX (fp-ldst): a COMPLETED normal store
-                        # (D-Cache writeback ack'd, data in D-Cache) must NOT
-                        # re-stall a PARTIAL-overlapping load. The one-shot
-                        # store_complete_notify un-stall re-runs the load's
-                        # Stage B in the same cycle the store completes, but
-                        # the SQ entry is not popped until @update_ff — without
-                        # this, forward_query returns partial again, the load
-                        # re-stalls on the same seqnum, and no second notify
-                        # ever fires (livelock).  Break the scan so the load
-                        # proceeds to Stage C (D-Cache holds the store's data).
-                        if entry["completed"] and not (
-                            req_s >= st_s and req_e <= st_e
-                        ):
-                            break
-                        # Atomic stores: no forward, stall + replay (Spec §3.3)
-                        if entry["is_atomic"]:
-                            # rv64ua: a COMPLETED atomic store (writeback ack'd,
-                            # data now in D-Cache) must NOT re-stall the load —
-                            # the un-stall (store_complete_notify) re-runs the
-                            # load's Stage B in the same cycle the store
-                            # completes, but the entry is not popped until
-                            # @update_ff.  Break the scan: the load goes to
-                            # D-Cache, which now holds the atomic store's value.
-                            if entry["completed"]:
-                                break
-                            # C1: capture youngest partial stalling seqnum
-                            if not found_partial:
-                                found_stalling_seq = entry["seqnum"]
-                            found_partial = True
-                            continue
-                        # SC stores: no forward, stall + replay (Spec §3.3
-                        # matrix extended to SC — vv-lrsc plan-set 2026-08-27).
-                        # An SC's memory write is CONDITIONAL (reservation check
-                        # happens at writeback); `sc_failed` is only set at
-                        # writeback time in up_once_writeback_stores, so a
-                        # younger overlapping load must never forward the SC's
-                        # (not-yet-known-issued) store_data — it could be a
-                        # phantom value if the SC fails.  Mirror the is_atomic
-                        # branch: in-flight SC → stall + replay (un-stalled via
-                        # store_complete_notify when the SC resolves);
-                        # completed SC → break so the load falls through to
-                        # D-Cache (which holds the SC's issued value, or the
-                        # old value on failure).
-                        if entry["is_sc"]:
-                            # rv64ua: a COMPLETED SC store (writeback ack'd,
-                            # value now in D-Cache) must NOT re-stall the load —
-                            # same pattern as the atomic branch above.
-                            if entry["completed"]:
-                                break
-                            # C1: capture youngest partial stalling seqnum
-                            if not found_partial:
-                                found_stalling_seq = entry["seqnum"]
-                            found_partial = True
-                            continue
-                        # Normal store: full coverage -> forward
-                        if req_s >= st_s and req_e <= st_e:
-                            found_hit = True
-                            # P6 (byte-select, Spec §3.3 line 528):
-                            # store_data is right-aligned to the STORE's
-                            # phys_addr. A load fully contained in the store
-                            # but starting at a non-zero byte offset must
-                            # receive the byte(s) at ITS start address:
-                            # fwd_data = byte_select(store_data,
-                            #                       req_s - st_s, size).
-                            # Without this, the LQ extracts the store's low
-                            # bytes (e.g. sh 0x9b9a @ data+1 then lb @
-                            # data+2 returned 0x9a instead of 0x9b).
-                            _fwd_offset = req_s - st_s
-                            found_data = (
-                                st_data >> (_fwd_offset * 8)
-                            ) & ((1 << (size * 8)) - 1)
-                            break
-                        else:
-                            # C1: capture youngest partial stalling seqnum
-                            if not found_partial:
-                                found_stalling_seq = entry["seqnum"]
-                            found_partial = True
-
-                # Keep pending for backward compat
-                s.pending_forward = True
-                s.pending_forward_tag = tag
-                s.pending_forward_phys_addr = phys_addr
-                s.pending_forward_size = size
-                s.pending_forward_sq_snap = load_sq_snap
-                s.pending_forward_tid = tid
-                s.pending_forward_processed = False
-
-                # C1 / rv64ua fix: a younger partial-overlapping store (an
-                # un-completed ATOMIC store, or a size-based partial) BLOCKS
-                # forwarding from older stores — the load must stall and wait
-                # for the partial store's writeback (store_complete_notify →
-                # un-stall → re-run).  Without this, a load whose range also
-                # overlaps an older full-coverage store would (incorrectly)
-                # forward that older store's data past the younger atomic
-                # store, reading a stale value (amomin/amomax test_5 failure).
-                if found_partial:
-                    found_hit = False
-                    found_data = 0
-
-                if os.environ.get("LRSC_DEBUG") and phys_addr == 0x80002008:
-                    # Show the SQ entries scanned (state snapshot) for this LR query.
-                    _snap = []
-                    for _k_dbg, _i_dbg in older:
-                        _e = s.state_sq[_i_dbg]
-                        _snap.append(
-                            f"sq{_i_dbg}:seq{_e['seqnum']}sc={_e['is_sc']}"
-                            f"at={_e['is_atomic']}eff={_e['eff_addr_valid']}"
-                            f"cmp={_e['completed']}fsm={_e['fsm']}"
-                            f"fail={_e.get('sc_failed')}"
-                        )
-                    print(
-                        f"[LRSC_FWDRES] cyc={s._state_diag_cycle} "
-                        f"tag={tag} lr_pc_query hit={found_hit} part={found_partial} "
-                        f"stall_seq={found_stalling_seq} data=0x{found_data:x} "
-                        f"| {' '.join(_snap)}",
-                        flush=True,
-                    )
-
-                return (
-                    found_hit,
-                    found_partial,
-                    found_data,
-                    found_stalling_seq,
-                    found_waiting_data,
-                    waiting_sq_idx,
-                )
-
-            return method
 
         s.forward_query = CalleeIfcCL(
-            method=_forward_method(), rdy=lambda: True
+            method=s._forward, rdy=lambda: True
         )
 
         # GAP-4D: store_writeback/commit removed — superseded by two-stage
@@ -1427,31 +1447,9 @@ class SQStoreCL(Component):
         # ["dependents"][lq_idx] = True (R15/R26 violation — parent writing
         # child state).  Now the child writes its own state via this method,
         # following the same direct-state-write pattern as store_complete.
-        def _set_dependent_method():
-            def method(producer_sq_idx, lq_idx):
-                should_set = False
-                if 0 <= producer_sq_idx < s.cfg_sq_size:
-                    entry = s.state_sq[producer_sq_idx]
-                    if entry["valid"] and not entry["eff_addr_valid"]:
-                        # Producer still in-flight (dispatched, not yet
-                        # translated): set the dependents bit so the one-shot
-                        # dependents_broadcast at fsm='executed' will un-stall
-                        # this load.
-                        entry["dependents"][lq_idx] = True
-                        should_set = True
-                if os.environ.get("LRSC_DEBUG"):
-                    print(
-                        f"[LRSC_SETDEP] cyc={s._state_diag_cycle} "
-                        f"prod_sq={producer_sq_idx} "
-                        f"lq={lq_idx} set={should_set}",
-                        flush=True,
-                    )
-                return should_set
-
-            return method
 
         s.set_dependent = CalleeIfcCL(
-            method=_set_dependent_method(), rdy=lambda: True
+            method=s._set_dependent, rdy=lambda: True
         )
 
         # P1 R30: sq_store.has_stores_to_wb (the port) was DELETED (grill

@@ -83,6 +83,9 @@ def make_read_operand_mem(**kwargs):
     dut.fu_operand.method = lambda req: None
     dut.ro_inst_issued.method = lambda tid: None
     dut.direct_complete.method = lambda bundle: None
+    dut.csr_read.method = lambda *args: 0
+    dut.read_triggers.method = lambda *args: None
+    dut.completion_done.method = lambda *args: None
     # ADR 0033 §10 Primary path: bypass_query default miss → fall through
     # to rf_read. Tests that verify bypass behavior override this mock.
     dut.bypass_query.method = lambda phys_reg: (False, 0)

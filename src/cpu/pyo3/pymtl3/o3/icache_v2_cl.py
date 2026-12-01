@@ -453,7 +453,7 @@ class ICacheV2CL(Component):
             offset = vaddr & (s._cfg_cache_line_width - 1)
             if offset % size:
                 raise ValueError(
-                    f"ICacheV2CL: vaddr {hex(vaddr)} is not {size}-aligned "
+                    f"ICacheV2CL: vaddr {vaddr:#x} is not {size}-aligned "
                     f"inside the line (offset {offset})"
                 )
             return (line_data >> (offset * 8)) & ((1 << (size * 8)) - 1)
@@ -495,7 +495,7 @@ class ICacheV2CL(Component):
             )
             s._next_resp_push_count = i + 1
 
-        def _make_itlb_req(txn_id: int, vaddr: int, tid: int, req) -> ITLBReq:
+        def _make_itlb_req_flush(txn_id: int, vaddr: int, tid: int, req) -> ITLBReq:
             """Translation request carrying the I-side VM context (Spec 1.5/1.7).
 
             `req` is the FetchToICacheReq on the fetch path or the
@@ -505,27 +505,49 @@ class ICacheV2CL(Component):
             translation request.
             """
             if req is not None:
-                pre = (
-                    "flush_req_"
-                    if isinstance(req, ICacheFlushReq)
-                    else "icache_req_"
-                )
+                return ITLBReq(
+                        itlb_req_valid=True,
+                        itlb_req_txn_id=txn_id,
+                        itlb_req_vaddr=vaddr,
+                        itlb_req_tid=tid,
+                        itlb_req_type=ITLB_ACCESS_EXECUTE,
+                        itlb_req_cur_priv=req.flush_req_cur_priv,
+                        itlb_req_satp=req.flush_req_satp,
+                        itlb_req_mxr=req.flush_req_mxr,
+                        itlb_req_sum=req.flush_req_sum,
+                        itlb_req_v=req.flush_req_v,
+                        itlb_req_force_virt=req.flush_req_force_virt,
+                        itlb_req_vsatp=req.flush_req_vsatp,
+                        itlb_req_hgatp=req.flush_req_hgatp,
+                        itlb_req_hade_m=req.flush_req_hade_m,
+                        itlb_req_hade_h=req.flush_req_hade_h,
+                    )
+            return ITLBReq(
+                itlb_req_valid=True,
+                itlb_req_txn_id=txn_id,
+                itlb_req_vaddr=vaddr,
+                itlb_req_tid=tid,
+                itlb_req_type=ITLB_ACCESS_EXECUTE,
+            )
+
+        def _make_itlb_req_fetch(txn_id: int, vaddr: int, tid: int, req) -> ITLBReq:
+            if req is not None:
                 return ITLBReq(
                     itlb_req_valid=True,
                     itlb_req_txn_id=txn_id,
                     itlb_req_vaddr=vaddr,
                     itlb_req_tid=tid,
                     itlb_req_type=ITLB_ACCESS_EXECUTE,
-                    itlb_req_cur_priv=getattr(req, pre + "cur_priv"),
-                    itlb_req_satp=getattr(req, pre + "satp"),
-                    itlb_req_mxr=getattr(req, pre + "mxr"),
-                    itlb_req_sum=getattr(req, pre + "sum"),
-                    itlb_req_v=getattr(req, pre + "v"),
-                    itlb_req_force_virt=getattr(req, pre + "force_virt"),
-                    itlb_req_vsatp=getattr(req, pre + "vsatp"),
-                    itlb_req_hgatp=getattr(req, pre + "hgatp"),
-                    itlb_req_hade_m=getattr(req, pre + "hade_m"),
-                    itlb_req_hade_h=getattr(req, pre + "hade_h"),
+                    itlb_req_cur_priv=req.icache_req_cur_priv,
+                    itlb_req_satp=req.icache_req_satp,
+                    itlb_req_mxr=req.icache_req_mxr,
+                    itlb_req_sum=req.icache_req_sum,
+                    itlb_req_v=req.icache_req_v,
+                    itlb_req_force_virt=req.icache_req_force_virt,
+                    itlb_req_vsatp=req.icache_req_vsatp,
+                    itlb_req_hgatp=req.icache_req_hgatp,
+                    itlb_req_hade_m=req.icache_req_hade_m,
+                    itlb_req_hade_h=req.icache_req_hade_h,
                 )
             return ITLBReq(
                 itlb_req_valid=True,
@@ -862,7 +884,7 @@ class ICacheV2CL(Component):
                 s._next_twb_push = entry
                 just_accepted = entry
                 s.itlb_req(
-                    _make_itlb_req(
+                    _make_itlb_req_fetch(
                         req.icache_req_txn_id,
                         req.icache_req_vaddr,
                         req.icache_req_tid,
@@ -1008,7 +1030,7 @@ class ICacheV2CL(Component):
                 # flush request's I-side VM context (Spec 1.7).
                 if s.itlb_req.rdy():
                     s.itlb_req(
-                        _make_itlb_req(
+                        _make_itlb_req_flush(
                             s._cfg_flush_txn_id,
                             s._state_flush_page,
                             s._state_flush_tid,

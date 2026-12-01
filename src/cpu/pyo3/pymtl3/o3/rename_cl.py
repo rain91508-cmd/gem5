@@ -800,7 +800,7 @@ class RenameCL(Component):
                 ri_inst_tid=dr_inst.dr_inst_tid,
                 ri_inst_pc=dr_inst.dr_inst_pc,
                 # I6 (plan-set 2026-09-22, Fix 3): `None`-preserving.
-                ri_inst_bb_idx=getattr(dr_inst, "dr_inst_bb_idx", None),
+                ri_inst_bb_idx=dr_inst.dr_inst_bb_idx,
                 ri_inst_num_srcs=dr_inst.dr_inst_num_srcs,
                 ri_inst_num_dests=dr_inst.dr_inst_num_dests,
                 ri_inst_static_opcode=dr_inst.dr_inst_static_opcode,
@@ -816,8 +816,11 @@ class RenameCL(Component):
                 ri_inst_is_non_speculative=dr_inst.dr_inst_is_non_speculative,
                 ri_inst_is_barrier=dr_inst.dr_inst_is_barrier,
                 ri_inst_is_store_conditional=dr_inst.dr_inst_is_store_conditional,
-                ri_inst_branch_confidence_high=getattr(
-                    dr_inst, "ri_inst_branch_confidence_high", False
+                # Carried on DynInstDecodeRename (default
+                # False). TODO: the producer should be BAC;
+                # nothing drives it today.
+                ri_inst_branch_confidence_high=(
+                    dr_inst.ri_inst_branch_confidence_high
                 ),
                 ri_inst_can_issue=dr_inst.dr_inst_can_issue,
                 ri_inst_pred_pc=dr_inst.dr_inst_pred_pc,
@@ -828,15 +831,16 @@ class RenameCL(Component):
                 ri_inst_fault_inst=dr_inst.dr_inst_fault_inst,
                 # Hypervisor (plan-set 2026-08-13): FORCE_VIRT for hlv/hsv.
                 ri_inst_force_virt=dr_inst.dr_inst_force_virt,
-                ri_inst_branch_type=getattr(dr_inst, "dr_inst_branch_type", 0),
-                ri_inst_is_uncond=getattr(dr_inst, "dr_inst_is_uncond", False),
+                ri_inst_branch_type=dr_inst.dr_inst_branch_type,
+                ri_inst_is_uncond=dr_inst.dr_inst_is_uncond,
             )
 
             # Derive has_misc_dest from dest_reg classes
-            ri_inst.ri_inst_has_misc_dest = any(
-                d.reg_class == REG_CLASS_MISC
-                for d in ri_inst.ri_inst_flat_dest_reg
-            )
+            ri_inst.ri_inst_has_misc_dest = False
+            for d in ri_inst.ri_inst_flat_dest_reg:
+                if d.reg_class == REG_CLASS_MISC:
+                    ri_inst.ri_inst_has_misc_dest = True
+                    break
 
             return ri_inst
 

@@ -57,6 +57,118 @@ _BIT_PROBE = {
 class LQCoreCL(Component):
     """LQ Core sub-block: LQ entries + violation detector + forwarding trigger."""
 
+    # DECISION 1: fault is a FaultInfo descriptor; returns
+    # (outcome, fault_val) where fault_val is a FaultInfo so the
+    # parent can fire the fault-carrying lsq_execute_resp (F3:
+    # mtval = faulting VA).  Legacy int faults normalized.
+    def _set_phys_addr(s,idx, phys_addr, fault=0, is_frag1=False, l1_hit=False):
+        fault = as_fault_info(fault)
+        outcome = "invalid"
+        fault_val = FaultInfo()
+        if 0 <= idx < s.cfg_lq_size:
+            entry = s.state_lq[idx]
+            if entry["valid"]:
+                if entry["split"] is not None:
+                    # Split load translation — both fragments must be
+                    # translated before the entry advances.
+                    if is_frag1:
+                        if entry["split"].get("frag0_valid", False):
+                            f0 = entry["split"].get("frag0_fault", 0)
+                            if (
+                                fault.fault_code != 0
+                                or fault_code_of(f0) != 0
+                            ):
+                                outcome = "fault_complete"
+                                fault_val = (
+                                    fault
+                                    if fault.fault_code != 0
+                                    else FaultInfo(
+                                        fault_valid=True,
+                                        fault_code=fault_code_of(f0),
+                                        fault_addr=entry["split"].get(
+                                            "frag0_vaddr", 0
+                                        ),
+                                    )
+                                )
+                            else:
+                                outcome = "ok"
+                        else:
+                            outcome = "pending"
+                    else:
+                        if entry["split"].get("frag1_valid", False):
+                            f1 = entry["split"].get("frag1_fault", 0)
+                            if (
+                                fault.fault_code != 0
+                                or fault_code_of(f1) != 0
+                            ):
+                                outcome = "fault_complete"
+                                fault_val = (
+                                    fault
+                                    if fault.fault_code != 0
+                                    else FaultInfo(
+                                        fault_valid=True,
+                                        fault_code=fault_code_of(f1),
+                                        fault_addr=entry["split"].get(
+                                            "frag1_vaddr", 0
+                                        ),
+                                    )
+                                )
+                            else:
+                                outcome = "ok"
+                        else:
+                            outcome = "pending"
+                else:
+                    # Non-split load translation.
+                    if is_frag1:
+                        # A frag1 result on a non-split entry is a
+                        # no-op (only split entries issue frag1 tags).
+                        outcome = "invalid"
+                    elif fault.fault_code != 0:
+                        outcome = "fault_complete"
+                        fault_val = fault
+                    else:
+                        outcome = "ok"
+        # Batch 5: same-cycle peer-fragment correction.  With the
+        # multi-port DTLB both fragments of one split entry can
+        # return in the SAME cycle; the outcome is computed from
+        # committed state, which does not yet reflect the peer
+        # fragment buffered earlier this cycle.  A "pending"
+        # outcome is upgraded by scanning the pending queue for
+        # that peer (the state writes themselves are order-safe:
+        # next_lq_A entries are shared dicts, so the second
+        # fragment's up_process application sees the first).
+        if outcome == "pending":
+            for _prev in s.pending_set_phys_addrs:
+                if (
+                    _prev["idx"] == idx
+                    and _prev["is_frag1"] != is_frag1
+                ):
+                    _pf = _prev["fault"]
+                    _pcode = (
+                        _pf.fault_code
+                        if hasattr(_pf, "fault_code")
+                        else _pf
+                    )
+                    if fault.fault_code != 0 or _pcode != 0:
+                        outcome = "fault_complete"
+                        fault_val = (
+                            fault if fault.fault_code != 0 else _pf
+                        )
+                    else:
+                        outcome = "ok"
+                    break
+        s.pending_set_phys_addrs.append(
+            {
+                "idx": idx,
+                "paddr": phys_addr,
+                "fault": fault,
+                "is_frag1": is_frag1,
+                "l1_hit": l1_hit,
+            }
+        )
+        return (outcome, fault_val)
+
+
     def construct(
         s,
         cfg_lq_size=P.LQSize,
@@ -574,9 +686,6 @@ class LQCoreCL(Component):
         def _make_fault_info():
             return FaultInfo()
 
-        def _fault_code_of(f):
-            return fault_code_of(f)
-
         # Pending requests (Layer 1)
         # ANALYZER-DIAG (env-gated LRSC_DEBUG cycle counter).  R_VAR/R14
         # advice (plan-set fv-lsq P6): renamed _diag_cycle -> _state_diag_cycle
@@ -964,122 +1073,9 @@ class LQCoreCL(Component):
         # so the parent can fire its side effects (lsq_execute_resp /
         # fu_real_complete / sb_setReg / fu_nack / L2 push).  The state
         # writes are applied by up_process.
-        def _set_phys_addr_method():
-            # DECISION 1: fault is a FaultInfo descriptor; returns
-            # (outcome, fault_val) where fault_val is a FaultInfo so the
-            # parent can fire the fault-carrying lsq_execute_resp (F3:
-            # mtval = faulting VA).  Legacy int faults normalized.
-            def method(idx, phys_addr, fault=0, is_frag1=False, l1_hit=False):
-                fault = as_fault_info(fault)
-                outcome = "invalid"
-                fault_val = FaultInfo()
-                if 0 <= idx < s.cfg_lq_size:
-                    entry = s.state_lq[idx]
-                    if entry["valid"]:
-                        if entry["split"] is not None:
-                            # Split load translation — both fragments must be
-                            # translated before the entry advances.
-                            if is_frag1:
-                                if entry["split"].get("frag0_valid", False):
-                                    f0 = entry["split"].get("frag0_fault", 0)
-                                    if (
-                                        fault.fault_code != 0
-                                        or _fault_code_of(f0) != 0
-                                    ):
-                                        outcome = "fault_complete"
-                                        fault_val = (
-                                            fault
-                                            if fault.fault_code != 0
-                                            else FaultInfo(
-                                                fault_valid=True,
-                                                fault_code=_fault_code_of(f0),
-                                                fault_addr=entry["split"].get(
-                                                    "frag0_vaddr", 0
-                                                ),
-                                            )
-                                        )
-                                    else:
-                                        outcome = "ok"
-                                else:
-                                    outcome = "pending"
-                            else:
-                                if entry["split"].get("frag1_valid", False):
-                                    f1 = entry["split"].get("frag1_fault", 0)
-                                    if (
-                                        fault.fault_code != 0
-                                        or _fault_code_of(f1) != 0
-                                    ):
-                                        outcome = "fault_complete"
-                                        fault_val = (
-                                            fault
-                                            if fault.fault_code != 0
-                                            else FaultInfo(
-                                                fault_valid=True,
-                                                fault_code=_fault_code_of(f1),
-                                                fault_addr=entry["split"].get(
-                                                    "frag1_vaddr", 0
-                                                ),
-                                            )
-                                        )
-                                    else:
-                                        outcome = "ok"
-                                else:
-                                    outcome = "pending"
-                        else:
-                            # Non-split load translation.
-                            if is_frag1:
-                                # A frag1 result on a non-split entry is a
-                                # no-op (only split entries issue frag1 tags).
-                                outcome = "invalid"
-                            elif fault.fault_code != 0:
-                                outcome = "fault_complete"
-                                fault_val = fault
-                            else:
-                                outcome = "ok"
-                # Batch 5: same-cycle peer-fragment correction.  With the
-                # multi-port DTLB both fragments of one split entry can
-                # return in the SAME cycle; the outcome is computed from
-                # committed state, which does not yet reflect the peer
-                # fragment buffered earlier this cycle.  A "pending"
-                # outcome is upgraded by scanning the pending queue for
-                # that peer (the state writes themselves are order-safe:
-                # next_lq_A entries are shared dicts, so the second
-                # fragment's up_process application sees the first).
-                if outcome == "pending":
-                    for _prev in s.pending_set_phys_addrs:
-                        if (
-                            _prev["idx"] == idx
-                            and _prev["is_frag1"] != is_frag1
-                        ):
-                            _pf = _prev["fault"]
-                            _pcode = (
-                                _pf.fault_code
-                                if hasattr(_pf, "fault_code")
-                                else _pf
-                            )
-                            if fault.fault_code != 0 or _pcode != 0:
-                                outcome = "fault_complete"
-                                fault_val = (
-                                    fault if fault.fault_code != 0 else _pf
-                                )
-                            else:
-                                outcome = "ok"
-                            break
-                s.pending_set_phys_addrs.append(
-                    {
-                        "idx": idx,
-                        "paddr": phys_addr,
-                        "fault": fault,
-                        "is_frag1": is_frag1,
-                        "l1_hit": l1_hit,
-                    }
-                )
-                return (outcome, fault_val)
-
-            return method
 
         s.set_phys_addr = CalleeIfcCL(
-            method=_set_phys_addr_method(), rdy=lambda: True
+            method=s._set_phys_addr, rdy=lambda: True
         )
 
         # P1 class F/G: set_execute_fields CalleeIfcCL — execute-load fields
@@ -2136,8 +2132,8 @@ class LQCoreCL(Component):
                                 f0 = entry["split"].get("frag0_fault", 0)
                                 f1 = entry["split"]["frag1_fault"]
                                 if (
-                                    _fault_code_of(f0) != 0
-                                    or _fault_code_of(f1) != 0
+                                    fault_code_of(f0) != 0
+                                    or fault_code_of(f1) != 0
                                 ):
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
@@ -2156,8 +2152,8 @@ class LQCoreCL(Component):
                                 f0 = entry["split"]["frag0_fault"]
                                 f1 = entry["split"].get("frag1_fault", 0)
                                 if (
-                                    _fault_code_of(f0) != 0
-                                    or _fault_code_of(f1) != 0
+                                    fault_code_of(f0) != 0
+                                    or fault_code_of(f1) != 0
                                 ):
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
@@ -2629,9 +2625,7 @@ class LQCoreCL(Component):
                     if violation_found:
                         s._next_b_agechk_violations += 1
                         if os.environ.get("DF_TRACE_P175"):
-                            import os as _os_lq
-
-                            if _os_lq.environ.get("DF_TRACE_P175"):
+                            if os.environ.get("DF_TRACE_P175"):
                                 print(
                                     f"[LQ_VIOL] store_sn={s.pending_violation_store_seq} "
                                     f"store_pc=0x{s.pending_violation_store_pc:x} "

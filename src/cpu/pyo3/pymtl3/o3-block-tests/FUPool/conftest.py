@@ -119,6 +119,12 @@ def make_fupool(**kwargs):
     return dut
 
 
+def _snap(inst, encoding):
+    from o3.interfaces.inst_snapshot_ifc import snapshot_from_pyisa
+
+    return snapshot_from_pyisa(inst, encoding)
+
+
 def make_add_instruction(rs1_val=100, rs2_val=200):
     """Create a real pyisa ADD instruction via Decoder.
 
@@ -138,7 +144,7 @@ def make_add_instruction(rs1_val=100, rs2_val=200):
     )
     decoder = Decoder()
     inst = decoder.decode_inst(encoding, 1)  # rv_type=1 for RV64
-    return inst
+    return _snap(inst, encoding)
 
 
 def make_float_add_instruction(rd=10, rs1=8, rs2=9):
@@ -159,7 +165,7 @@ def make_float_add_instruction(rd=10, rs1=8, rs2=9):
     )
     decoder = Decoder()
     inst = decoder.decode_inst(encoding, 1)
-    return inst
+    return _snap(inst, encoding)
 
 
 def make_fcvt_h_w_instruction(rd=10, rs1=10):
@@ -180,7 +186,7 @@ def make_fcvt_h_w_instruction(rd=10, rs1=10):
     )
     decoder = Decoder()
     inst = decoder.decode_inst(encoding, 1)
-    return inst
+    return _snap(inst, encoding)
 
 
 def make_fmv_x_h_instruction(rd=10, rs1=10):
@@ -201,7 +207,7 @@ def make_fmv_x_h_instruction(rd=10, rs1=10):
     )
     decoder = Decoder()
     inst = decoder.decode_inst(encoding, 1)
-    return inst
+    return _snap(inst, encoding)
 
 
 def make_csr_instruction(csr_num, rs1=1, rd=0, funct3=1):
@@ -222,7 +228,7 @@ def make_csr_instruction(csr_num, rs1=1, rd=0, funct3=1):
     )
     decoder = Decoder()
     inst = decoder.decode_inst(encoding, 1)
-    return inst
+    return _snap(inst, encoding)
 
 
 def make_add_operands(src_val_0=100, src_val_1=200):

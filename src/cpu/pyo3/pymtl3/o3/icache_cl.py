@@ -413,7 +413,7 @@ class ICacheCL(Component):
             offset = vaddr & (s._cfg_cache_line_width - 1)
             if offset % size:
                 raise ValueError(
-                    f"ICacheCL: vaddr {hex(vaddr)} is not {size}-aligned inside "
+                    f"ICacheCL: vaddr {vaddr:#x} is not {size}-aligned inside "
                     f"the line (offset {offset})"
                 )
             return (line_data >> (offset * 8)) & ((1 << (size * 8)) - 1)

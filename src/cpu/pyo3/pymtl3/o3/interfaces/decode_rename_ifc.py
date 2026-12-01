@@ -64,6 +64,14 @@ class DynInstDecodeRename:
     dr_inst_is_return: bool = False
     dr_inst_is_uncond: bool = False
     dr_inst_branch_type: int = 0
+    # Branch confidence for Rename's checkpoint-save trigger
+    # (Spec Section 3.9, ADR 0005): a conditional branch with
+    # high confidence skips its checkpoint save. Carried under
+    # the consumer's name (DynInstRename.ri_inst_branch_
+    # confidence_high). TODO: the producer should be BAC; no
+    # upstream stage drives it today, so it rides defaulted
+    # False until BAC is plumbed through.
+    ri_inst_branch_confidence_high: bool = False
     dr_inst_fault: int = 0
     # DECISION 1 (F3): faulting VA for a fetch fault (mtval no longer 0).
     dr_inst_fault_addr: int = 0
@@ -117,6 +125,9 @@ class DynInstDecodeRename:
             "dr_inst_is_return": bool(self.dr_inst_is_return),
             "dr_inst_is_uncond": bool(self.dr_inst_is_uncond),
             "dr_inst_branch_type": self.dr_inst_branch_type & 0x7,
+            "ri_inst_branch_confidence_high": bool(
+                self.ri_inst_branch_confidence_high
+            ),
             "dr_inst_fault": self.dr_inst_fault,
             "dr_inst_fault_addr": _u64(self.dr_inst_fault_addr),
             "dr_inst_fault_addr2": _u64(self.dr_inst_fault_addr2),
@@ -174,6 +185,9 @@ class DynInstDecodeRename:
             dr_inst_is_return=d.get("dr_inst_is_return", False),
             dr_inst_is_uncond=d.get("dr_inst_is_uncond", False),
             dr_inst_branch_type=d.get("dr_inst_branch_type", 0),
+            ri_inst_branch_confidence_high=d.get(
+                "ri_inst_branch_confidence_high", False
+            ),
             dr_inst_fault=d.get("dr_inst_fault", 0),
             dr_inst_fault_addr=d.get("dr_inst_fault_addr", 0),
             dr_inst_fault_addr2=d.get("dr_inst_fault_addr2", 0),

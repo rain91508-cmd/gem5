@@ -37,19 +37,14 @@
 // %(code)s will be substituted with the execute code from snippets
 def template BasicDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -60,25 +55,20 @@ class %(class_name)s(Instruction):
 %(op_wb)s
         return None
 
+
 }};
 
 def template BasicPhasedDeclare {{
 class %(class_name)s(Instruction):
-    # Instruction flags
-%(python_flags)s
-    # Operation class
-%(op_class_attr)s
-    # Register operand counts
-%(num_src_regs_attr)s
-%(num_dest_regs_attr)s
-    # Register index specifications
-%(src_reg_specs_attr)s
-%(dest_reg_specs_attr)s
-    # Instruction category
-%(category_attr)s
-
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+%(python_flags)s
+%(op_class_attr)s
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+%(category_attr)s
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -98,6 +88,7 @@ class %(class_name)s(Instruction):
         _result = %(result_class)s(%(phased_op_wb)s)
 %(phased_post_code)s
         return _result
+
 
 }};
 

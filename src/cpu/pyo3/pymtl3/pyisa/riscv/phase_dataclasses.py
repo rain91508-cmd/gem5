@@ -178,6 +178,7 @@ class LsuCmPushPopRetOperands:
     sp: int = 0
     num_regs: int = 0
     stack_op: int = 0  # 0=push, 1=pop, 2=popret, 3=popretz
+    src_val_0: int = 0  # generated prologue reads it; the phased arm uses sp
 
 
 # --- FPU ---
@@ -248,12 +249,14 @@ class JumpJalrOperands:
     src_val_0: int = 0
     npc_val: int = 0
     imm: int = 0
+    jvt: int = 0  # JVT CSR value (cm.jalt); reader filling deferred
 
 
 @dataclass
 class JumpCJOperands:
     pc_val: int = 0
     imm: int = 0
+    jvt: int = 0  # JVT CSR value (cm.jt); reader filling deferred
 
 
 @dataclass
@@ -321,6 +324,16 @@ class VecAluVVOperands:
     vtype: int = 0
     vm: int = 0
     v0: "VecBits" = field(default_factory=lambda: VecBits())
+    # Scalar operand of the VX/VI forms, which are categorized
+    # VEC_ALU_VV: bodies read it as operands.scalar_val (vector
+    # transform) or operands.src_val_0 (scalar-style prologues).
+    # Declared so those bodies can run; the Phase A reader does
+    # not fill either field yet.
+    scalar_val: int = 0
+    src_val_0: int = 0
+    # Third source of the FMA forms: transform rule 7 rewrites
+    # xc.read_vec_element(vs3, ...) to operands.vec_src_2.
+    vec_src_2: VecBits = field(default_factory=lambda: VecBits())
 
 
 @dataclass
@@ -364,6 +377,17 @@ class VecLsuUnitStrideLoadOperands:
     base: int = 0
     vl: int = 0
     v0: "VecBits" = field(default_factory=lambda: VecBits())
+    # Fields the compute bodies read (authored in the VV idiom):
+    # src_val_0/src_val_1 are the phased-read prologue values for
+    # the RS1/RS2 sources, scalar_val is the transform target of
+    # xc.get_int_reg, vtype carries the data width for the
+    # indexed forms, and vec_src_1 is their index vector. The
+    # Phase A reader fills only base/vl/v0 today.
+    src_val_0: int = 0
+    src_val_1: int = 0
+    scalar_val: int = 0
+    vtype: int = 0
+    vec_src_1: "VecBits" = field(default_factory=lambda: VecBits())
 
 
 @dataclass
@@ -372,6 +396,11 @@ class VecLsuUnitStrideStoreOperands:
     vec_src: "VecBits" = field(default_factory=lambda: VecBits())
     vl: int = 0
     v0: "VecBits" = field(default_factory=lambda: VecBits())
+    # See VecLsuUnitStrideLoadOperands: fields the compute
+    # bodies read, not yet filled by the Phase A reader.
+    src_val_0: int = 0
+    scalar_val: int = 0
+    vec_src_0: "VecBits" = field(default_factory=lambda: VecBits())
 
 
 @dataclass

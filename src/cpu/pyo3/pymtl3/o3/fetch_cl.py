@@ -57,6 +57,7 @@ from .per_thread_fetch_cl import (
     FetchStatus,
     PerThreadFetchCL,
 )
+import os as _os_fetch
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -1350,7 +1351,6 @@ class FetchCL(Component):
                 # Assign global sequence number (Fetch Block Spec Section 2.6)
                 inst.fd_inst_seqnum = get_and_increment_inst_seq()
                 # BGE_DEBUG: trace every instruction drained from fq
-                import os as _os_fetch
 
                 if _os_fetch.environ.get("BGE_DEBUG"):
                     _pc_f = getattr(inst, "fd_inst_pc", 0)

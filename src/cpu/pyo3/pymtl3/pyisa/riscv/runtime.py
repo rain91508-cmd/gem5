@@ -633,6 +633,24 @@ class Instruction:
     srcRegSpecs: list = []
     destRegSpecs: list = []
 
+    # Per-class constants and execution-populated fields, declared here
+    # so every instruction instance carries them. The generated
+    # subclasses assign the per-class values (category, and the
+    # opClass/numSrcRegs/Is* overrides above) in their __init__ rather
+    # than redeclaring class attributes; the phased bodies populate
+    # the execution fields (imm, csr_num, ...) during compute().
+    category: str = ''
+    imm: int = 0
+    csr_num: int = 0
+    csr_write_valid: bool = False
+    fence_pred: int = 0
+    fence_succ: int = 0
+    amo_op: str = ''
+    fm: int = 0
+    old_vl: int = 0
+    old_vtype: int = 0
+    mem_size: int = 0
+
     def __init__(self, mnemonic: str, machInst: int, rv_type: int = 1):
         # Note: rv_type=1 means RV32 in gem5's encoding
         self.mnemonic = mnemonic

@@ -418,6 +418,74 @@ class CSRFileCL(Component):
         fflags store.
     """
 
+    def _fflags_read(s,flat_index):
+        phys_idx = flat_index - P.FlatIndexBase_FFlags
+        if 0 <= phys_idx < s._cfg_num_phys_fflags:
+            return s._state_fflags[phys_idx] & 0xFF
+        return 0
+
+
+    def _committed_fflags_composite(s,tid=0):
+        # ADR 0050 (D9 revision): mapped read of the COMMITTED fflags
+        # value. The arch map's committed phys fflags reg holds exactly
+        # the committed value: renaming never overwrites a committed reg
+        # (the old phys is freed only at commit, when the arch map moves
+        # to the new phys), so the mapped read is semantically exact.
+        _fa = getattr(s.fflags_arch_read, "method", None)
+        _flat = None
+        if _fa is not None:
+            _fn = _fa.method if hasattr(_fa, "method") else _fa
+            if _fn is not None:
+                try:
+                    _v = _fn(tid)
+                    if _v is not None:
+                        _flat = _v
+                except Exception:
+                    _flat = None
+        if _flat is None:
+            # Port unwired (standalone block tests): the reset arch
+            # mapping is phys 0 of the fflags class.
+            return s._state_fflags[0] & 0xFF
+        _phys_idx = _flat - P.FlatIndexBase_FFlags
+        if 0 <= _phys_idx < s._cfg_num_phys_fflags:
+            return s._state_fflags[_phys_idx] & 0xFF
+        return 0
+
+    # R32: construct-local helper for the mstatus/sstatus read view.
+    # Gap 2 #3 (plan-set 2026-11-11 revision round 2): sstatus XS/SD
+    # derivation aligned with Spike.  Spike hard-wires XS=0 (no custom
+    # extensions -> SSTATUS_XS is not writable and reads 0) and derives
+    # SD at read/write time (base_status_csr_t::adjust_sd): SD = 1 iff
+    # FS == Dirty(3)  [XS is 0 and this model keeps VS unused, so the
+    # FS term is the whole derivation].  The old CL derivation echoed
+    # the raw stored bits 63 (SD) and 16:15 (XS), diverging from Spike
+    # whenever software wrote them.
+
+    def _committed_inst_count(s,tid=0):
+        # CL-5: mapped read of Commit's cumulative retired-instruction
+        # count (instret_count_read -> CommitCL, wired in o3_core_cl;
+        # ADR-0050 fflags precedent, mirroring
+        # _committed_fflags_composite's defensive shape). CSR
+        # instructions serialize at ROB head, so when a counter read
+        # is stamped every older instruction has retired and this is
+        # exactly "instructions retired before this instruction".
+        # Port unwired (standalone block tests): freeze the delta at
+        # the rebase anchor, so reads return the last written base
+        # (0 if never written) -- the pre-CL-5 storage behaviour,
+        # harmless in unit scope.
+        _p = getattr(s.instret_count_read, "method", None)
+        _fn = None
+        if _p is not None:
+            _fn = _p.method if hasattr(_p, "method") else _p
+        if _fn is not None:
+            try:
+                _v = _fn(tid)
+                if _v is not None:
+                    return _v
+            except Exception:
+                pass
+        return s._instret_base_count[tid]
+
     def construct(
         s,
         cfg_max_threads=P.MaxThreads,
@@ -650,72 +718,12 @@ class CSRFileCL(Component):
         # The CSR numbers themselves are the module-level FP_FFLAGS/FP_FRM/
         # FP_FCSR constants (see top of file) — not component state.
 
-        def _committed_fflags_composite(tid=0):
-            # ADR 0050 (D9 revision): mapped read of the COMMITTED fflags
-            # value. The arch map's committed phys fflags reg holds exactly
-            # the committed value: renaming never overwrites a committed reg
-            # (the old phys is freed only at commit, when the arch map moves
-            # to the new phys), so the mapped read is semantically exact.
-            _fa = getattr(s.fflags_arch_read, "method", None)
-            _flat = None
-            if _fa is not None:
-                _fn = _fa.method if hasattr(_fa, "method") else _fa
-                if _fn is not None:
-                    try:
-                        _v = _fn(tid)
-                        if _v is not None:
-                            _flat = _v
-                    except Exception:
-                        _flat = None
-            if _flat is None:
-                # Port unwired (standalone block tests): the reset arch
-                # mapping is phys 0 of the fflags class.
-                return s._state_fflags[0] & 0xFF
-            _phys_idx = _flat - P.FlatIndexBase_FFlags
-            if 0 <= _phys_idx < s._cfg_num_phys_fflags:
-                return s._state_fflags[_phys_idx] & 0xFF
-            return 0
-
-        # R32: construct-local helper for the mstatus/sstatus read view.
-        # Gap 2 #3 (plan-set 2026-11-11 revision round 2): sstatus XS/SD
-        # derivation aligned with Spike.  Spike hard-wires XS=0 (no custom
-        # extensions -> SSTATUS_XS is not writable and reads 0) and derives
-        # SD at read/write time (base_status_csr_t::adjust_sd): SD = 1 iff
-        # FS == Dirty(3)  [XS is 0 and this model keeps VS unused, so the
-        # FS term is the whole derivation].  The old CL derivation echoed
-        # the raw stored bits 63 (SD) and 16:15 (XS), diverging from Spike
-        # whenever software wrote them.
         def _derive_status_view(val):
             v = val & ~0x18000  # XS hard-wired 0 (read-only-zero)
             v &= ~(1 << 63)  # SD is derived, never architecturally stored
             if (v & 0x6000) == 0x6000:  # FS == Dirty
                 v |= 1 << 63
             return v
-
-        def _committed_inst_count(tid=0):
-            # CL-5: mapped read of Commit's cumulative retired-instruction
-            # count (instret_count_read -> CommitCL, wired in o3_core_cl;
-            # ADR-0050 fflags precedent, mirroring
-            # _committed_fflags_composite's defensive shape). CSR
-            # instructions serialize at ROB head, so when a counter read
-            # is stamped every older instruction has retired and this is
-            # exactly "instructions retired before this instruction".
-            # Port unwired (standalone block tests): freeze the delta at
-            # the rebase anchor, so reads return the last written base
-            # (0 if never written) -- the pre-CL-5 storage behaviour,
-            # harmless in unit scope.
-            _p = getattr(s.instret_count_read, "method", None)
-            _fn = None
-            if _p is not None:
-                _fn = _p.method if hasattr(_p, "method") else _p
-            if _fn is not None:
-                try:
-                    _v = _fn(tid)
-                    if _v is not None:
-                        return _v
-                except Exception:
-                    pass
-            return s._instret_base_count[tid]
 
         def _read_method(tid=0, csr_num=0):
             # Return committed CSR value only (no write-forwarding).
@@ -731,11 +739,11 @@ class CSRFileCL(Component):
                 # ADR 0050: mapped read — the committed composite comes
                 # from the physical fflags SRAM at the phys reg the ARCH
                 # map points to (not the speculative map).
-                return _committed_fflags_composite(tid) & 0x1F
+                return s._committed_fflags_composite(tid) & 0x1F
             if csr_num == FP_FRM:
-                return (_committed_fflags_composite(tid) >> 5) & 0x7
+                return (s._committed_fflags_composite(tid) >> 5) & 0x7
             if csr_num == FP_FCSR:
-                return _committed_fflags_composite(tid) & 0xFF
+                return s._committed_fflags_composite(tid) & 0xFF
             if csr_num == TRIGGER_TSELECT:
                 return s._state_tselect[tid]
             if csr_num == TRIGGER_TDATA1:
@@ -765,7 +773,7 @@ class CSRFileCL(Component):
                 return (
                     s._instret_base[tid]
                     + (
-                        _committed_inst_count(tid)
+                        s._committed_inst_count(tid)
                         - s._instret_base_count[tid]
                     )
                 ) & 0xFFFFFFFFFFFFFFFF
@@ -1164,14 +1172,6 @@ class CSRFileCL(Component):
         # ------------------------------------------------------------------
 
         # --- fflags_read_<r>: combinational, returns the 8-bit composite ---
-        def _make_fflags_read_method():
-            def method(flat_index):
-                phys_idx = flat_index - P.FlatIndexBase_FFlags
-                if 0 <= phys_idx < s._cfg_num_phys_fflags:
-                    return s._state_fflags[phys_idx] & 0xFF
-                return 0
-
-            return method
 
         def _fflags_read_rdy():
             return True
@@ -1181,7 +1181,7 @@ class CSRFileCL(Component):
                 s,
                 f"fflags_read_{_r}",
                 CalleeIfcCL(
-                    method=_make_fflags_read_method(),
+                    method=s._fflags_read,
                     rdy=_fflags_read_rdy,
                 ),
             )
@@ -1361,7 +1361,7 @@ class CSRFileCL(Component):
                         # write suppresses the writer's own increment).
                         s._instret_base[tid] = value & 0xFFFFFFFFFFFFFFFF
                         s._instret_base_count[tid] = (
-                            _committed_inst_count(tid) + 1
+                            s._committed_inst_count(tid) + 1
                         )
                     else:
                         s._state_csr[tid][csr_num] = value

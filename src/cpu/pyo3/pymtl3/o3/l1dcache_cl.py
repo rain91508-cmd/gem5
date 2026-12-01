@@ -1127,10 +1127,12 @@ class L1DCacheCL(Component):
             raise AssertionError("load_pa_req recv without a free slot")
 
         def _load_pa_req_rdy():
-            return (
-                any(x is None for x in s.pending_load_req)
-                and _fifo_admit()  # admission control (§3.8)
-            )
+            _free = False
+            for x in s.pending_load_req:
+                if x is None:
+                    _free = True
+                    break
+            return _free and _fifo_admit()  # admission control (§3.8)
 
         def _store_pa_req_recv(msg: StoreToDCacheReq):
             # cbo.zero block form (size == CacheBlkSize) is line-contained by
@@ -1161,8 +1163,13 @@ class L1DCacheCL(Component):
             raise AssertionError("store_pa_req recv without a free slot")
 
         def _store_pa_req_rdy():
+            _free = False
+            for x in s.pending_store_req:
+                if x is None:
+                    _free = True
+                    break
             return (
-                any(x is None for x in s.pending_store_req)
+                _free
                 and _fifo_admit()
                 and _evict_room(2)  # a store cbo may depart one line
                 and _sbuf_admit()  # §3.8: Sbuffer full => backpressure
@@ -1176,7 +1183,10 @@ class L1DCacheCL(Component):
             of the spec's "no free entry and no mergeable entry".  Same-
             cycle reservations are the absorb site's job (one store slot,
             one absorb per tick)."""
-            return any(not e.valid for e in s.state_sbuf)
+            for e in s.state_sbuf:
+                if not e.valid:
+                    return True
+            return False
 
         def _va_probe_req_recv(msg: VAProbeReq):
             # Phase A (§1.1): buffer {tag, index} in the req leg; the key
@@ -1195,7 +1205,10 @@ class L1DCacheCL(Component):
             raise AssertionError("va_probe_req recv without a free slot")
 
         def _va_probe_req_rdy():
-            return any(x is None for x in s.pending_probe_req)
+            for x in s.pending_probe_req:
+                if x is None:
+                    return True
+            return False
 
         def _va_probe_pa_recv(msg: VAProbePA):
             # Phase B (§1.2): buffered into its own intake leg; the key must
@@ -1226,7 +1239,12 @@ class L1DCacheCL(Component):
         def _va_probe_pa_rdy():
             # Guards the pending_probe_pa intake slot AND the FIFO entry
             # the probe response will need (R20, §3.8).
-            return _fifo_admit() and any(x is None for x in s.pending_probe_pa)
+            _free = False
+            for x in s.pending_probe_pa:
+                if x is None:
+                    _free = True
+                    break
+            return _fifo_admit() and _free
 
         def _va_probe_cancel_recv(msg: VAProbeCancel):
             # ADR 0059 cancel leg: the producer cancels a parked probe
@@ -1258,9 +1276,12 @@ class L1DCacheCL(Component):
         def _va_probe_cancel_rdy():
             # Guards the cancel intake slot AND the FIFO entry the
             # synthesized abort response will need (R20, §3.8).
-            return _fifo_admit() and any(
-                x is None for x in s.pending_probe_cancel
-            )
+            _free = False
+            for x in s.pending_probe_cancel:
+                if x is None:
+                    _free = True
+                    break
+            return _fifo_admit() and _free
 
         def _pl2_load_resp_recv(msg: L1DPL2LoadResp):
             s.pending_pl2_load_resp = msg

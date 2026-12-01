@@ -85,6 +85,12 @@ class WriteBackCL(Component):
     ]
     _NUM_REG_CLASSES = 8
 
+    # WB-NEW-7: cluster arg accepted but unused — all ports are
+    # identical counters; the name exists only for IEWCL wiring.
+    def _ro_issued(s,tid):
+        s.pending_issued[tid] += 1
+
+
     def construct(
         s,
         cfg_max_width=P.MaxWidth,
@@ -370,19 +376,12 @@ class WriteBackCL(Component):
         # distinct CalleeIfcCL to avoid MultiWriterError when IEWCL wires
         # 5 ReadOperand instances. The method body ignores the name.
         # -------------------------------------------------------------------
-        def _make_ro_issued_method():
-            # WB-NEW-7: cluster arg accepted but unused — all ports are
-            # identical counters; the name exists only for IEWCL wiring.
-            def method(tid):
-                s.pending_issued[tid] += 1
-
-            return method
 
         for cluster in ["int", "float", "branch", "vector", "mem"]:
             setattr(
                 s,
                 f"ro_inst_issued_{cluster}",
-                CalleeIfcCL(method=_make_ro_issued_method(), rdy=lambda: True),
+                CalleeIfcCL(method=s._ro_issued, rdy=lambda: True),
             )
 
         # -------------------------------------------------------------------
@@ -760,9 +759,8 @@ class WriteBackCL(Component):
                     # Oldest = smallest alloc position.
                     _oldest_mispredict_pos[tid] = _b_an
                     _oldest_mispredict_tid = tid
-                    import os as _os
 
-                    if _os.environ.get("BGE_DBG", ""):
+                    if os.environ.get("BGE_DBG", ""):
                         print(
                             f"[WB_PRESCAN] oldest mispredict: sn={b.seqnum}"
                             f" tid={tid} actual_target=0x{b.actual_target:x}"
@@ -872,9 +870,8 @@ class WriteBackCL(Component):
                         )
                     if _need_corr:
                         s._next_probe_b_wb_reports += 1
-                        import os as _os_p1
 
-                        if _os_p1.environ.get("BGE_DBG", ""):
+                        if os.environ.get("BGE_DBG", ""):
                             print(
                                 f"[WB_MISPREDICT] sn={bundle.seqnum} tid={bundle.tid}"
                                 f" actual_target=0x{bundle.actual_target:x}"
@@ -1151,9 +1148,8 @@ class WriteBackCL(Component):
                         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
                         # removed — IEWCL (merged IEWControl) consumes via the
                         # G5 cfg_wb_mispredict_handler callable exclusively.
-                        import os as _os
 
-                        if _os.environ.get("BGE_DBG", ""):
+                        if os.environ.get("BGE_DBG", ""):
                             print(
                                 f"[WB_MISPREDICT] sn={bundle.seqnum} tid={bundle.tid}"
                                 f" actual_target=0x{bundle.actual_target:x}"
@@ -1348,9 +1344,8 @@ class WriteBackCL(Component):
                                 bundle.result_data[_fd].data & 0xFF
                             )
                             break
-                        import os as _os_ffw
 
-                        if _os_ffw.environ.get("BGE_DEBUG"):
+                        if os.environ.get("BGE_DEBUG"):
                             print(
                                 f"[WB_FFLAGS_VAL] sn={bundle.seqnum} "
                                 f"val=0x{bundle.result_data[1].data & 0xFF:x}",

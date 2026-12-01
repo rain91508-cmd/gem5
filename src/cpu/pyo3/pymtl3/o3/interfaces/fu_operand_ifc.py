@@ -26,8 +26,9 @@ from typing import (
     TYPE_CHECKING,
 )
 
+from .fu_complete_ifc import WBInfo
+
 if TYPE_CHECKING:
-    from .fu_complete_ifc import WBInfo
     from .iq_issue_ifc import MemUopType
 
 
@@ -87,10 +88,9 @@ class FUOperandReq:
     wbinfo: "WBInfo" = None  # set by ReadOperand at dispatch (lazy import below)
 
     def __post_init__(self):
-        # Lazy import to avoid circular dependency (fu_complete_ifc imports
-        # nothing from this module; this module references WBInfo).
+        # WBInfo is a plain module-level import: fu_complete_ifc imports
+        # nothing from this module (verified), so no cycle exists.
         if self.wbinfo is None:
-            from .fu_complete_ifc import WBInfo
             self.wbinfo = WBInfo()
 
     def to_dict(self) -> Dict[str, Any]:

@@ -58,6 +58,7 @@ from .interfaces.types import (
     RegId,
 )
 from .params import O3Params as P
+import traceback as _tb
 
 # ---------------------------------------------------------------------------
 # FreeListCL
@@ -346,7 +347,6 @@ class FreeListCL(Component):
                         if _alloc_pidx == 180 and os.environ.get(
                             "SB_TRACE_P180"
                         ):
-                            import traceback as _tb
 
                             print(
                                 f"[FL_ALLOC] P180 allocated class={c} head={virtual_head[c]} count={available[c]}",
@@ -359,7 +359,6 @@ class FreeListCL(Component):
                             63,
                             80,
                         ):
-                            import traceback as _tb
 
                             print(
                                 f"[FL_ALLOC] P{_alloc_pidx} allocated class={c} head={virtual_head[c]} count={available[c]}",
@@ -423,7 +422,6 @@ class FreeListCL(Component):
                             f"[FL_FREE] P180 freed class={phys_reg.reg_class}",
                             flush=True,
                         )
-                        import traceback as _tb
 
                         _tb.print_stack()
                     if os.environ.get("BGE_DEBUG") and phys_reg.flat_index in (
@@ -436,7 +434,6 @@ class FreeListCL(Component):
                         236,
                         214,
                     ):
-                        import traceback as _tb
 
                         print(
                             f"[FL_FREE] P{phys_reg.flat_index} freed class={phys_reg.reg_class}",

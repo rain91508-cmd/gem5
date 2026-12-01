@@ -71,6 +71,7 @@ from .interfaces.types import (
     REG_CLASS_FLOAT,
 )
 from .params import O3Params as P
+from .interfaces.types import BranchType as _BT
 
 # ---------------------------------------------------------------------------
 # CommitStatus — Per-thread commit FSM states (Spec Section 6.1)
@@ -879,7 +880,6 @@ class CommitCL(Component):
                 )
                 # `is_call` is in no record on this path; it is derived
                 # from the branch type rather than added as a field.
-                from .interfaces.types import BranchType as _BT
 
                 _abr.bc_resolve_is_call = (
                     _abr.bc_resolve_branch_type
@@ -3681,7 +3681,7 @@ class CommitCL(Component):
                             f"[CMT_STALL] head seq={_h.robhi_seqnum} "
                             f"pc=0x{_h.robhi_pc:x} exec={_h.robhi_executed} "
                             f"st={_h.robhi_status} is_store={_h.robhi_is_store} "
-                            f"strict={getattr(_h, 'robhi_strictly_ordered', '?')} "
+                            f"strict={_h.robhi_strictly_ordered} "
                             f"fault={_h.robhi_fault.fault_valid} "
                             f"gate_wbhead={_gs} gate_ldrained={_gl}",
                             flush=True,
