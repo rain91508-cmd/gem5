@@ -227,7 +227,7 @@ EXPECTED_ROWS = [
         "dir": "out",
         "transport": "CallerIfcCL",
         "sig": [
-            "(tid, load_seq, load_pc, load_rob_idx, load_sre_id, kind)",
+            "(tid, load_seq, load_pc, load_rob_idx, load_sre_id, kind, include_anchor)",
         ],
     },
     {
