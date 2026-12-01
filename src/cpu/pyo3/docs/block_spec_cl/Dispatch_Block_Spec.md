@@ -103,7 +103,7 @@ M1; widening the LSQ pending slots is a future LSQ change).
 | `bc_iew_block[tid]` / `bc_iew_unblock[tid]` | → Rename | §2.2 flow control (W4 snapshot semantics: `unblock` fires on the full→non-full transition). |
 | `bc_iew_squash[tid]` (+ `bc_rename_squash_pos`-style boundary: the squash carries the boundary's `alloc_no`/`rob_idx` — P7) | ← Commit | Squash: per-thread **FIFO drain** (§3.3). |
 | `ic_squash` | ← IEW Control | Non-time-critical sub-block coordination; Dispatch's FIFO drain is driven by the squash signal + boundary position directly. |
-| ~~`ic_drain`~~ | — | **Removed** (dead-interface sweep 2026-10-01; LSQ_Block_Spec §1.3 removal note). |
+| | — | **Removed** (dead-interface sweep 2026-10-01; LSQ_Block_Spec §1.3 removal note). |
 | `bc_dispatched*` / `bc_dispatched_to_lq/sq` | → Rename | **Shadow-counter mode only** (`CombinationalOccupancyReadback=false`, Rename §2.1): per-thread dispatched counts. **OPEN (low):** unpopulated in the CL baseline (occupancy readback is combinational). |
 
 ### 2.7 Dependency-setup rules (ADR 0033 §5–§7 + ADR 0027)

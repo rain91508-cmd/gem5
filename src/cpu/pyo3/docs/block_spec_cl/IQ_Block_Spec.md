@@ -219,7 +219,7 @@ puts on the LSQ insert payloads: `entry_id` (the uop's one LSQ-side queue id —
 same pair rides both vector execute ports (G-5 (ii)) so the fields are reachable at vector issue.
 `VectorLsIqSize` (§9) is the IQ-side bound the LSQ's vector admission gate reads; under the HWN-01 split (RULED 2026-11-25) it is the size of the `VecMemIQ` cluster (§2.1), the entries above are that cluster's, and its numeric default is set (§9) — the OPEN below is only the W1 family's absence from the CL model.
 **OPEN:** none of the W1 family exists in the CL model yet — implement or re-rule before LSQv2
-admission (`LsInstEntries = ceil((VectorLsIqSize + NSQSize)/2)`) can size against it.
+admission can size against it (the LSQ set carries no `LsInstEntries` depth — eliminated with the `ls_insts[]` record (SQ-Q19, 2026-10-22; Block §2, U-PT14); the IQ entry's residence is the admission bound (VectorLSQ §8)).
 
 ---
 
@@ -466,7 +466,7 @@ back to a not-issued wait (§5.4).
 |---|---|---|
 | `IQSize` | configurable | Total entries — `IQSize = IQSize_Int + IQSize_Mem + IQSize_Branch + IQSize_Float + IQSize_Vector + VectorLsIqSize` (Σ clusters = 88 at the current configuration — the last term is the VecMem cluster, §2.1); the global-ID width derived from this total is stated in §2.3 |
 | `IQSize_{Int,Mem,Branch,Float,Vector,VecMem}` | 24/12/8/12/16/16 | Per-cluster entries = cluster_base partition (§2.1); the Vector value is 16 (RULED 2026-11-20 — was 8); the VecMem value is the `VectorLsIqSize` value (HWN-01, RULED 2026-11-25) |
-| `VectorLsIqSize` | 16 | The `VecMemIQ` cluster size (HWN-01, RULED 2026-11-25 — §2.1): the count of VecMemIQ entries, each holding one vector load/store uop — **interface the LSQ requires** (ADR 0043 §20 G-5 family, §3.9); LSQv2 admission `LsInstEntries = ceil((VectorLsIqSize + NSQSize)/2)` reads it. One home: this table. **Derivation:** the widest vector LS instruction splits into 8 uops (the maximum per-instruction uop count of the LSQv2 derivation), and the cluster holds at least two full vector LS instructions ⇒ 2 × 8 = 16. The former OPEN (no numeric default until the W1 echo family lands) is closed as to the numeric default by the HWN-01 ruling; the W1 echo family's absence from the CL model is a separate seam (§3.9) and stays open there. |
+| `VectorLsIqSize` | 16 | The `VecMemIQ` cluster size (HWN-01, RULED 2026-11-25 — §2.1): the count of VecMemIQ entries, each holding one vector load/store uop — **interface the LSQ requires** (ADR 0043 §20 G-5 family, §3.9); LSQv2 admission reads it — the `LsInstEntries` depth the former sizing formula named stands nowhere in the LSQ set (eliminated with the `ls_insts[]` record, SQ-Q19, 2026-10-22; the IQ entry's residence is the bound, VectorLSQ §8). One home: this table. **Derivation:** the widest vector LS instruction splits into 8 uops (the maximum per-instruction uop count of the LSQv2 derivation), and the cluster holds at least two full vector LS instructions ⇒ 2 × 8 = 16. The former OPEN (no numeric default until the W1 echo family lands) is closed as to the numeric default by the HWN-01 ruling; the W1 echo family's absence from the CL model is a separate seam (§3.9) and stays open there. |
 | `MaxWidth`, `IssueWidth_{c}` | config | Dispatch width; per-cluster issue width (§2.2) |
 | `MaxSrcRegs`, `MaxDestRegs` | arch | Source/dest fan-in |
 | `ISS_LAT` | 2 | Merged signal-fire → operand-read latency (G-58); `WAKE_LEAD = 3` (G-61) |
