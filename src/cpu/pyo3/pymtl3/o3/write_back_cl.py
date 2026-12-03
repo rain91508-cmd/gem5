@@ -302,7 +302,7 @@ class WriteBackCL(Component):
             for cls in range(s.cfg_num_reg_classes)
         ]
         # D9: fflags physical-register write ports — wired to the CSRFile's
-        # fflags_write_<w> CalleeIfcCL (the physical fflags SRAM lives in
+        # fflags_write[w] CalleeIfcCL (the physical fflags SRAM lives in
         # CSRFileCL per D9-1). The fflags class has no PhysRegFile storage,
         # so its dest writes route here instead of rf_write.
         s.fflags_write = [CallerIfcCL() for _ in range(P.WritePorts_FFlags)]
@@ -799,11 +799,13 @@ class WriteBackCL(Component):
                 # Oldest-first: the branch list is walked in ALLOCATION
                 # order (alloc_no; the sort is stable, so bundles without
                 # a position keep placement order among themselves).
-                for slot in sorted(
-                    list(s.state_blist[tid]),
-                    key=lambda _sl: getattr(
-                        s.next_completion_buf[_sl], "alloc_no", -1
-                    ),
+                for _alloc_no, _pos, slot in sorted(
+                    (
+                        getattr(s.next_completion_buf[_sl], "alloc_no", -1),
+                        _pos,
+                        _sl,
+                    )
+                    for _pos, _sl in enumerate(list(s.state_blist[tid]))
                 ):
                     if _drained >= s.cfg_resolve_drain_width:
                         break

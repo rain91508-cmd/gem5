@@ -18,6 +18,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lsq_parent
+from o3.interfaces.types import FaultInfo
 from o3.params import O3Params as P
 
 
@@ -51,7 +52,7 @@ class TestLSQParentTranslateResultPushesL2:
         # the push is applied in the child's @update_ff, so the entry reaches
         # the register one cycle after the request.
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         dut.sim_tick()  # T_tlb: push_l2_spec buffered (no register write yet)
         dut.sim_tick()  # T_tlb+1: @update_ff applies push; shift to slot[0]
@@ -86,7 +87,7 @@ class TestLSQParentTranslateResultPushesL2:
         dut.sim_tick()
         # Fault path: translate_result with fault=1 (non-zero)
         dut.translate_result(
-            tag=lq_idx, paddr=0x0, fault=42, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0x0, fault=FaultInfo(fault_valid=True, fault_code=42), l1_hit=False, l1_data=0
         )
         dut.sim_tick()
 
@@ -120,7 +121,7 @@ class TestLSQParentL2ShiftRegisterPopFires:
         dut.sim_tick()  # T_issue: push L1, trigger DTLB
         # T_tlb: translate_result arrives
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         fired_acks.clear()
 

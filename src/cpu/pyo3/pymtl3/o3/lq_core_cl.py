@@ -62,9 +62,11 @@ class LQCoreCL(Component):
     # DECISION 1: fault is a FaultInfo descriptor; returns
     # (outcome, fault_val) where fault_val is a FaultInfo so the
     # parent can fire the fault-carrying lsq_execute_resp (F3:
-    # mtval = faulting VA).  Legacy int faults normalized.
-    def _set_phys_addr(s,idx, phys_addr, fault=0, is_frag1=False, l1_hit=False):
-        fault = as_fault_info(fault)
+    # mtval = faulting VA).  Producers send FaultInfo only (ADR 0025 /
+    # DECISION 1 producer normalization, 2026-12-03); fault=None is
+    # the no-fault default.
+    def _set_phys_addr(s,idx, phys_addr, fault=None, is_frag1=False, l1_hit=False):
+        fault = FaultInfo() if fault is None else fault
         outcome = "invalid"
         fault_val = FaultInfo()
         if 0 <= idx < s.cfg_lq_size:
@@ -75,7 +77,7 @@ class LQCoreCL(Component):
                     # translated before the entry advances.
                     if is_frag1:
                         if entry["split"].get("frag0_valid", False):
-                            f0 = entry["split"].get("frag0_fault", 0)
+                            f0 = entry["split"].get("frag0_fault", FaultInfo())
                             if (
                                 fault.fault_code != 0
                                 or fault_code_of(f0) != 0
@@ -98,7 +100,7 @@ class LQCoreCL(Component):
                             outcome = "pending"
                     else:
                         if entry["split"].get("frag1_valid", False):
-                            f1 = entry["split"].get("frag1_fault", 0)
+                            f1 = entry["split"].get("frag1_fault", FaultInfo())
                             if (
                                 fault.fault_code != 0
                                 or fault_code_of(f1) != 0
@@ -414,10 +416,10 @@ class LQCoreCL(Component):
                     # Reset to 0/False after merge so a subsequent snoop
                     # ReExec can re-issue and re-merge cleanly.
                     "frag0_data": 0,
-                    "frag0_fault": 0,
+                    "frag0_fault": FaultInfo(),
                     "frag0_received": False,
                     "frag1_data": 0,
-                    "frag1_fault": 0,
+                    "frag1_fault": FaultInfo(),
                     "frag1_received": False,
                     # ADR 0024 Decision 2 (C2): StoreSet predicted producer
                     # seqnum. Set by parent.insert_load via
@@ -825,7 +827,7 @@ class LQCoreCL(Component):
         s.pending_dcache_resp_idx = 0
         s.pending_dcache_resp_is_frag1 = False
         s.pending_dcache_resp_data = 0
-        s.pending_dcache_resp_fault = 0
+        s.pending_dcache_resp_fault = FaultInfo()
         # GAP-R3-4: dcache_resp_stall CallerIfcCL — fires when FIFO is full
         s.dcache_resp_stall = CallerIfcCL()  # @export
 
@@ -1572,7 +1574,12 @@ class LQCoreCL(Component):
             s.pending_dcache_resp_idx = _idx
             s.pending_dcache_resp_is_frag1 = _is_frag1
             s.pending_dcache_resp_data = _data
-            s.pending_dcache_resp_fault = _fault
+            # LoadDCacheResp.fault is a bare mcause code (int by the
+            # D-Cache interface's own design); convert it here to the
+            # FaultInfo descriptor the LQ fault chain carries.
+            s.pending_dcache_resp_fault = FaultInfo(
+                fault_valid=(_fault != 0), fault_code=_fault
+            )
             s.pending_dcache_resp_processed = False
 
         def _lq_process_one_resp():
@@ -1595,7 +1602,7 @@ class LQCoreCL(Component):
                             f0_size = entry["split"]["frag0_size"]
                             merged_data = f0_data | (f1_data << (f0_size * 8))
                             merged_fault = (
-                                f0_fault if f0_fault != 0 else f1_fault
+                                f0_fault if fault_code_of(f0_fault) != 0 else f1_fault
                             )
                             entry["data"] = merged_data
                             entry["completed"] = True
@@ -1682,7 +1689,7 @@ class LQCoreCL(Component):
                             f0_size = entry["split"]["frag0_size"]
                             merged_data = f0_data | (f1_data << (f0_size * 8))
                             merged_fault = (
-                                f0_fault if f0_fault != 0 else f1_fault
+                                f0_fault if fault_code_of(f0_fault) != 0 else f1_fault
                             )
                             entry["data"] = merged_data
                             entry["completed"] = True
@@ -2135,7 +2142,7 @@ class LQCoreCL(Component):
                             entry["split"]["frag1_paddr"] = paddr
                             entry["split"]["frag1_fault"] = fault
                             if entry["split"].get("frag0_valid", False):
-                                f0 = entry["split"].get("frag0_fault", 0)
+                                f0 = entry["split"].get("frag0_fault", _make_fault_info())
                                 f1 = entry["split"]["frag1_fault"]
                                 if (
                                     fault_code_of(f0) != 0
@@ -2156,7 +2163,7 @@ class LQCoreCL(Component):
                             entry["split"]["frag0_fault"] = fault
                             if entry["split"].get("frag1_valid", False):
                                 f0 = entry["split"]["frag0_fault"]
-                                f1 = entry["split"].get("frag1_fault", 0)
+                                f1 = entry["split"].get("frag1_fault", _make_fault_info())
                                 if (
                                     fault_code_of(f0) != 0
                                     or fault_code_of(f1) != 0
@@ -3543,7 +3550,7 @@ class LQCoreCL(Component):
                 s.pending_dcache_resp_idx = 0
                 s.pending_dcache_resp_is_frag1 = False
                 s.pending_dcache_resp_data = 0
-                s.pending_dcache_resp_fault = 0
+                s.pending_dcache_resp_fault = _make_fault_info()
                 s.pending_dcache_resp_push_queue = []
                 s.pending_dcache_resp_push = False
                 s.pending_dcache_resp_push_idx = 0

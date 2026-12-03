@@ -25,6 +25,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lq_core
+from o3.interfaces.types import FaultInfo
 from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp
 
 
@@ -186,7 +187,7 @@ class TestG10SameCycleDTLBPeerFrag:
         _make_split_entry(dut)
         out0 = dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
         out1 = dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True,
-                                 fault=5)
+                                 fault=FaultInfo(fault_valid=True, fault_code=5))
         assert out0[0] == "pending"
         assert out1[0] == "fault_complete", (
             f"expected peer-corrected 'fault_complete', got {out1[0]}"
@@ -203,7 +204,7 @@ class TestG10SameCycleDTLBPeerFrag:
         dut = make_lq_core(cfg_ResponseBufferDepth=3)
         _make_split_entry(dut)
         out0 = dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False,
-                                 fault=5)
+                                 fault=FaultInfo(fault_valid=True, fault_code=5))
         out1 = dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
         assert out0[0] == "pending"
         assert out1[0] == "fault_complete", (

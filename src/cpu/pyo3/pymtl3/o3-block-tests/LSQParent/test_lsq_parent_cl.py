@@ -5,6 +5,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 import pytest
+from o3.interfaces.types import FaultInfo
 from conftest import (
     fabricate_unscanned_older_store,
     load_sq_hold,
@@ -466,7 +467,7 @@ class TestSplitFragmentCompletion:
         dut.sim_tick()
         dut.sim_tick()
         # Send frag0 translate_result (tag=0, the normal LQ tag)
-        dut.translate_result(0, 0xFFE, 0, False, 0)
+        dut.translate_result(0, 0xFFE, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         entry = dut.lq_core.state_lq[0]
@@ -487,7 +488,7 @@ class TestSplitFragmentCompletion:
         dut.sim_tick()
         # Send frag1 translate_result first (ADR 0022: LQ frag1 tag = (1<<N))
         frag1_tag = 1 << dut.cfg_tag_n
-        dut.translate_result(frag1_tag, 0x1000, 0, False, 0)
+        dut.translate_result(frag1_tag, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         entry = dut.lq_core.state_lq[0]
@@ -505,12 +506,12 @@ class TestSplitFragmentCompletion:
         dut.sim_tick()
         dut.sim_tick()
         # frag0 first
-        dut.translate_result(0, 0xFFE, 0, False, 0)
+        dut.translate_result(0, 0xFFE, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         # frag1 second (ADR 0022: LQ frag1 tag = (1<<N))
         frag1_tag = 1 << dut.cfg_tag_n
-        dut.translate_result(frag1_tag, 0x1000, 0, False, 0)
+        dut.translate_result(frag1_tag, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         entry = dut.lq_core.state_lq[0]
@@ -536,12 +537,12 @@ class TestSplitFragmentCompletion:
         dut.sim_tick()
         # frag1 first (ADR 0022: LQ frag1 tag = (1<<N))
         frag1_tag = 1 << dut.cfg_tag_n
-        dut.translate_result(frag1_tag, 0x1000, 0, False, 0)
+        dut.translate_result(frag1_tag, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.lq_core.state_lq[0]["eff_addr_valid"] is False
         # frag0 second — should complete
-        dut.translate_result(0, 0xFFE, 0, False, 0)
+        dut.translate_result(0, 0xFFE, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         entry = dut.lq_core.state_lq[0]
@@ -611,14 +612,14 @@ class TestSplitStore:
         dut.sim_tick()
         # frag0 (ADR 0022: SQ frag0 tag = (1<<(N+1)))
         sq_frag0_tag = 1 << (dut.cfg_tag_n + 1)
-        dut.translate_result(sq_frag0_tag, 0xFFE, 0, False, 0)
+        dut.translate_result(sq_frag0_tag, 0xFFE, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.sq_store.state_sq[0]["split"]["frag0_valid"] is True
         assert dut.sq_store.state_sq[0]["eff_addr_valid"] is False
         # frag1 (ADR 0022: SQ frag1 tag = (1<<(N+1))|(1<<N))
         sq_frag1_tag = (1 << (dut.cfg_tag_n + 1)) | (1 << dut.cfg_tag_n)
-        dut.translate_result(sq_frag1_tag, 0x1000, 0, False, 0)
+        dut.translate_result(sq_frag1_tag, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         entry = dut.sq_store.state_sq[0]
@@ -654,7 +655,7 @@ class TestADR0017:
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + DTLB translate_req
-        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB response
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)  # DTLB response
         dut.sim_tick()  # set phys_addr on LQ entry
         # Set the load's PC for verification
         dut.lq_core.state_lq[0]["pc"] = 0x5000
@@ -707,7 +708,7 @@ class TestADR0017:
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
-        dut.translate_result(0, 0x1000, 0, False, 0)
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
         # Design B: load is younger than the injected store (snap 1 > alloc 0)
         dut.lq_core.state_lq[0]["sq_snap"] = 1
@@ -812,7 +813,7 @@ class TestWiringIntegration:
         lq_idx = dut.insert_load(seqnum=7, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # parent processes execute_load, issues translate_req
-        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit, paddr=0x1000
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)  # DTLB hit, paddr=0x1000
         dut.sim_tick()  # parent sets phys_addr on LQ entry
         # Trigger D-Cache response (idx=0, is_frag1=False, data=0xCAFE, fault=0)
         dut.lq_core.dcache_resp(
@@ -838,7 +839,7 @@ class TestWiringIntegration:
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
-        dut.translate_result(0, 0x1000, 0, False, 0)
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.lq_core.state_lq[0]["pc"] = 0x5000
         # Design B: load younger than the injected store (snap 1 > alloc 0)
@@ -889,7 +890,7 @@ class TestWiringIntegration:
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
-        dut.translate_result(0, 0x1000, 0, False, 0)
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.lq_core.state_lq[0]["pc"] = 0x5000
         # Design B: load younger than the injected store (snap 1 > alloc 0)
@@ -974,7 +975,7 @@ class TestTranslationFault:
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # parent processes execute_load, issues translate_req
         # DTLB returns a translation fault (fault=1, paddr=0)
-        dut.translate_result(0, 0, fault=1, l1_hit=False, l1_data=0)
+        dut.translate_result(0, 0, fault=FaultInfo(fault_valid=True, fault_code=1), l1_hit=False, l1_data=0)
         dut.sim_tick()  # parent processes translate_result (fault path)
         dut.sim_tick()  # allow up_once_load_translated to run (must skip)
         # lsq_execute_resp must fire with the fault
@@ -1000,7 +1001,7 @@ class TestTranslationFault:
         lq_idx = dut.insert_load(seqnum=7, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
-        dut.translate_result(0, 0, fault=1, l1_hit=False, l1_data=0)
+        dut.translate_result(0, 0, fault=FaultInfo(fault_valid=True, fault_code=1), l1_hit=False, l1_data=0)
         dut.sim_tick()
         dut.sim_tick()
         assert (
@@ -1021,7 +1022,7 @@ class TestTranslationFault:
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()  # parent processes execute_store, issues translate_req
         sq_tag = 1 << (dut.cfg_tag_n + 1)  # ADR 0022: SQ frag0 tag
-        dut.translate_result(sq_tag, 0, fault=1, l1_hit=False, l1_data=0)
+        dut.translate_result(sq_tag, 0, fault=FaultInfo(fault_valid=True, fault_code=1), l1_hit=False, l1_data=0)
         dut.sim_tick()  # parent processes translate_result (fault path)
         dut.sim_tick()  # allow sub-block update blocks to run
         # Store entry must be completed (faulted translation = store complete)
@@ -1050,7 +1051,7 @@ class TestTranslationFault:
         lq_idx = dut.insert_load(seqnum=7, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
-        dut.translate_result(0, 0x1000, fault=0, l1_hit=False, l1_data=0)
+        dut.translate_result(0, 0x1000, fault=FaultInfo(), l1_hit=False, l1_data=0)
         dut.sim_tick()
         dut.sim_tick()
         # dcache_load_pa_req must fire (normal flow, no fault)
@@ -1165,7 +1166,7 @@ class TestC3AmoTranslateTyping:
         dut.sim_tick()
         # Store/AMO page fault 15 = the W-denial response the read-only
         # leaf produces for the store/AMO-typed request.
-        dut.translate_result(0, 0, fault=15, l1_hit=False, l1_data=0)
+        dut.translate_result(0, 0, fault=FaultInfo(fault_valid=True, fault_code=15), l1_hit=False, l1_data=0)
         dut.sim_tick()
         dut.sim_tick()
         assert (
@@ -1208,7 +1209,7 @@ class TestTwoStageStoreWriteback:
         dut.sim_tick()  # insert + DTLB translate_req
         sq_tag = 1 << (dut.cfg_tag_n + 1)  # ADR 0022: SQ frag0 tag
         dut.translate_result(
-            sq_tag, vaddr, 0, False, 0
+            sq_tag, vaddr, FaultInfo(), False, 0
         )  # DTLB hit, paddr=vaddr
         dut.sim_tick()
         dut.sim_tick()  # set phys_addr + up_once_store_translated
@@ -1451,7 +1452,7 @@ class TestTLBISyncComp:
         dut.sim_tick()  # mark stale + re-translate
         # Simulate re-translation completing
         dut.translate_result(
-            tag=0, paddr=0x1500, fault=0, l1_hit=False, l1_data=0
+            tag=0, paddr=0x1500, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         dut.sim_tick()
         dut.sim_tick()  # set_phys_addr -> translated
@@ -1566,7 +1567,7 @@ class TestParentDcacheResp:
         dut.sim_tick()
         dut.sim_tick()
         sq_tag = 1 << (dut.cfg_tag_n + 1)  # ADR 0022: SQ frag0 tag for DTLB
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         # SQ entry at idx=0 is valid with tid=0
@@ -1597,10 +1598,10 @@ class TestParentDcacheResp:
         # Both fragments translated (DTLB uses bit-field tags internally)
         sq_frag0_tag = 1 << (dut.cfg_tag_n + 1)
         sq_frag1_tag = sq_frag0_tag | (1 << dut.cfg_tag_n)
-        dut.translate_result(sq_frag0_tag, 0xFFE, 0, False, 0)
+        dut.translate_result(sq_frag0_tag, 0xFFE, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.translate_result(sq_frag1_tag, 0x1000, 0, False, 0)
+        dut.translate_result(sq_frag1_tag, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.sq_store.state_sq[0]["split"] is not None
@@ -1633,7 +1634,7 @@ class TestParentDcacheResp:
         assert dut.sq_store.state_sq[sq_idx]["tid"] == 1
         # Build the SQ frag0 tag for DTLB translation (ADR 0022)
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         # Issue dcache_store_resp — must route to store_complete with tid=1
@@ -1945,7 +1946,7 @@ class TestStoreSetIntegration:
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x5000, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + DTLB translate_req
-        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB response
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)  # DTLB response
         dut.sim_tick()  # set phys_addr on LQ entry
         # Verify load is set up
         assert dut.lq_core.state_lq[0]["valid"] is True
@@ -2157,7 +2158,7 @@ class TestDependentLoadsIntegration:
         # 4. Execute the load → DTLB → translate_result → gating → stalled
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # DTLB translate_req
-        dut.translate_result(lq_idx, 0x1000, 0, False, 0)  # DTLB response
+        dut.translate_result(lq_idx, 0x1000, FaultInfo(), False, 0)  # DTLB response
         dut.sim_tick()  # set_phys_addr → fsm='translated'
         dut.sim_tick()  # gating → fsm='stalled' (pending_producers > 0)
         assert dut.lq_core.state_lq[lq_idx]["fsm"] == "stalled", (
@@ -2171,7 +2172,7 @@ class TestDependentLoadsIntegration:
         dut.sim_tick()  # DTLB translate_req for store
         # SQ DTLB tag = [is_sq:1][is_frag1:1][idx:N] = (1<<(N+1))|sq_idx
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | 1
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB response
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)  # DTLB response
         dut.sim_tick()  # set_phys_addr → SQ fsm='executed' → dependents_broadcast
         # The broadcast fires dependents_update → pending_producers=0 → un-stall
         # → re-run Stage B/C.  May need 1 more tick for the un-stall to propagate.
@@ -2662,7 +2663,7 @@ class TestViolationAckParent:
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x2000, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + DTLB translate_req
-        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB response
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)  # DTLB response
         dut.sim_tick()  # set phys_addr on LQ entry
         # Trigger a memory-ordering violation (OLDER store seqnum=1 overlaps load's PA).
         # Design B: load younger than the injected store (snap 1 > alloc 0)
@@ -2741,11 +2742,11 @@ class TestAmoLqSqPair:
         # Translate the STORE first so eff_addr_valid is set before the load's
         # forward CAM runs.
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()  # parent routes to sq_store.set_phys_addr (buffered)
         dut.sim_tick()  # SQ.up_process: set_phys_addr -> eff_addr_valid=True
         # Translate the LOAD -> forward CAM runs -> skips own SQ -> D-Cache req
-        dut.translate_result(lq_idx, 0x2000, 0, False, 0)
+        dut.translate_result(lq_idx, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()  # parent routes to lq_core.set_phys_addr (buffered)
         dut.sim_tick()  # LQ.up_process: set_phys_addr -> fsm='translated'
         dut.sim_tick()  # up_once_load_translated -> forward_query -> skip -> D-Cache
@@ -2787,10 +2788,10 @@ class TestAmoLqSqPair:
         dut.execute_load(lq_idx, vaddr=0x2000, tid=0)
         dut.sim_tick()  # process execute_store + execute_load
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # SQ set_phys_addr -> eff_addr_valid=True
-        dut.translate_result(lq_idx, 0x2000, 0, False, 0)
+        dut.translate_result(lq_idx, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # LQ set_phys_addr + forward_query
         dut.sim_tick()  # extra safety
@@ -2828,10 +2829,10 @@ class TestAmoLqSqPair:
         dut.execute_load(lq_idx, vaddr=0x2000, tid=0)
         dut.sim_tick()  # process execute_store + execute_load
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # SQ set_phys_addr -> eff_addr_valid=True
-        dut.translate_result(lq_idx, 0x2000, 0, False, 0)
+        dut.translate_result(lq_idx, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # LQ set_phys_addr + forward_query
         dut.sim_tick()  # extra safety
@@ -3245,7 +3246,7 @@ class TestStatusSignalsM2:
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()  # process execute_store
         sq_tag = 1 << (dut.cfg_tag_n + 1)
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)  # DTLB hit
         dut.sim_tick()  # set phys_addr
         dut.sim_tick()  # up_once_store_translated -> fsm='executed'
         dut.commit_stores(tid=0, youngest_seqnum=1)
@@ -3477,7 +3478,7 @@ class TestN1IssueStoreWiring:
         dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()  # parent processes translate_result → set_phys_addr (buffered)
         dut.sim_tick()  # sq_store: fsm='translated' → clear_lfst fires
         dut.sim_tick()  # up_commit processes pending_clear → LFST invalidated
@@ -3706,7 +3707,7 @@ class TestN2DecodeInfoAtInsert:
         dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # set_phys_addr → fsm='executed'
         # 3. Release the store → sc_released=True (rv64ua lrsc Revision 6: an SC's
@@ -3774,7 +3775,7 @@ class TestEndToEndIntegration:
             lq_idx, vaddr=0x1000, tid=LOAD_TID
         )
         dut.sim_tick()  # process insert + execute + DTLB req
-        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)  # DTLB hit
         dut.sim_tick()  # parent routes -> set_phys_addr (buffered)
         dut.sim_tick()  # commit set_phys_addr -> up_once_load_translated -> dcache_load_pa_req
         dut.dcache_load_resp(
@@ -3813,7 +3814,7 @@ class TestEndToEndIntegration:
         )
         dut.sim_tick()  # process insert + execute + DTLB req
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr (buffered)
         dut.sim_tick()  # commit set_phys_addr -> up_once_store_translated -> fsm='executed'
         dut.commit_stores(tid=STORE_TID, youngest_seqnum=STORE_SEQNUM)
@@ -3869,11 +3870,11 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # process all 4 callee calls: insert+execute store+load
         # Store DTLB first (so store PA in SQ before load forward_query)
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
         dut.sim_tick()  # set_phys_addr buffered
         dut.sim_tick()  # eff_addr_valid=True, fsm='executed'
         # Load DTLB now (store already in SQ with PA valid)
-        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)
         dut.sim_tick()  # set_phys_addr → fsm='translated'
         dut.sim_tick()  # up_once_load_translated: forward CAM hits store→forwarded
         dut.sim_tick()  # C5 scan fires
@@ -3925,7 +3926,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.execute_load(lq_v, vaddr=PA, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_v, PA, 0, False, 0)
+        dut.translate_result(lq_v, PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()
@@ -3935,7 +3936,7 @@ class TestEndToEndIntegration:
         dut.execute_store_data(sq_v, data=0xDEAD, tid=0)
         dut.sim_tick()
         sq_tag_v = (1 << (dut.cfg_tag_n + 1)) | sq_v
-        dut.translate_result(sq_tag_v, PA, 0, False, 0)
+        dut.translate_result(sq_tag_v, PA, FaultInfo(), False, 0)
         for _ in range(10):  # poll for violation propagation
             dut.sim_tick()
 
@@ -3977,7 +3978,7 @@ class TestEndToEndIntegration:
         lq_idx_1 = dut.insert_load(seqnum=10, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx_1, vaddr=0x1000, tid=0)
         dut.sim_tick()  # process insert + execute + DTLB req
-        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr
         assert dut.lq_core.state_lq[lq_idx_1]["valid"] is True
         # Squash everything with seqnum > 5 (includes seqnum=10)
@@ -3991,7 +3992,7 @@ class TestEndToEndIntegration:
         lq_idx_2 = dut.insert_load(seqnum=20, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx_2, vaddr=0x2000, tid=0)
         dut.sim_tick()  # process insert + execute + DTLB req
-        dut.translate_result(lq_idx_2, 0x2000, 0, False, 0)  # DTLB hit
+        dut.translate_result(lq_idx_2, 0x2000, FaultInfo(), False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr
         dut.sim_tick()  # up_once_load_translated -> dcache_load_pa_req
         dut.dcache_load_resp(
@@ -4043,11 +4044,11 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # process execute_store + execute_load
         # Translate STORE first -> eff_addr_valid (fsm stays 'translated', non_spec)
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()  # parent routes to sq_store.set_phys_addr (buffered)
         dut.sim_tick()  # SQ: set_phys_addr -> eff_addr_valid=True (non_spec)
         # Translate LOAD -> forward_query skips own SQ -> D-Cache req
-        dut.translate_result(lq_idx, 0x2000, 0, False, 0)
+        dut.translate_result(lq_idx, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()  # parent routes to lq_core.set_phys_addr (buffered)
         dut.sim_tick()  # LQ: set_phys_addr -> fsm='translated'
         dut.sim_tick()  # up_once_load_translated -> forward_query -> skip -> D-Cache
@@ -4119,7 +4120,7 @@ class TestEndToEndIntegration:
         )
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # set_phys_addr -> fsm='executed'
         dut.nonSpecInstReady(rob_idx=SC_SEQNUM)
@@ -4162,7 +4163,7 @@ class TestEndToEndIntegration:
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # set_phys_addr -> fsm='executed'
         dut.commit_stores(tid=0, youngest_seqnum=1)
@@ -4234,7 +4235,7 @@ class TestEndToEndIntegration:
         # The load executes fully while the placeholder is active.
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # DTLB req fires (execute NOT gated)
-        dut.translate_result(lq_idx, 0x1000, 0, False, 0)  # DTLB hit
+        dut.translate_result(lq_idx, 0x1000, FaultInfo(), False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr (buffered)
         dut.sim_tick()  # commit -> up_once_load_translated -> dcache_req
         dut.dcache_load_resp(
@@ -4283,7 +4284,7 @@ class TestEndToEndIntegration:
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # process insert + execute + DTLB req
-        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit (tag=lq_idx=0)
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)  # DTLB hit (tag=lq_idx=0)
         dut.sim_tick()  # set_phys_addr
         dut.sim_tick()  # up_once_load_translated -> dcache_load_pa_req
         dut.dcache_load_resp(
@@ -4302,7 +4303,7 @@ class TestEndToEndIntegration:
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=1)
         dut.sim_tick()  # process insert + execute + DTLB req
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 1)  # DTLB hit (tid=1)
+        dut.translate_result(sq_tag, 0x2000, FaultInfo(), False, 1)  # DTLB hit (tid=1)
         dut.sim_tick()  # set_phys_addr
         dut.sim_tick()  # up_once_store_translated -> fsm='executed'
         dut.commit_stores(tid=1, youngest_seqnum=20)
@@ -4368,7 +4369,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # insert commits
         dut.execute_load(lq_idx, vaddr=PA, tid=0)
         dut.sim_tick()  # process execute → DTLB req
-        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)
         dut.sim_tick()  # parent up_process: translate→pending set_phys_addr on LQ
         dut.sim_tick()  # LQ up_process: set_phys_addr → eff_addr_valid=True, fsm='translated'
 
@@ -4377,7 +4378,7 @@ class TestEndToEndIntegration:
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()  # process execute → DTLB req
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
         dut.sim_tick()  # set_phys_addr buffered
         dut.sim_tick()  # up_once_store_translated: fsm='executed'
         # → violation_check buffers pending_violation on LQ
@@ -4442,7 +4443,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.execute_load(lq_idx, vaddr=PA, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()  # up_once_load_translated → dcache_load_pa_req (mocked)
@@ -4473,7 +4474,7 @@ class TestEndToEndIntegration:
         )
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # fsm='executed'
         dut.nonSpecInstReady(rob_idx=SC_SEQ)
@@ -4505,7 +4506,7 @@ class TestEndToEndIntegration:
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # set_phys_addr → fsm='translated'
 
@@ -4584,7 +4585,7 @@ class TestEndToEndIntegration:
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # store fsm='executed', in SQ
 
@@ -4596,7 +4597,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.execute_load(lq_idx, vaddr=PA, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)
         dut.sim_tick()  # set_phys_addr
         dut.sim_tick()  # up_once_load_translated: should skip CAM → D-Cache
         assert (
@@ -4669,7 +4670,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.execute_load(lq_idx, vaddr=PA_L, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_idx, PA_L, 0, False, 0)
+        dut.translate_result(lq_idx, PA_L, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()
@@ -4678,7 +4679,7 @@ class TestEndToEndIntegration:
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, PA_S, 0, False, 0)
+        dut.translate_result(sq_tag, PA_S, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()
@@ -4712,9 +4713,9 @@ class TestEndToEndIntegration:
         dut.execute_load(lq0, vaddr=0x1000, tid=0)
         dut.execute_load(lq1, vaddr=0x2000, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq0, 0x1000, 0, False, 0)
+        dut.translate_result(lq0, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
-        dut.translate_result(lq1, 0x2000, 0, False, 0)
+        dut.translate_result(lq1, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
 
         # Both loads translated, send two dcache_resp rapidly
@@ -4751,9 +4752,9 @@ class TestEndToEndIntegration:
         dut.execute_load(lq0, vaddr=0x1000, tid=0)
         dut.execute_load(lq1, vaddr=0x2000, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq0, 0x1000, 0, False, 0)
+        dut.translate_result(lq0, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
-        dut.translate_result(lq1, 0x2000, 0, False, 0)
+        dut.translate_result(lq1, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.dcache_load_resp(
             LoadDCacheResp(idx=lq0, is_frag1=False, data=0xCAFE, fault=0)
@@ -4813,7 +4814,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.execute_load(lq_idx, vaddr=PA, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         # D-Cache response completes the LR load
@@ -4855,7 +4856,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.execute_load(lq_idx, vaddr=0x2000, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_idx, 0x2000, 0, False, 0)
+        dut.translate_result(lq_idx, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         # At this point the load is at LQ head (only entry) → should proceed
@@ -4881,7 +4882,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.execute_load(lq_t0, vaddr=0x1000, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_t0, 0x1000, 0, False, 0)
+        dut.translate_result(lq_t0, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         dut.dcache_load_resp(
@@ -4898,7 +4899,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.execute_load(lq_t1, vaddr=0x2000, tid=1)
         dut.sim_tick()
-        dut.translate_result(lq_t1, 0x2000, 0, False, 0)
+        dut.translate_result(lq_t1, 0x2000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         dut.dcache_load_resp(
@@ -4935,7 +4936,7 @@ class TestEndToEndIntegration:
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + execute + DTLB req
-        dut.translate_result(lq_idx, PA_OLD, 0, False, 0)  # DTLB hit
+        dut.translate_result(lq_idx, PA_OLD, FaultInfo(), False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr buffered
         dut.sim_tick()  # commit → up_once_load_translated → dcache_load_pa_req
         # Load is now in-flight: eff_addr_valid=True, completed=False
@@ -4963,7 +4964,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
 
         # Test responds with re-translation (new PA)
-        dut.translate_result(lq_idx, PA_NEW, 0, False, 0)
+        dut.translate_result(lq_idx, PA_NEW, FaultInfo(), False, 0)
         dut.sim_tick()  # parent routes → set_phys_addr buffered
         dut.sim_tick()  # commit → fsm='translated' → dcache_load_pa_req
 
@@ -5033,7 +5034,7 @@ class TestEndToEndIntegration:
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + execute + DTLB req
-        dut.translate_result(lq_idx, PA, 0, False, 0)  # DTLB hit
+        dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr buffered
         dut.sim_tick()  # commit → up_once_load_translated → dcache_load_pa_req
         # Load is now in-flight: eff_addr_valid=True, completed=False
@@ -5100,7 +5101,7 @@ class TestEndToEndIntegration:
         )
         dut.execute_load(lq1, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + execute + DTLB req
-        dut.translate_result(lq1, PA, 0, False, 0)
+        dut.translate_result(lq1, PA, FaultInfo(), False, 0)
         dut.sim_tick()  # set_phys_addr buffered
         dut.sim_tick()  # up_once_load_translated → dcache_load_pa_req
         dut.dcache_load_resp(
@@ -5126,7 +5127,7 @@ class TestEndToEndIntegration:
         )
         dut.execute_load(lq2, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + execute + DTLB req
-        dut.translate_result(lq2, PA, 0, False, 0)
+        dut.translate_result(lq2, PA, FaultInfo(), False, 0)
         dut.sim_tick()  # set_phys_addr buffered
         dut.sim_tick()  # up_once_load_translated → dcache_load_pa_req
         assert dut.lq_core.state_lq[lq2]["eff_addr_valid"] is True
@@ -5178,7 +5179,7 @@ class TestEndToEndIntegration:
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x100, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.lq_core.state_lq[lq_idx]["eff_addr_valid"] is True
@@ -5187,7 +5188,7 @@ class TestEndToEndIntegration:
         # Store translation BEFORE its STA so violation_check fires from
         # up_once_store_translated (PA known before execute).
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
         dut.sim_tick()  # set_phys_addr → fsm="translated", eff_addr_valid=True
         dut.sim_tick()  # up_once_store_translated → violation_check fires
         dut.sim_tick()  # LQ up_process processes → violation_signal fires
@@ -5226,7 +5227,7 @@ class TestEndToEndIntegration:
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         dut.dcache_load_resp(
@@ -5270,7 +5271,7 @@ class TestEndToEndIntegration:
         dut.execute_store_data(sq_idx, data=0, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x1000, 0, False, 0)
+        dut.translate_result(sq_tag, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.sq_store.state_sq[sq_idx]["fsm"] in (
@@ -5392,7 +5393,7 @@ class TestEndToEndIntegration:
         dut.execute_store_data(sq_idx, data=0, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # fsm='executed'
         dut.commit_stores(tid=0, youngest_seqnum=1)
@@ -5453,7 +5454,7 @@ class TestEndToEndIntegration:
         lq_a = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
         dut.execute_load(lq_a, vaddr=PA_A, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_a, PA_A, 0, False, 0)
+        dut.translate_result(lq_a, PA_A, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         # dcache_load_pa_req fired for A (initial issue)
@@ -5463,7 +5464,7 @@ class TestEndToEndIntegration:
         lq_b = dut.insert_load(seqnum=2, tid=0, pc=0x200, mem_size=4)
         dut.execute_load(lq_b, vaddr=PA_B, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_b, PA_B, 0, False, 0)
+        dut.translate_result(lq_b, PA_B, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         # dcache_load_pa_req fired for B (initial issue)
@@ -5552,9 +5553,9 @@ class TestEndToEndIntegration:
         # processed before the next is queued.
         frag0_tag = lq_idx  # is_sq=0, is_frag1=0
         frag1_tag = (1 << N) | lq_idx  # is_sq=0, is_frag1=1
-        dut.translate_result(frag0_tag, FRAG0_PA, 0, False, 0)
+        dut.translate_result(frag0_tag, FRAG0_PA, FaultInfo(), False, 0)
         dut.sim_tick()  # process frag0 translation
-        dut.translate_result(frag1_tag, FRAG1_PA, 0, False, 0)
+        dut.translate_result(frag1_tag, FRAG1_PA, FaultInfo(), False, 0)
         dut.sim_tick()  # process frag1 translation → merge → set_phys_addr
         dut.sim_tick()  # fsm="translated" → up_once_load_translated → 2 dcache_load_pa_req
 
@@ -5670,9 +5671,9 @@ class TestEndToEndIntegration:
         # translate_result uses a single pending slot).
         frag0_tag = (1 << (N + 1)) | sq_idx  # is_sq=1, is_frag1=0
         frag1_tag = frag0_tag | (1 << N)  # is_sq=1, is_frag1=1
-        dut.translate_result(frag0_tag, FRAG0_PA, 0, False, 0)
+        dut.translate_result(frag0_tag, FRAG0_PA, FaultInfo(), False, 0)
         dut.sim_tick()  # process frag0 translation
-        dut.translate_result(frag1_tag, FRAG1_PA, 0, False, 0)
+        dut.translate_result(frag1_tag, FRAG1_PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # merge → set_phys_addr → fsm="executed"
 
@@ -5773,7 +5774,7 @@ class TestEndToEndIntegration:
         ), f"dtlb_req vaddr mismatch: got {dtlb_reqs[0][1]}"
 
         # DTLB hit → dtlb_resp(tag, paddr, fault=0, miss=False)
-        dut.dtlb_resp(lq_idx, PA, 0, False)
+        dut.dtlb_resp(lq_idx, PA, FaultInfo(), False)
         dut.sim_tick()
         # DTLBProbeCL processes dtlb_resp → fires dcache_va_probe_pa (PA for tag comparison)
         assert len(va_probe_pas) == 1, (
@@ -5861,9 +5862,9 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # split detected, 2 translate_req
         frag0_tag = (1 << (N + 1)) | sq_idx
         frag1_tag = frag0_tag | (1 << N)
-        dut.translate_result(frag0_tag, FRAG0_PA, 0, False, 0)
+        dut.translate_result(frag0_tag, FRAG0_PA, FaultInfo(), False, 0)
         dut.sim_tick()
-        dut.translate_result(frag1_tag, FRAG1_PA, 0, False, 0)
+        dut.translate_result(frag1_tag, FRAG1_PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()  # merge → fsm="executed"
 
@@ -5888,7 +5889,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.execute_load(lq_idx, vaddr=LOAD_PA, tid=0)
         dut.sim_tick()
-        dut.translate_result(lq_idx, LOAD_PA, 0, False, 0)
+        dut.translate_result(lq_idx, LOAD_PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()  # up_once_load_translated → forward_query + dcache_load_pa_req
@@ -5946,7 +5947,7 @@ class TestEndToEndIntegration:
             dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
             dut.sim_tick()  # process addr → DTLB
             sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
             dut.sim_tick()  # set_phys_addr buffered
             dut.sim_tick()  # eff_addr_valid=True, fsm='waiting_data'
 
@@ -5975,7 +5976,7 @@ class TestEndToEndIntegration:
             dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
             dut.sim_tick()
             sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
             dut.sim_tick()
             dut.sim_tick()  # fsm='waiting_data'
 
@@ -6018,7 +6019,7 @@ class TestEndToEndIntegration:
             dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
             dut.sim_tick()
             sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
             dut.sim_tick()
             dut.sim_tick()  # translated → executed (data present)
 
@@ -6066,7 +6067,7 @@ class TestEndToEndIntegration:
             dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
             dut.sim_tick()
             sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
             dut.sim_tick()
             dut.sim_tick()  # fsm='waiting_data'
             assert dut.sq_store.state_sq[sq_idx]["fsm"] == "waiting_data"
@@ -6074,7 +6075,7 @@ class TestEndToEndIntegration:
             # Execute a load to the SAME PA (overlapping store)
             dut.execute_load(lq_idx, vaddr=PA, tid=0)
             dut.sim_tick()
-            dut.translate_result(lq_idx, PA, 0, False, 0)  # load DTLB
+            dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)  # load DTLB
             dut.sim_tick()
             dut.sim_tick()  # load fsm='translated', forward_query runs
 
@@ -6127,7 +6128,7 @@ class TestEndToEndIntegration:
             dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
             dut.sim_tick()
             sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
             dut.sim_tick()
             dut.sim_tick()
             assert dut.sq_store.state_sq[sq_idx]["fsm"] == "waiting_data"
@@ -6135,7 +6136,7 @@ class TestEndToEndIntegration:
             # Load to same PA → stalls on waiting_data
             dut.execute_load(lq_idx, vaddr=PA, tid=0)
             dut.sim_tick()
-            dut.translate_result(lq_idx, PA, 0, False, 0)
+            dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)
             dut.sim_tick()
             dut.sim_tick()
             assert dut.lq_core.state_lq[lq_idx]["stalled"] is True
@@ -6194,7 +6195,7 @@ class TestEndToEndIntegration:
             dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
             dut.sim_tick()
             sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
             dut.sim_tick()
             dut.sim_tick()
             assert dut.sq_store.state_sq[sq_idx]["fsm"] == "waiting_data"
@@ -6203,7 +6204,7 @@ class TestEndToEndIntegration:
             # Load to same PA (overlapping store)
             dut.execute_load(lq_idx, vaddr=PA, tid=0)
             dut.sim_tick()
-            dut.translate_result(lq_idx, PA, 0, False, 0)  # load DTLB
+            dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)  # load DTLB
             dut.sim_tick()
             dut.sim_tick()  # load fsm='translated', forward_query runs
 
@@ -6475,7 +6476,7 @@ class TestGap1SingleGenerationRecord:
         # silently dropped: stale-gated (echo != current counter) and the
         # access re-translates (discard <-> re-translate pairing).
         for tag, paddr in ((frag0_tag, 0xFFE), (frag1_tag, 0x1000)):
-            dut.dtlb_resp(tag, paddr, 0, False, epoch=stamps[tag], hint=0)
+            dut.dtlb_resp(tag, paddr, FaultInfo(), False, epoch=stamps[tag], hint=0)
             dut.sim_tick()
             dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=True, data=0))
             dut.sim_tick()
@@ -6490,7 +6491,7 @@ class TestGap1SingleGenerationRecord:
         assert stamps2[frag0_tag] == dut.state_trans_epoch[0]
         assert stamps2[frag1_tag] == dut.state_trans_epoch[0]
         for tag, paddr in ((frag0_tag, 0xFFE), (frag1_tag, 0x1000)):
-            dut.dtlb_resp(tag, paddr, 0, False, epoch=stamps2[tag], hint=0)
+            dut.dtlb_resp(tag, paddr, FaultInfo(), False, epoch=stamps2[tag], hint=0)
             dut.sim_tick()
             dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=True, data=0))
             dut.sim_tick()
@@ -6516,7 +6517,7 @@ class TestGap1SingleGenerationRecord:
         dut.ic_squash(squashed_num=1, tid=0)  # bump -> counter = rec + 1
         dut.sim_tick()
         # Echo the bumped (newer) era — exactly the pre-fix wedge echo.
-        dut.translate_result(0, 0x1000, 0, False, 0, epoch=rec + 1)
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0, epoch=rec + 1)
         dut.sim_tick()
         dut.sim_tick()
         entry = dut.lq_core.state_lq[0]
@@ -6538,7 +6539,7 @@ class TestGap1SingleGenerationRecord:
         rec = dut.trans_req_era[0]
         assert rec == dut.state_trans_epoch[0]  # created after the bump
         # Prior-incarnation response (echo strictly older than record).
-        dut.translate_result(0, 0x1000, 0, False, 0, epoch=rec - 1)
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0, epoch=rec - 1)
         dut.sim_tick()
         dut.sim_tick()
         entry = dut.lq_core.state_lq[0]

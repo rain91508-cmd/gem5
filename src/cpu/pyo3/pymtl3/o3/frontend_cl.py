@@ -193,8 +193,6 @@ class FrontendV2(Component):
         # one-cycle merge latency as v1 (Frontend spec §3.3 Case 4).
         # ------------------------------------------------------------------
         def _forward_bac_bc_from_backward_bus(bc):
-            from o3.interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
-
             bac_bus = BACBackwardCtrlBus()
             # ADR-0057 §6: the machine-wide training presentation rides
             # verbatim — one shared array of IssueWidth_Branch slots,

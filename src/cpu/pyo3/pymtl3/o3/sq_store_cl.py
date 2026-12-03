@@ -614,11 +614,11 @@ class SQStoreCL(Component):
                 if is_frag1:
                     if not sp.get("frag0_valid", False):
                         return 0
-                    other_fault = sp.get("frag0_fault", 0)
+                    other_fault = sp.get("frag0_fault", _make_fault_info())
                 else:
                     if not sp.get("frag1_valid", False):
                         return 0
-                    other_fault = sp.get("frag1_fault", 0)
+                    other_fault = sp.get("frag1_fault", _make_fault_info())
                 if _fault_code(other_fault) != 0 or _fault_code(fault) != 0:
                     return 0
                 if entry["cache_maintenance"]:
@@ -1178,15 +1178,17 @@ class SQStoreCL(Component):
         # state_sq in its translate_result processing.  The child's
         # up_process_insert applies the full translation outcome to next_sq_A.
         def _set_phys_addr_method():
-            # DECISION 1: fault is a FaultInfo descriptor (legacy ints from
-            # block tests normalized via as_fault_info).  Batch 5: append to
-            # the dict queue — multiple results may arrive per cycle.
-            def method(idx, phys_addr, fault=0, is_frag1=False):
+            # DECISION 1: fault is a FaultInfo descriptor (producers
+            # send FaultInfo only — ADR 0025 / DECISION 1 producer
+            # normalization, 2026-12-03; fault=None is the no-fault
+            # default).  Batch 5: append to the dict queue — multiple
+            # results may arrive per cycle.
+            def method(idx, phys_addr, fault=None, is_frag1=False):
                 s.pending_set_phys_addrs.append(
                     {
                         "idx": idx,
                         "paddr": phys_addr,
-                        "fault": _as_fault_info(fault),
+                        "fault": FaultInfo() if fault is None else fault,
                         "is_frag1": is_frag1,
                     }
                 )
@@ -1851,7 +1853,7 @@ class SQStoreCL(Component):
                             entry["split"]["frag1_paddr"] = paddr
                             entry["split"]["frag1_fault"] = fault
                             if entry["split"].get("frag0_valid", False):
-                                f0 = entry["split"].get("frag0_fault", 0)
+                                f0 = entry["split"].get("frag0_fault", _make_fault_info())
                                 f1 = entry["split"]["frag1_fault"]
                                 if (
                                     _fault_code(f0) != 0
@@ -1941,7 +1943,7 @@ class SQStoreCL(Component):
                             entry["split"]["frag0_fault"] = fault
                             if entry["split"].get("frag1_valid", False):
                                 f0 = entry["split"]["frag0_fault"]
-                                f1 = entry["split"].get("frag1_fault", 0)
+                                f1 = entry["split"].get("frag1_fault", _make_fault_info())
                                 if (
                                     _fault_code(f0) != 0
                                     or _fault_code(f1) != 0

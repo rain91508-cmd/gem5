@@ -39,6 +39,7 @@ from o3.interfaces.types import (
     PhysRegId,
 )
 from o3.params import O3Params as P
+from o3.interfaces.types import FaultInfo
 
 # ---------------------------------------------------------------------------
 # Instruction helpers
@@ -1029,7 +1030,7 @@ class TestE2ELoadMemoryPath:
 
         # Respond to DTLB: hit at paddr=0x1000, no fault, no miss
         tag = dtlb_args[0]
-        dut.dtlb_resp(tag, 0x1000, 0, False)  # tag, paddr, fault, miss
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)  # tag, paddr, fault, miss
 
         # Drive L1 VA-probe response (VIPT path). On a normal DTLB hit (no
         # fault, no miss), DTLBProbeCL sends dcache_va_probe_pa (PA for L1
@@ -1203,7 +1204,7 @@ class TestE2EStoreMemoryPath:
         ), f"DTLB req tag: expected {sq_tag}, got {dtlb_req_calls[0][0]}"
 
         # Drive DTLB response: hit at paddr=0x2000, no fault, no miss.
-        dut.dtlb_resp(sq_tag, 0x2000, 0, False)
+        dut.dtlb_resp(sq_tag, 0x2000, FaultInfo(), False)
 
         # Drive L1 VA-probe response (VIPT path).  DTLBProbeCL waits for
         # the L1 probe response before firing translate_result.
@@ -1435,7 +1436,7 @@ class TestE2EVAProbePath:
         tag = dtlb_req_calls[0][0]
 
         # Respond with DTLB hit (tag, paddr, fault=0, miss=False)
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         # Drive L1 VA-probe response (VIPT path) — DTLBProbeCL waits for
         # the L1 probe response before firing translate_result (same as
         # Task 5).  hit=False forces a D-Cache lookup (no L1 hit shortcut).
@@ -3701,7 +3702,7 @@ class TestE2EPureCommitLoadsPath:
         tag = dtlb_req_calls[0][0]
 
         # Respond to DTLB + VA probe
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires
@@ -3938,7 +3939,7 @@ class TestE2EPureTLBIInv:
         tag = dtlb_req_calls[0][0]
 
         # Respond to DTLB + VA probe to complete translation
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick for translation to complete (eff_addr_valid=True)
@@ -4050,7 +4051,7 @@ class TestE2EPureSnoopInv:
         tag = dtlb_req_calls[0][0]
 
         # Respond to DTLB + VA probe
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until first D-Cache load req fires (load is now in-flight)
@@ -4900,7 +4901,7 @@ class TestE2EPureLoadDataReturnPath:
         tag = dtlb_req_calls[0][0]
 
         # Complete DTLB + VA probe
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires
@@ -5297,7 +5298,7 @@ class TestE2EPureSplitLoadPath:
         for i in range(2):
             tag = tags[i]
             paddr = paddrs[i]
-            dut.dtlb_resp(tag, paddr, 0, False)
+            dut.dtlb_resp(tag, paddr, FaultInfo(), False)
             dut.sim_tick()
             dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
             dut.sim_tick()
@@ -5421,7 +5422,7 @@ class TestE2EPureTLBMissDefer:
 
         # --- Phase 1: DTLB miss ---
         # Respond with miss=True — L1 probe is cancelled, load deferred
-        dut.dtlb_resp(tag, 0, 0, True)  # tag, paddr=0, fault=0, miss=True
+        dut.dtlb_resp(tag, 0, FaultInfo(), True)  # tag, paddr=0, fault=0, miss=True
 
         # Tick a few cycles to let the miss be processed
         for _ in range(5):
@@ -5445,7 +5446,7 @@ class TestE2EPureTLBMissDefer:
 
         # --- Phase 2: DTLB re-translation completes (miss=False) ---
         dut.dtlb_resp(
-            tag, 0x1000, 0, False
+            tag, 0x1000, FaultInfo(), False
         )  # tag, paddr=0x1000, fault=0, miss=False
 
         # Tick until dcache_load_pa_req fires
@@ -5545,7 +5546,7 @@ class TestE2EPureSCPath:
         lr_tag = dtlb_req_calls[0][0]
 
         # Complete DTLB + VA probe for LR
-        dut.dtlb_resp(lr_tag, 0x2000, 0, False)
+        dut.dtlb_resp(lr_tag, 0x2000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=lr_tag, hit=False, data=0))
 
         # Spy on dcache_load_pa_req
@@ -5627,7 +5628,7 @@ class TestE2EPureSCPath:
         ), f"SC DTLB req tag: expected {sc_sq_tag}, got {dtlb_req_calls[0][0]}"
 
         # Complete DTLB + VA probe for SC
-        dut.dtlb_resp(sc_sq_tag, 0x2000, 0, False)
+        dut.dtlb_resp(sc_sq_tag, 0x2000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=sc_sq_tag, hit=False, data=0))
 
         # Tick until the SC's PA is set (eff_addr_valid) BEFORE un-gating it —
@@ -6093,7 +6094,7 @@ class TestE2EPureSquashDuringLsqExecute:
         tag = dtlb_req_calls[0][0]
 
         # Respond to DTLB + VA probe
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires (load now in-flight in LSQ)
@@ -6517,7 +6518,7 @@ class TestE2EPureFaultTranslationPath:
         tag = dtlb_req_calls[0][0]
 
         # Respond to DTLB with translation fault (fault=2)
-        dut.dtlb_resp(tag, 0, 2, False)
+        dut.dtlb_resp(tag, 0, FaultInfo(fault_valid=True, fault_code=2), False)
 
         # Tick until wb_fault fires
         for _ in range(15):
@@ -6827,7 +6828,7 @@ class TestE2EPureSCFailurePath:
         lr_tag = dtlb_req_calls[0][0]
 
         # Complete DTLB + VA probe for LR
-        dut.dtlb_resp(lr_tag, 0x2000, 0, False)
+        dut.dtlb_resp(lr_tag, 0x2000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=lr_tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires (LR now in-flight)
@@ -6885,7 +6886,7 @@ class TestE2EPureSCFailurePath:
         assert dtlb_req_calls, "DTLB req never fired for SC"
 
         # Complete DTLB + VA probe for SC
-        dut.dtlb_resp(sc_sq_tag, 0x2000, 0, False)
+        dut.dtlb_resp(sc_sq_tag, 0x2000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=sc_sq_tag, hit=False, data=0))
 
         # Tick until SC reaches fsm='executed'
@@ -6960,10 +6961,10 @@ class TestE2EPureIqFullBackpressure:
         # (int_iq_cl.py:597-610) queries the scoreboard and finds all
         # registers ready by default (state_reg_scoreboard init = all
         # 1s), which overrides ready_idx=[False, False] and causes the
-        # entries to issue immediately, freeing IQ slots. unsetReg_0_0
+        # entries to issue immediately, freeing IQ slots. unsetReg[0][0]
         # marks the register not-ready at the next sim_tick (Spec §3.1).
-        dut.scoreboard.unsetReg_0_0(PhysRegId(REG_CLASS_INT, 10, 10))
-        dut.scoreboard.unsetReg_0_1(PhysRegId(REG_CLASS_INT, 11, 11))
+        dut.scoreboard.unsetReg[0][0](PhysRegId(REG_CLASS_INT, 10, 10))
+        dut.scoreboard.unsetReg[0][1](PhysRegId(REG_CLASS_INT, 11, 11))
         dut.sim_tick()  # commit unsetReg -> state_reg_scoreboard[10/11] = 0
 
         # Dispatch 24 ADDs with not-ready sources, 8 per batch.
@@ -7367,7 +7368,7 @@ class TestE2EPureStrictlyOrderedLoadReplay:
         tag1 = dtlb_req_calls[0][0]
 
         # Respond to DTLB + VA probe for load 1
-        dut.dtlb_resp(tag1, 0x1000, 0, False)
+        dut.dtlb_resp(tag1, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag1, hit=False, data=0))
 
         # Tick until D-Cache req fires for load 1
@@ -7445,7 +7446,7 @@ class TestE2EPureStrictlyOrderedLoadReplay:
 
         # --- Step 4: Respond to DTLB for load 2 → fsm='translated' ---
         dcache_count_before = len(dcache_load_calls)
-        dut.dtlb_resp(tag2, 0x2000, 0, False)
+        dut.dtlb_resp(tag2, 0x2000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag2, hit=False, data=0))
 
         # Tick a few cycles — load 2 should poll (NOT issue D-Cache req)
@@ -7633,7 +7634,7 @@ class TestE2EPureBackwardBusIewBlock:
         # Mark source reg (10) as not-ready in Scoreboard to prevent IQ
         # from issuing (lost-wakeup fix queries scoreboard; default is
         # all-ready which overrides readySrcIdx=[False]).
-        dut.scoreboard.unsetReg_0_0(PhysRegId(REG_CLASS_INT, 10, 10))
+        dut.scoreboard.unsetReg[0][0](PhysRegId(REG_CLASS_INT, 10, 10))
         dut.sim_tick()  # commit unsetReg
 
         # Dispatch FIFO capacity = 2 * cfg_rename_width = 16.

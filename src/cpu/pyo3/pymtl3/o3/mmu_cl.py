@@ -57,7 +57,7 @@ every coalesced waiter.  See _docs_delta/MMU_Block_Spec_delta.md.
 import os
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional, Tuple
 
 from pymtl3 import *
 
@@ -77,10 +77,12 @@ from .interfaces.mmu_ifc import (
     FENCE_HFENCE_GVMA,
     FENCE_HFENCE_VVMA,
     FENCE_SFENCE_VMA,
+    MMUADResp,
     MMUADWrite,
     MMUFence,
     MMUFenceScope,
     MMUPL2Req,
+    MMUPL2Resp,
     TranslateReq,
     TranslateResult,
 )
@@ -444,6 +446,29 @@ class _QueuedMiss:
 
 
 @dataclass
+class _L2FillRow:
+    """One staged L2 fill row (§3.3/§3.10): the up_walk producers stage
+    rows into ``_next_l2_fill`` and the up_commit fill loop applies them
+    to the parallel L2 row arrays.  ``a``/``d``/``kind`` carry defaults
+    matching the consumer's historical defensive reads."""
+
+    set: int
+    way: int
+    base: int
+    size: int
+    ppn: int
+    perm: int
+    user: int
+    pbmt: int
+    asid: int
+    vmid: int
+    a: bool = False
+    d: bool = False
+    kind: int = 0
+    global_: bool = False
+
+
+@dataclass
 class _MMUTCEntry:
     """Walk-cache entry (§2.4): intermediate POINTERS only, never
     translations (D2).  Key (§3.4 step 2, D13-derived):
@@ -630,18 +655,26 @@ class MMUCL(Component):
             if e_lo <= new_hi and new_lo <= e_hi:
                 overlaps.append((i, e))
 
-        def entry_proto(vaddr_, size_, asid_):
+        def entry_proto(vaddr, size, asid):
             # The caller completes perm/user/pbmt from the walk result;
-            # the plan exposes a valid-shaped entry for tests.
+            # the plan exposes a valid-shaped entry for tests.  The
+            # parameters shadow this method's own vaddr/size/asid.
             return _make_entry(
                 valid=True,
-                vtag=s._l1_vtag(vaddr_, size_),
-                ppn=(vaddr_ & ((1 << 64) - 1)) >> s._cfg_page_offset_width,
-                size=size_,
-                asid=asid_,
+                vtag=s._l1_vtag(vaddr, size),
+                ppn=(vaddr & ((1 << 64) - 1)) >> s._cfg_page_offset_width,
+                size=size,
+                asid=asid,
             )
 
         return dict(overlaps=overlaps, entry_proto=entry_proto)
+
+    def _resp_code(s, req, is_i, mem_fault, two_stage):
+        if mem_fault:
+            return _access_fault_code(req)
+        if two_stage:
+            return _guest_fault_code(req)
+        return ITLB_FAULT_INSTR_PAGE_FAULT if is_i else _page_fault_code(req)
 
     def _finish_walk_fault_into(s,
         widx, nxt, mem_fault=False, addr2=0, inst=0
@@ -667,29 +700,22 @@ class MMUCL(Component):
         (Svadu A/D write-back), 0 otherwise (VS-stage fail, final-access
         G fail, single-stage)."""
 
-        def _resp_code(req, is_i):
-            if mem_fault:
-                return _access_fault_code(req)
-            if nxt.two_stage:
-                return _guest_fault_code(req)
-            return ITLB_FAULT_INSTR_PAGE_FAULT if is_i else _page_fault_code(req)
-
         if nxt.req is not None:
             s._next_d_resp_walk.append(
-                _d_fault(nxt.req, _resp_code(nxt.req, False), addr2, inst)
+                _d_fault(nxt.req, s._resp_code(nxt.req, False, mem_fault, nxt.two_stage), addr2, inst)
             )
         else:
             s._next_i_resp_walk.append(
-                _i_fault(nxt.ireq, _resp_code(None, True), addr2, inst)
+                _i_fault(nxt.ireq, s._resp_code(None, True, mem_fault, nxt.two_stage), addr2, inst)
             )
         for att in nxt.waiters:
             if att.is_i:
                 s._next_i_resp_walk.append(
-                    _i_fault(att.ireq, _resp_code(None, True), addr2, inst)
+                    _i_fault(att.ireq, s._resp_code(None, True, mem_fault, nxt.two_stage), addr2, inst)
                 )
             else:
                 s._next_d_resp_walk.append(
-                    _d_fault(att.dreq, _resp_code(att.dreq, False), addr2, inst)
+                    _d_fault(att.dreq, s._resp_code(att.dreq, False, mem_fault, nxt.two_stage), addr2, inst)
                 )
         nxt.active = False
         nxt.wait_resp = False
@@ -787,6 +813,33 @@ class MMUCL(Component):
                 return 0
             return idx + 1
 
+        # cl_check: const_func
+        def _make_missq() -> List[Optional[_QueuedMiss]]:
+            return [None] * s._cfg_missq_size
+
+        # cl_check: const_func
+        def _make_pl2_resps() -> List[MMUPL2Resp]:
+            return []
+
+        # cl_check: const_func
+        def _make_ad_resps() -> List[MMUADResp]:
+            return []
+
+        # cl_check: const_func
+        def _make_next_walkers() -> Optional[List[_WalkState]]:
+            return None
+
+        # cl_check: const_func
+        def _make_l2_fill_row(
+            set, way, base, size, ppn, perm, user, pbmt, asid, vmid,
+            a=False, d=False, kind=0, global_=False,
+        ) -> _L2FillRow:
+            return _L2FillRow(
+                set=set, way=way, base=base, size=size, ppn=ppn, perm=perm,
+                user=user, pbmt=pbmt, asid=asid, vmid=vmid,
+                a=a, d=d, kind=kind, global_=global_,
+            )
+
         # ------------------------------------------------------------------
         # External interfaces (§1.1-§1.7)
         # ------------------------------------------------------------------
@@ -837,11 +890,11 @@ class MMUCL(Component):
         # round-robin side pointer.
         s._cfg_num_walkers = 4
         s._state_walkers = [_WalkState() for _ in range(s._cfg_num_walkers)]
-        s._state_missq_d = [None] * s._cfg_missq_size
+        s._state_missq_d = _make_missq()
         s._state_missq_d_head = 0
         s._state_missq_d_tail = 0
         s._state_missq_d_count = 0
-        s._state_missq_i = [None] * s._cfg_missq_size
+        s._state_missq_i = _make_missq()
         s._state_missq_i_head = 0
         s._state_missq_i_tail = 0
         s._state_missq_i_count = 0
@@ -883,8 +936,8 @@ class MMUCL(Component):
         # Fence request (Layer 1 -> Layer 5; consumed by up_commit, the same
         # cross-phase handoff the retired itlb_invalidate pulse used).
         s._pending_fence = None
-        s._pending_pl2_resps = []
-        s._pending_ad_resps = []
+        s._pending_pl2_resps = _make_pl2_resps()
+        s._pending_ad_resps = _make_ad_resps()
 
         # ------------------------------------------------------------------
         # Next-state ops.  Response/fill/touch slots are LISTS from Inc 3:
@@ -898,8 +951,7 @@ class MMUCL(Component):
         s._next_i_resp_walk = []
         s._next_missq_pushes = []  # list of _QueuedMiss (D first, then I)
         s._next_missq_pops = []  # list of is_i bools
-        s._next_walkers = None  # None = keep; else the full next list
-        s._next_walker_attachments = []  # (walker_idx, _QueuedMiss)
+        s._next_walkers = _make_next_walkers()  # None = keep; else next list
         s._next_dtlb_fill = []  # list of (victim, entry)
         s._next_itlb_fill = []
         # Request-path L2-refill fills (§3.3 step 3) — separate slots: the
@@ -915,7 +967,7 @@ class MMUCL(Component):
         s._next_d_resp_pop = False
         s._next_i_resp_pop = False
         # Inc 2 next-state ops: L2 fill (row dict) + MMUTC fill/touch.
-        s._next_l2_fill = []  # list of row dicts
+        s._next_l2_fill = []  # list of _L2FillRow
         s._next_l2_evict = []  # list of (set, way) overlap kills
         s._next_l2_touches = []  # list of (set, way)
         s._next_mmutc_fills = []  # list of (idx, entry)
@@ -969,7 +1021,7 @@ class MMUCL(Component):
             Type=MMUFence,
         )
 
-        def _pl2_resp_method(resp):
+        def _pl2_resp_method(resp: MMUPL2Resp):
             # FIFO: multiple walkers' responses may land in one cycle; the
             # buffer must hold them all until up_pl2_collect drains it.
             assert len(s._pending_pl2_resps) < s._cfg_num_walkers, (
@@ -979,17 +1031,17 @@ class MMUCL(Component):
             s._pending_pl2_resps.append(resp)
 
         s.mmu_pl2_resp = CalleeIfcCL(  # cl_check: allow=R20
-            method=_pl2_resp_method, rdy=lambda: True
+            method=_pl2_resp_method, rdy=lambda: True, Type=MMUPL2Resp
         )
 
-        def _ad_resp_method(resp):
+        def _ad_resp_method(resp: MMUADResp):
             assert len(s._pending_ad_resps) < s._cfg_num_walkers, (
                 "MMUCL: mmu_pl2_ad_resp FIFO overflow"
             )
             s._pending_ad_resps.append(resp)
 
         s.mmu_pl2_ad_resp = CalleeIfcCL(  # cl_check: allow=R20
-            method=_ad_resp_method, rdy=lambda: True
+            method=_ad_resp_method, rdy=lambda: True, Type=MMUADResp
         )
         # ==================================================================
         # Helpers (combinational, no state mutation)
@@ -1184,7 +1236,9 @@ class MMUCL(Component):
                             % (e.vtag, f.vtag)
                         )
 
-        def _l2_plan_fill(vaddr, size, asid, vmid=0, combined=False, gstage=False):
+        def _l2_plan_fill(
+            vaddr, size, asid, vmid=0, combined=False, gstage=False
+        ) -> Tuple[int, int, List[Tuple[int, int]]]:
             """Plan an L2 fill (PURE read; the commit applies it).
 
             Returns (set, way, evict_list): overlap victims per D15 (same
@@ -1519,9 +1573,9 @@ class MMUCL(Component):
                 two_stage,
             )
 
-        # (Walker staging moved into up_walk: the request path only APPENDS
-        # to _next_walker_attachments — @update_once blocks never write
-        # _state_*, the @update_ff commit applies staged ops.)
+        # (Walker staging moved into up_walk — @update_once blocks never
+        # write _state_*, the @update_ff commit applies staged ops.
+        # Coalescing attachments live on _WalkState.waiters (§3.6).)
 
         def _claim_walk(widx):
             """Q29(a) claim view of a walker slot: the STAGED slot when one
@@ -1544,7 +1598,6 @@ class MMUCL(Component):
             s._next_d_resp_req = None
             s._next_i_resp_req = None
             s._next_missq_pushes = []
-            s._next_walker_attachments = []
             s._next_dtlb_touch_req = -1
             s._next_itlb_touch_req = -1
             s._next_dtlb_fill_req = None
@@ -2376,19 +2429,19 @@ class MMUCL(Component):
             si, way, evict = _l2_plan_fill(
                 vaddr, l2_size, asid, vmid=vmid, combined=combined
             )
-            s._next_l2_fill.append(dict(
+            s._next_l2_fill.append(_make_l2_fill_row(
                 set=si,
                 way=way,
                 base=l2_base,
                 size=l2_size,
                 ppn=l2_ppn,
                 perm=nxt.leaf_perm,
-                a=ent_a,
-                d=ent_d,
                 user=nxt.leaf_user,
                 pbmt=nxt.leaf_pbmt,
                 asid=asid,
                 vmid=vmid,
+                a=ent_a,
+                d=ent_d,
                 kind=1 if combined else 0,
                 global_=nxt.leaf_global,
             ))
@@ -2845,19 +2898,19 @@ class MMUCL(Component):
                         gsi, gway, gevict = _l2_plan_fill(
                             nxt.g_gpa, size, 0, vmid=vmid, gstage=True
                         )
-                        s._next_l2_fill.append(dict(
+                        s._next_l2_fill.append(_make_l2_fill_row(
                             set=gsi,
                             way=gway,
                             base=s._l1_vtag(nxt.g_gpa, size),
                             size=size,
                             ppn=paddr >> s._cfg_page_offset_width,
                             perm=perm,
-                            a=nxt.g_leaf_a,
-                            d=nxt.g_leaf_d,
                             user=user,
                             pbmt=pbmt,
                             asid=0,
                             vmid=vmid,
+                            a=nxt.g_leaf_a,
+                            d=nxt.g_leaf_d,
                             kind=2,
                             global_=global_,
                         ))
@@ -3142,10 +3195,11 @@ class MMUCL(Component):
                 s._state_l2_kind = [[0] * s._cfg_l2_ways for _ in range(s._cfg_l2_sets)]
                 s._state_l2_repl = [_zero] * s._cfg_l2_sets
                 s._state_walkers = [_WalkState() for _ in range(s._cfg_num_walkers)]
-                s._state_missq_d = [None] * s._cfg_missq_size
+                s._state_missq_d = _make_missq()
                 s._state_d_resp_head = 0
                 s._state_d_resp_tail = 0
                 s._state_d_resp_count = 0
+                s._state_d_resp = [None] * s._cfg_resp_queue_size
                 s._state_i_resp = [None] * s._cfg_resp_queue_size
                 s._state_i_resp_head = 0
                 s._state_i_resp_tail = 0
@@ -3159,14 +3213,14 @@ class MMUCL(Component):
                 s._state_fence_active = False
                 s._state_fence_form = FENCE_SFENCE_VMA
                 s._state_fence_scope = MMUFenceScope()
-                s._pending_pl2_resps = []
-                s._pending_ad_resps = []
+                s._pending_pl2_resps = _make_pl2_resps()
+                s._pending_ad_resps = _make_ad_resps()
                 s._state_walkers = [_WalkState() for _ in range(s._cfg_num_walkers)]
-                s._state_missq_d = [None] * s._cfg_missq_size
+                s._state_missq_d = _make_missq()
                 s._state_missq_d_head = 0
                 s._state_missq_d_tail = 0
                 s._state_missq_d_count = 0
-                s._state_missq_i = [None] * s._cfg_missq_size
+                s._state_missq_i = _make_missq()
                 s._state_missq_i_head = 0
                 s._state_missq_i_tail = 0
                 s._state_missq_i_count = 0
@@ -3178,8 +3232,7 @@ class MMUCL(Component):
                 s._next_i_resp_walk = []
                 s._next_missq_pushes = []
                 s._next_missq_pops = []
-                s._next_walkers = None
-                s._next_walker_attachments = []
+                s._next_walkers = _make_next_walkers()
                 s._next_dtlb_fill = []
                 s._next_itlb_fill = []
                 s._next_dtlb_fill_req = None
@@ -3298,20 +3351,20 @@ class MMUCL(Component):
                 for esi, eway in s._next_l2_evict:
                     s._state_l2_valid[esi][eway] = 0
                 for f in s._next_l2_fill:
-                    si, way = f["set"], f["way"]
+                    si, way = f.set, f.way
                     s._state_l2_valid[si][way] = 1
-                    s._state_l2_base[si][way] = f["base"]
-                    s._state_l2_size[si][way] = f["size"]
-                    s._state_l2_ppn[si][way] = f["ppn"]
-                    s._state_l2_perm[si][way] = f["perm"]
-                    s._state_l2_a[si][way] = f.get("a", False)
-                    s._state_l2_d[si][way] = f.get("d", False)
-                    s._state_l2_user[si][way] = f["user"]
-                    s._state_l2_pbmt[si][way] = f["pbmt"]
-                    s._state_l2_asid[si][way] = f["asid"]
-                    s._state_l2_vmid[si][way] = f["vmid"]
-                    s._state_l2_global[si][way] = f["global_"]
-                    s._state_l2_kind[si][way] = f.get("kind", 0)
+                    s._state_l2_base[si][way] = f.base
+                    s._state_l2_size[si][way] = f.size
+                    s._state_l2_ppn[si][way] = f.ppn
+                    s._state_l2_perm[si][way] = f.perm
+                    s._state_l2_a[si][way] = f.a
+                    s._state_l2_d[si][way] = f.d
+                    s._state_l2_user[si][way] = f.user
+                    s._state_l2_pbmt[si][way] = f.pbmt
+                    s._state_l2_asid[si][way] = f.asid
+                    s._state_l2_vmid[si][way] = f.vmid
+                    s._state_l2_global[si][way] = f.global_
+                    s._state_l2_kind[si][way] = f.kind
                 for tsi, tway in s._next_l2_touches:
                     bits = s._state_l2_repl[tsi]
                     node = 0

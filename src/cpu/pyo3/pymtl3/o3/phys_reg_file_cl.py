@@ -297,14 +297,15 @@ class PhysRegFileCL(Component):
                 if byte_enable is None:
                     # Default ALL_ONES (Spec §2.2)
                     byte_enable = (1 << (P.MaxDataWidth // 8)) - 1
-                # ADR 0025: accept int (flat_index) or PhysRegId
-                if isinstance(phys_reg, int):
-                    flat = phys_reg
-                    phys_reg = PhysRegId(
-                        reg_class=_reg_class,
-                        index=flat - _base,
-                        flat_index=flat,
-                    )
+                # ADR 0025: phys_reg is a flat_index (int) — producer
+                # normalization (2026-12-03) removed the legacy PhysRegId
+                # arm; class/index derive from the port itself.
+                flat = phys_reg
+                phys_reg = PhysRegId(
+                    reg_class=_reg_class,
+                    index=flat - _base,
+                    flat_index=flat,
+                )
                 buf = getattr(s, f"pending_{cls_name}")[port_idx]
                 # Buffer into pending_* (Layer 1 writes pending only — R19)
                 buf.valid = True
@@ -319,76 +320,66 @@ class PhysRegFileCL(Component):
             # port oversubscription (Spec §2.2, §5.4).
             return True
 
+        # Write ports are named interface arrays, one per register
+        # class: s.writeReg_<cls>[w] is the port the pre-array form
+        # installed as writeReg_<cls>_<w>. Each class's array exists
+        # only when the class is configured (the cfg_has_<cls> guard).
         if s.cfg_has_int:
-            for w in range(cfg_write_ports_int):
-                setattr(
-                    s,
-                    f"writeReg_int_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("int", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_int = [
+                CalleeIfcCL(
+                    method=_make_write_method("int", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg_write_ports_int)
+            ]
         if s.cfg_has_float:
-            for w in range(cfg_write_ports_float):
-                setattr(
-                    s,
-                    f"writeReg_float_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("float", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_float = [
+                CalleeIfcCL(
+                    method=_make_write_method("float", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg_write_ports_float)
+            ]
         if s.cfg_has_vec:
-            for w in range(cfg_write_ports_vec):
-                setattr(
-                    s,
-                    f"writeReg_vec_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("vec", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_vec = [
+                CalleeIfcCL(
+                    method=_make_write_method("vec", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg_write_ports_vec)
+            ]
         if s.cfg_has_vecelem:
-            for w in range(cfg_write_ports_vecelem):
-                setattr(
-                    s,
-                    f"writeReg_vecelem_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("vecelem", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_vecelem = [
+                CalleeIfcCL(
+                    method=_make_write_method("vecelem", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg_write_ports_vecelem)
+            ]
         if s.cfg_has_vecpred:
-            for w in range(cfg_write_ports_vecpred):
-                setattr(
-                    s,
-                    f"writeReg_vecpred_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("vecpred", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_vecpred = [
+                CalleeIfcCL(
+                    method=_make_write_method("vecpred", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg_write_ports_vecpred)
+            ]
         if s.cfg_has_mat:
-            for w in range(cfg_write_ports_mat):
-                setattr(
-                    s,
-                    f"writeReg_mat_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("mat", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_mat = [
+                CalleeIfcCL(
+                    method=_make_write_method("mat", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg_write_ports_mat)
+            ]
         if s.cfg_has_cc:
-            for w in range(cfg_write_ports_cc):
-                setattr(
-                    s,
-                    f"writeReg_cc_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("cc", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_cc = [
+                CalleeIfcCL(
+                    method=_make_write_method("cc", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg_write_ports_cc)
+            ]
 
         # -------------------------------------------------------------------
         # Layer 5: @update_ff up_commit (Spec §4.3, §4.4)

@@ -38,6 +38,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lsq_parent
+from o3.interfaces.types import FaultInfo
 
 
 class TestLSQParentSquashForceAckL1:
@@ -177,7 +178,7 @@ class TestLSQParentSquashForceAckL2:
         dut.sim_tick()  # T_issue: DTLB req fires (no L1 push, depth=0)
         # T_tlb: VA probe returns L1 miss.
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         dut.sim_tick()  # T_tlb+1: L2 push + shift; entry in flight
         fired_acks.clear()
@@ -219,7 +220,7 @@ class TestLSQParentSquashForceAckL2:
         )
         dut.sim_tick()
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         dut.sim_tick()  # L2 entry in flight
         fired_acks.clear()

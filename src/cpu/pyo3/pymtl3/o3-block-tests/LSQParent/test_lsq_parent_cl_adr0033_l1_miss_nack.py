@@ -21,6 +21,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lsq_parent
+from o3.interfaces.types import FaultInfo
 
 
 class TestLSQParentL1MissFiresNack:
@@ -45,7 +46,7 @@ class TestLSQParentL1MissFiresNack:
         dut.sim_tick()  # T_issue: L1 shift + DTLB req
         # T_tlb: DTLB returns PA, L1 miss
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         fired_nacks.clear()
         dut.sim_tick()  # T_tlb+1: up_process handles translate_result
@@ -73,7 +74,7 @@ class TestLSQParentL1MissFiresNack:
         dut.sim_tick()
         # L1 hit — no NACK should fire
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=True, l1_data=0xDEAD
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=True, l1_data=0xDEAD
         )
         fired_nacks.clear()
         dut.sim_tick()
@@ -106,7 +107,7 @@ class TestLSQParentL1MissFiresNack:
         dut.sim_tick()
         # Fault path — no NACK
         dut.translate_result(
-            tag=lq_idx, paddr=0x0, fault=42, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0x0, fault=FaultInfo(fault_valid=True, fault_code=42), l1_hit=False, l1_data=0
         )
         fired_nacks.clear()
         dut.sim_tick()

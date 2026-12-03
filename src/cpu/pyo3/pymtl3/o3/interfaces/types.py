@@ -208,11 +208,13 @@ class VMContext:
     tcsr_gen: int = 0
 
 
-def fault_code_of(f) -> int:
-    """Return the mcause fault code from an int (legacy) or FaultInfo."""
-    if isinstance(f, FaultInfo):
-        return f.fault_code
-    return int(f) if f else 0
+def fault_code_of(f: "FaultInfo") -> int:
+    """Return the mcause fault code from a FaultInfo descriptor.
+
+    Producers send FaultInfo only (ADR 0025 / DECISION 1 producer
+    normalization, 2026-12-03); the legacy bare-int arm is removed.
+    """
+    return f.fault_code
 
 
 # ---------------------------------------------------------------------------
@@ -260,9 +262,12 @@ class BranchType(IntEnum):
     IndirectUncond = 7
 
 
-def as_fault_info(f) -> "FaultInfo":
-    """Normalize an int (legacy bare fault code) or FaultInfo to a FaultInfo."""
-    if isinstance(f, FaultInfo):
-        return f
-    code = int(f) if f else 0
-    return FaultInfo(fault_valid=(code != 0), fault_code=code)
+def as_fault_info(f: "FaultInfo") -> "FaultInfo":
+    """Return a FaultInfo descriptor unchanged.
+
+    This was the chain's normalization point for legacy bare int codes;
+    producers now send FaultInfo only (ADR 0025 / DECISION 1 producer
+    normalization, 2026-12-03), so the helper is the identity, kept so
+    existing call sites keep their shape.
+    """
+    return f

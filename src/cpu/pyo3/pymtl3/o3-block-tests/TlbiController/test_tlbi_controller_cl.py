@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_tlbi_controller
+from o3.interfaces.types import FaultInfo
 from o3.interfaces.lsq_dcache_ifc import (
     LoadDCacheResp,
     VAProbeResp,
@@ -292,7 +293,7 @@ class TestIntegrationWithLSQ:
 
         # Simulate re-translation completing (DTLB hit).
         lsq.translate_result(
-            tag=0, paddr=0x1500, fault=0, l1_hit=False, l1_data=0
+            tag=0, paddr=0x1500, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         harness.sim_tick()
         harness.sim_tick()  # set_phys_addr -> translated

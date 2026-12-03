@@ -133,7 +133,7 @@ class TestGetProducer:
         """After setProducer + tick, getProducer returns (ready=False, pid)."""
         dut = make_scoreboard()
         # Mark reg 10 as not-ready via unsetReg (Rename path)
-        dut.unsetReg_0_0(_mk_phys(10))
+        dut.unsetReg[0][0](_mk_phys(10))
         dut.sim_tick()
         # Now set producer_id=7 (Dispatch path)
         dut.set_producer(10, 7)
@@ -151,7 +151,7 @@ class TestGetProducer:
         """
         dut = make_scoreboard()
         # Mark reg 10 as not-ready first so producer_id is meaningful
-        dut.unsetReg_0_0(_mk_phys(10))
+        dut.unsetReg[0][0](_mk_phys(10))
         dut.sim_tick()
         # Cycle N: setProducer(10, 7) — pending, not yet committed
         dut.set_producer(10, 7)
@@ -165,7 +165,7 @@ class TestGetProducer:
         """Same-cycle setProducer bypass overrides stale state_producer_id."""
         dut = make_scoreboard()
         # Mark reg 10 as not-ready
-        dut.unsetReg_0_0(_mk_phys(10))
+        dut.unsetReg[0][0](_mk_phys(10))
         dut.sim_tick()
         # Commit producer_id=5
         dut.set_producer(10, 5)
@@ -197,7 +197,7 @@ class TestGetProducer:
         """
         dut = make_scoreboard()
         # Mark reg 10 as not-ready
-        dut.unsetReg_0_0(_mk_phys(10))
+        dut.unsetReg[0][0](_mk_phys(10))
         dut.sim_tick()
         # Set producer_id=0 (a valid producer — IntIQ slot 0)
         dut.set_producer(10, 0)
@@ -219,14 +219,14 @@ class TestSetRegClearsProducerId:
     """
 
     def test_set_reg_clears_producer_id(self):
-        """setReg_<w>_<d> at cycle N → producer_id cleared at N+1."""
+        """setReg[w][d] at cycle N → producer_id cleared at N+1."""
         dut = make_scoreboard()
         # Set producer_id=5 on reg 10
         dut.set_producer(10, 5)
         dut.sim_tick()
         assert dut.state_producer_id[10] == 5
-        # Fire setReg_0_0 on reg 10 (marks ready=True, should clear producer_id)
-        dut.setReg_0_0(_mk_phys(10))
+        # Fire setReg[0][0] on reg 10 (marks ready=True, should clear producer_id)
+        dut.setReg[0][0](_mk_phys(10))
         dut.sim_tick()
         # producer_id should be cleared
         assert dut.state_producer_id[10] == 0
@@ -239,9 +239,10 @@ class TestSetRegClearsProducerId:
         dut.set_producer(20, 15)
         dut.sim_tick()
         assert dut.state_producer_id[20] == 15
-        # wb_set_req accepts int (flat_index) or PhysRegId — use PhysRegId
-        # to exercise the same path WriteBack uses (ADR 0025).
-        dut.wb_set_req(_mk_phys(20))
+        # wb_set_req takes the flat_index (int) — the same form
+        # WriteBack passes (ADR 0025; producer normalization 2026-12-03
+        # removed the legacy PhysRegId arm).
+        dut.wb_set_req(20)
         dut.sim_tick()
         assert dut.state_producer_id[20] == 0
         assert dut.state_reg_scoreboard[20] == 1
@@ -258,13 +259,13 @@ class TestSetRegSquashClearsProducerId:
     """
 
     def test_set_reg_squash_clears_producer_id(self):
-        """setRegSquash_<s>_<d> clears producer_id on the restored reg."""
+        """setRegSquash[s][d] clears producer_id on the restored reg."""
         dut = make_scoreboard()
         dut.set_producer(30, 12)
         dut.sim_tick()
         assert dut.state_producer_id[30] == 12
-        # Fire setRegSquash_0_0 on reg 30
-        dut.setRegSquash_0_0(_mk_phys(30))
+        # Fire setRegSquash[0][0] on reg 30
+        dut.setRegSquash[0][0](_mk_phys(30))
         dut.sim_tick()
         assert dut.state_producer_id[30] == 0
         assert dut.state_reg_scoreboard[30] == 1
@@ -287,8 +288,8 @@ class TestUnsetRegPreservesProducerId:
         dut.set_producer(10, 8)
         dut.sim_tick()
         assert dut.state_producer_id[10] == 8
-        # Fire unsetReg_0_0 on reg 10
-        dut.unsetReg_0_0(_mk_phys(10))
+        # Fire unsetReg[0][0] on reg 10
+        dut.unsetReg[0][0](_mk_phys(10))
         dut.sim_tick()
         # ready bit should be 0 (unset)
         assert dut.state_reg_scoreboard[10] == 0

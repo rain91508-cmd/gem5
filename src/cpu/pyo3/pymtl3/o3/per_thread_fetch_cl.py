@@ -289,7 +289,6 @@ class FetchTargetStamp:
     term_kind: int = 0
     term_slot: int = -1
 
-    @property
     def ft_len(self) -> int:
         """Bytes the FT claims (BAC end-of-FT laws make this 2..FT_SIZE)."""
         return self.end_pc - self.start_pc

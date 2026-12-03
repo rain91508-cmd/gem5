@@ -19,6 +19,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lsq_parent
+from o3.interfaces.types import FaultInfo
 
 
 class TestLSQParentL1HitCancelsL2:
@@ -39,7 +40,7 @@ class TestLSQParentL1HitCancelsL2:
         dut.sim_tick()  # T_issue
         # L1 hit — no L2 push needed
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=True, l1_data=0xDEAD
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=True, l1_data=0xDEAD
         )
         dut.sim_tick()  # T_tlb + 1
 
@@ -68,7 +69,7 @@ class TestLSQParentL1HitCancelsL2:
         # applied in the child's @update_ff, so the entry reaches the
         # register one cycle after the request.
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         dut.sim_tick()  # T_tlb: push_l2_spec buffered
         dut.sim_tick()  # T_tlb+1: @update_ff applies push; shift to slot[0]

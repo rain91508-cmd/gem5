@@ -1077,8 +1077,6 @@ class FetchCL(Component):
                         return 1
                 return 1
 
-            s._read_misa_c = _read_misa_c
-
             # Plan-set 2026-08-28 round 4: read the FTQ peek port once per
             # tick-req build.  Guarded for unwired (block-test) contexts.
             _peek_wired = (

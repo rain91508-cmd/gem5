@@ -1199,9 +1199,10 @@ class LSQParentCL(Component):
         # //= s.translate_result), but the CALLEE ports on dtlb_probe (dtlb_resp,
         # dcache_va_probe_resp) need parent-level CalleeIfcCLs that forward to them.
         def _translate_result_method():
-            # DECISION 1: fault is a FaultInfo descriptor (legacy ints from
-            # block tests normalized via as_fault_info).  Batch 5: append to
-            # the dict queue.
+            # DECISION 1: fault is a FaultInfo descriptor (producers
+            # send FaultInfo only — ADR 0025 / DECISION 1 producer
+            # normalization, 2026-12-03).  Batch 5: append to the dict
+            # queue.
             # Gap 1/Gap 2: the trailing stamps (epoch / hint / stale_epoch /
             # capture_stale) ride every real response (DTLBProbe composes
             # them from the echoed request stamps); legacy 5-arg block-test
@@ -1800,8 +1801,8 @@ class LSQParentCL(Component):
                         split_dict = {
                             "frag0_valid": False,
                             "frag1_valid": False,
-                            "frag0_fault": 0,
-                            "frag1_fault": 0,
+                            "frag0_fault": _make_fault_info(),
+                            "frag1_fault": _make_fault_info(),
                             "frag0_paddr": 0,
                             "frag1_paddr": 0,
                             "frag0_size": frag0_size,
@@ -2048,8 +2049,8 @@ class LSQParentCL(Component):
                             split_dict = {
                                 "frag0_valid": False,
                                 "frag1_valid": False,
-                                "frag0_fault": 0,
-                                "frag1_fault": 0,
+                                "frag0_fault": _make_fault_info(),
+                                "frag1_fault": _make_fault_info(),
                                 "frag0_paddr": 0,
                                 "frag1_paddr": 0,
                                 "frag0_size": frag0_size,
@@ -2280,9 +2281,10 @@ class LSQParentCL(Component):
                         # DECISION 1: the producer (LQCore
                         # _set_phys_addr) always returns a FaultInfo
                         # -- its single return carries FaultInfo() or
-                        # a constructed descriptor in every arm, with
-                        # legacy ints normalized by as_fault_info at
-                        # its entry. No consumer-side coercion remains.
+                        # a constructed descriptor in every arm, and
+                        # producers send FaultInfo only (ADR 0025 /
+                        # DECISION 1 producer normalization, 2026-12-03).
+                        # No consumer-side coercion remains.
                         _fi = fault_val
                         s.lsq_execute_resp(
                             LSQExecuteRespBundle.create_load(

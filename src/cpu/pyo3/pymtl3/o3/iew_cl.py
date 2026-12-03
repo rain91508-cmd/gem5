@@ -502,7 +502,7 @@ class IEWCL(Component):
         # --- WriteBack → PhysRegFile: rf_write (per-class per-port) ---
         # ADR 0010: PhysRegFile is a peer of WriteBack inside IEW. Wire each
         # WriteBack.rf_write[cls][w] CallerIfcCL to the matching PhysRegFile
-        # writeReg_<cls>_<w> CalleeIfcCL. Class name ordering matches
+        # writeReg_<cls>[w] CalleeIfcCL. Class name ordering matches
         # WriteBackCL._WRITE_PORTS_PER_CLASS and PhysRegFile construct.
         _wb_cls_names = [
             "int",
@@ -517,13 +517,12 @@ class IEWCL(Component):
             _has_attr = f"cfg_has_{_cls_name}"
             if getattr(s.phys_reg_file, _has_attr, False):
                 _n_ports = s.write_back.cfg_write_ports_per_class[_cls_idx]
+                _rf_array = getattr(
+                    s.phys_reg_file, f"writeReg_{_cls_name}"
+                )
                 for _w in range(_n_ports):
                     _wb_port = s.write_back.rf_write[_cls_idx][_w]
-                    _rf_port = getattr(
-                        s.phys_reg_file,
-                        f"writeReg_{_cls_name}_{_w}",
-                    )
-                    _wb_port //= _rf_port
+                    _wb_port //= _rf_array[_w]
 
         # --- ScoreboardCL (ADR 0010): peer of PhysRegFile ---
         # IEW owns register-busy state. Per ADR 0033 §10 Primary path,
@@ -627,9 +626,7 @@ class IEWCL(Component):
         # The physical fflags SRAM lives in CSRFileCL (D9-1); WriteBack
         # routes class-7 dest writes to these 2 ports.
         for _fw in range(P.WritePorts_FFlags):
-            s.write_back.fflags_write[_fw] //= getattr(
-                s.csr_file, f"fflags_write_{_fw}"
-            )
+            s.write_back.fflags_write[_fw] //= s.csr_file.fflags_write[_fw]
 
         # ADR 0050 (D9 revision): the D9 commit → CSRFile architectural
         # fflags write chain (cmt_csr_write → csr_file.cmt_write →

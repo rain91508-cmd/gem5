@@ -39,9 +39,9 @@ class TestReset:
         # Pre-load some pending ops (post-reset, pre-tick)
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
-        dut.setReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=20, flat_index=20))
-        dut.setRegSquash_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=30, flat_index=30))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.setReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=20, flat_index=20))
+        dut.setRegSquash[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=30, flat_index=30))
         # Reset
         dut.sim_reset()
         for slot in dut.pending_unset:
@@ -67,8 +67,8 @@ class TestUnsetReg:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_scoreboard()
-        # Cycle N: call unsetReg_0_0
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        # Cycle N: call unsetReg[0][0]
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         # Same cycle: state still 1
         assert dut.state_reg_scoreboard[10] == 1
         dut.sim_tick()
@@ -90,11 +90,11 @@ class TestSetReg:
 
         dut = make_scoreboard()
         # First mark bit 10 busy
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 0
-        # Cycle N: setReg_0_0
-        dut.setReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        # Cycle N: setReg[0][0]
+        dut.setReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 1
 
@@ -113,12 +113,12 @@ class TestSetRegSquashBypass:
 
         dut = make_scoreboard()
         # First mark bit 10 busy
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 0
         # Cycle N: setRegSquash + getReg same cycle
-        dut.setRegSquash_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
-        ready = dut.getReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.setRegSquash[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        ready = dut.getReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         assert ready == 1  # sq_bypass
         dut.sim_tick()
         # Cycle N+1: state committed to 1
@@ -139,9 +139,9 @@ class TestIntraGroupRAW:
 
         dut = make_scoreboard()
         # bit 10 is initially 1 (ready)
-        # Cycle N: unsetReg_0_0 then getReg_0_0 for same phys_reg
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
-        ready = dut.getReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        # Cycle N: unsetReg[0][0] then getReg[0][0] for same phys_reg
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        ready = dut.getReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         assert ready == 0  # unset_bypass
 
 
@@ -159,12 +159,12 @@ class TestNoWBBypass:
 
         dut = make_scoreboard()
         # Mark bit 10 busy
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 0
         # Cycle N: setReg + getReg same cycle
-        dut.setReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
-        ready = dut.getReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.setReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        ready = dut.getReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         assert ready == 0  # NO wb bypass — state still 0
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 1
@@ -185,7 +185,7 @@ class TestIsAlwaysReady:
         dut = make_scoreboard()
         misc_base = dut.cfg_misc_base
         # unsetReg should be no-op
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_MISC, index=0, flat_index=misc_base))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_MISC, index=0, flat_index=misc_base))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[misc_base] == 1  # still ready
 
@@ -195,7 +195,7 @@ class TestIsAlwaysReady:
 
         dut = make_scoreboard()
         misc_base = dut.cfg_misc_base
-        ready = dut.getReg_0_0(PhysRegId(reg_class=REG_CLASS_MISC, index=0, flat_index=misc_base))
+        ready = dut.getReg[0][0](PhysRegId(reg_class=REG_CLASS_MISC, index=0, flat_index=misc_base))
         assert ready == 1
 
     def test_misc_reg_setReg_no_op(self):
@@ -204,7 +204,7 @@ class TestIsAlwaysReady:
 
         dut = make_scoreboard()
         misc_base = dut.cfg_misc_base
-        dut.setReg_0_0(PhysRegId(reg_class=REG_CLASS_MISC, index=0, flat_index=misc_base))
+        dut.setReg[0][0](PhysRegId(reg_class=REG_CLASS_MISC, index=0, flat_index=misc_base))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[misc_base] == 1
 
@@ -222,8 +222,8 @@ class TestWritePortPriority:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_scoreboard()
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
-        dut.setRegSquash_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.setRegSquash[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 1  # squash wins
 
@@ -233,12 +233,12 @@ class TestWritePortPriority:
 
         dut = make_scoreboard()
         # First make bit 10 = 0
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 0
         # Now simultaneously unset (different slot) and wb set
-        dut.unsetReg_1_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
-        dut.setReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[1][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.setReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 0  # unset wins
 
@@ -256,9 +256,9 @@ class TestMultiSlotPositional:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_scoreboard()
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
-        dut.unsetReg_0_1(PhysRegId(reg_class=REG_CLASS_INT, index=11, flat_index=11))
-        dut.unsetReg_1_0(PhysRegId(reg_class=REG_CLASS_INT, index=12, flat_index=12))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[0][1](PhysRegId(reg_class=REG_CLASS_INT, index=11, flat_index=11))
+        dut.unsetReg[1][0](PhysRegId(reg_class=REG_CLASS_INT, index=12, flat_index=12))
         # Check pending_unset slots
         assert dut.pending_unset[0 * 2 + 0].valid is True
         assert dut.pending_unset[0 * 2 + 0].phys_reg.flat_index == 10
@@ -272,9 +272,9 @@ class TestMultiSlotPositional:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_scoreboard()
-        dut.setReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=20, flat_index=20))
-        dut.setReg_0_1(PhysRegId(reg_class=REG_CLASS_INT, index=21, flat_index=21))
-        dut.setReg_1_0(PhysRegId(reg_class=REG_CLASS_INT, index=22, flat_index=22))
+        dut.setReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=20, flat_index=20))
+        dut.setReg[0][1](PhysRegId(reg_class=REG_CLASS_INT, index=21, flat_index=21))
+        dut.setReg[1][0](PhysRegId(reg_class=REG_CLASS_INT, index=22, flat_index=22))
         assert dut.pending_wb_set[0 * 2 + 0].valid is True
         assert dut.pending_wb_set[0 * 2 + 0].phys_reg.flat_index == 20
         assert dut.pending_wb_set[0 * 2 + 1].valid is True
@@ -287,9 +287,9 @@ class TestMultiSlotPositional:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_scoreboard()
-        dut.setRegSquash_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=30, flat_index=30))
-        dut.setRegSquash_0_1(PhysRegId(reg_class=REG_CLASS_INT, index=31, flat_index=31))
-        dut.setRegSquash_1_0(PhysRegId(reg_class=REG_CLASS_INT, index=32, flat_index=32))
+        dut.setRegSquash[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=30, flat_index=30))
+        dut.setRegSquash[0][1](PhysRegId(reg_class=REG_CLASS_INT, index=31, flat_index=31))
+        dut.setRegSquash[1][0](PhysRegId(reg_class=REG_CLASS_INT, index=32, flat_index=32))
         assert dut.pending_sq_set[0 * 2 + 0].valid is True
         assert dut.pending_sq_set[0 * 2 + 0].phys_reg.flat_index == 30
         assert dut.pending_sq_set[0 * 2 + 1].valid is True
@@ -311,12 +311,12 @@ class TestMultipleReads:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_scoreboard()
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         # Multiple getReg calls same cycle
-        r0 = dut.getReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))  # busy
-        r1 = dut.getReg_0_1(PhysRegId(reg_class=REG_CLASS_INT, index=11, flat_index=11))  # ready
-        r2 = dut.getReg_1_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))  # busy
+        r0 = dut.getReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))  # busy
+        r1 = dut.getReg[0][1](PhysRegId(reg_class=REG_CLASS_INT, index=11, flat_index=11))  # ready
+        r2 = dut.getReg[1][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))  # busy
         assert r0 == 0
         assert r1 == 1
         assert r2 == 0
@@ -338,11 +338,11 @@ class TestLifecycle:
         # Free (ready=1)
         assert dut.state_reg_scoreboard[10] == 1
         # Rename allocates → unsetReg
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 0  # Busy
         # Producer completes → setReg
-        dut.setReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.setReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 1  # Ready
 
@@ -352,11 +352,11 @@ class TestLifecycle:
 
         dut = make_scoreboard()
         # Mark busy
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 0
         # Squash recovery
-        dut.setRegSquash_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.setRegSquash[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 1
 
@@ -402,8 +402,8 @@ class TestSbResetValid:
 
         dut = make_scoreboard()
         # Mark some bits busy
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
-        dut.unsetReg_0_1(PhysRegId(reg_class=REG_CLASS_INT, index=11, flat_index=11))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.unsetReg[0][1](PhysRegId(reg_class=REG_CLASS_INT, index=11, flat_index=11))
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 0
         assert dut.state_reg_scoreboard[11] == 0
@@ -428,9 +428,9 @@ class TestSbResetValid:
 
         dut = make_scoreboard()
         # Pre-load some pending ops
-        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
-        dut.setReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=20, flat_index=20))
-        dut.setRegSquash_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=30, flat_index=30))
+        dut.unsetReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.setReg[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=20, flat_index=20))
+        dut.setRegSquash[0][0](PhysRegId(reg_class=REG_CLASS_INT, index=30, flat_index=30))
         # Pulse reset same cycle (pending ops should be discarded)
         dut.sb_reset()
         dut.sim_tick()
@@ -517,37 +517,29 @@ class TestMethodExistence:
     """Group 15: Per-slot CalleeIfcCL methods exist (Spec §1.1, §1.2, §2.2)."""
 
     def test_unsetReg_methods_exist_for_all_slots(self):
-        """Spec §1.1, §2.2: unsetReg_<i>_<d> for all (i, d)."""
+        """Spec §1.1, §2.2: unsetReg[i][d] for all (i, d)."""
         dut = make_scoreboard()
+        assert len(dut.unsetReg) == dut.cfg_max_rename_width
         for i in range(dut.cfg_max_rename_width):
-            for d in range(dut.cfg_max_dest_regs):
-                assert hasattr(dut, f"unsetReg_{i}_{d}"), (
-                    f"missing unsetReg_{i}_{d}"
-                )
+            assert len(dut.unsetReg[i]) == dut.cfg_max_dest_regs
 
     def test_setReg_methods_exist_for_all_slots(self):
-        """Spec §1.1, §2.2: setReg_<w>_<d> for all (w, d)."""
+        """Spec §1.1, §2.2: setReg[w][d] for all (w, d)."""
         dut = make_scoreboard()
+        assert len(dut.setReg) == dut.cfg_wb_lanes
         for w in range(dut.cfg_wb_lanes):
-            for d in range(dut.cfg_max_dest_regs):
-                assert hasattr(dut, f"setReg_{w}_{d}"), (
-                    f"missing setReg_{w}_{d}"
-                )
+            assert len(dut.setReg[w]) == dut.cfg_max_dest_regs
 
     def test_setRegSquash_methods_exist_for_all_slots(self):
-        """Spec §1.1, §2.2: setRegSquash_<s>_<d> for all (s, d)."""
+        """Spec §1.1, §2.2: setRegSquash[s][d] for all (s, d)."""
         dut = make_scoreboard()
+        assert len(dut.setRegSquash) == dut.cfg_squash_width
         for s in range(dut.cfg_squash_width):
-            for d in range(dut.cfg_max_dest_regs):
-                assert hasattr(dut, f"setRegSquash_{s}_{d}"), (
-                    f"missing setRegSquash_{s}_{d}"
-                )
+            assert len(dut.setRegSquash[s]) == dut.cfg_max_dest_regs
 
     def test_getReg_methods_exist_for_all_slots(self):
-        """Spec §1.2, §2.2: getReg_<i>_<s> for all (i, s)."""
+        """Spec §1.2, §2.2: getReg[i][s] for all (i, s)."""
         dut = make_scoreboard()
+        assert len(dut.getReg) == dut.cfg_max_rename_width
         for i in range(dut.cfg_max_rename_width):
-            for s in range(dut.cfg_max_src_regs):
-                assert hasattr(dut, f"getReg_{i}_{s}"), (
-                    f"missing getReg_{i}_{s}"
-                )
+            assert len(dut.getReg[i]) == dut.cfg_max_src_regs

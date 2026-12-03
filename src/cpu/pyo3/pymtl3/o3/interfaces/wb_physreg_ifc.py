@@ -5,7 +5,8 @@ Spec reference: PhysRegFile_Block_Spec.md
   - §2.2 Write Interface (Writeback → PhysRegFile)
   - §3.5 Per-Class Pending-Write Slot Layout
 
-The CL model uses CalleeIfcCL methods directly (read_reg, writeReg_<w>).
+The CL model uses CalleeIfcCL methods directly (read_reg,
+writeReg_<cls>[w] — one interface array per register class).
 These dataclasses are the message types used as method arguments / returns
 and the pending-slot record shape.
 
@@ -29,7 +30,8 @@ from .types import PhysRegId
 class PhysRegFileWritePort:
     """Per-port write request record (Spec §2.2, §3.5).
 
-    Each writeReg_<w>() CalleeIfcCL method buffers one of these into
+    Each writeReg_<cls>[w] CalleeIfcCL method (one interface-array
+    element per class and port) buffers one of these into
     pending_*[cls][w]. Fields mirror Spec §3.5 table:
       - valid: write pending for this cycle
       - phys_reg: target PhysRegId (only classValue() + index() consumed

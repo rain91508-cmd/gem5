@@ -124,8 +124,11 @@ class DTLBProbeCL(Component):
         def _make_vm_context():
             return VMContext()
 
-        def _as_fault_info(f):
-            return as_fault_info(f)
+        def _fault_info_from_code(code):
+            # The in-flight entry stores the bare mcause code (int);
+            # the translate_result contract carries the descriptor
+            # (ADR 0025 / DECISION 1 producer normalization, 2026-12-03).
+            return FaultInfo(fault_valid=(code != 0), fault_code=code)
 
         # Pending request queues (Layer 1 -> @update_once)
         # Batch 5 (multi-port DTLB, GAP-R3-5): dict queues replace the
@@ -220,8 +223,9 @@ class DTLBProbeCL(Component):
 
         # Layer 1: dtlb_resp CalleeIfcCL -- Batch 5: dict queue
         def _dtlb_resp_method():
-            # DECISION 1: fault is a FaultInfo descriptor; legacy ints (block
-            # tests, identity TLB) normalized via as_fault_info.
+            # DECISION 1: fault is a FaultInfo descriptor; producers
+            # send FaultInfo only (ADR 0025 / DECISION 1 producer
+            # normalization, 2026-12-03).
             # Gap 1/Gap 2: the response echoes the request's epoch (era
             # stamp) and tlb_hint token ((cgen+1)<<44 | pagefold<<12 |
             # ident+1) unchanged (MMU §1.2).  Legacy 4-arg callers leave
@@ -589,7 +593,7 @@ class DTLBProbeCL(Component):
                             "paddr": entry["paddr"],
                             # in-flight fault is the int mcause; wrap for the
                             # fault-descriptor translate_result contract.
-                            "fault": _as_fault_info(entry["fault"]),
+                            "fault": _fault_info_from_code(entry["fault"]),
                             "l1_hit": resp["hit"],
                             "l1_data": resp["data"],
                             "epoch": entry.get("resp_epoch", 0),

@@ -143,7 +143,7 @@ class TestMappedFflagsRead:
         _flat0 = P.FlatIndexBase_FFlags + 0
         # Write the 8-bit composite 0xAB (= frm 0b101 | fflags 0b01011) to
         # the committed phys fflags reg 0 (the reset arch mapping).
-        dut.fflags_write_0(_flat0, 0xAB)
+        dut.fflags_write[0](_flat0, 0xAB)
         dut.sim_tick()
         # Mapped read: fcsr composite view.
         assert dut.read(tid=0, csr_num=0x003) == 0xAB
@@ -162,8 +162,8 @@ class TestMappedFflagsRead:
         dut.fflags_arch_read.method.method = (
             lambda tid=0: P.FlatIndexBase_FFlags + 1
         )
-        dut.fflags_write_0(P.FlatIndexBase_FFlags + 0, 0x11)
-        dut.fflags_write_1(P.FlatIndexBase_FFlags + 1, 0x22)
+        dut.fflags_write[0](P.FlatIndexBase_FFlags + 0, 0x11)
+        dut.fflags_write[1](P.FlatIndexBase_FFlags + 1, 0x22)
         dut.sim_tick()
         assert dut.read(tid=0, csr_num=0x003) == 0x22
 
@@ -172,7 +172,7 @@ class TestMappedFflagsRead:
         land (successor of the retired two-writer-slot test)."""
         dut = make_csr_file()
         dut.write(tid=0, csr_num=0x340, value=0xDEADBEEF)
-        dut.fflags_write_0(P.FlatIndexBase_FFlags, 0xAB)
+        dut.fflags_write[0](P.FlatIndexBase_FFlags, 0xAB)
         # The WB pending slot is occupied → its rdy deasserts; the fflags
         # write port is a separate registered slot (2W per D9-1).
         assert dut.write.rdy() is False

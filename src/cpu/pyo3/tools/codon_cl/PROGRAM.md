@@ -2604,3 +2604,1701 @@ Baseline gen_engine md5 74215f331201dc301f5f7ae8b01a02d0 (backup
   convention types unannotated closure parameters as int (a bool
   field refined to int keeps a 'False' default text) — fixture
   avoided the shape; no translator change was made to unify.
+
+
+# Interface-array rewrite of factory gap 2 — callee arrays
+
+Date: 2026-12-02. Ruled by the user 2026-12-02 in chat: "rewrite
+setattr using interface array in this case" — for the factory-made-
+methods GAP 2 families, replace the `setattr(s, f"…_{i}",
+CalleeIfcCL(method=<factory>(...)))` construct loops with named
+interface-array declarations (the M3 declaration shape, in the
+CALLEE direction) and extend the translator's interface-array
+scheme to cover callee arrays. Pricing: `factory_pricing.md`
+(gap 2 = 9 keys). Landed as a pair (model rewrite + translator
+extension) on whss5, UNCOMMITTED, on top of the pre-rewrite
+checkpoint commits (gem5 `608056bb3f`, pymtl3 `6b5a396f`).
+gen_engine.py md5 82a28d7a30d295e8989e47bd6c5871f3 (backup
+/tmp/gen_engine_pre_ifa2.py) → b131a25f498432aa6c315d80381a3ad9.
+Baseline sweep /tmp/cl_sweep_abi (headline 316, 238 (file:lines)
+keys, 903 instances). FUPool gap 1 (T1, `_resolve_factory`
+s-rooted args, 7 keys) is NOT ruled and NOT in this landing.
+
+## Model side
+
+- **ScoreboardCL** (scoreboard_cl.py): the four setattr families
+  become list-of-lists interface arrays sized from the same cfg
+  parameters — `s.getReg[i][s]`, `s.unsetReg[i][d]`,
+  `s.setReg[w][d]`, `s.setRegSquash[sq][d]`. Shape judgment call:
+  list-of-lists, because every consumer (constraints, tests)
+  indexes the family by its two coordinates separately; a flat
+  list would have forced a documented index formula onto all of
+  them. Per the priced exception, getReg/setReg use ONE shared
+  plain def each (`_getReg_method`, `_setReg_method`): their
+  factories never used the captured slot (setReg's lane is a
+  legacy label per ADR-0057 §7 — placement routes by register
+  class in `_wb_place`). unsetReg/setRegSquash keep per-element
+  factory calls with the slot folded from the comprehension
+  indices (`i * cfg_max_dest_regs + d`, `sq * cfg_max_dest_regs
+  + d`). The scheduling-constraint blocks that fetched ports via
+  `getattr(s, f"getReg_{gi}_{gs}")` (bundle, per-slot, and
+  producer constraint sets) now index the arrays directly.
+- **CSRFileCL** (csr_file_cl.py): `s.fflags_write` is a 1D list
+  of CalleeIfcCL, element `[_w]` built by the existing
+  `_make_fflags_write_method(_w)` / `_make_fflags_write_rdy(_w)`
+  factories (port_idx is load-bearing in both). The fflags_read
+  setattr loop is out of scope (not a gap-2 family) and stays.
+- **PhysRegFileCL** (phys_reg_file_cl.py): seven guarded 1D
+  arrays `s.writeReg_<cls>` (int/float/vec/vecelem/vecpred/mat/
+  cc), each under its existing `if s.cfg_has_<cls>:` guard,
+  elements from `_make_write_method("<cls>", w)` with the shared
+  `_write_rdy_true`. A class whose guard is off has NO array —
+  exactly the old absence of its `writeReg_<cls>_<w>` attributes.
+  The read_reg_{cluster} setattr aliases are out of scope and
+  stay.
+- **Consumers**: IEW wiring (iew_cl.py) — the CSR loop now wires
+  `s.write_back.fflags_write[_fw] //= s.csr_file.fflags_write[_fw]`
+  directly; the PRF loop keeps one `getattr` per class to fetch
+  the ARRAY attribute by class name (the class name is a loop
+  variable; judgment call — the per-port getattr is gone, the
+  remaining getattr fetches the family, then indexes). Block
+  tests converted tree-wide: Scoreboard (both test files — call
+  sites to `dut.<F>[i][d]`, the four existence tests to array
+  shape assertions), IEW (`dut.scoreboard.unsetReg[i][d]`),
+  CSRFile (`dut.fflags_write[w]`), PhysRegFile (call sites to
+  `dut.writeReg_<cls>[w]`; the cc-omission assertions become
+  array-attribute absence — `not hasattr(dut, "writeReg_cc")` —
+  and the port-count test becomes per-class length assertions).
+- **Spec-surface change (named, per the ruling's terms)**: the
+  per-slot ports were spec-named, so the prose that stated the
+  synthesized spellings as the interface was updated to the array
+  form: scoreboard_cl.py's module docstring and Layer-1 section
+  comments; `interfaces/wb_scoreboard_ifc.py` (setReg[w][d]);
+  `interfaces/wb_physreg_ifc.py` (writeReg_<cls>[w]);
+  `docs/block_spec_cl/PhysRegFile_Block_Spec.md` (§1 port table,
+  §4.2 trigger text and pseudo-code); the two cross-references in
+  `docs/block_spec_cl/LSQv2_LoadUnit_SubBlock_Spec.md` and
+  `LSQv2_MergeBuffer_SubBlock_Spec.md`; comments in
+  write_back_cl.py and csr_file_cl.py. Scoreboard_Block_Spec.md
+  names the operations only (no synthesized spellings) and is
+  unchanged; `docs/block_spec_gem5/` (the C++ model's spec) is
+  not touched. Deliberate provenance notes of the form "element
+  [i][d] is the port the pre-array form installed as
+  <name>_<i>_<d>" remain in the model comments — they document
+  the mapping, they do not state the old form as the interface.
+
+## Translator side (gen_engine.py)
+
+The M3 interface-array scheme is extended to the callee
+direction, with M3's discipline: classification is per plan,
+after elaboration, and anything unresolvable is NOT classified
+(its problems stay) — the mechanism never guesses.
+
+- **Declaration**: `ModelInfo.extract_callee_arrays` — a named
+  `s.<F>` assigned a list of CalleeIfcCL (a 1D/2D list
+  comprehension over `range(...)`, or a literal list) classifies
+  as a callee-array declaration; enclosing construct Ifs are
+  recorded as guards.
+- **Resolution** (`Translator._resolve_callee_arrays`, before
+  `_resolve_ifc_arrays`): counts come from the elaborated
+  instance (ground truth) cross-checked against counts folded
+  from plan bindings — disagreement or indeterminacy does not
+  classify. Guards evaluate through `_guard_value`: literals,
+  bindings, comparisons/boolean combinations over generation-time
+  integers, and derived config flags followed through their
+  defining assignment (PRF's `s.cfg_has_int = cfg_num_int_regs
+  > 0` — cfg_has_* are derived fields, not parameters). A guard
+  definitively FALSE for the plan drops the field (the family
+  does not exist in this configuration — no element-type problem
+  is reported for an absent array); a guard that cannot be
+  decided does not classify.
+- **Elements** register in `info.interfaces` under the OLD
+  synthesized names (`getReg_0_0`, `fflags_write_0`,
+  `writeReg_int_0`), so the root export surface and parent plans
+  see exactly the ports the setattr form created. Each element's
+  method/rdy ref resolves from the element's CalleeIfcCL call
+  with the comprehension variables substituted by the literal
+  indices.
+- **Factory specialization, plan-side** (`_resolve_factory_for`):
+  a factory call resolves to a synthetic closure named
+  `<factory>__<elem_name>` with generation-time arguments folded
+  (`_fold_gentime`: literals, bindings, integer arithmetic —
+  Scoreboard's `i * cfg_max_dest_regs + d` element arguments
+  fold). Two enabling fixes over a verbatim copy of
+  `ModelInfo._resolve_factory`'s shape: (1) the factory's OWN
+  returns are collected without descending into the inner def —
+  a plain `ast.walk` also collects the inner method's returns
+  and the name check then fails for every factory whose method
+  returns a value; (2) factory-body locals the inner def
+  captures (plain single-name assignments outside the inner def,
+  e.g. PRF's `_base = _cls_to_base[cls_name]`,
+  `_reg_class = _cls_to_reg_class[cls_name]`) are replayed at
+  the head of the synthetic body — without this the captured
+  names are unknown in the specialization (any other factory-
+  body statement shape refuses). `ModelInfo._resolve_factory`
+  itself is unchanged.
+- **Call lowering**: a call reaching an element through a
+  subscripted chain (`s.<sub>.<F>[i]`, the owner's own array, or
+  a chain produced by an M3 PASS lowering of a caller array —
+  the two lowerings compose) rewrites to the element's method
+  for a literal index, and to a generated dispatcher `_cal_<F>`
+  (if/elif over the row-major flattened index, one arm per
+  element) for a variable index; `.rdy()` maps to
+  `<element>_rdy` / `_cal_<F>_rdy`. Inference records argument
+  types on the addressed element (all elements for a variable
+  index). Classified arrays leave the field set everywhere
+  (state fields, field table, init emission — including the
+  guarded-assign skip PRF needs).
+- **Data use refused**: any reference to the array in the
+  owner's bodies other than element calls / wiring is
+  OUT_OF_DIALECT (`_check_callee_uses`) — the callee-side mirror
+  of M3's rule; the array is interface surface, never data.
+
+## Fixture
+
+/tmp/ifa2fix (mirror of the m3fix pattern): ServeLeafCL serves a
+1D factory callee array `serve` (index load-bearing in method
+AND rdy) and a 2D `grid`; ServeTopCL wires a PASS caller array
+onto `leaf.serve[i]` (variable index → dispatcher) and a
+DISPATCH caller array onto literal `leaf.grid[i][j]` elements,
+and reads `.rdy()` through both. Generation clean for both
+roots, engines build, both differentials PASS (top drives the
+dispatcher + literal arms + rdy mask; leaf standalone drives the
+per-element exports). Negative fixture BadServeCL (`len(s.serve)`
+in a block) is refused with exactly the one data-use
+OUT_OF_DIALECT.
+
+## Verification
+
+- **Generation, standalone**: ScoreboardCL 9 → 2 problems (the
+  ADR-0025 isinstance pair at scoreboard_cl.py:725 stays — other
+  family); CSRFileCL 11 → 9 (the two fflags_write unknowns,
+  flat_index/value, cleared); PhysRegFileCL 5 → 4 keys (the
+  `value` key cleared; the isinstance/getattr pair stays — see
+  the transform note). IEWCL 218 → 209, O3ControlCL 15 → 15,
+  WriteBackCL 7 → 7, O3CoreCL 249 → 240. No new message text in
+  any model, anywhere in the sweep.
+- **Transform (named)**: PRF's two staying families are now
+  reported once per element specialization (24 elements) instead
+  of once for the shared factory — same source lines, same
+  messages, same 4 unique keys; instance count rises
+  accordingly. Sweep instances 903 → 967 (+64 net: +92 per-
+  element transform instances, −28 cleared gap-2 instances
+  across Scoreboard/CSR/PRF standalone, IEW and O3Core).
+  Per-model header diffs also show schedule-block index shifts
+  (e.g. BPredUnitV2 `ff[6]`) — verified relabeling: those
+  models' problem counts and message multisets are identical.
+- **Sweep** (/tmp/cl_sweep_ifa2 vs /tmp/cl_sweep_abi, message-
+  text diff): headline 316 → 307 (−9, all in ERROR 228 → 219;
+  OUT_OF_DIALECT 81 and NOT_IMPLEMENTED 7 unchanged); (file:
+  lines) keys 238 → 229 (−9); zero new messages; generation-
+  clean model set identical (11).
+- **cl_checker** vs each file's own HEAD baseline: scoreboard
+  2e/0w = , csr_file 2e/13w = , phys_reg_file clean = , iew
+  14e/2w = , write_back 12e/2w = , both interface files clean =.
+  One waiver was needed: CSR's array elements carry
+  `rdy=_make_fflags_write_rdy(_w)`, a factory call the checker's
+  interface-array extraction cannot see (it recognizes only a
+  plain-name/lambda rdy=), which fired a spurious R27; the
+  declaration carries `# cl_check: allow=R27` with the reason
+  stated. (Scoreboard/PRF elements use plain-name rdy and needed
+  no waiver.)
+- **Suites**: Scoreboard 57 passed, CSRFile 56, PhysRegFile 27,
+  IEW 113 — each from inside its dir. FULL battery (all 37
+  block-test dirs, own invocation each): all passed; xfails
+  exactly the baseline pair (BPredUnitV2 2, Testbench 1).
+- **Regression**: fixtures c4–c7, m3, m4 all PASS with the final
+  translator (negative fixtures refused as before); the new
+  translator's reports on the UNREWRITTEN models were verified
+  byte-identical to baseline before the model edits landed.
+  Demo and FTQ engines generated with baseline vs final
+  gen_engine are BYTE-IDENTICAL (demo 995bfddf…, FTQ
+  5cc092a5…); demo differential PASS (final (79, 5)), FTQ
+  differential PASS, both run live against engines built from
+  the final translator's output.
+
+## Judgment calls
+
+- Scoreboard array shape: list-of-lists (consumer indexing),
+  not a flat list with an index formula.
+- getReg/setReg shared plain defs (the priced exception);
+  unsetReg/setRegSquash keep factories.
+- IEW's PRF wiring keeps one getattr per class to fetch the
+  array attribute by its loop-variable class name; the per-port
+  getattr is gone.
+- CSR R27 waiver (checker extraction limitation), reason stated
+  at the declaration.
+- Guard-false callee arrays drop as fields rather than staying
+  unclassified: an unconfigured family is absent wiring, and
+  reporting an element-type problem for it would be a false
+  problem in every plan that configures the class away.
+- The plan-side factory resolver's two enabling fixes (own-
+  returns collection, factory-prefix replay) are scoped to
+  `_resolve_factory_for`; the standing `ModelInfo._resolve_
+  factory` behavior is untouched, so no previously-resolving
+  direct factory interface changes shape.
+
+## Residue
+
+- ScoreboardCL, CSRFileCL and PhysRegFileCL still do not
+  generate standalone: the remaining problems are other families
+  (the ADR-0025 isinstance pair + PRF's dynamic getattr — queue
+  item (6); CSR's unrelated set). The callee-array mechanism
+  itself is proven end-to-end by the fixture (build +
+  differential), not by these components.
+- FUPool gap 1 (T1) remains unruled and untouched.
+
+# T1 — factory-made methods with s-rooted cfg arguments — LANDED
+
+Date: 2026-12-03. Ruling: user, chat 2026-12-03 ("accept T1
+change"), from the factory-made-methods pricing
+(factory_pricing.md §1/§6). Translator side ONLY: gen_engine.py
+in the pymtl3 submodule working tree on whss5, md5 82a28d7a…
+(gap-2 baseline was b131a25f…; the deployed T1 file is
+f2a185b076ec701847100eabd33ca3c0, local mirror synced). Backup:
+whss5 /tmp/gen_engine_pre_t1.py. NO model files changed.
+UNCOMMITTED, on top of checkpoint commits gem5 608056bb3f /
+pymtl3 6b5a396f plus the uncommitted gap-2 rewrite.
+
+## What T1 is
+
+FUPool's five getUnit ports are installed as
+`CalleeIfcCL(method=_make_getunit_method(Cluster.INT,
+s.cfg_fu_opclasses_int, s.cfg_fu_latency_int), …)`
+(fu_pool_cl.py:1922-1961). The translator's factory mechanism
+substitutes call-site arguments into the factory's returned
+closure, but extraction-time resolution
+(`ModelInfo._resolve_factory`) admits only Constants, plain
+Names, and Attributes *not rooted at s* — it has no plan, so it
+cannot tell a cfg field from a state field, and it degrades
+every s-rooted call to a ("bad", …) ref. Result before T1:
+5 method= OUT_OF_DIALECT refusals + 2 unknown-name ERRORs
+(`op_class`, fu_pool_cl.py:1893/1903) from the factory body
+being scanned as a plain helper — 7 keys, 21 instances.
+
+## The change (all in gen_engine.py)
+
+T1 rides the gap-2 plan-side specialization path rather than
+growing a second substitution implementation — named choice:
+extraction-time `ModelInfo._resolve_factory` is left byte-
+identical (it has no plan and therefore no sound way to make
+the cfg/state distinction), and the widening lives entirely in
+the plan-side machinery gap-2 built.
+
+1. `Translator._resolve_factory_ifcs(plan)` (new, :3161),
+   called from `_build_plan` (:2553) alongside the other
+   per-plan resolution passes. For each direct interface whose
+   method/rdy ref is ("bad", <factory call>), it folds the
+   call's arguments (`_fold_factory_call`) and retries
+   specialization through `_resolve_factory_for` — the same
+   plan-side resolver callee-array elements use. On success
+   the ref becomes ("fn", <synthetic closure>) and the factory
+   moves from `info.closures` to `info.factories`, mirroring
+   `ModelInfo._resolve_factory_refs`; that move is what clears
+   the in-body unknowns, because the factory body is no longer
+   scanned as a plain helper. A ref that still does not
+   resolve keeps its "bad" form and its diagnostic, unchanged.
+2. `Translator._factory_s_arg_ok(plan, expr)` (new, :2898) —
+   the admissibility predicate for an s-rooted argument. It
+   admits exactly a single `s.<attr>` naming a declared field
+   of the class (`info.field_nodes`) that is never rebound in
+   any runtime body. The rebound set is computed by
+   `_runtime_written_fields` (:2876) from the class's
+   extracted bodies (update blocks, construct-local defs and
+   factories, plain class methods) via `s_attrs_assigned`,
+   cached on the info. This is the cfg/state distinction made
+   mechanically: a field bound once in construct and never
+   rebound is a construction-time constant, so substituting
+   the field reference yields the very object the Python
+   closure captured — there is no semantics change, including
+   for mutation through the shared object (only rebinding
+   could diverge, and rebinding is exactly what the set
+   excludes). A runtime state field, a method name, an
+   undeclared attribute, or a deeper s-rooted chain
+   (`s.a.b`) is not admissible and keeps refusing — the
+   mechanism never substitutes a guess. FUPool's
+   `cfg_fu_opclasses_*` / `cfg_fu_latency_*` qualify: assigned
+   once in construct (fu_pool_cl.py:1700-1719, from the
+   `cfg_fu_config_*` params) and never written again.
+3. `_fold_gentime` (:2919) passes an admissible s-rooted cfg
+   field through unchanged (after the existing gentime-int
+   fold, which still claims scalar cfg bindings first), and
+   `_resolve_factory_for`'s binding-admissibility loop (:3013)
+   accepts the same shape. The substitution itself is the
+   existing `_substitute`: the captured factory parameter is
+   replaced by the `s.cfg_…` attribute node, so the synthetic
+   closure reads the cfg field — the same shape the factory
+   body already uses for its `s.state_*` reads. In the
+   generated FUPool-shaped code, `pick_a` reads
+   `self.cfg_table_a`/`self.cfg_caps_a` and `pick_b` the `_b`
+   fields (fixture engine, below).
+
+## Fixture (whss5 /tmp/t1fix, package t1fx)
+
+`PickLeafCL` mirrors FUPool's getUnit shape: one construct-
+local factory `_make_pick_method(kind, table, caps)` installed
+on two named ports, called with (enum literal, s-rooted cfg
+list, s-rooted cfg list); the cfg lists are built in construct
+from `cfg_config_*` params and never rebound; the method reads
+per-kind state through `s` and scans the captured lists.
+
+- Pre-T1 gen_engine: generation refused, rc=2, 3 problems —
+  2 method= OUT_OF_DIALECT + 1 unknown-name ERROR (the
+  `op_class` analogue).
+- Post-T1: rc=0, **0 problems**; engine builds with Codon;
+  ctypes **DIFFERENTIAL PASS** — drives distinguish the two
+  specializations (op 11/12 answer only on pick_a with A's
+  caps, op 21 only on pick_b with B's cap, op 99 on neither),
+  and a state bump exhausts A's first slot (pick_a reports
+  full) while B is unaffected.
+- Negative (`BadPickCL`): the same factory called with an
+  s-rooted **state** field (`s.state_table`, rebound by the
+  churn method) as the table argument. Post-T1 report is
+  exactly 1 problem — pick_bad's method= OUT_OF_DIALECT,
+  identical in kind, message, and location to pre-T1 — while
+  the control port pick_ok (cfg-field arguments) resolves.
+  The refusal is preserved, not papered over.
+
+Fixture-shaping judgment calls (both forced by pre-existing
+translator behavior adjacent to T1, neither changed by T1):
+
+- The fixture builds its cfg lists with construct
+  comprehensions, not FUPool's construct-local helper calls.
+  A helper called only from construct init statements gets
+  int-typed parameters: helper signatures are recorded from
+  call sites in translated bodies, of which there are none.
+  Verified against the real model: FUPool's
+  `_build_latency_list` / `_build_opclass_list` are called
+  only from construct init statements (fu_pool_cl.py:1700-
+  1719), so the same typing would meet a future FUPool engine
+  build. It is a build-layer gap, not a generation problem;
+  T1's bar is generation, and the fixture keeps the
+  T1-relevant shape (construct-bound, never-rebound fields)
+  intact.
+- The fixture's enum is `IntEnum`. The constant folder folds
+  an enum member to a literal only when the member is an
+  int/str *instance* stripped to a plain value (`int()` for
+  the int case): a plain `Enum` member (FUPool's own
+  `Cluster` form) does not fold, and a str-mixed member folds
+  to a Constant whose repr is the Enum repr — both observed
+  live during fixture work, both pre-existing emission
+  behavior, neither in T1's scope. T1's concern is only that
+  the enum literal is an admissible factory argument, which
+  the pricing established and T1 does not touch.
+
+## Verification (translator-only bar; battery NOT run — no
+## model files changed, M4/A+B precedent)
+
+- Regression fixtures with the final gen_engine: c4, c5, c6,
+  c7, m3, m4, ifa2 — all PASS, including every negative
+  fixture (each bad case still refused with its baseline
+  problem). t1 fixture PASS as above.
+- Demo (PulseAccumCL): differential PASS; generated engine
+  **byte-identical** baseline vs final.
+- FTQ: differential PASS. Engine comparison: the single
+  differing line is the `SCHED_UPDATE` list rotation
+  ([2, 3, 4, 2] vs [2, 2, 3, 4] — same multiset). This is
+  pre-existing run-to-run nondeterminism in schedule
+  construction, proven not a T1 effect: the *baseline*
+  gen_engine itself produced both rotations across two runs,
+  and baseline-run-2 is byte-identical to final-run-1.
+- Sweep (/tmp/cl_sweep_t1 vs /tmp/cl_sweep_ifa2, categorized,
+  diffed by message text): headline **307 → 300** (ERROR
+  219 → 217, OUT_OF_DIALECT 81 → 76, NOT_IMPLEMENTED 7 → 7);
+  file:line keys 229 → 222. The message-text diff is exactly
+  the 7 priced FUPool keys — the 5 getUnit method= refusals
+  and the 2 `op_class` unknowns — **0 new problems**. The
+  only other diff lines are four schedule-identification
+  problems (`up_gshare`, `up_per_thread_fetch`,
+  `s_stores_pending_ext__1_0/__2_0`) whose schedule slot
+  indices (and, for up_gshare, the representative root)
+  relabeled between runs; direct re-generation of BACV2 and
+  BPredUnitV2CL under both engines shows the identical
+  problem present in both roots under both engines, at
+  varying slot indices — the known schedule-construction
+  nondeterminism, not a clearing and not a regression.
+  Clean-model set unchanged (10 roots).
+
+## Residue
+
+- The factory-made-methods program is now closed: gap 1 by
+  this landing (T1), gap 2 by the interface-array rewrite
+  (previous landing), which superseded the pricing's T2.
+- FUPoolCL still does not generate standalone — its remaining
+  problems are other families (the pyisa-seam getattr set and
+  friends), untouched here. The getUnit mechanism itself is
+  proven end-to-end by the fixture (generation + build +
+  differential), not by FUPool.
+- Two pre-existing emission-layer observations recorded
+  above (construct-only helper parameter typing; enum-member
+  folding forms) are named for the queue, not fixed here.
+## MMU batch — LANDED + VERIFIED 2026-12-03 (uncommitted, on top of
+608056bb3f/6b5a396f + gap-2 + T1; model-side only, mmu_cl.py + one new
+test file; gen_engine.py NOT touched)
+
+Priced at 16 keys / 18 instances, all in the MMUCL standalone report
+(mmu_pricing.md). Landed in the priced order — reset fix first, then
+field typing, the dead field, and the closure hoists — with three
+judgment calls inside the priced shapes, named below. Result: the
+translator's analysis of MMUCL reports **0 problems**; the sweep's
+MMUCL entry is a single GENERATOR-CRASH problem, a pre-existing
+emitter defect the batch exposed by reaching emission for the first
+time (see Residue). Sweep vs cl_sweep_t1 (message-text diff):
+headline 300 → 283, keys 222 → 207 (−16 priced keys, +1 crash key),
+instances 944 → 927; MMUCL is the only model whose count changed
+(18 → 1).
+
+- **Reset fix (class D, the genuine bug).** One line in up_commit's
+  reset arm beside the twin's: `s._state_d_resp = [None] *
+  s._cfg_resp_queue_size`, between the d_resp counters and the
+  `_state_i_resp` storage re-init. Pinned by a new gray-box test,
+  o3-block-tests/MMU/test_mmu_reset_coverage.py: hold the response
+  sink (`resp_sink.blocked`), drive a D translation so its response
+  parks in the ring, pulse reset mid-stream, assert the storage
+  array is all None with head/tail/count zero. Red/green verified:
+  pre-fix the test FAILS on the storage assert (stale
+  `TranslateResult(tag=1, paddr=69632, …)` surviving at index 0);
+  post-fix it passes. Side effect, honestly recorded: cl_checker's
+  standing R17 on `_state_d_resp` ("reset value differs from
+  construct initial") cleared with the fix — the checker total for
+  mmu_cl.py went 189 → 188 errors, 38 warnings, and the normalized
+  violation-set diff vs baseline is exactly that one R17 removed,
+  zero new.
+- **Field typing (class A).** `_state_missq_d`/`_state_missq_i` via
+  the annotated const factory `_make_missq() -> List[Optional[
+  _QueuedMiss]]` at construct + all three reset-arm assignments.
+  `_next_walkers` via `_make_next_walkers() -> Optional[List[
+  _WalkState]]` returning None at construct — and, one step past the
+  pricing text, at the reset arm too: with the factory only at
+  construct, cl_checker raised a NEW R17 (construct `_make_next_
+  walkers()` vs reset-arm literal `None`); the reset arm now calls
+  the factory, the missq pattern, and the R17 does not appear.
+  `_next_l2_fill`: module-level `_L2FillRow` dataclass (14 fields;
+  `a`/`d`/`kind`/`global_` defaults preserve the consumer's `.get`
+  semantics), producers converted from `dict(...)` to the
+  construct-local const factory `_make_l2_fill_row(...) -> _L2FillRow`
+  (R32 routing — both producers sit in up_walk), the one consumer
+  loop converted to attribute reads. `_next_l2_evict`: one return
+  annotation on `_l2_plan_fill` → `Tuple[int, int, List[Tuple[int,
+  int]]]` — and the FLAGGED RIDER DID NOT MATERIALIZE: the
+  extend-harvest consumes the declared return and the key cleared
+  with the annotation alone; no translator change was needed or
+  made.
+- **Pending FIFOs — the priced cure was necessary but not
+  sufficient.** `_pending_pl2_resps`/`_pending_ad_resps`: the
+  pricing's primary cure (parameter annotations on `_pl2_resp_
+  method`/`_ad_resp_method`) plus its named alternative (`Type=
+  MMUPL2Resp`/`MMUADResp` on the callees, matching the file's
+  `_translate_req_method` shape) BOTH landed and the fields still
+  typed `List[List[unknown]]` — neither declaration governs the
+  field type through the FIFO's pop/`[:] = held` recirculation in
+  up_pl2_collect. The fields cleared only when their types were
+  declared at the fields themselves: annotated const factories
+  `_make_pl2_resps() -> List[MMUPL2Resp]` / `_make_ad_resps() ->
+  List[MMUADResp]` at construct + reset arms (the M1/M2 idiom, the
+  same mechanism that cleared the missq rings in this file). The
+  annotations and `Type=` stay — they are honest declarations, just
+  not the governing one.
+- **Dead field (class B).** `_next_walker_attachments` deleted:
+  declaration, the up_process_requests clear, the reset-arm clear,
+  and the stale comment naming it refreshed (attachments live on
+  `_WalkState.waiters`, §3.6). Post-deletion `git grep` over
+  src/cpu/pyo3: zero code references; the two remaining hits are
+  historical prose (a dated status.md journal entry and this
+  program's own pricing record).
+- **Closure hoists (class C), split outcome.** `_resp_code` hoisted
+  exactly as priced: a plain method taking `mem_fault`/`two_stage`
+  as explicit parameters, four call sites updated — its 3 keys
+  cleared. `entry_proto` did NOT land in the priced hoist form: a
+  bound method placed in the plan dict (`entry_proto=s._entry_
+  proto`) fails generation — in value position the translator
+  resolves `s.<attr>` only against fields/interfaces/ports/
+  subcomponents/constants, and a class method is none of those
+  (call position, as `_resp_code` proves, resolves fine). The
+  landed form keeps the nested def inside `_plan_l1_fill` with its
+  parameters renamed `vaddr_`/`size_`/`asid_` → `vaddr`/`size`/
+  `asid`: Python shadowing makes this identical to the original
+  (the body uses only its own parameters), and a standalone probe
+  of the exact shape verified the emitter produces a genuine
+  nested Codon function carrying its own parameters — the emitted
+  closure is semantically exact, not a mis-scoped inline. The
+  test contract `plan["entry_proto"](vaddr, size, asid)` is
+  unchanged (and the model itself never calls it — only tests do).
+
+Verification: MMU suite 106 passed (105 baseline + the new reset
+test); full battery all 37 dirs pass, 3,510 passed, xfails exactly
+the baseline pair (BPredUnitV2 2 + Testbench 1), zero failures;
+cl_checker as above (189 → 188, set diff = the one R17). Backups:
+whss5 /tmp/pre_mmu_mmu_cl.py; patch scripts mmu_patch.py /
+mmu_patch2.py / mmu_patch3.py in ~/workspace/codon-demo/.
+
+RESIDUE (named, not landed): MMUCL's generated engine cannot be
+emitted — the emitter crashes in `collect_leaves`/`dc_leaves` with
+`KeyError: 'tuple'` on the PRE-EXISTING `_WalkState` fields
+`waiters: tuple` (mmu_cl.py:381) and `ad_targets: tuple` (:418),
+whose bare `tuple` annotations the field-table walk treats as a
+dataclass name. Untouched by this batch; emission was never reached
+before because analysis always refused MMUCL. Same family as the
+standing RenameMap `dc_leaves` KeyError ('list'). Analysis-clean is
+this batch's claim; the dc_leaves bare-container defect is a
+translator-queue item, and whether the MMU engine then compiles is
+the further build-layer question (cf. the FreeListCL
+mirror-defaults defect).
+
+# ADR 0025 producer normalization — LANDED + VERIFIED 2026-12-03
+
+User ruling (chat, 2026-12-03): land the ADR 0025 producer
+normalization as ONE landing, 4 keys. Model + test files only;
+gen_engine.py untouched. UNCOMMITTED, on top of checkpoint
+608056bb3f / 6b5a396f plus the uncommitted gap-2 + T1 + MMU work.
+Pricing: adr0025_pricing.md. Direction per the pricing's ADR finding:
+ADR 0025 designs `WBInfo.dest_phys_reg: List[int]` — the PhysRegId
+object arms are legacy compat, NOT ADR-sanctioned — so the PhysRegId
+channels normalize TO INT and the fault channel TO FaultInfo (the
+DECISION 1 type). Every conversion is the exact construction the
+consumer's wrap arm performed before; no semantics change. Order
+inside the landing: C, then A, then B.
+
+## Channel C — fault helpers (types.py:213/:265, 2 keys)
+
+- `fault_code_of(f: FaultInfo) -> int` is now `return f.fault_code`;
+  `as_fault_info(f: FaultInfo) -> FaultInfo` is the identity (kept so
+  the ~36 call sites keep their shape). Both isinstance arms deleted.
+- Port surfaces take FaultInfo only: LSQParent `translate_result`
+  (append unchanged — the helper is identity now), DTLBProbe
+  `dtlb_resp` (same), LQCore `_set_phys_addr` and SQStore's
+  set_phys_addr port method: `fault=0` default replaced by
+  `fault=None` → `FaultInfo()` at entry (the MMU idiom; a dataclass
+  instance as a default arg was avoided deliberately).
+- Internal sentinels: LSQParent split-dict `"frag0_fault": 0` /
+  `"frag1_fault": 0` initializers (×2 sites) and LQCore's entry
+  template pair now construct `FaultInfo()`; every
+  `.get("fragX_fault", 0)` read feeding `fault_code_of` now defaults
+  to a FaultInfo (LQCore ×4, SQStore ×4) so a minimal test split dict
+  cannot feed an int into the FaultInfo-only helpers.
+- Test producers (AST-span transform, real Call nodes only): DTLBProbe
+  tests 17 edits; LSQParent tests 121 edits across 8 files (the main
+  test_lsq_parent_cl.py alone drives translate_result positionally
+  with int faults at 102 sites — the pricing cited only the fault=15
+  kwarg site; the full set is converted); IEW tests 18 dtlb_resp
+  edits; TlbiController 1; LQCore frag tests 2 (fault=5). Int 0 →
+  `FaultInfo()`, nonzero N → `FaultInfo(fault_valid=True,
+  fault_code=N)` — exactly as_fault_info's old construction.
+
+Producers the pricing missed, found by the landing's re-grep and
+fixed (named per the landing brief):
+
+1. **DTLBProbe's in-flight fault store** (dtlb_probe_cl.py:495):
+   `entry["fault"] = resp["fault"].fault_code` kept the bare code in
+   the in-flight entry, re-wrapped at the result-queue append (:593).
+   The store stays int — it is a deliberate internal encoding with a
+   gray-box contract (test_dtlb_probe_cl.py pins
+   `state_in_flight[0]["fault"] == 5`) — and the single wrap exit now
+   builds the descriptor via a new construct-local helper
+   `_fault_info_from_code(code)` (replacing the `_as_fault_info`
+   wrapper, whose only use was that site). This was the root cause of
+   the first suite run's LSQParent/IEW failures.
+2. **LQCore's D-Cache response fault**: `LoadDCacheResp.fault` is a
+   bare mcause code (int by that interface's own dataclass design —
+   NOT retyped) and reaches the frag machinery via
+   `pending_dcache_resp_fault`. Converted at the LQCore drain
+   (`_lq_drain_one_resp`): `FaultInfo(fault_valid=(_fault != 0),
+   fault_code=_fault)`; the field's init/reset values are now
+   `FaultInfo()`, the entry-template frag pair likewise, and the two
+   frag merge sites compare via `fault_code_of(f0_fault) != 0`
+   (previously `f0_fault != 0`, exact for ints only).
+3. **IEW adr0033 primary tests** drive `fu_pool.sb_setReg` /
+   `lsq.sb_setReg` with `PhysRegId(flat_index=…)` directly (channel A
+   object producers in test form): now bare ints 42 / 99.
+4. **Scoreboard adr0033 test** (:244) fed `wb_set_req` via the
+   `_mk_phys(20)` helper (its other uses feed unsetReg/setReg/
+   setRegSquash, which take PhysRegId by design and are untouched):
+   now `wb_set_req(20)`, comment updated.
+
+## Channel A — Scoreboard wb_set_req (scoreboard_cl.py:724, 1 key)
+
+Consumer drops the isinstance: `flat = phys_reg`, then the
+unconditional wrap `phys_reg = PhysRegId(flat_index=flat)` for storage
+(the R32 waiver rides the construction line as before). Model
+producers verified int-only (FUPool sb_setReg fire sites, LSQ entry
+dest_phys_reg) — no model producer edits. Test producers: the 5
+adr0057 lines pass bare ints, plus items 3–4 above.
+
+## Channel B — PRF writeReg (phys_reg_file_cl.py:301, 1 key)
+
+The writeReg element factory drops the isinstance; the construction
+is unconditional with class/index derived from the port (`_reg_class`,
+`_base`) as before. WriteBack (sole model producer) verified sending
+the bare int — no edit. The 25 PhysRegFile test lines now pass
+`(P.FlatIndexBase_<Cls> + index)` ints (module-level
+`from o3.params import O3Params as P` added to the test file; the
+transform's first pass missed the import because method-local imports
+of the same name already existed in the file — the resulting NameError
+failures were the first PRF suite run's 12). The entangled getattr key
+at phys_reg_file_cl.py:308 is a different family and is NOT touched.
+
+## Checker judgment calls
+
+Bare `FaultInfo()` constructions inside @update bodies trip R32 (and
+R_FV08 in an @update_ff) — the landing routes them through the
+construct-local `_make_fault_info()` factories that already existed in
+all three LSQ files (the SRE/staging idiom): LQCore's drain `.get`
+defaults ×2 and its up_clear reset assignment; SQStore's four `.get`
+defaults; LSQParent's four split-dict initializers. Constructions in
+construct bodies and in the class-level `_set_phys_addr` keep the
+literal form (not update bodies; the factory is construct-local and
+out of that method's scope). Final cl_checker verdicts are EXACTLY the
+files' own baselines (types.py clean; phys_reg_file_cl.py clean;
+scoreboard 2e/0w; lq_core 9e/5w; sq_store 16e/3w; lsq_parent 10e/2w;
+dtlb_probe 8e/0w — summary-identical and normalized-diff empty).
+
+## Verification
+
+- Affected suites (own invocation per dir): Scoreboard 57, PhysRegFile
+  27, IEW 113, WriteBack 101, FUPool 63, LSQParent 273, LQCore 131,
+  SQStore 120, DTLBProbe 32, MMU 106 (control), TlbiController 11 —
+  all at baseline.
+- Full battery: all 37 dirs pass, 3,510 passed, xfails exactly the
+  baseline pair (BPredUnitV2 2 + Testbench 1), zero failures.
+- Sweep (/tmp/cl_sweep_adr vs /tmp/cl_sweep_mmu, message-text diff):
+  keys 207 → 201 (−6), headline 283 → 273, 0 new messages. The 4
+  priced keys cleared, PLUS two knock-on clears from channel C's
+  uniform typing: the element types of DTLBProbe's
+  `pending_dtlb_resps` and LSQParent's `pending_translate_results`
+  now resolve. ScoreboardCL is newly generation-clean (clean roots
+  10 → 11). The 4 remaining isinstance entries are the fenced
+  families (ROB inst-dict seam ×2, ReadOperandBase ×2).
+- Completeness: an AST re-scan of every test + testbench file for
+  int-literal faults into dtlb_resp/translate_result/set_phys_addr
+  and PhysRegId into wb_set_req/writeReg_* returns zero; the core TB
+  already sends FaultInfo on dtlb_resp (verified, untouched);
+  LoadDCacheResp's int fault field is that interface's own design and
+  is converted at the LQCore drain (item 2), not retyped.
+
+Backups: whss5 /tmp/pre_adr/ (all touched model + test files).
+Scripts: adr_model_edit.py, adr_test_edit.py, adr_fixup.py,
+adr_fixup2.py, adr_scan.py in ~/workspace/codon-demo/.
+
+RESIDUE (named, not landed): phys_reg_file_cl.py:308 getattr
+(gap-2 residue family) still blocks PhysRegFileCL standalone
+generation; the ROB/ReadOperandBase isinstance entries belong to
+their own families. Nothing else in the three channels remains
+dual-typed.
+# Schedule identification T3+T1 — LANDED + VERIFIED 2026-12-03
+
+User ruling (chat, 2026-12-03): "Rule T3+T1 — one translator
+landing, T2 posed separately." ONE translator landing,
+gen_engine.py ONLY (pymtl3 submodule tools/codon_cl/gen_engine.py),
+no model files, UNCOMMITTED. Baseline md5
+f2a185b076ec701847100eabd33ca3c0 (backup
+/tmp/gen_engine_pre_sched.py) → final md5
+549b1ebd7b60d07bf9daa61b9695fe24 (local mirror
+~/workspace/codon-demo/gen_engine.py synced). Priced membership
+(sched_pricing.md): 11 instances / 7 root reports — T3 clears
+s_stores_pending_ext ×2 (IEW, O3Core), T1 clears up_gshare ×4
+(BAC, BPU, Frontend, O3Core); T2 (list children, 5 instances)
+NOT in this landing. The battery was NOT run (translator-only,
+M4/T1 precedent).
+
+## T3 — *_ext net-writer recognition
+
+`_is_clk_reset_net_writer`: the name arm now also matches the
+GenDAGPass net-writer grammar via a module-level
+`_NET_WRITER_NAME_RE = ^s_.*__\d+_\d+$` (sanitized writer repr +
+`__<all_fanout>_<fanout>` suffix). The module-None arm and the
+`Net (writer is` filename arm are VERBATIM — all three arms
+must still agree, so a model block can never become a net
+writer by name alone. Docstring updated to state the agreement
+requirement.
+
+## T1 — config-selected subcomponents
+
+Extraction keeps candidate lists ONLY for attributes assigned
+≥2 distinct component classes: `ModelInfo.subcomponent_candidates`
+(attr → [(cls_name, Call, stmt)]), registered by a new
+`_register_subcomponent` helper called from both classify paths
+(`_classify_setattr`, `_classify_assign`); the `subcomponents`
+dict entry stays the last-assigned class (today's fallback).
+Single-class attributes are byte-identical in behaviour.
+`_build_plan` fetches the elaborated sub-instance FIRST, then
+selects the candidate whose class name equals
+`type(sub_inst).__name__`; no instance / no match → the
+last-assigned entry, as before. Plans stay class-keyed;
+unselected classes are never planned and never emit.
+
+## Judgment calls (named; all three go beyond the priced text)
+
+1. **Typing oracle for config-absent subcomponents.** First
+   smoke regressed BPU standalone 13 → 27 problems (+15 Bimodal
+   field errors): BPU has TWO multi-class attributes — `cpred`
+   (748 Gshare / 768 Bimodal) and `cpred_l2` (821 Gshare / 846
+   Tage / 866 Bimodal) — and with `cfg_l2_enable=False` the
+   elaborated instance has NO `cpred_l2` attribute at all. The
+   pricing assumed the fallback plan only arises in
+   extraction-only contexts; in fact it arises for config-guarded
+   absence. Baseline masked it: cpred's borrowed-instance Bimodal
+   plan was shared to cpred_l2. With T1, cpred correctly selects
+   Gshare, leaving cpred_l2's fallback Bimodal plan instanceless
+   (all fields UNKNOWN → 15 errors). Fix, in `_build_plan`'s
+   new-plan branch: when `sub_inst is None` and a parent instance
+   exists, build a typing oracle — a bare instance of the
+   fallback class elaborated with `apply(DefaultPassGroup())`
+   (a bare instance carries no construct attributes until
+   elaboration; verified on BimodalV2CL) — used ONLY to type the
+   plan's fields. Bindings still come from the real call site;
+   the plan still mirrors source structure (the emitter indexes
+   `plan.sub_plans[attr]` directly, so skipping the plan would
+   KeyError on clean roots; bodies guard at runtime). Oracle
+   construction failure keeps instance None (today's behaviour).
+   Side effect, measured not promised by the pricing: the real
+   Bimodal's field typing also cleared the standing
+   `_cfg_num_entries` caller-field problem in all four
+   BPU-containing trees (×4 instances).
+2. **Selected-branch fold for init Ifs (`_fold_selected_if`).**
+   The T1 fixture exposed that `_init_state` emission rewrites a
+   construct If generically, emitting BOTH branches' raw
+   constructions — referencing the unselected class, which no
+   longer exists in the engine (`name 'LeafBCL' is not defined`).
+   Baseline was broken for both fixture selections, differently:
+   sel=0 refused at identification, sel=1 generated but
+   unbuildable (same defect, mirrored class). New fold in
+   `emit_init_stmts`: when every statement in both branches of an
+   init If assigns a candidate attribute and exactly one branch
+   assigns the selected class for every attribute it assigns,
+   emit only that branch's constructions (construction +
+   `_init_state` + callback wiring, via `_emit_sub_construction`)
+   and drop the If. Consequence, inherent to per-selection plans:
+   the selecting param is structural for a generated engine —
+   `eng_configure` must not flip it (the child field's type is
+   fixed at generation). Boundary: nested or wiring-mixed
+   selection Ifs (BPU's `cpred_l2` block, inside
+   `if cfg_l2_enable:` with wiring statements) still emit
+   generically — no currently-emitting root contains one; BPU's
+   `cpred` If IS the flat shape and is covered.
+3. **Signal-connection skip in init emission.** The T3 fixture's
+   engine crashed at `eng_create` (ZeroDivisionError in
+   UInt.__floordiv__): a pass-through connection
+   `s.leaf.flag //= s.flag` was emitted VERBATIM into
+   `_init_state`, where Codon reads `//=` as floordiv. In
+   construct, `//=` is PyMTL3's connect operator — the statement
+   declares wiring, not an initializer; only the caller-port
+   shape was previously skipped. Added a narrow skip beside it:
+   an AugAssign with FloorDiv op whose target AND value are both
+   s-rooted chains is a connection and is not emitted. The engine
+   represents a net as one field per member (all exposed in
+   fields.json); the harness drives the net's fields coherently —
+   the value the GenDAG net block would propagate — which is
+   what the T3 fixture's TB does. Adding a copy mechanism to the
+   engine is out of this landing's scope; clk/reset remain fully
+   structural via `eng_reset`.
+
+## Fixtures (new: /tmp/ext3fix, /tmp/cfgfix on whss5)
+
+- **ext3fix (T3)** mirrors lsq_parent→iew→o3_core in miniature:
+  root TopCL InPort `flag` → MidCL pass-through → LeafCL counts
+  high ticks. Baseline: classifier probe classifies the
+  fabricated *_ext GenDAG entry False; generation rc=2,
+  `cannot identify schedule function 's_flag__2_0' (module
+  None)`. New: generation 0 problems, engine builds,
+  DIFFERENTIAL PASS (final seen=4 over an 8-cycle drive pattern,
+  compared every cycle). Negative = classifier unit probe with
+  fabricated entries (stated as such, per the brief): GenDAG
+  shapes (s_flag__2_0, s_clk__1_0, s_reset__0_1; synthetic
+  `Net (writer is` filename, __module__ None) classify True;
+  model-block shapes stay False under BOTH engines — a real
+  function named s_flag__1_0 / s_clk__1_0 in a real file, a
+  grammar-named function with module None but a real filename,
+  and a module-cleared copy. The widened name arm alone never
+  suffices.
+- **cfgfix (T1)**: SelTopCL selects LeafACL (+1/cycle) or
+  LeafBCL (+10/cycle) by cfg_sel. New engine: BOTH selections
+  generate 0 problems, engines build, differentials PASS
+  (probe 1,2,3,4 vs 10,20,30,40), and the dead-plan grep
+  assertions hold — LeafBCL absent from the sel=0 engine,
+  LeafACL absent from the sel=1 engine. Baseline: sel=0 rc=2
+  (`up_a` unidentified); sel=1 rc=0 but the build fails on the
+  unplanned LeafACL (judgment call 2). (The fixture runners'
+  differential lines in the baseline logs are stale-.so reuse;
+  the baseline evidence is the generation/build lines.)
+
+## Smoke + sweep
+
+Standalone smokes: BPU 13 → 11 problems (0 cannot-identify),
+IEW 194 → 193 (cannot-identify 1 → 0). Full sweep
+(/tmp/run_sweep_sched.py, ROOT=/tmp/cl_sweep_sched) vs
+/tmp/cl_sweep_adr: headline 273 → 266, keys 201 → 197,
+ERROR 195 → 188, OUT_OF_DIALECT 71 and NOT_IMPLEMENTED 7
+unchanged; the one generator crash is MMUCL's standing
+dc_leaves KeyError 'tuple' in both sweeps (its message re-keys
+only because gen_engine line numbers shifted — same root, same
+crash, the user-deferred build-layer defect). Message-text diff
+(report lines, line-numbers normalized): CLEARED exactly
+up_gshare ×4, _cfg_num_entries ×4 (judgment call 1's side
+effect), s_stores_pending_ext__1_0 ×1, s_stores_pending_ext__2_0
+×1; NEW: none; count changes: none. Per root: BPU 13→11,
+BAC 5→3, Frontend 20→18, O3Core 225→222, IEW 194→193.
+Generation-clean roots unchanged at 11; of their engines, 9 are
+byte-identical across the sweeps and 2 differ only in schedule
+transcription order (FTQ, RAS — next section).
+
+## Demo + FTQ
+
+Demo (PulseAccumCL): engine and fields BYTE-IDENTICAL vs
+baseline gen_engine; differential PASS (79, 5). FTQ
+(cfg_ftq_entries=8, cfg_max_threads=1): the engine differs from
+baseline ONLY in schedule transcription order, itemized:
+block-id assignment swaps (StorageManager 0 ↔ FTQ up_ftq 1);
+the ff phase orders the two independent commit blocks
+(up_ftq, SM up_storage_manager) in the opposite order;
+SCHED_UPDATE [2, 2, 3, 4] → [3, 4, 2, 2] — only the no-op
+(net/clk) dispatches move, the real update blocks keep their
+relative order; blk_FTQCL_up_ftq's emission position follows
+the id order. fields.json differs only inside its schedules
+section. Root cause: gen_engine transcribes `dut._sched`
+unchanged in both versions, and PyMTL3's elaborated order for
+dependency-independent entries varies with driver allocation
+history — proven with PyMTL3-only processes (no translator
+involved) producing BOTH RAS update orders ([RAS, SM] and
+[SM, RAS]) under different invocation patterns; each engine is
+self-consistent across runs. RASCL's clean-root engine differs
+the same way (its two up_process blocks swap transcription
+order; all block bodies byte-identical — the sorted-line diff
+is exactly the SCHED_UPDATE line). FTQ DIFFERENTIAL PASS on
+the new engine, so the reordered transcription is behaviourally
+inert for the tested stimulus; the same order variance exists
+in the Python model's own elaboration.
+
+## Regression fixtures
+
+c4, c5, c6, c7, m3, m4, ifa2, t1 — all PASS including every
+negative (c4 bad refused with 3 problems; c5/c6/c7/m3/ifa2 bad
+fixtures refused rc=2 with exactly their standing problems;
+t1's state-field negative refused rc=2).
+
+## Part 2 audit — the name-only fallback (instrumentation only)
+
+Method: a one-off patched copy (/tmp/gen_engine_audit.py) of
+the landed gen_engine that logs, per root, every identification
+that succeeds ONLY via the pass-2 name-only fallback
+(gen_engine.py:6037), run over the full 56-class sweep set
+(/tmp/run_audit.py; logs in /tmp/audit_logs). No behaviour
+change — the same key is chosen in the same order; nothing
+about the fallback changed in this landing.
+
+Result: **55 fallback identifications across 13 roots**; 43
+roots use it not at all.
+
+LEGITIMATE — 25, all standalone roots, all the same shape: the
+entry's function is defined in a base class's module and binds
+to the ROOT plan itself (the instance's own plan, which carries
+the inherited blocks). Pass 1 fails them only on its module
+arm (plan module = subclass module ≠ base module); the
+fallback lands on the right plan, right body, right instance.
+- BranchIQCL, FloatIQCL, VectorIQCL (5 each: up_commit,
+  up_process, up_fu_complete, up_fu_nack, up_fu_early_complete;
+  fn module o3.int_iq_cl).
+- ReadOperandBranch/Float/Int/Mem/VectorCL (2 each: up_commit,
+  up_process; fn module o3.read_operand_base_cl).
+Control case: MemIQCL defines its own up_process/up_commit in
+its own module → pass 1 → no fallback, no log.
+
+MISBINDINGS — 30: the entry binds to an UNRELATED component's
+plan; in an emitted engine the wrong body would run on the
+wrong instance and the entry's own block would never run.
+- BTB banks ×8 (fn module o3.btb_bank_v2_cl; the banks have no
+  plans — T2's territory): bank up_commit → BACV2's up_commit
+  (BAC, Frontend, O3Core trees) or BPredUnitV2CL's (BPU tree);
+  bank up_process → BPredUnitV2CL's up_process (all four trees).
+  (The pricing reported StorageManager's up_process as the
+  winner; measured, the first plan in iteration order carrying
+  the name is BPU's — the misbinding class is as priced, the
+  winning plan differs.)
+- ReadOperand-base entries in composed trees ×20 (IEW 10,
+  O3Core 10): the five RO children's up_commit entries →
+  StoreSetCL (IEW) / BACV2 (O3Core); their up_process entries →
+  LSQParentCL (IEW) / BPredUnitV2CL (O3Core).
+- PhysRegFile up_commit ×2 (IEW ff[4], O3Core ff[4]; fn module
+  o3.phys_reg_file_cl) → StoreSetCL / BACV2.
+
+Assessment: the fallback is load-bearing and correct exactly
+when the bound plan is the entry's own component plan (the
+inherited-block case). It misbinds whenever the entry's own
+plan is absent (banks) or loses the first-match name race
+inside a composed tree. The instrumentation records the
+binding outcome, not why pass 1 missed; the two mechanisms
+consistent with the evidence are pass 1's module arm rejecting
+inherited blocks (proven standalone) and absent plans (proven
+for the banks). A future ruling could make pass 1
+inheritance-aware (a block present in a plan's blocks matches
+regardless of which hierarchy module defined it — that alone
+retires the RO composed-tree misbindings and promotes the 25
+legitimate cases to pass 1) and refuse or warn when the
+fallback would bind across unrelated components. NOT changed
+here, per the brief.
+
+## Residue / boundaries
+
+- T2 (component-list children: Fetch per-thread machines, BTB
+  banks) remains posed as its own program; the banks' visible
+  identification problems and their 8 fallback misbindings both
+  belong to it.
+- Nested/wiring-mixed selection Ifs in _init_state (BPU
+  cpred_l2's block) — judgment call 2's boundary.
+- MMUCL's dc_leaves 'tuple' generator crash is the
+  user-deferred build-layer defect, untouched.
+- Battery not run (translator-only landing); nothing committed.
+
+# Schedule fallback fix F3 + rider P — LANDED + VERIFIED 2026-12-03
+
+User ruling (chat, 2026-12-03): "Rule F3 + rider P — one
+translator landing." ONE translator landing, gen_engine.py ONLY
+(pymtl3 submodule tools/codon_cl/gen_engine.py), no model files,
+UNCOMMITTED. Baseline md5 549b1ebd7b60d07bf9daa61b9695fe24
+(backup /tmp/gen_engine_pre_fb.py) → final md5
+2a4f55e0c9d2eeda6b141bf7f41e6725 (local mirror
+~/workspace/codon-demo/gen_engine.py synced). Priced in
+fallback_pricing.md: the T3+T1 audit's 55 name-only-fallback
+identifications decompose into three causes — the module arm
+(45), PRF's missing plan (×2, rider P), the banks' missing
+plans (×8, T2's territory). The battery was NOT run
+(translator-only, standing precedent).
+
+## F3 — ownership pass 0, restricted fallback, warning residue
+
+`build_schedules` now attributes every schedule entry to its
+owning component BEFORE the existing passes
+(`_tr_sched_owners` + `_tr_sched_fn_owner`, both new):
+
+- **The ownership walk** records, for every component instance
+  in the elaborated tree, its attribute path and every callable
+  attribute by identity (PyMTL3 assigns a construct-nested
+  block onto its instance, `s.up_commit = up_commit`). The walk
+  recurses into lists/tuples/dicts of components — list-held
+  children are components too; they simply have no plan.
+  Cycles are cut by a visited set (backref-held components are
+  recorded at their first path).
+- **Attribution** of a schedule function: by attribute
+  identity, else by `__self__` (bound methods — class-level
+  @update models, e.g. the demo), else by the captured
+  construct parameter `s` (a block closure's owner is the s it
+  closes over).
+- **Owner → plan** resolution: by the plan's own instance,
+  then by attribute path through the plan tree, then by class
+  (a config-absent child's plan is typed from a T1 oracle
+  instance, so instance identity alone cannot always find it).
+- **Pass 0:** an entry whose owner's plan carries the block
+  binds to `(owner_plan.key, nm)` directly. Inherited blocks
+  are included — extraction merges base-construct statements
+  into the subclass plan — whatever module the block's text
+  lives in. Pass 1's module arm can never agree for an
+  inherited block (base module vs subclass module); that is
+  what pushed all 45 onto the fallback.
+- **Restricted fallback:** the name-only pass survives only
+  under the inheritance rule — the winning plan's class must
+  be the owner's class or one of its base classes
+  (`plan.info.cls in type(owner).__mro__`). Pass 1 and the
+  kernel arm are unchanged.
+- **Residue (F3):** an entry whose owner is a real component
+  but no plan can carry its block gets an E′-class WARNING
+  (Diags.add_warning — never refuses) naming the entry, the
+  owner class, and its path, and drops to `__flip__`. A
+  foreign body running in the slot — the old fallback's
+  outcome — is strictly worse than the block not running.
+
+## Rider P — construct-local ImportFrom resolution
+
+`ModelInfo._collect_construct_imports` (new) walks the merged
+construct body and resolves every name bound by an import
+statement inside construct, against the class's own package
+for relative imports; failed resolutions are skipped (the name
+stays unresolvable, as before). `_callable_class` consults the
+table after the module dict and the bases' modules (and the
+bases' own tables). IEW's `from .phys_reg_file_cl import
+PhysRegFileCL` (iew_cl.py:478, the tree's only in-construct
+child import) now classifies `s.phys_reg_file` as a
+subcomponent: PRF gets its plan in IEW/O3Core trees and its
+entries bind by ownership. No model-side import hoist — the
+translator absorbs its own blind spot.
+
+## Fixture (new: /tmp/sibfix on whss5, package sibfx)
+
+BaseCL in its own module defines a construct-nested up_commit
+whose increment is a construct parameter; SibACL/SibBCL
+inherit it via super().construct; ForeignCL (own up_commit,
++100) is constructed FIRST in SibTopCL so its plan wins the
+old pass-2 race. Baseline evidence, all four arms:
+
+- **SibTopCL: generation CLEAN under the old engine (rc=0) but
+  the differential FAILS exactly as a misbinding must** —
+  foreign advances +300/tick (its block runs for all three
+  entries), the siblings never advance (python a=3,b=7 per
+  tick; engine a=0,b=0). Under F3: clean, DIFFERENTIAL PASS —
+  each sibling advances by its own step on its own instance.
+- **SibACL standalone** (the legitimate case): PASS under both
+  engines; under F3 it binds by pass 0 instead of fallback
+  luck.
+- **ImportTopCL (rider P arm):** baseline rc=2, 2 ERRORs (the
+  child invisible, no subcomponent). Under F3+P: rc=0,
+  0 problems, engine builds, DIFFERENTIAL PASS.
+- **ListTopCL (warning arm):** baseline rc=2, 2
+  cannot-identify ERRORs, 0 warnings. Under F3: 0 problems,
+  2 WARNINGs naming ListChildCL at .kids[0]/.kids[1], entries
+  dropped to __flip__.
+
+## Audit rerun — the decisive check
+
+Method: a one-off instrumented copy of the NEW gen_engine
+(/tmp/gen_engine_audit2.py, built by /tmp/make_audit2.py) logs
+every schedule entry's outcome (pass0 / pass1 / pass2r /
+kernel / warn / error) with its bound key and owner, over the
+full 56-class sweep set (/tmp/run_audit2.py; logs in
+/tmp/audit2_logs; analysis /tmp/analyze_audit2.py). Matching
+against the original audit is by (root, name, fn module)
+multiset — schedule indices permute between runs (the known
+PyMTL3 elaboration-order variance), so entry identity is
+(name, module, owner), not the phase index.
+
+Result: **all 55 original fallback identifications are in
+their designed outcome class, 0 problems** — 25 legitimate
+bind to the same own plan (now by pass 0), 20 composed RO
+entries rebind to their own RO plans by ownership, PRF ×2
+bind to PhysRegFileCL by pass 0, banks ×8 are warnings.
+**Restricted-fallback (pass2r) binds in the entire rerun: 0**
+— pass 0 + pass 1 covered everything attributable. Pass 0
+binds total 498, with **0 violations of the ownership
+invariant** (every pass-0 key's class is its owner's class,
+modulo the entry-type key suffix). Identification ERRORs in
+the rerun: 0.
+
+Warnings in the rerun: 13 — banks ×10 (8 composed + BTBv2
+standalone ×2) and **up_per_thread_fetch ×3, a finding beyond
+the priced set**: Fetch's per-thread children (owners at
+._cfg_per_thread[0], the dynamic-name family) were NOT in the
+audit's 55 because under the old engine their entries never
+bound at all — they were cannot-identify ERRORs in FetchCL,
+FrontendV2, and O3CoreCL (verified in the baseline sweep
+reports). Under F3 they convert ERROR → warning + __flip__,
+the same designed outcome as the banks (the block did not run
+under the ERROR either — the entry was skipped). Per-thread
+children are T2 territory, named in sched_record.md's residue.
+
+## Clean-engine identity (multiset method)
+
+The 11 generation-clean roots were generated with baseline
+and new gen_engine (/tmp/run_multiset.py) and compared by
+per-phase (plan.key, name) MULTISET from fields.json:
+**all 11 IDENTICAL, 0 diffs** — including FTQ and RAS, whose
+byte-level order variance the multiset separates from binding
+changes. No clean root's engine changed what runs. Demo
+(PulseAccumCL): engine BYTE-IDENTICAL, differential PASS.
+FTQ: differential PASS; the engine differs byte-wise only in
+block-function emission order (sorted-line diff empty; the
+SCHED arrays are byte-identical this run; multiset equal).
+
+## Regression fixtures
+
+c4, c5, c6, c7, m3, m4, ifa2, t1, ext3fix, cfgfix — all PASS
+including every negative fixture (12 DIFFERENTIAL PASS lines,
+no FAIL). sibfix as above.
+
+## Sweep (/tmp/cl_sweep_fb vs /tmp/cl_sweep_sched)
+
+Categorize: headline 266 → 265, unique keys 197 → 193,
+ERROR 188 → 185. Clean roots 11 → **12 (BTBv2CL is newly
+generation-clean**: its only 2 problems were the bank
+identifications, now warnings). Per-root problem counts:
+BTBv2CL 2 → 0, FetchCL 6 → 5, FrontendV2 18 → 17 (the
+cannot-identify instances cleared), BACV2 3 → 3 and
+BPredUnitV2CL 11 → 11 (their bank entries were silent binds,
+now warnings), warnings overall 2 → 15 (+10 banks, +3
+per-thread). The one generator crash is MMUCL's standing
+dc_leaves KeyError 'tuple' in both sweeps (user-deferred
+build-layer defect).
+
+**Rider P blast radius, measured exactly as priced:** IEWCL
+193 → 241 and O3CoreCL 222 → 269 problem instances. Proven
+(not asserted): the multiset of NEW problem messages in each
+parent report is EXACTLY PhysRegFileCL's 48 pre-existing
+standalone problems (multiset-equal, verified
+programmatically) — PRF is now a real subcomponent plan in
+those trees, and the standard sweep accounting repeats a
+subcomponent's problems in every parent's report. PRF's own
+standalone report is unchanged (48 problems in both sweeps).
+Zero genuinely new problem kinds; no new unique keys from the
+PRF surface (its problems were already keys).
+
+## Residue / boundaries
+
+- T2 (component-list emission) retires the warning residue
+  automatically when it lands: bank and per-thread entries
+  will have owners WITH plans and bind by pass 0. This
+  landing's restricted fallback is the "pass-2 constraint"
+  sub-item sched_pricing.md priced inside T2 — T2's price
+  drops by exactly it.
+- The restricted fallback never fired in the rerun (0 pass2r
+  binds); it remains as the guard for entries pass 0 cannot
+  attribute (e.g. a block closure whose owner walk is defeated
+  by an exotic holding shape), where it can now only bind
+  within the owner's class hierarchy.
+- Same-class sibling instances still share one class-keyed
+  plan (the standing plan-sharing limitation): their entries
+  bind to the shared plan by ownership, and run_blk dispatches
+  on the plan's path — unchanged from today's pass 1, and no
+  audited case has that shape.
+- Battery not run (translator-only landing); nothing
+  committed.
+
+# T2-a component-list emission (BTB shape) — LANDED + VERIFIED 2026-12-03
+
+User ruling (chat, 2026-12-03): T2 as one program in two
+sequential landings, T2-a then T2-b. This is T2-a ONLY (T2-b:
+Fetch's loop + f-string setattr + append shape, the element-alias
+substitution, the iteration form — a separate later landing, not
+built). Translator side only: gen_engine.py 2a4f55e0… →
+e8e00116… (~810 diff lines; backup /tmp/gen_engine_pre_t2a.py).
+No model files changed. Full record: t2a_record.md.
+
+## Mechanism
+
+A named s.<attr> whose elaborated value is a list of Components
+with a visible per-element construction call — a construct-local
+factory returning a list comprehension/literal (the _make_banks
+shape), a direct comprehension, or a direct literal list — is a
+COMPONENT LIST: element class from the call node (no annotation
+requirement), count from the elaborated instance cross-checked
+against the folded range bound (disagreement → not classified),
+per-element bindings = the call node's kwargs with the loop
+variable folded. One shared plan per (parent, class) from
+element 0, behind the MANDATORY verification gate: every element
+instance's field types must match the representative plan, else
+the list is not classified (a failed gate rolls back plans
+created during the resolution). Emission is per-element fields
+(banks_0, …) as ordinary sub-plans — plan_paths / run_blk /
+eng_reset / collect_leaves flow unchanged, and NO schedule code
+was touched: F3's pass 0 attributes the element entries by
+ownership once the plans exist. Body forms: literal index →
+element attribute; variable index → per-(list, method)
+_lst_ dispatcher on the owner plan (the _cal_ precedent,
+grandchild chains via M3 PASS included); gentime range loops →
+unrolling. A list used as data, or an element used as a value, is
+OUT_OF_DIALECT; find_bank (returns an element) stays unemitted —
+named follow-on, no translated-body caller.
+
+Judgment call the fixture forced (the no-fold rule): a parameter
+whose per-element binding differs from the plan's own binding is
+read from the child's _init_state ARGUMENT, never folded from the
+representative's literal — per-element _init_state args at the
+sites are necessary but not sufficient when the shared body
+folded another instance's value. Boundary: such a parameter must
+not feed a generation-time fold in the child's bodies (in-tree
+cfg_bank_id / cfg_tid are pure stored values). Rider:
+literal_node strips Enum members to their underlying values (7
+BTB_V2_TYPE_* sites; without it the BTB engine cannot build).
+
+## Fixture (new: /tmp/t2afix, package t2afx)
+
+Factory-built list of 3 leaves whose trajectories are
+cfg_step + cfg_id — element 0's bindings written for all elements
+FAIL the differential outright. Literal-index, variable-index
+dispatch and gentime-loop broadcast exercised; DIFFERENTIAL PASS.
+The fixture caught the fold defect above on its first run
+(elements 1–2 ran with cfg_id=0). Negatives: opaque factory (not
+classified, report byte-identical to baseline); divergent element
+field types (verification gate refuses, baseline outcome);
+data-use arm (exactly the 2 designed OUT_OF_DIALECT problems).
+
+## Verification
+
+- BTBv2 shipped outcome exactly as priced: 1 problem (the bank's
+  pre-existing _pending_read) + 0 warnings; clean roots 12 → 11
+  (BTBv2's fiction-correction). Gate-relaxed copy (never shipped)
+  emits a structurally real engine — BTBBankV2CL defined, banks_0
+  field, dispatchers, unrolled broadcast/sums — and at
+  cfg_num_banks=2, banks_1 with cfg_bank_id=1 and the body
+  reading the argument. The relaxed engine's build is blocked
+  only by itemized pre-existing bank-internal typing debt
+  (_pending_read payload typing; _make_lru_row helper signature;
+  _state_lru factory/field mismatch) — the deferred build-layer
+  family; the mechanism's build + differential proof is the
+  fixture's. BTBv2's multiset changes only by __flip__ → the two
+  bank block binds.
+- Audit rerun: pass0 498 → 508 (+10 bank binds), restricted
+  fallback 0, ownership violations 0, errors 0, warnings 3 =
+  exactly the per-thread entries (T2-b territory, untouched).
+- Sweep /tmp/cl_sweep_t2a vs /tmp/cl_sweep_fb: headline
+  265 → 263, keys 193 → 192, instances 927 → 931 (+5 bank
+  _pending_read as priced; −1 BPU _btb_window export-ABI key —
+  the bank call's return type is now determined through the
+  dispatcher), warnings 15 → 5. 0 unexplained new problems (the
+  3 new categorize keys are collision re-surfacings at the same
+  file:lines, verified at report level). MMU dc_leaves crash
+  unchanged.
+- The other 11 clean roots' schedule multisets identical; demo
+  engine byte-identical, differential PASS (79, 5); FTQ
+  differential PASS on a rebuilt engine.
+- Regression fixtures c4–c7, m3, m4, ifa2, t1, ext3fix, cfgfix,
+  sibfix all PASS incl. negatives — m3fix after the generalized
+  no-fold fix (its literal banks list now classifies; the shared
+  LeafCL plan had folded leaf_a's cfg_base), sibfix's ListTopCL
+  warnings retiring by the same design. Battery not run
+  (translator-only landing); nothing committed.
+
+# T2-b component-list emission (Fetch shape) — LANDED + VERIFIED 2026-12-03
+
+Second landing of the T2 program (ruling above: T2-a then T2-b).
+Translator side only: gen_engine.py e8e00116… → f40c672d…
+(~590 diff lines; backup /tmp/gen_engine_pre_t2b.py). No model
+files changed. Full record: t2b_record.md.
+
+## Mechanism
+
+- Loop extraction: a construct loop of exactly the Fetch shape —
+  s.<L> = []; for <v> in range(<bound>): <local> = <Cls>(...);
+  optional setattr(s, f"<pre>{<v>}<suf>", <local>);
+  s.<L>.append(<local>) — with no other statements in the body,
+  records the SAME component-list declaration as T2-a's factory
+  shape, plus the loop statement and the setattr's (prefix,
+  suffix) as the list's dynamic-name pattern. Resolution is
+  T2-a's unchanged (instance count cross-checked against the
+  folded bound, per-element bindings with the loop variable
+  folded, verification gate, no-fold rule — cfg_tid lands in
+  no_fold_params). Init emission skips the classified loop;
+  per-element construction is emitted at the s.<L> = [] site by
+  the existing component-list branch. No schedule code touched.
+  The fenced neighbour stays fenced: Fetch's interface /
+  gathering / wiring loops match no part of the shape, and the
+  _cfg_pt_* dynamic-name interface family is untouched.
+- Element alias (_clist_alias_analysis, one analysis shared by
+  the Scanner's exemption and the Emitter's rewrite): a local
+  bound to an element reference and used only as an attribute
+  base is substituted by the element reference (assignment
+  dropped). Strict qualification — not a parameter, every store
+  is an alias assignment, no nested-scope occurrence, every load
+  attribute-consumed, and a statement-list flow simulation finds
+  every load governed by an assignment whose index free names
+  are not rebound in between (poisoning). Fetch's multi-site
+  pattern (same local aliased in several loops of one body; the
+  index stored earlier in the same loop body) qualifies; failure
+  keeps the ordinary element-as-value refusal.
+- Iteration: for <x> in s.<F> qualifies when x occurs nowhere
+  outside the loop, is never stored inside it, and every load is
+  attribute-consumed; unrolled per element to literal references.
+- Dynamic names: bodies reach elements through the list (census);
+  a getattr(s, f"<pre>{<idx>}<suf>") matching a classified list's
+  recorded pattern, consumed by an attribute, is marked resolved
+  by the Scanner and rewritten by the Rewriter to s.<F>[<idx>] —
+  an alias of the element, not a dynamic-name mechanism; no other
+  dynamic name matches.
+
+## Fixture (new: /tmp/t2bfix, package t2bfx)
+
+LoopTopCL: 3 ElemCL children by the Fetch loop shape, trajectory
+cfg_step + cfg_tid (the no-fold discriminator). Bodies exercise
+the local-index alias, the parameter-index alias in a helper, a
+direct variable-index call, a dynamic-name call, and direct
+iteration. Generation clean, engine builds, differential PASS;
+baseline refuses it (2 problems + 3 warnings). Negatives —
+BadNameTopCL (setattr name not the plain fold of the loop
+variable) and BadBoundTopCL (loop over a pre-built list) — are
+not classified; their reports are byte-identical under baseline
+and new engines.
+
+## Verification
+
+- Audit rerun: the only outcome changes vs the T2-a rerun are
+  the 3 up_per_thread_fetch entries, warn → pass 0. Totals:
+  pass0 508 → 511, warnings 0, restricted-fallback binds 0,
+  errors 0, ownership violations 0. Schedule identification has
+  no warnings left; the sweep's remaining 2 warnings are the
+  unrelated StorageManager pair.
+- Sweep /tmp/cl_sweep_t2b vs /tmp/cl_sweep_t2a: instances
+  931 → 961, keys 192 → 191, warnings 5 → 2, clean roots
+  11 → 11. Deltas only in FetchCL / FrontendV2 / O3CoreCL
+  (+10 each): the message-text multiset diff is exactly PTF's
+  10 standalone problem texts ×3 — pre-existing problems
+  repeated in parent reports (rider-P pattern), proven; zero
+  texts removed or otherwise added. Keys −1 is the retired
+  O3Core warning's key; 0 gained. Fetch stays refused (its
+  _cfg_pt_* ×4 + _read_misa_c byte-identical). MMU dc_leaves
+  crash unchanged.
+- The 11 clean roots' schedule multisets identical; demo engine
+  byte-identical, differential PASS (79, 5); FTQ differential
+  PASS. Regression fixtures c4–c7, m3, m4, ifa2, t1, ext3fix,
+  cfgfix, sibfix, t2afix all PASS incl. negatives — t2afix
+  unmodified. Battery not run (translator-only landing);
+  nothing committed.
+- Size note: ~590 diff lines vs the priced +120–200 — the
+  alias flow simulation is the overage (Fetch's multi-site
+  aliases and in-loop index stores need governing-assignment +
+  staleness tracking, and the Scanner must run the identical
+  analysis); the extraction/iteration/dynamic-name/init pieces
+  are ~150 lines, inside the estimate.
+- The T2 program is complete: every censused list-held
+  component has element plans and the schedule-warning class
+  is empty. find_bank stays unemitted; the _cfg_pt_*
+  dynamic-name interface family remains its own fenced item.
+
+
+# S3 sibling plan-sharing guard — LANDED + VERIFIED 2026-12-03
+
+User ruling (chat, 2026-12-03): "Rule S1+D+G as the program —
+S3 as its first stage." This is S3 ONLY (the guard); S1+D+G
+remain the follow-on program. TRANSLATOR SIDE ONLY:
+`gen_engine.py` in the pymtl3 submodule working tree (baseline
+md5 `f40c672d…`, backup `/tmp/gen_engine_pre_s3.py`; landed
+md5 `b1353542…`, +172 diff lines, additions only). NO model
+files changed. UNCOMMITTED. Full record: s3_record.md.
+
+## Mechanism
+
+- At the plan-key hit in `_build_plan`'s subcomponent loop,
+  the site's computed bindings (about to be discarded for the
+  shared plan's) are compared against the plan's BY VALUE via
+  `_warn_sibling_bindings`; any difference → one E′-class
+  warning naming the class, the plan-owning instance's path,
+  the site's path, and each differing parameter with both
+  values. Warnings never refuse; generation is unchanged.
+- Value evaluation: literals/runtime payloads directly; an
+  expr binding is evaluated in its scope plan's construct
+  scope — ancestor parameter values computed recursively by
+  path to the root's runtime values, over the module namespace
+  (`_binding_value` / `_param_value`); indeterminable steps
+  make a parameter uncomparable, never differing. Gentime
+  compares by payload; cross-classified parameters (value at
+  one site, gentime factory at the other) report as a
+  difference by classification. Expression-text differences
+  with equal values stay silent (BTB cfg_ways / cfg_num_banks
+  at BPU defaults). Only sites whose instance exists in the
+  tree can warn (BPU l2 silent at default config, warns under
+  L2). Component-list elements never reach the hook (T2 owns
+  them); identical-value siblings (IEW IQs, Scoreboard ×11)
+  stay silent.
+- Size: +172 lines vs the priced ~40–70 — the overage is the
+  recursive scope evaluator (~90 lines with comments), the
+  comparison machinery S1 reuses as priced.
+
+## Verification
+
+- Fixture pairfix: exactly one warning (cfg_step, plan 3 vs
+  site 7); engine byte-identical to baseline; differential
+  still FAILS as at baseline (a +6/tick, b +0) — S3 is a
+  guard, not a fix, stated plainly in the record. New
+  negative arm (identical bindings): no warning.
+- Census (BPU at default / L2-gshare / L2-bimodal): every
+  audit-census pair warns exactly once per root where both
+  instances exist, with the audit's differing parameters —
+  BTB cfg_num_sets 16 vs 256 only; Gshare's five plus a sixth
+  the audit missed (cfg_shared_chkpt False vs True); Bimodal's
+  four; SM hist_buf caps (8, 1) vs (1, 2).
+- FINDING: RAS/IPred ckpt_sram warn on cfg_entry_factory —
+  a Name-passed factory classifies as an expr binding and
+  does NOT split the plan key (the audit's §5 key-split claim
+  holds only for Lambda site kwargs; its own probe B registry
+  showed one SM plan). The factories differ in value, so the
+  guard fires as designed: +2 warnings per BPU-containing
+  root beyond the priced count.
+- FINDING: FTQ gains NO warning — its tree holds exactly one
+  SM, on its own suffixed key; no key hit exists. The
+  tasking's contrary expectation is corrected in the record;
+  FTQ's report is 0 problems / 0 warnings and its
+  differential PASSes.
+- Sweep (/tmp/cl_sweep_s3 vs /tmp/cl_sweep_t2b): per-report
+  problems 961 → 961, problem-text multiset diff EMPTY,
+  full-text report diff identical except IQCL's entry-order
+  noise (baseline re-run produces a third ordering — proven
+  run-to-run variance). Warnings 2 → 14: exactly +3 in each of
+  BACV2 / BPredUnitV2CL / FrontendV2 / O3CoreCL, nowhere
+  else. Clean roots 11 → 11. MMU dc_leaves crash unchanged.
+- Clean-engine identity: 7 of 11 byte-identical; CacheCtrl /
+  FTQ / ITLB / RAS differ only by intra-phase schedule-entry
+  permutation (block-name multisets and field order
+  identical). Control-proven NOT an S3 action: baseline + one
+  dead never-called method reproduces RAS's exact permutation;
+  baseline + a comment does not; the S3 hook executes zero
+  times in RAS's tree. The transcription order follows the
+  translator's compiled footprint — the standing FTQ/RAS
+  order-variance class. Demo engine byte-identical,
+  differential PASS (79, 5); FTQ differential PASS.
+- Regression fixtures c4–c7, m3, m4, ifa2, t1, ext3fix,
+  cfgfix, sibfix, t2afix, t2bfix: all PASS incl. negatives.
+  Battery not run (translator-only landing); nothing
+  committed.
+
+# S1+D sibling plan-sharing fix — LANDED + VERIFIED 2026-12-03
+
+User ruling (chat, 2026-12-03): "Rule S1+D — one translator
+landing, ckpt_sram as named residue." This is S1 (no-fold
+generalization) + D (per-instance dispatch); G remains the
+program's following stage. TRANSLATOR SIDE ONLY:
+`gen_engine.py` in the pymtl3 submodule working tree (baseline
+md5 `b1353542…`, backup `/tmp/gen_engine_pre_s1d.py`; landed
+md5 `3aca8a5c…`, +231/−36 diff lines). NO model files
+changed. UNCOMMITTED. Full record: s1d_record.md.
+
+## Mechanism
+
+- S1: at the plan-key hit, every site's bindings are recorded
+  on the parent plan (`site_bindings`, unconditionally —
+  stage G consumes the store). A pair is ACTED ON iff every
+  differing parameter is value-classified at both sites (a
+  gentime/cross-classified difference blocks — cfg_entry_
+  factory above all: called, not read, key-shaping, unruled
+  stage F), the site is a top-level construct assignment
+  (guarded sites are G's), and the T2-a field-type gate
+  passes for the site instance. Acted on: differing params
+  join the shared plan's `no_fold_params`, the site is marked
+  live, both init arms deliver its recorded bindings, and
+  the S3 warning retires. Not acted on: warning and today's
+  emission stand. S3's comparison is reused verbatim
+  (`_sibling_diffs`); the warning text is unchanged.
+- D: pass 0's dispatch key keeps the owner pass 0 already
+  attributed — (plan.key, block, owner engine path), the
+  path derived by a segment-wise plan-tree walk
+  (`.btb.banks[0]` → `.btb.banks_0`); untranslatable →
+  legacy ownerless key. First-encounter id assignment
+  preserved; block functions deduplicated by (plan, block);
+  fields.json `block_ids` names extend with `@<path>` (no
+  in-repo parser consumes them — grep-verified).
+  gen_extract untouched, flagged as that program's
+  follow-on.
+- UNPRICED FACE the fixture forced: `plan_paths` rendered
+  the shared plan's canonical path at every occurrence, so
+  eng_reset pulsed the FIRST sibling's reset for all and
+  never the others' (pre-existing in the baseline engine,
+  invisible while b never ticked). Fixed by accumulating
+  the traversal path — measured byte-neutral on all 11
+  clean roots (no duplicated pulse exists in any baseline
+  clean eng_reset). Recorded as a judgment call in
+  s1d_record.md.
+
+## Verification
+
+- pairfix: PairTopCL generation clean, ZERO warnings,
+  DIFFERENTIAL PASS (a +3/tick, b +7/tick; SCHED_FF [0,1],
+  per-owner run_blk arms, per-instance reset pulses).
+  New arms: PairWideTopCL (field-type gate refuses —
+  warning persists, outcome bit-identical to baseline) and
+  PairFacTopCL (factory — warning persists verbatim naming
+  only cfg_entry_factory; engine delta is exactly D's arm
+  + the reset pulse). PairSameCL still silent.
+- SM split (probe): BPU/BAC — the plain SM plan's two
+  blocks go 1 shared id → 4 owner ids each (chkpt,
+  ras.ckpt_sram, hist_buf, ipred.ckpt_sram). Warnings:
+  default BPU 3 → 2 (hist_buf retired); L2 gshare/bimodal
+  geometries keep BTB/Gshare/Bimodal warnings (guarded —
+  G's), ckpt_sram persists everywhere.
+- Clean engines: 8/11 BYTE-IDENTICAL; CacheCtrl/FTQ/RAS
+  differ only by intra-phase schedule permutation
+  (canonical skeleton + per-phase (name, path) multisets
+  identical) — the footprint class, re-proven by the
+  dead-method control (baseline + one dead method
+  reproduces the S1+D CacheCtrl engine byte-for-byte, and
+  permutes RAS/FTQ against the original baseline the same
+  way). Demo engine byte-identical + differential PASS;
+  FTQ differential PASS on the permuted engine.
+- Scoreboard/RAS rebuilt-engine differential NOT runnable:
+  neither engine compiles at BASELINE either (duplicate
+  data attribute — deferred build-layer family; identical
+  error, identical line, on the baseline engines). Named
+  as owed to the build-layer program in the record; the
+  multi-instance differential is discharged by pairfix +
+  sibfix.
+- Regression fixtures c4–c7, m3, m4, ifa2, t1, ext3fix,
+  cfgfix, sibfix, t2afix, t2bfix: all PASS incl. negatives,
+  unmodified.
+- Sweep (/tmp/cl_sweep_s1d vs /tmp/cl_sweep_s3): problems
+  961 → 961, problem-text multiset diff EMPTY; headline
+  263 → 263, keys 192 → 192 identical sets; warnings
+  14 → 10 (exactly the 4 hist_buf retirements); clean
+  roots 11 → 11; MMU dc_leaves crash unchanged. Battery
+  not run (translator-only); nothing committed.
+
+# G sibling plan-sharing, guarded sites — LANDED + VERIFIED 2026-12-03 (program CLOSED)
+
+User ruled the sibling plan-sharing program S3 → S1+D → G
+(2026-12-03); S3 and S1+D landed and verified; the user
+said "go" for G. Translator side only (gen_engine.py
+3aca8a5c… → 8b88434c…, +371/−4 lines; backup
+/tmp/gen_engine_pre_g.py). NO model files. UNCOMMITTED.
+Record: g_record.md.
+
+## Mechanism
+
+- The guarded act (Translator._sibling_act_guarded, at
+  the same key hit, after _sibling_act): S1's test (ii)
+  is replaced by reachability — the site's Assign must be
+  reachable from top-level construct statements by
+  descending through ast.If bodies/orelse ONLY
+  (_guard_chain; the emitter replays exactly that chain).
+  Tests (i)/(iii) are S1's unchanged (site instance
+  present; all differing params value-classified — a
+  factory difference still blocks; field-type gate). On
+  act: textually differing params join no_fold_params,
+  the site is marked sibling_live + guarded_live, the
+  S3 warning retires.
+- Correction on the record: the S1+D pricing provided
+  guarded sites' params already sat in no_fold_params
+  under S1 — they did not (_sibling_act returns at test
+  (ii) before its registration loop; baseline probe:
+  BTBv2CL/GshareV2CL no_fold_params EMPTY under L2). G
+  performs the registration itself as part of acting.
+- The gate correction (_g_types_match): the unmodified
+  T2-a gate compares raw elaborated types, and BTBv2CL's
+  banks reads UNKNOWN on the plan side (component-list
+  resolution deletes the field from field_types) vs
+  ('list', ('component', 'BTBBankV2CL')) at the l2 site —
+  it would refuse every pair whose child holds a
+  component list. The corrected gate compares
+  component-list fields by element count; every other
+  field exactly as _elem_types_match (unmodified).
+- Guard-off delivery (Plan.guarded_off): a key-hit site
+  whose instance is absent (guard off at elaboration) has
+  no pair and no warning — but its verbatim replay does
+  not compile in ANY tree (baseline: the fixture's
+  flag-off engine fails to build), so the site is
+  registered for emission delivery from recorded
+  bindings under the replayed guard. No no-fold
+  registration (instance absent, unscheduled,
+  unreachable in-contract). In-tree: BPU's l2 under
+  default configs, in refusing roots.
+- The emission surgery (Emitter; Plan.site_stmts records
+  every site's Assign at build time): _g_surgeried
+  locates a deliverable guarded site by node identity
+  through Ifs only, deep-copies the enclosing statement,
+  and _g_walk rewrites the copy — a site Assign becomes
+  _g_site_stmts (construction + _init_state with the
+  site's recorded bindings, kwargs exactly as
+  _emit_sub_construction, callback substitutions
+  included, gentime excluded), and a nested selection If
+  folds to its taken branch (the _fold_selected_if
+  precedent). The surgeried statement then runs through
+  the UNCHANGED _emit_init_stmt pipeline: guard and
+  non-site statements render bit-identically; only the
+  sites change. _g_emit_folded delivers guarded-live
+  sites on the folded-branch path.
+
+## Verification
+
+- Fixture (new /tmp/gfix, guardfx): baseline — flag-on
+  clean + 1 warning but engine FAILED TO BUILD (verbatim
+  kwargs construction); flag-off clean, build failed
+  identically; seltop 1 warning, build failed. Under G:
+  flag-on clean, ZERO warnings, DIFFERENTIAL PASS (a +3,
+  b +7, per-owner dispatch, per-instance reset pulses);
+  flag-off clean, no warning, DIFFERENTIAL PASS on a
+  alone (engine b stays 0, unscheduled, asserted);
+  PairSelTopCL clean, 0 warnings, DIFFERENTIAL PASS
+  (outer guard replayed, nested selection folded — no
+  OtherLeafCL named in the engine); PairGuardWideTopCL
+  (gate-failure negative) report BYTE-IDENTICAL to
+  baseline (warning persists, refusal identical).
+- In-tree (L2-config BPU probes; BPU still refuses
+  overall for its other standing problems — problems
+  9 → 9 in the full pipeline — so the emitted text +
+  warning retirement are the proof, as priced): the
+  three pairs' warnings RETIRE in every geometry —
+  gshare L2 warnings 4 → 2 (BTB l2 + Gshare cpred_l2;
+  BTB no_fold {cfg_num_banks, cfg_num_sets, cfg_ways},
+  Gshare its six), bimodal-pair L2 4 → 2 (Bimodal its
+  four), mixed L2 (cpred_l2 a first instance, no pair)
+  only l2 acts, default config guarded_off={l2}. The 2
+  remaining warnings per L2 tree are the ckpt_sram
+  factory pair. Emitted init text diff vs baseline is
+  EXACTLY the two guarded sites: `self.l2 = BTBv2CL()`
+  + `self.l2._init_state(cfg_num_sets=cfg_btb_num_sets *
+  cfg_l2_sets_multiplier, …)` and
+  `self.cpred_l2 = GshareV2CL()` +
+  `_init_state(…, cfg_shared_chkpt=True, …)` under the
+  replayed guards.
+- Clean engines: 9/11 BYTE-IDENTICAL; ITLBCL and RASCL
+  permutation-only by canonical comparison (block
+  functions, per-phase multisets, rest all equal) — the
+  footprint class. Demo engine byte-identical +
+  differential PASS (79, 5); FTQ differential PASS.
+- Regression fixtures c4–c7, m3, m4, ifa2, t1, ext3fix,
+  cfgfix, sibfix, t2afix, t2bfix, pairfix (all arms):
+  all PASS incl. negatives, unmodified.
+- Sweep (/tmp/cl_sweep_g vs /tmp/cl_sweep_s1d, message
+  text): problems 961 → 961, warnings 10 → 10, both
+  multiset diffs EMPTY; headline 263, keys 192; clean
+  roots 11; MMU dc_leaves crash unchanged. The empty
+  default-sweep delta is designed (the guarded pairs do
+  not exist at default config).
+- Census/boundaries: the tree's only guarded component
+  sites are BPU's and FrontendV2's fetch/decode (first
+  instances, not pairs — untouched, keep verbatim
+  emission; a general guarded-construction fix is
+  unpriced). Non-If enclosures are not G-deliverable
+  (none in-tree). Nested selection arms carrying
+  non-assignment statements (cpred_l2's) do not fold —
+  both guards replay, the selected site is delivered
+  inside the taken arm; unselected arms unchanged from
+  today. Callback wiring at guarded sites is built for
+  parity but unexercised in-tree (BPU callback_wiring
+  empty, probe-verified).
+- PROGRAM CLOSED: S3 + S1+D + G. A shared plan serves
+  two instances silently in exactly one remaining case —
+  the factory-valued difference (ckpt_sram, 8 warnings) —
+  and that case is neither silent (the S3 warning stands)
+  nor unrecorded: its named fix is a plan-key split on
+  Name-passed factory identity (stage F, UNRULED, out of
+  this landing). Battery not run (translator-only);
+  nothing committed.
+
+
+# Singles batch — LANDED + VERIFIED 2026-12-03
+
+Five unrelated one-key sweep problems as ONE model-side landing
+(user ruled 2026-12-03: all five, ft_len as P-c, Group S as S-a).
+Model + test files only; gen_engine.py untouched (md5 8b88434c…).
+Record: singles_record.md; pricing: singles_pricing.md.
+
+## The five edits
+
+- WriteBack lambda (write_back_cl.py, up_process): the
+  sorted(key=lambda) becomes a sort of (alloc_no, position, slot)
+  triples fed by a generator expression over enumerate(); the
+  position tiebreak is exactly the stable sort's placement order.
+- Frontend (frontend_cl.py): the in-body BACBackwardCtrlBus import
+  deleted — redundant; the module-level import (:44-47) is
+  unconditional (verified).
+- Fetch (fetch_cl.py): the dead assignment s._read_misa_c =
+  _read_misa_c deleted — full-tree grep verified no reader exists;
+  the closure is consumed only via its local name.
+- ft_len P-c (per_thread_fetch_cl.py): @property deleted,
+  FetchTargetStamp.ft_len is a plain method; dataclass surface
+  unchanged; the two test read sites (test_fetch_v2_ft_stamped_pdb
+  :211, :248 — the only readers in the tree, verified) gained ().
+- Group S S-a (bpred_unit_v2_cl.py): _pending_released_rows
+  List[Set[int]] -> List[List[int]] via the construct-local factory
+  _make_released_rows() -> List[List[int]] (the _make_pending_resolve
+  idiom, const_func marker, docstring recording that duplicates are
+  possible and inert); construct + reset via the factory, take
+  = [], the two .add sites -> .append. bac_v2_cl.py unchanged.
+  test_bpu_v2_released_rows.py: exactly the 7 set-equality
+  assertions set-normalized.
+
+## Verification
+
+- Checker (multiset vs each file's own baseline): write_back,
+  frontend, fetch, per_thread_fetch IDENTICAL; bpred_unit_v2
+  strictly better (30 -> 28 errors: the R_FV12 on the field's init
+  and the reset ListComp R_FV04 cleared; the two .append sites
+  carry allow=R24 waivers in the rename/fetch idiom — no new
+  violation of any rule). Formulation note: the tuple sort was
+  first written with a list comprehension, which added an R_FV04;
+  the shipped generator-expression form is outside R_FV04's target
+  types and clears the sweep key.
+- Block tests (own invocation per dir, baselines captured
+  pre-edit): WriteBack 101, FrontEnd 21, Fetch 272, BPredUnitV2
+  696 + 2 xfailed, BACV2 134 — all identical to baseline.
+- Full battery (37 dirs): 3,510 passed, 0 failed, 3 xfailed
+  (BPredUnitV2 2 + Testbench 1) — exactly the standing baseline.
+- Sweep (/tmp/cl_sweep_singles vs /tmp/cl_sweep_g, message text):
+  exactly the 5 priced keys clear (16 instances) PLUS the
+  released_rows_tid export-ABI knock-on the pricing named as
+  possible (x1, BPredUnitV2CL — the take's return type is now
+  determinable); ZERO new problems. Keys 192 -> 186, headline
+  263 -> 256, instances 971 -> 954. Warnings 10 -> 10, clean
+  roots 11 -> 11, MMU dc_leaves crash unchanged. All five remain
+  report-level in-tree, as priced. Nothing committed.

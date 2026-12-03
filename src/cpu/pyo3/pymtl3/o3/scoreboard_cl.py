@@ -13,13 +13,15 @@ squash + intra-group RAW bypass (Spec §3.4, §4.4).
   Layer 5: @update_ff up_commit — commits pending_* → state_* via priority
            arbitration (squash > unset > wb), clears pending_*.valid
 
-Per-slot CalleeIfcCL methods (Spec §2.2 positional indexing):
-  - unsetReg_<i>_<d>:    i ∈ [0,MaxRenameWidth), d ∈ [0,MaxDestRegs)
-  - setReg_<w>_<d>:      w ∈ [0,SbWbSetPeak_Int), d ∈ [0,MaxDestRegs)
-                         (legacy lane labels; ADR-0057 §7 routes the
-                         request by its register class, not by lane)
-  - setRegSquash_<s>_<d>:s ∈ [0,SquashWidth),     d ∈ [0,MaxDestRegs)
-  - getReg_<i>_<s>:      i ∈ [0,MaxRenameWidth), s ∈ [0,MaxSrcRegs)
+Per-slot CalleeIfcCL methods, held in named interface arrays
+(Spec §2.2 positional indexing; element [i][d] is the port the
+pre-array form installed under the synthesized name <name>_<i>_<d>):
+  - unsetReg[i][d]:    i ∈ [0,MaxRenameWidth), d ∈ [0,MaxDestRegs)
+  - setReg[w][d]:      w ∈ [0,SbWbSetPeak_Int), d ∈ [0,MaxDestRegs)
+                       (legacy lane labels; ADR-0057 §7 routes the
+                       request by its register class, not by lane)
+  - setRegSquash[s][d]:s ∈ [0,SquashWidth),     d ∈ [0,MaxDestRegs)
+  - getReg[i][s]:      i ∈ [0,MaxRenameWidth), s ∈ [0,MaxSrcRegs)
 
 ADR-0057 §7: pending_wb_set is partitioned per register class, each
 partition sized at the class's production peak (all writers of the class
@@ -343,7 +345,8 @@ class ScoreboardCL(Component):
         s.sb_reset = CalleeIfcCL(method=_sb_reset_method, rdy=_sb_reset_rdy)
 
         # -------------------------------------------------------------------
-        # Layer 1: getReg_<i>_<s> combinational CalleeIfcCL (Spec §1.2, §3.4)
+        # Layer 1: getReg interface array, element [i][s]
+        # (combinational CalleeIfcCL; Spec §1.2, §3.4)
         # Returns (state[idx] | sq_bypass) & ~unset_bypass.
         # Same-cycle bypass consults pending_sq_set (squash) and
         # pending_unset (intra-group RAW); NOT pending_wb_set (Spec §3.4).
@@ -361,35 +364,32 @@ class ScoreboardCL(Component):
             """
             return SBQueryResp()
 
-        def _make_getReg_method(slot_idx):
-            def method(phys_reg):
-                idx = phys_reg.flat_index
-                # Spec §2.3 short-circuit
-                if s.cfg_is_always_ready[idx]:
-                    return 1
-                # Spec §3.4: sq_bypass = OR over pending_sq_set
-                sq_bypass = 0
-                for j in range(s.cfg_pending_sq_set_size):
-                    if (
-                        s.pending_sq_set[j].valid
-                        and s.pending_sq_set[j].phys_reg.flat_index == idx
-                    ):
-                        sq_bypass = 1
-                        break
-                # Spec §3.4, §4.4: unset_bypass = OR over pending_unset
-                unset_bypass = 0
-                for j in range(s.cfg_pending_unset_size):
-                    if (
-                        s.pending_unset[j].valid
-                        and s.pending_unset[j].phys_reg.flat_index == idx
-                    ):
-                        unset_bypass = 1
-                        break
-                return (
-                    s.state_reg_scoreboard[idx] | sq_bypass
-                ) & ~unset_bypass
-
-            return method
+        def _getReg_method(phys_reg):
+            idx = phys_reg.flat_index
+            # Spec §2.3 short-circuit
+            if s.cfg_is_always_ready[idx]:
+                return 1
+            # Spec §3.4: sq_bypass = OR over pending_sq_set
+            sq_bypass = 0
+            for j in range(s.cfg_pending_sq_set_size):
+                if (
+                    s.pending_sq_set[j].valid
+                    and s.pending_sq_set[j].phys_reg.flat_index == idx
+                ):
+                    sq_bypass = 1
+                    break
+            # Spec §3.4, §4.4: unset_bypass = OR over pending_unset
+            unset_bypass = 0
+            for j in range(s.cfg_pending_unset_size):
+                if (
+                    s.pending_unset[j].valid
+                    and s.pending_unset[j].phys_reg.flat_index == idx
+                ):
+                    unset_bypass = 1
+                    break
+            return (
+                s.state_reg_scoreboard[idx] | sq_bypass
+            ) & ~unset_bypass
 
         def _getReg_rdy():
             # Permanently asserted — Scoreboard is always queryable.
@@ -398,21 +398,20 @@ class ScoreboardCL(Component):
         # Pre-allocate per-slot SBQueryResp (for CalleeIfcCL Type=R28)
         _query_resp_template = _make_sb_query_resp()
 
-        # Create getReg_<i>_<s> methods
-        for i in range(cfg_max_rename_width):
-            for src in range(cfg_max_src_regs):
-                slot = i * cfg_max_src_regs + src
-                setattr(
-                    s,
-                    f"getReg_{i}_{src}",
-                    CalleeIfcCL(
-                        method=_make_getReg_method(slot),
-                        rdy=_getReg_rdy,
-                    ),
-                )
+        # Create the getReg interface array. The read is
+        # slot-independent (the old factory never used its slot
+        # argument), so every element shares the one plain def.
+        s.getReg = [
+            [
+                CalleeIfcCL(method=_getReg_method, rdy=_getReg_rdy)
+                for src in range(cfg_max_src_regs)
+            ]
+            for i in range(cfg_max_rename_width)
+        ]
 
         # -------------------------------------------------------------------
-        # Layer 1: unsetReg_<i>_<d> CalleeIfcCL (Spec §1.1, §3.1)
+        # Layer 1: unsetReg interface array, element [i][d]
+        # (CalleeIfcCL; Spec §1.1, §3.1)
         # Buffers to pending_unset[i*MaxDestRegs + d].
         # Short-circuits when is_always_ready[idx] (Spec §2.3).
         # -------------------------------------------------------------------
@@ -431,17 +430,18 @@ class ScoreboardCL(Component):
         def _unsetReg_rdy():
             return True
 
-        for i in range(cfg_max_rename_width):
-            for d in range(cfg_max_dest_regs):
-                slot = i * cfg_max_dest_regs + d
-                setattr(
-                    s,
-                    f"unsetReg_{i}_{d}",
-                    CalleeIfcCL(
-                        method=_make_unsetReg_method(slot),
-                        rdy=_unsetReg_rdy,
+        s.unsetReg = [
+            [
+                CalleeIfcCL(
+                    method=_make_unsetReg_method(
+                        i * cfg_max_dest_regs + d
                     ),
+                    rdy=_unsetReg_rdy,
                 )
+                for d in range(cfg_max_dest_regs)
+            ]
+            for i in range(cfg_max_rename_width)
+        ]
 
         # -------------------------------------------------------------------
         # ADR-0057 §7: class routing for wb-set placement.  The class of
@@ -495,35 +495,33 @@ class ScoreboardCL(Component):
             )
 
         # -------------------------------------------------------------------
-        # Layer 1: setReg_<w>_<d> CalleeIfcCL (Spec §1.1, §3.2)
+        # Layer 1: setReg interface array, element [w][d]
+        # (CalleeIfcCL; Spec §1.1, §3.2)
         # ADR-0057 §7: the (w, d) lane is a legacy label only — placement
         # routes by the request's register class (see _wb_place).
         # Short-circuits when is_always_ready[idx].
         # -------------------------------------------------------------------
 
-        def _make_setReg_method(slot_idx):
-            def method(phys_reg):
-                _wb_place(phys_reg, phys_reg.flat_index)
-
-            return method
+        def _setReg_method(phys_reg):
+            _wb_place(phys_reg, phys_reg.flat_index)
 
         def _setReg_rdy():
             return True
 
-        for w in range(cfg_wb_lanes):
-            for d in range(cfg_max_dest_regs):
-                slot = w * cfg_max_dest_regs + d
-                setattr(
-                    s,
-                    f"setReg_{w}_{d}",
-                    CalleeIfcCL(
-                        method=_make_setReg_method(slot),
-                        rdy=_setReg_rdy,
-                    ),
-                )
+        # The (w, d) lane never selected the placement (the old
+        # factory's slot argument was unused), so every element
+        # shares the one plain def.
+        s.setReg = [
+            [
+                CalleeIfcCL(method=_setReg_method, rdy=_setReg_rdy)
+                for d in range(cfg_max_dest_regs)
+            ]
+            for w in range(cfg_wb_lanes)
+        ]
 
         # -------------------------------------------------------------------
-        # Layer 1: setRegSquash_<s>_<d> CalleeIfcCL (Spec §1.1, §3.3)
+        # Layer 1: setRegSquash interface array, element [s][d]
+        # (CalleeIfcCL; Spec §1.1, §3.3)
         # Buffers to pending_sq_set[s*MaxDestRegs + d].
         # Short-circuits when is_always_ready[idx].
         # -------------------------------------------------------------------
@@ -542,17 +540,18 @@ class ScoreboardCL(Component):
         def _setRegSquash_rdy():
             return True
 
-        for sq in range(cfg_squash_width):
-            for d in range(cfg_max_dest_regs):
-                slot = sq * cfg_max_dest_regs + d
-                setattr(
-                    s,
-                    f"setRegSquash_{sq}_{d}",
-                    CalleeIfcCL(
-                        method=_make_setRegSquash_method(slot),
-                        rdy=_setRegSquash_rdy,
+        s.setRegSquash = [
+            [
+                CalleeIfcCL(
+                    method=_make_setRegSquash_method(
+                        sq * cfg_max_dest_regs + d
                     ),
+                    rdy=_setRegSquash_rdy,
                 )
+                for d in range(cfg_max_dest_regs)
+            ]
+            for sq in range(cfg_squash_width)
+        ]
 
         # -------------------------------------------------------------------
         # Layer 1 (bundle): ADR 0007 — Bundle-level CalleeIfcCL ports.
@@ -652,7 +651,7 @@ class ScoreboardCL(Component):
         # --- query_req: bundle from Rename.sb_query (RenameScoreboardQueryReq)
         # Returns RenameScoreboardQueryResp. Iterates sb_query_valid[] +
         # sb_query_phys_reg[] and computes per-slot readiness using the same
-        # logic as getReg_<i>_<s>: (state | sq_bypass) & ~unset_bypass.
+        # logic as getReg[i][s]: (state | sq_bypass) & ~unset_bypass.
         def _query_req_method(req):
             _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
             # cl_check: allow=R32 -- message-dataclass constructor
@@ -716,18 +715,16 @@ class ScoreboardCL(Component):
         # serializing regs.
         #
         # ADR 0025: producers pass dest_phys_reg as a flat_index (int)
-        # from WBInfo.dest_phys_reg[d]. Older code passed a PhysRegId.
-        # Accept both: int (flat_index) or PhysRegId (.flat_index attr).
+        # from WBInfo.dest_phys_reg[d]. The PhysRegId form was legacy
+        # compat for pre-ADR producers; producer normalization
+        # (2026-12-03) removed it — the channel carries int only.
         # Internally store a PhysRegId so downstream consumers (Tier 3
         # wb_hit check) can uniformly access .flat_index.
         def _wb_set_req_method(phys_reg):
             _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
-            if isinstance(phys_reg, int):
-                flat = phys_reg
-                # cl_check: allow=R32
-                phys_reg = PhysRegId(flat_index=flat)
-            else:
-                flat = phys_reg.flat_index
+            flat = phys_reg
+            # cl_check: allow=R32
+            phys_reg = PhysRegId(flat_index=flat)
             idx = flat
             j = _wb_place(phys_reg, idx)
             if j >= 0 and idx == _sb_trace_idx:
@@ -768,7 +765,7 @@ class ScoreboardCL(Component):
         bundle_constraints = []
         for gi in range(cfg_max_rename_width):
             for gs in range(cfg_max_src_regs):
-                get_port = getattr(s, f"getReg_{gi}_{gs}")
+                get_port = s.getReg[gi][gs]
                 bundle_constraints.append(M(s.unset_req) < M(get_port))
                 bundle_constraints.append(M(s.unset_req.rdy) < M(get_port))
                 bundle_constraints.append(M(s.set_req) < M(get_port))
@@ -777,7 +774,7 @@ class ScoreboardCL(Component):
         # pending writes for bypass). Spec §3.4, §4.4.
         for gi in range(cfg_max_rename_width):
             for gs in range(cfg_max_src_regs):
-                get_port = getattr(s, f"getReg_{gi}_{gs}")
+                get_port = s.getReg[gi][gs]
                 bundle_constraints.append(M(s.unset_req) < M(s.query_req))
                 bundle_constraints.append(M(s.set_req) < M(s.query_req))
                 bundle_constraints.append(M(s.query_req) < M(get_port))
@@ -793,20 +790,20 @@ class ScoreboardCL(Component):
         constraints_list = []
         for i in range(cfg_max_rename_width):
             for d in range(cfg_max_dest_regs):
-                unset_port = getattr(s, f"unsetReg_{i}_{d}")
+                unset_port = s.unsetReg[i][d]
                 for gi in range(cfg_max_rename_width):
                     for gs in range(cfg_max_src_regs):
-                        get_port = getattr(s, f"getReg_{gi}_{gs}")
+                        get_port = s.getReg[gi][gs]
                         constraints_list.append(M(unset_port) < M(get_port))
                         constraints_list.append(
                             M(unset_port.rdy) < M(get_port)
                         )
         for sq in range(cfg_squash_width):
             for d in range(cfg_max_dest_regs):
-                sq_port = getattr(s, f"setRegSquash_{sq}_{d}")
+                sq_port = s.setRegSquash[sq][d]
                 for gi in range(cfg_max_rename_width):
                     for gs in range(cfg_max_src_regs):
-                        get_port = getattr(s, f"getReg_{gi}_{gs}")
+                        get_port = s.getReg[gi][gs]
                         constraints_list.append(M(sq_port) < M(get_port))
                         constraints_list.append(M(sq_port.rdy) < M(get_port))
         if constraints_list:
@@ -935,14 +932,14 @@ class ScoreboardCL(Component):
         producer_constraints = []
         for i in range(cfg_max_rename_width):
             for d in range(cfg_max_dest_regs):
-                unset_port = getattr(s, f"unsetReg_{i}_{d}")
+                unset_port = s.unsetReg[i][d]
                 producer_constraints.append(M(unset_port) < M(s.get_producer))
                 producer_constraints.append(
                     M(unset_port.rdy) < M(s.get_producer)
                 )
         for sq in range(cfg_squash_width):
             for d in range(cfg_max_dest_regs):
-                sq_port = getattr(s, f"setRegSquash_{sq}_{d}")
+                sq_port = s.setRegSquash[sq][d]
                 producer_constraints.append(M(sq_port) < M(s.get_producer))
                 producer_constraints.append(M(sq_port.rdy) < M(s.get_producer))
         if producer_constraints:
@@ -954,7 +951,7 @@ class ScoreboardCL(Component):
         #
         # The per-slot constraints above are INEFFECTIVE because Rename uses
         # the BUNDLE ports (unset_req, set_req), not the per-slot ports
-        # (unsetReg_*, setRegSquash_*).  Without these bundle constraints,
+        # (unsetReg[*][*], setRegSquash[*][*]).  Without these bundle constraints,
         # the scheduler can run get_producer BEFORE unset_req/set_req,
         # causing get_producer to miss the pending_unset/pending_sq_set
         # entries and return stale state_reg_scoreboard (ready=True).

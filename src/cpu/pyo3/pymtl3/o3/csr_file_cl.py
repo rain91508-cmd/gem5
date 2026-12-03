@@ -678,7 +678,7 @@ class CSRFileCL(Component):
 
         # D9: pending fflags SRAM write slots (2 write ports, registered).
         # Each slot is (phys_idx, value) or None. Written by CalleeIfcCL
-        # fflags_write_<w>, consumed/cleared by @update_ff (up_fflags_write).
+        # fflags_write[w], consumed/cleared by @update_ff (up_fflags_write).
         # cl_check: const_func
         def _make_fflags_pending() -> List[Optional[Tuple[int, int]]]:
             result = [None] * s._cfg_num_fflags_write_ports
@@ -1210,9 +1210,11 @@ class CSRFileCL(Component):
                 ),
             )
 
-        # --- fflags_write_<w>: registered (pending → @update_ff) ---
-        # Each port maps to a fixed pending slot (w ↔ slot w), mirroring
-        # PhysRegFileCL's writeReg_<cls>_<w> fixed mapping.
+        # --- fflags_write[w]: registered (pending → @update_ff) ---
+        # Held in a named interface array; element [w] is the port the
+        # pre-array form installed as fflags_write_<w>. Each port maps
+        # to a fixed pending slot (w ↔ slot w), mirroring
+        # PhysRegFileCL's writeReg_<cls> arrays' fixed mapping.
         def _make_fflags_write_method(port_idx):
             def method(flat_index, value):
                 phys_idx = flat_index - P.FlatIndexBase_FFlags
@@ -1231,15 +1233,17 @@ class CSRFileCL(Component):
 
             return rdy
 
-        for _w in range(s._cfg_num_fflags_write_ports):
-            setattr(
-                s,
-                f"fflags_write_{_w}",
-                CalleeIfcCL(
-                    method=_make_fflags_write_method(_w),
-                    rdy=_make_fflags_write_rdy(_w),
-                ),
+        # Every element carries rdy=_make_fflags_write_rdy(_w);
+        # the checker's interface-array extraction recognizes only
+        # a plain-name/lambda rdy= and cannot see the factory call.
+        # cl_check: allow=R27
+        s.fflags_write = [
+            CalleeIfcCL(
+                method=_make_fflags_write_method(_w),
+                rdy=_make_fflags_write_rdy(_w),
             )
+            for _w in range(s._cfg_num_fflags_write_ports)
+        ]
 
         # ------------------------------------------------------------------
         # @update_ff: commit the pending write, handle reset

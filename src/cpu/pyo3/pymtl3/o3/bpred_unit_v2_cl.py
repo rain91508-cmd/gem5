@@ -1561,6 +1561,16 @@ class BPredUnitV2CL(Component):
             return [None] * cfg_num_threads
 
         s._pending_resolve = _make_pending_resolve()
+        # cl_check: const_func
+        def _make_released_rows() -> List[List[int]]:
+            """Per-thread held release record (see the ADR-0057 §6
+            point-2 block comment at the assignment below).  A plain
+            list of ints, not a set: the sole consumer membership-tests
+            the taken rows, so duplicates -- possible when a row is
+            freed, reallocated and freed again between BAC pulls -- are
+            inert."""
+            return [[] for _ in range(cfg_num_threads)]
+
         # ADR-0057 §6 point 2 (2026-11-26): the held record of hist rows
         # FREED since BAC last pulled it, per thread.  A held handoff
         # buffer in `_pending_resolve`'s category with the producer /
@@ -1574,9 +1584,7 @@ class BPredUnitV2CL(Component):
         # training anchored to a recorded row (its drain-time
         # reachability check cannot distinguish a freed row from the
         # same slot reallocated, which is the window this closes).
-        s._pending_released_rows = [  # cl_check: allow=R_VAR held handoff buffer — written by the release passes, consumed by one callee (the `_pending_resolve` roles swapped); see the block comment above
-            set() for _ in range(cfg_num_threads)
-        ]
+        s._pending_released_rows = _make_released_rows()  # cl_check: allow=R_VAR held handoff buffer — written by the release passes, consumed by one callee (the `_pending_resolve` roles swapped); see the block comment above
         # §1.5 `btb_window_hit`: the hit VERDICT of this cycle's window reads,
         # counted by the `btb_window_req` callee (which may not touch `_next_*`,
         # R19/R_FV05) and folded into the accumulator by `up_process`, which is
@@ -4583,11 +4591,11 @@ class BPredUnitV2CL(Component):
         # that could meet the reallocated row.
         def _released_rows_take(tid):
             taken = s._pending_released_rows[tid]
-            s._pending_released_rows[tid] = set()
+            s._pending_released_rows[tid] = []
             return taken
 
         # Consume-on-read: the callee's only write replaces the
-        # record with an empty set, so there is no pending-overwrite
+        # record with an empty list, so there is no pending-overwrite
         # hazard for rdy to guard.
         s.released_rows_tid = CalleeIfcCL(  # cl_check: allow=R20
             method=_released_rows_take, rdy=lambda: True, Type=None
@@ -5274,7 +5282,7 @@ class BPredUnitV2CL(Component):
                 # recorded — `hist_squash_to` frees strictly-younger
                 # rows only, and the anchor's own buffered training
                 # must survive its squash (Decision 15).
-                s._pending_released_rows[tid].add(int(walk))
+                s._pending_released_rows[tid].append(int(walk))  # cl_check: allow=R24 -- Bounded append: held release record, bounded by rows freed between BAC pulls.
                 walk = s.hist_next_ptr(walk)
             s.hist_squash_to(tid, anchor_idx)
             s._next_rel_squash = s._next_rel_squash + truncated
@@ -5572,7 +5580,7 @@ class BPredUnitV2CL(Component):
             s.hist_release_head(tid)
             # ADR-0057 §6 point 2: record the freed head row in BAC's
             # held release record (see `_pending_released_rows`).
-            s._pending_released_rows[tid].add(int(head))
+            s._pending_released_rows[tid].append(int(head))  # cl_check: allow=R24 -- Bounded append: held release record, bounded by rows freed between BAC pulls.
             if row is not None and row["valid"]:
                 if row["ckpt_idx"] != NO_CKPT:
                     s.cpred_train_release_head(tid)
@@ -6301,9 +6309,7 @@ class BPredUnitV2CL(Component):
                 s._pending_update = [None] * cfg_num_threads
                 s._pending_squash = [None] * cfg_num_threads
                 s._pending_resolve = _make_pending_resolve()
-                s._pending_released_rows = [
-                    set() for _ in range(cfg_num_threads)
-                ]
+                s._pending_released_rows = _make_released_rows()
                 s._pending_btb_window_hit = 0
                 # 2A.4' T2: R17 mirror for the kill-set mark.
                 s._pending_void_inflight = [False] * cfg_num_threads
