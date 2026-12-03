@@ -14,6 +14,8 @@ Mirrors gem5 C++ O3's RiscvISA::miscRegFile design:
 
 import os
 import sys
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -30,6 +32,24 @@ from pymtl3 import (
 
 from .interfaces.types import VMContext
 from .params import O3Params as P
+
+# ---------------------------------------------------------------------------
+# TriggerData -- one hardware trigger slot (tdata1/tdata2/tdata3)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TriggerData:
+    """Committed MCONTROL trigger slot payload (plan-set Problem 1).
+
+    Carried as _state_triggers storage and as the read_triggers snapshot
+    element (a fresh copy per snapshot, as the former dict copy was).
+    """
+
+    tdata1: int = 0
+    tdata2: int = 0
+    tdata3: int = 0
+
 
 # ---------------------------------------------------------------------------
 # CSR number constants (subset of RISC-V CSR address space)
@@ -515,7 +535,7 @@ class CSRFileCL(Component):
         # R_FV08: explicit loop (not list comp) to avoid "dynamic alloc" flag.
         # R_FV02: range bound is s._cfg_max_threads (cfg_ variable, accepted).
         # cl_check: const_func
-        def _make_csr_storage():
+        def _make_csr_storage() -> List[Dict[int, int]]:
             result = [None] * s._cfg_max_threads
             for i in range(s._cfg_max_threads):
                 result[i] = {}
@@ -569,7 +589,7 @@ class CSRFileCL(Component):
 
         # Trigger module state (plan-set Problem 1, GRILL DECISION 1).
         # Per-thread: _state_tselect[tid] = selected slot index (0..3);
-        # _state_triggers[tid][slot] = {"tdata1", "tdata2", "tdata3"}.
+        # _state_triggers[tid][slot] = TriggerData(tdata1, tdata2, tdata3).
         # tdata1 is the WARL-legalized value (type=15 disabled on reset).
         # Only @update_ff (up_csr_write) mutates this — CSR writes are
         # buffered in _pending_write and applied here, so reads
@@ -633,18 +653,24 @@ class CSRFileCL(Component):
             return [0] * s._cfg_max_threads
 
         # cl_check: const_func
-        def _make_triggers_state():
+        def _make_triggers_state() -> List[List[TriggerData]]:
             result = [None] * s._cfg_max_threads
             for tid in range(s._cfg_max_threads):
                 slots = [None] * 4  # TRIGGER_COUNT
                 for slot in range(4):
-                    slots[slot] = {
-                        "tdata1": (0xF << 60),  # type=15 disabled
-                        "tdata2": 0,
-                        "tdata3": 0,
-                    }
+                    slots[slot] = TriggerData(
+                        tdata1=(0xF << 60),  # type=15 disabled
+                        tdata2=0,
+                        tdata3=0,
+                    )
                 result[tid] = slots
             return result
+
+        # cl_check: const_func
+        def _make_trigger_data(tdata1, tdata2, tdata3):
+            return TriggerData(
+                tdata1=tdata1, tdata2=tdata2, tdata3=tdata3
+            )
 
         s._make_triggers_state = _make_triggers_state
         s._state_tselect = _make_tselect_state()
@@ -654,7 +680,7 @@ class CSRFileCL(Component):
         # Each slot is (phys_idx, value) or None. Written by CalleeIfcCL
         # fflags_write_<w>, consumed/cleared by @update_ff (up_fflags_write).
         # cl_check: const_func
-        def _make_fflags_pending():
+        def _make_fflags_pending() -> List[Optional[Tuple[int, int]]]:
             result = [None] * s._cfg_num_fflags_write_ports
             return result
 
@@ -747,11 +773,11 @@ class CSRFileCL(Component):
             if csr_num == TRIGGER_TSELECT:
                 return s._state_tselect[tid]
             if csr_num == TRIGGER_TDATA1:
-                return s._state_triggers[tid][s._state_tselect[tid]]["tdata1"]
+                return s._state_triggers[tid][s._state_tselect[tid]].tdata1
             if csr_num == TRIGGER_TDATA2:
-                return s._state_triggers[tid][s._state_tselect[tid]]["tdata2"]
+                return s._state_triggers[tid][s._state_tselect[tid]].tdata2
             if csr_num == TRIGGER_TDATA3:
-                return s._state_triggers[tid][s._state_tselect[tid]]["tdata3"]
+                return s._state_triggers[tid][s._state_tselect[tid]].tdata3
             if csr_num == TRIGGER_TINFO:
                 return TINFO_DEFAULT
             # CL-5: the base counters are computed, never stored (the
@@ -1134,7 +1160,7 @@ class CSRFileCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # CalleeIfcCL: read_triggers(tid) -> list of slot dicts
+        # CalleeIfcCL: read_triggers(tid) -> list of TriggerData
         # Combinational — returns the FULL committed trigger snapshot
         # (tdata1/tdata2/tdata3 per slot) so the FUPool can match MCONTROL
         # triggers at execute time (plan-set Problem 1). ReadOperandCL
@@ -1143,17 +1169,15 @@ class CSRFileCL(Component):
         # against the instruction PC / LSU effective address.
         # ------------------------------------------------------------------
 
-        def _read_triggers_method(tid=0):
+        def _read_triggers_method(tid=0) -> List[TriggerData]:
             if tid < 0 or tid >= s._cfg_max_threads:
                 return []
             snapshot = [None] * 4  # TRIGGER_COUNT
             for slot in range(4):
                 trig = s._state_triggers[tid][slot]
-                snapshot[slot] = {
-                    "tdata1": trig["tdata1"],
-                    "tdata2": trig["tdata2"],
-                    "tdata3": trig["tdata3"],
-                }
+                snapshot[slot] = _make_trigger_data(
+                    trig.tdata1, trig.tdata2, trig.tdata3
+                )
             return snapshot
 
         s.read_triggers = CalleeIfcCL(
@@ -1339,11 +1363,11 @@ class CSRFileCL(Component):
                         # tdata2/tdata3 are masked at the write method.
                         _slot = s._state_tselect[tid]
                         if csr_num == TRIGGER_TDATA1:
-                            s._state_triggers[tid][_slot]["tdata1"] = value
+                            s._state_triggers[tid][_slot].tdata1 = value
                         elif csr_num == TRIGGER_TDATA2:
-                            s._state_triggers[tid][_slot]["tdata2"] = value
+                            s._state_triggers[tid][_slot].tdata2 = value
                         else:
-                            s._state_triggers[tid][_slot]["tdata3"] = value
+                            s._state_triggers[tid][_slot].tdata3 = value
                     elif csr_num == CSR_MCYCLE or csr_num == CSR_CYCLE:
                         # CL-5: a counter write rebases the composed
                         # value instead of landing in storage; the

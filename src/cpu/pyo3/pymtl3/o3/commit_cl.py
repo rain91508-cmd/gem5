@@ -17,6 +17,7 @@ register reclamation. Produces backward control bus signals.
 
 import os
 import sys
+from typing import List, Optional, Tuple
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -34,6 +35,7 @@ from .interfaces.backward_ctrl_ifc import (
     BcMispredictInst,
     BcSquashInst,
     BcStrictlyOrderedLoad,
+    BranchResolve,
     CommitInfo,
     TrainPresentationSlot,
 )
@@ -182,12 +184,33 @@ class CommitCL(Component):
             return result
 
         # cl_check: const_func
-        def _make_fip_data():
+        def _make_fip_data() -> List[List[Optional[int]]]:
             """Pre-allocate 2D FIP ring-buffer data array [tid][slot]."""
             result = [None] * s._cfg_max_threads
             for i in range(s._cfg_max_threads):
                 result[i] = [None] * s._cfg_fip_fifo_depth
             return result
+
+        # cl_check: const_func
+        def _make_bc_train_companion() -> List[Optional[BranchResolve]]:
+            """ADR-0057 ride-along: per-thread companion beat slots."""
+            return [None] * s._cfg_max_threads
+
+        # cl_check: const_func
+        def _make_resolve_backlog() -> List[
+            List[Tuple[bool, BranchResolve]]
+        ]:
+            """ADR-0057 §6: per-thread (assembled, BranchResolve)
+            backlog lists."""
+            result = [None] * s._cfg_max_threads
+            for i in range(s._cfg_max_threads):
+                result[i] = []
+            return result
+
+        # cl_check: const_func
+        def _make_train_companion_hold() -> List[Optional[BranchResolve]]:
+            """ADR-0057 ride-along: per-thread companion hold slots."""
+            return [None] * s._cfg_max_threads
 
         # cl_check: const_func
         def _make_bc_squash_inst():
@@ -394,7 +417,7 @@ class CommitCL(Component):
         # Set only by the accepted enactment arm and by the
         # SquashAfterPending Phase-2 fire (an absorbed companion);
         # cleared per cycle like _next_bc_mispredict_inst.
-        s._next_bc_train_companion = [None] * s._cfg_max_threads
+        s._next_bc_train_companion = _make_bc_train_companion()
         s._next_bc_squash_inst = [None] * s._cfg_max_threads
         s._next_bc_rename_squash = [False] * s._cfg_max_threads
         # Distinguishes trap/fault squash from branch-mispredict squash.
@@ -642,8 +665,8 @@ class CommitCL(Component):
         # The backlog lives in Commit because the IEW message is
         # consumed whole — partial consumption is not expressible on
         # that channel (translation note in the §4 block below).
-        s._state_resolve_backlog = [[] for _ in range(s._cfg_max_threads)]
-        s._next_resolve_backlog = [[] for _ in range(s._cfg_max_threads)]
+        s._state_resolve_backlog = _make_resolve_backlog()
+        s._next_resolve_backlog = _make_resolve_backlog()
         # ADR-0057 §6: the training presentation arbiter's round-robin
         # pointer (own state — NOT _state_rr_ptr, which is commit's
         # thread-selection pointer).
@@ -656,12 +679,8 @@ class CommitCL(Component):
         # the fence's Phase-2 fire emits the bulk squash beat, which it
         # then rides to BAC.  Held state (state/next pair), NOT a
         # pulse: the fence dwell can span cycles.
-        s._state_train_companion_hold = [
-            None
-        ] * s._cfg_max_threads
-        s._next_train_companion_hold = [
-            None
-        ] * s._cfg_max_threads
+        s._state_train_companion_hold = _make_train_companion_hold()
+        s._next_train_companion_hold = _make_train_companion_hold()
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
@@ -838,18 +857,15 @@ class CommitCL(Component):
                 _st_bnd = None
                 if _st_row is not None:
                     for _st_sid in range(s._cfg_num_sres):
-                        if _st_sid >= len(_st_row["sres"]):
+                        if _st_sid >= len(_st_row.sres):
                             continue
-                        _st_r = _st_row["sres"][_st_sid]
-                        if (
-                            _st_r is not None
-                            and _st_r["state"] == 2
-                        ):
+                        _st_r = _st_row.sres[_st_sid]
+                        if _st_r is not None and _st_r.state == 2:
                             if (
                                 _st_bnd is None
-                                or _st_r["boundary_pos"] < _st_bnd
+                                or _st_r.boundary_pos < _st_bnd
                             ):
-                                _st_bnd = _st_r["boundary_pos"]
+                                _st_bnd = _st_r.boundary_pos
                 if _st_bnd is not None and _res_pos > _st_bnd:
                     _stale_drop = True
                     # resolve_stale_drop: diagnostic census counter
@@ -1871,15 +1887,12 @@ class CommitCL(Component):
                     _sre_sh = s.rob_sre_query()
                     if _sre_sh is not None:
                         _row = _sre_sh[tid]
-                    if (
-                        _row is not None
-                        and _sre_id < len(_row["sres"])
-                    ):
-                        _r = _row["sres"][_sre_id]
+                    if _row is not None and _sre_id < len(_row.sres):
+                        _r = _row.sres[_sre_id]
                         if (
                             _r is not None
-                            and _r["state"] == 2
-                            and _req_pos > _r["boundary_pos"]
+                            and _r.state == 2
+                            and _req_pos > _r.boundary_pos
                         ):
                             _sre_rej = True
                     # GUARD DECISION: the SRE cancel test, unconditional.
@@ -4250,21 +4263,13 @@ class CommitCL(Component):
                 s._state_selected_thread = 0
                 s._state_rr_ptr = 0
                 # R17: ADR-0057 §6 backlog/arbiter reset mirrors.
-                s._state_resolve_backlog = [
-                    [] for _ in range(s._cfg_max_threads)
-                ]
-                s._next_resolve_backlog = [
-                    [] for _ in range(s._cfg_max_threads)
-                ]
+                s._state_resolve_backlog = _make_resolve_backlog()
+                s._next_resolve_backlog = _make_resolve_backlog()
                 s._state_train_rr = 0
                 s._next_train_rr = 0
                 # R17: ride-along companion hold reset mirrors.
-                s._state_train_companion_hold = [
-                    None
-                ] * s._cfg_max_threads
-                s._next_train_companion_hold = [
-                    None
-                ] * s._cfg_max_threads
+                s._state_train_companion_hold = _make_train_companion_hold()
+                s._next_train_companion_hold = _make_train_companion_hold()
                 s._state_drain_pending = False
                 s._state_drain_imminent = False
                 s._pending_iew = None
@@ -4346,7 +4351,7 @@ class CommitCL(Component):
                 s._next_bc_clear_interrupt = [False] * s._cfg_max_threads
                 s._next_bc_trap_pending = [False] * s._cfg_max_threads
                 s._next_bc_mispredict_inst = [None] * s._cfg_max_threads
-                s._next_bc_train_companion = [None] * s._cfg_max_threads
+                s._next_bc_train_companion = _make_bc_train_companion()
                 s._next_bc_squash_inst = [None] * s._cfg_max_threads
                 s._next_bc_rename_squash = [False] * s._cfg_max_threads
                 # R17: reset bc_committed_pc to match construct init ([0]).

@@ -51,6 +51,17 @@ def reset_pymtl3_test_state():
 def make_write_back(**kwargs):
     from o3.write_back_cl import WriteBackCL
 
+    # The IEW interception channels are caller ports on the DUT; the
+    # fixture keeps accepting them as handler callables and wires
+    # them onto the ports below (the Pitfall 4 .method idiom).
+    handlers = {
+        name: kwargs.pop(name, None)
+        for name in (
+            "cfg_wb_mispredict_handler",
+            "cfg_wb_resolve_handler",
+            "cfg_wb_report_query",
+        )
+    }
     defaults = {}
     defaults.update(kwargs)
     dut = WriteBackCL(**defaults)
@@ -67,12 +78,25 @@ def make_write_back(**kwargs):
             port.method = lambda phys_reg, data: None
     # ADR 0033 §10 Primary path: sb_setReg CallerIfcCL REMOVED from
     # WriteBack — FU/LSQ now fires sb_setReg directly. No mock needed.
-    # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL was REMOVED from
-    # WriteBackCL. IEWCL (merged IEWControl per ADR 0020/0024) consumes
-    # mispredicts via the G5 cfg_wb_mispredict_handler callable. Unit tests
-    # that need to verify mispredict behavior pass their own handler via
-    # make_write_back(cfg_wb_mispredict_handler=...). Default (None) silently
-    # drops the event — fine for tests that don't exercise mispredict.
+    # The IEW interception channels (mispredict / resolve / report
+    # query) are caller ports, wired in the composed core by IEWCL to
+    # its own callee interfaces.  Unit tests that need to verify
+    # mispredict behavior pass their own handler via
+    # make_write_back(cfg_wb_mispredict_handler=...), which lands on
+    # the port below.  Default (unwired) silently drops the event --
+    # fine for tests that don't exercise mispredict.
+    if handlers["cfg_wb_mispredict_handler"] is not None:
+        dut.wb_mispredict_handler.method = handlers[
+            "cfg_wb_mispredict_handler"
+        ]
+        dut.wb_mispredict_handler.rdy.method = lambda: True
+    if handlers["cfg_wb_resolve_handler"] is not None:
+        dut.wb_resolve_handler.method = handlers["cfg_wb_resolve_handler"]
+        dut.wb_resolve_handler.rdy.method = lambda: True
+    if handlers["cfg_wb_report_query"] is not None:
+        dut.wb_report_query.method = handlers["cfg_wb_report_query"]
+        dut.wb_report_query.rdy.method = lambda: True
+
     dut.wb_fault.method = lambda seqnum, tid, fault_type: None
     dut.wb_rob_update.method = lambda *a: None  # 9 individual params
     dut.wb_csr_write.method = lambda *a, **kw: None  # WB-G4 (ADR 0011: 3 args)

@@ -21,6 +21,7 @@ widened by doing so.
 """
 
 from enum import IntEnum
+from typing import List, Optional, Tuple
 
 from pymtl3 import (
     CalleeIfcCL,
@@ -55,6 +56,7 @@ from .interfaces.ftq_ctrl_ifc import (
     TermKind,
     FTQInsertReq,
 )
+from .interfaces.backward_ctrl_ifc import BranchResolve
 from .params import O3Params as P
 
 #: BAC v2 §9: one aligned FT window in bytes (single source of truth, shared
@@ -217,11 +219,10 @@ class BACV2(Component):
 
         # F-72.1: BAC is the ONE place that holds both halves of a squash —
         # `_squash` issues `ftq_squash(tid)` AND `squash_req` together — so
-        # it wires the BPU's read handle to the FTQ's flush record.  BAC now
-        # always owns both children, so the attach is unconditional (it
-        # previously could not run under the BACV2 block tests, whose stub
-        # BPU had no detector to attach to).
-        s.bpu.attach_sq_pair_ftq(s.ftq)
+        # it wires the BPU's flush-record query port to the FTQ's
+        # `get_sq_flush` interface.  BAC now always owns both children, so
+        # the wiring is unconditional.
+        s.bpu.sq_flush_query //= s.ftq.get_sq_flush
 
         # --- Per-thread registered state (BAC v2 §2.1) ---------------------
         # R17: every construct initializer is mirrored exactly in the
@@ -274,6 +275,21 @@ class BACV2(Component):
         # and companion-less commit beats).
         s._state_pending_squash = [None] * s._cfg_num_threads
         s._next_pending_squash = [None] * s._cfg_num_threads
+        # cl_check: const_func
+        def _make_train_buffer() -> List[
+            List[Tuple[BranchResolve, bool]]
+        ]:
+            """ADR-0057 §6: per-thread (resolve, pinned) train buffers."""
+            result = [None] * s._cfg_num_threads
+            for i in range(s._cfg_num_threads):
+                result[i] = []
+            return result
+
+        # cl_check: const_func
+        def _make_train_companion_hold() -> List[Optional[BranchResolve]]:
+            """ADR-0057 ride-along: per-thread companion hold slots."""
+            return [None] * s._cfg_num_threads
+
         # ADR-0057 §6: the per-thread TRAINING BUFFER.  Commit presents
         # up to IssueWidth_Branch resolves per cycle machine-wide; BAC
         # filter-queries each against the BPU's live row (ADR-0050 D6),
@@ -285,8 +301,8 @@ class BACV2(Component):
         # tage-owing (drop-oldest on enqueue-to-full selects ONLY
         # unpinned counter-write-only entries).
         s._cfg_train_buf_depth = cfg_train_buf_depth
-        s._state_train_buffer = [[] for _ in range(s._cfg_num_threads)]
-        s._next_train_buffer = [[] for _ in range(s._cfg_num_threads)]
+        s._state_train_buffer = _make_train_buffer()
+        s._next_train_buffer = _make_train_buffer()
         # ADR-0057 train-path completion (ride-along): the companion
         # HOLD — one slot per thread on BAC's squash side.  A winning
         # squash's mispredict training resolve lives here between its
@@ -296,12 +312,8 @@ class BACV2(Component):
         # instead (its 6th element).  Being in this slot MEANS
         # awaiting-delivery.  The companion NEVER enters the train
         # buffer above.
-        s._state_train_companion_hold = [
-            None
-        ] * s._cfg_num_threads
-        s._next_train_companion_hold = [
-            None
-        ] * s._cfg_num_threads
+        s._state_train_companion_hold = _make_train_companion_hold()
+        s._next_train_companion_hold = _make_train_companion_hold()
         # ADR-0057 §6 census (state/next pairs, up_commit-committed).
         # Identity: presented == filtered_at_bac + drop_oldest +
         # drop_arrival + stale_drop + delivered + buffered_now
@@ -476,6 +488,16 @@ class BACV2(Component):
             method=deactivate_thread, rdy=_deactivate_slot_rdy, Type=None
         )
 
+        def _get_pending_squash(tid):
+            """The settled pending-squash slot for `tid` -- the BPU
+            forward-progress detector's squash conjunct, read through
+            its query port."""
+            return s._state_pending_squash[tid]
+
+        s.get_pending_squash = CalleeIfcCL(
+            method=_get_pending_squash, rdy=lambda: True, Type=None
+        )
+
         def _hold_companion(tid, resolve):
             """Ride-along flip (A5/C7): move a companion into the HOLD
             at its carrying squash's successful issue.  One slot per
@@ -572,7 +594,7 @@ class BACV2(Component):
                 "causing instruction's row"
             )
             # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
-            assert s.bpu.hist_is_reachable(tid, val), (
+            assert s.bpu.is_reachable(tid, val), (
                 f"BACV2 {origin}: squash/resteer bb_idx={val} is not "
                 "reachable from head — the row is already released"
             )
@@ -610,7 +632,7 @@ class BACV2(Component):
             if latch is not None:
                 lat = int(latch)
                 # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
-                if lat >= 0 and s.bpu.hist_is_reachable(tid, lat):
+                if lat >= 0 and s.bpu.is_reachable(tid, lat):
                     return lat
             return _anchor_or_fail(
                 tid, latch, "P1 commit-origin type-0 (bc_bb_idx)"
@@ -642,13 +664,13 @@ class BACV2(Component):
             if latch is not None:
                 lat = int(latch)
                 # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
-                if lat >= 0 and s.bpu.hist_is_reachable(tid, lat):
+                if lat >= 0 and s.bpu.is_reachable(tid, lat):
                     return lat
             covered = s.ftq_bb_idx_covering(tid, pc)
             if covered is not None:
                 cov = int(covered)
                 # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
-                if cov >= 0 and s.bpu.hist_is_reachable(tid, cov):
+                if cov >= 0 and s.bpu.is_reachable(tid, cov):
                     return cov
             return _anchor_or_fail(
                 tid, latch, "P3a decode-origin type-0 (dec_bpu_bb_idx)"
@@ -816,7 +838,7 @@ class BACV2(Component):
                 _bb is None
                 or int(_bb) < 0
                 # cl_check: allow=R26  (child CallerIfcCL)
-                or not s.bpu.hist_is_reachable(tid, int(_bb))
+                or not s.bpu.is_reachable(tid, int(_bb))
             ):
                 s._next_train_companion_hold[tid] = None
                 s._next_bac_train_stale_drop += 1
@@ -850,7 +872,7 @@ class BACV2(Component):
                     _bb is None
                     or int(_bb) < 0
                     # cl_check: allow=R26  (child CallerIfcCL)
-                    or not s.bpu.hist_is_reachable(tid, int(_bb))
+                    or not s.bpu.is_reachable(tid, int(_bb))
                 ):
                     _buf.pop(0)
                     s._next_bac_train_stale_drop += 1
@@ -1217,16 +1239,16 @@ class BACV2(Component):
                 # cl_check: allow=R26  (child CallerIfcCL)
                 _owed = s.bpu_train_filter_query(resolve)
                 if not (
-                    _owed["counter_write_owed"]
-                    or _owed["install_owed"]
-                    or _owed["tage_work_owed"]
+                    _owed.counter_write_owed
+                    or _owed.install_owed
+                    or _owed.tage_work_owed
                 ):
                     s._next_bac_train_filtered += 1
                     continue
                 _pinned = bool(
                     resolve.bc_resolve_mispredict
-                ) or bool(_owed["install_owed"]) or bool(
-                    _owed["tage_work_owed"]
+                ) or bool(_owed.install_owed) or bool(
+                    _owed.tage_work_owed
                 )
                 _tbuf = s._next_train_buffer[tid]
                 if len(_tbuf) >= s._cfg_train_buf_depth:
@@ -1357,9 +1379,9 @@ class BACV2(Component):
                     # cl_check: allow=R26  (child CallerIfcCL)
                     _c_owed = s.bpu_train_filter_query(_companion)
                     if not (
-                        _c_owed["counter_write_owed"]
-                        or _c_owed["install_owed"]
-                        or _c_owed["tage_work_owed"]
+                        _c_owed.counter_write_owed
+                        or _c_owed.install_owed
+                        or _c_owed.tage_work_owed
                     ):
                         s._next_bac_train_filtered += 1
                         _companion = None
@@ -2198,12 +2220,8 @@ class BACV2(Component):
                 s._state_pending_squash = [None] * s._cfg_num_threads
                 s._next_pending_squash = [None] * s._cfg_num_threads
                 # R17: ADR-0057 §6 training buffer + census mirrors.
-                s._state_train_buffer = [
-                    [] for _ in range(s._cfg_num_threads)
-                ]
-                s._next_train_buffer = [
-                    [] for _ in range(s._cfg_num_threads)
-                ]
+                s._state_train_buffer = _make_train_buffer()
+                s._next_train_buffer = _make_train_buffer()
                 s._state_bac_train_presented = 0
                 s._next_bac_train_presented = 0
                 s._state_bac_train_filtered = 0
@@ -2217,12 +2235,8 @@ class BACV2(Component):
                 s._state_bac_train_delivered = 0
                 s._next_bac_train_delivered = 0
                 # R17: ride-along companion hold mirrors.
-                s._state_train_companion_hold = [
-                    None
-                ] * s._cfg_num_threads
-                s._next_train_companion_hold = [
-                    None
-                ] * s._cfg_num_threads
+                s._state_train_companion_hold = _make_train_companion_hold()
+                s._next_train_companion_hold = _make_train_companion_hold()
                 s._pending_tick_req = [None] * s._cfg_num_threads
                 s._pending_deactivate = [False] * s._cfg_num_threads
                 s._pending_squash_clear = [False] * s._cfg_num_threads

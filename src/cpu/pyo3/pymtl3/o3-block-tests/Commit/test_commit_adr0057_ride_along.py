@@ -20,6 +20,7 @@ The two C6 arms:
 """
 
 from o3.commit_cl import CommitStatus
+from o3.rob_cl import SreQueryEntry
 
 from .conftest import make_commit, make_head_inst, make_rob_resp
 
@@ -135,11 +136,11 @@ class TestGuardRejectedWinner:
         # SRE guard rejects: the winner's SRE is SQUASHING with a
         # boundary (10) older than the request position (pos(5)=15);
         # the seqnum checker agrees (seqnum 101 > youngest 100).
-        h.sre_mock.sres_shadow[0][0] = {
-            "state": 2,
-            "boundary_pos": 10,
-            "boundary": 0,
-        }
+        h.sre_mock.sres_shadow[0][0] = SreQueryEntry(
+            state=2,
+            boundary_pos=10,
+            boundary=0,
+        )
         comp = _resolve(5)
         c.iew_from(_winner_req(0, 5, 101, comp))
         h.sim_tick()

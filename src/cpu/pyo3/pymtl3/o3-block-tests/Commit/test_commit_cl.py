@@ -19,6 +19,7 @@ Test classes:
 
 from o3.commit_cl import CommitStatus
 from o3.csr_file_cl import MISCREG_PRV_KEY
+from o3.rob_cl import SreQueryEntry
 
 from .conftest import (
     make_bc_in,
@@ -551,11 +552,11 @@ class TestIEWSquash:
         # Design A': the SRE cancel test decides.  Advertise a SQUASHING epoch
         # whose boundary (4) is below the request's own position (5), so the
         # request is rejected — the seqnum boundary checker (100 > 50) agrees.
-        h.sre_mock.sres_shadow[0][0] = {
-            "state": 2,
-            "boundary_pos": 4,
-            "boundary": 4,
-        }
+        h.sre_mock.sres_shadow[0][0] = SreQueryEntry(
+            state=2,
+            boundary_pos=4,
+            boundary=4,
+        )
         iew = make_iew_req(squash=True, tid=0, seqnum=100, next_pc=0x200)
         c.iew_from(iew)
         h.sim_tick()

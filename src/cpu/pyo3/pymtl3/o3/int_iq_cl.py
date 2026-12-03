@@ -184,19 +184,19 @@ class IntIQCL(Component):
             the per-thread position meta is a hard error (fixtures must
             carry boundary_pos/max_entries/alloc_count/tail_ptr).
             """
-            if sre.get("state", 0) != 2:
+            if sre.state != 2:
                 return False
-            _me = sre.get("max_entries", 0)
-            if _me <= 0 or "boundary_pos" not in sre:
+            _me = sre.max_entries
+            if _me <= 0:
                 raise RuntimeError(
                     "P7: SRE shadow lacks position meta "
-                    f"(max_entries={_me}, keys={sorted(sre)}) — the "
+                    f"(max_entries={_me}, sre={sre!r}) — the "
                     "seqnum fallback was removed by directive"
                 )
-            _an = sre.get("alloc_count", 0) - (
-                (sre.get("tail_ptr", 0) - entry.get("rob_idx", 0)) % _me
+            _an = sre.alloc_count - (
+                (sre.tail_ptr - entry.get("rob_idx", 0)) % _me
             )
-            return _an > sre.get("boundary_pos", 0)
+            return _an > sre.boundary_pos
 
         # -------------------------------------------------------------------
         # Layer 1 pending: dispatch insert, squash delta
@@ -722,7 +722,7 @@ class IntIQCL(Component):
         # -------------------------------------------------------------------
         # Layer 1: set_sre_shadow CalleeIfcCL (ADR 0034)
         # Called by IQ parent's up_distribute_sre_shadow each cycle with the
-        # read-only shadow [{state, boundary}, ...] for one thread. Stored in
+        # read-only shadow [SreShadowEntry, ...] for one thread. Stored in
         # pending_sre_shadow[tid], read by up_process (same-cycle via M<U).
         # -------------------------------------------------------------------
         def _set_sre_shadow_method(sre_list, tid):
@@ -951,7 +951,7 @@ class IntIQCL(Component):
                         _inst_i = entry["inst"]
                         if (
                             _inst_i
-                            and getattr(_inst_i, "op_class", None)
+                            and _inst_i.op_class
                             == P.OpClass_CondBranch
                         ):
                             for j in range(s.cfg_iq_size):
@@ -963,7 +963,7 @@ class IntIQCL(Component):
                                 _inst_j = j_entry["inst"]
                                 if not (
                                     _inst_j
-                                    and getattr(_inst_j, "op_class", None)
+                                    and _inst_j.op_class
                                     == P.OpClass_CondBranch
                                 ):
                                     continue
@@ -1209,18 +1209,16 @@ class IntIQCL(Component):
                     entry["seqnum"] = req.inst.seqnum if req.inst else 0
                     # P1: store the ROB slot index at install.
                     entry["rob_idx"] = (
-                        getattr(req.inst, "rob_idx", 0) if req.inst else 0
+                        req.inst.rob_idx if req.inst else 0
                     )
                     # P7: store the alloc position at install (range key).
                     entry["alloc_no"] = (
-                        getattr(req.inst, "alloc_no", 0) if req.inst else 0
+                        req.inst.alloc_no if req.inst else 0
                     )
                     # Non-speculative: set flag, mark all srcs ready
                     # (no real data dependencies), block issue until
                     # scheduleNonSpec from Commit.
-                    entry["is_non_spec"] = getattr(
-                        req, "is_non_speculative", False
-                    )
+                    entry["is_non_spec"] = req.is_non_speculative
                     # Lost-wakeup fix: check scoreboard at insert time.
                     # ready_src_idx from rename may be stale (producer
                     # completed between rename and dispatch). Query the
@@ -1294,7 +1292,7 @@ class IntIQCL(Component):
                     entry["last_ack_mask"] = 0
                     # ADR 0034: Store SRE ID assigned by IQ parent at
                     # dispatch time. -1 means SRE tracking inactive.
-                    entry["sre_id"] = getattr(req, "sre_id", -1)
+                    entry["sre_id"] = req.sre_id
                     # ADR 0034 §5: Clear was_squashed for new entry.
                     entry["was_squashed"] = False
                     # Update age matrix: new entry is youngest

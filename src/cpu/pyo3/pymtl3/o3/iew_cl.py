@@ -224,8 +224,8 @@ class IEWCL(Component):
             """
             if need_resolve:
                 _all_res = True
-                for lane in s.slot_resolve[tid]:
-                    if lane is None:
+                for li in range(P.IssueWidth_Branch):
+                    if s.slot_resolve[tid][li] is None:
                         _all_res = False
                         break
                 if _all_res:
@@ -235,7 +235,6 @@ class IEWCL(Component):
                     return False
             return True
 
-        s._wb_report_query = _wb_report_query
 
         # P1: the handler also buffers the branch's rob_idx (ROB slot
         # identity) so the commit-side recovery matches on rob_idx.
@@ -249,6 +248,11 @@ class IEWCL(Component):
                 "IEWCL ADR-0057 §4: branch-squash slot already occupied "
                 f"(tid={tid}) — WriteBack must gate on the report query"
             )
+            # The slot is IEW's own per-cycle buffer: WriteBack's
+            # drain is gated on the report query before invoking, and
+            # up_emit consumes the slot under the schedule ordering
+            # (ADR-0057 SS4).
+            # cl_check: allow=R19
             s.slot_squash_branch[tid] = (
                 seqnum,
                 actual_target,
@@ -275,6 +279,9 @@ class IEWCL(Component):
                 )
             for lane in range(P.IssueWidth_Branch):
                 if s.slot_resolve[tid][lane] is None:
+                    # Same slot discipline as the mispredict handler
+                    # (ADR-0057 SS4).
+                    # cl_check: allow=R19
                     s.slot_resolve[tid][lane] = (
                         rob_idx,
                         taken,
@@ -360,20 +367,31 @@ class IEWCL(Component):
         # from a CallerIfcCL that is //=-connected to lsq.execute_store_data
         # (the G5 .method forwards). This both exposes the sub-interface in
         # IEW's construct body and preserves the STD→LSQ store-data path.
+        # The WriteBack interception channels, as callee interfaces
+        # carrying the closures above; WriteBack's caller ports are
+        # wired to them at its construction below.
+        s.wb_mispredict_handler = CalleeIfcCL(
+            method=_wb_mispredict_handler, rdy=lambda: True
+        )
+        s.wb_resolve_handler = CalleeIfcCL(
+            method=_wb_resolve_handler, rdy=lambda: True
+        )
+        s.wb_report_query = CalleeIfcCL(
+            method=_wb_report_query, rdy=lambda: True
+        )
         s.lsq_execute_store_data = CallerIfcCL()
         s.lsq_execute_store_data //= s.lsq.execute_store_data
-        s.ro_mem = ReadOperandMemCL(
-            cfg_lsq_execute_store_data=s.lsq_execute_store_data.method,
-        )
+        s.ro_mem = ReadOperandMemCL()
+        s.ro_mem.execute_store_data //= s.lsq_execute_store_data
         s.fu_pool = FUPoolCL(
             cfg_num_arch_int_regs=cfg_num_arch_int_regs
         )  # cl_check: allow=R30
         s.write_back = WriteBackCL(  # cl_check: allow=R30
             cfg_max_threads=cfg_max_threads,
-            cfg_wb_mispredict_handler=_wb_mispredict_handler,
-            cfg_wb_resolve_handler=_wb_resolve_handler,
-            cfg_wb_report_query=_wb_report_query,
         )
+        s.write_back.wb_mispredict_handler //= s.wb_mispredict_handler
+        s.write_back.wb_resolve_handler //= s.wb_resolve_handler
+        s.write_back.wb_report_query //= s.wb_report_query
 
         # R26: CallerIfcCL ports for ic_squash fan-out (replaces direct calls)
         s.ic_squash_dispatch = CallerIfcCL(Type=None)
@@ -883,10 +901,11 @@ class IEWCL(Component):
         # calls this each cycle in up_distribute_sre_shadow to refresh the
         # SRE shadow distributed to cluster IQs.
         s.rob_sre_query = s.iq.rob_sre_query
-        # R28+R29 (2026-07-13 fix): the legacy wb_mispredict CallerIfcCL was
-        # REMOVED from WriteBackCL. IEWCL (merged IEWControl per ADR 0020/0024)
-        # consumes mispredicts via the G5 cfg_wb_mispredict_handler callable
-        # (passed to WriteBackCL at construct, line 79). The handler buffers
+        # R28+R29 (2026-07-13 fix) removed the legacy wb_mispredict
+        # CallerIfcCL from WriteBackCL; the G5 callable that replaced
+        # it is now the wb_mispredict_handler callee interface here,
+        # wired to WriteBack's caller port in this construct.  The
+        # handler buffers
         # into the branch-squash slot; up_emit (@update_once) builds an
         # IEWToCommitReq and fires s.iew_to_commit.
         s.wb_fault = s.write_back.wb_fault
@@ -915,10 +934,12 @@ class IEWCL(Component):
         # ADR 0006: nonSpecInstReady is now a new CalleeIfcCL that fans out
         # to IQ clusters (scheduleNonSpec) + LSQ (nonSpecInstReady) in one
         # shot. Replaces the prior pattern of separate scheduleNonSpec +
-        # aliased LSQ nonSpecInstReady. R30: the LSQ branch of the fan-out
-        # goes through a CallerIfcCL (s.non_spec_lsq) //=-connected to
-        # lsq.nonSpecInstReady, so the sub-interface is exposed at IEW level
-        # in a checker-recognized form (and the caller is actually used).
+        # aliased LSQ nonSpecInstReady. R30: every branch of the fan-out
+        # goes through a CallerIfcCL //=-connected to its target (the IQ
+        # branches to the cluster IQs' scheduleNonSpec, the LSQ branch
+        # to lsq.nonSpecInstReady), so the sub-interfaces are exposed at
+        # IEW level in a checker-recognized form (and the callers are
+        # actually used).
         # P2 (plan-set 2026-09-05): the payload is the released instruction's
         # ROB slot index (rob_idx) — the identity key IQ entries and SQ
         # entries match on (both carry it per P1); the seqnum payload is
@@ -936,21 +957,32 @@ class IEWCL(Component):
         s.trap_release_caller = CallerIfcCL()
         s.trap_release_caller //= s.lsq.trap_release
 
+        s.non_spec_int = CallerIfcCL()
+        s.non_spec_int //= s.iq.int_iq.scheduleNonSpec
+        s.non_spec_branch = CallerIfcCL()
+        s.non_spec_branch //= s.iq.branch_iq.scheduleNonSpec
+        s.non_spec_float = CallerIfcCL()
+        s.non_spec_float //= s.iq.float_iq.scheduleNonSpec
+        s.non_spec_vector = CallerIfcCL()
+        s.non_spec_vector //= s.iq.vector_iq.scheduleNonSpec
+        s.non_spec_mem = CallerIfcCL()
+        s.non_spec_mem //= s.iq.mem_iq.scheduleNonSpec
+
         def _non_spec_inst_ready_method(rob_idx):
-            s.iq.int_iq.scheduleNonSpec(rob_idx)
-            s.iq.branch_iq.scheduleNonSpec(rob_idx)
-            s.iq.float_iq.scheduleNonSpec(rob_idx)
-            s.iq.vector_iq.scheduleNonSpec(rob_idx)
-            s.iq.mem_iq.scheduleNonSpec(rob_idx)
+            s.non_spec_int(rob_idx)
+            s.non_spec_branch(rob_idx)
+            s.non_spec_float(rob_idx)
+            s.non_spec_vector(rob_idx)
+            s.non_spec_mem(rob_idx)
             s.non_spec_lsq(rob_idx)
 
         def _non_spec_inst_ready_rdy():
             return (
-                s.iq.int_iq.scheduleNonSpec.rdy()
-                and s.iq.branch_iq.scheduleNonSpec.rdy()
-                and s.iq.float_iq.scheduleNonSpec.rdy()
-                and s.iq.vector_iq.scheduleNonSpec.rdy()
-                and s.iq.mem_iq.scheduleNonSpec.rdy()
+                s.non_spec_int.rdy()
+                and s.non_spec_branch.rdy()
+                and s.non_spec_float.rdy()
+                and s.non_spec_vector.rdy()
+                and s.non_spec_mem.rdy()
                 and s.non_spec_lsq.rdy()
             )
 

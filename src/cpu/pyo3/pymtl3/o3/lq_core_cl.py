@@ -38,6 +38,8 @@ from .interfaces.types import (
     as_fault_info,
     fault_code_of,
 )
+from typing import Dict
+
 from .params import O3Params as P
 
 
@@ -686,6 +688,10 @@ class LQCoreCL(Component):
         def _make_fault_info():
             return FaultInfo()
 
+        # cl_check: const_func
+        def _make_insert_delta() -> Dict[int, int]:
+            return {}
+
         # Pending requests (Layer 1)
         # ANALYZER-DIAG (env-gated LRSC_DEBUG cycle counter).  R_VAR/R14
         # advice (plan-set fv-lsq P6): renamed _diag_cycle -> _state_diag_cycle
@@ -695,7 +701,7 @@ class LQCoreCL(Component):
         # (the single-slot pending_insert_* scalars let same-cycle call
         # N+1 overwrite call N; superseded — scalar removal in batch 11).
         s.pending_insert_queue = []
-        s.pending_insert_delta = {}
+        s.pending_insert_delta = _make_insert_delta()
         s.pending_insert = False
         s.pending_insert_lq_idx = (
             0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
@@ -3442,7 +3448,7 @@ class LQCoreCL(Component):
                 # ADR 0033 §12 Q15: reset L2 speculation shift register.
                 s.state_l2_spec_shift_reg = _make_l2_shift_reg()
                 s.pending_insert_queue = []
-                s.pending_insert_delta = {}
+                s.pending_insert_delta = _make_insert_delta()
                 s.pending_insert = False
                 s.pending_insert_lq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0
@@ -3568,7 +3574,7 @@ class LQCoreCL(Component):
                 s.pending_force_complete = False
                 s.pending_force_complete_idx = 0
                 s.pending_force_complete_processed = False
-                s.pending_insert_delta = {}
+                s.pending_insert_delta = _make_insert_delta()
                 s.state_dcache_resp_fifo_data = [
                     None
                 ] * s.cfg_ResponseBufferDepth
@@ -3615,7 +3621,7 @@ class LQCoreCL(Component):
                         s.state_lq_tail[_t] + _d
                     ) % s.cfg_lq_per_thread
                     s.state_lq_count[_t] = s.state_lq_count[_t] + _d
-                s.pending_insert_delta = {}
+                s.pending_insert_delta = _make_insert_delta()
                 # Batch 5: the set_phys_addr queue is NOT cleared here --
                 # up_clear (@update_ff) runs BEFORE up_process
                 # (@update_once) in a tick; the consumer clears it right

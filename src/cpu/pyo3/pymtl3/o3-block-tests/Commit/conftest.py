@@ -504,12 +504,14 @@ class MockSREQuery(Component):
     """
 
     def construct(s, max_threads=1, num_sres=4):
+        from o3.rob_cl import SreQueryEntry, SreThreadShadow
+
         s._max_threads = max_threads
         s._num_sres = num_sres
-        # Per-thread list of per-SRE {state, boundary_pos}.
+        # Per-thread list of per-SRE SreQueryEntry.
         s.sres_shadow = [
             [
-                {"state": 1, "boundary_pos": 0, "boundary": 0}
+                SreQueryEntry(state=1, boundary_pos=0, boundary=0)
                 for _ in range(num_sres)
             ]
             for _ in range(max_threads)
@@ -517,12 +519,12 @@ class MockSREQuery(Component):
 
         def _rob_sre_query_method():
             return [
-                {
-                    "sres": list(s.sres_shadow[t]),
-                    "alloc_count": 0,
-                    "tail_ptr": 0,
-                    "max_entries": 0,
-                }
+                SreThreadShadow(
+                    sres=list(s.sres_shadow[t]),
+                    alloc_count=0,
+                    tail_ptr=0,
+                    max_entries=0,
+                )
                 for t in range(s._max_threads)
             ]
 

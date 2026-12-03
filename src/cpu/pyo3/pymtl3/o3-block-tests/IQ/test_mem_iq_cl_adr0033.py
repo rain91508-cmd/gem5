@@ -20,6 +20,8 @@ import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_mem_iq
 from o3.interfaces.dispatch_iq_ifc import IQDispatchReq
+from o3.interfaces.inst_snapshot_ifc import InstSnapshot
+from o3.rob_cl import SreShadowEntry
 from o3.interfaces.iq_issue_ifc import MemUopType
 from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
@@ -42,16 +44,16 @@ def _make_mem_req(seqnum=42, tid=0, is_store=False, is_load=False,
         ready_src_idx=ready_src,
         is_store=is_store, is_load=is_load,
     )
-    req.inst = type('MockInst', (), {
-        'seqnum': seqnum, 'tid': tid,
-        'op_class': 'LSU_INT_STORE' if is_store else (
+    # A real InstSnapshot, not a duck-typed MockInst bag (see
+    # test_iq_cl_adr0033.py). P7: ROB identity keys - fixture
+    # convention: identity mapping (allocation position = seqnum).
+    req.inst = InstSnapshot(
+        seqnum=seqnum, tid=tid,
+        op_class='LSU_INT_STORE' if is_store else (
             'LSU_INT_LOAD' if is_load else 'INT_ALU_RR'),
-        'phys_src_reg': src_regs, 'phys_dest_reg': dest_regs,
-        # P7: ROB identity keys. Fixture convention: identity mapping
-        # (allocation position ≡ seqnum; the ROB slot is the position mod
-        # the ROB size — tests use small rob_idx values).
-        'rob_idx': seqnum, 'alloc_no': seqnum,
-    })()
+        phys_src_reg=src_regs, phys_dest_reg=dest_regs,
+        rob_idx=seqnum, alloc_no=seqnum,
+    )
     return req
 
 
@@ -514,12 +516,10 @@ class TestLazySquash:
         # Identity mapping (position ≡ seqnum): entry seqnum=10 → alloc_no
         # =10, so alloc_count=11 and tail_ptr=11 (large max_entries).
         sre_shadow = [
-            {
-                "state": 2, "oldest": 5, "youngest": 10, "boundary": 5,
-                "counter": 1,
-                "boundary_pos": 5, "max_entries": 4096,
-                "alloc_count": 11, "tail_ptr": 11,
-            },
+            SreShadowEntry(
+                state=2, boundary=5, boundary_pos=5, max_entries=4096,
+                alloc_count=11, tail_ptr=11,
+            ),
         ]
         dut.set_sre_shadow(sre_shadow, 0)
         dut.sim_tick()
@@ -540,12 +540,10 @@ class TestLazySquash:
         # Set SRE shadow to SQUASHING
         # P7: position meta (identity mapping, entry seqnum=10 → alloc_no=10).
         sre_shadow = [
-            {
-                "state": 2, "oldest": 5, "youngest": 10, "boundary": 5,
-                "counter": 1,
-                "boundary_pos": 5, "max_entries": 4096,
-                "alloc_count": 11, "tail_ptr": 11,
-            },
+            SreShadowEntry(
+                state=2, boundary=5, boundary_pos=5, max_entries=4096,
+                alloc_count=11, tail_ptr=11,
+            ),
         ]
         dut.set_sre_shadow(sre_shadow, 0)
         dut.sim_tick()
@@ -564,7 +562,7 @@ class TestLazySquash:
 
         # Set SRE shadow to DISPATCHING (not squashing)
         sre_shadow = [
-            {"state": 1, "oldest": 5, "youngest": 10, "boundary": 0, "counter": 1},
+            SreShadowEntry(state=1, boundary=0),
         ]
         dut.set_sre_shadow(sre_shadow, 0)
         dut.sim_tick()

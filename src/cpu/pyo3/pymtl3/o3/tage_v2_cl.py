@@ -793,7 +793,7 @@ class WindowResult:
         return f"WindowResult(id={self.in_flight_id}, slots={len(self.slots)})"
 
 
-def _make_window_request(keys, count, h_i):
+def _make_window_request(keys, count, h_i) -> WindowRequest:
     if not 0 <= count <= TAGE_WINDOW_SLOTS:
         raise ValueError(f"TAGE window count {count} out of range")
     if len(h_i) != TAGE_NUM_TABLES:
@@ -847,10 +847,10 @@ class TageV2CL(Component):
     """
 
     def _read_ckpt_payload(s, idx):
-        """The L1-owned map at `idx` (construct-injected reader, tid implicit)."""
-        if s._cfg_chkpt_reader is None:
+        """The L1-owned map at `idx` (read through the port, tid implicit)."""
+        if s.chkpt_reader.rdy.method is None:
             return None
-        return s._cfg_chkpt_reader(0, idx)
+        return s.chkpt_reader(0, idx)
 
     def construct(
         s,
@@ -858,7 +858,6 @@ class TageV2CL(Component):
         cfg_table_size=TAGE_TAGGED_TABLES,
         cfg_banks=TAGE_BANKS,
         cfg_train_buf_depth=TAGE_TRAIN_BUF_DEPTH,
-        cfg_chkpt_reader=None,
     ):
         if cfg_num_tables != TAGE_NUM_TABLES:
             raise ValueError(
@@ -869,9 +868,10 @@ class TageV2CL(Component):
         s._cfg_table_size = cfg_table_size
         s._cfg_banks = cfg_banks
         s._cfg_train_buf_depth = cfg_train_buf_depth
-        # The L1 store owns the checkpoint list; this is the reader the train
-        # and the squash restore use (`(tid, idx) -> map or None`).
-        s._cfg_chkpt_reader = cfg_chkpt_reader
+        # The L1 store owns the checkpoint list; the train and the
+        # squash restore read it through this caller port
+        # (`(tid, idx) -> map or None`), wired by the BPU.
+        s.chkpt_reader = CallerIfcCL()  # @export
         s._cfg_arrays = cfg_num_tables + 1
         s._cfg_window_slots = TAGE_WINDOW_SLOTS
         s._tables = TageTables(
@@ -983,7 +983,7 @@ class TageV2CL(Component):
                 s._cfg_train_buf_depth,
             )
 
-        def _make_request(keys, count, h_i):
+        def _make_request(keys, count, h_i) -> WindowRequest:
             return _make_window_request(keys, count, h_i)
 
         def _read_stage(req):
@@ -992,7 +992,7 @@ class TageV2CL(Component):
         def _select_reads(reads):
             return select_window_reads(reads)
 
-        def _make_result(in_flight_id, slots, h_i):
+        def _make_result(in_flight_id, slots, h_i) -> WindowResult:
             return WindowResult(in_flight_id, slots, h_i)
 
         def _plan_train(

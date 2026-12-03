@@ -198,15 +198,15 @@ def mock_sre_squash(dut, tid, boundary):
 
     This helper installs a ``rob_sre_query.method`` that returns the
     per-thread position meta structure expected by
-    ``up_distribute_sre_shadow`` (P7: the query now returns
-    ``{sres, alloc_count, tail_ptr, max_entries}`` per thread so clusters
-    can derive an entry's allocation position locally):
+    ``up_distribute_sre_shadow`` (P7: the query returns a
+    ``SreThreadShadow`` per thread so clusters can derive an entry's
+    allocation position locally):
 
-        shadow_all[tid] = {
-            "sres": [ { "state": 2, "boundary": boundary,
-                        "boundary_pos": boundary } ],
-            "alloc_count": 2048, "tail_ptr": 2048, "max_entries": 4096,
-        }
+        shadow_all[tid] = SreThreadShadow(
+            sres=[SreQueryEntry(state=2, boundary=boundary,
+                                boundary_pos=boundary)],
+            alloc_count=2048, tail_ptr=2048, max_entries=4096,
+        )
 
     ``state == 2`` is the SQUASHING state (see ``int_iq_cl.py``
     ``up_process``).  One SRE per thread is sufficient because the test
@@ -224,24 +224,33 @@ def mock_sre_squash(dut, tid, boundary):
     Call this BEFORE the squash tick so the shadow is distributed in the
     same cycle as ``drive_bc_iew_squash``.
     """
+    from o3.rob_cl import SreQueryEntry, SreThreadShadow
+
     nt = dut.cfg_max_threads
     shadow_all = []
     for t in range(nt):
         if t == tid:
             shadow_all.append(
-                {
-                    "sres": [
-                        {
-                            "state": 2,
-                            "boundary": boundary,
-                            "boundary_pos": boundary,
-                        }
+                SreThreadShadow(
+                    sres=[
+                        SreQueryEntry(
+                            state=2,
+                            boundary=boundary,
+                            boundary_pos=boundary,
+                        )
                     ],
-                    "alloc_count": 2048,
-                    "tail_ptr": 2048,
-                    "max_entries": 4096,
-                }
+                    alloc_count=2048,
+                    tail_ptr=2048,
+                    max_entries=4096,
+                )
             )
         else:
-            shadow_all.append([{"state": 0, "boundary": 0}])
+            shadow_all.append(
+                SreThreadShadow(
+                    sres=[SreQueryEntry(state=0, boundary=0)],
+                    alloc_count=0,
+                    tail_ptr=0,
+                    max_entries=0,
+                )
+            )
     dut.rob_sre_query.method = lambda: shadow_all

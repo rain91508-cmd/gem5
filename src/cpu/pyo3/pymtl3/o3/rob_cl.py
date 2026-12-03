@@ -23,6 +23,8 @@ sim_tick by up_rob_ff.
 
 import os
 import sys
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -62,6 +64,68 @@ from .interfaces.types import (
 )
 from .interfaces.wb_rob_ifc import WBToROBUpdate
 from .params import O3Params as P
+
+# ---------------------------------------------------------------------------
+# FaultSlot -- ADR 0040 §4 Mechanism-2 per-thread fault slot payload
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FaultSlot:
+    """The shared per-thread fault slot (oldest non-squashed fault).
+
+    ``trap_updates`` stays a plain dict: it is the sparse CSR update map
+    (the fixed TRAP_WRITE_KEYS plus a dynamically added "_redirect"
+    key), not a fixed-shape record.
+    """
+
+    seqnum: int = 0
+    rob_idx: int = 0
+    fault: FaultInfo = field(default_factory=FaultInfo)
+    trap_updates: Optional[Dict] = None
+
+
+# ---------------------------------------------------------------------------
+# SRE payloads -- ADR 0034 §2/§6 rob_sre_query + IQ shadow contract
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SreQueryEntry:
+    """One SRE as exported by ``rob_sre_query`` (per-thread row entry).
+
+    ``boundary`` mirrors ``boundary_pos`` (the seqnum-era name kept for
+    the consumers that still read it).
+    """
+
+    state: int = 0
+    boundary: int = 0
+    boundary_pos: int = 0
+
+
+@dataclass
+class SreThreadShadow:
+    """Per-thread ``rob_sre_query`` return: the SRE row plus the
+    thread's position meta (alloc counter / tail / ring size)."""
+
+    sres: List[SreQueryEntry] = field(default_factory=list)
+    alloc_count: int = 0
+    tail_ptr: int = 0
+    max_entries: int = 0
+
+
+@dataclass
+class SreShadowEntry:
+    """One cluster shadow entry, built by the IQ distributor from a
+    SreQueryEntry with the per-thread position meta repeated in."""
+
+    state: int = 0
+    boundary: int = 0
+    boundary_pos: int = 0
+    alloc_count: int = 0
+    tail_ptr: int = 0
+    max_entries: int = 0
+
 
 # ---------------------------------------------------------------------------
 # ROBEntry -- internal entry format (spec Section 2.2)
@@ -385,21 +449,16 @@ class ROBCL(Component):
         # entry's info (seqnum + fault + trap_updates). A younger fault
         # never overwrites the oldest; a squashed faulted entry is skipped
         # (the next-oldest non-squashed fault survives and re-populates the
-        # slot when its WB update lands). dict per thread:
-        #   {"seqnum": int, "rob_idx": int, "fault": FaultInfo,
-        #    "trap_updates": dict|None}
+        # slot when its WB update lands). One FaultSlot per thread:
+        #   FaultSlot(seqnum: int, rob_idx: int, fault: FaultInfo,
+        #             trap_updates: dict|None)
         # seqnum == 0 with fault_valid False = empty slot.
         # R_FV12: the initializer must be a constant expression — element-wise
         # factory (no ListComp), shared by construct init and the @update_ff
         # reset so R17's exact-match check compares the same call.
         # cl_check: const_func
-        def _make_fault_slot():
-            return {
-                "seqnum": 0,
-                "rob_idx": 0,
-                "fault": FaultInfo(),
-                "trap_updates": None,
-            }
+        def _make_fault_slot() -> FaultSlot:
+            return FaultSlot()
 
         # cl_check: const_func
         def _make_fault_info():
@@ -424,7 +483,7 @@ class ROBCL(Component):
             )
 
         # cl_check: const_func
-        def _make_fault_slot_list():
+        def _make_fault_slot_list() -> List[FaultSlot]:
             result = [None] * s._cfg_max_threads
             for t in range(s._cfg_max_threads):
                 result[t] = _make_fault_slot()
@@ -543,6 +602,29 @@ class ROBCL(Component):
             }
 
         s._make_sre = _make_sre
+
+        # cl_check: const_func
+        def _make_sre_query_entry(state, boundary_pos):
+            return SreQueryEntry(
+                state=state,
+                boundary=boundary_pos,
+                boundary_pos=boundary_pos,
+            )
+
+        s._make_sre_query_entry = _make_sre_query_entry
+
+        # cl_check: const_func
+        def _make_sre_thread_shadow(
+            sres, alloc_count, tail_ptr, max_entries
+        ) -> SreThreadShadow:
+            return SreThreadShadow(
+                sres=sres,
+                alloc_count=alloc_count,
+                tail_ptr=tail_ptr,
+                max_entries=max_entries,
+            )
+
+        s._make_sre_thread_shadow = _make_sre_thread_shadow
 
         # cl_check: const_func
         def _make_sre_list():
@@ -791,6 +873,16 @@ class ROBCL(Component):
             and s._pending_sre_count + s._cfg_insert_width
             <= len(s._pending_sre_updates),
             Type=RenameROBInsertResp,
+        )
+
+        def _get_inflight_count(tid):
+            """Settled per-thread in-flight count -- the BPU
+            forward-progress detector's ROB-empty conjunct, read
+            through its query port."""
+            return s._state_count[tid]
+
+        s.get_inflight_count = CalleeIfcCL(
+            method=_get_inflight_count, rdy=lambda: True, Type=None
         )
 
         # ------------------------------------------------------------------
@@ -1733,10 +1825,10 @@ class ROBCL(Component):
         # ADR 0034 §2/§6: rob_sre_query — combinational read of the SRE
         # list. Always ready (no gating). The IQ parent calls this each
         # cycle to refresh its shadow for the issue-time squash check.
-        # Returns a list-of-list (per-thread, per-SRE) of
-        # {state, boundary} dicts (deep copy, read-only).
+        # Returns a list of SreThreadShadow (per-thread, per-SRE
+        # SreQueryEntry rows; freshly built, read-only).
         # ------------------------------------------------------------------
-        def _rob_sre_query_method():
+        def _rob_sre_query_method() -> List[SreThreadShadow]:
             """P7: the shadow now carries the position-domain state the
             issue-time squash checks need — per-thread alloc counters plus
             per-SRE {state, boundary_pos} (the `boundary` key mirrors
@@ -1777,17 +1869,15 @@ class ROBCL(Component):
                             f"t={t} sid={sid} y={sre['youngest_pos']} "
                             f"ac={s._state_alloc_count[t]} me={_me_t}"
                         )
-                    row[sid] = {
-                        "state": sre["state"],
-                        "boundary": sre["boundary_pos"],
-                        "boundary_pos": sre["boundary_pos"],
-                    }
-                shadow[t] = {
-                    "sres": row,
-                    "alloc_count": s._state_alloc_count[t],
-                    "tail_ptr": s._state_tail_ptr[t],
-                    "max_entries": _me_t,
-                }
+                    row[sid] = s._make_sre_query_entry(
+                        sre["state"], sre["boundary_pos"]
+                    )
+                shadow[t] = s._make_sre_thread_shadow(
+                    row,
+                    s._state_alloc_count[t],
+                    s._state_tail_ptr[t],
+                    _me_t,
+                )
             return shadow
 
         s.rob_sre_query = CalleeIfcCL(
@@ -2409,11 +2499,11 @@ class ROBCL(Component):
                         # sees no fault (its dict never applies — wrong path).
                         _slot = s._state_fault_info[tid]
                         # P1: release match keyed on rob_idx (slot identity).
-                        if _slot["rob_idx"] == entry.rob_idx:
-                            _slot["seqnum"] = 0
-                            _slot["rob_idx"] = 0
-                            _slot["fault"] = _make_fault_info()
-                            _slot["trap_updates"] = None
+                        if _slot.rob_idx == entry.rob_idx:
+                            _slot.seqnum = 0
+                            _slot.rob_idx = 0
+                            _slot.fault = _make_fault_info()
+                            _slot.trap_updates = None
                         # ADR 0034 §2: mark squashed entries can_commit=True
                         # so they retire normally (advancing head). The SRE
                         # recycles to IDLE when committed_seqnum passes
@@ -2514,8 +2604,8 @@ class ROBCL(Component):
                                             _slot = s._state_fault_info[
                                                 entry.tid
                                             ]
-                                            _slot_seq = _slot["seqnum"]
-                                            _slot_fault = _slot["fault"]
+                                            _slot_seq = _slot.seqnum
+                                            _slot_fault = _slot.fault
                                             # Update iff slot empty OR this
                                             # entry is strictly older. The
                                             # entry is NOT squashed here (the
@@ -2531,11 +2621,11 @@ class ROBCL(Component):
                                                 or wb.wb_rob_update_seqnum[i]
                                                 < _slot_seq
                                             ):
-                                                _slot["seqnum"] = (
+                                                _slot.seqnum = (
                                                     wb.wb_rob_update_seqnum[i]
                                                 )
-                                                _slot["rob_idx"] = target_idx
-                                                _slot["fault"] = (
+                                                _slot.rob_idx = target_idx
+                                                _slot.fault = (
                                                     _make_fault_info_valid(
                                                         _fi.fault_code,
                                                         _fi.fault_addr,
@@ -2543,7 +2633,7 @@ class ROBCL(Component):
                                                         _fi.fault_inst,
                                                     )
                                                 )
-                                                _slot["trap_updates"] = (
+                                                _slot.trap_updates = (
                                                     dict(_tupd)
                                                     if _tupd
                                                     else None
@@ -2712,11 +2802,11 @@ class ROBCL(Component):
                         # retired head.
                         _slot = s._state_fault_info[rtid]
                         # P1: release match keyed on rob_idx (slot identity).
-                        if _slot["rob_idx"] == entry.rob_idx:
-                            _slot["seqnum"] = 0
-                            _slot["rob_idx"] = 0
-                            _slot["fault"] = _make_fault_info()
-                            _slot["trap_updates"] = None
+                        if _slot.rob_idx == entry.rob_idx:
+                            _slot.seqnum = 0
+                            _slot.rob_idx = 0
+                            _slot.fault = _make_fault_info()
+                            _slot.trap_updates = None
                         if max_e > 0:
                             rhead = (rhead + 1) % max_e
                         rcount -= 1
@@ -2979,9 +3069,9 @@ class ROBCL(Component):
         # instruction and must not be taken yet.
         _slot = s._state_fault_info[entry.tid]
         # P1: head-vs-slot match keyed on rob_idx (slot identity).
-        if _slot["fault"].fault_valid and _slot["rob_idx"] == entry.rob_idx:
-            head_inst.robhi_fault = _slot["fault"]
-            head_inst.robhi_trap_updates = _slot["trap_updates"]
+        if _slot.fault.fault_valid and _slot.rob_idx == entry.rob_idx:
+            head_inst.robhi_fault = _slot.fault
+            head_inst.robhi_trap_updates = _slot.trap_updates
         else:
             head_inst.robhi_trap_updates = entry.trap_updates
         head_inst.robhi_is_store = entry.is_store

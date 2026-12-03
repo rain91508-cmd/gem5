@@ -25,24 +25,25 @@ from o3.interfaces.backward_ctrl_ifc import (
     CommitInfo,
     TrainPresentationSlot,
 )
+from o3.bpred_unit_v2_cl import TrainFilterOwed
 from o3.params import O3Params as P
 from test_bac_v2_cl import cycle, make_bac_v2, make_tick_req
 
-_COUNTER_ONLY = {
-    "counter_write_owed": True,
-    "install_owed": False,
-    "tage_work_owed": False,
-}
-_INSTALL_OWED = {
-    "counter_write_owed": False,
-    "install_owed": True,
-    "tage_work_owed": False,
-}
-_NOTHING_OWED = {
-    "counter_write_owed": False,
-    "install_owed": False,
-    "tage_work_owed": False,
-}
+_COUNTER_ONLY = TrainFilterOwed(
+    counter_write_owed=True,
+    install_owed=False,
+    tage_work_owed=False,
+)
+_INSTALL_OWED = TrainFilterOwed(
+    counter_write_owed=False,
+    install_owed=True,
+    tage_work_owed=False,
+)
+_NOTHING_OWED = TrainFilterOwed(
+    counter_write_owed=False,
+    install_owed=False,
+    tage_work_owed=False,
+)
 
 
 def _resolve(rob_idx, bb_idx=3, pc=None, mispredict=False, alloc_pos=0,

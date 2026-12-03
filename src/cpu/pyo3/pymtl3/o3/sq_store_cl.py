@@ -44,6 +44,8 @@ from .interfaces.types import (
     as_fault_info,
     fault_code_of,
 )
+from typing import Dict
+
 from .params import O3Params as P
 
 
@@ -785,12 +787,16 @@ class SQStoreCL(Component):
         # @update_ff applies them (instead of parent directly mutating state).
         s.pending_squash_entries = []  # list of SQ indices to invalidate
 
+        # cl_check: const_func
+        def _make_insert_delta() -> Dict[int, int]:
+            return {}
+
         # Pending requests (Layer 1)
         # Batch3-fix: multi-slot insert queue + per-tid tail/count delta
         # (the single-slot pending_insert_* scalars let same-cycle call
         # N+1 overwrite call N; superseded — scalar removal in batch 11).
         s.pending_insert_queue = []
-        s.pending_insert_delta = {}
+        s.pending_insert_delta = _make_insert_delta()
         s.pending_insert = False
         s.pending_insert_sq_idx = (
             0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
@@ -3704,7 +3710,7 @@ class SQStoreCL(Component):
                     None
                 ] * s.cfg_max_threads
                 s.pending_insert_queue = []
-                s.pending_insert_delta = {}
+                s.pending_insert_delta = _make_insert_delta()
                 s.pending_insert = False
                 s.pending_insert_sq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0
@@ -3820,7 +3826,7 @@ class SQStoreCL(Component):
                 s.pending_amo_data_new_val = [0] * s.cfg_sq_size
                 s.pending_insert_processed = False
                 s.pending_forward_processed = False
-                s.pending_insert_delta = {}
+                s.pending_insert_delta = _make_insert_delta()
                 s.pending_forward_result_valid = False
                 s.pending_forward_result_hit = False
                 s.pending_forward_result_data = 0
@@ -3948,7 +3954,7 @@ class SQStoreCL(Component):
                         f"tail (tid={_t} count={s.state_sq_alloc_count[_t]} "
                         f"tail={s.state_store_tail[_t]})"
                     )
-                s.pending_insert_delta = {}
+                s.pending_insert_delta = _make_insert_delta()
                 # Design B: commit sq_oldest_unscanned change-detect values.
                 for _tid in range(s.cfg_max_threads):
                     if s.pending_sq_oldest_unscanned_sent[_tid] is not None:

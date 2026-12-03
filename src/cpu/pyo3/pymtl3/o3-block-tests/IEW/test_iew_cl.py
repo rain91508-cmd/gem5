@@ -2866,7 +2866,7 @@ def _capture_iew_to_commit(dut):
 
     Note (R28+R29 2026-07-13 fix): the dead wb_mispredict CallerIfcCL was
     removed from WriteBackCL — IEWCL intercepts mispredicts via the G5
-    cfg_wb_mispredict_handler callable exclusively. No stub is needed.
+    wb_mispredict_handler port exclusively. No stub is needed.
     """
     calls = []
     _orig = dut.iew_to_commit.method

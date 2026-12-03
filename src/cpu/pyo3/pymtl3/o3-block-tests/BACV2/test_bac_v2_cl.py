@@ -46,6 +46,7 @@ from o3.interfaces.bpu_squash_ifc import (
     BPUSquashReq,
     BPUSquashResp,
 )
+from o3.bpred_unit_v2_cl import TrainFilterOwed
 from o3.interfaces.types import TermKind
 from pymtl3 import (
     CalleeIfcCL,
@@ -106,7 +107,7 @@ class StubBPU:
         s.resolve_calls = []
 
         # --- ADR-0057 §6 training-path reads ---
-        # filter_query_hook(ev) -> owed dict; None => everything owed
+        # filter_query_hook(ev) -> TrainFilterOwed; None => everything owed
         # (nothing BAC-filtered).  not_younger_hook(tid, bb, pc, bbb,
         # bpc) -> bool; None => True (the entry is in the drain prefix).
         s.filter_query_hook = None
@@ -375,11 +376,11 @@ def make_bac_v2(
     def _script_filter_query(ev):
         if bpu.filter_query_hook is not None:
             return bpu.filter_query_hook(ev)
-        return {
-            "counter_write_owed": True,
-            "install_owed": True,
-            "tage_work_owed": True,
-        }
+        return TrainFilterOwed(
+            counter_write_owed=True,
+            install_owed=True,
+            tage_work_owed=True,
+        )
 
     dut.bpu_train_filter_query.method.method = _script_filter_query
     dut.bpu_train_filter_query.rdy.method = lambda: True
@@ -541,9 +542,9 @@ class TestBACV2Construction:
 
         `cfg_bpu`/`cfg_ftq` injection is deleted; `dut.bpu`/`dut.ftq` must be
         the real components BAC constructs itself, and the F-72.1 squash-pair
-        attach must have run (previously impossible under this suite: the
-        StubBPU had no `attach_sq_pair_ftq`, so the guard skipped it and
-        `_sq_pair_ftq` stayed None — a count of 0 before).
+        wiring must have run (previously impossible under this suite: the
+        StubBPU had no `sq_flush_query` port, so the guard skipped it and
+        the query stayed unwired — a count of 0 before).
         """
         from o3.bpred_unit_v2_cl import BPredUnitV2CL
         from o3.ftq_cl import FTQCL
@@ -552,7 +553,8 @@ class TestBACV2Construction:
         dut = make_bac_v2(bpu=bpu, ftq=ftq)
         assert isinstance(dut.bpu, BPredUnitV2CL)
         assert isinstance(dut.ftq, FTQCL)
-        assert dut.bpu._sq_pair_ftq is dut.ftq
+        assert dut.bpu.sq_flush_query.rdy.method is not None
+        assert dut.bpu.sq_flush_query(0) == dut.ftq.get_sq_flush(0)
 
     def test_default_parameters_match_spec_9(self):
         """§9: FT_SIZE=32 (slot count 16), cfg_ft_max_branches=16, 1 FT/cycle."""

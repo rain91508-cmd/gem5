@@ -100,7 +100,7 @@ def occ(dut, tid=0):
 
 def ring_bases(dut, tid=0):
     """The `window_base` of every window in the ring, `_next_*` view."""
-    return sorted(r["window_base"] for r in dut._next_inflight[tid] if r)
+    return sorted(r.window_base for r in dut._next_inflight[tid] if r)
 
 
 def state_ring_empty(dut, tid=0):
@@ -243,7 +243,7 @@ class TestT3aBoundRefusal:
         )
         assert pending_writes(dut) == before_writes
         assert all(
-            r is None or r["window_base"] != THIRD
+            r is None or r.window_base != THIRD
             for r in dut._pending_inflight[0]
         ), "the violating window left no record in the pending buffer"
         assert dut._pending_accept[0] == 2, "two marks, not three"

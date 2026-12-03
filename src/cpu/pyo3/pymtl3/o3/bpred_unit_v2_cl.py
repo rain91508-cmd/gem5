@@ -68,6 +68,8 @@ is the only `state_*` writer.
 import os
 
 from pymtl3 import *
+from dataclasses import dataclass
+from typing import List, Optional
 
 from .bimodal_v2_cl import BimodalV2CL
 from .btb_v2_cl import BTBv2CL
@@ -85,6 +87,7 @@ from .interfaces.bpu_btb_ifc_v2 import (
 )
 from .interfaces.bpu_cpred_ifc_v2 import (
     CPredBatchLookupReq,
+    CPredBatchLookupResp,
     CPredChkptAllocReq,
     CPredFillReqV2,
     CPredSetGhrReq,
@@ -119,10 +122,51 @@ from .interfaces.bpu_squash_ifc import (
     BPUSquashResp,
 )
 from .interfaces.bpu_update_ifc import BPUUpdateReq
+from .interfaces.backward_ctrl_ifc import BranchResolve
 from .interfaces.types import BranchType
 from .params import O3Params as P
 from .ras_cl import RASCL
 from .storage_manager_cl import StorageManager
+
+
+@dataclass
+class TrainFilterOwed:
+    """ADR-0057 §6 train_filter_query result: what a resolve event still
+    owes the training path (counter write / BTB install / TAGE work).
+    The all-True default is the query's answer on uncertainty."""
+
+    counter_write_owed: bool = True
+    install_owed: bool = True
+    tage_work_owed: bool = True
+
+@dataclass
+class InflightRecord:
+    """2A.4' T3a: one accepted window's in-flight record — the payload
+    parked in the `_pending/_state/_next_inflight` rings at predict and
+    drained by `_do_finalize`.  A fixed 18-field record (16 int,
+    `is_branch`, and the L2 answer carried verbatim).  The
+    transport-dark census mark fills only the first three fields and
+    relies on the defaults for the rest (it is dropped unread)."""
+
+    in_flight_id: int = 0
+    window_base: int = 0
+    tag_image: int = 0
+    ghr_seq: int = 0
+    ghr_n: int = 0
+    terminal_idx: int = 0
+    terminal_slot: int = 0
+    end_pc: int = 0
+    pred_target: int = 0
+    count: int = 0
+    bmap: int = 0
+    ras_ck: int = 0
+    ind_ck: int = 0
+    start_pc: int = 0
+    is_branch: bool = False
+    l1_slot_dir: int = 0
+    l1_sat_dir: int = 0
+    l2_resp: Optional[CPredBatchLookupResp] = None
+
 
 #: §7: one aligned FT window, asserted equal to BAC/BTB (single source). ADR-0052:
 #: derived from the dispatch width via `O3Params.FtSize`, so BAC, the BTB and the
@@ -763,6 +807,16 @@ class BPredUnitV2CL(Component):
             def _shared_curr_ghr(tid):
                 return s.cpred.curr_ghr(tid)
 
+            s.shared_chkpt_ghr = CalleeIfcCL(
+                method=_shared_chkpt_ghr, rdy=lambda: True
+            )
+            s.shared_chkpt_payload = CalleeIfcCL(
+                method=_shared_chkpt_payload, rdy=lambda: True
+            )
+            s.shared_curr_ghr = CalleeIfcCL(
+                method=_shared_curr_ghr, rdy=lambda: True
+            )
+
             if cfg_cpred_l2_type == "gshare":
                 s.cpred_l2 = GshareV2CL(  # cl_check: allow=R30
                     cfg_ghr_width=cfg_cpred_l2_ghr_width,
@@ -773,9 +827,10 @@ class BPredUnitV2CL(Component):
                     cfg_num_banks=cfg_cpred_l2_num_banks,
                     cfg_port_class=cfg_cpred_l2_port_class,
                     cfg_train_buf_depth=cfg_cpred_l2_train_buf_depth,
-                    cfg_chkpt_reader=_shared_chkpt_ghr,
-                    cfg_ghr_reader=_shared_curr_ghr,
+                    cfg_shared_chkpt=True,
                 )
+                s.cpred_l2.chkpt_reader //= s.shared_chkpt_ghr
+                s.cpred_l2.ghr_reader //= s.shared_curr_ghr
             elif cfg_cpred_l2_type == "TAGE":
                 if cfg_num_threads != 1:
                     raise ValueError(
@@ -790,8 +845,8 @@ class BPredUnitV2CL(Component):
                     )
                 s.cpred_l2 = TageV2CL(
                     cfg_train_buf_depth=cfg_cpred_l2_train_buf_depth,
-                    cfg_chkpt_reader=_shared_chkpt_payload,
                 )
+                s.cpred_l2.chkpt_reader //= s.shared_chkpt_payload
             else:
                 # §7.1's L2 stage selects {gshare, TAGE}; §7 keeps bimodal as
                 # an engine, and this branch exists so the knob is total over
@@ -1035,16 +1090,20 @@ class BPredUnitV2CL(Component):
                 f"slot deep (bound = latency x maxFTPerCycle = "
                 f"{s._cfg_inflight_bound})"
             )
-        s._pending_inflight = [
-            [None] * s._cfg_inflight_bound for _ in range(cfg_num_threads)
-        ]
+        # cl_check: const_func
+        def _make_inflight_slots() -> List[
+            List[Optional[InflightRecord]]
+        ]:
+            """2A.4' T3a: the accept ring's per-thread record slots."""
+            return [
+                [None] * s._cfg_inflight_bound
+                for _ in range(cfg_num_threads)
+            ]
+
+        s._pending_inflight = _make_inflight_slots()
         s._pending_inflight_count = [0] * cfg_num_threads
-        s._state_inflight = [
-            [None] * s._cfg_inflight_bound for _ in range(cfg_num_threads)
-        ]
-        s._next_inflight = [
-            [None] * s._cfg_inflight_bound for _ in range(cfg_num_threads)
-        ]
+        s._state_inflight = _make_inflight_slots()
+        s._next_inflight = _make_inflight_slots()
         s._state_inflight_age = [
             [0] * s._cfg_inflight_bound for _ in range(cfg_num_threads)
         ]
@@ -1411,12 +1470,14 @@ class BPredUnitV2CL(Component):
         s._next_stall_cycles = [0] * cfg_num_threads
         s._state_finalize_stalled = [0] * cfg_num_threads
         # The detector needs two facts this block does not own: the ROB is
-        # empty and no squash is outstanding.  Same construct-time READ-HANDLE
-        # idiom as `attach_sq_pair_ftq` -- the F-72.1 evaluator reads the FTQ's
-        # settled `_state_*` exactly this way, one tick late, and stays silent
-        # when nothing is attached.  The pair is `(rob, bac)`; it is READ only,
-        # never written through.
-        s._fp_views = None  # cl_check: allow=R_VAR,R14 attached sub-block
+        # empty and no squash is outstanding.  Both arrive as query ports,
+        # wired by O3CoreCL (the one component that owns both subtrees) to
+        # callee interfaces whose methods read settled `_state_*` -- so the
+        # detector sees committed state one tick late, exactly as it did
+        # through the former read handle.  Unwired (standalone block
+        # tests) the detector stays silent.
+        s.rob_inflight_query = CallerIfcCL()
+        s.bac_squash_query = CallerIfcCL()
 
         # --- F-72.1 squash-orphan detector (the squash-triggered leak check)
         #
@@ -1434,16 +1495,16 @@ class BPredUnitV2CL(Component):
         # are settled (PyMTL3 fixes no order between two components'
         # `@update_ff`, but all `@update_ff` precede the update phase).
         #
-        # `attach_sq_pair_ftq` hands the BPU a READ handle to the FTQ's
-        # record (set by BAC's construct, which holds both children).
-        # Pairing rule (per tid): consume when BOTH seq cursors advanced —
-        # BAC issues the two halves in one tick, so their records commit in
-        # the same edge; the retry path's flush-before-issue skew still pairs
-        # because the flush waits unconsumed until its squash lands.
-        # cl_check: allow=R_VAR,R14 attached sub-block read handle, set once
-        # at construct (BAC's attach), never per-tick state (BAC's `s.bpu`
-        # takes the same exemption for the mirror-image reference).
-        s._sq_pair_ftq = None  # cl_check: allow=R_VAR,R14 attached sub-block
+        # The FTQ half arrives through the `sq_flush_query` port, wired
+        # by BAC's construct (which holds both children) to the FTQ's
+        # `get_sq_flush` interface -- the only supported view of the
+        # record.  Pairing rule (per tid): consume when BOTH seq cursors
+        # advanced -- BAC issues the two halves in one tick, so their
+        # records commit in the same edge; the retry path's
+        # flush-before-issue skew still pairs because the flush waits
+        # unconsumed until its squash lands.  Unwired (standalone block
+        # tests) the pairing stays inert.
+        s.sq_flush_query = CallerIfcCL()
         # The BPU half of the pair: `_do_squash`'s strictly-younger mask +
         # anchor, one record per squash event (seq).
         s._state_sq_pair_bits = [0] * cfg_num_threads
@@ -1494,7 +1555,12 @@ class BPredUnitV2CL(Component):
         # resolves arrive at branch rate, so sharing it would make resteer and
         # squash arbitration compete with ordinary training traffic — which is
         # why the resolve is its own event and not a no-squash mode on squash.
-        s._pending_resolve = [None] * cfg_num_threads
+        # cl_check: const_func
+        def _make_pending_resolve() -> List[Optional[BranchResolve]]:
+            """ADR-0048 §1.7: per-thread buffered resolve-event slots."""
+            return [None] * cfg_num_threads
+
+        s._pending_resolve = _make_pending_resolve()
         # ADR-0057 §6 point 2 (2026-11-26): the held record of hist rows
         # FREED since BAC last pulled it, per thread.  A held handoff
         # buffer in `_pending_resolve`'s category with the producer /
@@ -1624,6 +1690,15 @@ class BPredUnitV2CL(Component):
         s.hist_get_by_index //= s.hist_buf.get_by_index
         s.hist_is_reachable = CallerIfcCL(Type=None)
         s.hist_is_reachable //= s.hist_buf.is_reachable
+
+        def _is_reachable_method(tid, bb_idx) -> bool:
+            return s.hist_is_reachable(tid, bb_idx)
+
+        # BAC-facing facade: BAC consumes reachability as a callee of
+        # the BPU (its child), not by calling through this caller port.
+        s.is_reachable = CalleeIfcCL(
+            method=_is_reachable_method, rdy=lambda: True, Type=None
+        )
         s.hist_head = CallerIfcCL(Type=None)
         s.hist_head //= s.hist_buf.head
         s.hist_tail = CallerIfcCL(Type=None)
@@ -2008,25 +2083,6 @@ class BPredUnitV2CL(Component):
                         "would overcount (BPU v2 §2.1 I-B)"
                     )
 
-        # cl_check: const_func
-        def _ev_train_member(ev):
-            """The §1.3 `train_member` field — ABSENT from the frozen
-            `BPUUpdateReq` (see the PLAN GAP note in `_do_update`).  Always
-            False at this landing, so the commit arm cannot fire."""
-            return bool(getattr(ev, "bpu_update_train_member", False))
-
-        # cl_check: const_func
-        def _ev_pc(ev):
-            return int(getattr(ev, "bpu_pc", 0))
-
-        # cl_check: const_func
-        def _ev_inst_size(ev):
-            return int(getattr(ev, "bpu_inst_size", 1))
-
-        # cl_check: const_func
-        def _ev_train_taken(ev):
-            return bool(getattr(ev, "bpu_update_train_taken", False))
-
         def _row_target_of(rec, wbase):
             """The record's own BTB target (stored; the slot is §0.2(1)'s key)."""
             return int(rec.target)
@@ -2196,6 +2252,51 @@ class BPredUnitV2CL(Component):
                     < s._cfg_inflight_bound
                 )
             return True
+
+        # cl_check: const_func
+        def _make_inflight_record(
+            in_flight_id=0,
+            window_base=0,
+            tag_image=0,
+            ghr_seq=0,
+            ghr_n=0,
+            terminal_idx=0,
+            terminal_slot=0,
+            end_pc=0,
+            pred_target=0,
+            count=0,
+            bmap=0,
+            ras_ck=0,
+            ind_ck=0,
+            start_pc=0,
+            is_branch=False,
+            l1_slot_dir=0,
+            l1_sat_dir=0,
+            l2_resp=None,
+        ) -> InflightRecord:
+            """2A.4' T3a: build one in-flight record (R32: the pushes
+            in `_predict_ft` construct through this factory, never
+            directly)."""
+            return InflightRecord(
+                in_flight_id=in_flight_id,
+                window_base=window_base,
+                tag_image=tag_image,
+                ghr_seq=ghr_seq,
+                ghr_n=ghr_n,
+                terminal_idx=terminal_idx,
+                terminal_slot=terminal_slot,
+                end_pc=end_pc,
+                pred_target=pred_target,
+                count=count,
+                bmap=bmap,
+                ras_ck=ras_ck,
+                ind_ck=ind_ck,
+                start_pc=start_pc,
+                is_branch=is_branch,
+                l1_slot_dir=l1_slot_dir,
+                l1_sat_dir=l1_sat_dir,
+                l2_resp=l2_resp,
+            )
 
         def _push_inflight(tid, record):
             """2A.4' T3a: the callee's half of the ring — park the accepted
@@ -2554,11 +2655,11 @@ class BPredUnitV2CL(Component):
                     # above, which is what makes the dark unit equal the armed one
                     # and covers a branch-less accepted predict. The ring slot
                     # stays, because it is this allocation's own record.
-                    s._pending_inflight[tid][0] = {
-                        "in_flight_id": tid,
-                        "window_base": req.window_base,
-                        "tag_image": h0_image,
-                    }
+                    s._pending_inflight[tid][0] = _make_inflight_record(
+                        in_flight_id=tid,
+                        window_base=req.window_base,
+                        tag_image=h0_image,
+                    )
                 # 2A.4' T3b RULING 1: with the transport ARMED this entry block
                 # contributes the side-effect-free refusal and NOTHING else.  The
                 # allocation, the row index and ANB are §3.1's verdict on the
@@ -2659,43 +2760,43 @@ class BPredUnitV2CL(Component):
                     # finalize derives all three (§3.1's rule, one stage later).
                     _push_inflight(
                         tid,
-                        {
-                            "in_flight_id": tid,
-                            "window_base": req.window_base,
-                            "tag_image": h0_image,
+                        _make_inflight_record(
+                            in_flight_id=tid,
+                            window_base=req.window_base,
+                            tag_image=h0_image,
                             # 2A.6 T7b: a branch-less window pushes nothing, so the
                             # carried sequence is EMPTY -- 0 bits, not an absent
                             # field, so finalize's walk needs no special case.
-                            "ghr_seq": 0,
-                            "ghr_n": 0,
-                            "terminal_idx": -1,
+                            ghr_seq=0,
+                            ghr_n=0,
+                            terminal_idx=-1,
                             # 2A.6 T7a: no terminal, so no slot (§3.9's compare
                             # reads this, not `terminal_idx`, because the L2's
                             # member list has different indices).
-                            "terminal_slot": -1,
-                            "end_pc": req.window_base + FT_SIZE,
-                            "pred_target": NO_PRED_TARGET,
-                            "count": 0,
-                            "bmap": 0,
-                            "ras_ck": NO_CKPT,
-                            "ind_ck": NO_CKPT,
-                            "start_pc": req.start_pc,
-                            "is_branch": False,
+                            terminal_slot=-1,
+                            end_pc=req.window_base + FT_SIZE,
+                            pred_target=NO_PRED_TARGET,
+                            count=0,
+                            bmap=0,
+                            ras_ck=NO_CKPT,
+                            ind_ck=NO_CKPT,
+                            start_pc=req.start_pc,
+                            is_branch=False,
                             # 2A.4' T6: a branch-less window has no provisional
                             # direction for any slot — there is nothing to vet
                             # against, so an L2 member here is a NEW member
                             # (`l2_new_members`), never a disagreement.
-                            "l1_slot_dir": 0,
+                            l1_slot_dir=0,
                             # 2A.8c: likewise no saturation snapshot — no member
                             # was read, so no member can be saturated.
-                            "l1_sat_dir": 0,
+                            l1_sat_dir=0,
                             # 2A.4' T5 point 2: the L2 answer for this window,
                             # carried verbatim to finalize. NOTHING compares it
                             # to the provisional triple in this package — no
                             # retry, no second lookup; finalize uses it only for
                             # §3.9's `L2_hit and L1_miss → L1 ← L2 fill` line.
-                            "l2_resp": l2_resp,
-                        },
+                            l2_resp=l2_resp,
+                        ),
                     )
                     return _make_provisional_resp(
                         req,
@@ -2919,46 +3020,46 @@ class BPredUnitV2CL(Component):
                 # cycle the row comes into existence.
                 _push_inflight(
                     tid,
-                    {
-                        "in_flight_id": tid,
-                        "window_base": req.window_base,
-                        "tag_image": h0_image,
+                    _make_inflight_record(
+                        in_flight_id=tid,
+                        window_base=req.window_base,
+                        tag_image=h0_image,
                         # 2A.6 T7b: the program-order sequence stage 1 pushed into
                         # the LOOKAHEAD view, carried so finalize can push the same
                         # bits into the FRONT view without reading either array
                         # again.
-                        "ghr_seq": ghr_seq,
-                        "ghr_n": ghr_n,
+                        ghr_seq=ghr_seq,
+                        ghr_n=ghr_n,
                         # ---- the provisional triple (§1.8) + count ----
-                        "terminal_idx": terminal_idx,
+                        terminal_idx=terminal_idx,
                         # 2A.6 T7a: the slot-keyed restatement §3.9's compare
                         # needs — see `_terminal_slot_of`.
-                        "terminal_slot": _terminal_slot_of(req, terminal_idx),
-                        "end_pc": _end_pc_of(req, terminal_idx),
-                        "pred_target": pred_target,
-                        "count": count,
+                        terminal_slot=_terminal_slot_of(req, terminal_idx),
+                        end_pc=_end_pc_of(req, terminal_idx),
+                        pred_target=pred_target,
+                        count=count,
                         # ---- the deferred row write (the row itself is
                         # finalize's, including its index) ----
-                        "bmap": bmap,
-                        "ras_ck": ras_ck,
-                        "ind_ck": ind_ck,
+                        bmap=bmap,
+                        ras_ck=ras_ck,
+                        ind_ck=ind_ck,
                         # ---- the FTQInsertReq-shaped emit payload ----
-                        "start_pc": req.start_pc,
-                        "is_branch": True,
+                        start_pc=req.start_pc,
+                        is_branch=True,
                         # 2A.4' T6: the provisional per-member direction vector
                         # (absolute-slot keyed), carried verbatim so finalize can
                         # vet each member against cPred-L2 without a second read
                         # of L1's counter table.
-                        "l1_slot_dir": _slot_dir_of(req, taken_mask, count),
+                        l1_slot_dir=_slot_dir_of(req, taken_mask, count),
                         # 2A.8c: the predict-time saturation snapshot, re-keyed by
                         # the SAME helper as the direction vector so the two masks
                         # cannot drift apart in keying (one law, one re-key).
-                        "l1_sat_dir": _slot_dir_of(req, sat_mask, count),
+                        l1_sat_dir=_slot_dir_of(req, sat_mask, count),
                         # 2A.4' T5 point 2: see the branch-less push above — the
                         # L2 window answer travels to finalize and is compared
                         # to NOTHING in this package.
-                        "l2_resp": l2_resp,
-                    },
+                        l2_resp=l2_resp,
+                    ),
                 )
                 return _make_provisional_resp(
                     req,
@@ -3101,7 +3202,7 @@ class BPredUnitV2CL(Component):
             All the window's records go out as one group, so §3.6 merges them
             into a single window write: one port cycle for the whole fill.
             """
-            resp = w["l2_resp"]
+            resp = w.l2_resp
             wbase = resp.window_base
             # The claim must be published BEFORE the first write is issued: the
             # update leg reads it later in this same `up_process`.
@@ -3266,8 +3367,8 @@ class BPredUnitV2CL(Component):
                     "BPredUnitV2CL §1.6.2a: the TAGE result for a due window "
                     "was not ready at finalize"
                 )
-            l2w = w["l2_resp"]
-            wbase = w["window_base"]
+            l2w = w.l2_resp
+            wbase = w.window_base
             # Declared BEFORE the L2-miss early-out because every return of this
             # function has the same shape (R23/R24: fixed vectors plus a count, never
             # a grown list), and an early return that names them must not be reading
@@ -3295,9 +3396,9 @@ class BPredUnitV2CL(Component):
                     0,
                     tage_result,
                 )
-            tag_image = w["tag_image"]
-            bmap = w["bmap"]
-            slot_dir = w["l1_slot_dir"]
+            tag_image = w.tag_image
+            bmap = w.bmap
+            slot_dir = w.l1_slot_dir
             # ADR-0050 D4's L2 term, accumulated by the read this stage already
             # performs. Keyed by `rec.offset` directly — the slot key, not a list
             # position — because L2's member list comes from a different array than
@@ -3363,7 +3464,7 @@ class BPredUnitV2CL(Component):
                 # unfixed, T7b's RETRY would have thrashed on every mid-window
                 # entry, which is exactly the class of bug §3.9's "retries target
                 # the oldest in-flight window only" is written to make cheap.
-                if wbase + MIN_INST_SIZE * off < w["start_pc"]:
+                if wbase + MIN_INST_SIZE * off < w.start_pc:
                     continue
                 bt = _slot_type(rec)
                 counter = None
@@ -3575,7 +3676,7 @@ class BPredUnitV2CL(Component):
                 # result for a window the ring no longer holds.
                 s._pending_tage_req[tid] = None
             # 1. REPAIR.
-            l2w = w["l2_resp"]
+            l2w = w.l2_resp
             # §3.9's `L1 ⊆ L2` sample moves onto BOTH finalize exits. It is a property
             # of the two arrays, not of the emit path, and the retry is precisely the
             # exit where an L1 record L2 does not carry stops being a number in a
@@ -3589,7 +3690,7 @@ class BPredUnitV2CL(Component):
             # state it invented instead of a finalize that mysteriously never happens.
             s._next_l1_subset_violation = (
                 s._next_l1_subset_violation
-                + _l1_subset_violations(w["window_base"])
+                + _l1_subset_violations(w.window_base)
             )
             if l2w is not None and l2w.count > 0:
 
@@ -3602,13 +3703,13 @@ class BPredUnitV2CL(Component):
                 value = inst_vals[i]
                 assert s.cpred_fill_l1_req.rdy(), (
                     "BPredUnitV2CL §3.9/B2b: cPred-L1's fill buffer refused a retry "
-                    f"install at window 0x{w['window_base']:x} — a fill is never "
+                    f"install at window 0x{w.window_base:x} — a fill is never "
                     "droppable (D5: a record L1 lacks is invisible to L1 forever, and "
                     "the same argument now applies to a cell), so a refusal here is a "
                     "sizing bug in the pending window, not backpressure."
                 )
                 s.cpred_fill_l1_req(
-                    CPredFillReqV2(key=key, value=value, ghr=w["tag_image"])
+                    CPredFillReqV2(key=key, value=value, ghr=w.tag_image)
                 )
                 s._next_retry_fill_cpred = s._next_retry_fill_cpred + 1
             # 2. RESTORE.
@@ -3630,8 +3731,8 @@ class BPredUnitV2CL(Component):
             # 4. NOTIFY (§1.8's retry row).
             s._next_retry_info[tid] = BPURetryReqV2(
                 tid=tid,
-                in_flight_id=w["in_flight_id"],
-                window_base=w["window_base"],
+                in_flight_id=w.in_flight_id,
+                window_base=w.window_base,
             )
             return None
 
@@ -3758,7 +3859,7 @@ class BPredUnitV2CL(Component):
                 tage_result,
             ) = _vet_l2_members(tid, w)
             # --- 2A.6 T7a: §3.9's triple compare, and 2A.6 T7b B2b: its CONSEQUENCE --
-            # Compared in SLOT space (`w['terminal_slot']`), never by list index:
+            # Compared in SLOT space (`w.terminal_slot`), never by list index:
             # the two stages read two different arrays and their member lists are
             # therefore differently indexed, so an index compare would census the
             # array shapes rather than the prediction.  `end_pc` is compared
@@ -3784,17 +3885,17 @@ class BPredUnitV2CL(Component):
             # stays a should-never-fire census — it detects the write/capacity laws
             # being violated (ADR-0050 R11), which is now merely survivable instead of
             # fatal.
-            if w["l2_resp"] is None or w["l2_resp"].count == 0:
+            if w.l2_resp is None or w.l2_resp.count == 0:
                 s._next_l2_abstain_fallback = s._next_l2_abstain_fallback + 1
             else:
                 s._next_triple_compared = s._next_triple_compared + 1
                 retry_shape = (
-                    l2_slot != w["terminal_slot"] or l2_end != w["end_pc"]
+                    l2_slot != w.terminal_slot or l2_end != w.end_pc
                 )
                 retry_target = (
                     (not retry_shape)
                     and l2_owned
-                    and l2_tgt != w["pred_target"]
+                    and l2_tgt != w.pred_target
                 )
                 if retry_shape:
                     s._next_retry_shape = s._next_retry_shape + 1
@@ -3822,12 +3923,12 @@ class BPredUnitV2CL(Component):
             # `bound > 1` two consecutive windows of one BB both saw ANB set (the
             # elder had not spent it yet), each allocated a row, and finalize
             # rewound `cur_bb_idx` onto a row the hist list no longer held.
-            arm_anb = w["count"] > 0
+            arm_anb = w.count > 0
             row_idx = s._next_cur_bb_idx[tid]
             allocated = 0
             i1_violation = 0
             if s._next_ANB[tid]:
-                row_idx, ckpt_idx = _spend_alloc_pair(tid, w["tag_image"])
+                row_idx, ckpt_idx = _spend_alloc_pair(tid, w.tag_image)
                 # The row's own H0 image (I1): the row records WHICH checkpoint
                 # holds its H0, so a later commit/squash trains at exactly the
                 # image this BB looked up with — never the live register (§0's
@@ -3849,11 +3950,11 @@ class BPredUnitV2CL(Component):
                     # `finalize_path` advances it (in-order finalize).
                     p_path, _h_img = s.cpred_l2_checkpoint_image()
                     ckpt = TageCheckpoint(
-                        p_path, tuple(tage_result.h_i), w["tag_image"]
+                        p_path, tuple(tage_result.h_i), w.tag_image
                     )
-                    if w["terminal_slot"] >= 0:
+                    if w.terminal_slot >= 0:
                         ckpt = checkpoint_terminal(
-                            ckpt, tage_result.slots[w["terminal_slot"]]
+                            ckpt, tage_result.slots[w.terminal_slot]
                         )
                     assert s.cpred_chkpt_write.rdy(), (
                         "BPredUnitV2CL §1.6.2a §7: the checkpoint store's "
@@ -3871,10 +3972,10 @@ class BPredUnitV2CL(Component):
             # `ghr_seq`/`ghr_n` rather than a re-derivation, which is what "no 2nd
             # lookup" requires of a stage that may not read either array again.
             for i in range(s._cfg_ft_max_branches):
-                if i < w["ghr_n"]:
+                if i < w.ghr_n:
                     s.cpred_advance_front_req(
                         _make_hist_req(
-                            bool((w["ghr_seq"] >> (w["ghr_n"] - 1 - i)) & 1)
+                            bool((w.ghr_seq >> (w.ghr_n - 1 - i)) & 1)
                         )
                     )
             # §0 I1, evaluated at the cycle the row EXISTS (ADR-0049 §5: left at
@@ -3893,23 +3994,23 @@ class BPredUnitV2CL(Component):
                 i1_row = _row_at(row_idx)
                 if i1_row is not None and i1_row["valid"]:
                     i1_h0 = s.cpred_chkpt_ghr(tid, i1_row["ckpt_idx"])
-                    if i1_h0 != w["tag_image"]:
+                    if i1_h0 != w.tag_image:
                         i1_violation = 1
-            if w["count"] > 0:
+            if w.count > 0:
                 wrow = _row_at(row_idx)
-                wrow["ft_wbase"] = w["window_base"]
-                wrow["ft_bitmap"] = w["bmap"]
+                wrow["ft_wbase"] = w.window_base
+                wrow["ft_bitmap"] = w.bmap
                 # ADR-0050 D4's row bit, one per member: the conjunction of the
                 # accept batch read's saturation and THIS stage's, both tested
                 # against the row's own provisional direction.  Conjunction, not
                 # pair, because its only consumer (D6) withholds BOTH tables'
                 # writes or neither, so a bit that is true is a statement about the
                 # event, not about a table.
-                wrow["sat_bitmap"] = int(w["l1_sat_dir"]) & int(l2_sat_dir)
-                if w["ras_ck"] != NO_CKPT:
-                    wrow["rasCkIdx"] = w["ras_ck"]
-                if w["ind_ck"] != NO_CKPT:
-                    wrow["indCkIdx"] = w["ind_ck"]
+                wrow["sat_bitmap"] = int(w.l1_sat_dir) & int(l2_sat_dir)
+                if w.ras_ck != NO_CKPT:
+                    wrow["rasCkIdx"] = w.ras_ck
+                if w.ind_ck != NO_CKPT:
+                    wrow["indCkIdx"] = w.ind_ck
                 s.hist_write_entry(row_idx, wrow)
             # --- EMIT (§3.9 / §1.8): the FTQInsertReq-shaped record ----------
             # The one-record-per-tid finalize skid — the read port BAC consumes.
@@ -3924,13 +4025,13 @@ class BPredUnitV2CL(Component):
             if s._cfg_cpred_l2_is_tage:
                 fkeys = [0] * s._cfg_ft_max_branches
                 fcount = 0
-                term_slot = int(w["terminal_slot"])
+                term_slot = int(w.terminal_slot)
                 for slot in range(s._cfg_ft_max_branches):
-                    if (int(w["bmap"]) >> slot) & 1 and (
+                    if (int(w.bmap) >> slot) & 1 and (
                         term_slot < 0 or slot <= term_slot
                     ):
                         fkeys[fcount] = (
-                            int(w["window_base"]) + MIN_INST_SIZE * slot
+                            int(w.window_base) + MIN_INST_SIZE * slot
                         )
                         fcount += 1
                 assert s.cpred_l2_finalize_path.rdy()
@@ -3938,15 +4039,15 @@ class BPredUnitV2CL(Component):
             s._next_finalized[tid] = BPUFinalizedRecord(
                 valid=True,
                 tid=tid,
-                in_flight_id=w["in_flight_id"],
+                in_flight_id=w.in_flight_id,
                 bb_idx=row_idx,
-                start_pc=w["start_pc"],
-                end_pc=w["end_pc"],
-                pred_target=w["pred_target"],
-                terminal_idx=w["terminal_idx"],
-                is_branch=w["is_branch"],
-                window_base=w["window_base"],
-                slots_valid=w["bmap"],
+                start_pc=w.start_pc,
+                end_pc=w.end_pc,
+                pred_target=w.pred_target,
+                terminal_idx=w.terminal_idx,
+                is_branch=w.is_branch,
+                window_base=w.window_base,
+                slots_valid=w.bmap,
             )
             # The row effects go back to `up_process` as this call's RETURN
             # value, which the same pass hands to `_apply_predict_effects`
@@ -3961,7 +4062,7 @@ class BPredUnitV2CL(Component):
                 row_idx,
                 arm_anb,
                 allocated,
-                w["count"],
+                w.count,
                 i1_violation,
             )
             # The finalize census is paid straight into this pass's accumulator,
@@ -3985,17 +4086,17 @@ class BPredUnitV2CL(Component):
             # the invariant is enforced rather than asserted in prose.
             s._next_l1_subset_violation = (
                 s._next_l1_subset_violation
-                + _l1_subset_violations(w["window_base"])
+                + _l1_subset_violations(w.window_base)
             )
             # --- 2A.4' T5 point 4: §3.9's `L2_hit and L1_miss → L1 ← L2 fill` ---
-            # `w['count'] == 0` IS the L1 miss: BAC read this window out of L1 on
+            # `w.count == 0` IS the L1 miss: BAC read this window out of L1 on
             # the accept cycle and got no members, and the provisional triple in
             # the same record was formed from that empty read.  `l2_resp.count >
             # 0` is the L2 hit, from the probe of that SAME cycle.  Nothing here
             # consults a retry: the fill is capacity-driven and stands on its own
             # (§3.9 keeps it as the LAST line of finalize for that reason).
-            l2w = w["l2_resp"]
-            if l2w is not None and l2w.count > 0 and w["count"] == 0:
+            l2w = w.l2_resp
+            if l2w is not None and l2w.count > 0 and w.count == 0:
                 # ADR-0050 D1: the fill no longer threads `tid` — L1's fill buffer
                 # is a copy of L2's window content and the array never reads a
                 # pending record's thread, so the only thing the argument could
@@ -4300,6 +4401,26 @@ class BPredUnitV2CL(Component):
         s.predict_ft = CalleeIfcCL(
             method=_predict_ft, rdy=_predict_rdy, Type=BPUPredictFTReq
         )
+
+        def _finalized_record_method(tid=0):
+            """2A.4' T1: the one-deep finalize skid, as a settled
+            `_state_*` read.
+
+            The record `_do_finalize` emitted, or `None`.  T2's consume
+            leg (`bac_v2_cl._consume_finalized`) is its consumer and
+            reads THIS view, never `_next_finalized`: the composition
+            edge `U(bac.up_tick) < U(bpu.up_process)` means a record
+            the BPU produced in the same cycle is not readable by BAC
+            until the next one, which is what `predict_latency >= 1`
+            means.  A read of committed state, exactly like
+            `cur_bb_idx_value`/the F-72.1 evaluator, so it is only
+            meaningful between passes.
+            """
+            return s._state_finalized[tid]
+
+        s.finalized_record = CalleeIfcCL(
+            method=_finalized_record_method, rdy=lambda: True, Type=None
+        )
         # 2A.4' T2: the §3.9 kill-set port BAC drives on a squash/resteer.
         # Always ready — it is a one-bit mark, not a slot with an occupancy
         # protocol, so a second void for the same tid is idempotent.
@@ -4387,13 +4508,19 @@ class BPredUnitV2CL(Component):
         # (ADR-0057 §6).  An unreachable/invalid anchor answers ALL-OWED:
         # the query never drops on uncertainty (BAC anchor-validates
         # separately and raises there, as before).
+        # cl_check: const_func
+        def _make_train_filter_owed(
+            counter_write_owed, install_owed, tage_work_owed
+        ):
+            return TrainFilterOwed(
+                counter_write_owed=counter_write_owed,
+                install_owed=install_owed,
+                tage_work_owed=tage_work_owed,
+            )
+
         # cl_check: allow=R20  (a pure read, like retry_pending.)
-        def _train_filter_query(ev):
-            _all_owed = {
-                "counter_write_owed": True,
-                "install_owed": True,
-                "tage_work_owed": True,
-            }
+        def _train_filter_query(ev) -> TrainFilterOwed:
+            _all_owed = _make_train_filter_owed(True, True, True)
             tid = ev.bc_resolve_tid
             anchor = ev.bc_resolve_bb_idx
             if (
@@ -4418,19 +4545,17 @@ class BPredUnitV2CL(Component):
                 and (not bool(ev.bc_resolve_mispredict))
                 and ((int(row.get("sat_bitmap", 0)) >> ft_off) & 1) == 1
             )
-            return {
-                "counter_write_owed": bool(trains and not skip),
-                "install_owed": bool(
-                    taken and s._cfg_update_btb_at_resolve
-                ),
-                "tage_work_owed": bool(
+            return _make_train_filter_owed(
+                bool(trains and not skip),
+                bool(taken and s._cfg_update_btb_at_resolve),
+                bool(
                     _is_cond_class(bt)
                     and (
                         str(s.cfg_cpred_type).upper() == "TAGE"
                         or s._cfg_cpred_l2_is_tage
                     )
                 ),
-            }
+            )
 
         s.train_filter_query = CalleeIfcCL(
             method=_train_filter_query, rdy=lambda: True, Type=None
@@ -5271,16 +5396,15 @@ class BPredUnitV2CL(Component):
             every `@update_ff` precedes this update phase, so both records
             are end-of-last-edge and cannot move until the next tick.
             """
-            ftq = s._sq_pair_ftq
-            if ftq is None:
-                # No FTQ attached (standalone block tests): nothing to pair
+            if s.sq_flush_query.rdy.method is None:
+                # No FTQ wired (standalone block tests): nothing to pair
                 # against; the counter stays silent.
                 return
             for tid in range(s.cfg_num_threads):
                 pseq = s._state_sq_pair_seq[tid]
                 # F-09/G6: the FTQ's committed flush record is read through
                 # its getter, never by reaching into `_state_sq_flush_*`.
-                flush_bits, fseq = ftq.get_sq_flush(tid)
+                flush_bits, fseq = s.sq_flush_query(tid)
                 if (
                     pseq == s._state_sq_pair_checked[tid]
                     or fseq == s._state_sq_flush_checked[tid]
@@ -5485,19 +5609,20 @@ class BPredUnitV2CL(Component):
                 AND the ROB empty AND no squash outstanding
 
             The first two conjuncts are this block's own settled state.  The
-            last two are why the block needs the `(rob, bac)` read handle: the
+            last two arrive through the block's query ports (the ROB's
+            in-flight count, BAC's pending squash): the
             conjunction is a legal TRANSIENT whenever instructions are still in
             flight or a squash is still reordering the queue -- a full arena is
             ordinary backpressure, not a hang.
             """
-            views = s._fp_views
-            if views is None:
-                # Standalone block tests have no ROB and no BAC: the two
-                # control-side conjuncts are UNKNOWN, so the detector stays
-                # silent (the same convention as `_evaluate_squash_pairs`).
+            if s.rob_inflight_query.rdy.method is None \
+                    or s.bac_squash_query.rdy.method is None:
+                # Standalone block tests have no ROB and no BAC wired: the
+                # two control-side conjuncts are UNKNOWN, so the detector
+                # stays silent (the same convention as
+                # `_evaluate_squash_pairs`).
                 s._next_stall_cycles[tid] = 0
                 return
-            rob, bac = views
             # 2A.6 T7c: which signal says "the front end is blocked on THIS
             # block" depends on the configuration, because T7c retired the armed
             # `hist_full` reject.  One-cycle: pools-short surfaces as a REFUSED
@@ -5515,8 +5640,8 @@ class BPredUnitV2CL(Component):
             stalled = (
                 _live_row_count(tid) >= s._cfg_hist_depth
                 and blocked
-                and rob._state_count[tid] == 0
-                and bac._state_pending_squash[tid] is None
+                and s.rob_inflight_query(tid) == 0
+                and s.bac_squash_query(tid) is None
                 and s._pending_squash[tid] is None
             )
             if not stalled:
@@ -6175,7 +6300,7 @@ class BPredUnitV2CL(Component):
                 s._next_pending_tage_train = [None] * cfg_num_threads
                 s._pending_update = [None] * cfg_num_threads
                 s._pending_squash = [None] * cfg_num_threads
-                s._pending_resolve = [None] * cfg_num_threads
+                s._pending_resolve = _make_pending_resolve()
                 s._pending_released_rows = [
                     set() for _ in range(cfg_num_threads)
                 ]
@@ -6194,19 +6319,10 @@ class BPredUnitV2CL(Component):
                 # 2A.4' T3a: R17 mirror of the accept ring — the reset arm
                 # clears exactly what the construct initializers built, sized
                 # from the bound and nothing else.
-                s._pending_inflight = [
-                    [None] * s._cfg_inflight_bound
-                    for _ in range(cfg_num_threads)
-                ]
+                s._pending_inflight = _make_inflight_slots()
                 s._pending_inflight_count = [0] * cfg_num_threads
-                s._state_inflight = [
-                    [None] * s._cfg_inflight_bound
-                    for _ in range(cfg_num_threads)
-                ]
-                s._next_inflight = [
-                    [None] * s._cfg_inflight_bound
-                    for _ in range(cfg_num_threads)
-                ]
+                s._state_inflight = _make_inflight_slots()
+                s._next_inflight = _make_inflight_slots()
                 s._state_inflight_age = [
                     [0] * s._cfg_inflight_bound for _ in range(cfg_num_threads)
                 ]
@@ -6537,51 +6653,11 @@ class BPredUnitV2CL(Component):
             return "Busy"
         return "Ready"
 
-    def finalized_record(s, tid=0):
-        """2A.4' T1: the one-deep finalize skid, as a settled `_state_*` read.
 
-        The record `_do_finalize` emitted, or `None`.  T2's consume leg
-        (`bac_v2_cl._consume_finalized`) is its consumer and reads THIS view,
-        never `_next_finalized`: the composition edge `U(bac.up_tick) <
-        U(bpu.up_process)` means a record the BPU produced in the same cycle is
-        not readable by BAC until the next one, which is what
-        `predict_latency >= 1` means.  A read of committed state, exactly like
-        `cur_bb_idx_value`/the F-72.1 evaluator, so it is only meaningful
-        between passes.
-        """
-        return s._state_finalized[tid]
-
-    def attach_sq_pair_ftq(s, ftq):
-        """F-72.1 — hand the BPU a READ handle to the FTQ's flush record.
-
-        Called once at construction time (BAC's construct holds BOTH
-        children — `cfg_bpu` and `cfg_ftq` — so it wires them; standalone
-        block tests may leave it unattached, in which case the squash-orphan
-        pairing is inert and the counter stays 0).  Not a port: no
-        same-cycle data crosses here — the evaluator reads the FTQ's
-        committed `_state_sq_flush_*` one tick after each squash, when both
-        halves are settled.
-        """
-        s._sq_pair_ftq = ftq  # cl_check: allow=R_VAR,R14 construct-time attach
 
     # ==================================================================
     # §6 / §1.5 I4 leak assert (REVIVED 2026-09-22, F-71)
     # ==================================================================
-
-    def attach_forward_progress_views(s, rob, bac):
-        """Ruling 6 (plan-set 2026-09-24 §P2, grill 2026-09-25) — attach the
-        two control-side READ views the forward-progress detector needs.
-
-        Same shape and same justification as `attach_sq_pair_ftq`: the detector
-        is a pure function of SETTLED state, so it reads the ROB's and BAC's
-        committed `_state_*` one tick late and NEVER writes through the handle.
-        The alternative — routing a "ROB is empty" flag down the backward
-        control bus — is a new interface field (a spec change); this is a
-        composition-time wire-up in the one component that owns both children
-        (`O3CoreCL`).  Unattached (standalone block tests) => the detector is
-        silent.
-        """
-        s._fp_views = (rob, bac)  # cl_check: allow=R_VAR,R14 attached children
 
     def last_commit_bb_idx(s, tid=0):
         """The retained commit-release latch `L` (§3.3, 2026-09-25 ruling 2).

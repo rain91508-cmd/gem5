@@ -45,6 +45,8 @@ from pymtl3 import (
     update_once,
 )
 
+from typing import Dict
+
 from .dtlb_probe_cl import DTLBProbeCL
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
@@ -832,12 +834,16 @@ class LSQParentCL(Component):
         # cfg_DTLBPorts results arrive per cycle from the multi-port
         # DTLBProbe result FIFO.  ADR 0033 §12 Q15: l1_hit=False triggers
         # fu_nack to undo the speculative fu_early_complete.
+        # cl_check: const_func
+        def _make_tag_int_map() -> Dict[int, int]:
+            return {}
+
         s.pending_translate_results = []
         # Gap 2 (revision round 2): per-tag record of the last discarded
         # fault's capture stamp ((ident, cgen) echoed on the request's
         # tlb_hint) — the fault re-validation loop's progress key.  Written
         # by up_process's translate_result gate; reset in up_clear.
-        s.pending_fault_retry = {}
+        s.pending_fault_retry = _make_tag_int_map()
         # Gap 1 (revision round 2): per-thread era mirror (bumped in
         # lockstep with the DTLBProbe counter at ic_squash) and the per-tag
         # issue-era record.  A response is dropped when its echoed epoch
@@ -845,7 +851,7 @@ class LSQParentCL(Component):
         # under — that response answers a prior incarnation's request
         # (rob_idx aliases across a squash; the era does not).
         s.state_trans_epoch = [1] * s.cfg_max_threads
-        s.trans_req_era = {}
+        s.trans_req_era = _make_tag_int_map()
 
         # --- Layer 1: execute_load CalleeIfcCL (ADR 0024 D1 refined) ---
         # Refined signature: takes lq_idx (dispatch-allocated by insert_load)
@@ -2874,9 +2880,9 @@ class LSQParentCL(Component):
                 s.pending_lq_alloc_next = 0
                 s.pending_sq_alloc_next = 0
                 s.pending_translate_results = []
-                s.pending_fault_retry = {}
+                s.pending_fault_retry = _make_tag_int_map()
                 s.state_trans_epoch = [1] * s.cfg_max_threads
-                s.trans_req_era = {}
+                s.trans_req_era = _make_tag_int_map()
                 s.pending_squash = False
                 s.pending_squash_num = 0
                 s.pending_squash_tid = 0

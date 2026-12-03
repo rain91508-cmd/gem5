@@ -166,11 +166,11 @@ def _trigger_match_fault(inst, eff_addr, uop_type):
     EA for a load/store trigger (Spike take_trigger_action's
     breakpoint_tval) — else (0, 0).
     """
-    snapshot = getattr(inst, "trigger_snapshot", None)
+    snapshot = inst.trigger_snapshot if inst is not None else None
     if not snapshot:
         return 0, 0
-    priv = getattr(inst, "priv_mode", RiscvISA.PRV_M)
-    pc = getattr(inst, "pc", 0)
+    priv = inst.priv_mode
+    pc = inst.pc
     op = None
     if uop_type is not None:
         if uop_type in (MemUopType.LDA, MemUopType.AMO):
@@ -178,7 +178,7 @@ def _trigger_match_fault(inst, eff_addr, uop_type):
         elif uop_type in (MemUopType.STA, MemUopType.SC):
             op = "store"
     for slot in snapshot:
-        tdata1 = slot.get("tdata1", 0)
+        tdata1 = slot.tdata1
         t = (tdata1 >> 60) & 0xF
         if t not in (TRIGGER_TYPE_MCONTROL, TRIGGER_TYPE_MCONTROL6):
             continue
@@ -195,7 +195,7 @@ def _trigger_match_fault(inst, eff_addr, uop_type):
         execute = (tdata1 >> 2) & 1
         store = (tdata1 >> 1) & 1
         load = tdata1 & 1
-        tdata2 = slot.get("tdata2", 0)
+        tdata2 = slot.tdata2
         if execute and pc == tdata2:
             return RiscvISA.FAULT_TYPE_BREAKPOINT, pc
         if op == "load" and load and eff_addr == tdata2:
@@ -317,7 +317,7 @@ def _fp_inst_result_width(inst):
     NaN-boxed (clobbered) its 64-bit result. Only an `s` DEST is 32-bit, an
     `h` DEST 16-bit (Zfh plan-set P10).
     """
-    mnem = getattr(inst, "mnemonic", "")
+    mnem = inst.mnemonic
     if mnem.startswith("fcvt_"):
         dest_tok = mnem.split("_", 2)[1]
         if dest_tok == "h":
@@ -395,9 +395,9 @@ class FUPoolCL(Component):
 
         if os.environ.get("BGE_DEBUG"):
             _v = req.valid
-            _sq = getattr(req, "squashed", "?")
-            _pc = getattr(req.inst, "pc", 0) if req.inst else 0
-            _sn = getattr(req, "seqnum", -1)
+            _sq = req.squashed
+            _pc = req.inst.pc if req.inst else 0
+            _sn = req.seqnum
             print(
                 f"[FU_ENTRY] seq={_sn} pc=0x{_pc:x} cluster={cluster_name} "
                 f"valid={_v} squash={_sq}",
@@ -409,10 +409,10 @@ class FUPoolCL(Component):
         # DEBUG: trace all fu_operand calls that pass valid check
         if os.environ.get("BGE_DEBUG"):
             _cat = (
-                getattr(req.inst, "category", "?") if req.inst else "?"
+                req.inst.category if req.inst else "?"
             )
             _opc = (
-                getattr(req.inst, "op_class", "?") if req.inst else "?"
+                req.inst.op_class if req.inst else "?"
             )
             print(
                 f"[FU_DBG] seq={_sn} pc=0x{_pc:x} cluster={cluster_name} "
@@ -458,8 +458,8 @@ class FUPoolCL(Component):
             # P1: carry the ROB slot identity on the completion.
             bundle.rob_idx = req.rob_idx
             bundle.alloc_no = req.alloc_no
-            bundle.sre_id = getattr(req, "sre_id", -1)
-            bundle.tid = getattr(req.inst, "tid", 0) if req.inst else 0
+            bundle.sre_id = req.sre_id
+            bundle.tid = req.inst.tid if req.inst else 0
             bundle.squashed = True
             bundle.dest_count = 0
             bundle.wbinfo = req.wbinfo
@@ -614,12 +614,12 @@ class FUPoolCL(Component):
             # (read_operand_base_cl CSR block), so the stamp is
             # reused unchanged.  fsw/fsd keep their existing
             # IsFloating behavior.
-            _fs_cat = getattr(req.inst, "category", None)
+            _fs_cat = req.inst.category
             _fp_csr_access = (
                 _fs_cat == "CSR"
                 or (_fs_cat and _fs_cat.startswith("CSR_"))
             ) and (
-                getattr(req.inst, "csr_num", 0)
+                req.inst.csr_num
                 or getattr(result, "csr_num", 0)
             ) in (FP_FFLAGS, FP_FRM, FP_FCSR)
             if (
@@ -629,7 +629,7 @@ class FUPoolCL(Component):
                 )
                 and hasattr(result, "fault_detect")
                 and hasattr(result, "fault_type")
-                and getattr(req.inst, "mstatus_fs", 0) == FPUStatus.OFF
+                and req.inst.mstatus_fs == FPUStatus.OFF
             ):
                 result.fault_detect = True
                 result.fault_type = (
@@ -651,20 +651,18 @@ class FUPoolCL(Component):
             # by compute() (isa_header.py: self.csr_num =
             # bits(machInst, 31, 20)). inst.priv_mode is set by
             # ReadOperandBaseCL for CSR category.
-            category = getattr(req.inst, "category", None)
+            category = req.inst.category
             if category == "CSR" or (
                 category and category.startswith("CSR_")
             ):
-                _csr_num = getattr(req.inst, "csr_num", 0) or getattr(
+                _csr_num = req.inst.csr_num or getattr(
                     result, "csr_num", 0
                 )
-                _priv = getattr(req.inst, "priv_mode", RiscvISA.PRV_M)
+                _priv = req.inst.priv_mode
                 _ok, _err, _min_priv = (
                     RiscvISA.validate_csr_access_for_prv(
                         _csr_num,
-                        is_write=getattr(
-                            req.inst, "csr_write_valid", False
-                        ),
+                        is_write=req.inst.csr_write_valid,
                         current_prv=_priv,
                         rv_type=RiscvISA.RV64,
                     )
@@ -687,12 +685,12 @@ class FUPoolCL(Component):
             # not carry the attribute). TVM trap takes precedence over
             # the normal sfence.vma no-op / satp access path
             # (fault_detect=True suppresses the normal path).
-            _priv_tvm = getattr(req.inst, "priv_mode", RiscvISA.PRV_M)
-            _tvm = getattr(req.inst, "mstatus_tvm", 0)
+            _priv_tvm = req.inst.priv_mode
+            _tvm = req.inst.mstatus_tvm
             if _priv_tvm == RiscvISA.PRV_S and _tvm == 1:
                 if (
                     category == "SYSTEM_PRIV"
-                    and getattr(req.inst, "mnemonic", "")
+                    and req.inst.mnemonic
                     == "sfence_vma"
                 ):
                     result.fault_detect = True
@@ -702,9 +700,7 @@ class FUPoolCL(Component):
                 elif category == "CSR" or (
                     category and category.startswith("CSR_")
                 ):
-                    _tvm_csr_num = getattr(
-                        req.inst, "csr_num", 0
-                    ) or getattr(result, "csr_num", 0)
+                    _tvm_csr_num = req.inst.csr_num or getattr(result, "csr_num", 0)
                     if _tvm_csr_num == 0x180:  # satp
                         result.fault_detect = True
                         result.fault_type = (
@@ -780,7 +776,7 @@ class FUPoolCL(Component):
                     # (same cycle as inst.priv_mode) — the FUPool
                     # reads THIS snapshot, never the (possibly
                     # updated) commit-time CSRFile state.
-                    _mst = getattr(req.inst, "mstatus_pre", None)
+                    _mst = req.inst.mstatus_pre
                     if _mst is None:
                         _mst = 0
                     _mst &= 0xFFFFFFFFFFFFFFFF
@@ -894,7 +890,7 @@ class FUPoolCL(Component):
             if (
                 extracted is not None
                 and getattr(result, "trap_type", 0) == 3  # MRET
-                and getattr(req.inst, "misa_c", 1) == 0
+                and req.inst.misa_c == 0
             ):
                 extracted.actual_target = (
                     extracted.actual_target & ~0x2
@@ -916,7 +912,7 @@ class FUPoolCL(Component):
             if (
                 extracted is not None
                 and (extracted.branch_taken or extracted.actual_target)
-                and getattr(req.inst, "misa_c", 1) == 0
+                and req.inst.misa_c == 0
                 and (extracted.actual_target & 0x3) == 0x2
             ):
                 extracted.fault_detect = True
@@ -930,10 +926,10 @@ class FUPoolCL(Component):
 
             # DEBUG: trace ALL instructions in the addi loop body range
 
-            _pc_val = getattr(req.inst, "pc", 0)
+            _pc_val = req.inst.pc
             if os.environ.get("BGE_DEBUG"):
-                _npc_val = getattr(req.inst, "npc", "MISSING")
-                _pt = getattr(req.inst, "pred_target", 0)
+                _npc_val = req.inst.npc
+                _pt = req.inst.pred_target
                 _bt = extracted.branch_taken if extracted else None
                 _at = extracted.actual_target if extracted else None
                 _od = req.operands_data
@@ -962,8 +958,8 @@ class FUPoolCL(Component):
             # P1: carry the ROB slot identity on the completion.
             bundle.rob_idx = req.rob_idx
             bundle.alloc_no = req.alloc_no
-            bundle.sre_id = getattr(req, "sre_id", -1)
-            bundle.tid = getattr(req.inst, "tid", 0)
+            bundle.sre_id = req.sre_id
+            bundle.tid = req.inst.tid
             bundle.squashed = False
             bundle.dest_count = req.dest_count
             bundle.wbinfo = req.wbinfo
@@ -987,7 +983,7 @@ class FUPoolCL(Component):
                 # encoding).
                 _result_width = (
                     _fp_inst_result_width(req.inst)
-                    if getattr(req.inst, "category", "").startswith(
+                    if req.inst.category.startswith(
                         "FPU"
                     )
                     else 0
@@ -1023,9 +1019,7 @@ class FUPoolCL(Component):
                 # `actual_target`: a conditional resolving not-taken
                 # carries a zero target and would otherwise be read as a
                 # non-branch and silently skip its training.
-                bundle.is_branch = getattr(
-                    req.inst, "op_class", ""
-                ) in (
+                bundle.is_branch = req.inst.op_class in (
                     P.OpClass_CondBranch,
                     P.OpClass_DirectBranch,
                 )
@@ -1046,7 +1040,7 @@ class FUPoolCL(Component):
                 # The WriteBack wb_rob_update then forwards the
                 # fflags dest value to the ROB (ADR 0050: retire-time
                 # record; no CSRFile commit write).
-                _cat = getattr(req.inst, "category", "")
+                _cat = req.inst.category
                 _fflags_src_idx = max(0, (req.inst.num_src_regs - 1))
                 _fflags_cur = (
                     req.operands_data[_fflags_src_idx]
@@ -1082,7 +1076,7 @@ class FUPoolCL(Component):
                         if os.environ.get("BGE_DEBUG"):
                             print(
                                 f"[FU_FFLAGS_DEST] sn={req.seqnum} "
-                                f"pc=0x{getattr(req.inst,'pc',0):x} "
+                                f"pc=0x{req.inst.pc:x} "
                                 f"cat={_cat} cur=0x{_fflags_cur:x} "
                                 f"flags=0x{getattr(extracted,'flags',0):x} "
                                 f"dst=0x{bundle.result_data[_fd].data:x} "
@@ -1111,12 +1105,10 @@ class FUPoolCL(Component):
                 # legalizer (idempotent). inst.npc (= pc + inst_size)
                 # is carried by dispatch.
                 _csr_new_val = extracted.new_csr_val
-                _csr_num_local = getattr(
-                    req.inst, "csr_num", 0
-                ) or getattr(result, "csr_num", 0)
+                _csr_num_local = req.inst.csr_num or getattr(result, "csr_num", 0)
                 if _csr_num_local == 0x301:
-                    _old_c = getattr(req.inst, "csr_val", None)
-                    _npc = getattr(req.inst, "npc", 0)
+                    _old_c = req.inst.csr_val
+                    _npc = req.inst.npc
                     if _old_c is not None:
                         _csr_new_val = legalize_misa_storage(
                             _old_c,
@@ -1159,14 +1151,14 @@ class FUPoolCL(Component):
                 if (
                     extracted.branch_taken or extracted.actual_target
                 ) and not bundle.fault_detect:
-                    pred_target = getattr(req.inst, "pred_target", 0)
+                    pred_target = req.inst.pred_target
                     bundle.branch_mispredict = (
                         extracted.actual_target & ((1 << 64) - 1)
                     ) != (pred_target & ((1 << 64) - 1))
                     # DEBUG: trace branch resolution for BGE test
 
                     if os.environ.get("BGE_DEBUG"):
-                        _pc = getattr(req.inst, "pc", 0)
+                        _pc = req.inst.pc
                         print(
                             f"[BGE_DBG] seq={req.seqnum} pc=0x{_pc:x} "
                             f"taken={extracted.branch_taken} "
@@ -1213,15 +1205,15 @@ class FUPoolCL(Component):
             # never a mock.
             _is_illegal = (
                 req.inst is not None
-                and getattr(req.inst, "mnemonic", None) == "unknown"
+                and req.inst.mnemonic == "unknown"
             )
             bundle.valid = True
             bundle.seqnum = req.seqnum
             # P1: carry the ROB slot identity on the completion.
             bundle.rob_idx = req.rob_idx
             bundle.alloc_no = req.alloc_no
-            bundle.sre_id = getattr(req, "sre_id", -1)
-            bundle.tid = getattr(req.inst, "tid", 0) if req.inst else 0
+            bundle.sre_id = req.sre_id
+            bundle.tid = req.inst.tid if req.inst else 0
             bundle.squashed = False
             bundle.dest_count = req.dest_count
             bundle.wbinfo = req.wbinfo
@@ -1268,7 +1260,7 @@ class FUPoolCL(Component):
             if _ft == RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION:
                 _ftval = _tval_insn_encoding(req.inst)
             elif _ft == RiscvISA.FAULT_TYPE_BREAKPOINT:
-                _ftval = getattr(req.inst, "pc", 0)
+                _ftval = req.inst.pc
             elif _ft == RiscvISA.FAULT_TYPE_MISALIGNED_FETCH:
                 _ftval = bundle.actual_target
             elif _ft in (1, 4, 5, 6, 7, 12, 13, 15):
@@ -1342,7 +1334,7 @@ class FUPoolCL(Component):
         CSR/System → Int/Branch clusters per IQ spec §2.1.
         Imports are at module level (no runtime ImportError catching).
         """
-        category = getattr(inst, "category", None)
+        category = inst.category
         if category is None:
             raise ValueError("Instruction has no category attribute")
 
@@ -1370,12 +1362,12 @@ class FUPoolCL(Component):
         elif category == "INT_ALU_RI":
             return IntAluRIOperands(
                 src_val_0=od[0] if len(od) > 0 else 0,
-                imm=getattr(inst, "imm", 0),
+                imm=inst.imm,
             )
         elif category == "LUI_AUIPC":
             return LuiAuipcOperands(
-                pc_val=getattr(inst, "pc", 0),
-                imm=getattr(inst, "imm", 0),
+                pc_val=inst.pc,
+                imm=inst.imm,
             )
         elif category == "INT_ALU_CM_MVSA":
             return IntAluCmMVSAOperands(
@@ -1400,62 +1392,62 @@ class FUPoolCL(Component):
 
             if os.environ.get("BGE_DEBUG"):
                 print(
-                    f"[CSR_OPERANDS] seq={getattr(inst,'seqnum','?')} "
-                    f"pc=0x{getattr(inst,'pc',0):x} csr_num=0x{getattr(inst,'csr_num',0):x} "
+                    f"[CSR_OPERANDS] seq={inst.seqnum} "
+                    f"pc=0x{inst.pc:x} csr_num=0x{inst.csr_num:x} "
                     f"od={[f'{x & 0xFFFFFFFFFFFFFFFF:#x}' for x in od[:3]]} "
-                    f"csr_val=0x{getattr(inst,'csr_val',0):x} nsrc={inst.num_src_regs}",
+                    f"csr_val=0x{inst.csr_val:x} nsrc={inst.num_src_regs}",
                     flush=True,
                 )
             return CsrOperands(
                 src_val_0=_csr_src,
-                csr_val=getattr(inst, "csr_val", 0),
+                csr_val=inst.csr_val,
             )
         elif category == "SYSTEM_VSETVL":
             return SystemVsetvlOperands(
                 src_val_0=od[0] if len(od) > 0 else 0,
                 src_val_1=od[1] if len(od) > 1 else 0,
-                old_vl=getattr(inst, "old_vl", 0),
-                old_vtype=getattr(inst, "old_vtype", 0),
-                imm=getattr(inst, "imm", 0),
+                old_vl=inst.old_vl,
+                old_vtype=inst.old_vtype,
+                imm=inst.imm,
             )
         elif category == "SYSTEM_FENCE":
             return SystemFenceOperands(
-                pred=getattr(inst, "fence_pred", 0),
-                succ=getattr(inst, "fence_succ", 0),
+                pred=inst.fence_pred,
+                succ=inst.fence_succ,
             )
         elif category == "SYSTEM_FENCE_I":
             return SystemFenceIOperands()
 
         # --- Branch cluster ---
         elif category == "BRANCH":
-            _bpc = getattr(inst, "pc", 0)
+            _bpc = inst.pc
             _bv0 = od[0] if len(od) > 0 else 0
             _bv1 = od[1] if len(od) > 1 else 0
             return BranchOperands(
                 src_val_0=_bv0,
                 src_val_1=_bv1,
                 pc_val=_bpc,
-                npc_val=getattr(inst, "npc", 0),
-                imm=getattr(inst, "imm", 0),
+                npc_val=inst.npc,
+                imm=inst.imm,
             )
         elif category == "JUMP_JAL":
-            _pc = getattr(inst, "pc", 0)
-            _imm = getattr(inst, "imm", 0)
+            _pc = inst.pc
+            _imm = inst.imm
             return JumpJalOperands(
                 pc_val=_pc,
-                npc_val=getattr(inst, "npc", 0),
+                npc_val=inst.npc,
                 imm=_imm,
             )
         elif category == "JUMP_JALR":
             return JumpJalrOperands(
                 src_val_0=od[0] if len(od) > 0 else 0,
-                npc_val=getattr(inst, "npc", 0),
-                imm=getattr(inst, "imm", 0),
+                npc_val=inst.npc,
+                imm=inst.imm,
             )
         elif category == "JUMP_CJ":
             return JumpCJOperands(
-                pc_val=getattr(inst, "pc", 0),
-                imm=getattr(inst, "imm", 0),
+                pc_val=inst.pc,
+                imm=inst.imm,
             )
         elif category == "JUMP_CJR":
             return JumpCJROperands(
@@ -1469,14 +1461,12 @@ class FUPoolCL(Component):
         # --- System/Priv (Branch cluster per IQ spec §2.1) ---
         elif category == "SYSTEM_PRIV":
             return SystemPrivOperands(
-                priv_mode=getattr(
-                    inst, "priv_mode", 3
-                ),  # default M-mode for bare-metal
-                mepc=getattr(inst, "mepc", 0),
-                sepc=getattr(inst, "sepc", 0),
+                priv_mode=inst.priv_mode,  # default M-mode for bare-metal
+                mepc=inst.mepc,
+                sepc=inst.sepc,
                 # Plan-set 2026-08-21 bad5: pass pre-extracted mstatus.TSR
                 # so Sret.compute can gate on TSR=1 in S-mode.
-                mstatus_tsr=getattr(inst, "mstatus_tsr", 0),
+                mstatus_tsr=inst.mstatus_tsr,
             )
         elif category == "SYSTEM_MISC_STUB":
             return SystemMiscStubOperands()
@@ -1523,12 +1513,12 @@ class FUPoolCL(Component):
                 src_val_0=_nan_box_fp_operand(
                     od[0] if len(od) > 0 else 0,
                     _fp_w,
-                    seq=getattr(inst, "seqnum", None),
+                    seq=inst.seqnum,
                 ),
                 src_val_1=_nan_box_fp_operand(
                     od[1] if len(od) > 1 else 0,
                     _fp_w,
-                    seq=getattr(inst, "seqnum", None),
+                    seq=inst.seqnum,
                 ),
             )
         elif category == "FPU_FLOAT_TO_INT":
@@ -1538,7 +1528,7 @@ class FUPoolCL(Component):
             # are EXEMPT from D8 NaN-box unboxing -- their compute
             # bodies mask/sign-extend the raw low bits themselves.
             # fcvt/fclass (marker OFF) keep the unboxing below.
-            if getattr(inst, "fp_raw_read", False):
+            if inst.fp_raw_read:
                 return FpuFloatToIntOperands(
                     src_val_0=od[0] if len(od) > 0 else 0,
                     frm=_frm,
@@ -1562,7 +1552,7 @@ class FUPoolCL(Component):
                 frm=_frm,
             )
         elif category == "FPU_FLI":
-            return FpuFliOperands(imm=getattr(inst, "imm", 0))
+            return FpuFliOperands(imm=inst.imm)
 
         # --- Vector cluster ---
         elif category == "VEC_ALU_VV":

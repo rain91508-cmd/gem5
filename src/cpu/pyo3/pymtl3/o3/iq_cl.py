@@ -43,6 +43,7 @@ from .int_iq_cl import IntIQCL
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .mem_iq_cl import MemIQCL
 from .params import O3Params as P
+from .rob_cl import SreShadowEntry
 from .vector_iq_cl import VectorIQCL
 
 # ADR 0033 §1: cluster bases are sourced from O3Params.Cluster_Base_*
@@ -145,9 +146,9 @@ class IQCL(Component):
                     pit = s.mem_iq.pending_inserts[pit_i]
                     pidx, sidx, preq = pit[0], pit[1], pit[-1]
                     if pidx == consumer_local_idx and sidx >= 0:
-                        if getattr(preq, "is_store", False):
-                            is_amo = getattr(preq, "is_load", False)
-                            is_sc = getattr(preq, "is_sc", False)
+                        if preq.is_store:
+                            is_amo = preq.is_load
+                            is_sc = preq.is_sc
                             if is_amo or is_sc:
                                 dual_register_std = True
                                 dual_std_local_idx = sidx
@@ -312,22 +313,22 @@ class IQCL(Component):
         # Routing helpers
         # -------------------------------------------------------------------
         # cl_check: const_func
-        s.wb_wakeup_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
-        s.wb_nack_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
-        s.iq_dispatch_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.wb_wakeup_fanout = [CallerIfcCL(Type=object) for _ in range(cfg_num_clusters)]
+        s.wb_nack_fanout = [CallerIfcCL(Type=object) for _ in range(cfg_num_clusters)]
+        s.iq_dispatch_fanout = [CallerIfcCL(Type=object) for _ in range(cfg_num_clusters)]
         s.fu_real_complete_fanout = [
-            CallerIfcCL(Type=object) for _ in range(5)
+            CallerIfcCL(Type=object) for _ in range(cfg_num_clusters)
         ]
         s.fu_early_complete_fanout = [
-            CallerIfcCL(Type=object) for _ in range(5)
+            CallerIfcCL(Type=object) for _ in range(cfg_num_clusters)
         ]
-        s.fu_nack_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
-        s.add_consumer_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.fu_nack_fanout = [CallerIfcCL(Type=object) for _ in range(cfg_num_clusters)]
+        s.add_consumer_fanout = [CallerIfcCL(Type=object) for _ in range(cfg_num_clusters)]
         s.increment_src_count_fanout = [
-            CallerIfcCL(Type=object) for _ in range(5)
+            CallerIfcCL(Type=object) for _ in range(cfg_num_clusters)
         ]
-        s.ic_squash_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
-        s.set_sre_shadow_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.ic_squash_fanout = [CallerIfcCL(Type=object) for _ in range(cfg_num_clusters)]
+        s.set_sre_shadow_fanout = [CallerIfcCL(Type=object) for _ in range(cfg_num_clusters)]
 
         # Wire each fanout element to its cluster's CalleeIfcCL. The local
         # tuple is indexed 0..4 in cluster_id enum order (Int, Float, Branch,
@@ -401,7 +402,7 @@ class IQCL(Component):
                 # agrees with Dispatch's cluster_id.
                 if (
                     req.inst is not None
-                    and getattr(req.inst, "category", "") == "SYSTEM_PRIV"
+                    and req.inst.category == "SYSTEM_PRIV"
                 ):
                     op_class = P.OpClass_SYSTEM_PRIV_ROUTE
                 cluster_id = P.get_cluster_for_opclass(op_class)
@@ -748,11 +749,23 @@ class IQCL(Component):
         # cluster) guarantees the shadow is visible before the cluster's
         # issue-time check.
         # -------------------------------------------------------------------
+        def _make_sre_shadow_entry(
+            state, boundary, boundary_pos, alloc_count, tail_ptr, max_entries
+        ):
+            return SreShadowEntry(
+                state=state,
+                boundary=boundary,
+                boundary_pos=boundary_pos,
+                alloc_count=alloc_count,
+                tail_ptr=tail_ptr,
+                max_entries=max_entries,
+            )
+
         @update_once
         def up_distribute_sre_shadow():
-            # Query the ROB for the full SRE list (list-of-list of
-            # {state, boundary} dicts). If unconnected (standalone IQ
-            # tests), skip — clusters keep their last shadow.
+            # Query the ROB for the full SRE list (a SreThreadShadow
+            # per thread). If unconnected (standalone IQ tests), skip —
+            # clusters keep their last shadow.
             try:
                 shadow_all = s.rob_sre_query()
             except Exception:
@@ -763,35 +776,28 @@ class IQCL(Component):
                 if tid >= len(shadow_all):
                     continue
                 _tmeta = shadow_all[tid]
-                # P7: the query now returns {sres, alloc_count, tail_ptr,
-                # max_entries} per thread; the per-thread position meta is
-                # repeated into every shadow entry so clusters (which index
-                # by sre_id) can derive alloc positions locally.  A plain
-                # list-of-dicts (standalone tests) passes through unchanged.
-                if "sres" in _tmeta:
-                    row = _tmeta["sres"]
-                    _ac = _tmeta.get("alloc_count", 0)
-                    _tp = _tmeta.get("tail_ptr", 0)
-                    _me = _tmeta.get("max_entries", 0)
-                else:
-                    row = _tmeta
-                    _ac = 0
-                    _tp = 0
-                    _me = 0
+                # P7: the query returns a SreThreadShadow per thread; the
+                # per-thread position meta is repeated into every shadow
+                # entry so clusters (which index by sre_id) can derive
+                # alloc positions locally.
+                row = _tmeta.sres
+                _ac = _tmeta.alloc_count
+                _tp = _tmeta.tail_ptr
+                _me = _tmeta.max_entries
                 # R_FV04: pre-allocated shadow + count fill (no ListComp).
                 shadow = [None] * s.cfg_num_sres
                 n = 0
                 for si in range(s.cfg_num_sres):
                     if si >= len(row):
                         break
-                    shadow[n] = {
-                        "state": row[si].get("state", 0),
-                        "boundary": row[si].get("boundary", 0),
-                        "boundary_pos": row[si].get("boundary_pos", 0),
-                        "alloc_count": _ac,
-                        "tail_ptr": _tp,
-                        "max_entries": _me,
-                    }
+                    shadow[n] = _make_sre_shadow_entry(
+                        row[si].state,
+                        row[si].boundary,
+                        row[si].boundary_pos,
+                        _ac,
+                        _tp,
+                        _me,
+                    )
                     n += 1
                 # Compact slice REQUIRED — clusters index _sre_shadow[sre_id]
                 # guarded by sre_id < len(_sre_shadow).

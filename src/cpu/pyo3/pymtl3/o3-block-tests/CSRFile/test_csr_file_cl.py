@@ -360,10 +360,10 @@ class TestTriggerCSRs:
         dut.sim_tick()
         snap = dut.read_triggers(tid=0)
         assert len(snap) == 4
-        assert snap[0]["tdata1"] == store_val
-        assert snap[0]["tdata2"] == 0x80002000
+        assert snap[0].tdata1 == store_val
+        assert snap[0].tdata2 == 0x80002000
         # Slot 1 remains disabled.
-        assert snap[1]["tdata1"] == (0xF << 60)
+        assert snap[1].tdata1 == (0xF << 60)
 
     def test_reset_disables_all_triggers(self):
         """sim_reset() clears tselect and disables every slot."""
@@ -378,7 +378,7 @@ class TestTriggerCSRs:
         assert dut.read(tid=0, csr_num=0x7A2) == 0
         snap = dut.read_triggers(tid=0)
         for slot in snap:
-            assert slot["tdata1"] == (0xF << 60)
+            assert slot.tdata1 == (0xF << 60)
 
 
 class TestFpDirtySideEffect:

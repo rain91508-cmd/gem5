@@ -802,6 +802,7 @@ class FTQCL(Component):
                 s._state_perf_ftq_cleared = 0
                 s._state_perf_ftq_inserts_refused = 0
                 s._state_perf_ftq_inserts_dropped_control = 0
+                s._state_perf_ftq_term_no_target = 0
             else:
                 # Commit shadow registers to state (CL discipline)
                 # _next_* was updated by up_ftq_sm (@update_once) in previous cycle

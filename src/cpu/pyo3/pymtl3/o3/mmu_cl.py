@@ -3025,7 +3025,7 @@ class MMUCL(Component):
                     held.append(resp)  # Q29(a) held until claimable
             s._pending_pl2_resps[:] = held
 
-        def _copy_walk(st):
+        def _copy_walk(st) -> _WalkState:
             return _WalkState(
                 active=st.active,
                 wait_resp=st.wait_resp,

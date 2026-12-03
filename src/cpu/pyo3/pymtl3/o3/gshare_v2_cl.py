@@ -49,6 +49,7 @@ Layer discipline (CL 5-layer pattern)
 """
 
 from pymtl3 import *
+from typing import Optional
 
 from .interfaces.bpu_cpred_ifc_v2 import (
     CPredBatchLookupReq,
@@ -107,16 +108,19 @@ class GshareV2CL(Component):
         so the slot bit separates them.  The residual is a PORT collision, counted,
         never an alias — see `_counter_index` for both rulings and what each
         measured like.
-    cfg_chkpt_reader : callable or None
+    cfg_shared_chkpt : bool
         2A.4' T6: "one list of images, two readers, not a second parallel
-        chain".  `None` (default) = THIS instance owns the checkpoint
-        StorageManager, exactly as the cPred-L1 always has.  A callable
-        `(tid, idx) -> image` = the list lives elsewhere (the L1 cPred) and this
-        instance allocates NOTHING, truncates NOTHING and holds NO StorageManager
-        of its own — `s.chkpt is None` is the structural proof, not a comment.
-        The reader is the §1.6.2 query port `chkpt_ghr_at` of the owning cPred,
-        so the H0 image a shared reader resolves is the SAME value the owner's
-        own training resolves, by identity of the list rather than by a copy.
+        chain".  False (default) = THIS instance owns the checkpoint
+        StorageManager, exactly as the cPred-L1 always has.  True = the
+        list lives elsewhere (the L1 cPred) and this instance allocates
+        NOTHING, truncates NOTHING and holds NO StorageManager of its
+        own -- `s.chkpt is None` is the structural proof, not a comment.
+        The reads themselves arrive through the `chkpt_reader` /
+        `ghr_reader` caller ports, wired by the BPU to the owning
+        cPred's query interfaces (the owner's `chkpt_ghr_at` among
+        them), so the H0 image a shared reader resolves is the SAME
+        value the owner's own training resolves, by identity of the
+        list rather than by a copy.
 
     State invariants
     ----------------
@@ -139,8 +143,7 @@ class GshareV2CL(Component):
         cfg_num_banks=1,
         cfg_port_class="2R1W",
         cfg_train_buf_depth=2,
-        cfg_chkpt_reader=None,
-        cfg_ghr_reader=None,
+        cfg_shared_chkpt=False,
     ):
         s._cfg_ghr_width = cfg_ghr_width
         s._cfg_num_counters = cfg_num_counters
@@ -270,13 +273,17 @@ class GshareV2CL(Component):
         s._next_train_buf_overflow = 0
         s._next_train_buf_residual = 0
         s._next_train_buf_peak = 0
-        # The shared-list mode (T6): `None` = this instance owns the list.
-        s._cfg_chkpt_reader = cfg_chkpt_reader
-        # 2A.4' T6: the live-register fallback in `_do_train` reads the OWNER's
-        # register for a shared reader; a shared reader that never advances its
-        # own GHR would otherwise fall back to 0 and train a cell no lookup
-        # consulted — the I1 defect, silently.
-        s._cfg_ghr_reader = cfg_ghr_reader
+        # The shared-list mode (T6): False = this instance owns the list.
+        s._cfg_shared_chkpt = cfg_shared_chkpt
+        # The shared-mode reads: the checkpoint images and the owner's
+        # live GHR arrive through these caller ports (wired by the BPU
+        # to the owning cPred's query interfaces).  2A.4' T6: the
+        # live-register fallback in `_do_train` reads the OWNER's
+        # register for a shared reader; a shared reader that never
+        # advances its own GHR would otherwise fall back to 0 and train
+        # a cell no lookup consulted -- the I1 defect, silently.
+        s.chkpt_reader = CallerIfcCL()  # @export
+        s.ghr_reader = CallerIfcCL()  # @export
         s._cfg_inst_shift = cfg_inst_shift
         # §1.6.2 / S21: the odd fold term, reduced into this table's addresses.
         s._cfg_slot_fold = slot_fold_for(cfg_num_counters)
@@ -302,7 +309,7 @@ class GshareV2CL(Component):
         # `insert_after` is not wired: §2.2 deletes it (its only user was the
         # v1 clone path, which v2's set_ghr + train split replaces).
         #
-        # 2A.4' T6: this block is the OWNER's block.  With `cfg_chkpt_reader`
+        # 2A.4' T6: this block is the OWNER's block.  With `cfg_shared_chkpt`
         # the list lives in another cPred instance, so NOTHING here is built —
         # not one StorageManager, not one alloc/truncate leg.  A shared reader
         # that silently kept its own list is exactly the "second parallel chain"
@@ -317,9 +324,9 @@ class GshareV2CL(Component):
         # non-component placeholder assignment — `# cl_check: allow=R_VAR` was
         # tried and is not honored on this shape (the BPU's `_l1_fill_claim`
         # carries the same unsuppressible finding in the canonical tree).
-        if cfg_chkpt_reader is not None:
+        if cfg_shared_chkpt:
             setattr(s, "chkpt", None)  # noqa: B010 — see the note above
-        if cfg_chkpt_reader is None:
+        if not cfg_shared_chkpt:
             s.chkpt = StorageManager(  # cl_check: allow=R30
                 cfg_depth=cfg_hist_depth,
                 cfg_num_threads=cfg_num_threads,
@@ -870,7 +877,7 @@ class GshareV2CL(Component):
         # 2A.4' T6: allocation is the OWNER's event.  A shared reader exposes no
         # `chkpt_alloc` at all, so a second chain cannot be built by accident —
         # the call fails loudly instead of quietly double-listing the H0.
-        if cfg_chkpt_reader is None:
+        if not cfg_shared_chkpt:
             s.chkpt_alloc = CalleeIfcCL(
                 method=lambda req: s._do_chkpt_alloc(req.ghr),
                 rdy=lambda: not s._chkpt_full(),
@@ -913,7 +920,7 @@ class GshareV2CL(Component):
         )
         # The two list-shape queries are the owner's too: with a shared reader
         # there is no list HERE to ask about (2A.4' T6).
-        if cfg_chkpt_reader is None:
+        if not cfg_shared_chkpt:
             s.checkpoint_empty_req = CalleeIfcCL(
                 method=lambda tid: s.chkpt_is_empty(tid),
                 rdy=lambda: True,
@@ -1666,8 +1673,8 @@ class GshareV2CL(Component):
         """
         ghr = s._pending_train_ghr[slot]
         if ghr is None:
-            if s._cfg_ghr_reader is not None:
-                ghr = s._cfg_ghr_reader(s._cfg_tid_implicit)
+            if s._cfg_shared_chkpt:
+                ghr = s.ghr_reader(s._cfg_tid_implicit)
             else:
                 ghr = s._state_ghr[s._cfg_tid_implicit]
         idx = s._counter_index(req.key, ghr)
@@ -1989,23 +1996,23 @@ class GshareV2CL(Component):
         Only the TAGE finalize appends a map; every other entry is the
         `(valid, ghr)` pair, so the reader is total over both shapes.
         """
-        if s._cfg_chkpt_reader is not None:
-            return s._cfg_chkpt_reader(tid, idx)
+        if s._cfg_shared_chkpt:
+            return s.chkpt_reader(tid, idx)
         if 0 <= idx < s.chkpt_depth():
             entry = s.chkpt_get_by_index(idx)
             if entry is not None and entry[0] and len(entry) >= 3:
                 return entry[2]
         return None
 
-    def _chkpt_ghr_at(s, tid, idx):
+    def _chkpt_ghr_at(s, tid, idx) -> Optional[int]:
         """Stored H0 image at `idx`, or None when the slot is not live.
 
         2A.4' T6: with a shared reader this returns the OWNER's image at the
         same index — the same list, so the two counter tables train at the same
         H0 a lookup consulted (I1), and there is nothing here to keep in sync.
         """
-        if s._cfg_chkpt_reader is not None:
-            return s._cfg_chkpt_reader(tid, idx)
+        if s._cfg_shared_chkpt:
+            return s.chkpt_reader(tid, idx)
         if 0 <= idx < s.chkpt_depth():
             entry = s.chkpt_get_by_index(idx)
             if entry is not None and entry[0]:
@@ -2113,8 +2120,8 @@ class GshareV2CL(Component):
             # this instance's own register is never advanced (the H0 list and the
             # history it belongs to are the owner's), so falling back to it would
             # silently train at 0.
-            if s._cfg_ghr_reader is not None:
-                ghr = s._cfg_ghr_reader(s._cfg_tid_implicit)
+            if s._cfg_shared_chkpt:
+                ghr = s.ghr_reader(s._cfg_tid_implicit)
             else:
                 ghr = s._state_ghr[s._cfg_tid_implicit]
         idx = s._counter_index(req.key, ghr)

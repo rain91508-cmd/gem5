@@ -33,6 +33,7 @@ cfg_num_threads : int
     Number of hardware threads.
 cfg_entry_factory : callable
     Factory function returning a default entry (e.g., lambda: {"valid": False}).
+    Default (None): entries are plain ints (lambda: 0) - see construct.
 cfg_support_squash_at_idx : bool
     If True (BPU mode): insert_after() and squash_to() are available.
     count[] is NOT maintained and NOT readable (assertion guards reads).
@@ -159,18 +160,30 @@ class StorageManagerCL(Component):
                 f"StorageManager depth must be a power of 2, got {cfg_depth}"
             )
         if cfg_entry_factory is None:
-            cfg_entry_factory = lambda: {}
+            # Default payload: a plain int. The payload is opaque to
+            # this block - stored, forwarded and returned, never
+            # inspected - and a concrete type keeps the standalone
+            # configuration fully typed: an empty-dict default
+            # teaches type inference nothing, leaving the entry type
+            # unknown (and the Codon export signatures wrong) until
+            # a parent instantiation supplies a real factory.
+            # Callers that need structured entries pass their own
+            # factory; all in-tree users do.
+            cfg_entry_factory = lambda: 0
         if not cfg_support_squash_at_idx:
             cfg_max_inserts_per_cycle = 0
             cfg_max_squashes_per_cycle = 0
 
         s._cfg_depth = cfg_depth
         s._cfg_num_threads = cfg_num_threads
-        s._cfg_entry_factory = cfg_entry_factory
 # VAND-PAIR-BEGIN
-        import os as _pair_os
         _pair_tag = cfg_pair_tag
-        _pair_on = bool(_pair_os.environ.get("PYO3_VAND_PAIR")) and bool(_pair_tag)
+        # Pairing is gated by the construct tag alone. (An earlier
+        # form also read the PYO3_VAND_PAIR environment variable
+        # here; env vars are for temporary debug/prototype use and
+        # are removed when the work lands - a deliberate config
+        # parameter is the durable gate.)
+        _pair_on = bool(_pair_tag)
         # R24 (fv-strict): pre-allocate the per-cycle call-log buffer to the
         # worst-case number of appending callee calls in one cycle (alloc +
         # insert_after + release_head + squash_to + reset + clear), with

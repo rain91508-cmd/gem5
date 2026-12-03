@@ -100,9 +100,6 @@ class WriteBackCL(Component):
         cfg_write_ports_per_class=None,
         cfg_resolve_drain_width=P.IssueWidth_Branch,
         cfg_control_width=P.WritebackWidth_Control,
-        cfg_wb_mispredict_handler=None,
-        cfg_wb_resolve_handler=None,
-        cfg_wb_report_query=None,
     ):
         s.cfg_max_width = cfg_max_width
         s.cfg_max_dest_regs = cfg_max_dest_regs
@@ -128,24 +125,12 @@ class WriteBackCL(Component):
         s.cfg_write_ports_per_class = list(cfg_write_ports_per_class)
         s.cfg_flat_index_bases = list(WriteBackCL._FLAT_INDEX_BASES)
         s.cfg_num_reg_classes = WriteBackCL._NUM_REG_CLASSES
-        # G5 pattern: optional handler for mispredict interception.
-        # When set (by IEW), called in addition to wb_mispredict CallerIfcCL.
-        s._cfg_wb_mispredict_handler = cfg_wb_mispredict_handler
-        # ADR-0048 P2.2: same G5 pattern for the RESOLVE event -- every branch
-        # completion, correct included.  Deliberately a SECOND callable rather
-        # than widening the mispredict one: the mispredict handler drives the
-        # corrective (squash + re-application), this drives training, and a
-        # branch that resolves correctly must train without squashing.
-        s._cfg_wb_resolve_handler = cfg_wb_resolve_handler
-        # ADR-0057 §3/§4: the drain's admission query, supplied by IEW.
-        # `_wb_report_query(tid, need_resolve, need_corrective) -> bool`
-        # answers whether the IEW per-source slots can accept this beat
-        # (a free resolve lane, and the branch-squash slot when a
-        # corrective rides).  The drain emits resolve + corrective as ONE
-        # beat only when the query passes; otherwise the branch is held
-        # unprocessed (producer hold, §4) and retried next cycle.  Absent
-        # query (standalone tests) = always admissible.
-        s._cfg_wb_report_query = cfg_wb_report_query
+        # The three IEW interception channels (mispredict, resolve,
+        # drain-admission query) are caller ports, declared with the
+        # other caller ports below and wired by IEW to its own callee
+        # interfaces.  Unwired (standalone tests) the wrappers below
+        # treat them as absent: the two reports are dropped and the
+        # admission query always passes.
 
         # R32: Local wrapper for the external handler callable.
         # Undecorated helpers in construct() are not checked by R32.
@@ -154,10 +139,10 @@ class WriteBackCL(Component):
         s._next_probe_b_wb_reports = 0
 
         def _report_gate(tid, need_resolve, need_corrective):
-            if s._cfg_wb_report_query is None:
+            if s.wb_report_query.rdy.method is None:
                 return True
             return bool(
-                s._cfg_wb_report_query(
+                s.wb_report_query(
                     tid, need_resolve, need_corrective
                 )
             )
@@ -167,8 +152,8 @@ class WriteBackCL(Component):
         def _invoke_mispredict_handler(
             seqnum, tid, actual_target, branch_taken, rob_idx=0, sre_id=-1
         ):
-            if s._cfg_wb_mispredict_handler is not None:
-                s._cfg_wb_mispredict_handler(
+            if s.wb_mispredict_handler.rdy.method is not None:
+                s.wb_mispredict_handler(
                     seqnum,
                     tid,
                     actual_target,
@@ -180,12 +165,12 @@ class WriteBackCL(Component):
         def _invoke_resolve_handler(tid, rob_idx, taken, target, mispredict):
             """ADR-0048 P2.2: report a resolved branch to the frontend trainer.
 
-            Mirrors `_invoke_mispredict_handler` (same G5 pattern, R32-exempt
+            Mirrors `_invoke_mispredict_handler` (same port pattern, R32-exempt
             helper).  An absent handler is a no-op, so the standalone WriteBack
             tests keep building a DUT with no IEW attached.
             """
-            if s._cfg_wb_resolve_handler is not None:
-                s._cfg_wb_resolve_handler(
+            if s.wb_resolve_handler.rdy.method is not None:
+                s.wb_resolve_handler(
                     tid, rob_idx, taken, target, mispredict
                 )
 
@@ -339,12 +324,16 @@ class WriteBackCL(Component):
         # overwrite. Wired to csr_file.read in iew_cl.py (//= at the IEW
         # level); @export documents that the parent wires this port.
         s.csr_read = CallerIfcCL()  # @export
-        # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL REMOVED.
-        # IEWCL (merged IEWControl per ADR 0020/0024) consumes mispredict
-        # events via the G5 cfg_wb_mispredict_handler callable passed in
-        # from the parent. The legacy CallerIfcCL was dead (never wired by
-        # IEWCL — only the G5 callable is consumed) and required test stubs
-        # to prevent NoneType crashes. See _invoke_mispredict_handler below.
+        # The IEW interception channels, as caller ports wired by IEW.
+        # History: the original wb_mispredict CallerIfcCL was REMOVED
+        # on 2026-07-13 (R28+R29) because IEWCL never wired it -- the
+        # G5 cfg callable was the consumed path, and the dead port only
+        # forced test stubs against NoneType crashes.  The channels
+        # return as caller ports that IEW actually wires (the G5
+        # callable form is retired with them).
+        s.wb_mispredict_handler = CallerIfcCL()
+        s.wb_resolve_handler = CallerIfcCL()
+        s.wb_report_query = CallerIfcCL()
         s.wb_fault = CallerIfcCL()
         # G10-6 (2026-09-30): FUPool-fallback fault hit counter (see the
         # fault_detect block in up_process). Always maintained; block
@@ -1145,9 +1134,9 @@ class WriteBackCL(Component):
                     # (_reported was computed at Phase-2 admission.)
                     if not _reported and bundle.branch_mispredict:
                         s._next_probe_b_wb_reports += 1
-                        # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
-                        # removed — IEWCL (merged IEWControl) consumes via the
-                        # G5 cfg_wb_mispredict_handler callable exclusively.
+                        # The mispredict report rides the
+                        # wb_mispredict_handler port exclusively (IEW's
+                        # callee interface behind it).
 
                         if os.environ.get("BGE_DBG", ""):
                             print(
@@ -1317,7 +1306,7 @@ class WriteBackCL(Component):
                             _fi.fault_addr = (
                                 bundle.actual_target
                                 if bundle.fault_type == 0
-                                else getattr(_bundle_fi, "fault_addr", 0)
+                                else _bundle_fi.fault_addr
                             )
                     _rob_update.wb_rob_update_branch_taken[_wb_slot] = (
                         bundle.branch_taken

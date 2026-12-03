@@ -369,23 +369,23 @@ class O3CoreCL(Component):
         s.get_pc = s.control.commit.get_pc
 
         # ------------------------------------------------------------------
-        # Forward-progress detector views (plan-set 2026-09-24 §P2, grill
+        # Forward-progress detector queries (plan-set 2026-09-24 §P2, grill
         # 2026-09-25 ruling 6).
         #
         # The detector lives in the BPU (it owns the arena, the refusal and the
         # release walk) but two of its four conjuncts are control-side facts:
         # the ROB is empty and no squash is outstanding.  This is the only
-        # component that owns both subtrees, so the read handles are wired here
-        # -- construct-time only, exactly like BAC's `attach_sq_pair_ftq`, and
-        # the BPU reads SETTLED `_state_*` through them (never writes).  No new
-        # interface field and no new port: routing an "ROB empty" flag down the
-        # backward bus would be a spec change to `BackwardCtrlBus` /
-        # `BACBackwardCtrlBus` for the benefit of an assertion.
+        # component that owns both subtrees, so the BPU's two query ports are
+        # wired here; the callee methods read SETTLED `_state_*` (the BPU
+        # never writes through them).  No bus field carries these facts:
+        # routing an "ROB empty" flag down the backward bus would be a spec
+        # change to `BackwardCtrlBus` / `BACBackwardCtrlBus` for the benefit
+        # of an assertion.
         # ------------------------------------------------------------------
-        s.frontend.bac.bpu.attach_forward_progress_views(
-            s.control.rob,
-            s.frontend.bac,
-        )
+        s.frontend.bac.bpu.rob_inflight_query //= \
+            s.control.rob.get_inflight_count
+        s.frontend.bac.bpu.bac_squash_query //= \
+            s.frontend.bac.get_pending_squash
 
         # ------------------------------------------------------------------
         # Scheduling constraints (root-cause fix, bisection sweep 2026-07-30)

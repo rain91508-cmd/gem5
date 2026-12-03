@@ -216,13 +216,23 @@ class InputSource(Component):
         s.up_drive = up_drive
 
 
+class _MemReadSource(Component):
+    """CalleeIfcCL source wrapping the harness MemModel's read."""
+
+    def construct(s, cfg_read=None):
+        s.read = CalleeIfcCL(method=cfg_read, rdy=lambda: True)
+
+
 class ITLBTestHarness(Component):
     """ITLBCL DUT + connected test models."""
 
     def construct(s, cfg_mem_read=None, **itlb_kwargs):
         from o3.itlb_cl import ITLBCL
 
-        s.dut = ITLBCL(cfg_mem_read=cfg_mem_read, **itlb_kwargs)
+        s.dut = ITLBCL(**itlb_kwargs)
+        if cfg_mem_read is not None:
+            s.mem_read_src = _MemReadSource(cfg_read=cfg_mem_read)
+            s.dut.mem_read //= s.mem_read_src.read
         s.resp_sink = RespSink(Type=ITLBResp)
         s.req_src = InputSource(Type=ITLBReq)
 
@@ -238,8 +248,8 @@ class ITLBTestHarness(Component):
 def make_itlb_harness(mem=None, **itlb_kwargs):
     """Create an ITLBCL DUT in a test harness with simulation setup.
 
-    Returns (harness, mem).  The MemModel is passed to the DUT as the
-    injected ``cfg_mem_read`` walker callback.
+    Returns (harness, mem).  The MemModel's read is wired to the
+    DUT's ``mem_read`` walker port.
     """
     if mem is None:
         mem = MemModel()

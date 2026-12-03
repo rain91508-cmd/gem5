@@ -268,16 +268,16 @@ class TestT1AcceptAllocatesNothing:
         w = accepted_window(dut)
         assert w is not None
         assert (
-            w["terminal_idx"],
-            w["end_pc"],
-            w["pred_target"],
+            w.terminal_idx,
+            w.end_pc,
+            w.pred_target,
         ) == (resp.terminal_idx, resp.end_pc, resp.pred_target), (
             "one triple, not two: the record and the response cannot disagree "
             "because the response reads the record's own fields"
         )
-        assert w["count"] == 1
-        assert w["window_base"] == WBASE
-        assert w["in_flight_id"] == 0, (
+        assert w.count == 1
+        assert w.window_base == WBASE
+        assert w.in_flight_id == 0, (
             "§1.8's identity law: `in_flight_id` is the BPU-local skid-slot "
             "index — here the tid slot — and never a seqnum"
         )
@@ -312,7 +312,7 @@ class TestT1FinalizeAllocatesOnce:
         assert (
             resp.terminal_idx == 1
         ), "the always-taken member is the terminal"
-        carried = dict(accepted_window(dut))
+        carried = dataclasses.replace(accepted_window(dut))
         settle(dut)
         rec = dut.finalized_record(0)
         assert (
@@ -320,9 +320,9 @@ class TestT1FinalizeAllocatesOnce:
             rec.end_pc,
             rec.pred_target,
         ) == (
-            carried["terminal_idx"],
-            carried["end_pc"],
-            carried["pred_target"],
+            carried.terminal_idx,
+            carried.end_pc,
+            carried.pred_target,
         ), (
             "finalize RE-DERIVES nothing: §3.9's emit line forwards the "
             "record's provisional triple unchanged. B2b did not weaken this — "
@@ -407,7 +407,7 @@ class TestT1BoundAndOrder:
             RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"
         ):
             accept(dut, SECOND, one_member())
-        assert accepted_window(dut)["window_base"] == WBASE, (
+        assert accepted_window(dut).window_base == WBASE, (
             "the outstanding record was NOT overwritten — at this bound the "
             "ring has exactly one slot, so the violating call left it exactly as "
             "it found it (the multi-slot case is pinned by "

@@ -192,19 +192,19 @@ class MemIQCL(Component):
             `state==2 ∧ inst.seqnum > sre.boundary`.  The seqnum fallback
             was REMOVED by directive (fixtures must carry position meta).
             Mirrors int_iq_cl.py."""
-            if sre.get("state", 0) != 2:
+            if sre.state != 2:
                 return False
-            _me = sre.get("max_entries", 0)
-            if _me <= 0 or "boundary_pos" not in sre:
+            _me = sre.max_entries
+            if _me <= 0:
                 raise RuntimeError(
                     "P7: SRE shadow lacks position meta "
-                    f"(max_entries={_me}, keys={sorted(sre)}) — the "
+                    f"(max_entries={_me}, sre={sre!r}) — the "
                     "seqnum fallback was removed by directive"
                 )
-            _an = sre.get("alloc_count", 0) - (
-                (sre.get("tail_ptr", 0) - entry.get("rob_idx", 0)) % _me
+            _an = sre.alloc_count - (
+                (sre.tail_ptr - entry.get("rob_idx", 0)) % _me
             )
-            return _an > sre.get("boundary_pos", 0)
+            return _an > sre.boundary_pos
 
         # -------------------------------------------------------------------
         # Layer 1 pending: dispatch insert, squash delta
@@ -322,11 +322,11 @@ class MemIQCL(Component):
             entry["seqnum"] = seqnum
             # P1: store the ROB slot index at install.
             entry["rob_idx"] = (
-                getattr(req.inst, "rob_idx", 0) if req.inst else 0
+                req.inst.rob_idx if req.inst else 0
             )
             # P7: store the alloc position at install (range-check key).
             entry["alloc_no"] = (
-                getattr(req.inst, "alloc_no", 0) if req.inst else 0
+                req.inst.alloc_no if req.inst else 0
             )
             entry["lq_idx"] = req.lq_idx
             entry["sq_idx"] = req.sq_idx
@@ -867,7 +867,7 @@ class MemIQCL(Component):
         # -------------------------------------------------------------------
         # Layer 1: set_sre_shadow CalleeIfcCL (ADR 0034)
         # Called by IQ parent's up_distribute_sre_shadow each cycle with the
-        # read-only shadow [{state, boundary}, ...] for one thread. Stored in
+        # read-only shadow [SreShadowEntry, ...] for one thread. Stored in
         # pending_sre_shadow[tid], read by up_process (same-cycle via M<U).
         # -------------------------------------------------------------------
         def _set_sre_shadow_method(sre_list, tid):

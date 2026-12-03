@@ -24,6 +24,7 @@ State Invariants:
 import os
 import sys
 from enum import IntEnum
+from typing import List, Optional
 
 # ---------------------------------------------------------------------------
 # Path setup: pymtl3
@@ -296,7 +297,7 @@ class RenameCL(Component):
         # ------------------------------------------------------------------
 
         # cl_check: const_func
-        def _make_empty_lists():
+        def _make_empty_lists() -> List[List[DynInstRename]]:
             """Create a list of empty lists, one per thread."""
             result = [None] * s._cfg_max_threads
             for i in range(s._cfg_max_threads):
@@ -766,7 +767,7 @@ class RenameCL(Component):
                 return _skid_count(tid)
             return _insts_count(tid)
 
-        def _queue_peek(source, tid, offset=0):
+        def _queue_peek(source, tid, offset=0) -> Optional[DynInstRename]:
             if source == "skid":
                 return _skid_peek(tid, offset)
             return _insts_peek(tid, offset)
@@ -1164,9 +1165,7 @@ class RenameCL(Component):
                             held_inst = s._state_serialize_inst[tid]
                             _survives = False
                             if held_inst is not None:
-                                _hp = getattr(
-                                    held_inst, "ri_inst_alloc_no", None
-                                )
+                                _hp = held_inst.ri_inst_alloc_no
                                 if _hp is None:
                                     raise RuntimeError(
                                         "P7: serialize-held instruction has "
@@ -1545,9 +1544,7 @@ class RenameCL(Component):
                             break
                         _di = decode_req.dr_insts[_si]
                         if _di is not None:
-                            _dr_sns[_dr_n] = getattr(
-                                _di, "dr_inst_seqnum", -1
-                            )
+                            _dr_sns[_dr_n] = _di.dr_inst_seqnum
                             _dr_n += 1
                     if bc is not None:
                         _bc_sq = [False] * s._cfg_max_threads
@@ -1772,9 +1769,7 @@ class RenameCL(Component):
                             break
                         _ii = _queue_peek("insts", tid, _qi)
                         if _ii is not None:
-                            _inst_sns[_inst_n] = getattr(
-                                _ii, "dr_inst_seqnum", -1
-                            )
+                            _inst_sns[_inst_n] = _ii.dr_inst_seqnum
                             _inst_n += 1
                     print(
                         f"[REN_LOOP] status={int(status)} source={source} "

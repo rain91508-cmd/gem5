@@ -33,6 +33,8 @@ _pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "pyisa", "out")
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
 
+from typing import Dict, Optional
+
 from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
@@ -108,6 +110,10 @@ class DispatchCL(Component):
         # cl_check: const_func
         def _make_state_fsm():
             return [FSM_RUNNING] * s.cfg_max_threads
+
+        # cl_check: const_func
+        def _make_intra_batch_shadow() -> Optional[Dict[int, int]]:
+            return None
 
         s.state_fifos = _make_state_fifos()
         s.state_fsm = _make_state_fsm()
@@ -191,9 +197,8 @@ class DispatchCL(Component):
         # local indices). When resolving a not-ready source, the shadow is
         # consulted FIRST (same-cycle producer wins over stale Scoreboard
         # value). Cleared at the start of each up_process invocation.
-        s.next_intra_batch_shadow = (
-            None  # Created fresh as {} in up_process per batch
-        )
+        # None at construct; created fresh as {} in up_process per batch.
+        s.next_intra_batch_shadow = _make_intra_batch_shadow()
 
         # Round-robin start tid (DISPATCH-1: renamed to state_rr_tid).
         s.state_rr_tid = 0
@@ -828,7 +833,7 @@ class DispatchCL(Component):
                     _is_aq_plain_load = (
                         is_load
                         and not is_store
-                        and bool(getattr(_inst_early, "IsAcquire", False))
+                        and bool(_inst_early.is_acquire)
                     )
 
                     load_blocked = is_load and not s.lsq_insert_load.rdy()
@@ -874,19 +879,19 @@ class DispatchCL(Component):
                     _is_load = is_load
                     _is_store = is_store
                     _is_atomic = bool(
-                        getattr(_inst, "IsAtomic", False)
+                        _inst.is_atomic
                     ) or head_inst.get(
                         "ri_inst_is_atomic",
                         head_inst.get("IsAtomic", False),
                     )
                     _is_sc = bool(
-                        getattr(_inst, "IsSC", False)
+                        _inst.is_sc
                     ) or head_inst.get(
                         "ri_inst_is_store_conditional",
                         head_inst.get("IsSC", False),
                     )
                     _is_lr = bool(
-                        getattr(_inst, "IsLR", False)
+                        _inst.is_lr
                     ) or head_inst.get("IsLR", False)
                     # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for
                     # hlv/hsv — carried from Decode through Rename; forwarded
@@ -896,12 +901,12 @@ class DispatchCL(Component):
                         "ri_inst_force_virt",
                         head_inst.get("dr_inst_force_virt", False),
                     )
-                    _is_acquire = bool(getattr(_inst, "IsAcquire", False))
-                    _is_release = bool(getattr(_inst, "IsRelease", False))
+                    _is_acquire = bool(_inst.is_acquire)
+                    _is_release = bool(_inst.is_release)
                     # rv64ua: derive the AMO op from the mnemonic (construct-local
                     # helper _mnemonic_to_amo_op; see TODO for RTL funct5 path).
                     _mnemonic = (
-                        getattr(_inst, "mnemonic", "")
+                        _inst.mnemonic
                         if _inst is not None
                         else ""
                     )
@@ -951,7 +956,7 @@ class DispatchCL(Component):
                     # these never reach the Int cluster.
                     if (
                         iq_req.inst is not None
-                        and getattr(iq_req.inst, "category", "")
+                        and iq_req.inst.category
                         == "SYSTEM_PRIV"
                     ):
                         _op_class = P.OpClass_SYSTEM_PRIV_ROUTE
@@ -1059,9 +1064,7 @@ class DispatchCL(Component):
                         head_mem_size not in (1, 2, 4, 8, 64)
                     )
                     if _malformed_mem_size:
-                        if _inst is not None and getattr(
-                            _inst, "fault", None
-                        ) in (None, 0):
+                        if _inst is not None and _inst.fault in (None, 0):
                             from pyisa.riscv.riscv_isa import RiscvISA
 
                             _inst.fault = (
@@ -1460,7 +1463,7 @@ class DispatchCL(Component):
                 )
                 s.next_dispatch_view_counts = [0] * s.cfg_max_threads
                 s.state_was_blocked = [False] * s.cfg_max_threads
-                s.next_intra_batch_shadow = None
+                s.next_intra_batch_shadow = _make_intra_batch_shadow()
             else:
                 # ---- 0. Snapshot state_was_blocked BEFORE push/pop (W4) ----
                 # Captures last cycle's FIFO fullness so next cycle's

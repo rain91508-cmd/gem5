@@ -205,7 +205,7 @@ class TestT3bFinalizeStall:
             tick(dut, level=True)
             assert ring_bases(dut) == [WBASE, SECOND]
             assert (
-                dut._next_inflight[0][dut._next_inflight_head[0]]["window_base"]
+                dut._next_inflight[0][dut._next_inflight_head[0]].window_base
                 == WBASE
             ), (
                 "WBASE is still at the HEAD: the stall keeps the queue ordered "

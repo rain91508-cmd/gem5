@@ -36,9 +36,11 @@ KEY = KEYS[3]
 def make(ckpt_reader=None):
     if ckpt_reader is None:
         ckpt_reader = lambda tid, idx: TageCheckpoint(0, H_I, 0)
-    dut = TageV2CL(cfg_chkpt_reader=ckpt_reader)
+    dut = TageV2CL()
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
+    dut.chkpt_reader.method = ckpt_reader
+    dut.chkpt_reader.rdy.method = lambda: True
     return dut
 
 

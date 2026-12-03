@@ -196,8 +196,8 @@ class ITLBCL(Component):
     see the module docstring.  Fence-driven invalidation lives on the
     in-core MMU's ``mmu_fence`` port.)
 
-    PTE reads during a walk go through the injected ``cfg_mem_read(paddr)``
-    callable, which must return the 8-byte little-endian word at ``paddr``
+    PTE reads during a walk go through the ``mem_read`` caller port,
+    whose method must return the 8-byte little-endian word at ``paddr``
     (compatible with the bare-metal TB's ``mem_read(addr, size=8)`` — called
     with one argument, so ``size`` defaults to 8).  In this CL model the read
     is COMBINATIONAL: the walk consumes the word in the cycle it issues the
@@ -213,7 +213,6 @@ class ITLBCL(Component):
 
     def construct(
         s,
-        cfg_mem_read: Optional[Callable[[int], int]] = None,
         cfg_addr_width=P.AddrWidth,
         cfg_page_offset_width=12,
         cfg_asid_width=16,
@@ -266,9 +265,12 @@ class ITLBCL(Component):
         # so walk latency is naturally variable (Spec Section 4.2).
         s._cfg_walk_latency = max(1, cfg_walk_latency)
 
-        # The PTE-read callback is injected once and never modified, so it is a
-        # configuration input, not state (R_VAR/R31: _cfg_ prefix).
-        s._cfg_mem_read = cfg_mem_read
+        # The walk engine's memory source: a caller port, wired by
+        # whoever composes the block (the block tests' harness; the
+        # block is not composed into the core -- MMUCL implements its
+        # own walker).  A walk that reaches a PTE read with the port
+        # unwired raises in the walk engine.
+        s.mem_read = CallerIfcCL()
 
         # ------------------------------------------------------------------
         # Constant factories (construct-local, so @update_ff may call them too:
@@ -643,12 +645,12 @@ class ITLBCL(Component):
                     vaddr = req.itlb_req_vaddr & ((1 << 64) - 1)
                     idx = (vaddr >> (12 + nxt.level * 9)) & 0x1FF
                     pte_paddr = nxt.ptbase + idx * 8
-                    if s._cfg_mem_read is None:
+                    if s.mem_read.rdy.method is None:
                         raise RuntimeError(
-                            "ITLBCL: page-table walk needs the injected "
-                            "cfg_mem_read(paddr) callback"
+                            "ITLBCL: page-table walk needs the mem_read "
+                            "port wired ((paddr) -> PTE)"
                         )
-                    pte = s._cfg_mem_read(pte_paddr) & ((1 << 64) - 1)
+                    pte = s.mem_read(pte_paddr) & ((1 << 64) - 1)
                     kind, a, b = _parse_pte(
                         pte, nxt.level, vaddr, req.itlb_req_cur_priv == 1
                     )

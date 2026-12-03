@@ -1527,7 +1527,7 @@ class TestL4CatchupRelease:
         from o3.bpred_unit_v2_cl import FORWARD_PROGRESS_STALL_LIMIT
 
         b = make_bpu_v2(hist_depth=4)
-        b.attach_forward_progress_views(_StubRob(0), _StubBac(False))
+        _wire_fp_views(b, _StubRob(0), _StubBac(False))
         self.alloc(b, 4)
         assert rows(b) == 4, "harness premise: the arena is saturated"
 
@@ -1560,21 +1560,21 @@ class TestL4CatchupRelease:
 
         # ROB non-empty.
         b = make_bpu_v2(hist_depth=4)
-        b.attach_forward_progress_views(_StubRob(7), _StubBac(False))
+        _wire_fp_views(b, _StubRob(7), _StubBac(False))
         self.alloc(b, 4)
         self.drive_refused(b, FORWARD_PROGRESS_STALL_LIMIT + 4)
         assert rows(b) == 4, "a ROB-full stall was misread as a deadlock"
 
         # A squash is outstanding.
         b2 = make_bpu_v2(hist_depth=4)
-        b2.attach_forward_progress_views(_StubRob(0), _StubBac(True))
+        _wire_fp_views(b2, _StubRob(0), _StubBac(True))
         self.alloc(b2, 4)
         self.drive_refused(b2, FORWARD_PROGRESS_STALL_LIMIT + 4)
         assert rows(b2) == 4, "an outstanding squash was misread as a deadlock"
 
         # Arena not saturated (no refusal is possible either).
         b3 = make_bpu_v2(hist_depth=4)
-        b3.attach_forward_progress_views(_StubRob(0), _StubBac(False))
+        _wire_fp_views(b3, _StubRob(0), _StubBac(False))
         self.alloc(b3, 2)
         for _ in range(FORWARD_PROGRESS_STALL_LIMIT + 4):
             b3.sim_tick()
@@ -1600,12 +1600,32 @@ class _StubRob:
     def __init__(self, count):
         self._state_count = [count]
 
+    def get_inflight_count(self, tid):
+        return self._state_count[tid]
+
 
 class _StubBac:
     """Minimal settled-view stand-in for BAC (`_state_pending_squash[tid]`)."""
 
     def __init__(self, pending):
         self._state_pending_squash = [None if not pending else object()]
+
+    def get_pending_squash(self, tid):
+        return self._state_pending_squash[tid]
+
+
+def _wire_fp_views(b, rob, bac):
+    """Wire the forward-progress detector's query ports to stub views."""
+    b.rob_inflight_query.method = rob.get_inflight_count
+    b.rob_inflight_query.rdy.method = lambda: True
+    b.bac_squash_query.method = bac.get_pending_squash
+    b.bac_squash_query.rdy.method = lambda: True
+
+
+def _wire_sq_ftq(b, ftq):
+    """Wire the squash-pair evaluator's query port to a real FTQ."""
+    b.sq_flush_query.method = ftq.get_sq_flush.method
+    b.sq_flush_query.rdy.method = lambda: True
 
 
 class TestL4Accounting:
@@ -2955,7 +2975,7 @@ class TestSquashOrphanGate:
 
         b = make_bpu_v2(hist_depth=2)
         ftq = self._mk_ftq()
-        b.attach_sq_pair_ftq(ftq)
+        _wire_sq_ftq(b, ftq)
         r0 = predict(b, 0x1000, [mk_rec(0, target=0x2000)])
         self._tick(b, ftq)
         r1 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])
@@ -2987,7 +3007,7 @@ class TestSquashOrphanGate:
         rows, live 14/32) and MUST pass."""
         b = make_bpu_v2(hist_depth=4)
         ftq = self._mk_ftq()
-        b.attach_sq_pair_ftq(ftq)
+        _wire_sq_ftq(b, ftq)
         rows_ = []
         for i in range(4):
             rows_.append(
@@ -3026,7 +3046,7 @@ class TestSquashOrphanGate:
         broken, r2 or r3 lands in pending)."""
         b = make_bpu_v2(hist_depth=4)
         ftq = self._mk_ftq()
-        b.attach_sq_pair_ftq(ftq)
+        _wire_sq_ftq(b, ftq)
         rows_ = []
         for i in range(4):
             rows_.append(
@@ -3065,7 +3085,7 @@ class TestSquashOrphanGate:
         the clear-path is pinned independently of the saturation clause)."""
         b = make_bpu_v2(hist_depth=2)
         ftq = self._mk_ftq()
-        b.attach_sq_pair_ftq(ftq)
+        _wire_sq_ftq(b, ftq)
         r0 = predict(b, 0x1000, [mk_rec(0, target=0x2000)])
         self._tick(b, ftq)
         r1 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])

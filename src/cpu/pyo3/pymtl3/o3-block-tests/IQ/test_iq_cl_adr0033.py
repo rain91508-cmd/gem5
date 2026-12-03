@@ -19,6 +19,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_iq
 from o3.interfaces.dispatch_iq_ifc import IQDispatchReq
+from o3.interfaces.inst_snapshot_ifc import InstSnapshot
 from o3.interfaces.types import (
     REG_CLASS_INT,
     PhysRegId,
@@ -69,17 +70,18 @@ def _make_req(
         is_load=is_load,
         is_store=is_store,
     )
-    req.inst = type(
-        "MockInst",
-        (),
-        {
-            "seqnum": seqnum,
-            "tid": tid,
-            "op_class": op_class,
-            "phys_src_reg": src_regs,
-            "phys_dest_reg": dest_regs,
-        },
-    )()
+    # A real InstSnapshot, not a duck-typed MockInst bag: the IQ
+    # install path reads declared snapshot fields directly (the
+    # getattr() normalization removed the defaults that used to
+    # mask the bag's missing fields). Unset fields take the
+    # snapshot defaults, exactly the values those defaults gave.
+    req.inst = InstSnapshot(
+        seqnum=seqnum,
+        tid=tid,
+        op_class=op_class,
+        phys_src_reg=src_regs,
+        phys_dest_reg=dest_regs,
+    )
     return req
 
 

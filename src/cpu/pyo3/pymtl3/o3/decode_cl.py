@@ -788,17 +788,14 @@ class DecodeCL(Component):
         # Decode → Fetch drain selection buffer (Spec Change 7: pull model)
         s._next_caller_decode_drain_sel_req = None
         s._next_caller_decode_drain_sel_valid = False
-        # Fetch's get_fd_tid_not_empty CalleeIfcCL (wired by frontend_cl.py).
-        # None in standalone tests; set to a CalleeIfcCL in the integrated frontend.
-        s._cfg_fetch_tid_not_empty = None
+        # Fetch's per-thread queue query, as a caller port wired by
+        # frontend_cl.py to Fetch's get_fd_tid_not_empty CalleeIfcCL.
+        # Unwired in standalone tests (the drain selection then idles).
+        s.fetch_tid_not_empty = CallerIfcCL()
 
-        # BAC's get_last_valid_bb_idx CalleeIfcCL (wired by frontend_cl.py).
-        # None in standalone tests; set to a CalleeIfcCL in the integrated
-        # frontend.  UNREAD on v2: it fed only the decode-time BTB-miss
-        # placeholder's dr-entry bb_idx patch, which is DELETED (Case-3 is
-        # deferred to resolve; `bac_v2_cl.py` "P3b placeholder deleted").
-        # FrontendV2 leaves the hook unwired (`frontend_cl.py:218`).
-        s._cfg_bac_get_last_valid_bb_idx = None
+        # No BAC get_last_valid_bb_idx hook on v2: its only consumer
+        # (the decode-time BTB-miss placeholder) is deleted, and
+        # FrontendV2 never wired it.
 
         # Pre-allocated request objects (avoid R32 violations)
         # Note: _pre_dr_pop_resp is a local (not s.) to avoid R19 in CalleeIfcCL methods
@@ -1869,8 +1866,9 @@ class DecodeCL(Component):
         # ===================================================================
         # _select_drain_thread() — Spec Change 7: pull model
         # Select which thread to drain from Fetch based on per-thread status.
-        # Uses _cfg_fetch_tid_not_empty (wired from Fetch's get_fd_tid_not_empty
-        # in frontend_cl.py) to query Fetch's per-thread fetch queue directly.
+        # Uses the fetch_tid_not_empty port (wired from Fetch's
+        # get_fd_tid_not_empty in frontend_cl.py) to query Fetch's
+        # per-thread fetch queue directly.
         # This breaks the chicken-and-egg problem: Decode can decide which
         # thread to drain without waiting for a FetchToDecodeReq.
         # ===================================================================
@@ -1878,7 +1876,7 @@ class DecodeCL(Component):
         def _select_drain_thread():
             """Select which thread to drain next (Spec Change 7: pull model).
 
-            Uses _cfg_fetch_tid_not_empty CalleeIfcCL (wired from Fetch) to query
+            Uses the fetch_tid_not_empty port (wired from Fetch) to query
             per-thread fetch queue status directly. Round-robin among threads
             with data, preload buffer capacity, DR buffer capacity, rename
             not stalled, and not squashing.
@@ -1887,8 +1885,8 @@ class DecodeCL(Component):
             for i in range(s._cfg_max_threads):
                 tid = (s._next_rr_ptr + i) % s._cfg_max_threads
                 if (
-                    s._cfg_fetch_tid_not_empty is not None
-                    and s._cfg_fetch_tid_not_empty(tid)
+                    s.fetch_tid_not_empty.rdy.method is not None
+                    and s.fetch_tid_not_empty(tid)
                     and _pb_not_full(tid)
                     and _dr_not_full(tid)
                     and not s._next_stalls_rename[tid]
@@ -2022,8 +2020,8 @@ class DecodeCL(Component):
                             # BGE_DEBUG: trace every push to pb
 
                             if os.environ.get("BGE_DEBUG"):
-                                _seq_p = getattr(inst, "fd_inst_seqnum", -1)
-                                _pc_p = getattr(inst, "fd_inst_pc", 0)
+                                _seq_p = inst.fd_inst_seqnum
+                                _pc_p = inst.fd_inst_pc
                                 print(
                                     f"[DEC_PB_PUSH] tid={tid} seq={_seq_p} "
                                     f"pc=0x{_pc_p:x}",
@@ -2317,7 +2315,7 @@ class DecodeCL(Component):
             # decode_drain_sel CallerIfcCL. This triggers Fetch's
             # _drain_fetch_queues, which sends a FetchToDecodeReq back.
             # -----------------------------------------------------------------
-            if s._cfg_fetch_tid_not_empty is not None:
+            if s.fetch_tid_not_empty.rdy.method is not None:
                 drain_tid, drain_valid = _select_drain_thread()
                 if drain_valid:
                     s._pre_fetch_to_decode_req.fd_tid_sel = drain_tid

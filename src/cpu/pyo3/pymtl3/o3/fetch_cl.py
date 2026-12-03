@@ -1112,7 +1112,7 @@ class FetchCL(Component):
             _peek_bb = (
                 None
                 if _peek_entry is None
-                or getattr(_peek_entry, "ft_bb_idx", None) in (None, -1)
+                or _peek_entry.ft_bb_idx in (None, -1)
                 else _peek_entry.ft_bb_idx
             )
 
@@ -1353,7 +1353,7 @@ class FetchCL(Component):
                 # BGE_DEBUG: trace every instruction drained from fq
 
                 if _os_fetch.environ.get("BGE_DEBUG"):
-                    _pc_f = getattr(inst, "fd_inst_pc", 0)
+                    _pc_f = inst.fd_inst_pc
                     _seq_f = inst.fd_inst_seqnum
                     print(
                         f"[FETCH_DRAIN] tid={tid} seq={_seq_f} pc=0x{_pc_f:x}",

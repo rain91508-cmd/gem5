@@ -413,7 +413,7 @@ class TestBranchForwarding:
 
     R28+R29 (2026-07-13 fix): the legacy wb_mispredict CallerIfcCL was
     REMOVED from WriteBackCL. IEWCL (merged IEWControl per ADR 0020/0024)
-    consumes mispredicts via the G5 cfg_wb_mispredict_handler callable.
+    consumes mispredicts via the wb_mispredict_handler port.
     When a completion has branch_mispredict=True, WriteBack invokes the
     handler with {seqnum, tid, actual_target, branch_taken}. Squashed
     completions skip this invocation.
@@ -1334,10 +1334,10 @@ class TestIndividualParams:
         )
 
     def test_wb_mispredict_called_with_four_individual_args(self):
-        """cfg_wb_mispredict_handler(seqnum, tid, target, taken, rob_idx, sre_id) — 6 args.
+        """wb_mispredict_handler(seqnum, tid, target, taken, rob_idx, sre_id) — 6 args.
 
         R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL was REMOVED;
-        mispredict now flows via the G5 cfg_wb_mispredict_handler callable.
+        mispredict now flows via the wb_mispredict_handler port.
         P1 (plan-set 2026-09-05): rob_idx (ROB slot identity) added as the
         5th arg so Commit keys rob_find/set_end_of_bb on it; the SRE-cancel
         change added the 6th, `sre_id`.
