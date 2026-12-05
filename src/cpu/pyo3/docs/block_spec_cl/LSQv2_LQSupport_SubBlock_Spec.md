@@ -142,7 +142,7 @@ Per §1.1: speculative `can_allocate(offset)`/`allocate_slot(offset)` previews, 
 
 **MARK is not free (§20 G-42):** the mark is the whole logical effect — the entry is logically dead at its release's mark — and lands in one cycle. The physical FreeList return is **asynchronous**: it drains via FL-2 (§1.1/§3 — the drain row's home), paced at ≤ `free_width` per cycle.
 
-**Structure-specific pointers (stated at the consumers, not here):** RAR — the mark's free law is RAR §3.3 #2 (`deq_not_block`); RAW — the mark's free law is RAW §3.2 #2, and its P0/nuke gates are RAW §3.3.
+**Structure-specific pointers (stated at the consumers, not here):** RAR — the mark's free law is RAR §3.3 #2 (the squash-mark arm); RAW — the mark's free law is RAW §3.2 #2, and its P0/nuke gates are RAW §3.3.
 
 ## 4. Timing
 
