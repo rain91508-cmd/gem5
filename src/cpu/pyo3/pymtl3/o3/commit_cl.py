@@ -26,9 +26,6 @@ if _pymtl3_dir not in sys.path:
 from pyisa.riscv.riscv_isa import RiscvISA
 from pymtl3 import *
 
-# PYO3_ILLEGAL_DBG stall diagnostic state (module-level, env-gated).
-_DIAG_STALL = {}
-
 from .csr_file_cl import MISCREG_PRV_KEY
 from .interfaces.backward_ctrl_ifc import (
     BackwardCtrlBus,
@@ -295,7 +292,8 @@ class CommitCL(Component):
         s._state_rr_ptr = 0
         s._state_drain_pending = False
         s._state_drain_imminent = False
-        # ANALYZER-DIAG (env-gated, LRSC_DEBUG): commit-stall detector state.
+        # ANALYZER-DIAG: commit-stall detector state (LRSC_DEBUG apparatus;
+        # env gates removed 2026-12-04 — retained diag state).
         # fv-strict P6/R_VAR: the real write context is @update_once, so the
         # counters carry the _next_ prefix (R17 resets added in up_commit_ff).
         # SRE-cancel prototype counters.
@@ -1814,26 +1812,6 @@ class CommitCL(Component):
                             s._next_resolve_backlog[_tid].append(
                                 (False, _lane)
                             )
-                if os.environ.get("BGE_DEBUG"):
-                    for tid in range(s._cfg_max_threads):
-                        _dbg_bs = iew.ic_squash_branch[tid]
-                        _dbg_ls = iew.ic_squash_lsq[tid]
-                        if _dbg_bs is not None:
-                            print(
-                                f"[CMT_IEW_SQUASH] tid={tid} kind=branch "
-                                f"seq={_dbg_bs.seqnum} "
-                                f"next_pc=0x{_dbg_bs.next_pc:x} "
-                                f"taken={_dbg_bs.branch_taken}",
-                                flush=True,
-                            )
-                        if _dbg_ls is not None:
-                            print(
-                                f"[CMT_IEW_SQUASH] tid={tid} "
-                                f"kind={_dbg_ls.kind} "
-                                f"seq={_dbg_ls.seqnum} "
-                                f"next_pc=0x{_dbg_ls.next_pc:x}",
-                                flush=True,
-                            )
 
                 # ======================================================
                 # Enactment: the §5 WINNER goes through the pre-ADR
@@ -1900,8 +1878,9 @@ class CommitCL(Component):
                     # ---- seqnum boundary: PURE CHECKER (always on) ----
                     # The retired 48-bit compare is computed on every
                     # request solely to CHECK the SRE verdict, and must
-                    # agree.  Counters are state (not env-dependent); only
-                    # the per-request trace print is env-gated.
+                    # agree.  Counters are state (not env-dependent); the
+                    # per-request trace print was env-gated and is removed
+                    # (env-debug removal, 2026-12-04).
                     _sn_rej = _w["seqnum"] > rob_youngest
                     s._next_probe_b_checks += 1
                     if _sn_rej:
@@ -1919,22 +1898,6 @@ class CommitCL(Component):
                             f"req_pos={_req_pos} "
                             f"sre_rej={int(_sre_rej)} "
                             f"sn_rej={int(_sn_rej)})"
-                        )
-                    if os.environ.get("SEQNUM_SRE_PROBE"):
-                        print(
-                            f"[SRE_CANCEL] sn={_w['seqnum']}"
-                            f" youngest={rob_youngest}"
-                            f" kind={_w['kind']}"
-                            f" sre_id={_sre_id}"
-                            f" req_pos={_req_pos}"
-                            f" sn_rej={int(_sn_rej)}"
-                            f" sre_rej={int(_sre_rej)}"
-                            f" chk={s._next_probe_b_checks}"
-                            f" snr={s._next_probe_b_sn_rej}"
-                            f" srer={s._next_probe_b_sre_rej}"
-                            f" dis={s._next_probe_b_disagree}",
-                            file=sys.stderr,
-                            flush=True,
                         )
                     if not _guard_reject:
                         # OPTION A INTERLOCK (Revision round 3 grill
@@ -2268,37 +2231,6 @@ class CommitCL(Component):
                 ) % s._cfg_max_threads
 
 
-            # ANALYZER-DIAG (env-gated, PYO3_SQUASHORIGIN=1): per-cycle commit
-            # squash origin. Diagnoses exactly which source (trap/squashAfter/
-            # iew) set _next_bc_squash, plus the squash pc/doneSeq/bb_idx that
-            # feed BAC's Simple/Corrective. Diagnostic only — no state change.
-            if os.environ.get("PYO3_SQUASHORIGIN"):
-                s._next_diag_cycle = s._next_diag_cycle + 1
-                _soc = s._next_diag_cycle
-                for _tid in range(s._cfg_max_threads):
-                    if s._next_bc_squash[_tid]:
-                        _spc = s._next_bc_commit_pc[_tid]
-                        if _spc is None:
-                            _spc = 0
-                        _tp = s._state_trap_pc[_tid]
-                        _hb = None
-                        _hsn = -1
-                        if rob_resp is not None and rob_resp.rob_head_valid:
-                            _hb = rob_resp.rob_head_inst.robhi_pc
-                            _hsn = rob_resp.rob_head_inst.robhi_seqnum
-                        print(
-                            f"[SQUASHORIGIN] cyc={_soc} tid={_tid} "
-                            f"src={squash_src_txt[_tid]} "
-                            f"sq_pc=0x{(_spc or 0):x} "
-                            f"doneSeq={s._next_bc_done_seqnum[_tid]} "
-                            f"bc_bb_idx={s._next_bc_bb_idx[_tid]} "
-                            f"commit_bb_idx={s._next_bc_commit_bb_idx[_tid]} "
-                            f"trap_pc=0x{(_tp or 0):x} "
-                            f"head_pc=0x{(_hb or 0):x} head_sn={_hsn} "
-                            f"status={s._next_commit_status[_tid]}",
-                            flush=True,
-                        )
-
             # --------------------------------------------------------------
             # 5. commitInsts() (Spec Section 3.2)
             # --------------------------------------------------------------
@@ -2352,85 +2284,6 @@ class CommitCL(Component):
                         squash_rob_rob_idx = commit_squash_rob_idx[tid]
                         squash_rob_boundary_prev = (
                             commit_squash_boundary_prev[tid]
-                        )
-                    if os.environ.get("DF_TRACE_P175"):
-                        s._next_diag_cycle = s._next_diag_cycle + 1
-                        _inc = "?"
-                        if s._pending_iew is not None:
-                            # ADR-0057 §4: include=True is the LSQ slot's
-                            # identity.
-                            _inc = (
-                                "Y"
-                                if s._pending_iew.ic_squash_lsq[tid]
-                                is not None
-                                else "N"
-                            )
-                        _pcs = (
-                            f"pc=0x{s._next_bc_commit_pc[tid]:x}"
-                            if s._next_bc_commit_pc[tid] is not None
-                            else "pc=None"
-                        )
-                        _trap_sq = s._state_trap_squash[tid]
-                        _iew_sq = (
-                            (
-                                s._pending_iew.ic_squash_branch[tid]
-                                is not None
-                                or s._pending_iew.ic_squash_lsq[tid]
-                                is not None
-                            )
-                            if s._pending_iew is not None
-                            else False
-                        )
-                        _iew_sn = (
-                            (
-                                s._pending_iew.ic_squash_branch[tid].seqnum
-                                if s._pending_iew.ic_squash_branch[tid]
-                                is not None
-                                else (
-                                    s._pending_iew.ic_squash_lsq[
-                                        tid
-                                    ].seqnum
-                                    if s._pending_iew.ic_squash_lsq[tid]
-                                    is not None
-                                    else -1
-                                )
-                            )
-                            if s._pending_iew is not None
-                            else -1
-                        )
-                        _hdr_sn = (
-                            rob_resp.rob_head_inst.robhi_seqnum
-                            if rob_resp is not None and rob_resp.rob_head_valid
-                            else -1
-                        )
-                        _trap_pc = (
-                            f"0x{s._state_trap_pc[tid]:x}"
-                            if s._state_trap_pc[tid] is not None
-                            else "None"
-                        )
-                        # Capture the IEW squash details BEFORE _pending_iew is
-                        # cleared (line ~1020). The print runs after the IEW
-                        # block, so copy them now.
-                        _mis = ""
-                        if s._pending_iew is not None:
-                            _mpr = s._pending_iew.ic_squash_branch[tid]
-                            if _mpr is not None:
-                                _mis = (
-                                    f"misp_sn={_mpr.seqnum} "
-                                    f"misp_pc=0x{_mpr.next_pc:x}"
-                                )
-                            else:
-                                _mis = "misp=None(MEM_VIOL?)"
-                        print(
-                            f"[CMT_SQUASH] cyc={s._next_diag_cycle} tid={tid} sq={commit_squash_seqnum[tid]} "
-                            f"src={squash_src_txt[tid]} inc={_inc} {_pcs} "
-                            f"trap_sq={_trap_sq} trap_pc={_trap_pc} "
-                            f"iew_sq={_iew_sq} iew_sn={_iew_sn} {_mis} "
-                            f"rob_head_sn={_hdr_sn} "
-                            f"last_cmt={s._state_last_committed_seqnum[tid]} "
-                            f"status={s._next_commit_status[tid]} "
-                            f"rob_squash_done={rob_resp.rob_squash_done[tid] if rob_resp is not None else None}",
-                            flush=True,
                         )
                     break
 
@@ -2496,22 +2349,6 @@ class CommitCL(Component):
                         )
                 commit_selected = selected_tid
 
-                if os.environ.get("PYO3_ILLEGAL_DBG"):
-                    _DIAG_STALL["n"] = _DIAG_STALL.get("n", 0) + 1
-                    if _DIAG_STALL["n"] % 100 == 0:
-                        print(
-                            f"[CMT-HEAD] cyc={s._next_diag_cycle} "
-                            f"status={s._next_commit_status[selected_tid]} "
-                            f"hvalid={rob_resp.rob_head_valid_per_thread[selected_tid]} "
-                            f"hpc=0x{rob_resp.rob_head_inst.robhi_pc:x} "
-                            f"hseq={rob_resp.rob_head_inst.robhi_seqnum} "
-                            f"hex={rob_resp.rob_head_inst.robhi_executed} "
-                            f"hst={rob_resp.rob_head_inst.robhi_status} "
-                            f"hfv={rob_resp.rob_head_inst.robhi_fault.fault_valid} "
-                            f"rob_free={rob_resp.rob_free_entries_per_thread[selected_tid]} "
-                            f"last_cmt={s._next_last_committed_seqnum[selected_tid]}",
-                            flush=True,
-                        )
 
                 if s._next_commit_status[selected_tid] == CommitStatus.Running:
                     # commitInsts loop (Spec Section 3.2)
@@ -2538,29 +2375,6 @@ class CommitCL(Component):
                     # instructions need to be released BEFORE they can execute.
                     if head_valid:
                         head = rob_resp.rob_head_inst
-                        if os.environ.get("PYO3_ILLEGAL_DBG"):
-                            _dl = _DIAG_STALL.setdefault("last_cmt", -1)
-                            if (
-                                s._next_last_committed_seqnum[selected_tid]
-                                == _dl
-                            ):
-                                _DIAG_STALL["cnt"] = (
-                                    _DIAG_STALL.get("cnt", 0) + 1
-                                )
-                            else:
-                                _DIAG_STALL["cnt"] = 0
-                            _DIAG_STALL["last_cmt"] = (
-                                s._next_last_committed_seqnum[selected_tid]
-                            )
-                            if _DIAG_STALL["cnt"] % 200 == 100:
-                                print(
-                                    f"[CMT-STALL] cyc={s._next_diag_cycle} "
-                                    f"head_pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
-                                    f"ex={head.robhi_executed} st={head.robhi_status} "
-                                    f"fv={head.robhi_fault.fault_valid} ready={head_ready} "
-                                    f"rob_free={rob_resp.rob_free_entries_per_thread[selected_tid]}",
-                                    flush=True,
-                                )
 
                         # Update PC to head instruction's PC
                         commit_new_pc[selected_tid] = head.robhi_pc
@@ -2809,13 +2623,6 @@ class CommitCL(Component):
                             and head.robhi_status == 0
                             and not head.robhi_fault.fault_valid
                         ):
-                            if os.environ.get("PYO3_ILLEGAL_DBG"):
-                                print(
-                                    f"[CMT-NSREL] cyc={s._next_diag_cycle} "
-                                    f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
-                                    f"ex={head.robhi_executed} st={head.robhi_status}",
-                                    flush=True,
-                                )
                             # Non-speculative handling (Spec Section 3.5)
                             # Fix 11: rob_clear_can_commit removed — it
                             # cleared can_commit for the head, which is
@@ -2823,16 +2630,6 @@ class CommitCL(Component):
                             # instruction is released and executes,
                             # WriteBack sets can_commit=True; clearing it
                             # would prevent normal commit, causing deadlock.
-                            if (
-                                os.environ.get("SB_DBG")
-                                and iew_has_stores[selected_tid]
-                            ):
-                                print(
-                                    f"[SB_DBG] head_seq={head.robhi_seqnum} "
-                                    f"head_pc=0x{head.robhi_pc:x} iew_has_stores=True "
-                                    f"robhi_executed={head.robhi_executed} robhi_status={head.robhi_status}",
-                                    flush=True,
-                                )
                             if (
                                 rob_req.rob_retire_count == 0
                                 # Revision 6 (2026-08-29, rv64ua lrsc):
@@ -2862,13 +2659,6 @@ class CommitCL(Component):
                                     s.nonSpecInstReady.rdy.method is not None
                                     and s.nonSpecInstReady.rdy()
                                 ):
-                                    if os.environ.get("LRSC_DEBUG"):
-                                        print(
-                                            f"[CMT_NSREL] cyc={s._next_diag_cycle} "
-                                            f"seq={head.robhi_seqnum} rob={head.robhi_rob_idx} pc=0x{head.robhi_pc:x} "
-                                            f"is_store={head.robhi_is_store}",
-                                            flush=True,
-                                        )
                                     s.nonSpecInstReady(head.robhi_rob_idx)
                                 # Strictly-ordered load handling (Spec 3.5)
                                 # COMMIT-S1: use dedicated robhi_strictly_ordered
@@ -2878,17 +2668,6 @@ class CommitCL(Component):
                                         selected_tid
                                     ] = True
                         elif head.robhi_fault.fault_valid:
-                            if os.environ.get("PYO3_ILLEGAL_DBG") and (
-                                0x800000E0 <= head.robhi_pc <= 0x80000100
-                            ):
-                                print(
-                                    f"[CMT-FAULT] cyc={s._next_diag_cycle} "
-                                    f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
-                                    f"ex={head.robhi_executed} st={head.robhi_status} "
-                                    f"rc={rob_req.rob_retire_count} "
-                                    f"code={head.robhi_fault.fault_code}",
-                                    flush=True,
-                                )
                             # Fault/trap handling (Spec Section 3.6)
                             # The iew_has_stores guard from the spec is
                             # relaxed here: for bare-metal testing, the SQ
@@ -3119,17 +2898,6 @@ class CommitCL(Component):
                             # candidate); not can_commit; fetch-BB
                             # boundary (HD-4).  SerializeAfter retires as
                             # the batch TAIL (§4).
-                            if os.environ.get("PYO3_ILLEGAL_DBG") and (
-                                0x800000E0 <= head.robhi_pc <= 0x80000100
-                            ):
-                                print(
-                                    f"[CMT-COMMIT] cyc={s._next_diag_cycle} "
-                                    f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
-                                    f"ex={head.robhi_executed} st={head.robhi_status} "
-                                    f"fv={head.robhi_fault.fault_valid} "
-                                    f"rc={rob_req.rob_retire_count}",
-                                    flush=True,
-                                )
                             _batch_bb = None
                             _batch_count = 0
                             # F3: any retiring entry with a REG_CLASS_FLOAT /
@@ -3217,13 +2985,6 @@ class CommitCL(Component):
                                 # rob_clear_can_commit from the non-spec
                                 # branch, can_commit is only set by
                                 # WriteBack (never cleared).
-                                if os.environ.get("BGE_DEBUG"):
-                                    print(
-                                        f"[CMT_COMMIT] seq={head.robhi_seqnum} "
-                                        f"pc=0x{head.robhi_pc:x} is_store={head.robhi_is_store} "
-                                        f"tid={selected_tid}",
-                                        flush=True,
-                                    )
                                 # Bulk one-call-per-cycle protocol (user
                                 # ruling 2026-09-28; supersedes the M6
                                 # Option B per-dest call pattern): the
@@ -3341,59 +3102,10 @@ class CommitCL(Component):
                                             old_phys.flat_index
                                             != new_reg.flat_index
                                         ):
-                                            if (
-                                                old_phys.flat_index == 180
-                                                and os.environ.get(
-                                                    "SB_TRACE_P180"
-                                                )
-                                            ):
-                                                print(
-                                                    f"[CMT_FREE] P180 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={_d_seq}",
-                                                    flush=True,
-                                                )
-                                            if (
-                                                old_phys.flat_index == 175
-                                                and os.environ.get(
-                                                    "DF_TRACE_P175"
-                                                )
-                                            ):
-                                                print(
-                                                    f"[CMT_FREE] P175 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={_d_seq}",
-                                                    flush=True,
-                                                )
-                                            if os.environ.get(
-                                                "BGE_DEBUG"
-                                            ) and old_phys.flat_index in (
-                                                208,
-                                                209,
-                                                206,
-                                                63,
-                                                80,
-                                            ):
-                                                _ar = (
-                                                    rmap_req.cmt_map_arch_reg[
-                                                        _i
-                                                    ]
-                                                )
-                                                print(
-                                                    f"[CMT_FREE] P{old_phys.flat_index} commit-freed new_reg=P{new_reg.flat_index} seqnum={_d_seq} arch_reg=rc{_ar.reg_class}i{_ar.index}",
-                                                    flush=True,
-                                                )
                                             commit_free_list[
                                                 commit_free_count
                                             ] = old_phys
                                             commit_free_count += 1
-                                            if (
-                                                os.environ.get("BGE_DEBUG")
-                                                and old_phys.reg_class == 7
-                                            ):
-                                                print(
-                                                    f"[CMT_FREE_FF] sn={_d_seq} "
-                                                    f"pc=0x{_d_pc:x} d={_i} "
-                                                    f"old=P{old_phys.flat_index} "
-                                                    f"new=P{new_reg.flat_index}",
-                                                    flush=True,
-                                                )
 
                                 # Aggregate per-thread per-cycle signals —
                                 # written ONCE, taking the LAST retired
@@ -3648,58 +3360,6 @@ class CommitCL(Component):
                         )
                     )
 
-            # ANALYZER-DIAG (env-gated, LRSC_DEBUG): commit-stall detector.
-            # Prints ROB head + non-spec release gate results once the
-            # committed seqnum stops advancing. Diagnostic only — no state.
-            if os.environ.get("LRSC_DEBUG"):
-                s._next_diag_cycle = s._next_diag_cycle + 1
-                _lcs = s._state_last_committed_seqnum[0]
-                if _lcs != s._next_diag_last_cmt:
-                    s._next_diag_last_cmt = _lcs
-                    s._next_diag_stall = 0
-                else:
-                    s._next_diag_stall = s._next_diag_stall + 1
-                if (
-                    s._next_diag_stall > 2000
-                    and (s._next_diag_cycle % 500) == 0
-                ):
-                    _tid = s._state_selected_thread
-                    _hv = (
-                        rob_resp is not None
-                        and rob_resp.rob_head_valid_per_thread[_tid]
-                    )
-                    _h = (
-                        rob_resp.rob_head_inst
-                        if rob_resp is not None
-                        else None
-                    )
-                    # Revision 6: the 08-29 barrier queries are deleted —
-                    # report the restored canonical gate instead.
-                    _gs = _gl = (
-                        rob_req.rob_retire_count == 0
-                        and not iew_has_stores[_tid]
-                    )
-                    print(
-                        f"[CMT_STALL] cyc={s._next_diag_cycle} last_cmt={_lcs} "
-                        f"sel={_tid} status="
-                        f"{s._next_commit_status[_tid]} "
-                        f"head_valid={_hv} iew_stores="
-                        f"{iew_has_stores[_tid]} "
-                        f"rob_free={rob_resp.rob_free_entries_per_thread[_tid] if rob_resp is not None else '?'} "
-                        f"retire_cnt={rob_req.rob_retire_count}",
-                        flush=True,
-                    )
-                    if _hv:
-                        print(
-                            f"[CMT_STALL] head seq={_h.robhi_seqnum} "
-                            f"pc=0x{_h.robhi_pc:x} exec={_h.robhi_executed} "
-                            f"st={_h.robhi_status} is_store={_h.robhi_is_store} "
-                            f"strict={_h.robhi_strictly_ordered} "
-                            f"fault={_h.robhi_fault.fault_valid} "
-                            f"gate_wbhead={_gs} gate_ldrained={_gl}",
-                            flush=True,
-                        )
-
             # --------------------------------------------------------------
             # 6. FIP drain to FreeList (Spec Section 3.10)
             # --------------------------------------------------------------
@@ -3786,24 +3446,6 @@ class CommitCL(Component):
                     break
             if fl_req_needed:
                 if s.cmt_fl_req.rdy.method is not None and s.cmt_fl_req.rdy():
-                    if os.environ.get("BGE_DEBUG"):
-                        # R_FV02: bound via s._cfg_n_free (cfg_ max); guard
-                        # against the runtime fl_free_idx count (which is
-                        # always <= s._cfg_n_free per the bounds checks above).
-                        for i in range(s._cfg_n_free):
-                            if i >= fl_free_idx:
-                                break
-                            _pf = fl_req.cmt_fl_free_phys_reg[i].flat_index
-                            if _pf in (63, 80, 206, 208, 240, 234, 236, 214):
-                                _src = (
-                                    "commit"
-                                    if i < commit_free_count
-                                    else "FIP"
-                                )
-                                print(
-                                    f"[FL_SEND] P{_pf} freed via {_src}",
-                                    flush=True,
-                                )
                     s.cmt_fl_req(fl_req)
 
             # Process FIP writes from Rename AFTER drain (Spec Section 1.5)

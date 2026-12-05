@@ -35,8 +35,6 @@ State Invariants:
 import os
 import sys
 
-if os.environ.get("SB_TRACE_P180"):
-    print(f"[FL_LOAD] free_list_cl.py loaded from {__file__}", flush=True)
 
 # ---------------------------------------------------------------------------
 # Path setup: pymtl3
@@ -58,7 +56,6 @@ from .interfaces.types import (
     RegId,
 )
 from .params import O3Params as P
-import traceback as _tb
 
 # ---------------------------------------------------------------------------
 # FreeListCL
@@ -109,6 +106,8 @@ class FreeListCL(Component):
         cfg_max_threads=P.MaxThreads,
         cfg_alloc_width=None,
         cfg_init_consumed_per_class=None,
+        cfg_trace_p180=False,
+        cfg_debug=False,
     ):
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
@@ -135,6 +134,12 @@ class FreeListCL(Component):
         if cfg_init_consumed_per_class is None:
             cfg_init_consumed_per_class = [0] * 8
         s._cfg_init_consumed_per_class = list(cfg_init_consumed_per_class)
+        # Debug trace gates (construct params, not environment variables):
+        # cfg_trace_p180 enables the P180 alloc/free trace prints;
+        # cfg_debug enables the watched-index alloc/free trace prints.
+        # Both default off, matching the historical env-unset behaviour.
+        s._cfg_trace_p180 = cfg_trace_p180
+        s._cfg_debug = cfg_debug
         s._cfg_max_phys_regs = max(s._cfg_num_phys_regs_per_class)
 
         N = s._cfg_alloc_width
@@ -307,7 +312,7 @@ class FreeListCL(Component):
 
             rdy(): always True (can always accept allocation requests).
             """
-            if os.environ.get("SB_TRACE_P180"):
+            if s._cfg_trace_p180:
                 print(f"[FL_ALLOC_ENTER] alloc_req called", flush=True)
             resp = s._pre_alloc_resp
 
@@ -336,7 +341,7 @@ class FreeListCL(Component):
                         _alloc_pidx = s._state_free_list[c][
                             virtual_head[c]
                         ].flat_index
-                        if os.environ.get("SB_TRACE_P180") and (
+                        if s._cfg_trace_p180 and (
                             _alloc_pidx == 180 or s._pending_fl_trace_cnt < 3
                         ):
                             s._pending_fl_trace_cnt += 1
@@ -344,27 +349,21 @@ class FreeListCL(Component):
                                 f"[FL_ALLOC] P{_alloc_pidx} allocated class={c} head={virtual_head[c]} count={available[c]}",
                                 flush=True,
                             )
-                        if _alloc_pidx == 180 and os.environ.get(
-                            "SB_TRACE_P180"
-                        ):
-
+                        if _alloc_pidx == 180 and s._cfg_trace_p180:
                             print(
                                 f"[FL_ALLOC] P180 allocated class={c} head={virtual_head[c]} count={available[c]}",
                                 flush=True,
                             )
-                            _tb.print_stack()
-                        if os.environ.get("BGE_DEBUG") and _alloc_pidx in (
+                        if s._cfg_debug and _alloc_pidx in (
                             208,
                             206,
                             63,
                             80,
                         ):
-
                             print(
                                 f"[FL_ALLOC] P{_alloc_pidx} allocated class={c} head={virtual_head[c]} count={available[c]}",
                                 flush=True,
                             )
-                            _tb.print_stack()
                         virtual_head[c] = (virtual_head[c] + 1) % depth
                         available[c] -= 1
                         # Buffer pending alloc for @update_ff to apply
@@ -415,16 +414,12 @@ class FreeListCL(Component):
             for i in range(s._cfg_alloc_width):
                 if req.cmt_fl_free_req_valid[i]:
                     phys_reg = req.cmt_fl_free_phys_reg[i]
-                    if phys_reg.flat_index == 180 and os.environ.get(
-                        "SB_TRACE_P180"
-                    ):
+                    if phys_reg.flat_index == 180 and s._cfg_trace_p180:
                         print(
                             f"[FL_FREE] P180 freed class={phys_reg.reg_class}",
                             flush=True,
                         )
-
-                        _tb.print_stack()
-                    if os.environ.get("BGE_DEBUG") and phys_reg.flat_index in (
+                    if s._cfg_debug and phys_reg.flat_index in (
                         208,
                         206,
                         63,
@@ -434,12 +429,10 @@ class FreeListCL(Component):
                         236,
                         214,
                     ):
-
                         print(
                             f"[FL_FREE] P{phys_reg.flat_index} freed class={phys_reg.reg_class}",
                             flush=True,
                         )
-                        _tb.print_stack()
                     s._pending_free_valid[i] = True
                     s._pending_free_reg[i] = phys_reg
 

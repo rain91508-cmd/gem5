@@ -491,11 +491,6 @@ class IQCL(Component):
         # split is purely a wiring convenience for the one-to-one //= limit.
         # -------------------------------------------------------------------
         def _fu_real_complete_method(cluster_id, iq_local_id):
-            if os.environ.get("BGE_DEBUG"):
-                print(
-                    f"[IQP_RTC] cluster={cluster_id} iq_local_id={iq_local_id}",
-                    flush=True,
-                )
             s.fu_real_complete_fanout[cluster_id](iq_local_id)
 
         def _fu_real_complete_rdy():
@@ -532,12 +527,6 @@ class IQCL(Component):
         def _fu_early_complete_method(
             cluster_id, iq_local_id, producer_seqnum=None
         ):
-            if os.environ.get("BGE_DEBUG"):
-                print(
-                    f"[IQP_EAC] cluster={cluster_id} iq_local_id={iq_local_id} "
-                    f"seq={producer_seqnum}",
-                    flush=True,
-                )
             s.fu_early_complete_fanout[cluster_id](
                 iq_local_id, producer_seqnum
             )
@@ -626,11 +615,6 @@ class IQCL(Component):
         s.pending_nack_broadcasts_count = 0
 
         def _wakeup_agg_method(producer_gid, producer_seqnum, mask):
-            if os.environ.get("BGE_DEBUG") and (mask & (1 << 37)):
-                print(
-                    f"[IQP_WAGG] pgid={producer_gid} pseq={producer_seqnum} mask=0x{mask:x} bit37(br gid=37) SET",
-                    flush=True,
-                )
             s.pending_broadcasts[s.pending_broadcasts_count] = (
                 producer_gid,
                 producer_seqnum,

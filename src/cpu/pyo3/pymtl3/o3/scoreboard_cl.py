@@ -332,7 +332,8 @@ class ScoreboardCL(Component):
         # -------------------------------------------------------------------
         s.pending_sb_reset = False  # Layer 1 pending buffer
 
-        # TEMP DEBUG: trace counter for SB_TRACE (increments each @update_ff)
+        # TEMP DEBUG: trace counter (increments each @update_ff; the SB_TRACE
+        # readers were removed with the env-gated debug, 2026-12-04).
         s._state_sb_trace_cyc = 0
 
         def _sb_reset_method():
@@ -566,7 +567,6 @@ class ScoreboardCL(Component):
         # Iterates sb_unset_valid[] + sb_unset_phys_reg[] and writes to
         # pending_unset[i * MaxDestRegs + d]. Short-circuits serializing regs.
         def _unset_req_method(req):
-            _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
             for i in range(cfg_max_rename_width):
                 for d in range(cfg_max_dest_regs):
                     slot = i * cfg_max_dest_regs + d
@@ -574,25 +574,11 @@ class ScoreboardCL(Component):
                         phys = req.sb_unset_phys_reg[slot]
                         idx = phys.flat_index
 
-                        if os.environ.get("BGE_DEBUG") and (
-                            idx >= 800 or idx >= s.cfg_num_phys_regs
-                        ):
-                            print(
-                                f"[SB_UNSET] idx={idx} num={s.cfg_num_phys_regs} "
-                                f"rc={phys.reg_class} i={phys.index}",
-                                flush=True,
-                            )
                         if s.cfg_is_always_ready[idx]:
                             continue  # short-circuit serializing register
                         buf = s.pending_unset[slot]
                         buf.valid = True
                         buf.phys_reg = phys
-                        if idx == _sb_trace_idx:
-
-                            print(
-                                f"[SB_TRACE cyc={s._state_sb_trace_cyc}] unsetReg(P{idx}) slot={slot} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}",
-                                file=sys.stderr,
-                            )
 
         def _unset_req_rdy():
             # R20: rdy references pending_unset (written by _unset_req_method).
@@ -614,7 +600,6 @@ class ScoreboardCL(Component):
         # Iterates sq_sb_set_valid[] + sq_sb_set_phys_reg[] and writes to
         # pending_sq_set[s * MaxDestRegs + d]. Short-circuits serializing regs.
         def _set_req_method(req):
-            _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
             for sq in range(cfg_squash_width):
                 for d in range(cfg_max_dest_regs):
                     slot = sq * cfg_max_dest_regs + d
@@ -626,12 +611,6 @@ class ScoreboardCL(Component):
                         buf = s.pending_sq_set[slot]
                         buf.valid = True
                         buf.phys_reg = phys
-                        if idx == _sb_trace_idx:
-
-                            print(
-                                f"[SB_TRACE cyc={s._state_sb_trace_cyc}] setRegSquash(P{idx}) slot={slot} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}",
-                                file=sys.stderr,
-                            )
 
         def _set_req_rdy():
             # R20: rdy references pending_sq_set (written by _set_req_method).
@@ -653,7 +632,6 @@ class ScoreboardCL(Component):
         # sb_query_phys_reg[] and computes per-slot readiness using the same
         # logic as getReg[i][s]: (state | sq_bypass) & ~unset_bypass.
         def _query_req_method(req):
-            _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
             # cl_check: allow=R32 -- message-dataclass constructor
             resp = RenameScoreboardQueryResp()
             for i in range(cfg_max_rename_width):
@@ -690,12 +668,6 @@ class ScoreboardCL(Component):
                         s.state_reg_scoreboard[idx] | sq_bypass
                     ) & ~unset_bypass
                     resp.sb_query_ready[slot] = bool(ready)
-                    if idx == _sb_trace_idx:
-
-                        print(
-                            f"[SB_TRACE cyc={s._state_sb_trace_cyc}] query(P{idx}) slot={slot} -> ready={bool(ready)} state={s.state_reg_scoreboard[idx]} sq_bp={sq_bypass} un_bp={unset_bypass} pid={s.state_producer_id[idx]}",
-                            file=sys.stderr,
-                        )
             return resp
 
         def _query_req_rdy():
@@ -721,18 +693,11 @@ class ScoreboardCL(Component):
         # Internally store a PhysRegId so downstream consumers (Tier 3
         # wb_hit check) can uniformly access .flat_index.
         def _wb_set_req_method(phys_reg):
-            _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
             flat = phys_reg
             # cl_check: allow=R32
             phys_reg = PhysRegId(flat_index=flat)
             idx = flat
             j = _wb_place(phys_reg, idx)
-            if j >= 0 and idx == _sb_trace_idx:
-
-                print(
-                    f"[SB_TRACE cyc={s._state_sb_trace_cyc}] setReg(wb)(P{idx}) slot={j} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}",
-                    file=sys.stderr,
-                )
 
         def _wb_set_req_rdy():
             # True when at least one pending_wb_set slot is free.

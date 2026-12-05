@@ -4302,3 +4302,2117 @@ Record: singles_record.md; pricing: singles_pricing.md.
   263 -> 256, instances 971 -> 954. Warnings 10 -> 10, clean
   roots 11 -> 11, MMU dc_leaves crash unchanged. All five remain
   report-level in-tree, as priced. Nothing committed.
+
+
+# BL-1 build-layer stage 1 (dc_leaves family + empty-body pass) — LANDED + VERIFIED 2026-12-03
+
+Translator only: gen_engine.py `8b88434c…` → `75a6f6a4…`
+(backup /tmp/gen_engine_pre_bl1.py), +69/−1 lines, inside the
+priced ~35–70. NO model files changed. UNCOMMITTED. Battery
+not run (translator-only bar). Full record:
+~/workspace/codon-demo/bl1_record.md.
+
+## Mechanism
+
+- annotation_type arms (after the c5 bare List/Dict arms):
+  bare `Tuple`/`tuple` → `("tuple", (UNKNOWN,))` (the c5
+  container precedent — kind preserved, UNKNOWN element
+  yields no field-table leaves); bare
+  `Set`/`set`/`FrozenSet`/`frozenset`/`Any`/`object` →
+  UNKNOWN (the dialect has no set kind at all — codon_type /
+  unify / emit_typed / _dc_deps have no set arm — and
+  Any/object name no shape; a `("set", …)` type would be an
+  invented kind every consumer silently defaults). Covers
+  MMU's 2 live crash fields (_WalkState.waiters/ad_targets:
+  tuple, mmu_cl.py:381/:418) and the 4 latent pyisa-seam
+  Any/object payload fields.
+- dc_leaves guard: the lookup is `.get()`; a miss raises the
+  new `UnresolvedDataclass` exception naming the class and
+  the field, caught in main around emit() and rendered as a
+  clean ERROR problem (context "field table"), generation
+  refused, no engine. An exception, not diags.add inside
+  the walk, because main renders the report and passes the
+  refusal gate BEFORE emit() — a problem recorded during
+  emission would be invisible. (The pricing sketched "skips
+  with a warning"; the landed form refuses rather than emit
+  an engine with a silently truncated field table.)
+- Empty-body pass: `eng_write_field` emits `pass` when the
+  field table is empty (ViolationSink's shape). Census of
+  the emitter's other def sites: all constant-bodied,
+  source-bodied behind an explicit empty guard, or
+  structurally non-empty — this was the only
+  data-dependent hole.
+
+## Outcomes and verification
+
+- MMUCL GENERATES: 1 ERROR (generator crash, KeyError
+  'tuple') → 0 problems, 19,009-line engine. Its BUILD was
+  attempted (first attempt, not promised): fails at
+  `name '_make_entry' is not defined` (engine:731) — the
+  helper IS emitted as `mh_mmu_cl__make_entry` (engine:456)
+  and body sites use the mh_ name, but the _init_state
+  lines call the bare name. Init-emission helper-name
+  resolution: NOT a BL-1 mechanism, named for a later
+  stage. Behind it, untested: `waiters: Tuple[int] = ()`.
+- ViolationSink: engine diff vs baseline is exactly the
+  `pass` line (fields.json identical). Its build does NOT
+  complete under BL-1 alone — correction to the landing
+  brief's premise: the census carried the latent M1 item
+  behind the indentation error and the pricing promised
+  the build under M1+M8 (BL-2 + BL-1); the build now fails
+  on BackwardCtrlBus's verbatim `(lambda: [CommitInfo()
+  for _ in range(P.MaxThreads)])()` mirror defaults
+  (M1, BL-2). The empty-body fix is proven in isolation
+  by the fixture's leaf-less arm.
+- Fixture (new /tmp/bl1fix): shapes arm — baseline
+  generation crashes (KeyError 'tuple'); post-BL-1 0
+  problems, engine builds, differential PASS (field table
+  holds exactly `count`, `rec.tag`; the bare tuple/list
+  and Any/object fields yield no leaves). Empty arm —
+  baseline build fails `unexpected indentation`; post-BL-1
+  builds + smoke PASS. Bad arm (field typed by a never-
+  registered plain class) — baseline KeyError with
+  traceback; post-BL-1 exactly 1 clean ERROR problem
+  naming 'PlainPayload' and field rec.payload, no
+  traceback, no engine: the guard is reachable and
+  exercised.
+- Clean-engine identity (11 roots): 8 byte-identical
+  (FTQCL, FreeListCL, ITLBCL, ScoreboardCL,
+  StorageManager, StorageManagerCL, StoreSetCL,
+  TlbiControllerCL); ViolationSink = the `pass` line only;
+  RASCL + CacheCtrlCL permutation-only (line multisets
+  identical; fields names/types/order identical;
+  fields.json differs only in block_ids — same key set and
+  id multiset, 2 swapped assignments each). Demo engine
+  byte-identical + differential PASS (79, 5); FTQ rebuilt,
+  differential PASS.
+- Regression fixtures c4–c7, m3, m4, ifa2, t1, ext3fix,
+  cfgfix, sibfix, t2afix, t2bfix, gfix, bl1fix: all PASS
+  incl. negatives, unmodified. pairfix: all four arms'
+  reports byte-identical to the G-era reports; pairtop
+  differential PASS.
+- Sweep (/tmp/cl_sweep_bl1 vs /tmp/cl_sweep_singles,
+  message text): exactly 2 reports change — MMUCL (crash
+  → 0 problems) and IQCL (one problem's detail lines
+  permuted; documented ordering noise). Generator-crash
+  models 1 → 0; unique problems 256 → 255 (ERROR 178 →
+  177); per-report instances 944 → 943 by identical
+  recount of both sweeps (the singles record's 945
+  differs by one from a recount of its own sweep — the
+  method-identical delta is exactly −1, all MMU);
+  warnings 10 → 10; clean roots 11 → 12 (MMUCL joins).
+  Nothing committed.
+
+
+# BL-2 build-layer stage 2 (mirror correctness: M1 + M2 + M6, + M1b found in stage) — LANDED + VERIFIED 2026-12-03
+
+Translator only: gen_engine.py `75a6f6a4…` → `c3c12683…`
+(backup /tmp/gen_engine_pre_bl2.py), +268/−17 lines against
+a priced ~110–220 — the overage is the M1 redesign and
+M1b, both forced by evidence in-stage. NO model files
+changed. UNCOMMITTED. Battery not run (translator-only
+bar). Full record: ~/workspace/codon-demo/bl2_record.md.
+
+## Mechanism
+
+- M1 mirror factory defaults: DataclassInfo evaluates the
+  default_factory in the home module's namespace and
+  literalizes the constructed value (scalars / None /
+  enums / containers / dataclass instances as kwargs
+  constructor calls); unliteralizable → None (the standing
+  zero_value fallback), never the verbatim source.
+  DESIGN CORRECTION: both signature forms the pricing
+  offered alias — Codon evaluates signature defaults once
+  (probed: literal default and factory-call default both
+  share the list and its elements across instances; the
+  fixture's shadow payload caught it). Landed form:
+  factory_fields are recorded; mutable-bearing kinds
+  (list/dict/dataclass/tuple/optional) get an Optional
+  sentinel parameter and the __init__ BODY constructs the
+  value per construction; scalar kinds keep the signature
+  default. Census (286 dataclasses, 266 factory fields):
+  245 factories evaluated, 16 literalization fallbacks —
+  all VecBits fields in pyisa vector-operand dataclasses
+  (refused roots), none in a clean root.
+- M1b cross-module dataclass registration (a fourth
+  mechanism, found in stage, named not absorbed
+  silently): _register_type_class resolved field-type
+  names only through component modules; a dataclass's
+  home module is never an info, so CommitInfo (defined
+  beside BackwardCtrlBus in backward_ctrl_ifc) stayed
+  unregistered while ViolationSink's mirror named it.
+  The referring dataclass's home module is now the
+  fallback resolution source (infos search first,
+  unchanged).
+- M2 promoted-field dedup by (name, type) identity, at
+  the two emission surfaces (emit_component's field
+  block, collect_leaves' walk) — plan.promoted itself is
+  the capture record the Rewriter/Inference consult and
+  stays intact. A promoted type that differs from the
+  declared field's raises PromotedFieldMismatch → clean
+  ERROR problem, generation refused (the
+  UnresolvedDataclass pattern).
+- M6 signature-default folding: Emitter._sig_default at
+  all four signature sites folds a home-module constant
+  name (defined OR imported — ITLB_FAULT_NONE → 0) to
+  its literal, the visit_Name body fold applied to the
+  position that bypasses the Rewriter. A name that is
+  neither foldable nor engine-defined raises
+  UnresolvableDefault → clean ERROR problem naming the
+  constant.
+
+## Outcomes and verification
+
+- ViolationSink BUILDS (M8 + M1 + M1b). The other three
+  promised builds are each blocked by a distinct defect
+  BEHIND the BL-2 one (the census priced from first
+  errors; Codon reports one at a time) — dispositioned,
+  none of them a BL-2 mechanism: FreeList — M1 fixed,
+  build stops at engine:119 `no module named 'os'` (the
+  model's SB_TRACE_P180 os.environ hooks in alloc_req,
+  free_list_cl.py:310/:339, emitted verbatim; a
+  body-emission family, unpriced). Scoreboard — M2
+  fixed, build stops at engine:193 on the M5 shape
+  (_make_pending_unset's None-seed-then-fill return vs
+  the List[SBUnsetReq] field) — BL-3's priced mechanism,
+  in Scoreboard as well as CacheCtrl; not absorbed.
+  ITLB — M6 fixed, build stops at engine:341 (tuple
+  unpack of an Optional[Tuple] field under an
+  is-not-None guard; the narrowing does not reach the
+  unpack; body-emission family, unpriced). RAS
+  attempted: M2 removes the duplicate; the build fails
+  in neither the SM child nor mirror/promotion code but
+  at engine:1172 `name 'tid' is not defined` — the
+  Type=None CalleeIfcCL lambda's parameter is dropped
+  from the emitted signature (ras_cl.py:471);
+  interface-signature family, unpriced. MMU build
+  re-attempted: disposition unchanged (engine:731
+  _make_entry, BL-1's init-emission residue; BL-2 does
+  not touch that path).
+- Fixture (new /tmp/bl2fix): baselines reproduce the
+  three in-tree errors exactly (no module named 'P'
+  under %_lambda realization; duplicate data attribute
+  'cfg_width'; IMP_FAULT_NONE not defined). Post-BL-2:
+  fac / prom / imp build + DIFFERENTIAL PASS (fac's
+  shadow payload is the aliasing probe that forced the
+  body-construction form; prom's fields.json carries
+  cfg_width once vs twice at baseline); promneg refuses
+  with exactly 1 clean ERROR naming cfg_x and both
+  types (int vs List[int]); impbad refuses with exactly
+  1 clean ERROR naming IMP_THING; no engines, no
+  tracebacks for the negative arms.
+- Clean-engine identity (12 roots): 4 byte-identical
+  (StorageManager, StorageManagerCL, StoreSetCL,
+  TlbiControllerCL); the rest itemized — FreeList (M1
+  sentinels), Scoreboard (M2 + M1 + fid cascade),
+  RAS (M2 + fid cascade + schedule permutation),
+  ViolationSink (M1b's three classes + M1 sentinels),
+  MMU (M1 sentinels on two dataclass-kind factory
+  fields), ITLB (M6 fold + block permutation),
+  CacheCtrl (pure block permutation), FTQ (one
+  SCHED_UPDATE permutation, same id multiset). Demo
+  byte-identical + differential PASS (79, 5); FTQ
+  builds + differential PASS. Verbatim census over the
+  12 engines: default_factory 0, P. refs 0, (lambda 0;
+  the only lambda text is SM's cfg_entry_factory
+  assignment — the census's named M3/G1-family item,
+  not a mirror default.
+- Regression fixtures c4–c7, m3, m4, ifa2, t1, ext3fix,
+  cfgfix, sibfix, t2afix, t2bfix, gfix, bl1fix, bl2fix:
+  all PASS incl. negatives, unmodified. pairfix: four
+  reports byte-identical to the BL-1-era reports;
+  pairtop differential PASS.
+- Sweep (/tmp/cl_sweep_bl2 vs /tmp/cl_sweep_bl1,
+  per-report message text): EMPTY diff. Headline 255,
+  problems 255 (177/69/9), warnings 10 → 10, clean
+  roots 12 → 12, crashes 0. Nothing committed.
+
+# BL-3 — build-layer stage 3 (typing: signature inference from elaborated values, M5 provable fill, BTB _pending_read model arm, M7 unwired-caller placeholder) — LANDED + VERIFIED 2026-12-04
+
+Translator: gen_engine.py `c3c12683…` → `53797c16…`
+(backup /tmp/gen_engine_pre_bl3.py), +739/−25 lines against
+a priced ~175–325 — the overage is three in-stage finds,
+each forced by evidence and named below (the placeholder's
+tree-wide census machinery, the structural pass's
+flow-sensitive alias rewrite, and the rebind-dead guards
+the RAS regression forced). PLUS the program's one model
+edit: btb_bank_v2_cl.py (the BTB _pending_read arm).
+UNCOMMITTED.
+
+## What landed
+
+1. **Item 1 — signature inference from elaborated values.**
+   - `Inference._process_init_stmts` (new): construct init
+     statements join the fixpoint. A helper called ONLY from
+     an init statement (the FUPool shape) previously
+     received no argument evidence and fell to default-int.
+     The walk is ordered, tracks plain-name locals seeded
+     from the parameters' types, and types every call
+     expression, recording arguments exactly as body call
+     sites do. Field typing is NOT redone (the elaborated
+     instance already typed the fields).
+   - `Translator._param_type` elaborated-value arms: a
+     callable binding types as a callable BY ITS PRODUCT
+     (the value is called; an unobtainable product leaves
+     the return UNKNOWN, never a guessed scalar); a None
+     binding defers to the construct's own None-guard
+     rebind (`_none_guard_rebind_type`), whose right-hand
+     side is typed by `_construct_rhs_type`. The arms apply
+     only when the value IS what the construct receives —
+     a literal/runtime binding, or the default of an
+     unbound parameter. An `("expr", …)` binding (a parent
+     supplied the value by expression) keeps the plain
+     value_type-of-default behaviour: the child's default
+     is not evidence for the parent's value.
+   - `_construct_rhs_type` new arms: Lambda (product typed
+     from the body expression), a module-namespace dataclass
+     constructor call, and Tuple (elementwise; parts in the
+     canonical tuple form — a list-form parts tuple crashed
+     `unify` on its `{a, b} == {INT, BOOL}` arm, caught by
+     the sig fixture).
+   - `_call_type` new arms: `list(range(...))` →
+     List[int] and `list(x)` over a list keeps its type
+     (BTB's `_make_lru_row` now infers `-> List[int]`, the
+     census's `-> int` item); a bare-name call through a
+     callable-typed promoted capture or parameter returns
+     the callable's product (SM's `cfg_entry_factory()`);
+     an s-attr call through a callable-typed field likewise;
+     an s-attr call on an own caller port harvests argument
+     types into `plan.caller_sigs`.
+   - `_check_callable_params` refinement: the standing E′
+     warning for a called construct parameter is skipped
+     when `_param_type` resolves the parameter to a
+     callable type — its premise (the parameter arrives as
+     an int) no longer holds. This retired the two SM
+     warnings.
+   - **Rebind-dead guards (in-stage find, forced by a RAS
+     regression):** the first cut typed RAS's SM child's
+     `cfg_entry_factory` capture as `Callable[[], int]` —
+     SM's own `lambda: 0` fallback — because
+     `_find_promoted` unified the parameter's None-guard
+     rebind assignment like any other local assignment, and
+     the child's pending/update field circle then typed
+     itself `List[Optional[int]]` instead of
+     `List[Optional[RASChkptEntry]]` (a 7,553-line engine
+     diff). The rebind's contribution now belongs to
+     `_param_type` alone (guard- and binding-aware):
+     `_find_promoted` skips a parameter's own None-guard
+     rebind assignments, and `_process_init_stmts` skips
+     them when the binding proves the value is not None
+     (an expr binding naming a real value, or a non-None
+     literal/runtime binding). After the fix the RAS engine
+     differs from BL-2's by one SCHED_UPDATE permutation
+     line only.
+
+2. **Item 2 — M5 provable-fill reconciliation.**
+   `_provable_fill` is a pure predicate over a function
+   body. The proof rule, exactly: a top-level seed
+   `v = [None] * B` (either operand order); a LATER
+   top-level `for i in range(B)` (bound ast-identical, no
+   orelse) whose body is exactly `v[i] = <fill>`; the fill
+   contains no occurrence of `v`; `v` occurs NOWHERE else
+   in the body except the seed target, the loop's
+   subscript base, and return values (any other occurrence
+   — escape, read, second write, capture — rejects the
+   proof); every Return returns `v`, at top level, at or
+   after the loop; at least one return. Where the
+   predicate matches AND the fill expression types to
+   exactly the recorded element type X, `Inference`
+   reconciles the signature `List[Optional[X]]` →
+   List[X] and records the proof; the Emitter then
+   rewrites the emitted body (seed and loop replaced by
+   `v = [<fill> for i in range(B)]`), so the engine never
+   materializes the None seed. The reconciliation is
+   sticky in `process_body`, and the fill pass runs once
+   after the argument-use fixpoint and again after the
+   default-int fixpoint. Dataclass methods are excluded
+   (no in-tree case; the construct-helper idiom only).
+   In-tree shapes covered: CacheCtrl `_make_release_q`,
+   Scoreboard's four factories (`_make_pending_unset`,
+   `_make_wb_set`, `_make_sq_set`, `_make_set_producer`),
+   FreeList `_make_head`. Unprovable stays mismatched and
+   build-visible (fixture negative arm).
+
+3. **Item 3 — BTB _pending_read, model side**
+   (btb_bank_v2_cl.py, the program's only model edit):
+   the `_make_pending_resolve` idiom — a
+   `# cl_check: const_func` factory
+   `def _make_pending_read() -> Optional[BTBWindowReq]:
+   return None`, `s._pending_read = _make_pending_read()`
+   in construct, and the up_commit reset-arm site changed
+   to the factory as well (cl_checker R17: a field's
+   reset-arm value must match its construct value; the
+   two up_process clear sites keep `= None`, not reset
+   arms, not flagged). Facts on the record: the field is
+   only ever assigned None in the model and never read;
+   the pricing's "writes flow through _buffer_fill" was
+   loose — the bank's second scan problem is
+   `_buffer_fill`'s resp export-ABI problem, which appears
+   only in the standalone BTBBankV2CL root. BTBv2CL's only
+   problem was the field.
+
+4. **Item 4 — M7 unwired-caller placeholder.**
+   `Translator.resolve_unwired_callers` (after inference,
+   before the scan): a caller port of a plan is unwired in
+   this tree iff it is not connected, not aliased, is
+   actually USED in the plan's bodies, and the elaborated
+   instance evidence says unwired (the port's
+   `.method.method is None`; no instance → connection
+   evidence only). The return type is evidence-typed:
+   discarded at every call site → None; a site returned
+   from a body with a known complete signature, or
+   assigned into a typed field → that type; any other
+   value-consuming use → int. The Emitter emits, per
+   unwired used port, two classes before the component
+   class — `<Plan>_<port>_Unwired` (field
+   `method: Optional[Callable[…]]` = None, field `rdy`,
+   `__call__` raising RuntimeError naming the port) and
+   `<Plan>_<port>_UnwiredRdy` (`method:
+   Optional[Callable[[], bool]]` = None, `__call__ -> bool`
+   raising) — declares the port field on the component
+   class and assigns it in `__init__`. Call sites stay
+   verbatim: `s.port(...)`, `s.port.rdy()`, and the
+   model's own wired-test `s.port.rdy.method is None` all
+   work, and read None exactly as PyMTL3's unconnected
+   port does. Placeholder fields are not in the field
+   table or reset coverage. ONE E′ warning per plan names
+   ALL its unwired used ports. `CallerIfcCL(Type=…)` is
+   not a reliable signature source (it is an argument type
+   for some ports, a return type for others), so
+   signatures come from call-site harvest only.
+   **Census / blast radius:** Tlbi is not alone. The same
+   silent drop affected used unwired callers in most
+   standalone trees — 69 new warnings tree-wide (one per
+   plan instance with used unwired callers), including
+   CacheCtrl (4 ports; its required build depends on the
+   placeholders), MMU (its own translate_result plus the
+   DTLBProbe child's ports), ITLB (mem_read, itlb_resp),
+   and most non-clean roots. FTQ is unaffected (its ports
+   are `//=`-connected).
+
+5. **In-stage find — the structural pass's alias
+   attribution was flow-insensitive** (CacheCtrl's build
+   depended on it): the field half built ONE alias map
+   per body (last writer wins, in walk order), so
+   CacheCtrl's reused local `a` (`a = s.pending_ack_l1d`
+   … `a = s.pending_ack_pl2`) attributed every `a.tag`
+   access to the second field; `pending_ack_l1d` fell to
+   default-int (`Optional[int]` while bodies read `.tag`)
+   — a defect present verbatim in the BL-2 engine, behind
+   its M5 error. The field half now walks each body in
+   source order, attributing each access to the binding
+   in force; any other binding of the name clears it.
+   Both ack fields now type `Optional[CacheCtrlAck]`, and
+   both interface methods take the dataclass argument.
+   (The method half's factory-alias collection has the
+   same latent shape; no in-tree failure names it —
+   dispositioned, not absorbed.)
+
+## Outcomes
+
+- **CacheCtrlCL engine BUILDS** (rc=0): M5 + placeholders
+  + the ack-field typing. **TlbiController engine
+  BUILDS** (rc=0): placeholders; its report is 0 problems
+  + exactly 1 warning naming both ports, as designed.
+  **ViolationSink still BUILDS** (its engine diff is a
+  pure class-emission reordering — identical line
+  multiset). **FTQ builds + differential PASS**;
+  **demo byte-identical + differential PASS (79, 5)**.
+- **ScoreboardCL**: M5 fixed (all four factories
+  reconciled); the build now stops at a DISTINCT
+  pre-existing defect behind it — `'ScoreboardCL' object
+  has no attribute 'getReg'` at engine:204, the
+  add_constraints replay in `_init_state` referencing the
+  callee ARRAY `self.getReg[gi][gs]` while the mirror
+  carries per-element methods (`getReg_0_0`, …). The text
+  is byte-identical in the BL-2 engine; it was masked by
+  the M5 error. Interface-array emission in construct
+  constraint statements — dispositioned, not absorbed,
+  per the brief.
+- **StorageManager roots**: the `cfg_entry_factory`
+  typing error is REMOVED in both (field and `_init_state`
+  now `Optional[Callable[[], int]]`, zero None seeds);
+  both builds stop at `name 'tid' is not defined` in
+  `is_reachable` — the Type=None CalleeIfcCL lambda whose
+  parameters the mirror drops (storage_manager_cl.py's
+  `method=lambda tid, idx: …`), which is exactly RAS's
+  named-residue family from BL-2, NOT the payload-
+  generics wall: the standalone payload is int-typed
+  throughout, and the G1-shaped instance (RAS's child,
+  dataclass payload) sits behind RAS's own earlier error
+  of the same family (ras_cl.py:471, engine:1172,
+  unchanged). BL-3 does not absorb either.
+- **BTBv2CL generation-clean** (1 → 0 problems; the key
+  cleared in all four trees carrying the bank). First
+  build attempt: stops at `_init_state`,
+  `List[List[int]]` vs the field's
+  `List[List[Optional[int]]]` — the `_next_lru` inner
+  element is Optional-tainted through a self-referential
+  inference cycle (field → `_choose_victim_next` return →
+  `_apply_fills`/`_apply_installs`' `way` →
+  `_mru_update_next`'s `way` parameter → its rebuilt
+  `row` → the field's element write), in which inference
+  widens one member to Optional[int] and the widening
+  propagates around the cycle; no None is ever assigned
+  to these values in the model, and the taint reproduces
+  identically under the pre-BL-3 engine (verified) — a
+  pre-existing defect, not a BL-3 regression. The
+  census's `_make_lru_row -> int` item itself IS fixed
+  (the factory infers `-> List[int]`; `_state_lru` is
+  correctly `List[List[int]]`). The standalone bank root
+  keeps its one priced export-ABI problem (`fill_req`
+  resp), line-shifted by the model edit only.
+- **FUPool**: report delta stated precisely — problem
+  count unchanged (38: the pyisa-seam getattr/hasattr
+  family, untouched), +1 warning (the placeholder
+  census: fu_complete, fu_complete_lsq_load,
+  fu_complete_lsq_store, fu_early_complete,
+  fu_real_complete, sb_setReg). Its fixture-level defect
+  is fixed (bl3fix sig arm).
+- Remaining clean-root build dispositions, all
+  pre-named and unchanged: FreeList — `no module named
+  'os'` (the SB_TRACE_P180 os.environ hooks; its engine
+  also gained the rebind-typed
+  `cfg_init_consumed_per_class: Optional[List[int]]` and
+  the `_make_head` fill reconciliation); ITLB — the
+  Optional[Tuple[int, _ITLBEntry]] unpack narrowing
+  (now behind its placeholders); MMU — `_make_entry`
+  init-name (BL-1 residue, now behind its placeholders);
+  StoreSet — Codon segfault rc=139 on a byte-identical
+  engine (BL-4's subject); RAS — the `tid` item above.
+
+## Verification
+
+- Fixture bl3fix (package bl3fx), baselines reproduced
+  exactly with the pre-BL-3 engine: sig — gen clean,
+  build fails `'int' object has no attribute '__iter__'`
+  (helper parameter `table: int`); fill — gen clean,
+  build fails the List[Optional[FillEntry]] mismatch;
+  call — gen clean and SILENT, build fails
+  `has no attribute 'out_msg'`, no placeholder, no
+  warning. Post-fix: sig BUILDS + DIFFERENTIAL PASS
+  (`_init_state` carries
+  `cfg_table: Optional[List[Tuple[int, int]]]`); fill
+  BUILDS + DIFFERENTIAL PASS (emitted body is the
+  comprehension, no None seed); fillneg (escaping seed)
+  NOT reconciled — return stays List[Optional[FillEntry]]
+  and the build keeps failing on the mismatch; call
+  BUILDS + DIFFERENTIAL PASS (per-tick increments; the
+  Python side leaves sim_reset one increment ahead —
+  PyMTL3 evaluates an @update_once block once more after
+  reset deasserts inside sim_reset — with exactly 1
+  warning naming both ports and both placeholder pairs
+  present).
+- Clean-engine identity (12 BL-2-clean roots): StoreSet
+  byte-identical; FTQ 2 lines and RAS 2 lines — one
+  SCHED_UPDATE permutation each (same multiset; the
+  ftq_diff-parameter FTQ engine was byte-identical this
+  run); SM ×2 8 lines (factory typing); Scoreboard 24
+  (M5 rewrites); Tlbi 36 (placeholders); ITLB 54,
+  MMU 100, CacheCtrl 112 (placeholders + their named
+  mechanisms); FreeList 22 (rebind typing + fill);
+  ViolationSink 36 (pure class-order permutation,
+  identical line multiset). BTBv2CL is the 13th clean
+  root — no BL-2 engine exists (it refused).
+- Model arm bar: cl_checker on btb_bank_v2_cl.py —
+  "No violations found. (1 waiver(s) applied)",
+  identical to its pre-edit baseline. BPredUnitV2
+  block-test dir, own invocation: 696 passed +
+  2 xfailed, exactly baseline. The edit touched only
+  btb_bank_v2_cl.py, so the full battery was not run
+  (the brief's BTB-dir bar).
+- Regression fixtures c4–c7, m3, m4, ifa2, t1, ext3fix,
+  cfgfix, sibfix, t2afix, t2bfix, gfix, bl1fix, bl2fix:
+  all PASS incl. negatives, unmodified. pairfix: four
+  reports identical to the BL-2-tagged ones (pairwide
+  still refuses with its 1 ERROR); pairtop builds +
+  differential PASS.
+- Sweep (/tmp/cl_sweep_bl3 vs /tmp/cl_sweep_bl2):
+  total problems 943 → 930; clean roots 12 → 13
+  (BTBv2CL joins); generator crashes 0. Message-text
+  key diff ((cat, file, construct, msg) keying): removed
+  — BTB `_pending_read` (×6 across trees), Decode
+  `dr_pop` unknown return, ICache `_next_mshr_fill`
+  tuple part, ROB `_pending_sre_updates` (×3), Tage
+  `_pending_finalize_keys` + `_pending_path_branch_keys`
+  (all item-1 evidence flow: init-statement and
+  call-argument typing now reach them); added — Tage
+  `_next_stage2_reads` + `_state_stage2_reads` in a
+  reshaped form only (fully undetermined → the partial
+  `Optional[List[unknown]]`: still problems, better
+  shaped, the TageTables mirror program's territory).
+  Per-root deltas: BACV2 3→2, BPredUnitV2CL 9→8,
+  BTBBankV2CL 2→1, BTBv2CL 1→0, DecodeCL 10→9,
+  FrontendV2 24→23, ICacheCL 3→2, O3ControlCL 15→14,
+  O3CoreCL 275→273, ROBCL 12→11, TageV2CL 12→10 (sum
+  −13 ✓). Warnings 10 → 77: +69 placeholder warnings
+  (the item-4 census, one per plan with used unwired
+  callers), −2 SM callable warnings (item 1), RAS's 4
+  standing warnings unchanged. NOTE on the categorize2
+  headline: it prints 255 → 268, which is a PARSER
+  ARTIFACT of the new warnings sections — categorize2
+  keeps its current-problem pointer open across a
+  report's warnings section, so the first warning's
+  message overwrites the last problem's message in its
+  key set (~35 keys flipped, net +13 after the genuine
+  −6). The counts above are by direct message-text
+  diffing, not the categorize headline.
+- Nothing committed. Remaining named residue carried
+  forward: Scoreboard's getReg constraint replay, BTB's
+  `_next_lru` widening cycle, the Type=None callee-lambda
+  parameter family (RAS + both SM roots), FreeList's
+  os.environ hooks, ITLB's Optional-tuple narrowing,
+  MMU's `_make_entry`, StoreSet's segfault (BL-4).
+
+# BL-4 — build-layer stage 4 (StoreSet minimization + standing build check + residue pricing) — DONE 2026-12-04
+
+Investigation + tooling + pricing only: NO gen_engine changes
+(md5 `53797c16…` throughout), no model changes. Full report:
+bl4_report.md. UNCOMMITTED.
+
+- **StoreSet segfault DIAGNOSED (part 1, priced not
+  landed).** The trigger is elif-chain depth alone in one
+  function: eng_read_field's 5,250-branch chain. Bisection:
+  write chain alone (5,250 branches) builds; read chain
+  builds truncated to 4,750, segfaults at 4,900. Synthetic
+  isolation (bl4fix, a diagnosis artifact in /tmp/bl4fix —
+  a 15-line generator, NOT a regression fixture): a single
+  function of `if/elif fid == k: return k` segfaults
+  Codon 0.20.8 at 5,250 branches in every body shape
+  (literal / list read / bool ternary / Optional ternary);
+  threshold at the default 8 MiB stack is 4,875 builds /
+  4,900 segfaults; the real engine BUILDS under
+  `ulimit -s unlimited`. Verdict: a genuine Codon compiler
+  bug (stack exhaustion recursing over nested elif) on
+  legal emitted code — the compiler fix is upstream's and
+  unpriceable by us. Priced avoidance (R-0 in the
+  addendum): balanced/range-split field-table dispatch,
+  ≤ ~1,000 branches per function, ~40–80 translator lines.
+- **run_builds.py LANDED as a tool (part 2).** Canonical
+  home `tools/codon_cl/run_builds.py` (the sweep drivers
+  are per-run /tmp templates; a standing gate needs a
+  durable home), mirrored to ~/workspace/codon-demo/,
+  run from /tmp like the sweep. It reuses the sweep's
+  class list, PARAMS and generation invocation; every
+  0-problem root gets a `codon build -release`; exit is
+  nonzero iff any clean root fails to build (gate
+  verified: a FreeList-only run exits 1). **End-state
+  census (full run, 301s): BUILD PASS = FTQCL,
+  CacheCtrlCL, TlbiControllerCL, ViolationSink (4 of 13
+  clean roots) + the PulseAccumCL demo; BUILD FAIL = the
+  9 residue roots, first errors exactly as recorded
+  across BL-1..BL-3** (BTB widening :236, FreeList os
+  :119, ITLB Optional unpack, MMU _make_entry :803 —
+  BL-1's :731 line moved with BL-3's placeholder engine
+  growth, same mechanism — RAS tid :1172, Scoreboard
+  getReg :204, SM ×2 tid :460, StoreSet SIGSEGV).
+- **Residue PRICED as one addendum, R-0 → R-5 (part 3;
+  diagnoses + fix shapes + sizes in bl4_report.md).**
+  Probe-built epistemics, the stage's new facts: (a) the
+  Type=None lambda-callee family (25 lambda-method sites
+  tree-wide, 22 Type=None) is **probe-PROVEN the last
+  blocker for both StorageManager roots** — with params +
+  return + eng_ wrapper patched textually, both SM
+  engines build in full; the G1 wall does not stand
+  behind it standalone. RAS's probe advances past (a) to
+  a new item (`RASOpType` enum members in body positions,
+  engine neither defines nor folds) with its SM child
+  still behind that. (b) FreeList's env family is wider
+  than os.environ — `_tb.print_stack()` (traceback) sits
+  inside the same blocks, and behind both sits an
+  (e)-family nested-Optional widening at _init_state;
+  the model arm (hooks → construct params, print_stack
+  deleted) is the recommended, ruling-conformant one.
+  (c) ITLB's narrowing: indexed extraction under the
+  guard is the proven Codon-legal shape (local binding
+  does not help; module-level and int-tuple probes
+  mislead — the failing shape needs a function + a
+  dataclass-carrying tuple). (d) Scoreboard: _StripElab
+  already strips add_constraints calls in bodies; the
+  init-replay path replays the loops that BUILD the
+  constraint list — the prune belongs there; (b)'s
+  Scoreboard slice sits behind it. (e) BTB: behind the
+  widening sits a second defect (`BTBInstallV2` vs
+  `BTBWindowRecord` in _cell_need). (f) MMU: the chain
+  is (f1) init-name → (f2) `Tuple[int] = ()` mirror
+  default (probe-reproduced at engine:828) → (b)'s MMU
+  os.environ site. Nothing in the addendum is landed;
+  it is posed for ruling as R-0 → R-5.
+
+# R-0 — build-layer addendum stage 0 (range-split field-table dispatch) — LANDED + VERIFIED 2026-12-04
+
+Translator only: gen_engine.py `53797c16…` → `fca12b53…`
+(backup /tmp/gen_engine_pre_r0.py), +83/−19 lines. NO
+model files changed, UNCOMMITTED. Full record:
+r0_record.md.
+
+## What landed
+
+BL-4 part 1's priced avoidance, threshold form. A named
+module constant `FIELD_CHAIN_MAX = 1000` carries a comment
+citing the measured Codon 0.20.8 threshold (4,875 branches
+build / 4,900 segfault at the default 8 MiB stack — a
+genuine upstream compiler bug, stack exhaustion recursing
+over nested elif, on legal emitted code). `emit_field_table`
+factors per-fid branch emission into read_chain/write_chain
+helpers over (fid, leaf) chunks: tables at or under the
+bound emit the flat chain byte-identically to before;
+above it, per-range part functions
+(`_eng_read_field_part<k>` / `_eng_write_field_part<k>`,
+each ≤ 1,000 branches) sit behind an outer range dispatch
+in `eng_read_field` / `eng_write_field` with the flat
+chain's exact fall-through semantics (read → `return 0`,
+write → no-op). Per-fid bodies, field-table contents and
+fields.json are unchanged; only dispatch topology differs.
+Threshold over uniform split, stated: 9 of 13 clean roots
+sit at or under the bound and keep byte-identical engines.
+
+## Outcomes and verification
+
+- **StoreSetCL BUILDS at the default 8 MiB stack** (was
+  Codon SIGSEGV rc 139): 22,457 → 22,511 engine lines,
+  6+6 parts, max chain 1,000, fields.json identical,
+  per-fid bodies identical for all 5,250 fids (extraction
+  check). The pre-R-0 engine re-verified rc 139 at the
+  default stack and rc 0 under `ulimit -s unlimited`; the
+  unlimited-stack build is the reference for a purpose-built
+  fid-sweep differential (/tmp/r0_fid_sweep.py): ALL 5,250
+  fids equal across fresh state, ticks over fresh state,
+  per-fid write+readback, post-write sweep, and
+  out-of-range probes. (No ticks over written state:
+  arbitrary values in index-typed leaves are not valid
+  model state — recorded in the harness.)
+- **run_builds.py: BUILD PASS 4 → 5 of 13** (StoreSet
+  joins FTQ/CacheCtrl/Tlbi/ViolationSink) + demo; every
+  other row identical to BL-4's table, first errors
+  included.
+- The split also reached MMUCL (3,638 leaves → 4 parts),
+  ScoreboardCL (3,116 → 4), RASCL (2,088 → 3): per-fid
+  bodies identical, fields.json identical, engine text
+  outside the field-table region byte-identical; build
+  outcomes unchanged (their standing first errors are
+  R-1/R-4/R-5 territory).
+- New regression fixture r0fix (WideTopCL, 1,202 leaves):
+  baseline flat 1,202-branch chains (builds — under
+  Codon's threshold; the segfault-scale case is StoreSet,
+  covered by run_builds); post-R-0 parts 1,000 + 202,
+  build PASS, fid-sweep differential PASS over all 1,202
+  leaves. bl4fix remains a diagnosis artifact, not promoted.
+- Clean-engine identity: 8 of 13 byte-identical; the four
+  split roots topology-only (proven); BTBv2CL differs by
+  one line — `SCHED_UPDATE [1, 2, 1]` → `[1, 1, 2]`, the
+  documented schedule-permutation noise (its fields.json
+  differs only in the same schedules entry). Demo engine
+  byte-identical + differential PASS (79, 5); FTQ engine
+  byte-identical, rebuilt, differential PASS.
+- Regression fixtures c4–c7, m3, m4, ifa2, t1, ext3fix,
+  cfgfix, sibfix, t2afix, t2bfix, pairfix (reports
+  identical to BL-3; pairtop differential PASS), gfix,
+  bl1fix, bl2fix, bl3fix, r0fix — all PASS incl.
+  negatives, unmodified.
+- Sweep (/tmp/cl_sweep_r0) vs BL-3 by direct report
+  comparison: ZERO differing reports; problems 930,
+  warnings 77, clean roots 13 — unchanged. Battery not
+  run (no model files).
+
+# R-1 — build-layer addendum stage 1 (the Type=None lambda-callee family) — LANDED + VERIFIED 2026-12-04
+
+Translator only: gen_engine.py `fca12b53…` → `7c2ad5c0…`
+(backup /tmp/gen_engine_pre_r1.py), +311/−46 lines. NO
+model files changed, UNCOMMITTED. Full record:
+r1_record.md.
+
+## What landed
+
+BL-4 part 3(a)'s family in general form — the probe's
+three textual patches (method parameters, return type,
+`eng_` wrapper) as one mechanism. (1) A `_ref_node`
+helper returns the AST node carrying a ref's signature
+(the def for `"fn"` refs, the lambda itself for
+`"lambda"` refs); all `_call_type` harvest sites and
+`_callee_array_call_type` gate on it, so caller argument
+types record onto lambda signatures through the standing
+`_record_args` path. (2) `_process_lambda` runs in the
+inference fixpoint for method/rdy lambda refs: parameters
+seed from the lambda's own annotations or literal
+defaults, the body is typed with the parameters bound,
+the body type becomes the return, and `_lambda_forward`
+types a parameter from the signature of the call it is
+forwarded into. Lambda callables join `_all_callables`;
+`_default_int_pass` and `_fill_pass` deliberately skip
+lambda nodes (no int guess). (3) `_check_lambda_sigs`:
+a lambda parameter or method return that no evidence
+determines is an ERROR naming the interface and the
+parameter — generation refuses, no engine. Emission
+takes parameter names/defaults from the lambda node and
+types from the harvested signature, in `emit_callable`,
+the four export sites, and the three dispatcher
+name-recovery sites. Mid-stage correction (recorded):
+`_promote_class_methods` now seeds its walk with lambda
+interface bodies — class methods referenced only from
+lambdas (Bimodal/Gshare's `_do_chkpt_*` helpers) were
+never promoted, so their signatures never existed.
+
+## Outcomes and verification
+
+- run_builds BUILD PASS 5 → 7 of 13 + demo: both SM
+  roots (StorageManagerCL and its alias StorageManager)
+  build, as probe-proven. RASCL's two lambda sites are
+  fixed; its build advances exactly to the RASOpType
+  item (engine:1279 `no module named 'RASOpType'`) —
+  dispositioned, not absorbed; priced with the
+  addendum's remainder.
+- New fixture r1fix (sm / ras / neg arms): baseline
+  reproduces `name 'tid' is not defined`; post-fix the
+  sm and ras arms build + differential PASS, the neg
+  arm (indeterminate parameter) yields exactly one
+  ERROR problem and no engine.
+- Clean-engine identity: 7 of 13 byte-identical
+  (StoreSet's R-0 topology untouched); BTBv2CL and
+  ViolationSink order-only (permutation / mirror
+  relocation, text identical); FTQ one line (the SM
+  child's `is_reachable` signature); SM ×2 and RAS
+  changed by the mechanism. Demo byte-identical +
+  differential PASS (79, 5); FTQ builds + differential
+  PASS.
+- Regression fixtures c4–c7, m3, m4, ifa2, t1, ext3fix,
+  cfgfix, sibfix, t2afix, t2bfix, pairfix, gfix, bl1fix,
+  bl2fix, bl3fix, r0fix, r1fix — all PASS incl.
+  negatives, unmodified.
+- Sweep (/tmp/cl_sweep_r1) vs R-0 by direct report
+  comparison: problems 930 → 984 (+61 −7), warnings
+  77 → 77, clean roots 13 → 13, NO root changed status.
+  The delta is itemized in r1_record.md in three
+  families: 31 designed lambda-indeterminate problems
+  (incl. the `checkpoint_empty_req` tid ×12 whose only
+  in-tree evidence is BAC's literal-None drain probe);
+  6 SM-payload field problems in Bimodal standalone
+  (the `(True, ghr)` pair evidence unmasks the baseline's
+  silent int payload — the G1-family hole); 24 Scanner
+  problems in newly promoted PerThreadFetch subtrees
+  (the pyisa-seam getattr/decode_* family). Removed:
+  BPU's 3 shared_* export-ABI return problems and the
+  Fetch family's 4 `_pending_resp` field problems, both
+  now determined. Battery not run (no model files).
+
+# R-2 — build-layer addendum stage 2 (FreeList's env-gated trace hooks, model arm) — LANDED + VERIFIED 2026-12-04
+
+Model side only: free_list_cl.py +14/−19. gen_engine.py
+UNTOUCHED (md5 `7c2ad5c0…` before and after). UNCOMMITTED.
+Full record: r2_record.md.
+
+## What landed
+
+BL-4 part 3(b)'s FreeList slice, the recommended model
+arm (the 2026-12-01 ruling: env vars must not gate model
+behavior — the gate belongs in a construct parameter).
+Two construct params in the model's idiom,
+`cfg_trace_p180=False` and `cfg_debug=False`, stored as
+`s._cfg_*`; all six `os.environ.get("SB_TRACE_P180")` /
+`("BGE_DEBUG")` guards in alloc_req/free_req rewritten
+to them (the gated prints untouched); the four
+`_tb.print_stack()` calls deleted (nothing consumes
+their output — verified) and the `import traceback as
+_tb` removed. Defaults reproduce today's behavior
+exactly: no in-tree instantiation passes either param
+(RenameMapCL :494 and the Rename conftest are the only
+two sites) and no test sets either env var. Left alone
+by name: the module-level `[FL_LOAD]` print (:38) — not
+emitted, blocks nothing; `import os` stays for the path
+setup. Scoreboard's (b) slice stays with R-4, MMU's with
+R-5 — not pulled forward. BL-4's (c) ITLB narrowing,
+also labelled R-2 there, is a translator mechanism and
+was out of this landing's brief — NOT landed here.
+
+## Outcomes and verification
+
+- run_builds BUILD PASS unchanged at 7 of 13 + demo.
+  FreeList's `no module named 'os'` error is GONE; its
+  build now fails at engine:111 on the (e)-family
+  nested-Optional widening at `_init_state`
+  (`List[Optional[List[Optional[PhysRegId]]]]` vs
+  `List[List[Optional[PhysRegId]]]`, through the
+  rebind-typed `cfg_init_consumed_per_class`) — BL-4's
+  probed next layer, R-3's mechanism, dispositioned not
+  absorbed. The new FreeList engine carries zero
+  `os.environ`/`_tb`/`print_stack` text.
+- FreeList's engine diff vs R-1 is exactly the
+  mechanism (two bool fields, `_init_state` signature,
+  six guards, four deleted lines) plus the fid cascade
+  the inserted fields cause.
+- cl_checker on free_list_cl.py: "No violations found.
+  (3 waiver(s) applied)" — identical to baseline.
+- Rename block-test dir (holds FreeList's tests and
+  parent RenameMapCL's): 96 passed, baseline-exact.
+- FULL BATTERY: 3,510 passed / 0 failed / 3 xfailed —
+  the standing baseline exactly (required: a construct
+  param changes the public construction surface).
+- Sweep (/tmp/cl_sweep_r2) vs R-1 by direct report
+  comparison: problems 984 → 984, warnings 77 → 77,
+  clean roots 13 → 13; all reports byte-identical
+  except IQCL's two swapped schedule lines (documented
+  ordering noise). Engine deltas beyond FreeList are
+  permutation-class only (ViolationSink/ITLB line-
+  multiset identical; FTQ/BTBv2CL/RAS one permuted
+  SCHED_UPDATE line each).
+- Demo differential PASS (79, 5); FTQ builds +
+  differential PASS (engines byte-identical — the
+  translator is untouched).
+
+# R-3 — build-layer addendum stage 3 (the (e) family: nested-Optional widening + the _cell_need mix-up) — LANDED + VERIFIED 2026-12-04
+
+Translator: gen_engine.py +599/−49 (md5 `7c2ad5c0…` →
+`3fa7ec30…`), plus one model file (btb_bank_v2_cl.py,
+four edits). UNCOMMITTED. Full record: r3_record.md.
+
+## What landed
+
+The priced pair split into THREE mechanisms on probe
+evidence. (1a) BTB's widening is the NONE_T seed
+poison: a signature's return is seeded NONE_T, and
+read as call evidence it unifies into Optional and
+sticks — a local bound from a not-yet-processed
+helper's call, rebound from a typed call, carried
+Optional[int] through the bank into `_next_lru`
+(its twin `_state_lru` stayed clean — the fingerprint).
+Fix A: `Inference._sig_ret` reads NONE_T as UNKNOWN at
+all fourteen signature-return reads, with companion
+no-evidence guards in process_body/_process_lambda.
+(1b) FreeList's instance is a different mechanism:
+BL-3's provable-fill proof required a one-statement
+fill loop; `_make_free_list`'s has five. Fix B: a
+general shape (one top-level store, loop var never
+rebound, no break/continue/return) reconciles the
+return; the Emitter rewrites seed→`[]`, store→append;
+the strict shape's emission is byte-identical.
+(2) _cell_need is not a mix-up at a registration
+point: `_wants_slot`/`_slot_type` are deliberately
+duck-typed over two record shapes and first-wins
+conflict resolution claimed the parameter for one.
+Fix C: a duck type — conflicting dataclass evidence
+merges (`_merge_arg`), the parameter is emitted
+unannotated (Codon instantiates a generic parameter
+per call-site type, probe-verified), and
+`_check_duck_sigs` validates the body's accesses
+against every member. Calibration (named, evidence-
+forced): coverage failures are E′-class WARNINGS,
+not errors — MMU's `_regime` is a discriminated duck
+(each shape's fields read only under its selecting
+branch) and members can be structural-pass fictions
+(CPredFillReqV2 via `.key`, SBSetProducerReq via
+`.flat_index`); ERROR is kept for ducks in interface
+signatures, containers, and stored fields, and
+stored shapes never absorb duck evidence
+(`_field_write`/`_refine_dc_field`/promoted arms
+skip duck values). Censuses: nested-Optional field
+declarations tree-wide = exactly 3 (BTB `_next_lru`
+poisoned, FreeList `_state_free_list` genuine, MMU
+`_next_walkers` Optional-of-list, R-5's chain);
+duck sites = 8 helper params, no interface methods.
+
+Three in-stage finds, all named in the record.
+Find 1: None-defaulted parameters annotated bare
+(`tgts_src: List[…] = None`) fail Codon realization
+— the parameter is emitted Optional[…] ONLY when
+its body branches on its None-ness (SM's reset tid,
+stored raw and never None-checked, is the counter-
+case that prices the condition; conditioned, SM's
+engines are byte-identical). Find 2:
+`_construct_rhs_type` gained module-constant
+Attribute and int-arithmetic arms — what honestly
+types FreeList's rebind-guarded cfg parameters
+(`Optional[List[int]]`, `Optional[int]`). Find 3
+(model arm, R-2's idiom, taken for BTB's build):
+the bank's `_os_pe.environ.get("BTB_POOL_EVICT_
+DEBUG")` hook became `cfg_pool_evict_debug=False`;
+the import is gone, defaults reproduce today's
+behavior, no instantiation passes it, no test sets
+the env var.
+
+## Outcomes and verification
+
+- run_builds BUILD PASS 7 → 9 of 13 + demo: BTBv2CL
+  and FreeListCL flip; the other rows reconcile
+  exactly (Scoreboard's `getReg` = R-4, MMU's
+  `_make_entry` = R-5, ITLB's (c) = the remainder,
+  RASOpType = the named exception — all with
+  unchanged first errors).
+- New fixture /tmp/r3fix, four arms: poison (the
+  seed-poison shape), fill (the general fill),
+  duck (the _cell_need shape) — baseline builds fail
+  on the verbatim errors, post-fix builds +
+  differentials PASS; neg (List[List[str]] into a
+  List[List[int]] field) refused at build before
+  and after.
+- Regression fixtures c4–c7, m3, m4, ifa2, t1,
+  ext3fix, cfgfix, sibfix, t2afix, t2bfix, pairfix
+  (all arms), gfix (all arms), bl1–bl3fix, r0fix,
+  r1fix: all PASS incl. negatives, unmodified.
+- Sweep (/tmp/cl_sweep_r3) vs R-2, direct report
+  comparison: problems 984 → 982 (two export-ABI
+  unknown-return problems GONE, in BPU and Tage —
+  returns the poisoned harvest left undetermined),
+  warnings 77 → 166 (+89, all duck access-coverage
+  warnings: BAC +10, BPU +10, Fetch +9, Frontend
+  +19, L1D +4, MMU +18, O3Core +19; BTB's own
+  helpers pass coverage and warn nowhere), clean
+  roots 13 → 13, no root changed status.
+- Clean-engine identity by mechanism: SM ×2
+  byte-identical; FTQ Fix A de-poisoning only (7
+  hunks); ViolationSink topology-only (multiset-
+  verified); ITLB/CacheCtrl one permuted schedule
+  block each; Scoreboard one line (`_wb_place`'s
+  duck parameter unannotated); MMU de-poisoned
+  dataclass fields; RAS extensive (named exception,
+  counts unchanged); BTB 255 lines and FreeList 5
+  hunks, each exactly its mechanisms.
+- Demo byte-identical + differential PASS (79, 5);
+  FTQ builds + differential PASS.
+- Model bar: cl_checker on btb_bank_v2_cl.py
+  identical to baseline ("No violations found.
+  (1 waiver(s) applied)"); BPredUnitV2 dir 696
+  passed + 2 xfailed = baseline; FULL BATTERY
+  3,510 passed / 0 failed / 3 xfailed — the
+  standing baseline exactly.
+
+# ENV-DEBUG REMOVAL — remove every os.environ-controlled debug gate — LANDED + VERIFIED 2026-12-04
+
+Model files only (20 files, −1,764/+52); gen_engine.py
+NOT touched (md5 `3fa7ec30…` throughout). UNCOMMITTED.
+Full record: envdbg_record.md.
+
+## What landed
+
+User ruling 2026-12-03 (premise verified first: no test,
+setter, script, or CI config sets SB_TRACE_P180 or
+BGE_DEBUG): every remaining os.environ-controlled debug
+gate in o3/*.py + the bare-metal testbench + pyisa fp.py
+is deleted — 154 deletion ranges over the BGE_DEBUG
+family and its siblings (BGE_DBG, BGE_EAC_DEBUG,
+LRSC_DEBUG, TRACE_D2R, DF_TRACE_P175, SEQNUM_SRE_PROBE,
+PYO3_SQUASHORIGIN, PYO3_ILLEGAL_DBG, SB_DBG,
+SB_TRACE_P180, BTB_SUBSET_DEBUG, LSQ_AGE_CHECK,
+PYO3_MMU_INVARIANT, PYO3_LSQ_SQCHK, SB_TRACE), all three
+gate shapes (if-guards, module-level, assign-then-test).
+Gated writers/readers of the dedicated diagnostic fields
+went with their blocks (access census: init/reset + gates
+only); the fields and four now-no-op diag method shells
+are retained — state surface unchanged. Orphaned imports
+removed (bpred/fetch/mmu `import os`); dead apparatus
+removed (commit `_DIAG_STALL`, sq `_DIAG_DUMP_PARTS`).
+Three verifications that lived only inside gates are
+removed AND NAMED: fu_pool's fsgnj spec-check
+(`_fsgnj_spec_check` + its gated caller), MMU's D15
+invariant (`_assert_single_hit` + PYO3_MMU_INVARIANT
+calls), sq_store's SQCHK assert (+ `_LSQ_SQ_CHK`); plus
+fp.py's `_fdiv_diag` and FreeList's `[FL_LOAD]` module
+gate (left by R-2's narrower brief). lq_core's Design B
+shadow checker is ungated at evaluation and untouched —
+only its gated prints went. ONE class-(v) EXCEPTION left
+for the user's ruling: write_back's PYO3_LSQ_WBCHK block
+— a mode-valued read ("strict" raises) fused with the
+`_next_fu_fallback_hits` increment. Retained class (iv):
+the testbench's construct configuration reads
+(PYO3_ARCH_INT_REGS, PYO3_LRSC_RESERVATION_SET_SIZE_EXP,
+PYO3_IC_RAND/SEED/MAX_OUTSTANDING) and every `import os`
+serving os.path path setup.
+
+## Outcomes and verification
+
+- FULL BATTERY 3,510 passed / 0 failed / 3 xfailed —
+  baseline exactly.
+- cl_checker: 18 of 20 files identical to their own
+  baselines; mmu −4 / sq_store −1 violations, all
+  belonging to the removed verifications themselves.
+  No new violations.
+- Sweep: problems 982 → 974, warnings 166 → 166,
+  clean roots 13 → 13, no root status changed. Delta
+  fully reconciled: −4 × 3 roots (two `getattr` sites
+  inside removed fu_pool debug code) and +1 × 4 roots
+  (sq_store `_next_diag_wb_wait_seq` — its only typed
+  assignment was inside a removed gate, so the field is
+  now honestly reported untypable; the field pair is
+  retained dead diag state, its deletion a
+  state-surface decision for the user).
+- Engines: 9 of 13 byte-identical or permutation-only
+  (RAS/BTB differ by one SCHED_UPDATE permutation line
+  each); ScoreboardCL −17 / MMUCL −20 lines, every line
+  removed debug apparatus verbatim, 0 added.
+- run_builds.py BUILD PASS 9 of 13 + demo, all rows
+  unchanged (fails at baseline first errors: Scoreboard
+  → R-4, MMU → R-5, ITLB (c), RAS RASOpType).
+- Demo differential PASS (79, 5); FTQ differential
+  PASS. Post-removal census: os.environ reads in scope
+  are exactly the WBCHK exception + the retained
+  testbench configuration.
+
+# R-4 — build-layer addendum stage 4 (Scoreboard's _init_state constraint replay, item (d)) — LANDED + VERIFIED 2026-12-04
+
+Translator only: gen_engine.py `3fa7ec30…` → `695d0b84…`
+(backup /tmp/gen_engine_pre_r4.py), **+194/−0 lines** vs
+the priced ~40–70 — the overage is named below, not
+hidden. NO model files changed; UNCOMMITTED. (A previous
+R-4 attempt ended after its census step without landing
+anything; this stage started fresh from its census script
+after re-verifying it, gen_engine still at baseline.)
+
+## Item 2 first: Scoreboard's (b) slice is MOOT
+
+BL-4 staged Scoreboard's env-hook slice ((b), 5 sites)
+behind (d) because it sat behind (d)'s error. The
+env-debug removal has since deleted Scoreboard's
+env-gated debug wholesale: scoreboard_cl.py today has
+**zero os.environ reads** (grep, exit 1). Nothing of the
+(b) slice remains to land. R-4 is item 1 alone.
+
+## Census (the shape, tree-wide)
+
+AST census over the whole pymtl3 tree (the previous
+attempt's /tmp/census_r4.py, re-run and verified, plus a
+supplement over `src/cpu/pyo3/pymtl3/**/*.py`): **52
+construct-level `s.add_constraints` users; exactly ONE
+feeds it a list built in construct — ScoreboardCL** (5
+sinks; the three built lists `bundle_constraints`,
+`constraints_list`, `producer_constraints`). The other 51
+pass direct arguments; their sinks were already stripped
+and the prune's dead set for them is the sinks alone (one
+guarded-sink consequence below). The fix therefore had to
+cover the shape at the mechanism, and its only in-tree
+engine-text effect beyond Scoreboard is the removal of
+no-op shells the same mechanism legitimately reaches.
+
+## What landed — the init-replay dead-flow prune
+
+`_StripElab` strips the `add_constraints(...)` call from
+bodies, but the _init_state replay is a different path:
+the loops that BUILD the list are ordinary init statements
+and replayed verbatim — carrying `self.getReg[gi][gs]`
+(the callee array, whose mirror is per-element methods),
+`M(...)` (undefined in the engine), and `.rdy` on array
+elements. Baseline re-derived post-removal: ScoreboardCL
+generates clean (0 problems, 15,543-line engine) and its
+build fails at engine:204, `'ScoreboardCL' object has no
+attribute 'getReg'`, during _init_state realization.
+
+The prune, all in gen_engine.py:
+
+- **`_elab_dead_stmts(stmts)`** — a greatest-fixpoint
+  dead-flow slice over a plan's construct statements.
+  Candidates: sinks (`_is_elab_expr`); append/extend Exprs
+  on a plain name; Assign/AnnAssign/AugAssign to plain
+  names with an `_elab_pure` RHS; If/For/While whose body
+  and orelse are all dead and whose header is
+  `_elab_pure` (a For's target names dead-valued too).
+  A name is dead-valued when every load of it sits in a
+  dead statement; a name loaded under a nested
+  function/lambda is never dead-valued (a live closure
+  could read the local). An append's argument is not
+  purity-checked: it is a constraint expression by the
+  same token that makes the sink itself strippable.
+  Anything unclassified is live, and a name loaded by any
+  live statement keeps its whole producer chain live, so
+  removing the dead set simultaneously cannot change
+  what live statements observe.
+- **`_elab_pure(expr)`** — no effect beyond building an
+  elaboration value: reads, arithmetic, and calls only to
+  `M` (the dialect's constraint constructor — the name
+  the stripped sink's own arguments are built from) or
+  the pure loop builtins (range/len/enumerate/zip); no
+  method calls, walrus, yield, or lambda.
+- **Integration** — `emit_init_stmts` computes the dead
+  set once per plan and skips dead top-level statements
+  (after the component-list loop check, so T2-b's
+  identity check keeps precedence); `_emit_init_stmt`
+  returns early for a dead statement and, after the
+  `_StripElab` deepcopy, **`_strip_dead_subs`** removes
+  dead sub-statements inside a kept statement (a
+  constraint append inside an otherwise live loop) by
+  parallel-walk pairing — the `_g_surgeried` pattern —
+  leaving a Pass in an emptied list, as `_StripElab`
+  leaves them.
+
+Size, honestly: +194/−0 vs BL-4's ~40–70 for "a single
+backward slice". The landed mechanism is a full fixpoint
+with the poison and purity discipline above plus the
+copy-side stripper; the slice sketch would have needed
+the same soundness rules the moment it met a name a live
+closure or a live statement also loads. No extra scope
+was taken: the analysis fires only where a stripped sink
+consumes the value.
+
+## Scoreboard outcome — the replay defect is gone; the build is NOT green, and why
+
+Post-R-4 engine: 15,484 lines; **zero constraint
+residue** (no `bundle_constraints` / `constraints_list` /
+`producer_constraints` / `M(` text); **fields.json
+byte-identical** to baseline; the whole engine diff vs
+baseline is 67 lines inside `_init_state` — the
+`bundle_constraints` chain (init + both loops + guard
+If) pruned whole; for `constraints_list` /
+`producer_constraints` the outer `for i / for d` loops
+remain as `pass` shells with their dead interiors
+sub-stripped: `i`/`d` (and the inner `gi`/`gs` where
+reused) are also loaded by live construct statements
+elsewhere, so under the flow-insensitive name analysis
+those names are not dead-valued and the shells stay.
+The shells are pure no-ops (range over a cfg parameter,
+Pass bodies); the field table and per-fid bodies are
+untouched (the R-0 split topology is exactly as it was).
+
+The build now advances past `_init_state` and stops at
+a **successor defect, dispositioned here, NOT absorbed**:
+
+> engine:1301 — `'SBSetProducerReq' does not match
+> expected type 'PhysRegId'`, at `buf.phys_reg = phys_reg`
+> in the realization of `setRegSquash_0_0`.
+
+Named precisely: the model's `SBSetSquashReq.phys_reg`
+is a `PhysRegId` (o3/interfaces/rename_scoreboard_ifc.py:
+122), and `_make_setRegSquash_method`'s closure assigns
+its `phys_reg` argument to that field; the translator
+typed setRegSquash's payload **SBSetProducerReq** — the
+set_producer payload, a same-shaped neighbour closure
+family (the eng_ wrapper for every setRegSquash element
+constructs an SBSetProducerReq). The method text is
+byte-identical in the baseline engine (there at :1354) —
+the defect is pre-existing, hidden behind the getReg
+error, and belongs to the signature/payload-harvest
+family (kin to R-1's lambda signatures and R-3's duck
+typing), not to init replay. It is unpriced and unlanded
+here; it wants its own pricing (the harvest evidence for
+per-element callee-array closures whose factory is shared
+in shape with a scalar-payload neighbour).
+
+Consequence, stated plainly: **run_builds stays at
+BUILD PASS 9 of 13 in-tree roots + demo.** The brief's
+expected 9 → 10 assumed (d) was Scoreboard's last
+blocker (BL-4's own epistemic note already doubted it);
+(d) is landed and proven, and Scoreboard's row changes
+its first error to the successor above — reconciled by
+re-attempt, per the standing rule.
+
+## Second successor, fixture-exposed (also dispositioned)
+
+The fixture's first mixed arm (a local accumulated in a
+loop, stored to a field after the loop) failed its
+differential: engine 0 vs Python 6. Cause, proven
+pre-existing: `_emit_init_stmt`'s `_init_env` constant
+fold substitutes the local's PRE-loop value into the
+post-loop store — the probe model (kept in r4fix as
+`r4fx/mixedold_cl.py`, a labelled non-arm artifact)
+generated with the PRE-R-4 engine emits `self._total =
+0` at _init_state line 28 while emitting the loop
+verbatim at line 20. The fold never invalidates a name
+a replayed loop or AugAssign mutates. A different
+mechanism (init constant folding), not the prune: the
+emitted loop and the stripped append were both correct.
+The mixed arm was reshaped to accumulate into the field
+directly so the arm isolates the prune; the fold defect
+is named here for the addendum's remainder.
+
+## Fixture (new, /tmp/r4fix)
+
+- **constr** (Scoreboard's shape, minimal): a callee
+  array built by nested comprehension, a constraint list
+  built in nested loops over `s.getReg[gi][gs]`, a guard
+  If, and a live store after the chain. Baseline: clean
+  generation, residue present, build fails `has no
+  attribute 'getReg'`. Post-R-4: no residue, the live
+  store survives, build PASS, differential PASS.
+- **mixed** (the sub-statement case): a live loop that
+  accumulates into a field and appends to a constraint
+  list. Baseline: build fails `name 'M' is not defined`.
+  Post-R-4: the loop and the accumulation are kept, the
+  append is stripped from the emitted copy, build PASS,
+  differential PASS.
+
+## Outcomes and verification
+
+- **run_builds.py (full run)**: BUILD PASS set identical
+  to envdbg — 9 of 13 in-tree roots + demo. Fails:
+  Scoreboard (first error changed to the successor
+  above), RAS (`no module named 'RASOpType'`, engine
+  :1279 → :1275 — the same error, shifted by the shell
+  removal below), ITLB ((c) `expected iterable
+  expression`, unchanged), MMU (`_make_entry` at
+  engine:803, unchanged). Every row reconciled by
+  re-attempt (ITLB/MMU re-run individually after the
+  main run's tail cut their rows off).
+- **Sweep** (/tmp/cl_sweep_r4 vs /tmp/cl_sweep_envdbg,
+  direct report comparison): problems **974 → 974**,
+  warnings **166 → 166**, clean roots **13 → 13**,
+  clean set identical. Exactly one report differs:
+  IQCL, where two `up_process` listing lines swap order
+  (branch_iq / float_iq) with identical counts — the
+  documented listing-permutation class.
+- **Clean-engine identity**, itemized: BYTE-IDENTICAL —
+  FreeList, ITLB, MMU, StoreSet, Tlbi (5).
+  PERMUTATION-ONLY — CacheCtrl, ViolationSink (2;
+  CacheCtrl's fields.json differs only in block_ids,
+  up_once_drain/up_once_cmd swapped). Scoreboard —
+  the prune only, fields.json identical. FTQ, RAS,
+  StorageManager, StorageManagerCL, BTB — each −4
+  lines: a no-op guarded-sink shell pruned whole (the
+  embedded SM plan's `if self._cfg_enable_peek_port:
+  pass / else: pass` in FTQ/RAS/SM/SMCL; BTB's own
+  `for _b in range(self._cfg_num_banks): pass / else:
+  pass` bank loop) plus the proven permutation class
+  (block emission order, block_ids, SCHED_UPDATE order;
+  SMCL's fields.json content-identical, the alias's
+  differing only in block_ids).
+- **Regression fixtures**: c4–c7, m3, m4, ifa2, t1,
+  ext3, cfg, sib, t2a, t2b, g, bl1, bl2, bl3, r0, r1,
+  r3 — all PASS incl. negatives, unmodified (the few
+  "fail" greps are the negative arms' own self-check
+  texts: "traceback: absent", "failure expected").
+  pairfix via its per-stage runner: all four arm
+  reports identical to the r0-tagged reports, pairtop
+  build + differential PASS. r4fix as above.
+- **Demo**: engine byte-identical to the envdbg-era
+  copy, build PASS, differential PASS (79, 5) via the
+  current-ABI harness (/tmp/demo_diff_r0.py pattern;
+  the repo's accum_tb_engine.py predates the ABI).
+- **FTQ**: builds, differential PASS.
+- **Battery NOT run** — translator-only, no model
+  files touched (stated per the brief's bar). Working
+  tree: the only repo file this stage wrote is
+  gen_engine.py (the pymtl3 submodule's EQUIV_PLAN.md /
+  equiv/ dirt predates the stage and is the equivalence
+  program's).
+
+## WBCHK addendum (2026-12-04)
+
+The env-debug removal's one class-(v) exception is removed at
+the user's ruling ("Remove the WBCHK block too — it's never
+set in tests either"): write_back_cl.py's PYO3_LSQ_WBCHK gated
+block — the guard, the fused `_next_fu_fallback_hits`
+increment, the "strict" mode's AssertionError, and the print —
+plus the counter field and its reset line (3 sites; census
+zero tree-wide afterward). Model file only; gen_engine
+untouched (695d0b84…). Verified: checker multiset identical
+(line-normalized), WriteBack 101 passed, full battery
+3,510 / 0 / 3, sweep 974 / 166 / 13 clean unchanged vs R-4
+(WriteBackCL's report differs only by line shifts; all 13
+clean engines byte-identical), run_builds 9 of 13 + demo
+unchanged, demo + FTQ differentials PASS. Detail:
+envdbg_record.md addendum.
+
+## R-5 (2026-12-04) — the MMU chain; the addendum is COMPLETE
+
+The sixth and final addendum stage. gen_engine 695d0b84… →
+2324e976…. All three links of BL-4's MMU chain dispositioned;
+NO model file changed (the priced model arm was not taken —
+see (f2)); the battery and cl_checker were therefore not
+run, per the translator-only bar.
+
+- **(f1) Init-emission helper name — LANDED, translator.**
+  `_emit_init_stmt` built its Rewriter without inf/home, so
+  the mh_ module-helper arm (which body emission uses) could
+  never fire in init replay; the two sub-construction
+  binding-expression sites had the same gap. All three now
+  pass `inf`/`home`. Tree-wide census (AST scan of all 13
+  clean engines' `_init_state` for bare helper calls): MMUCL
+  was the ONLY root with the shape — `_make_entry` ×2, now
+  `mh_mmu_cl__make_entry()`. Safety: every env-gated Rewriter
+  arm still checks `env is None`; init mode never seeds env.
+- **(f2) The tuple mirror default — LANDED, translator;
+  the model arm was NOT taken, two probe-proven reasons.**
+  (1) As sketched it is illegal Python at the site: mmu_cl.py
+  has no deferred annotations, the venv evaluates annotations
+  eagerly (3.12.3), and `_QueuedMiss` is defined AFTER
+  `_WalkState` — a bare `Tuple[_QueuedMiss]` raises NameError
+  at import (micro-probe verified); a quoted annotation
+  classifies UNKNOWN and would drop the field. (2) Codon has
+  NO variable-length tuple type at all (probes p1–p6:
+  `Tuple[Q] = ()`, `Tuple[str] = ()` fail exactly as
+  `Tuple[int]` did; `Tuple[Q]()` is a fixed 1-tuple
+  constructor; `Tuple[T,...]` is rejected) — the defect is
+  the REPRESENTATION, not the element type or default text.
+  The translator half: bare-tuple dataclass fields (declared
+  type exactly `("tuple",(UNKNOWN,))`) harvest an element
+  type from the model's own writes (tuple literals, `+`
+  tuple-literal operands, `tuple(<list>)`; literal elements
+  unwrap one Optional layer — the coalescing shape; conflicts
+  poison the field). A field with complete evidence is
+  re-represented as `List[et]` (mirror sentinel parameter +
+  `[]` body default per BL-2 M1; fields.json unchanged —
+  verified byte-identical for MMU); stored values are
+  rewritten (tuple literal → list literal, `tuple(x)` → x),
+  and an Optional[et]-typed literal element is hoisted into
+  a typed temporary (`_r5uw<N>: <et> = <elt>`) ahead of the
+  assignment — Codon narrows at an annotated assignment but
+  never into a list literal or a conditional expression
+  (probes p8–p13, q1–q8). Element types verified against the
+  model's usage: waiters = _QueuedMiss, ad_targets = str —
+  BL-4's sketch was right. Zero in-place mutations of either
+  field exist, so the list representation is safe. Blast
+  radius: a tree-wide census finds EXACTLY two bare-tuple
+  dataclass fields in the tree — these two.
+- **(f3) MOOT, verified.** The env-debug removal deleted
+  MMU's os.environ sites wholesale (grep of current
+  mmu_cl.py: zero hits for os.environ / PYO3_MMU_INVARIANT /
+  _assert_single_hit). Nothing to land.
+- **Outcome for MMU's build**: (f1)+(f2) clear completely —
+  MMU's engine now builds down to a NAMED SUCCESSOR, not
+  absorbed: the export-ABI wrapper flattens MMUFence.form
+  (declared str, mmu_ifc.py) to an int parameter and passes
+  it positionally into the str-typed mirror constructor
+  (`no function 'MMUFence.__init__' with arguments
+  (MMUFence, int, MMUFenceScope)`, the ONLY error in MMU's
+  final build). A probe chain patching probe copies of the
+  engine textually walked FIVE further pre-existing latent
+  defects behind it, each byte-identical at baseline, none
+  in this stage's scope: (i) mmu_pl2_resp / mmu_pl2_ad_resp
+  parameter typing (Type-ful CalleeIfcCL def-methods whose
+  parameter is evidenced only by an append into a typed list
+  field keep the default int; exactly 2 instances); (ii)
+  `_plan_l1_fill`'s `combined: int` vs the bool field;
+  (iii) `_finish_walk_fault_into`'s swapped parameter types
+  (mem_fault: _WalkState for bool, addr2: bool for int);
+  (iv) the module dict constant `_SIZE_SHIFT` never
+  materialized in the engine (12 body sites); (v)
+  `_plan_l1_fill`'s OrderedDict/entry_proto construction
+  (dict-returning helper machinery). The probe chain stopped
+  at (v); the chain's full depth is unknown.
+- **Fixture** (whss5 /tmp/r5fix, local r5fix/): bag arm —
+  baseline reproduces both defects (bare helper in
+  _init_state, `Tuple[int] = ()` mirror, build fails on the
+  bare name); post-R-5: mh_ name, `List[Item]`/`List[str]`
+  mirror, hoisted unwrap at the concat, build rc=0,
+  differential PASS over the coalescing/tag/slice sequence.
+  Conflict arm (negative): conflicting element evidence
+  poisons — report and mirror byte-identical to baseline.
+- **Verification**: sweep /tmp/cl_sweep_r5 by DIRECT report
+  comparison vs /tmp/cl_sweep_wbchk — problems 974,
+  warnings 166, clean roots 13, per-root counts identical,
+  clean sets equal. Clean engines: 8 of 13 byte-identical;
+  BTB/RAS/FTQ/ViolationSink pure schedule permutation
+  (canonical multiset identical); MMU's diff itemized as
+  exactly the (f1)+(f2) mechanism + one schedule permutation.
+  run_builds: BUILD PASS 9 of 13 + demo, unchanged; the only
+  row delta is MMU's first error (_make_entry → the
+  MMUFence item); the other fails are the standing named
+  items (ITLB (c), RAS RASOpType, Scoreboard
+  SBSetProducerReq). Demo engine byte-identical, DEMO PASS
+  (79, 5). FTQ builds + FTQ DIFFERENTIAL PASS (engine
+  rebuilt from the r5 sweep output). Regression fixtures
+  c4–c7, m3, m4, ifa2, t1, ext3, cfg, sib, t2a, t2b,
+  pairfix (all four arm reports identical; pairtop engine
+  identical, build + differential PASS), g, bl1, bl2, bl3,
+  r0, r1, r3, r4 — all PASS incl. negatives, unmodified.
+  Detail: r5_record.md.
+
+**The build-layer addendum R-0 → R-5 is thereby COMPLETE.**
+Named residue for a future pose: RASOpType enum item (RAS);
+Scoreboard's SBSetProducerReq payload-harvest successor
+(R-4); R-4's init constant-fold defect; ITLB (c)
+indexed-extraction (priced in BL-4, never staged); and the
+MMU successor chain above, headed by the MMUFence export-ABI
+str-field flattening.
+
+## REM-1 (2026-12-04) — remainder stage 1: mechanism O, the `_init_env` constant fold
+
+First stage of the remainder program (13 mechanisms priced
+in remainder_pricing.md; user ruled the 7-stage program
+with H as the model-side split and L as the translator
+fold). Translator only: gen_engine.py `2324e976…` →
+`63e2aead…` (+112/−0; backup /tmp/gen_engine_pre_rem1.py).
+No model files changed, UNCOMMITTED. This closes the
+"R-4's init constant-fold defect" residue named above.
+
+- **Defect**: `_emit_init_stmt`'s constant fold tracked
+  `_init_env` only through the top-level Assigns it folded
+  itself; a name mutated inside a replayed For/While body or
+  by an AugAssign was never invalidated, so a loop-mutated
+  local's PRE-loop value could be folded into its post-loop
+  store (a silent wrong value). Census re-verified: exactly
+  2 carriers — BimodalV2CL/GshareV2CL `_cfg_bank_bits` (the
+  halving loop), both generation-refused today, so no engine
+  carried the wrong text; the defect was latent. A
+  diagnostic probe (gate bypassed, partial emission dumped)
+  shows both carriers' baseline fragments at cfg_num_banks=2
+  ending `self._cfg_bank_bits = 0` after the verbatim loop
+  (correct: 1); post-fix both read
+  `self._cfg_bank_bits = bank_bits`.
+- **What landed**: at the fold's choke point
+  (`_emit_init_stmt` :11557-11577), every name the emitted
+  statement binds — computed by the new `_init_bound_names`
+  (:12320): Store/Del names at any nesting, handler/import/
+  match bindings, nested def/class names; nested scopes not
+  descended into, comprehension targets excluded (no leak),
+  comprehension walruses collected — is popped from
+  `_init_env`, except a name this statement's own tracked
+  Assign fold (or Name-copy) re-establishes for its direct
+  Name targets. The statement's own RHS still folds against
+  the pre-statement env. After each replayed statement the
+  env maps a name only if the fold has tracked its exact
+  value through every statement so far.
+- **Fixture** (new, /tmp/rem1fix): fold arm (the r4fix
+  mixedold shape) and carrier arm (the halving loop
+  verbatim) — baseline differentials FAIL (6 vs 0; 1 vs 0),
+  post-fix PASS with verbatim stores; invar negative arm —
+  a loop-invariant local still folds (`self._x = 7` in text,
+  7=7) while its loop-mutated control goes verbatim.
+- **Verification**: all 13 clean roots regenerated with the
+  pre-REM-1 engine vs the rem1 sweep — 9 byte-identical, 4
+  permutation-only (CacheCtrl, FTQ, ViolationSink, RAS;
+  line multisets identical modulo SCHED phase lines with
+  identical id multisets); zero content change. (MMU's
+  delta vs the older wbchk sweep is R-5's (f2) change,
+  already recorded; against the pre-stage engine MMU is
+  byte-identical.) Demo byte-identical + PASS (79, 5); FTQ
+  permutation-only, builds, DIFFERENTIAL PASS. run_builds:
+  9 of 13 + demo, table unchanged (fails at the standing
+  first errors: ITLB (c), MMU MMUFence, RAS RASOpType,
+  Scoreboard SBSetProducerReq). Sweep by direct comparison
+  vs wbchk: problems 974, warnings 166, clean roots 13 —
+  identical; the only differing report is IQCL
+  (line-multiset identical, the documented listing swap);
+  Bimodal/Gshare reports byte-identical (fragments
+  corrected, refusals stand). Regression fixtures c4–c7,
+  m3, m4, ifa2, t1, ext3, cfg, sib, t2a, t2b, pairfix
+  (reports identical to r0; pairtop differential PASS), g,
+  bl1, bl2, bl3, r0, r1, r3, r4, r5 — all PASS incl.
+  negatives, unmodified. Battery not run (translator-only).
+  Detail: rem1_record.md.
+- **REM-2 (remainder stage 2: mechanisms B+I+J, the
+  harvest-evidence family) LANDED + VERIFIED 2026-12-04**
+  (gen_engine 63e2aead… → 49608653…, translator only,
+  UNCOMMITTED; backup /tmp/gen_engine_pre_rem2.py).
+  Diagnosis: I+J are ONE defect — receiver-pairing
+  misalignment. _sig excludes a leading receiver (s/self)
+  from arg slots, but process_body (offset only for
+  dataclass bodies), _record_args' keyword placement,
+  _structural_pass, _arg_use_pass, _forward_callee_sig
+  ×6, _check_duck_sigs' plan candidates, and
+  Rewriter.begin_body paired name lists INCLUDING the
+  receiver with those slots: _resp_code's body read req
+  through is_i's bool slot and poisoned the fault-code
+  trio (I); mem_fault=True landed in addr2's slot and
+  nxt's accesses on mem_fault's (J). NOT mechanism C's
+  unify line (no shared line; C untouched). Fix:
+  caller-side pairing flags (module_sigs are full-length
+  and a helper's first param may be a plain value named
+  s, so no blanket name-drop; _arg_names' drop is
+  conditioned on the name being s/self); the receiver
+  local binds ("component", plan.key). B separately:
+  append evidence was never harvested for params —
+  _append_landings (append/insert/extend into declared
+  list fields) fills still-UNKNOWN slots in
+  _arg_use_pass, below call evidence and assignment
+  landings; _check_append_evidence refuses generation
+  when call evidence and a declared field element type
+  disagree (never a silent pick). MMU: pl2 resp methods
+  typed MMUPL2Resp/MMUADResp with flattened exports,
+  trio Optional[TranslateReq], _finish_walk_fault_into
+  row corrected (+ a fourth shifted signature found by
+  the census: _plan_l1_fill combined int→bool); build
+  advances to engine:18425 MMUFence.__init__ —
+  mechanism A (stage 4). The disagreement rule fired
+  6× in-tree (fu_complete/direct_complete 'bundle' in
+  IEW, WriteBack, O3Core — genuine latent
+  inconsistencies, named in the record, not suppressed).
+  Fixture rem2fix: append/fault/shift arms reproduce the
+  census shapes at baseline, build + differential PASS
+  post-fix; J negative arm (module-helper row) engine
+  BYTE-IDENTICAL; conflict arm refused with the named
+  ERROR. Verification: run_builds 9 of 13 + demo PASS,
+  table unchanged (fails: MMU at A; ITLB, RAS, Scoreboard
+  at standing errors); SimpleIndirectPredictorCL newly
+  generation-clean (14th root), first build error named
+  (nested-list init seed `[0] * n`, not a B/I/J shape,
+  disposition open). Clean engines: 10 byte-identical,
+  BTB + RAS SCHED-permutation only, MMU itemized; demo
+  byte-identical + PASS (79, 5); FTQ byte-identical +
+  DIFFERENTIAL PASS. Sweep by direct comparison vs
+  rem1: problems 974 → 950 (−30 field-type ERRORs
+  resolved downstream, +6 append-evidence firings),
+  warnings 166 → 169 (+3 Gshare duck-coverage from the
+  corrected pairing), clean roots 13 → 14. Regression
+  fixtures c4–c7, m3, m4, ifa2, t1, ext3, cfg, sib,
+  t2a, t2b, pairfix (all arms), g, bl1, bl2, bl3, r0,
+  r1, r3, r4, r5, rem1 — all PASS incl. negatives,
+  unmodified. Battery not run (translator-only).
+  Detail: rem2_record.md.
+- **REM-3 (remainder stage 3: mechanism K,
+  duck-evidence resolution) LANDED + VERIFIED
+  2026-12-04** (gen_engine 49608653… → 1076e461…,
+  translator only, UNCOMMITTED; backup
+  /tmp/gen_engine_pre_rem3.py). Diagnosis re-derived:
+  K is three defects. (1) No stored-field evidence
+  reaches helper parameters: Scoreboard's element
+  signatures (setReg ×24, setRegSquash ×16, unsetReg
+  ×16) carried the structural pass's smallest-covering
+  pick SBSetProducerReq for access {flat_index}, while
+  the values are stored into SBSetSquashReq.phys_reg /
+  SBSetReq.phys_reg, both declared PhysRegId — a
+  dataclass-field store through a local was invisible
+  to _arg_use_pass, and _wb_place carried the
+  unresolved duck. First build error re-verified at
+  engine:1301 (the store itself). (2) _wb_place's
+  flat_index was PhysRegId via a process_body
+  3-iteration locals-carry artifact: _wb_set_req_method
+  rebinds phys_reg mid-body, and iteration 2 re-read
+  flat from the post-rebind value (record probe:
+  (PhysRegId, PhysRegId) ×960 artifact records against
+  (SBSetProducerReq, int) ×8640 genuine). (3) Container
+  evidence could not form a duck: MMU _lru_victim's
+  List[_TLBEntry] / List[_MMUTCEntry] evidence unified
+  to UNKNOWN and first-wins pinned List[_TLBEntry];
+  Optional[duck] params emitted as fictitious
+  Optional[int] (codon_type has no duck arm). Fix,
+  precedence stated once — declared stored-field type
+  > duck merge > structural representative; a concrete
+  call-evidenced type is NOT displaced (disagreement =
+  named ERROR, the _check_append_evidence rule one
+  source over; resolution flows one way only, the
+  field is never re-typed): a _field_landing_pass
+  before _structural_pass (source-ordered walk;
+  dataclass-registry declared types, component fields,
+  list elements; forwarding inheritance along
+  bare-name/s.<name>/subcomponent edges; worthiness
+  gate — NONE_T and unsettled declared types are not
+  evidence, MMU's _pending_dreq stays _arg_use_pass's
+  as at baseline; conflict distinctness judged after
+  the Optional strip — PL2CacheCL's int vs
+  Optional[int] false firing fixed in-stage);
+  process_body parameter re-seeding at iterations 2–3
+  (non-parameter locals keep carried values);
+  _duck_merge recursing into list elements +
+  _check_duck_sigs generic-duck arm over element
+  accesses (R-3 calibration kept) + _param_ann ""
+  for any duck-carrying type. Outcome: ScoreboardCL
+  BUILDS — run_builds 10 of 14 + demo (rises by
+  exactly Scoreboard; root set is 14 since REM-2,
+  SIP a standing row failing at its named-open
+  engine:1143). Scoreboard census: SBSetProducerReq
+  sig lines 92 → 33 (setReg ×24, setRegSquash ×16,
+  unsetReg ×16, _wb_place, _cal_ ×3 → PhysRegId;
+  wrapper constructions 88 → 32); the residue is
+  getReg ×32 + _cal_getReg, which has NO stored-field
+  flow (no landing, no forwarding, no in-tree
+  callers) — K's rule does not reach it, its body
+  reads only .flat_index, and the build passes with
+  it standing; named on record, not absorbed. MMU:
+  _lru_victim resolves (entries unannotated,
+  List[duck]); _regime/_miss_key emit unannotated
+  instead of Optional[int] (H's split still stage
+  7's); build advances to engine:18425 — mechanism
+  A (stage 4). Duck census: resolved via stored-field
+  evidence = _wb_place's duck (the only true duck in
+  a clean root); all 92 duck-coverage warnings across
+  8 refused roots stand with identical messages
+  (genuine ducks); zero duck ERRORs, zero landing
+  ERRORs in-tree. Fixture rem3fix: land arm baseline
+  reproduces both census shapes ('Wrong' does not
+  match 'Right'; _place's flat_index: Right poison)
+  → post-fix build + differential PASS (42, 9, 9);
+  con arm refused with the named disagreement ERROR
+  (baseline generated and failed its build); vec arm
+  List[EntA] pin → unannotated, build + differential
+  PASS (2, 1). Verification: sweep by direct
+  comparison vs rem2 — problems 950 → 950, warnings
+  169 → 169, clean roots 14 → 14, ZERO deltas.
+  Clean engines: 5 byte-identical (FreeList, SM ×2,
+  StoreSet, Tlbi), 4 permutation-only (CacheCtrl,
+  ViolationSink, ITLB, SIP), BTB/FTQ/RAS
+  SCHED_UPDATE-line only (same entry multiset), MMU
+  3 signature lines (all K), Scoreboard the flagship
+  change. Demo byte-identical + PASS (79, 5); FTQ
+  builds + DIFFERENTIAL PASS. Regression fixtures
+  c4–c7, m3, m4, ifa2, t1, ext3, cfg, sib, t2a, t2b,
+  pairfix (all arms), g, bl1, bl2, bl3, r0, r1, r3,
+  r4, r5, rem1, rem2, rem3 — all PASS incl.
+  negatives, unmodified. Battery not run
+  (translator-only). Detail: rem3_record.md.
+- **REM-4 (remainder stage 4: mechanisms A+D+M+N)
+  LANDED + VERIFIED 2026-12-04** (gen_engine
+  1076e461… → da54bcf8…, translator only,
+  UNCOMMITTED; backup /tmp/gen_engine_pre_rem4.py).
+  A — str fields cross the int-only export ABI as
+  intern codes: Translator.str_intern harvests each
+  str dataclass field's closed value set (default +
+  assignments/constructions/comparisons, through a
+  carrier fixpoint per body group; a bare local
+  named for the field collects literals but never
+  opens), the wrapper reconstructs
+  INTERN_<Dc>_<field>[code] from the emitted table,
+  and the export check (root interfaces + aliases)
+  refuses an open set or an unanchored str leaf by
+  name. MMU's sets are exactly the census sets
+  (form {hfence.gvma, hfence.vvma, sfence.vma},
+  cmd {atom_w, ld, st}). D — referenced module
+  dict/set constants with homogeneous foldable
+  scalar content are materialized once as mc_
+  definitions and references rewritten (MMU's
+  _SIZE_SHIFT/_SIZE_LEVEL). M — helper
+  reachability also seeds from bare Load Names and
+  from construct statements + binding expressions,
+  and visit_Name rewrites value-position names to
+  mh_ (RAS's and SIP's _ckpt_entry sites). N —
+  _param_type's expr arm types a callable delivery
+  by the delivered value's product (Optional when
+  the default is None), and _rem4_factory_rebind
+  re-points a provably-dead None-guard rebind at
+  lambda: <Entry>(); RAS/SIP embedded-SM end-state
+  matches the census's predicted text exactly.
+  Outcomes: run_builds BUILD PASS 10 of 14 + demo
+  (set unchanged); MMU's first error advances past
+  A+D to engine:1541 — mechanism E (stage 6);
+  RAS's first error stays RASOpType/L (:1279), and
+  the new RAS engine with only the L stand-in
+  compiles in full (probe, rc=0 — RAS's chain is
+  exactly L). Sweep by direct comparison vs rem3:
+  problems 950 → 952, warnings 169 → 169, clean
+  roots 14 → 14; the ONLY message deltas tree-wide
+  are +1 SQStoreCL (insert) and +1 LSQParentCL
+  (insert_store) — the A audit refusing the bare
+  str argument amo_op, silently an int at baseline.
+  Clean engines: 7 byte-identical, 4
+  permutation-only, 3 substantive by mechanism
+  (MMU A+D, RAS M+N, SIP M+N — all non-building).
+  Two defects in the new code were found by the
+  stage's own verification and fixed in-stage (an
+  alias-unpack crash that truncated four roots'
+  scans — its fake −115 was caught by direct
+  comparison and never reported; the rebind
+  transform's callable-shape/orelse misreads,
+  caught by the fixture). Fixture rem4fix: A/D/M/N
+  arms build + differential PASS, A negative
+  refused with the named open-set problem, N
+  standalone engine byte-identical. Demo
+  byte-identical + PASS (79, 5); FTQ
+  byte-identical + differential PASS. Regression
+  fixtures c4–c7, m3, m4, ifa2, t1, ext3, cfg, sib,
+  t2a, t2b, pairfix (all arms), g, bl1, bl2, bl3,
+  r0, r1, r3, r4, r5, rem1, rem2, rem3 — all PASS
+  incl. negatives, unmodified. Battery not run
+  (translator-only). Detail: rem4_record.md.
+- **REM-5 (remainder stage 5: mechanism C)
+  LANDED + VERIFIED 2026-12-04** (gen_engine
+  da54bcf8… → 5368e9a6…, +51/−0, translator only,
+  UNCOMMITTED; backup /tmp/gen_engine_pre_rem5.py).
+  The priced safe form — declared-field-type wins
+  at storage sites, unify untouched — implemented
+  at the ONE site where a declared dataclass field
+  type merges with unify evidence:
+  `_refine_dc_field` now repairs its unify result
+  through `_declared_wins` (bool↔int scalar leaves
+  repaired against the declaration, descending
+  list/tuple/dict/Optional in step; all other
+  widenings preserved). The stage's storage-site
+  census: component plan.field_types never merge
+  declared annotations, and REM-3's landing pass
+  only reads dc.fields — construction args,
+  attribute writes, duck-member writes and
+  list-appends into a dataclass field all funnel
+  through the one function. Instance 1
+  (_TLBEntry.combined/.user) was ALREADY resolved
+  by REM-2 (J) + REM-3 (K): the current MMU engine
+  carries both fields bool and a whole-dataclass
+  model-vs-engine comparison shows zero bool/int
+  divergences; the guard is its standing
+  protection, fixture-pinned. Instance 2
+  (_L2FillRow.user) is NOT resolved by the priced
+  form and the stop condition is honored: the
+  field is DECLARED int in the model (mmu_cl.py
+  :459) while every producer (user=nxt.leaf_user,
+  :2291/:2329/:2409) and consumer (_state_l2_user:
+  List[List[bool]], :3325) is bool — a model
+  cross-declaration inconsistency the census walk
+  had patched textually (flow-wins), which the
+  priced form is not. Two resolutions priced in
+  the record for a new pose: (i) the model-side
+  1-line annotation int → bool; (ii) a translator
+  field-flow resolution for stored fields
+  (against REM-3's stored-shapes calibration).
+  It stays latent behind E; MMU's first error is
+  unchanged at engine:1541 (E, stage 6). Codon
+  facts probed: no implicit bool↔int conversion
+  at call/construction boundaries in either
+  direction; int → bool is accepted only at an
+  attribute assignment. Fixture rem5fix: the
+  poison arrives via a harvested-but-never-
+  realized dataclass method (DeadRec.poison) —
+  baseline flag: int + build FAIL, post-fix
+  flag: bool + build/differential PASS incl. the
+  count=7 store; bool-only negative arm
+  byte-identical. FULL GATE (this stage's
+  condition): run_builds 10 of 14 + demo, all
+  rows unchanged; sweep 952/169/14 with ZERO of
+  56 reports differing; clean engines 6
+  byte-identical + 8 permutation-only (hunk
+  multiset + fields block_ids/schedules walks);
+  demo byte-identical + PASS (79, 5); FTQ build
+  + differential PASS; regression fixtures
+  c4–c7, m3, m4, ifa2, t1, ext3, cfg, sib, t2a,
+  t2b, pairfix (all arms), g, bl1, bl2, bl3, r0,
+  r1, r3, r4, r5, rem1, rem2, rem3, rem4 — all
+  PASS incl. negatives, unmodified. Battery not
+  run (translator-only). Detail: rem5_record.md.
+- **REM-6 (remainder stage 6: mechanisms F+G+E)
+  LANDED + VERIFIED 2026-12-04** (gen_engine
+  5368e9a6… → 99e0131b…, +1264/−0, translator
+  additive only, UNCOMMITTED; backup
+  /tmp/gen_engine_pre_rem6.py; plus ONE model
+  line — the REM-5 pose resolved model-side by
+  the user's in-flight ruling: mmu_cl.py:459
+  `_L2FillRow.user: int → bool`). F — guarded
+  unpack: the Rewriter tracks `x is not None`
+  guards (poisoned by any overlapping store) and
+  emits a guarded Optional[Tuple] unpack as
+  per-element indexed extractions, the form
+  Codon narrows. Sites: ITLB ×1 (its blocker),
+  MMU ×2, SIP ×3 (unenumerated by the census,
+  same shape); ICache/CSRFile family covered
+  when their trees generate. Fixture finding:
+  the failing shape is the _unpack-helper route,
+  taken for DATACLASS elements — a scalar-only
+  tuple unpacks directly and Codon narrows it.
+  G — tuple-return Optional elements: an
+  Inference pass de-Optional's a candidate's
+  return (sentinel zeros at None positions,
+  producers only, NO caller edits) iff the
+  sentinel shape is zero-safe (scalars / tuples
+  of scalars), every return is a literal or an
+  in-group forward, every call site destructures
+  or forwards in-group, and a per-body UNION
+  observability scan (multi-site bodies rebind
+  the same names — MMU's walker ×5) proves no
+  derived use can tell None from the sentinel;
+  call arguments are judged interprocedurally
+  against declared dataclass field types with
+  callee-body recursion. Refusal is a named
+  ERROR problem. Converted: ITLB's parse pair,
+  MMU's three parse functions. The one in-tree
+  refusal is a TRUE positive: BAC's
+  _squash_bound None ("whole anchor row kept")
+  is load-bearing across a child CallerIfcCL —
+  +1 problem × the 3 roots containing BACV2,
+  all already refused. **ITLBCL BUILDS —
+  run_builds 11 of 14 + demo**; RAS :1279 (L)
+  and SIP :1147 (named-open) unchanged. E —
+  STOPPED on the brief's own condition: the
+  census's dead-code claim is WRONG —
+  entry_proto is live test surface
+  (o3-block-tests/MMU/test_mmu_overlap.py:93
+  calls plan["entry_proto"]; the model's
+  comment says "for tests"); mmu_cl.py NOT
+  edited there, so MMU's first error REMAINS E
+  at engine:1541 (OrderedDict/entry_proto),
+  and E needs a disposition of its own
+  (translator record-synthesis for dict
+  returns, or a test-preserving model edit —
+  unpriced, unposed). The user fix: engine
+  carries _L2FillRow.user: bool; the census
+  walk's List[bool] setitem is resolved at the
+  source. MMU probe (E stood in textually on a
+  copy): the build advances past F/G/user to
+  exactly H — engine:1192, _regime realizing
+  'TranslateReq' has no attribute 'itlb_req_v'
+  — so MMU's remaining chain is E (stopped) →
+  H (stage 7) → end. Model-file bar for the
+  annotation: cl_checker BYTE-IDENTICAL under
+  an int↔bool flip-test; MMU block tests 106
+  passed (incl. the E-stop witness test,
+  untouched). Sweep (direct comparison):
+  problems 952 → 955 (the +3 is the one BAC
+  G-problem × 3 roots), warnings 169, clean
+  roots 14; IQCL text/order only. Clean
+  engines: 9 byte-identical, 2 permutation-
+  only (CacheCtrl, FTQ), 3 substantive by
+  mechanism (ITLB, MMU, SIP). Demo
+  byte-identical + PASS (79, 5); FTQ build +
+  differential PASS (SCHED permutation line
+  only). Fixtures: all prior PASS incl.
+  negatives + pairfix (own driver; stage-local
+  delta permutation only) + new rem6fix (F arm
+  baseline build fails "expected iterable
+  expression" → PASS + differential; G arm
+  baseline build fails → PASS + differential;
+  G negative arm generation REFUSED with the
+  named problem). Battery not run beyond the
+  MMU dir (brief's bar). Detail:
+  rem6_record.md.
+- **REM-7 (remainder stage 7: mechanisms H+L)
+  LANDED + VERIFIED 2026-12-04 — REMAINDER
+  PROGRAM COMPLETE** (gen_engine 99e0131b… →
+  57e63183…, +24/−0, translator additive only,
+  UNCOMMITTED; backup /tmp/gen_engine_pre_rem7.py;
+  plus the H split in mmu_cl.py only, +61/−33).
+  L — plain-Enum fold: _try_fold unwraps an
+  Enum-member result to its value and judges it
+  by the same scalar arms; RASOpType.SQUASH_TO /
+  COMMIT fold to 2 / 3 into the List[int]
+  consumers, the model's declaration unchanged.
+  Census: five plain Enums tree-wide (RASOpType;
+  fu_pool Cluster; interface MemUopType, CboType,
+  MemoryType) — the arm covers the rest when
+  their trees generate. COMPOSITION GUARD
+  (caught by this stage's own verification,
+  fixed in-stage): the arm alone folded the
+  INNER member of CacheCtrl's CboType.INVAL.value
+  first, leaving (1 .value, 2 .value, 3 .value)
+  and a CacheCtrl BUILD FAIL; visit_Attribute
+  now tries the fold on the un-descended node
+  first (the same fold baseline performs on the
+  intact chain), and CacheCtrl's engine is
+  byte-identical to REM-6's again. H — the
+  model-side split as ruled: _regime →
+  _regime_i/_regime_d, _miss_key →
+  _miss_key_i/_miss_key_d (branch bodies and
+  shared tails verbatim; the internal
+  pass-through resolves per variant; all ten
+  call sites passed literal flags, re-pointed).
+  Engine: _regime_i(req: Optional[ITLBReq]),
+  _regime_d(req: Optional[TranslateReq]) —
+  concretely typed, no duck emission; the 18
+  duck-coverage warnings on the two helpers
+  retire. E-probe (REM-6's technique): the new
+  MMU engine with ONLY E stood in compiles in
+  full (rc=0, 544,856 B) — MMU's chain is
+  E → end; MMU does NOT flip this stage (E is
+  dispositioned separately). Model-file bar:
+  checker identical modulo line numbers (234
+  lines both); MMU block tests 106 passed;
+  no new test (split is verbatim; both
+  discriminants exercised by the existing
+  I-side and D-side suites). run_builds:
+  BUILD PASS 12 of 14 + demo (RAS flips;
+  fails: MMU at E :1550, SIP at :1147
+  named-open). Sweep (direct comparison):
+  problems 955 → 955, warnings 169 → 151
+  (−18, all H's retirements), clean roots 14;
+  IQCL text/order only. Clean engines: 9
+  byte-identical, 2 permutation-only
+  (ViolationSink, SIP), MMU +42/−33 (H) and
+  RAS +2/−2 (L) substantive by mechanism,
+  CacheCtrl byte-identical post-guard; all
+  fields.json diffs confined to block_ids.
+  Demo byte-identical + PASS (79, 5); FTQ
+  build + differential PASS. Fixtures: all
+  prior PASS incl. negatives + pairfix (own
+  driver; reports identical to the rem5 set)
+  + new rem7fix (baseline build fails "no
+  module named 'OpKind'" → PASS +
+  differential). Battery not run beyond the
+  MMU dir (brief's bar). Residue: E's
+  disposition still owed (MMU's sole blocker;
+  with it, 13 of 14); the run_builds 900 s
+  timeout ruling still rides (this stage's
+  uncapped full-MMU probe compile completed
+  under load; no run_builds MMU row timed
+  out). Detail: rem7_record.md.
+- **E (mechanism E, route (ii-b)) LANDED +
+  VERIFIED 2026-12-04** (MODEL + TEST FILES
+  ONLY, gen_engine UNTOUCHED at 57e63183…,
+  UNCOMMITTED). The user ruled (ii-b) after
+  the E pricing (e_pricing.md): hoist the
+  entry_proto closure out of _plan_l1_fill
+  into a private method _l1_entry_proto
+  (verbatim body; it captured only s) and
+  return the overlaps list directly. mmu_cl.py:
+  closure hoisted, dict return → return
+  overlaps, 4 call sites ov["overlaps"] → ov,
+  comment updated to the new shape. Tests
+  (access paths only, no assertion changes):
+  test_mmu_overlap.py 9 plan["overlaps"] →
+  plan + the one closure call →
+  h.dut._l1_entry_proto(inner, 0, 1);
+  test_mmu_faults_twostage.py 6 reads →
+  plan/plan2. IN-LANDING CORRECTION to the
+  pricing: its "no annotation needed" claim
+  was wrong — the translator harvests the
+  return annotation List[int] from the call
+  sites' iteration evidence, contradicting
+  the body's append evidence, and Codon
+  refused at the return (gate run 1, MMU
+  FAIL :1548). Fix model-side: the method
+  now declares -> List[Tuple[int, _TLBEntry]]
+  (+1 line; the translator reads declared
+  annotations), reproducing probe B's proven
+  engine form exactly. MMU's chain is
+  CLOSED: uncapped direct build of the final
+  engine rc=0, empty log, ELF 561,488 B
+  (byte-size-identical to probe B's).
+  run_builds gate run 2: 12 of 14 + demo
+  PASS; SIP fails at its named-open :1147;
+  MMU's row reads BUILD FAIL timeout at the
+  gate's 900 s limit under the gate's own
+  parallel load — the gate's generated MMU
+  engine is line-multiset identical to the
+  uncapped-built probe engine, so the build
+  is proven and the gate row is a timeout
+  artifact; the timeout ruling is the user's
+  next grill item (run_builds.py unchanged).
+  Sweep (direct comparison vs rem7): 955 /
+  151 / 14 identical; MMU report delta = one
+  warning's line shift; MMU engine itemized
+  as E's shape + schedule permutation;
+  _l1_entry_proto is not emitted (nothing
+  in-engine calls it — test-facing only, as
+  the closure was). Checker: mmu_cl.py + both
+  test files identical to own baselines
+  modulo line shifts and the 4 edited loops'
+  R23 subject ('ov' for '<unknown>', count
+  unchanged). MMU dir 106 passed (baseline,
+  post-edit, final file). Demo byte-identical
+  + PASS (79, 5); FTQ build + differential
+  PASS (SCHED permutation only). All fixtures
+  PASS incl. negatives + pairfix (own
+  driver). Battery not run beyond the MMU
+  dir. Detail: e_record.md.
+- **run_builds TIMEOUT RULING (grill 2)
+  LANDED + VERIFIED 2026-12-05** (run_builds.py
+  only, md5 17e2baa1… → c03ec23e…, canonical +
+  local mirror identical, UNCOMMITTED; backup
+  /tmp/run_builds_pre_timeout.py; no model
+  files, gen_engine untouched at 57e63183…).
+  User ruled 2026-12-05 ("accept your
+  recommendation"): a NAMED PER-ROOT BUDGET —
+  BUILD_TIMEOUTS = {"MMUCL": 1800} overrides
+  the --timeout default for MMU only; every
+  other root keeps 900 s, the gate's
+  hang-detector, unrelaxed. A timeout now
+  reports the budget that applied ("timeout
+  (>1800s budget)"), and an override row's
+  PASS reports its measured build time;
+  PASS/FAIL and exit semantics unchanged.
+  Gate run (/tmp/cl_builds_timeout, elapsed
+  1,271 s): BUILD PASS 13 of 14 clean roots
+  + demo — MMUCL PASS, built in 1,101 s of
+  its 1,800 s budget (ELF 561,488 B,
+  byte-size-identical to the E landing's
+  uncapped build); the only FAIL is SIP at
+  its named-open engine:1147 (a real error,
+  not a timeout). Every other row unchanged
+  from the E landing's gate run 2 — the
+  single delta is MMU flipping timeout →
+  PASS. run_builds is now a pure regression
+  gate for the 13 building roots. No sweep /
+  fixtures / battery (gate tooling only).
+  Detail: timeout_record.md.
+- **SIP (route M) LANDED + VERIFIED
+  2026-12-05** (model file ONLY:
+  indirect_pred_cl.py md5 d53240bb… →
+  27de5325…; gen_engine untouched at
+  57e63183…; UNCOMMITTED). User ruled (M)
+  2026-12-05. Both seed+fill bodies are
+  replaced by the direct construction
+  (route M as priced, probe D's engine
+  form), delivered through a construct-
+  local const_func helper
+  (_make_target_cache_initial, the
+  _make_lru_initial pattern): the priced
+  literal comprehension form is checker-
+  illegal here (R_FV12 at the construct
+  init, R_FV04 in @update_ff, both
+  unwaivable), append-built helpers trip
+  R24, [None]-seed nested provable-fill
+  helpers hit a translator fixpoint gap
+  (the outer helper's payload is
+  harvested from the inner helper's
+  pre-reconciliation type and sticks),
+  and kept fill loops poison the field
+  type through the same gap — the full
+  chain is in the record. Checker
+  identical to baseline; BPredUnitV2 dir
+  696 passed + 2 xfailed, exact baseline
+  match; sweep 955/151/14 identical
+  (deltas = SIP-embedding roots' line
+  shifts only; SIP engine diff itemized
+  as the seed shape + replay
+  materialization + permutations).
+  run_builds: BUILD PASS 14 of 14 clean
+  roots + demo, fails 0 — the gate's
+  first fully green run (MMU 979 s of
+  its 1,800 s budget). Demo byte-
+  identical + PASS (79, 5); FTQ build +
+  differential PASS; all fixtures PASS
+  incl. negatives + pairfix. Battery not
+  run beyond the BPU dir. The last
+  named-open build item closes.
+  Detail: sip_record.md.
+
+SQDIAG (2026-12-05; user ruled
+"Delete the dead diag field pair from
+sq_store"): the state-surface item
+flagged in envdbg_record.md is closed.
+sq_store_cl.py only (-7 lines): the
+pair _next_diag_wb_wait_seq /
+_next_diag_wb_wait_n — declarations
+(with their dedicated comment block)
+and the up_clear reset lines. Census
+re-verified first: the pair occurred
+only at init/reset in its own file,
+zero live readers/writers tree-wide.
+The sibling _diag_wb_hold pair and
+_state_diag_cycle are untouched.
+gen_engine untouched (57e63183...).
+Checker identical to own baseline
+(15 errors / 3 warnings; line shifts
+only). Block dirs exact: SQStore 120,
+LSQParent 273, LQCore 131. FULL
+battery: 3,510 passed / 0 failed /
+3 xfailed, the standing baseline.
+Sweep 955 -> 951 problems, warnings
+151, clean roots 14 — the entire
+delta is the untypable-field ERROR
+retiring in the 4 carrier roots
+(SQStoreCL, LSQParentCL, IEWCL,
+O3CoreCL); clean engines 13 byte-
+identical + 1 permutation-only.
+run_builds stays 14 of 14 + demo,
+exit 0. Demo byte-identical + PASS
+(79, 5); FTQ build + differential
+PASS; all fixtures PASS incl.
+negatives + pairfix.
+Detail: sqdiag_record.md.
+STAGE F (2026-12-05; user ruled (a),
+the translator Name arm): _bind_kwarg
+now gentime-classifies a bare-Name
+factory by its resolved product —
+_named_factory_dc resolves the name
+in the site module to a module-level
+function whose every Return calls
+one mirror class with a DEFAULT
+construction; the classification
+reaches the plan key exactly as the
+Lambda form's does. The three
+ckpt_sram factories partition into
+three plans (plain None-product,
+StorageManagerCL__RASChkptEntry,
+StorageManagerCL__IPredChkptEntry);
+RAS/SIP engines convert from the
+REM-4 N runtime form to the gentime
+(FTQ) form. In-stage tightening
+(rem4fix caught it): a mirror
+construction carrying args/kwargs
+disqualifies the factory — the
+gentime fold emits a default
+construction, so Entry(tag=3) is
+not faithfully foldable and the
+runtime form serves it instead.
+gen_engine 57e63183... -> 09dd57f5...
+(+56/-0), translator only.
+Sweep: problems 951 unchanged,
+warnings 151 -> 143 (exactly the 8
+cfg_entry_factory warnings retire,
+-2 in each BPU-tree root), clean
+roots 14; engines 10 byte-identical,
+2 permutation-only (footprint class,
+phase-checked), RAS/SIP substantive
+by the mechanism. run_builds 14 of
+14 + demo PASS, exit 0 (MMU 1004s of
+1800s). Demo byte-identical + PASS
+(79, 5); FTQ build + differential
+PASS; all fixtures PASS incl.
+negatives + pairfix (its scalar-
+product warning persists by design)
++ stageffix. Residue named: the
+None-product plan's ('lambda', None)
+capture hole and untypable payload
+fields — stage F does not make BPU
+generate. Battery not run
+(translator-only). Detail:
+stagef_record.md.

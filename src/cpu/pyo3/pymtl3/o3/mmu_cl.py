@@ -54,8 +54,6 @@ step's access class is the command UNION of the walker's request and
 every coalesced waiter.  See _docs_delta/MMU_Block_Spec_delta.md.
 """
 
-import os
-
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -458,7 +456,7 @@ class _L2FillRow:
     size: int
     ppn: int
     perm: int
-    user: int
+    user: bool
     pbmt: int
     asid: int
     vmid: int
@@ -634,7 +632,7 @@ class MMUCL(Component):
     def _plan_l1_fill(s,
         entries, arr_size, vaddr, size, asid,
         vmid=0, combined=False, global_=False,
-    ):
+    ) -> List[Tuple[int, _TLBEntry]]:
         vpn = (vaddr & ((1 << 64) - 1)) >> s._cfg_page_offset_width
         sz_shift = _SIZE_SHIFT[size] - s._cfg_page_offset_width
         new_lo = vpn & ~((1 << sz_shift) - 1)
@@ -655,19 +653,18 @@ class MMUCL(Component):
             if e_lo <= new_hi and new_lo <= e_hi:
                 overlaps.append((i, e))
 
-        def entry_proto(vaddr, size, asid):
-            # The caller completes perm/user/pbmt from the walk result;
-            # the plan exposes a valid-shaped entry for tests.  The
-            # parameters shadow this method's own vaddr/size/asid.
-            return _make_entry(
-                valid=True,
-                vtag=s._l1_vtag(vaddr, size),
-                ppn=(vaddr & ((1 << 64) - 1)) >> s._cfg_page_offset_width,
-                size=size,
-                asid=asid,
-            )
+        return overlaps
 
-        return dict(overlaps=overlaps, entry_proto=entry_proto)
+    def _l1_entry_proto(s, vaddr, size, asid):
+        # A valid-shaped entry prototype for tests; the caller
+        # completes perm/user/pbmt from the walk result.
+        return _make_entry(
+            valid=True,
+            vtag=s._l1_vtag(vaddr, size),
+            ppn=(vaddr & ((1 << 64) - 1)) >> s._cfg_page_offset_width,
+            size=size,
+            asid=asid,
+        )
 
     def _resp_code(s, req, is_i, mem_fault, two_stage):
         if mem_fault:
@@ -1207,34 +1204,6 @@ class MMUCL(Component):
         # combined entry single-stage) — intersects only its own.  The
         # combined flavor is derived as ``combined or vmid != 0`` (see
         # _TLBEntry: the Inc-5 test seeds carry only vmid).
-        def _assert_single_hit(entries, arr_size):
-            """D15 invariant (plan §6.5 exit gate): no two valid entries of
-            one array overlap within one tag scope (Q24(a) intersection
-            rule).  Called from up_commit after fills when
-            PYO3_MMU_INVARIANT=1."""
-            valid = [(i, e) for i, e in enumerate(entries) if e.valid]
-            for i, e in valid:
-                e_shift = _SIZE_SHIFT[e.size] - s._cfg_page_offset_width
-                e_lo = e.vtag & ~((1 << e_shift) - 1)
-                e_hi = e_lo + ((1 << e_shift) - 1)
-                for j, f in valid:
-                    if j <= i:
-                        continue
-                    f_shift = _SIZE_SHIFT[f.size] - s._cfg_page_offset_width
-                    f_lo = f.vtag & ~((1 << f_shift) - 1)
-                    f_hi = f_lo + ((1 << f_shift) - 1)
-                    same_scope = _tag_scope_match(
-                        _is_combined(e.combined, e.vmid), e.vmid, e.asid,
-                        e.global_,
-                        _is_combined(f.combined, f.vmid), f.vmid, f.asid,
-                        f.global_,
-                    )
-                    if same_scope and e_lo <= f_hi and f_lo <= e_hi:
-                        raise AssertionError(
-                            "MMUCL: two valid entries overlap in one tag "
-                            "scope (D15 invariant broken): %#x/%#x"
-                            % (e.vtag, f.vtag)
-                        )
 
         def _l2_plan_fill(
             vaddr, size, asid, vmid=0, combined=False, gstage=False
@@ -1506,7 +1475,7 @@ class MMUCL(Component):
         s._l1_lookup = _l1_lookup
         s._mmutc_lookup = _mmutc_lookup
 
-        def _regime(req, is_i):
+        def _regime_i(req):
             """Per-request translation regime (§3.2/§3.5, from the latched
             context, §2.8): returns ``(two_stage, vsatp, hgatp, walk_asid)``.
 
@@ -1515,16 +1484,30 @@ class MMUCL(Component):
             answer is identity and is never cached (R16) — the caller takes
             the identity path.  ``walk_asid`` is vsatp's ASID for two-stage
             fills/tags, satp's otherwise."""
-            if is_i:
-                forced = bool(req.itlb_req_v or req.itlb_req_force_virt)
-                satp = req.itlb_req_satp & ((1 << 64) - 1)
-                vsatp = req.itlb_req_vsatp & ((1 << 64) - 1)
-                hgatp = req.itlb_req_hgatp & ((1 << 64) - 1)
-            else:
-                forced = bool(req.v or req.force_virt)
-                satp = req.satp & ((1 << 64) - 1)
-                vsatp = req.vsatp & ((1 << 64) - 1)
-                hgatp = req.hgatp & ((1 << 64) - 1)
+            forced = bool(req.itlb_req_v or req.itlb_req_force_virt)
+            satp = req.itlb_req_satp & ((1 << 64) - 1)
+            vsatp = req.itlb_req_vsatp & ((1 << 64) - 1)
+            hgatp = req.itlb_req_hgatp & ((1 << 64) - 1)
+            active = (
+                ((vsatp >> 60) & 0xF) == 8 or ((hgatp >> 60) & 0xF) == 8
+            )
+            two_stage = forced and active
+            walk_asid = _target_asid(vsatp if two_stage else satp)
+            return two_stage, vsatp, hgatp, walk_asid
+
+        def _regime_d(req):
+            """Per-request translation regime (§3.2/§3.5, from the latched
+            context, §2.8): returns ``(two_stage, vsatp, hgatp, walk_asid)``.
+
+            A forced request (``force_virt``) or ``v`` with VS-stage active
+            takes the two-stage walk (§3.5).  With BOTH stages Bare the
+            answer is identity and is never cached (R16) — the caller takes
+            the identity path.  ``walk_asid`` is vsatp's ASID for two-stage
+            fills/tags, satp's otherwise."""
+            forced = bool(req.v or req.force_virt)
+            satp = req.satp & ((1 << 64) - 1)
+            vsatp = req.vsatp & ((1 << 64) - 1)
+            hgatp = req.hgatp & ((1 << 64) - 1)
             active = (
                 ((vsatp >> 60) & 0xF) == 8 or ((hgatp >> 60) & 0xF) == 8
             )
@@ -1541,28 +1524,42 @@ class MMUCL(Component):
             §4; its "bits 53:40" transcription of the mask is off by one
             digit field, the width ruling is unaffected)."""
             if nxt.ireq is not None:
-                two, vsatp, hgatp, asid = _regime(nxt.ireq, True)
+                two, vsatp, hgatp, asid = _regime_i(nxt.ireq)
             else:
-                two, vsatp, hgatp, asid = _regime(nxt.req, False)
+                two, vsatp, hgatp, asid = _regime_d(nxt.req)
             vmid = (hgatp >> 44) & 0x3FFF
             return asid, vmid, vsatp, hgatp
 
-        def _miss_key(req, is_i):
+        def _miss_key_i(req):
             """§3.6 step 1 coalescing key: the miss VA reduced to the page
             the miss is for, plus the latched context's stage regime and
             roots (§2.5 "stage-regime, latched VM context").  The fence
             generation gates attachment separately (§3.9 step 5)."""
-            if is_i:
-                vaddr = req.itlb_req_vaddr & ((1 << 64) - 1)
-                satp = req.itlb_req_satp & ((1 << 64) - 1)
-                vsatp = req.itlb_req_vsatp & ((1 << 64) - 1)
-                hgatp = req.itlb_req_hgatp & ((1 << 64) - 1)
-            else:
-                vaddr = req.vaddr & ((1 << 64) - 1)
-                satp = req.satp & ((1 << 64) - 1)
-                vsatp = req.vsatp & ((1 << 64) - 1)
-                hgatp = req.hgatp & ((1 << 64) - 1)
-            two_stage, _, _, walk_asid = _regime(req, is_i)
+            vaddr = req.itlb_req_vaddr & ((1 << 64) - 1)
+            satp = req.itlb_req_satp & ((1 << 64) - 1)
+            vsatp = req.itlb_req_vsatp & ((1 << 64) - 1)
+            hgatp = req.itlb_req_hgatp & ((1 << 64) - 1)
+            two_stage, _, _, walk_asid = _regime_i(req)
+            page = vaddr >> s._cfg_page_offset_width
+            return (
+                page,
+                walk_asid,
+                satp & 0xFFFFFFFFFFF,
+                vsatp & 0xFFFFFFFFFFF,
+                hgatp & 0xFFFFFFFFFFF,
+                two_stage,
+            )
+
+        def _miss_key_d(req):
+            """§3.6 step 1 coalescing key: the miss VA reduced to the page
+            the miss is for, plus the latched context's stage regime and
+            roots (§2.5 "stage-regime, latched VM context").  The fence
+            generation gates attachment separately (§3.9 step 5)."""
+            vaddr = req.vaddr & ((1 << 64) - 1)
+            satp = req.satp & ((1 << 64) - 1)
+            vsatp = req.vsatp & ((1 << 64) - 1)
+            hgatp = req.hgatp & ((1 << 64) - 1)
+            two_stage, _, _, walk_asid = _regime_d(req)
             page = vaddr >> s._cfg_page_offset_width
             return (
                 page,
@@ -1609,7 +1606,7 @@ class MMUCL(Component):
                 vaddr = req.vaddr & ((1 << 64) - 1)
                 satp = req.satp & ((1 << 64) - 1)
                 satp_mode = (satp >> 60) & 0xF
-                two_stage, _vsatp, _hgatp, asid = _regime(req, False)
+                two_stage, _vsatp, _hgatp, asid = _regime_d(req)
                 # §3.1 step 2 (Q26(a)): the lookup is UNDER the request's
                 # VMID (the latched hgatp value, §2.8) — a combined entry
                 # matches only when ``vmid == request VMID``.
@@ -1750,7 +1747,7 @@ class MMUCL(Component):
                 vaddr = ireq.itlb_req_vaddr & ((1 << 64) - 1)
                 satp = ireq.itlb_req_satp & ((1 << 64) - 1)
                 satp_mode = (satp >> 60) & 0xF
-                two_stage, _vsatp, _hgatp, asid = _regime(ireq, True)
+                two_stage, _vsatp, _hgatp, asid = _regime_i(ireq)
                 # §3.1 step 2 (Q26(a)): lookup under the request's VMID.
                 req_vmid = _target_vmid(_hgatp)
                 forced = bool(ireq.itlb_req_v or ireq.itlb_req_force_virt)
@@ -2063,12 +2060,12 @@ class MMUCL(Component):
                             ]
                             if head is None or head.dreq is None:
                                 break
-                            key = _miss_key(head.dreq, False)
+                            key = _miss_key_d(head.dreq)
                             for wj, wr in enumerate(pool):
                                 if (
                                     wr.active
                                     and wr.req is not None
-                                    and _miss_key(wr.req, False) == key
+                                    and _miss_key_d(wr.req) == key
                                     and wr.gen == head.gen
                                 ):
                                     nw = _copy_walk(wr)
@@ -2102,12 +2099,12 @@ class MMUCL(Component):
                             ]
                             if head is None or head.ireq is None:
                                 break
-                            key = _miss_key(head.ireq, True)
+                            key = _miss_key_i(head.ireq)
                             for wj, wr in enumerate(pool):
                                 if (
                                     wr.active
                                     and wr.ireq is not None
-                                    and _miss_key(wr.ireq, True) == key
+                                    and _miss_key_i(wr.ireq) == key
                                     and wr.gen == head.gen
                                 ):
                                     nw = _copy_walk(wr)
@@ -2135,12 +2132,12 @@ class MMUCL(Component):
                     nw = _copy_walk(w)
                     nw.ireq = grant.ireq
                     nw.req = None
-                    two_stage, vsatp, hgatp, _asid = _regime(grant.ireq, True)
+                    two_stage, vsatp, hgatp, _asid = _regime_i(grant.ireq)
                 else:
                     nw = _copy_walk(w)
                     nw.req = grant.dreq
                     nw.ireq = None
-                    two_stage, vsatp, hgatp, _asid = _regime(grant.dreq, False)
+                    two_stage, vsatp, hgatp, _asid = _regime_d(grant.dreq)
                 nw.active = True
                 nw.wait_resp = False
                 nw.wait_ad = False
@@ -3289,14 +3286,7 @@ class MMUCL(Component):
                 # L1 fills (§3.5 step 5) — one per completing walker.  Each
                 # fill runs the §3.10 step 2 overlap sweep first (Inc 4):
                 # same-tag-scope entries whose range overlaps the new entry
-                # are killed before the fill lands (D15 single-hit).  After
-                # each array's fills, the D15 single-hit invariant is
-                # asserted on the post-fill array (plan §6.5 exit: "an
-                # invariant assertion runs on every fill"), gated by the
-                # PYO3_MMU_INVARIANT env for CI noise control.
-                if os.environ.get("PYO3_MMU_INVARIANT"):
-                    _assert_single_hit(s._state_dtlb, s._cfg_dtlb_size)
-                    _assert_single_hit(s._state_itlb, s._cfg_itlb_size)
+                # are killed before the fill lands (D15 single-hit).
 
                 for victim, entry in s._next_dtlb_fill:
                     ov = s._plan_l1_fill(
@@ -3306,7 +3296,7 @@ class MMUCL(Component):
                         vmid=entry.vmid, combined=entry.combined,
                         global_=entry.global_,
                     )
-                    for ovi, _ove in ov["overlaps"]:
+                    for ovi, _ove in ov:
                         s._state_dtlb[ovi] = _make_entry()
                     s._state_dtlb[victim] = entry
                 for victim, entry in s._next_itlb_fill:
@@ -3317,7 +3307,7 @@ class MMUCL(Component):
                         vmid=entry.vmid, combined=entry.combined,
                         global_=entry.global_,
                     )
-                    for ovi, _ove in ov["overlaps"]:
+                    for ovi, _ove in ov:
                         s._state_itlb[ovi] = _make_entry()
                     s._state_itlb[victim] = entry
                 # Request-path L2-refill fills (§3.3 step 3) — same sweep.
@@ -3330,7 +3320,7 @@ class MMUCL(Component):
                         vmid=entry.vmid, combined=entry.combined,
                         global_=entry.global_,
                     )
-                    for ovi, _ove in ov["overlaps"]:
+                    for ovi, _ove in ov:
                         s._state_dtlb[ovi] = _make_entry()
                     s._state_dtlb[victim] = entry
                 if s._next_itlb_fill_req is not None:
@@ -3342,7 +3332,7 @@ class MMUCL(Component):
                         vmid=entry.vmid, combined=entry.combined,
                         global_=entry.global_,
                     )
-                    for ovi, _ove in ov["overlaps"]:
+                    for ovi, _ove in ov:
                         s._state_itlb[ovi] = _make_entry()
                     s._state_itlb[victim] = entry
 

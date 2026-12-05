@@ -247,16 +247,6 @@ class DispatchCL(Component):
                     len(s.state_fifos[tid]) + pending + s.cfg_rename_width
                     > s.cfg_dispatch_fifo_capacity
                 ):
-                    if os.environ.get("BGE_DEBUG") and tid == 0:
-                        print(
-                            "[DSP_RDY_FALSE] fifo=",
-                            len(s.state_fifos[tid]),
-                            "pending=",
-                            pending,
-                            "cap=",
-                            s.cfg_dispatch_fifo_capacity,
-                            flush=True,
-                        )
                     return False
             return True
 
@@ -754,36 +744,10 @@ class DispatchCL(Component):
 
                 cur_fsm = s.state_fsm[tid]
                 if cur_fsm == FSM_IDLE or cur_fsm == FSM_SQUASHING:
-                    if (
-                        os.environ.get("BGE_DEBUG")
-                        and tid == 0
-                        and len(s.state_fifos[tid]) > 0
-                    ):
-                        print(
-                            "[DSP_SKIP_FSM] fsm=",
-                            cur_fsm,
-                            "fifo_len=",
-                            len(s.state_fifos[tid]),
-                            flush=True,
-                        )
                     continue
 
                 view_count = s.next_dispatch_view_counts[tid]
                 if view_count == 0:
-                    if (
-                        os.environ.get("BGE_DEBUG")
-                        and tid == 0
-                        and len(s.state_fifos[tid]) > 0
-                    ):
-                        print(
-                            "[DSP_SKIP_VIEW0] fsm=",
-                            cur_fsm,
-                            "fifo_len=",
-                            len(s.state_fifos[tid]),
-                            "filter_bnd=",
-                            s.pending_fifo_filter[tid],
-                            flush=True,
-                        )
                     continue
 
                 base = tid * s.cfg_rename_width
@@ -1008,16 +972,6 @@ class DispatchCL(Component):
                         if _free < _slot_cost:
                             # Target cluster full — don't pop, don't LSQ
                             # insert. Block this thread's dispatch.
-                            if os.environ.get("BGE_DEBUG") and tid == 0:
-                                print(
-                                    "[DSP_IQ_FULL] cluster=",
-                                    _cap_cluster_id,
-                                    "free=",
-                                    _free,
-                                    "slot_cost=",
-                                    _slot_cost,
-                                    flush=True,
-                                )
                             if cur_fsm == FSM_RUNNING:
                                 s.pending_fsm_next[tid] = FSM_BLOCKED
                             break

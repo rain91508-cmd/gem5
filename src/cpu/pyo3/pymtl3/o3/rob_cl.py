@@ -386,36 +386,32 @@ class ROBCL(Component):
         # the mispredict restore reads the selected slot's position back.
         s._state_ckpt_alloc_no_slots = [0] * P.MaxCheckpoints
         s._state_rob_status = [0] * s._cfg_max_threads
-        # ANALYZER-DIAG (env-gated, DF_TRACE_P175): free-walk beat cycle
-        # counters.  Diagnostic-only scaffolding kept per P6; written in both
-        # the walk callee method and up_rob_ff, so P6 cannot pick a single
-        # prefix — waived as diag (P4b).  Both are reset in the @update_ff
-        # reset branch (R17).
-        # diag-only counters (env-gated DF_TRACE_P175); no single write context
+        # ANALYZER-DIAG: free-walk beat cycle counters (DF_TRACE_P175
+        # apparatus; env gates removed 2026-12-04 — retained diag state,
+        # written nowhere outside init/reset).  Both are reset in the
+        # @update_ff reset branch (R17).
+        # diag-only counters; no single write context
         s._df_cycle = 0  # cl_check: allow=R_VAR
         s._df_simcycle = 0  # cl_check: allow=R_VAR
-        # ANALYZER-DIAG (env-gated, TRACE_D2R): latched range-insert trace
-        # payload, written in up_rob_ff and printed by up_once_diag_range_trace
-        # (P6: the print moved to a legal @update_once context; state_ prefix
-        # matches the @update_ff write context).  The `valid` pulse is an
-        # update_ff -> update_once wire, so it uses the next_ prefix (its
-        # single writer is the @update_once consumer that clears it).
+        # ANALYZER-DIAG: latched range-insert trace payload (TRACE_D2R
+        # apparatus; env gates removed 2026-12-04 — retained diag state,
+        # written nowhere outside init/reset).
         s._state_diag_range_bound = 0
         s._state_diag_range_cnt = 0
         s._state_diag_range_tailptr = 0
         s._state_diag_range_squash_tail = 0
         s._state_diag_range_tail_seq = 0
         s._state_diag_range_occ = 0
-        # cl_check: allow=R_VAR diag-only pulse (env-gated TRACE_D2R); set by @update_ff, cleared by its @update_once consumer
+        # cl_check: allow=R_VAR diag-only pulse (retained diag state)
         s._next_diag_range_valid = False
-        # ANALYZER-DIAG (env-gated, DF_TRACE_P175): latched P175 stamp trace
-        # payload, written in up_rob_ff and printed by up_once_diag_stamp_trace.
+        # ANALYZER-DIAG: latched P175 stamp trace payload (DF_TRACE_P175
+        # apparatus; env gates removed 2026-12-04 — retained diag state).
         s._state_diag_stamp_cyc = 0
         s._state_diag_stamp_seq = 0
         s._state_diag_stamp_was_sq = False
         s._state_diag_stamp_cur_sq = 0
         s._state_diag_stamp_done_sq = False
-        # cl_check: allow=R_VAR diag-only pulse (env-gated DF_TRACE_P175); set by @update_ff, cleared by its @update_once consumer
+        # cl_check: allow=R_VAR diag-only pulse (retained diag state)
         s._next_diag_stamp_valid = False
         s._state_done_squashing = [True] * s._cfg_max_threads
         s._state_squashed_seqnum = [0] * s._cfg_max_threads
@@ -1304,13 +1300,6 @@ class ROBCL(Component):
                 # continue walks read from _state_walk_sq (committed from
                 # the pending entry by up_rob_ff).
 
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[WALK_NEW] tid={tid} SQ={SQ} ckpt={ckpt_seqnum} "
-                        f"head={s._state_head_ptr[tid]} tail={s._state_tail_ptr[tid]} "
-                        f"count={s._state_count[tid]} walk_tail={s._state_walk_tail[tid]}",
-                        flush=True,
-                    )
 
                 # New walk request
                 if (
@@ -1534,34 +1523,6 @@ class ROBCL(Component):
                                 resp.rob_squash_walk_new_phys_reg[beat_idx][
                                     d
                                 ] = _pe.phys_dest_reg[d]
-                            # ANALYZER-DIAG (env-gated): log Phase-3 free beats
-                            # for the double-free victim phys reg.
-                            if os.environ.get("DF_TRACE_P175"):
-                                s._df_cycle = (
-                                    s._df_cycle + 1
-                                )  # cl_check: allow=R19 diag-only (DF_TRACE_P175), also written in up_rob_ff
-                                s._df_simcycle = (
-                                    s._df_simcycle + 1
-                                )  # cl_check: allow=R19 diag-only (DF_TRACE_P175), also written in up_rob_ff
-                                for _d in range(s._cfg_max_dest_regs):
-                                    if _d >= _pe.num_dests:
-                                        break
-                                    if (
-                                        _pe.phys_dest_reg[_d].flat_index
-                                        == 175
-                                    ):
-                                        print(
-                                            f"[ROB_FWALK] cyc={s._df_simcycle} P175 beat sn={_pe.seqnum} "
-                                            f"is_sq={_pe.is_squashed} "
-                                            f"SQ={SQ} "
-                                            f"head={s._state_head_ptr[tid]} "
-                                            f"rob_status={s._state_rob_status[tid]} "
-                                            f"done_sq={s._state_done_squashing[tid]} "
-                                            f"fw_inprog={s._state_free_walk_in_progress[tid]} "
-                                            f"abort={resp.rob_squash_walk_abort} "
-                                            f"new_req={req.rob_squash_walk_req}",
-                                            flush=True,
-                                        )
                             # Mark reclaimed (free-once across ranges) via the
                             # pending buffer — up_rob_ff applies it to the
                             # entry (R19: callee methods write pending_* only).
@@ -1581,13 +1542,6 @@ class ROBCL(Component):
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
 
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[WALK_NEW_END] tid={tid} replay_done={replay_done} "
-                        f"free_done={free_done} beat_idx={beat_idx} "
-                        f"replay_ptr={replay_ptr} free_rescan=1",
-                        flush=True,
-                    )
 
                 s._pending_replay_walk = [
                     req,
@@ -1624,15 +1578,6 @@ class ROBCL(Component):
                 replay_done = not s._state_replay_walk_in_progress[tid]
                 free_done = not s._state_free_walk_in_progress[tid]
 
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[WALK_CONT] tid={tid} SQ={SQ} ckpt={ckpt_seqnum} "
-                        f"head={s._state_head_ptr[tid]} tail={s._state_tail_ptr[tid]} "
-                        f"replay_ptr={replay_ptr} free_rescan=1 "
-                        f"replay_done={replay_done} free_done={free_done} "
-                        f"fip_stall={req.cmt_fip_full}",
-                        flush=True,
-                    )
 
                 # cmt_fip_full stalls Phase 3 only (ADR 0002)
                 fip_stall = req.cmt_fip_full
@@ -1962,45 +1907,16 @@ class ROBCL(Component):
 
         s.up_rob = up_rob
 
-        # ------------------------------------------------------------------
-        # ANALYZER-DIAG (env-gated, TRACE_D2R): range-insert trace dump.
-        # MOVED out of up_rob_ff (@update_ff may not call print — R_FV08) to a
-        # legal @update_once context, the fv-sq up_once_diag_sq_dump precedent.
-        # up_rob_ff runs before @update_once in the CL schedule, so this
-        # observes the payload it latched this cycle; the emitted text is
-        # unchanged.
-        # ------------------------------------------------------------------
 
         @update_once
         def up_once_diag_range_trace():
-            if os.environ.get("TRACE_D2R"):
-                if s._next_diag_range_valid:
-                    print(
-                        f"[ROB_RANGE] cyc_sq bound={s._state_diag_range_bound} "
-                        f"count={s._state_diag_range_cnt} "
-                        f"tail_ptr={s._state_diag_range_tailptr} "
-                        f"squash_tail={s._state_diag_range_squash_tail} "
-                        f"tail_seq={s._state_diag_range_tail_seq} "
-                        f"occ={s._state_diag_range_occ}",
-                        flush=True,
-                    )
-                    s._next_diag_range_valid = False
+            pass  # env-gated diagnostic body removed (env-debug removal, 2026-12-04)
 
         s.up_once_diag_range_trace = up_once_diag_range_trace
 
         @update_once
         def up_once_diag_stamp_trace():
-            if os.environ.get("DF_TRACE_P175"):
-                if s._next_diag_stamp_valid:
-                    print(
-                        f"[ROB_STAMP] cyc={s._state_diag_stamp_cyc} "
-                        f"P175 stamp sn={s._state_diag_stamp_seq} "
-                        f"was_sq={s._state_diag_stamp_was_sq} "
-                        f"cur_sq={s._state_diag_stamp_cur_sq} "
-                        f"done_sq={s._state_diag_stamp_done_sq}",
-                        flush=True,
-                    )
-                    s._next_diag_stamp_valid = False
+            pass  # env-gated diagnostic body removed (env-debug removal, 2026-12-04)
 
         s.up_once_diag_stamp_trace = up_once_diag_stamp_trace
 
@@ -2111,7 +2027,7 @@ class ROBCL(Component):
                 # initial value too.
                 s._pending_reclaim_entries = [None] * (2 * s._cfg_squash_width)
                 s._pending_reclaim_count = 0
-                # ANALYZER-DIAG (env-gated, DF_TRACE_P175) cycle counters (R17).
+                # ANALYZER-DIAG cycle counters (R17).
                 s._df_cycle = 0
                 s._df_simcycle = 0
                 # ANALYZER-DIAG (TRACE_D2R / DF_TRACE_P175) latched trace slots
@@ -2360,40 +2276,6 @@ class ROBCL(Component):
                         # complete walk's membership is now the SRE union
                         # (_in_sre_union, spec §3.6.2) over the SRE state
                         # frozen by the transition below.
-                        # ANALYZER-DIAG (env-gated, TRACE_D2R): the range-insert
-                        # trace MOVED out of up_rob_ff (R_FV08: @update_ff may
-                        # not call print) to the legal @update_once block
-                        # up_once_diag_range_trace below — the fv-sq
-                        # up_once_diag_sq_dump precedent.  The values are
-                        # latched into _state_diag_range_* here so the emitted
-                        # text is unchanged (@update_ff runs before
-                        # @update_once, so the dump observes the same state).
-                        if os.environ.get("TRACE_D2R"):
-                            _tm_dbg = s._state_max_entries[stid]
-                            _ty_dbg = squash_tail
-                            if _tm_dbg > 0:
-                                _ty_dbg = (squash_tail - 1) % _tm_dbg
-                            s._next_diag_range_valid = True
-                            s._state_diag_range_bound = squash_req.seqnum
-                            s._state_diag_range_cnt = s._state_count[stid]
-                            s._state_diag_range_tailptr = s._state_tail_ptr[
-                                stid
-                            ]
-                            s._state_diag_range_squash_tail = squash_tail
-                            s._state_diag_range_tail_seq = (
-                                s._state_rob_entries[
-                                    s._phys_index(stid, _ty_dbg)
-                                ].seqnum
-                            )
-                            # ADR 0046: the ledger occupancy counter is gone;
-                            # report the pre-transition SRE occupancy instead
-                            # (same quantity the deleted gate would have
-                            # specialised on).
-                            _occ_dbg = 0
-                            for _sd in range(s._cfg_num_sres):
-                                if s._state_sre_list[stid][_sd]["state"] == 2:
-                                    _occ_dbg += 1
-                            s._state_diag_range_occ = _occ_dbg
                     # ADR 0034 §2: apply squash to SREs for this thread.
                     # Inlined from the module-level _apply_squash_to_sres
                     # (R_FV08: @update_ff may only call builtins or pure
@@ -2467,29 +2349,6 @@ class ROBCL(Component):
                         # owns free-once; a bare index stamp would be unsound
                         # across slot reuse.
                         _was_already_squashed = entry.is_squashed
-                        # ANALYZER-DIAG (env-gated, DF_TRACE_P175): the P175
-                        # stamp trace MOVED out of up_rob_ff (R_FV08) to the
-                        # legal @update_once block up_once_diag_stamp_trace —
-                        # the fv-sq up_once_diag_sq_dump precedent.  The values
-                        # are latched here so the emitted text is unchanged.
-                        if os.environ.get("DF_TRACE_P175"):
-                            s._df_simcycle = s._df_simcycle + 1
-                            for _d in range(s._cfg_max_dest_regs):
-                                if _d >= entry.num_dests:
-                                    break
-                                if entry.phys_dest_reg[_d].flat_index == 175:
-                                    s._next_diag_stamp_valid = True
-                                    s._state_diag_stamp_cyc = s._df_simcycle
-                                    s._state_diag_stamp_seq = entry.seqnum
-                                    s._state_diag_stamp_was_sq = (
-                                        _was_already_squashed
-                                    )
-                                    s._state_diag_stamp_cur_sq = (
-                                        s._state_squashed_seqnum[tid]
-                                    )
-                                    s._state_diag_stamp_done_sq = (
-                                        s._state_done_squashing[tid]
-                                    )
                         entry.is_squashed = True
                         # ADR 0040 §4 (FINAL DESIGN 2026-08-21) — Mechanism 2:
                         # a squashed faulted entry releases the shared

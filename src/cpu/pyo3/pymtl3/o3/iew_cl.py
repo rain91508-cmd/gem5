@@ -271,12 +271,6 @@ class IEWCL(Component):
             train it without the corrective training a second time.
             """
 
-            if os.environ.get("BGE_DEBUG"):
-                print(
-                    f"[IEW_RESOLVE] tid={tid} rob_idx={rob_idx} "
-                    f"taken={taken} target=0x{target:x} mispred={mispredict}",
-                    flush=True,
-                )
             for lane in range(P.IssueWidth_Branch):
                 if s.slot_resolve[tid][lane] is None:
                     # Same slot discipline as the mispredict handler
@@ -1252,12 +1246,6 @@ class IEWCL(Component):
                         load_sre_id,
                         "violation",
                     )
-                    if os.environ.get("BGE_DEBUG"):
-                        print(
-                            f"[IEW_VIOLATION] buffered tid={tid} load_seq={load_seq} "
-                            f"load_pc=0x{load_pc:x}",
-                            flush=True,
-                        )
 
         s.up_violation = up_violation
 
@@ -1339,11 +1327,6 @@ class IEWCL(Component):
                         _sre_id,
                     ) = _bs
 
-                    if os.environ.get("DF_TRACE_P175"):
-                        print(
-                            f"[IEW_MISPRED] seq={_seq} target=0x{_target:x}",
-                            flush=True,
-                        )
                     # A1 join: the companion is the resolve lane with
                     # the same rob_idx whose mispredict flag is set —
                     # the squashing branch's own training.  No matching
@@ -1377,12 +1360,6 @@ class IEWCL(Component):
                         _kind,
                     ) = _ls
 
-                    if os.environ.get("DF_TRACE_P175"):
-                        print(
-                            f"[IEW_MEMVIOL] load_seq={_load_seq} "
-                            f"load_pc=0x{_load_pc:x}",
-                            flush=True,
-                        )
                     req.ic_squash_lsq[tid] = _make_iew_commit_lsq_squash(
                         seqnum=_load_seq,
                         tid=tid,

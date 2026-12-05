@@ -335,11 +335,6 @@ class WriteBackCL(Component):
         s.wb_resolve_handler = CallerIfcCL()
         s.wb_report_query = CallerIfcCL()
         s.wb_fault = CallerIfcCL()
-        # G10-6 (2026-09-30): FUPool-fallback fault hit counter (see the
-        # fault_detect block in up_process). Always maintained; block
-        # tests may assert == 0 for pure-LSQ scenarios. PYO3_LSQ_WBCHK=1
-        # prints each hit; PYO3_LSQ_WBCHK=strict raises.
-        s._next_fu_fallback_hits = 0
         s.wb_rob_update = CallerIfcCL()
 
         # -------------------------------------------------------------------
@@ -549,14 +544,6 @@ class WriteBackCL(Component):
                     if d >= bundle.dest_count:
                         break
                     if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[BYPASS_HIT] pr={phys_reg_flat} src=state_buf "
-                                f"slot={slot} sn={bundle.seqnum} tid={bundle.tid} "
-                                f"data=0x{bundle.result_data[d].data:x} "
-                                f"processed={s.state_completion_processed[slot]}",
-                                flush=True,
-                            )
                         return (True, bundle.result_data[d].data)
             # Also scan pending_completion_inserts (current-cycle M-phase
             # inserts not yet committed to state_completion_buf by
@@ -585,13 +572,6 @@ class WriteBackCL(Component):
                     if d >= bundle.dest_count:
                         break
                     if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[BYPASS_HIT] pr={phys_reg_flat} src=pending "
-                                f"sn={bundle.seqnum} tid={bundle.tid} "
-                                f"data=0x{bundle.result_data[d].data:x}",
-                                flush=True,
-                            )
                         return (True, bundle.result_data[d].data)
             return (False, 0)
 
@@ -749,13 +729,6 @@ class WriteBackCL(Component):
                     _oldest_mispredict_pos[tid] = _b_an
                     _oldest_mispredict_tid = tid
 
-                    if os.environ.get("BGE_DBG", ""):
-                        print(
-                            f"[WB_PRESCAN] oldest mispredict: sn={b.seqnum}"
-                            f" tid={tid} actual_target=0x{b.actual_target:x}"
-                            f" taken={b.branch_taken}",
-                            flush=True,
-                        )
             # Mark all younger completions as squashed for each thread with
             # an oldest mispredict. ic_squash (called later by up_control)
             # would do this, but we need it NOW so the main loop sees it.
@@ -862,14 +835,6 @@ class WriteBackCL(Component):
                     if _need_corr:
                         s._next_probe_b_wb_reports += 1
 
-                        if os.environ.get("BGE_DBG", ""):
-                            print(
-                                f"[WB_MISPREDICT] sn={bundle.seqnum} tid={bundle.tid}"
-                                f" actual_target=0x{bundle.actual_target:x}"
-                                f" branch_taken={bundle.branch_taken}"
-                                f" squashed={bundle.squashed}",
-                                flush=True,
-                            )
                         _invoke_mispredict_handler(
                             bundle.seqnum,
                             bundle.tid,
@@ -924,27 +889,8 @@ class WriteBackCL(Component):
                         <= s.state_squash_max_pos[bundle.tid]
                     ):
                         is_squashed = True
-                    if os.environ.get("BGE_DEBUG"):
-                        print(
-                            f"[WB_SQUASH_CHK] sn={bundle.seqnum} tid={bundle.tid} "
-                            f"bnd={bnd} max_sn={max_sn} is_squashed={is_squashed} "
-                            f"dest={bundle.wbinfo.dest_phys_reg[:bundle.dest_count]}",
-                            flush=True,
-                        )
 
                 if is_squashed:
-                    if os.environ.get("BGE_DEBUG"):
-                        print(
-                            (
-                                f"[WB_SQUASHED] sn={bundle.seqnum} tid={bundle.tid} "
-                                f"dest_count={bundle.dest_count} "
-                                f"data0=0x{bundle.result_data[0].data:x}"
-                                if bundle.dest_count > 0
-                                else f"[WB_SQUASHED] sn={bundle.seqnum} tid={bundle.tid} "
-                                f"dest_count=0"
-                            ),
-                            flush=True,
-                        )
                     # ADR 0033 §10, §15: legacy wb_wake_destreg removed.
                     # Squashed completions do NOT fire wakeup — the IQ
                     # entry was already deallocated by fu_real_complete at
@@ -1075,13 +1021,6 @@ class WriteBackCL(Component):
                                 s.rf_write[cls][w](
                                     phys_reg, bundle.result_data[d].data
                                 )
-                            if os.environ.get("BGE_DEBUG"):
-                                print(
-                                    f"[WB_RF_WRITE] sn={bundle.seqnum} "
-                                    f"pr={phys_reg} cls={cls} "
-                                    f"data=0x{bundle.result_data[d].data:x}",
-                                    flush=True,
-                                )
                     if not _is_fault and bundle.wbinfo.csr_write_valid:
                         # D9: fcsr-family CSR ops (csr_num ∈ {0x001, 0x002,
                         # 0x003}) SKIP wb_csr_write — their new value flows
@@ -1140,14 +1079,6 @@ class WriteBackCL(Component):
                         # wb_mispredict_handler port exclusively (IEW's
                         # callee interface behind it).
 
-                        if os.environ.get("BGE_DBG", ""):
-                            print(
-                                f"[WB_MISPREDICT] sn={bundle.seqnum} tid={bundle.tid}"
-                                f" actual_target=0x{bundle.actual_target:x}"
-                                f" branch_taken={bundle.branch_taken}"
-                                f" squashed={bundle.squashed}",
-                                flush=True,
-                            )
                         _invoke_mispredict_handler(
                             bundle.seqnum,
                             bundle.tid,
@@ -1250,25 +1181,7 @@ class WriteBackCL(Component):
                         # An LSQ fire site that forgets fault_info would
                         # land in the fallback SILENTLY (fault_addr
                         # semantics wrong, no error) -- batch-11's
-                        # lq_core:2939 lesson. Count always; print/raise
-                        # under PYO3_LSQ_WBCHK.
-                        if os.environ.get("PYO3_LSQ_WBCHK", "") and (
-                            _bundle_fi is None or not _bundle_fi.fault_valid
-                        ):
-                            s._next_fu_fallback_hits += 1
-                            _wbchk = os.environ["PYO3_LSQ_WBCHK"]
-                            if _wbchk == "strict":
-                                raise AssertionError(
-                                    "WBCHK: FUPool-fallback fault "
-                                    f"seqnum={bundle.seqnum} "
-                                    f"fault_type={bundle.fault_type}"
-                                )
-                            print(
-                                "[WBCHK] FUPool-fallback fault: "
-                                f"seqnum={bundle.seqnum} "
-                                f"fault_type={bundle.fault_type}",
-                                flush=True,
-                            )
+                        # lq_core:2939 lesson.
                         # R32: write the pre-allocated per-slot FaultInfo
                         # (WBToROBUpdate's default_factory builds one fresh
                         # FaultInfo per slot for THIS cycle's batch) instead
@@ -1336,12 +1249,6 @@ class WriteBackCL(Component):
                             )
                             break
 
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[WB_FFLAGS_VAL] sn={bundle.seqnum} "
-                                f"val=0x{bundle.result_data[1].data & 0xFF:x}",
-                                flush=True,
-                            )
                     _rob_update.wb_rob_update_branch_mispredict[_wb_slot] = (
                         bundle.branch_mispredict
                     )
@@ -1448,7 +1355,6 @@ class WriteBackCL(Component):
                 s.pending_squash_max_pos = [None] * s.cfg_max_threads
                 # R17: diag counters written by up_process (@update_once).
                 s._next_probe_b_wb_reports = 0
-                s._next_fu_fallback_hits = 0
             else:
                 s.state_completion_buf = (
                     s.next_completion_buf

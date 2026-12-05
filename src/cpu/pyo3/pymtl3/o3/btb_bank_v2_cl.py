@@ -58,6 +58,8 @@ from dataclasses import (
     field,
 )
 
+from typing import Optional
+
 from pymtl3 import *
 
 from .interfaces.bpu_btb_ifc_v2 import (
@@ -67,7 +69,6 @@ from .interfaces.bpu_btb_ifc_v2 import (
 )
 from .interfaces.types import BranchType
 from .params import O3Params as P
-import os as _os_pe
 
 # ---------------------------------------------------------------------------
 # Window geometry (spec §7): slots = FT_SIZE / minInstSize, with minInstSize = 2
@@ -172,7 +173,9 @@ class BTBBankV2CL(Component):
         cfg_num_threads=1,
         cfg_num_banks=1,
         cfg_bank_id=0,
+        cfg_pool_evict_debug=False,
     ):
+        s._cfg_pool_evict_debug = cfg_pool_evict_debug
         s._cfg_num_sets_global = cfg_num_sets
         s._cfg_ways = cfg_ways
         s._cfg_tag_bits = cfg_tag_bits
@@ -374,7 +377,14 @@ class BTBBankV2CL(Component):
         # ------------------------------------------------------------------
         # Layer 1 — pending_* (written only by the CalleeIfcCL methods below).
         # ------------------------------------------------------------------
-        s._pending_read = None  # BTBWindowReq — this cycle's window read
+        # cl_check: const_func
+        def _make_pending_read() -> Optional[BTBWindowReq]:
+            """This cycle's window-read slot: empty (None) until
+            a window_req lands its request. The annotation
+            declares the payload type the None seed cannot."""
+            return None
+
+        s._pending_read = _make_pending_read()
         # ADR-0050 D1, and the finding that makes this step more than a rename:
         # this was ONE array-wide triple gating `window_req.rdy()`, so reads were
         # serialized across the whole array no matter how many banks existed --
@@ -698,7 +708,7 @@ class BTBBankV2CL(Component):
                 for set_idx in range(s._cfg_bank_sets):
                     s._state_lru[set_idx] = _make_lru_row()
                     s._next_lru[set_idx] = _make_lru_row()
-                s._pending_read = None
+                s._pending_read = _make_pending_read()
                 s._pending_mru = False
                 s._pending_mru_set = 0
                 s._pending_mru_way = 0
@@ -1289,7 +1299,7 @@ class BTBBankV2CL(Component):
                 if victim == keep_way:
                     continue
 
-                if _os_pe.environ.get("BTB_POOL_EVICT_DEBUG"):
+                if s._cfg_pool_evict_debug:
                     # R24: no dynamic allocation even inside a diagnostic — the
                     # list is pre-allocated to the way's cell count and indexed.
                     lost = [""] * s._cfg_slots

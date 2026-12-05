@@ -46,9 +46,10 @@ from .params import O3Params as P
 # TEMPORARY verification counters (Design B load-side `older_stores_scanned`
 # selector non-vacuity; task 3d of the ADR-0042 correction).  Module-level
 # ints, deliberately NOT model state (the same probe idiom plan §15 used for
-# the OCC_PROBE), so they add no registered variables.  Read by the
-# LSQ_AGE_CHECK periodic summary in up_process_lq_dump; a fresh process per
-# test is assumed (sun/sched_bisect runner), so they start at zero.
+# the OCC_PROBE), so they add no registered variables.  A fresh process per
+# test is assumed (sun/sched_bisect runner), so they start at zero.  (The
+# LSQ_AGE_CHECK summary that read them was removed with the env-gated
+# debug, 2026-12-04; the ungated Design B checker still maintains them.)
 _BIT_PROBE = {
     "pop_blocked": 0,  # LQ pops held because the entry bit was UNSET
     "pop_released": 0,  # LQ pops that proceeded (bit SET)
@@ -589,12 +590,6 @@ class LQCoreCL(Component):
                     and slot["cluster_id"] == cluster_id
                     and slot["iq_local_id"] == iq_local_id
                 ):
-                    if os.environ.get("BGE_DEBUG"):
-                        print(
-                            f"[LQ_CANCEL] l1 slot={j} "
-                            f"cluster={cluster_id} iq={iq_local_id}",
-                            flush=True,
-                        )
                     slot["valid"] = False  # cl_check: allow=R15
                     slot["cluster_id"] = 0  # cl_check: allow=R15
                     slot["iq_local_id"] = 0  # cl_check: allow=R15
@@ -606,12 +601,6 @@ class LQCoreCL(Component):
                     and slot["cluster_id"] == cluster_id
                     and slot["iq_local_id"] == iq_local_id
                 ):
-                    if os.environ.get("BGE_DEBUG"):
-                        print(
-                            f"[LQ_CANCEL] l2 slot={j} "
-                            f"cluster={cluster_id} iq={iq_local_id}",
-                            flush=True,
-                        )
                     slot["valid"] = False  # cl_check: allow=R15
                     slot["cluster_id"] = 0  # cl_check: allow=R15
                     slot["iq_local_id"] = 0  # cl_check: allow=R15
@@ -695,9 +684,10 @@ class LQCoreCL(Component):
             return {}
 
         # Pending requests (Layer 1)
-        # ANALYZER-DIAG (env-gated LRSC_DEBUG cycle counter).  R_VAR/R14
-        # advice (plan-set fv-lsq P6): renamed _diag_cycle -> _state_diag_cycle
-        # — its only write context is up_clear (@update_ff).
+        # ANALYZER-DIAG: cycle counter (LRSC_DEBUG apparatus; the env-gated
+        # advance in up_clear was removed 2026-12-04 — retained diag state,
+        # written only at init/reset).  R_VAR/R14 advice (plan-set fv-lsq
+        # P6): renamed _diag_cycle -> _state_diag_cycle.
         s._state_diag_cycle = 0
         # Batch3-fix: multi-slot insert queue + per-tid tail/count delta
         # (the single-slot pending_insert_* scalars let same-cycle call
@@ -1442,18 +1432,6 @@ class LQCoreCL(Component):
                             # load's L1/L2 speculation slots (pending_*
                             # write — R19 compliant). R24: pre-allocated
                             # array + count replaces dynamic .append.
-                            if os.environ.get("BGE_DEBUG") or os.environ.get(
-                                "BGE_EAC_DEBUG"
-                            ):
-                                print(
-                                    f"[LQ_FORCE_ACK_SKIP] seq={e['seqnum']} "
-                                    f"cluster={e['cluster_id']} "
-                                    f"iq={e['iq_local_id']} "
-                                    f"issued={e['lda_issued']} "
-                                    f"completed={e['completed']} "
-                                    f"shift_clear=queued",
-                                    flush=True,
-                                )
                             s.pending_force_ack_keys_cluster[
                                 s.pending_force_ack_keys_count
                             ] = e["cluster_id"]
@@ -1467,18 +1445,7 @@ class LQCoreCL(Component):
                             # real/squash completion which acked its
                             # dependents, and its shift-reg slots popped
                             # naturally.
-                            if os.environ.get("BGE_DEBUG") or os.environ.get(
-                                "BGE_EAC_DEBUG"
-                            ):
-                                print(
-                                    f"[LQ_FORCE_ACK_SKIP] seq={e['seqnum']} "
-                                    f"cluster={e['cluster_id']} "
-                                    f"iq={e['iq_local_id']} "
-                                    f"issued={e['lda_issued']} "
-                                    f"completed={e['completed']} "
-                                    f"shift_clear=none",
-                                    flush=True,
-                                )
+                            pass
                         # else: un-issued load (lda_issued=False) — never
                         # entered a shift register; its IQ slot is freed by
                         # the Q12-for-LDA fast path at NOP-issue. Silent.
@@ -1621,12 +1588,6 @@ class LQCoreCL(Component):
                                 entry["cluster_id"], entry["iq_local_id"]
                             )
                             # Bug 5: fire LSQExecuteRespBundle (not 3 positional args)
-                            if os.environ.get("BGE_DEBUG"):
-                                print(
-                                    f"[LQ_COMP] seq={entry['seqnum']} pr={entry['dest_phys_reg']} "
-                                    f"site=nonsplit",
-                                    flush=True,
-                                )
                             s.lsq_execute_resp(
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
@@ -1708,12 +1669,6 @@ class LQCoreCL(Component):
                                 entry["cluster_id"], entry["iq_local_id"]
                             )
                             # Bug 5: fire LSQExecuteRespBundle (not 3 positional args)
-                            if os.environ.get("BGE_DEBUG"):
-                                print(
-                                    f"[LQ_COMP] seq={entry['seqnum']} pr={entry['dest_phys_reg']} "
-                                    f"site=nonsplit",
-                                    flush=True,
-                                )
                             s.lsq_execute_resp(
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
@@ -1768,15 +1723,6 @@ class LQCoreCL(Component):
                             entry["data"] = s.pending_dcache_resp_data
                             entry["completed"] = True
                             entry["fsm"] = "complete"
-                            if os.environ.get("LRSC_DEBUG") and entry.get(
-                                "is_lr"
-                            ):
-                                print(
-                                    f"[LRSC_LR_DC] cyc={getattr(s, '_state_diag_cycle', 0)} "
-                                    f"lq_idx={lq_idx} seq={entry['seqnum']} pc=0x{entry['pc']:x} "
-                                    f"dc_data=0x{s.pending_dcache_resp_data:x}",
-                                    flush=True,
-                                )
                             # C3: clear stale-translation flag on D-Cache response
                             # (full re-execution complete: DTLB -> D-Cache -> clear,
                             # Spec §3.11).  This is the ONLY site that clears
@@ -1790,12 +1736,6 @@ class LQCoreCL(Component):
                             )
                             # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                             # C9: no try/except — direct factory call.
-                            if os.environ.get("BGE_DEBUG"):
-                                print(
-                                    f"[LQ_COMP] seq={entry['seqnum']} pr={entry['dest_phys_reg']} "
-                                    f"site=nonsplit",
-                                    flush=True,
-                                )
                             s.lsq_execute_resp(
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
@@ -2410,7 +2350,8 @@ class LQCoreCL(Component):
                     # verdict is computed side-by-side from the same inputs at
                     # the same site and MUST AGREE.  The counters and the raise
                     # are UNCONDITIONAL (counter state is not env-dependent);
-                    # only the per-event trace print is env-gated.
+                    # its per-event trace print was env-gated and is removed
+                    # (env-debug removal, 2026-12-04).
                     s._next_b_agechk_scans += 1
 
                     # Part B (defensive hardening, plan §3.3, Spec §3.7
@@ -2539,7 +2480,8 @@ class LQCoreCL(Component):
                         # state + raise are not env-dependent): the seqnum read
                         # feeds no functional decision, only this check, and a
                         # divergence is a HARD RAISE with full context.  Only
-                        # the verbose print is env-gated.  A bit-SET entry's
+                        # the verbose print was env-gated; removed 2026-12-04.
+                        # A bit-SET entry's
                         # seqnum verdict must agree (bit set => the load is
                         # older => seqnum(L) < seqnum(S), so old_younger=False
                         # == load_younger).
@@ -2554,25 +2496,6 @@ class LQCoreCL(Component):
                             s._next_b_agechk_new_younger += 1
                         if old_younger != load_younger:
                             s._next_b_agechk_mismatch += 1
-                            if os.environ.get("LSQ_AGE_CHECK"):
-                                print(
-                                    "[LSQ_AGE_CHECK] MISMATCH "
-                                    f"load_sn={entry['seqnum']} "
-                                    f"load_rob_idx={entry.get('rob_idx', -1)} "
-                                    f"load_sq_idx={idx} "
-                                    f"load_sq_snap={entry['sq_snap']} "
-                                    f"store_sn={s.pending_violation_store_seq} "
-                                    f"store_sq_idx="
-                                    f"{s.pending_violation_lq_head} "
-                                    f"store_sq_alloc="
-                                    f"{s.pending_violation_store_sq_alloc} "
-                                    f"store_canwb="
-                                    f"{s.pending_violation_store_canwb} "
-                                    f"seqnum_verdict={old_younger} "
-                                    f"snapshot_verdict={load_younger} "
-                                    f"d_sq={d_sq}",
-                                    flush=True,
-                                )
                             raise RuntimeError(
                                 "Design B shadow-checker MISMATCH: the "
                                 "retired seqnum age key and the new "
@@ -2637,16 +2560,6 @@ class LQCoreCL(Component):
                     s.pending_violation_seqnum = violator_seqnum
                     if violation_found:
                         s._next_b_agechk_violations += 1
-                        if os.environ.get("DF_TRACE_P175"):
-                            if os.environ.get("DF_TRACE_P175"):
-                                print(
-                                    f"[LQ_VIOL] store_sn={s.pending_violation_store_seq} "
-                                    f"store_pc=0x{s.pending_violation_store_pc:x} "
-                                    f"store_pa=0x{s.pending_violation_store_pa:x} "
-                                    f"violator_sn={violator_seqnum} "
-                                    f"violator_pc=0x{violator_pc:x}",
-                                    flush=True,
-                                )
                         # Stage sticky state for @update_ff commit (per-thread)
                         s.pending_violation_commit = True
                         s.pending_violation_commit_tid = vtid
@@ -2705,13 +2618,6 @@ class LQCoreCL(Component):
                         entry["stalling_store_seq"] = 0
                         entry["eff_addr_valid"] = True
                         entry["fsm"] = "translated"  # re-trigger Stage B
-                        if os.environ.get("LRSC_DEBUG"):
-                            print(
-                                f"[LRSC_UNSTALL] cyc={getattr(s, '_state_diag_cycle', 0)} "
-                                f"lq_idx={idx} seq={entry['seqnum']} pc=0x{entry['pc']:x} "
-                                f"notify_seq={notify_seq}",
-                                flush=True,
-                            )
                 s.pending_store_complete_notify = False
                 s.pending_store_complete_notify_seqnum = 0
 
@@ -2759,14 +2665,6 @@ class LQCoreCL(Component):
                             continue
                         if entry["pending_producers"] > 0:
                             entry["pending_producers"] -= 1
-                            if os.environ.get("LRSC_DEBUG"):
-                                print(
-                                    f"[LRSC_UNSTALDEC] cyc={getattr(s, '_state_diag_cycle', 0)} "
-                                    f"bcast_sq={sq_idx} lq={lq_idx} "
-                                    f"lseq={entry['seqnum']} "
-                                    f"pp_now={entry['pending_producers']}",
-                                    flush=True,
-                                )
                             if entry["pending_producers"] == 0 and entry.get(
                                 "stalled", False
                             ):
@@ -3057,13 +2955,6 @@ class LQCoreCL(Component):
                     entry["data"] = fwd_data
                     entry["completed"] = True
                     entry["fsm"] = "complete"
-                    if os.environ.get("LRSC_DEBUG") and entry.get("is_lr"):
-                        print(
-                            f"[LRSC_LR_FWD] cyc={getattr(s, '_state_diag_cycle', 0)} "
-                            f"lq_idx={idx} seq={seqnum} pc=0x{entry['pc']:x} "
-                            f"fwd_data=0x{fwd_data:x}",
-                            flush=True,
-                        )
                     # D4-race fix (ADR 0033 §12 Q15): cancel the completing
                     # load's L1/L2 speculation shift entry so its late pop is
                     # silent (see split-merge sites). A forward hit had an L2
@@ -3116,13 +3007,6 @@ class LQCoreCL(Component):
                     entry["stalling_store_seq"] = fwd_stalling_seq
                     entry["eff_addr_valid"] = False
                     entry["fsm"] = "stalled"
-                    if os.environ.get("LRSC_DEBUG"):
-                        print(
-                            f"[LRSC_STALL] cyc={getattr(s, '_state_diag_cycle', 0)} "
-                            f"lq_idx={idx} seq={seqnum} pc=0x{entry['pc']:x} "
-                            f"on_store_seq={fwd_stalling_seq} fwd_hit={fwd_hit}",
-                            flush=True,
-                        )
                 else:
                     # Stage C: no forward -> D-Cache load request
                     if _dc_left < 1:
@@ -3211,12 +3095,6 @@ class LQCoreCL(Component):
                 # D4-race fix: carry the producing load's seqnum so the IQ
                 # can suppress a stale fire on seqnum mismatch (recycled
                 # local index).
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[L2_POP] cluster={pop_slot['cluster_id']} "
-                        f"iq={pop_slot['iq_local_id']} seq={pop_slot['seqnum']}",
-                        flush=True,
-                    )
                 s.fu_early_complete(
                     pop_slot["cluster_id"],
                     pop_slot["iq_local_id"],
@@ -3885,81 +3763,12 @@ class LQCoreCL(Component):
                         if 0 <= pp_idx < s.cfg_lq_size:
                             s.state_lq[pp_idx]["pending_producers"] = pp_count
                     s.pending_producer_updates_count = 0
-                # ANALYZER-DIAG (env-gated): cycle counter for LRSC debug
-                # traces.  fv-lsq (plan-set P6): the counter increment stays
-                # in @update_ff (R14 advice — its write context); the
-                # dump/print side effects moved to up_process_lq_dump
-                # (@update_once) because print() in @update_ff is R_FV08.
-                # The counter is now a registered variable (renamed per
-                # R_VAR advice), so plain reads replace the getattr() guards.
-                # Design B shadow checker: the cycle counter also advances
-                # under LSQ_AGE_CHECK so the periodic checker summary below is
-                # guaranteed to print (a zero-evaluation run must still be
-                # quotable — plan §13.3 non-vacuity).
-                if os.environ.get("LRSC_DEBUG") or os.environ.get(
-                    "LSQ_AGE_CHECK"
-                ):
-                    s._state_diag_cycle = s._state_diag_cycle + 1
 
         s.up_clear = up_clear
 
-        # ANALYZER-DIAG (env-gated LRSC_DEBUG): LQ-dump builder + print site.
-        # fv-lsq (plan-set P6): moved out of up_clear (@update_ff) — print()
-        # is a side effect forbidden in a transition function (R_FV08) — into
-        # a dedicated @update_once.  The dump buffer is PRE-ALLOCATED to the
-        # exact static bound cfg_lq_size (one element per LQ entry, written
-        # append-iff-valid by index + count) instead of _parts.append()
-        # (R24).  Dead in normal runs (env gate); output text is identical to
-        # the pre-move dump.
         @update_once
         def up_process_lq_dump():
-            if os.environ.get("LRSC_DEBUG"):
-                if (s._state_diag_cycle % 500) == 0:
-                    _parts = [""] * s.cfg_lq_size
-                    _pn = 0
-                    for _i in range(s.cfg_lq_size):
-                        _le = s.state_lq[_i]
-                        if _le.get("valid", False):
-                            _parts[_pn] = (
-                                f"i{_i}:s{_le['seqnum']}:{_le['fsm']}"
-                                f"{'E' if _le.get('eff_addr_valid') else 'e'}"
-                                f"{'S' if _le.get('stalled') else ''}"
-                                f"snap{_le.get('sq_snap', 0)}"
-                                f"pp{_le.get('pending_producers', 0)}"
-                                f"w{_le.get('waiting_sq_idx', -1)}"
-                                f"sss{_le.get('stalling_store_seq', 0)}"
-                                f"{'C' if _le.get('completed') else ''}"
-                            )
-                            _pn += 1
-                    print(
-                        f"[LQ_DUMP] cyc={s._state_diag_cycle} "
-                        f"count={s.state_lq_count[0]} "
-                        f"head={s.state_lq_head[0]} tail={s.state_lq_tail[0]} "
-                        f"{' '.join(_parts[:min(_pn, 14)])}",
-                        flush=True,
-                    )
-            # Design B shadow-checker periodic summary (plan §13.3): printed
-            # under LSQ_AGE_CHECK every 2000 cycles AND at cycle 0, so even a
-            # run with ZERO evaluations yields a quotable line (silence must
-            # never be mistaken for agreement).  `mismatches` MUST be 0.
-            if os.environ.get("LSQ_AGE_CHECK") and (
-                s._state_diag_cycle % 2000
-            ) == 0:
-                print(
-                    f"[LSQ_AGE_CHECK] cyc={s._state_diag_cycle} "
-                    f"scans={s._next_b_agechk_scans} "
-                    f"evals={s._next_b_agechk_evals} "
-                    f"seqnum_younger={s._next_b_agechk_old_younger} "
-                    f"snapshot_younger={s._next_b_agechk_new_younger} "
-                    f"mismatches={s._next_b_agechk_mismatch} "
-                    f"violations={s._next_b_agechk_violations} "
-                    # TEMPORARY probe (task 3d): load-side selector
-                    # non-vacuity.
-                    f"bit_pop_blocked={_BIT_PROBE['pop_blocked']} "
-                    f"bit_pop_released={_BIT_PROBE['pop_released']} "
-                    f"bit_scan_skipped={_BIT_PROBE['scan_skipped']}",
-                    flush=True,
-                )
+            pass  # env-gated diagnostic body removed (env-debug removal, 2026-12-04)
 
         s.up_process_lq_dump = up_process_lq_dump
 

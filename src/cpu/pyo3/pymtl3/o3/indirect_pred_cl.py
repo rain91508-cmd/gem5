@@ -155,13 +155,16 @@ class SimpleIndirectPredictorCL(Component):
             """Local helper for creating default target entries."""
             return IPredTargetEntry()
 
+        # cl_check: const_func
+        def _make_target_cache_initial():
+            """Target cache initial value: all sets, all default entries."""
+            return [
+                [_make_target_entry() for _ in range(s.cfg_assoc)]
+                for _ in range(s.cfg_num_sets)
+            ]
+
         # Target cache: list of sets, each set is a list of ways (dicts)
-        s._state_target_cache = [0] * (cfg_num_entries // cfg_assoc)
-        for i in range(s.cfg_num_sets):
-            ways = [0] * s.cfg_assoc
-            for j in range(s.cfg_assoc):
-                ways[j] = _make_target_entry()
-            s._state_target_cache[i] = ways
+        s._state_target_cache = _make_target_cache_initial()
 
         # LRU counters per set (valid permutation: 0, 1, ..., assoc-1 per set)
         # cl_check: const_func
@@ -426,12 +429,7 @@ class SimpleIndirectPredictorCL(Component):
         def up_ipred_ff():
             if s.reset:
                 # Reset target cache (matching construct initial)
-                s._state_target_cache = [0] * (cfg_num_entries // cfg_assoc)
-                for set_idx in range(s.cfg_num_sets):
-                    ways = [0] * s.cfg_assoc
-                    for way_idx in range(s.cfg_assoc):
-                        ways[way_idx] = _make_target_entry()
-                    s._state_target_cache[set_idx] = ways
+                s._state_target_cache = _make_target_cache_initial()
                 # Reset LRU (matching construct initial)
                 s._state_lru = _make_lru_initial()
                 # Reset per-thread GHR and path history (whole-array matching construct initial)

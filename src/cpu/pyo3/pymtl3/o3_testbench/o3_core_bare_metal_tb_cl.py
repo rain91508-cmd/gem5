@@ -572,12 +572,6 @@ class O3CoreBareMetalTbCL(Component):
                     pass
                 else:
                     s.mem_write(pa, size=req.size, data=req.data)
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[TB_STORE] cyc={s._dbg_cycle} pa=0x{pa:x} size={req.size} "
-                        f"data=0x{req.data:x} idx={req.idx}",
-                        flush=True,
-                    )
                 resp = StoreDCacheResp(
                     idx=req.idx,
                     is_frag1=req.is_frag1,
@@ -603,12 +597,6 @@ class O3CoreBareMetalTbCL(Component):
             for req in s._dcache_load_pending:
                 pa = s._norm_addr(req.paddr)
                 data = s.mem_read(pa, size=req.size)
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[TB_LOAD] cyc={s._dbg_cycle} pa=0x{pa:x} size={req.size} "
-                        f"data=0x{data:x} idx={req.idx}",
-                        flush=True,
-                    )
                 resp = LoadDCacheResp(
                     idx=req.idx,
                     is_frag1=req.is_frag1,

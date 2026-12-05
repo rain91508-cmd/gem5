@@ -1003,18 +1003,6 @@ class DecodeCL(Component):
             effective_count = committed_count + pending_pushes
 
 
-            if os.environ.get("BGE_DEBUG") and pending_pops == 0:
-                _head_pc = 0
-                if committed_count > 0 and s._state_pb_head[tid] != 0:
-                    _h = s._state_pb_data[s._state_pb_head[tid]]
-                    if _h is not None:
-                        _head_pc = _h.fd_inst_pc
-                print(
-                    f"[PB_POP_HEAD] tid={tid} committed={committed_count} "
-                    f"pending_pushes={pending_pushes} "
-                    f"head_pc=0x{_head_pc:x}",
-                    flush=True,
-                )
 
             if effective_count <= pending_pops:
                 return None
@@ -1050,19 +1038,6 @@ class DecodeCL(Component):
             State mutation deferred to @update_ff (up_decode).
             """
 
-            if os.environ.get("BGE_DEBUG"):
-                _committed = s._state_pb_count[tid]
-                _pending_p = sum(
-                    1
-                    for i in range(cfg_decode_width)
-                    if s._pending_pb_push_buf_valid[i]
-                    and s._pending_pb_push_buf_tid[i] == tid
-                )
-                print(
-                    f"[PB_FLUSH] tid={tid} committed={_committed} "
-                    f"pending_pushes={_pending_p}",
-                    flush=True,
-                )
             s._pending_pb_flush_tid[tid] = tid
             s._pending_pb_flush_valid[tid] = True
 
@@ -1430,15 +1405,6 @@ class DecodeCL(Component):
                 inst.fd_inst_flat_src_reg = src_regs[: P.MaxSrcRegs]
                 inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
 
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[DEC_FFLAGS] seq={inst.fd_inst_seqnum} "
-                        f"pc=0x{inst.fd_inst_pc:x} nsrc={inst.fd_inst_num_srcs} "
-                        f"ndst={inst.fd_inst_num_dests} "
-                        f"src1_rc={src_regs[1].reg_class if inst.fd_inst_num_srcs>1 else -1} "
-                        f"dst1_rc={dest_regs[1].reg_class if inst.fd_inst_num_dests>1 else -1}",
-                        flush=True,
-                    )
 
             # Per-field: isNop (Spec Section 1.3)
             # RISC-V: opClass "No_OpClass" is used by fence/sync instructions
@@ -2017,16 +1983,7 @@ class DecodeCL(Component):
                         tid = inst.fd_inst_tid
                         if tid < s._cfg_max_threads:
                             _pb_push_tail(tid, inst)
-                            # BGE_DEBUG: trace every push to pb
 
-                            if os.environ.get("BGE_DEBUG"):
-                                _seq_p = inst.fd_inst_seqnum
-                                _pc_p = inst.fd_inst_pc
-                                print(
-                                    f"[DEC_PB_PUSH] tid={tid} seq={_seq_p} "
-                                    f"pc=0x{_pc_p:x}",
-                                    flush=True,
-                                )
 
             # -----------------------------------------------------------------
             # Transition Squashing → Running (Spec Section 6.3)
@@ -2098,20 +2055,7 @@ class DecodeCL(Component):
                     if inst is None:
                         break
 
-                    # BGE_DEBUG: trace every instruction popped from pb
 
-                    if os.environ.get("BGE_DEBUG"):
-                        _seq_d = inst.fd_inst_seqnum
-                        _pc_d = inst.fd_inst_pc
-                        _sq_d = inst.fd_inst_squashed
-                        _ftq_br = inst.fd_inst_ftq_is_branch
-                        _pred_t = inst.fd_inst_pred_taken
-                        print(
-                            f"[DEC_POP] tid={selected_tid} seq={_seq_d} "
-                            f"pc=0x{_pc_d:x} squash={_sq_d} "
-                            f"ftq_is_br={_ftq_br} pred_taken={_pred_t}",
-                            flush=True,
-                        )
 
                     # Skip squashed instructions (Spec Section 3.2)
                     if inst.fd_inst_squashed:
@@ -2153,19 +2097,6 @@ class DecodeCL(Component):
                             # be popped from pb but never forwarded, leaving a
                             # "hole" in the seqnum stream and preventing Commit
                             # from making progress.
-                            if os.environ.get("BGE_DEBUG"):
-                                _br_m = bool(
-                                    _bpu_req.dec_bpu_branch_mispredict
-                                )
-                                _npc = _bpu_req.dec_bpu_next_pc
-                                print(
-                                    f"[DEC_MISPRED] tid={selected_tid} "
-                                    f"seq={inst.fd_inst_seqnum} "
-                                    f"pc=0x{inst.fd_inst_pc:x} "
-                                    f"br_mispred={_br_m} "
-                                    f"next_pc=0x{_npc:x}",
-                                    flush=True,
-                                )
                             dr_inst = _convert_to_decode_rename(inst)
                             _dr_push_tail(selected_tid, dr_inst)
                             decoded_insts[count] = dr_inst

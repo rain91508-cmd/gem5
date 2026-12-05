@@ -406,12 +406,6 @@ class IntIQCL(Component):
             # 3b), so the entry will be valid by the time the consumer bit
             # is set. The @update_ff block also re-checks validity defensively.
             if 0 <= producer_local_idx < s.cfg_iq_size:
-                if os.environ.get("BGE_DEBUG") and consumer_global_id == 37:
-                    print(
-                        f"[INTIQ_ADDC37] producer_idx={producer_local_idx} "
-                        f"consumer_gid=37 — setting bit37 on this producer's consumer_mask",
-                        flush=True,
-                    )
                 # R24: pre-allocated array + count (no .append).
                 s.pending_add_consumers[s.pending_add_consumers_count] = (
                     producer_local_idx,
@@ -485,16 +479,6 @@ class IntIQCL(Component):
         def _fu_real_complete_method(producer_local_idx):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
-                if os.environ.get("BGE_DEBUG") and (
-                    entry["consumer_mask"] & (1 << 37)
-                ):
-                    print(
-                        f"[INTIQ_RTC_BR37] idx={producer_local_idx} valid={entry['valid']} "
-                        f"issued={entry['issued']} seq={entry['seqnum']} "
-                        f"consumer_mask=0x{entry['consumer_mask']:x} "
-                        f"acked_mask=0x{entry['acked_mask']:x} — bit37 SET",
-                        flush=True,
-                    )
                 if entry["valid"]:
                     # Capture wakeup mask combinationally (ADR 0033 §10)
                     wakeup_mask = entry["consumer_mask"] & ~entry["acked_mask"]
@@ -549,12 +533,6 @@ class IntIQCL(Component):
         # AND the producer_seqnum matches the expected seqnum.
         # -------------------------------------------------------------------
         def _wb_wakeup_method(producer_gid, producer_seqnum, wakeup_mask):
-            if os.environ.get("BGE_DEBUG") and (wakeup_mask & (1 << 37)):
-                print(
-                    f"[INTIQ_WBWK37] pgid={producer_gid} pseq={producer_seqnum} mask=0x{wakeup_mask:x} bit37(br gid=37) SET "
-                    f"— wakeup reaches Int/Branch IQ",
-                    flush=True,
-                )
             # R24: pre-allocated array + count (no .append).
             s.pending_wakeups[s.pending_wakeups_count] = (
                 producer_gid,

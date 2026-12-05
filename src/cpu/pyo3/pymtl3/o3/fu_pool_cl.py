@@ -31,9 +31,6 @@ import sys
 from enum import Enum
 from types import SimpleNamespace
 
-# DEBUG: verify env var is loaded
-if os.environ.get("BGE_DEBUG"):
-    print("[FU_POOL_LOAD] BGE_DEBUG is set, module loaded", flush=True)
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -222,51 +219,6 @@ def _tval_insn_encoding(inst):
     return _w & (0xFFFF if (_w & 0x3) != 0x3 else 0xFFFFFFFF)
 
 
-def _fsgnj_spec_check(inst_name, fs1_bits, fs2_bits, actual_fd):
-    """BGE_DEBUG: verify an fsgnj-family compute against RISC-V spec §8.4.
-
-    Called only for Fsgnj*/Fsgnjn*/Fsgnjx* instruction names. Prints a
-    comparison line; returns True on match, False on mismatch.
-
-    Spec formulas (sign_mask per FLEN; s=0x80000000, d=0x8000000000000000,
-    h=0x8000). Magnitude ALWAYS from rs1; only the sign bit varies:
-      FSGNJ:  Fd = (Fs2 & sign_mask) | (Fs1 & ~sign_mask)   (sign from rs2)
-      FSGNJN: Fd = ((~Fs2) & sign_mask) | (Fs1 & ~sign_mask) (negated sign rs2)
-      FSGNJX: Fd = ((Fs1^Fs2) & sign_mask) | (Fs1 & ~sign_mask) (XOR signs)
-    (Cross-checked against Spike gold: fsgnj.d(0x123456789abcdef0,
-    0xffffffffffffffff) = 0x923456789abcdef0.)
-    """
-    suffix = inst_name.rsplit("_", 1)[-1]  # 's' | 'd' | 'h'
-    widths = {
-        "s": (0xFFFFFFFF, 0x80000000),
-        "d": (0xFFFFFFFFFFFFFFFF, 0x8000000000000000),
-        "h": (0xFFFF, 0x8000),
-    }
-    if suffix not in widths:
-        print(f"[FSGNJ_SPEC] {inst_name}: unknown width suffix", flush=True)
-        return False
-    value_mask, sign_mask = widths[suffix]
-    fs1 = fs1_bits & value_mask
-    fs2 = fs2_bits & value_mask
-    if inst_name.startswith("Fsgnj_"):
-        expected = (fs2 & sign_mask) | (fs1 & ~sign_mask)
-    elif inst_name.startswith("Fsgnjn_"):
-        expected = ((~fs2) & sign_mask) | (fs1 & ~sign_mask)
-    elif inst_name.startswith("Fsgnjx_"):
-        expected = ((fs1 ^ fs2) & sign_mask) | (fs1 & ~sign_mask)
-    else:
-        print(f"[FSGNJ_SPEC] {inst_name}: not an fsgnj-family op", flush=True)
-        return False
-    expected &= value_mask
-    actual = actual_fd & value_mask
-    ok = expected == actual
-    print(
-        f"[FSGNJ_SPEC] {inst_name} fs1=0x{fs1:016x} fs2=0x{fs2:016x} "
-        f"actual=0x{actual:016x} expected=0x{expected:016x} "
-        f"{'OK' if ok else 'MISMATCH'}",
-        flush=True,
-    )
-    return ok
 
 
 # --------------------------------------------------------------------------
@@ -348,22 +300,10 @@ def _nan_box_fp_operand(val, width, seq=None):
     """
     if width == 32:
         if (val >> 32) != 0xFFFFFFFF:
-            if os.environ.get("BGE_DEBUG"):
-                print(
-                    f"[NAN_BOX] seq={seq} high32=0x{val >> 32:08x} != 0xffffffff "
-                    f"-> canonical qNaN 0x7fc00000",
-                    flush=True,
-                )
             return 0x7FC00000
         return val & 0xFFFFFFFF
     if width == 16:
         if (val >> 16) != 0xFFFFFFFFFFFF:
-            if os.environ.get("BGE_DEBUG"):
-                print(
-                    f"[NAN_BOX] seq={seq} high48=0x{val >> 16:012x} != "
-                    f"0xffffffffffff -> canonical h-NaN 0x7e00",
-                    flush=True,
-                )
             return 0x7E00
         return val & 0xFFFF
     return val
@@ -391,35 +331,11 @@ class FUPoolCL(Component):
         because @update_ff reset replaces the list — closure would
         point to the stale list.
         """
-        # DEBUG: trace at method entry (before valid check)
-
-        if os.environ.get("BGE_DEBUG"):
-            _v = req.valid
-            _sq = req.squashed
-            _pc = req.inst.pc if req.inst else 0
-            _sn = req.seqnum
-            print(
-                f"[FU_ENTRY] seq={_sn} pc=0x{_pc:x} cluster={cluster_name} "
-                f"valid={_v} squash={_sq}",
-                flush=True,
-            )
+        
         if not req.valid:
             return
         fu_idx = req.fu_idx
-        # DEBUG: trace all fu_operand calls that pass valid check
-        if os.environ.get("BGE_DEBUG"):
-            _cat = (
-                req.inst.category if req.inst else "?"
-            )
-            _opc = (
-                req.inst.op_class if req.inst else "?"
-            )
-            print(
-                f"[FU_DBG] seq={_sn} pc=0x{_pc:x} cluster={cluster_name} "
-                f"cat={_cat} opc={_opc} squash={_sq}",
-                flush=True,
-            )
-        # Access pending_compute directly from s to avoid stale closure
+                # Access pending_compute directly from s to avoid stale closure
         if cluster_name == Cluster.INT:
             bundle = s.pending_compute_int[fu_idx]
         elif cluster_name == Cluster.FLOAT:
@@ -496,16 +412,6 @@ class FUPoolCL(Component):
                     s.pending_fast_path_completes_count
                 ] = (req.wbinfo.cluster_id, req.wbinfo.iq_local_id)
                 s.pending_fast_path_completes_count += 1
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        "[FU_FP_COMPLETE] cluster=",
-                        req.wbinfo.cluster_id,
-                        "iq_local=",
-                        req.wbinfo.iq_local_id,
-                        "seq=",
-                        req.seqnum,
-                        flush=True,
-                    )
             return
 
         # Normal path: call inst.compute(operands) + extract_results
@@ -581,16 +487,6 @@ class FUPoolCL(Component):
                     )
                 )
 
-            # BGE_DEBUG: fsgnj-family spec check (RISC-V §8.4).
-            if os.environ.get("BGE_DEBUG"):
-                _fsgnj_name = req.inst.pyisa_class
-                if _fsgnj_name.startswith("Fsgnj"):
-                    _fsgnj_spec_check(
-                        _fsgnj_name,
-                        getattr(operands, "src_val_0", 0),
-                        getattr(operands, "src_val_1", 0),
-                        getattr(result, "result_0", 0),
-                    )
 
             # mstatus.FS=off illegal-instruction trap (plan-set
             # 2026-08-12 FS-trap gap, FUPool §2.4 extension): RISC-V
@@ -924,33 +820,8 @@ class FUPoolCL(Component):
                 # (bundle.actual_target is consumed by WriteBack for
                 # both the mispredict redirect and the fault_addr.)
 
-            # DEBUG: trace ALL instructions in the addi loop body range
-
+            
             _pc_val = req.inst.pc
-            if os.environ.get("BGE_DEBUG"):
-                _npc_val = req.inst.npc
-                _pt = req.inst.pred_target
-                _bt = extracted.branch_taken if extracted else None
-                _at = extracted.actual_target if extracted else None
-                _od = req.operands_data
-                _s0 = _od[0] if len(_od) > 0 else 0
-                _s1 = _od[1] if len(_od) > 1 else 0
-                _rd = (
-                    extracted.dest_vals[0]
-                    if (extracted and len(extracted.dest_vals) > 0)
-                    else None
-                )
-                print(
-                    f"[EXE_DBG] seq={req.seqnum} pc=0x{_pc_val:x} "
-                    f"cls={req.inst.pyisa_class} "
-                    f"rd={_rd} "
-                    f"bt={_bt} at=0x{_at if _at else 0:x} "
-                    f"pred=0x{_pt:x} "
-                    f"squash={req.squashed} "
-                    f"src0=0x{_s0 & 0xFFFFFFFFFFFFFFFF:x} "
-                    f"src1=0x{_s1 & 0xFFFFFFFFFFFFFFFF:x}",
-                    flush=True,
-                )
 
             # Populate bundle
             bundle.valid = True
@@ -1073,16 +944,6 @@ class FUPoolCL(Component):
                             ) & 0xFF
                         bundle.result_data[_fd].valid = True
 
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[FU_FFLAGS_DEST] sn={req.seqnum} "
-                                f"pc=0x{req.inst.pc:x} "
-                                f"cat={_cat} cur=0x{_fflags_cur:x} "
-                                f"flags=0x{getattr(extracted,'flags',0):x} "
-                                f"dst=0x{bundle.result_data[_fd].data:x} "
-                                f"slot={_fd} dcount={req.dest_count}",
-                                flush=True,
-                            )
                         break
                 # Propagate new_csr_val to WBInfo so WriteBack fires
                 # wb_csr_write(csr_num, new_csr_val) with the NEW CSR
@@ -1155,18 +1016,7 @@ class FUPoolCL(Component):
                     bundle.branch_mispredict = (
                         extracted.actual_target & ((1 << 64) - 1)
                     ) != (pred_target & ((1 << 64) - 1))
-                    # DEBUG: trace branch resolution for BGE test
-
-                    if os.environ.get("BGE_DEBUG"):
-                        _pc = req.inst.pc
-                        print(
-                            f"[BGE_DBG] seq={req.seqnum} pc=0x{_pc:x} "
-                            f"taken={extracted.branch_taken} "
-                            f"actual=0x{extracted.actual_target:x} "
-                            f"pred=0x{pred_target:x} "
-                            f"mispredict={bundle.branch_mispredict}",
-                            flush=True,
-                        )
+                    
                 else:
                     # Non-branch instruction: clear branch_mispredict
                     # explicitly. Bundles in pending_compute_<cluster>
@@ -1390,14 +1240,6 @@ class FUPoolCL(Component):
         elif category == "CSR" or category.startswith("CSR_"):
             _csr_src = od[0] if len(od) > 0 else 0
 
-            if os.environ.get("BGE_DEBUG"):
-                print(
-                    f"[CSR_OPERANDS] seq={inst.seqnum} "
-                    f"pc=0x{inst.pc:x} csr_num=0x{inst.csr_num:x} "
-                    f"od={[f'{x & 0xFFFFFFFFFFFFFFFF:#x}' for x in od[:3]]} "
-                    f"csr_val=0x{inst.csr_val:x} nsrc={inst.num_src_regs}",
-                    flush=True,
-                )
             return CsrOperands(
                 src_val_0=_csr_src,
                 csr_val=inst.csr_val,
@@ -2095,12 +1937,6 @@ class FUPoolCL(Component):
             # already deallocated (e.g., squashed-at-issue fast-path), the
             # second call is a no-op (entry["valid"] guard in up_commit 3c).
 
-            _dbg = os.environ.get("BGE_DBG", "")
-            if _dbg:
-                print(
-                    f"[IC_SQUASH] tid={tid} seqnum={seqnum}",
-                    flush=True,
-                )
             for arr_idx in range(10):
                 # R23/R_FV02 fix: indexed iteration over the 10 in-flight
                 # bundle arrays (5 clusters × {pending_compute, state_complete}).
@@ -2148,12 +1984,6 @@ class FUPoolCL(Component):
                         if _b_an == boundary_pos:
                             # ADR 0033 §12 Q16: force-early-complete fires
                             # immediately, bypassing normal speculation timing.
-                            if _dbg:
-                                print(
-                                    f"  MATCH arr[{arr_idx}][{fu}] "
-                                    f"seq={b.seqnum} -> fu_early_complete",
-                                    flush=True,
-                                )
                             # D4-race fix: carry the producer seqnum so the IQ
                             # suppresses the broadcast if this local index has
                             # been recycled to a younger load (defense-in-depth,
@@ -2185,12 +2015,6 @@ class FUPoolCL(Component):
                             # fu_complete_lsq_load when squashed.
                             # Fix B: STA/STD excluded (deallocated at issue,
                             # stale fu_real_complete corrupts reused slots).
-                            if _dbg:
-                                print(
-                                    f"  MARK  arr[{arr_idx}][{fu}] "
-                                    f"seq={b.seqnum} -> squashed=True",
-                                    flush=True,
-                                )
                             b.squashed = True
                             if b.uop_type not in (
                                 MemUopType.STA,
@@ -2252,12 +2076,6 @@ class FUPoolCL(Component):
                             if _b_an == boundary_pos:
                                 # ADR 0033 §12 Q16: force-early-complete fires
                                 # immediately for the matching instruction too.
-                                if _dbg:
-                                    print(
-                                        f"  MATCH pipeline[{fu}][{stage}] "
-                                        f"seq={b.seqnum} -> fu_early_complete",
-                                        flush=True,
-                                    )
                                 # D4-race fix: carry the producer seqnum (see
                                 # the state_complete_* fire above).
                                 s.fu_early_complete(
@@ -2275,12 +2093,6 @@ class FUPoolCL(Component):
                                 ):
                                     continue
                                 # Spec §3.6: flush_younger - mark as squashed.
-                                if _dbg:
-                                    print(
-                                        f"  MARK  pipeline[{fu}][{stage}] "
-                                        f"seq={b.seqnum} -> squashed=True",
-                                        flush=True,
-                                    )
                                 b.squashed = True
                                 if b.uop_type not in (
                                     MemUopType.STA,
