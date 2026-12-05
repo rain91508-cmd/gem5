@@ -3798,7 +3798,7 @@ Note on the source name: the source file is `LSQv2_TestbenchInjection_Spec.md` (
 | #4 Probe convention (test-only probe, global-pool `free_credits`) | CARRIED | §4 #4 |
 | #4 Deleted epoch sampler (struck in the source) | DROPPED-provenance | A removed surface; nothing stands in the twin |
 | #5 LRQ replay visibility (control-plane causes; no uncache-buffer bypass) | CARRIED | §4 #5 |
-| #6 Cflow beats (i) frozen PA-request payloads | CARRIED | §4 #6 (i). The payload tuples are notation, carried character-for-character |
+| #6 Cflow beats (i) frozen PA-request payloads | CARRIED | §4 #6 (i). The payload tuples are the frozen Block §3.1 pair (`StoreToDCacheReq`, `LoadToDCacheReq`) and the `LoadDCacheResp` response, carried as notation. CORRECTED 2026-12-05: the first twin draft stated invented tuples under a false character-for-character claim here; the full re-audit found them and the re-audit fix batch restored the frozen forms |
 | #6 (ii) `cflow_hint` intake-and-echo; beat tuple not on this channel | CARRIED | §4 #6 (ii) |
 | #6 (iii) Non-contiguous byte-key set | CARRIED | §4 #6 (iii) |
 | #6 (iv) Settled width (`VLENB` settled) | CARRIED | §4 #6 (iv) |
@@ -4099,3 +4099,942 @@ All of §7 is the file's history against v1. Every unit is DROPPED-provenance; t
 | DROPPED-rationale | 1 |
 | UNCLASSIFIED | 0 |
 | **Total** | **113** |
+
+---
+
+## Corrections — 2026-12-05 fix batch (Gemini STE100 audit validation)
+
+# LRQ — fix-batch corrections (2026-12-05)
+
+- Source §1.1 `tlb_echo_landed` row — CORRECTION: the twin's §1.1 row stated the stale single form (payload `(tid, lrq_idx)`, bound ≤ `LoadPorts`). The ruled vector form is restored: payload `(tid, landed: [(tid, lrq_idx)] ≤ DTLBPorts)`, caller LoadUnit s1 (W44), 1 call/cycle, and the clear applies to each named entry. Disposition remains CARRIED to twin §1.1.
+- Source §1.1 `mdp_wakeup` row — CORRECTION: the source's bounds were missing from the twin's §1.1 row. Restored in the payload cell: `(tid, vsq_ids)` per group, ≤ `MaxThreads` groups, total `vsq_ids` ≤ `DependentBroadcastWidth`. Disposition remains CARRIED to twin §1.1.
+- Source §3.4 (return path), complete kind — CORRECTION: twin §3.4 item 1 carried two fabricated sentences (a vector release at "MergeBuffer §3.6" fired by a LoadUnit `data_arrived_notify` (W36) edge; neither the section nor the edge exists). Both sentences are removed, with the orphaned "This structure does not fire that edge." The source completion fact is now stated: a vector cflow's completion is a direct partial write into the renamed destination; a scalar cflow's completion is a scalar writeback. Disposition remains CARRIED to twin §3.4 item 1.
+- Source §3.5 field-state table ("The kill window, composed") — NEW UNIT: content carried in §3.5/§4 prose (tables not reproduced as tables). Two of its facts were previously implicit only and are now stated explicitly at twin §3.5: while an entry is held, its `allocated` bit stays set and the slot cannot recycle; the mark does not clear the entry's stored address or cflow payload.
+- Source §4 latency table — NEW UNIT: content carried in §3.5/§4 prose (tables not reproduced as tables).
+
+# Ledger correction entries — fix batch, Block + MergeBuffer (2026-12-05)
+
+Source: Gemini STE100 audit validation (validation_2026-12-05-gemini-ste100-audit-DRAFT.md).
+These entries correct the sweep's original ledger entries for the two files.
+
+## Block — `LSQv2_Block_Spec.md`
+
+### Correction — §2 width table (supersedes the grouped §2 entry)
+
+- The sweep's grouped ledger entry for §2 claimed "Width table: all width rows
+  (notation) — CARRIED". That claim was WRONG: two rows had no twin home.
+- `MaxThreads` row (source §2 width table) — **CARRIED, restored 2026-12-05**:
+  twin §2 width table, after the `TlbHintW` row. Config `P.MaxThreads`,
+  value = 1 (the bare-metal testbench and parity configuration value, the only
+  configuration this set is parameterized for); a core parameter, not
+  LSQv2-owned. The restoration also repairs §2.4a's pointer to "§2's
+  width-table row", which dangled while the row was absent.
+- `NumEnabledThreads` row (source §2 width table) — **CARRIED, restored
+  2026-12-05**: twin §2 width table, after the `MaxThreads` row. Config,
+  value = 1 at the stated configurations; the count of enabled threads, stated
+  by the configuration alongside `MaxThreads`; a core parameter, not
+  LSQv2-owned.
+
+## MergeBuffer — `LSQv2_MergeBuffer_SubBlock_Spec.md`
+
+### Correction — §3.1 #3 (the earlier entry folded this clause into a wholesale CARRIED)
+
+- Source §3.1 #3's negative clause "no `memory_type` discriminator is needed on
+  the beat or on the slot" — **CARRIED, restored 2026-12-05**: twin §3.1 #3,
+  among the item's closing negative statements, as "No `memory_type`
+  discriminator exists on the beat or on the slot."
+
+### Correction — §1.1 / §2 `alloc_slot` exclusions (the earlier entries recorded the `vecMode` half only)
+
+- Source §1.1 `alloc_slot` payload site: the exclusion is `vecMode`/`nf` only —
+  the `nf` half was absent from the twin. **CARRIED, restored 2026-12-05**:
+  twin §1.1 `alloc_slot` row now reads "`vecMode` and `nf` are not on this
+  payload. No mechanism in this block reads `vecMode` or `nf`."
+- Source §2 latch site: the exclusion is `vecMode`/`nf` only — the `nf` half
+  was absent from the twin. **CARRIED, restored 2026-12-05**: twin §2
+  shape-fields row now reads "The `vecMode` and `nf` fields are not latched",
+  and the row's closing payload sentence reads "The payload does not carry
+  `vecMode` or `nf`."
+
+### VSQ / RAR / LQSupport / StoreSetCL / small sites
+
+Wording-level corrections inside units already recorded CARRIED; no disposition changes: VSQ ruling-tag attribution removed (mechanism names; §0 decision labels and label pointers stand); RAR XS provenance wrappers stripped to fact form; LQSupport pinpoint XS cites removed and one prose-cell semicolon split; StoreSetCL §6.4 cite anchored to Block; LoadUnit §3.4 row 6b restated as prohibition-only tombstone form and history narratives restated positively; StoreUnit, VectorLSQ, VLQ, Parent, TestbenchInjection, DTLBProbeCL, PSQ history-word and reference-form fixes as recorded in landing_2026-12-05-ste100-fix-batch-DRAFT.md.
+
+---
+
+## De-duplication pass — 2026-12-05 (corrected Q3)
+
+Within-file restatements converted to references to their mechanism homes; §0 bullets compressed only where fully homed. Per-file entries:
+
+# Ledger fragment — de-dup pass (corrected Q3), Block + Parent (2026-12-05)
+
+Units whose twin rendering changed from a statement to a reference to the
+stating section in the same file. Disposition of every unit below stays
+CARRIED; only the twin rendering changed. The home statement is untouched
+in every case.
+
+## Block — `LSQv2_Block_Spec.md`
+
+| Source unit | Change | Home (twin) | Reference site (twin) |
+|---|---|---|---|
+| §2.1 `ElemDataW` row — the `write_addr` per-cflow call-bound statement | statement → reference | §0, Concept row: `PSQCredits` | §2.1 `ElemDataW` row |
+| §0 Concept row: NSQ — the `psq_resv_ptr` advance sentences | statement → reference | §0, Concept row: Reservation pointers | §0 NSQ row |
+| §2 width row: `LQIdW` — the safe-distance, depth-120, and liveness-gate sentences | statement → reference | §0, Concept row: Space | §2 `LQIdW` row |
+| §3.4 closing paragraph (cross-line scalar stores) — the two-cflow mechanism sentences | statement → reference (the no-`paddr2` shape, no second-address home, and mixed-attribute sentences stay as statements) | §0, Concept row: Cross-line scalar store | §3.4 closing paragraph |
+| §6.2 Scalar store, step 4 — the `sta_done` vacuity paragraph | statement → reference | §0, Concept row: `sta_done` | §6.2 step 4 |
+| §6.4a Vector store uop, step 5 — the `sta_done` hold paragraph | statement → reference | §0, Concept row: `sta_done` | §6.4a step 5 |
+| §6.4a Vector store uop, step 5 — the settled-escape paragraph | statement → reference | §3.6, the `retire_ready` settled escape | §6.4a step 5 |
+| §6.4a Vector store uop, step 5 — the retire ≠ free recap | statement → reference | §6.2 step 6 | §6.4a step 5 |
+| §2.2 `PSQCredits` row — the owner, parent-read, and five-mutator sentences | statement → reference | §0, Concept row: `PSQCredits` | §2.2 `PSQCredits` row |
+| §2.4 Minimal parity configuration — the ORBSize "absorb" reading sentences | statement → reference (the tier's liveness sentence stays) | §2.2, `ORBSize` row | §2.4 |
+| VLEN tiers table, `ORBSize` row — the window-basis and reading-status sentences | statement → reference (the parity-and-above equality sentence stays) | §2.2, `ORBSize` row | VLEN tiers table, `ORBSize` row |
+| §2.6 Validation constraints — the size-formula `ORBSize` bullet (the later ORBSize bullet) | statement → reference (the config-sweep assert sentence stays) | §2.6, the per-uop `PSQCredits` bound bullet | §2.6, the size-formula bullet |
+| §3.1 `snoop_inv` row — the routing sentences | statement → reference | §3.2 | §3.1 `snoop_inv` row |
+| §3.6 Head priority bullet — the exclusive-claim, wait-behind, and bounded-wait sentences | statement → reference (the shared-NSQ scoping sentence stays) | §0 I1 | §3.6 Head priority bullet |
+| §6.2 Scalar store, step 2 — the cross-line tag-form sentences | statement → reference | §2, the `is_frag1` notes | §6.2 step 2 |
+| §6.6 Squash / redirect — the `vstart` three-case enumeration sentence | statement → reference | §0, Concept row: `vstart` | §6.6 |
+| §3.1 post-frozen note: Retire key — the retire-key and seqnum sentences | statement → reference (the walk and retire ≠ free sentences stay) | §3.1, the `commit_loads` / `commit_stores` row | §3.1 post-frozen notes |
+| §6.1 Scalar load, step 6 — the retire-key sentences | statement → reference | §3.1, the `commit_loads` / `commit_stores` row | §6.1 step 6 |
+| §0 Concept row: VSQ-id frontiers — the closing pre-STA / drained sentences | statement → reference | §0, Concept row: `sta_done` | §0 VSQ-id frontiers row |
+| §2 Shared-queue restatement paragraph — the admission sentences | statement → reference | §0, Concept row: `PSQCredits` | §2 shared-queue paragraph |
+| §2.4a Multi-thread configuration — the shared-pools admission sentence | statement → reference | §0, Concept row: `PSQCredits` | §2.4a |
+| §2.6 Retire-gate fact production bullet — the `sta_done` set, clear, and born-clean sentences | statement → reference (the fact definitions and asserts stay) | §0, Concept row: `sta_done` | §2.6 Retire-gate bullet |
+| §2.6 Single-owner credits bullet — the opening ownership sentences, and the repeated single-owner sentence | statement → reference; one repeated sentence dropped | §0, Concept row: `PSQCredits` | §2.6 Single-owner credits bullet |
+| §3.1 `ic_squash` row — the `vstart` sentences | statement → reference | §0, Concept row: `vstart` | §3.1 `ic_squash` row |
+| §6.2 Scalar store, step 6 — the no-alias tail | statement → reference | §0 I19 | §6.2 step 6 |
+| VLEN tiers table, `VSQSize` row — the live-window sentences | statement → reference | §0 I19 | VLEN tiers table, `VSQSize` row |
+| §3.2 RAR lifetime paragraph — the lifetime-protection sentences | statement → reference (the squash-clear and fan-out sentences stay) | §0 I19 | §3.2 RAR lifetime paragraph |
+| §6.2 Scalar store, step 5 — the K definition sentences and the `storesInFlight` gloss | statement → reference | §2.3, `DcacheWritePorts` row | §6.2 step 5 |
+| §3.4 opening paragraph — the duplicated L1-probe sentence | two statements → one statement with reference | §5.3 | §3.4 opening paragraph |
+| §2.1 `uopNum` row — the `VStdEntries` sizing sentences | statement → reference | §2.1, `uopNum_max` row | §2.1 `uopNum` row |
+
+## Parent — `LSQv2_LSQParentCL_SubBlock_Spec.md`
+
+| Source unit | Change | Home (twin) | Reference site (twin) |
+|---|---|---|---|
+| §3.4 publication row: `psq_resv_ptr` — the advance-site sentences | statement → reference (the row's existing citation to §3.1 #2 and §3.6 rules 0/2 is the reference; the retreat, search-window, and re-base sentences stay) | §3.1 #2; §3.6 rule 2 | §3.4 `psq_resv_ptr` row |
+| §3.6 Rule 0 — the closing `psq_resv_ptr` advance sentences | statement → reference | §3.1 #2 | §3.6 rule 0 |
+| §3.6 Rule 3 — the stall-condition sentence | statement → reference (the park-vs-stall sentences stay) | §3.1 #2 | §3.6 rule 3 |
+
+## §0 adjudication (2026-12-05)
+
+§0 bullets compressed only where a sentence is fully homed in the body;
+the bullet keeps its head and a one-line gist, and the homed sentences
+become a pointer. Sentences not fully homed stand verbatim. Disposition
+of every unit below stays CARRIED; only the twin rendering changed.
+
+| Source unit | Change | Home (twin) | Reference site (twin) |
+|---|---|---|---|
+| §0 I17 — the `sta_done`-vacuity paragraph (universe list, vacuous truth, hold/leave) | statement → reference | §0, Concept rows: `sta_done`; VSQ-id frontiers | §0 I17 |
+| §0 I17 — the placeholder-exclusion sentences (not a candidate, `sta_done` stays 0, ROB-head wedge, "(with store bytes)" exclusion, `barrier_processed` gate) | statement → reference | §0, Concept row: `retire_ready` | §0 I17 |
+| §0 I4 — the retire-conjunct restatement (two sentences) | statement → reference | §6.2 step 4 | §0 I4 |
+| §0 I12 — the per-cflow structure, generation allocation, completion free, and independent-throughput-parameter sentences | statement → reference | §2.2, `LRQSize` row | §0 I12 |
+| §0 I12 — the LRQ-full generation-stall sentence | statement → reference | §2.2, `LRQSize` row | §0 I12 |
+| §0 I14 — the two-arm restatement and the RAW nuke inclusive-squash sentence | statement → reference | §3.2 | §0 I14 |
+| Parent §0 placeholder bullet — the four anchor sentences (the rl-store sentence is homed at the same place) | statement → reference (gist + pointer form) | Parent §3.1 #1b | Parent §0 |
+
+Kept verbatim (not fully homed, or outside the flag's named scope):
+I17's zero-participation sentences (the settled `psLsElem > 0` reading
+stands nowhere else in Block; the `set_executed` retire timing and the
+never-settled-out claim are homed at PSQ §3.8, another file); I17's
+`reqNum`-skew sentence (no home in Block); I4's vacuity paragraph and
+tail sentences (the flag named the conjunct restatement only; the
+paragraph carries I4's retire-walk framing); I12's replay sentence (not
+in the §2.2 `LRQSize` row), its RAR-registration sentence (homed at
+§2.2's RAR row, not the named row), and its free-list-exhaustion
+sentence (the "never a mid-pipeline hold" half is not in the row);
+I14's Q-setup sentences (the Q naming is I14's own).
+
+# De-dup corrections — LRQ + PSQ (2026-12-05, corrected Q3 pass)
+
+Twin-only wording changes. Each entry names a source unit whose twin
+rendering changed from a second statement to a reference. The home
+statement stands unchanged in the twin section named. Dispositions of
+the units themselves are unchanged (all remain CARRIED at their homes).
+
+## LoadQueueReplay (LRQ) — `LSQv2_LoadQueueReplay_SubBlock_Spec.md`
+
+| Source unit | Home (twin) | Reference site (twin) | Change |
+|---|---|---|---|
+| §1.1 row `generation_alloc` (no RAR registration at birth) | §2 (no-RAR-association row), §3.1 | §1.1 row `generation_alloc` | "No RAR registration exists at birth. No RAR handle is written at birth." → "No RAR registration or handle exists at birth (§2, §3.1)." |
+| §1.2 row `visibility` frontier (the nuke account) | §3.2a | §1.2 row `visibility` frontier | The five nuke sentences (squash + refetch, fresh instance, fresh entry, no stored-address replay, entry freed at completion) → "A completed-ahead load is repaired by the RAW nuke (§3.2a)." |
+| §1.2 row `rob_head` (the commit gate's two terms) | §3.3 (commit gate) | §1.2 row `rob_head` | "A candidate only under two terms. The entry is marked committed. The drain frontier has passed its `sq_snap`." → "A candidate only under §3.3's commit-gate terms." |
+| §1.2 row `free_count` (the accepted prefix) | §3.8 (partial accept) | §1.2 row `free_count` | "The accepted prefix is the longest prefix of the cycle's request list that this count covers." → "The accepted prefix is §3.8's partial-accept rule." |
+| §2 row `echo_pending` (free-rule gloss) | §3.5 (free rule) | §2 row `echo_pending` | "A marked entry is not freed while the bit is set." deleted; the preceding sentence already carries the §3.5 reference. |
+| §2 row `tlb_echo_pending` (free-rule gloss) | §3.5 (free rule) | §2 row `tlb_echo_pending` | Same deletion as the `echo_pending` row. |
+| §2 row `committed` (the diversion-enabled retire) | §3.3 (commit gate) | §2 row `committed` | The four retire sentences (retire-ready report at the s1 diversion, no completion wait, report precedes and enables) → "For a gated entry, the retire is the diversion-enabled retire (§3.3)." |
+| §2 row `stale` (the clear condition) | §3.6 (the fresh-result clear) | §2 row `stale` | "The clearing result's request was issued after the latest mark. That request was never condemned." → the narrow-clear heading carries (§3.6); the condemned-drop clause stays as the `req_condemned` row pointer. |
+| §2 row `req_condemned` (drop mechanics; every mark condemns) | §3.6 (condemnation) | §2 row `req_condemned` | The five drop-mechanics sentences → "The condemned answer drops on landing (§3.6)." The four every-mark sentences → "Every mark condemns (§3.6)." Field definition and the one-bit-exact block stay. |
+| §3.1 birth paragraph (partial accept) | §3.8 (partial accept) | §3.1 birth paragraph | Longest-prefix, fills-to-full, refusal/re-presentation, and serialized-decision sentences removed under the §3.8 pointer in the lead sentence. §3.1 keeps set composition, pacing, the width, and the split-accept case (not stated at §3.8). |
+| §3.1 fate paragraph (kill compensation) | §3.7 | §3.1 fate paragraph | "The notification names every killed entry. This structure fires no compensation itself." and the settle-at-most-once / no-compensation-call sentences removed; lead and delivery sentences carry (§3.7). The pass-class sentences stay (§3.1-local). |
+| §3.1 kind 2 (`tlb_hint_id` value) | §2 row `tlb_hint_id` | §3.1 kind 2 | "Its value is `lrq_idx`, the entry's own id. The rewrite therefore writes the handle that the pass already holds." deleted; the writer statement already carries (§2). |
+| §3.1 kind 2 (re-issue departure) | §1.3 row `reissue_out` | §3.1 kind 2 | "The re-issue never re-reads the operand group." deleted; departure sentence carries (§1.3). |
+| §3.4 item 2 (Nuke) | §3.2a, §3.5 (the nuke case) | §3.4 item 2 | The item (number kept) is now a reference: squash-and-refetch, not a completion of a resident entry; the victim's entry was already freed at its completion (§3.2a, §3.5). Anchor redirect, fresh entry, operand re-read, and no-stored-address content stands at the homes. |
+| §3.5 replay-free kill paragraph (unconditional notification) | §3.7 | §3.5 replay-free kill paragraph | "The notification is unconditional." deleted; the settle-check sentence carries (§3.7). |
+| §3.9 pending-latch paragraph | §2 row `breaker_pending`, §3.5 (clear rule) | §3.9 pending-latch paragraph | "The gate covers both victim classes and every thread." and "One jam therefore produces exactly one firing." removed; the gated-off sentence carries (§2). The only-squash sentence stays (§3.9-local). |
+
+## PSQ — `LSQv2_PhysicalStoreQueue_SubBlock_Spec.md`
+
+| Source unit | Home (twin) | Reference site (twin) | Change |
+|---|---|---|---|
+| §1.1 row `reserve_credits` (pointer advance) | §2 (reservation pointers) | §1.1 row `reserve_credits` | Producers, head-first order, and monotonicity sentences → the advance sentence carries (§2). The call-ordering sentences (pairs in program order; dispatch-first, promotion-second) stay (§1.1-local). |
+| §1.1 W19 listener row (zero-participation release) | §3.0 (the zero-participation release) | §1.1 W19 listener row | The release arithmetic, the two latch writes, the `nsLsElem_resv` source, the neither-`sta_done`-nor-`link_head` clause, and the coalesce-edge sentence → "performs the zero-participation release (§3.0)". The transport account and the `set_can_wb` disambiguation stay. |
+| §1.1 row `set_can_wb` (trap grant, head grant) | §3.4 (the three fire sources) | §1.1 row `set_can_wb` | The two grants' full sentences → "The call also fires from the trap-step fault-edge grant and from the head grant (§3.4, VSQ §3.2 #1b)." |
+| §1.1 row `replay_search` (selection) | §3.1 (PSQ-full and the replay search) | §1.1 row `replay_search` | Youngest-in-window selection, window form, ring-test mask, window assert, and no-sentinel/self-replay sentences → "Selection is a single-cycle combinational selection (§3.1)." The do-not-care victim-field sentence stays (§1.1-local response encoding). |
+| §1.1 row `mark_stale` (retired exception) | §3.9 (the mark) | §1.1 row `mark_stale` | The exception's two arms and the drains-under-the-old-mapping sentence → "A retired entry is excepted (§3.9)." |
+| §2 reservation pointers (`psq_cmt_ptr`) | §3.8 (the commit pointer) | §2 reservation pointers paragraph | Fold definition, oldest-non-resident naming, all-resident frontier, and recomputed-never-stored sentences → "`psq_cmt_ptr[tid]` is the per-owner commit pointer, §3.8's full-residency fold." |
+| §3.0 pointer paragraph | §2 (reservation pointers), §3.1 (retreat) | §3.0 pointer paragraph | Advance producers, retreat trigger, window-cancel, and monotonicity sentences → "The pointer's advance and retreat discipline is §2's statement (§1.1, §3.1)." The squash re-base sentences stay (stated only here). |
+| §3.4 the two facts | §1.2 (frontier facts row) | §3.4 the two facts paragraph | Both facts' defining formulas and the outcome-arrival sentence → the paragraph reads the §1.2 facts and keeps the drain-flip consequence and the vacuous-arm boundary block (stated only here). |
+
+## §0 adjudication (2026-12-05)
+
+Rule applied: a §0 bullet is compressed only where its sentences are
+fully homed in the body. The bullet keeps its head and a one-line gist;
+homed sentences become a pointer to the home. Any sentence whose
+content is not in the body stays verbatim. Each home was verified
+first-hand against the twin body before compression.
+
+### LRQ §0 — all three flagged bullets fully homed, all compressed
+
+| Bullet | Home (verified) | Result |
+|---|---|---|
+| One entry for each cflow, born at generation | §3.1 (birth at the source; s3 fate edge never allocates, kind 1 frees, kind 2 reuses) | Head + gist + (§3.1). All five sentences homed. |
+| No load-completion gate stands on `visibility` | §3.2a lead account (store-side hold (i); RAW registration/release key (ii); nuke = squash + refetch, never a stored-address replay) | Head + gist + (§3.2a). All four sentences homed. |
+| The commit gate is a selection predicate | §3.3 commit gate ("A gated entry that is not yet a candidate simply waits in the entry. No queue, no park structure, and no pass in flight exist for that wait.") | Head + the §3.3 wait statement as gist + (§3.3). All three sentences homed. |
+
+### PSQ §0 — compressed per sentence; unhomed sentences kept verbatim
+
+| Bullet | Homed → pointer | Kept verbatim (not fully homed) |
+|---|---|---|
+| Free list and credits | Reserve/STA-release/global-counter/first-come/same-pool/`PSQCredits = PSQSize + ORBSize`/`ORBSize`-parameter-only content → gist + (§3.0, §2) | "Both free lists are single global instances." (no body statement) / "`PSQCredits ≥ MaxFlowNum` (Block §2.6)." (bound not stated in the body) / "No instruction-level PSQ constraint exists, credit metering and the NSQ replace it." (no body statement) |
+| Post-commit drain | The `canWB` setters enumeration → "The `canWB` setters are the three fire sources of §3.4." | Sentence 1 (non-speculative at the ROB head — the body states the canWB drain gate at §3.4/§3.5, not this formulation) / both grant-population sentences (§3.4 states the grants with less population detail: "the uops below a faulting uop", "finished uops below a blocked head uop") / "their bytes land without the instruction committing" / "their freed entries serve the blocked uop" / the `squash ∩ canWB = ∅` sentence (the body carries the substance only across §3.4 squash safety and §3.7's never-in-range statement, never as this claim) |
+| Retire gate facts | All sentences → gist + (§1.2, §3.4). §1.2 carries the two facts, the `sta_done` conjunct, the vacuous-truth argument, and the `retire_ready` publication; the retire conjuncts stand at §1.1/§3.4. | None. |
+| Forwarding and RAW key | Key, coverage, youngest-single-match, uncovered → gist + (§3.3) (§3.3 rule 1 and rule 2 arms (b)/(d)) | "RAW checks work at line granularity, with one payload slot per cflow." (no body statement; the one-payload-slot-each statement stands only in the §0 Single address bullet) |
+| Marks | One-state, entry-driven re-translation, frontier hold (§3.8: a stale or Nacked entry does hold its frontier), `tlb_hint`-alone matching, slot-flag freshness, addressed CBOs as real entries → gist + (§3.9, §2, §3.8) | "No era stamp rides a translate response." (the body states no stamp on the re-issue request, §1.3 — not on the response) / "A FENCE and a CBO are never the same VSQ entry." (no body statement) |
+| STD routing | Routing by the entry's own element set only (§3.2), the `dataValid` definition (§2 row), the element-set tenancy window and buffer-becomes-data (§2 `data` row) → gist + (§3.2, §2) | "STD is uop-granular (StoreUnit §3.5)." (cross-file statement, not homed in this file's body) / "The map builder is the StoreUnit STA." (no body statement) / "A park-reused entry keeps its parked bytes and takes no element-set write." (§2's tenancy rule states the element set overwrites the parked data at a `write_addr` allocation, with the STD path reading the parked data before the allocation — the bullet's in-place-consumption form is not stated in the body) |
+
+# De-dup pass (corrected Q3) — LoadUnit, StoreUnit, VSQ — 2026-12-05
+
+Each entry: a source unit whose twin rendering changed from a full
+statement to a reference. Home = the twin section that keeps the full
+statement. Reference site = the twin location converted.
+
+## LoadUnit — `LSQv2_LoadUnit_SubBlock_Spec.md`
+
+- §3.4 intro, probe/PA-read port separation — home §3.3 #3 → reference
+  at §3.4 intro ("share no port (§3.3 #3)").
+- §3.7, LRQ partial accept + per-uop ordering gate on generation —
+  home §3.1a #3 → reference at §3.7.
+- §3.5, RAW nuke = fresh dynamic instance (fresh LRQ entry, operand
+  re-read) — home §3.4 row 6 → reference at §3.5 (park-specific
+  sentences kept: no re-entry into `hold.park`, no stored-address use).
+- §3.5 "Row-6b park" bullet, nuke triggers and anchor payload — home
+  §3.4 row 6 → reference at the bullet.
+- §3.4 Row-6 note, 9th cause `C_DM` for the NC non-accept — home §3.5
+  → reference at the Row-6 note.
+- §3.3 #2, latched fault issues no query bundle — home §3.2 #3 →
+  reference at §3.3 #2.
+- §3.3 #3, latched fault issues no PA read / skips s2 — home §3.2 #3 →
+  reference at §3.3 #3.
+- §3.3 #3, IO/device s1 diversion mechanics (commit-gated pending
+  entry, no s2 read, fire once after commit, retire-ready report) —
+  home §3.2 #6 → reference at §3.3 #3 (device paragraph; the re-entry
+  and s2-issue sentences kept).
+- §3.3 #3, NC LR diversion (same edge, commit gate, retire-ready
+  report) — home §3.2 #6 → reference at §3.3 #3 (discriminator,
+  PA-channel, and no-ordering-gate sentences kept).
+- §3.2 #4, identity hold (slot held until the answering
+  `translate_result` lands matched-and-dropped; kill does not free) —
+  home §3.1 #2 → reference at §3.2 #4.
+- §3.1 #6, in-line misaligned class (one cflow, bank map, no second
+  translate, no splice) — home §3.1 #1(b) → reference at §3.1 #6
+  (line-crossing and second-page pointers kept).
+- §3.6 #1, in-line misalignment case (bank pattern, one translate, one
+  beat) — home §3.1 #1(b) → reference at §3.6 #1 (no-splice sentences
+  kept, citing §3.1 #6).
+- §3.6 #3, head's s3 masked partial write and `head_done` set — home
+  §3.4 row 5c / §3.6 #4 → reference at §3.6 #3 (the two head-park cases
+  kept).
+
+## StoreUnit — `LSQv2_StoreUnit_SubBlock_Spec.md`
+
+- §3.1 #1, scalar `nsLsElem = 2` is a literal, not a port field or a
+  derivation — home §0 → reference at §3.1 #1.
+- §3.1a, credit release fires once (first call batched / marked call
+  streaming; `psLsElem` availability) — home §3.2 #1a → reference at
+  §3.1a (`nsLsElem` rides every call kept).
+- §3.2 closing bullet, once per (`cflow`, `generation`) — home §3.2
+  #1b → reference at the closing bullet.
+- §3.2 closing bullet, fire-site attribution (`W4` / `W4b` / `W4a`) —
+  home §1.2's post-table note → reference at the closing bullet.
+- §3.5 #2, element→cflow map decomposition (per entry, written by
+  `write_addr`, no uop-level map, no link-head indirection) — home
+  §3.1a ownership block → reference at §3.5 #2 (the loop's read of the
+  routed entry's own set kept).
+- §3.3 #6, zero-participation completion edge releases the full
+  `nsLsElem` reservation — home §3.1a → sentences removed at §3.3 #6;
+  the completion-edge reference to §3.1a stands there.
+- §3.3 #1, second `write_data` is a hard contract violation (PSQ §3.2
+  assert) — home §3.3 #5 → reference at §3.3 #1.
+- §3.9, `tlb_txn` slot freed only at response matched-and-dropped —
+  home §3.1 #3 → reference at §3.9.
+- §2 mutation discipline, `set_reservation` guard (invalid or
+  older-or-equal) — home §3.4 #1 → reference at §2.
+- §3.1 #2b, cross-line tag form (two ordinary tags, same `idx`, same
+  `is_frag1 = 0`, distinguished by nothing in the tag, response
+  attributed by `tlb_hint`, own line `vaddr`) — home §3.6 #2 →
+  reference at §3.1 #2b (class facts and the no-UnalignQueue sentence
+  kept).
+
+## VSQ — `LSQv2_VirtualStoreQueue_SubBlock_Spec.md`
+
+- §3.1 #2, `sq_snap` sampling (pre-own-reserve sample at the dispatch
+  position; AMO SQ half lands at `vsq_id ≥ sq_snap`) — home §3.3a →
+  reference at §3.1 #2 (proof pointer and this structure's role kept).
+- §3.3 step 3, cancel credit return's three branches (not-yet-STA'd
+  full `nsLsElem`; STA'd +1 per entry; partially-allocated residual) —
+  home §1.2 `redirect_clean` row → reference at §3.3 step 3 (payment
+  landing and min-rule re-base kept).
+- §3.6 #4, placeholder free condition and trigger (b) (free completes
+  in the retire cycle; `uop_drained` never fires; wedge without (b)) —
+  home §3.2 #1a(b) → reference at §3.6 #4 (accounting-distinctness
+  sentences kept).
+- §3.5, `vstart` arithmetic, `+ elem` drop, `elem` derivation and
+  ownership — home §3.2 #3 → reference at §3.5 (the `fault`-leg identity
+  sentence kept).
+- §3.4, `age_matrix` export key and liveness-gate application — home
+  §1.3 `age_matrix` row (gate: §3.3b, stated at §3.4's own intro) →
+  reference at §3.4's bullet.
+- §1.2 `uop_drained` row, FREE/DEALLOC three-conjunct condition —
+  home §3.2 #1a → reference at the §1.2 row.
+- §3.3 step 2, marked entry's asynchronous physical free (clears
+  `allocated`, returns `vsq_free`, passes `state_dealloc_ptr`) — home
+  §3.2 #1a landing (c) → reference at §3.3 step 2.
+- §2 intro, `state_dealloc_ptr` gloss (drained ∧ freed ∧ all resps
+  arrived event) — home §3.2 #1a → reference at §2.
+
+## §0 adjudication
+
+Rule applied: a §0 bullet is compressed only where its sentences are
+fully homed in the body — the bullet keeps its head and a one-line
+gist, homed sentences become a pointer, and any sentence not fully
+homed stays verbatim.
+
+### LoadUnit — `LSQv2_LoadUnit_SubBlock_Spec.md`
+
+- §0 "The VIPT probe" — probe-skip absence, zero-`VAProbeReq`
+  absence, firing regardless of `isCacheable`, VA-indexed / never
+  reaches the bus, NC never early-completes — home §3.2 #2 (NC
+  early-completion also §3.8) → pointer at the bullet. Kept verbatim:
+  the DTLBProbeCL ownership sentence and the "exactly one live slice:
+  the `l1_hit` consumer" sentence — the ownership scoping and the
+  exclusivity claim are not stated in the body.
+- §0 "No Uncache queue" — probe-fires sentence → §3.2 #2 pointer;
+  IO/device LRQ wait, commit condition, drain-frontier condition,
+  plain-NC non-diversion → §3.2 #6 pointer; NC one-cflow form →
+  §3.1 #1(c) pointer. Kept verbatim: normal-pipeline thesis, replay
+  through the LRQ on ordinary causes, no bus side-effect modelling,
+  and the `C_SO`/`C_ST` / AMO / monitor-path sentences (no verified
+  body home in this file).
+- §0 "The completion and wakeup signals" — pop fire, blind
+  just-in-time fire, one compensating real, scalar record dedupe,
+  vector per-uop dedupe, no LRQ early-fired bit — home §3.8 →
+  pointer at the bullet; the ownership sentence kept as the gist.
+- §0 "One LRQ entry for each cflow, allocated at generation" —
+  generation-time allocation, s3 `enqueue` as re-enqueue only,
+  LRQ-full source refusal, partial accept, longest prefix,
+  re-presentation, per-uop generation gate — home §3.1a #3 →
+  pointer at the bullet. Kept verbatim: no load-side NSQ, no
+  load-side ORB, the narrow VLQ hold and its two hold classes, and
+  the faulting-access-is-a-completion sentences (no body home in
+  §3.1a #3).
+
+### StoreUnit — `LSQv2_StoreUnit_SubBlock_Spec.md`
+
+- §0 "Allocation and release" — the scalar release arithmetic
+  (`2 − psLsElem`; `2 − 1 = 1` aligned; `2 − 2 = 0` line-crossing;
+  remainder through the entry's drain free) — home §3.2 #1a →
+  pointer at the bullet. Kept verbatim: everything else, including
+  the static `nsLsElem = 2` literal fact and its Block §0 I15
+  rationale — §0 is that fact's home (the §3.1 #1 merge rests on
+  it), and the vector runtime-`nsLsElem` contrast.
+
+### VSQ — `LSQv2_VirtualStoreQueue_SubBlock_Spec.md`
+
+- §0 "R1 amended" — four-conjunct gate, commit-event fire,
+  faulting-store no-fire, `retire_ready` fold, pointer-and-`executed`
+  read, always-advance drain, placeholder carve-out, `has_exception`
+  carve-out — home §3.2 #1b → pointer at the bullet (head unchanged).
+  Kept verbatim: the check-complete disjunct ("reached its outcome
+  or is vacuous" — the phrase is not restated at §3.2 #1b, which
+  cites PSQ §3.8 for the fact) and the cannot-fit replay-search
+  sentence (cross-pointers to PSQ §3.5 / §3.1 and Block I18 not
+  carried at #1b). The trap-step grant sentence already stood as a
+  pointer (§3.2 #3) and stands. Note: the bullet's placeholder
+  sentence said the added conjuncts are "vacuously true" for a
+  placeholder; §3.2 #1b states the exclusion framing instead (not a
+  candidate, not "vacuously true") — the compression defers to the
+  body's form.
+- §0 "R4" — retire effects, FREE/DEALLOC condition, `uop_drained`
+  delivery, triggers (a)/(b), landing (c), non-overload rule,
+  FREE-follows-RETIRE — homes §3.2 #1a and #1b → pointer at the
+  bullet (head unchanged). Kept verbatim: the gist sentence, the
+  no-alias allocated-span sentence, the ring-distance + liveness
+  gate sentence (§3.3b), and the closing §2/§3.2 pointer sentence.
+- §0 "I1 (store half)" — credit-at-promotion rule and the
+  decrement-at-whichever-edge-fires rule — home §3.1 #1 (with
+  §3.1 #2's `reserve_credits` decrement) → pointer at the bullet.
+  Kept verbatim: all other sentences (admission-conjunction pointer
+  already stood; the STA allocation/release, placeholder, scalar
+  `nsLsElem = 2`, and aligned/line-crossing release sentences have
+  no home in §3.1 #1).
+
+# De-dup corrections — MergeBuffer / VectorLSQ / RAW / RAR (2026-12-05)
+
+Corrected Q3 (file-level 1:1; a statement stands once at its mechanism
+home, restatements become references). Each entry names a source unit
+whose twin rendering changed from a second statement to a reference.
+Disposition of every unit remains CARRIED; the statement stands once,
+at the home named. No source unit changed disposition.
+
+## MergeBuffer — `LSQv2_MergeBuffer_SubBlock_Spec.md`
+
+- §1.0 `vrf_partial_write` row — DE-DUP: the sole-writer clause is now a
+  reference to §3.1 #2 (the write path's home).
+- §1.1 `alloc_slot` row (the `uop_idx` role) — home confirmed at §1.1;
+  the §2 `valid` row's restatement of it is now a reference to §1.1.
+- §1.1 `squash` row — DE-DUP: the no-pair-set / no-`uop_idx`-emitted
+  sentences removed; the membership statement stands at §3.3.
+- §1.1 `vec_exec_context` row — DE-DUP: the `has_mask` absence (home §2
+  `mask` row), the `e_first` candidate formula (home §2 fault-record
+  row), and the no-other-chunk-bits sentence (home §2 `mask` row) are
+  now references or removed; the row keeps the caller contract.
+- §1.2 `create_vec_load` row — DE-DUP: the early-pair settlement
+  summary is now a reference to §3.3. The row remains the home for
+  "the completion signal, not the data path".
+- §2 `valid` row — DE-DUP: the pair-set/boundary sentences removed
+  (home §3.3); the `uop_idx` role is now a reference to §1.1.
+- §2 shape-fields row (`entry_id`) — DE-DUP: the lifetime-invariant
+  restatement removed; the row keeps its pointer sentence, the
+  invariant stands at §3.1 #1.
+- §2 `seqnum` row — DE-DUP: the inertness restatement is now a
+  reference to §1.1.
+- §2 `fs_idx` row — DE-DUP: the direct-indexed / no-keyed-match
+  sentences removed; the access form stands at the §2 fault-record row.
+- §2 fault-record row (lifetime) — DE-DUP: the W46 fire enumeration and
+  the exactly-once sentence are now a reference to §1.1
+  `fault_state_free`.
+- §2 `dst_initialised` row — DE-DUP: the arrival flag rule is now a
+  pointing clause to §3.1 #2; the sole-writer sentence removed
+  (home §3.1 #2).
+- §2 `elem_valid` row — DE-DUP: the flag-rule sentences removed; the
+  row's §3.1 #2 pointer governs.
+- §2 `state_vrf_write_q` row — DE-DUP: the offer/grant restatements
+  compressed to the staged-set sentence with a §1.2 reference.
+- §2 Participation paragraph — DE-DUP: the `vm = 1` sentence is now a
+  reference to §1.1 and the §2 `mask` row.
+- §3.2 #1 — DE-DUP: the participating-set formula is now a reference
+  to the §2 participation set; the per-position policy mapping is now
+  a reference to §3.1 #2.
+- §3.2 #2 — DE-DUP: the sole-writer sentence and the `sext` sentence
+  removed (home §3.1 #2); the not-the-data-path sentence removed
+  (home §1.2).
+- §3.2 #3 — DE-DUP: the zero-participation offer-bound restatement is
+  now a reference to §3.2 #1; the closing signal and sole-writer
+  sentences removed (homes §1.2, §3.1 #2).
+- §3.4 #2 — DE-DUP: the `e_first` definition restatement is now a
+  reference to §2.
+- §3.4 #5 — DE-DUP: the filter-key justification sentences removed;
+  the argument stands at §3.1 #1.
+- §4 `completion record → fire` row — DE-DUP: the signal-only clause
+  removed (home §1.2).
+- §5 `sext` bullet — DE-DUP: the narrowing-legality sentences are now
+  covered by the §2 key-spanning reference.
+- §5 whole-chunk bullet — DE-DUP: the min-rule restatement removed;
+  the §3.4 #1 pointer stands alone.
+
+## VectorLSQ — `LSQv2_VectorLSQ_SubBlock_Spec.md`
+
+- §1.1 `execute_vec_store` row — DE-DUP: the map-housing sentences are
+  now a §3.3 #2 reference on the STA sentence.
+- §1.3 — DE-DUP: the element-to-cflow map paragraph is now a reference
+  to §3.3 #2.
+- §3.2 #1 — DE-DUP: the `vec_exec_context` non-firing restatement is
+  now a reference to §1.2 (the not-produced row).
+- §3.2 #4 — DE-DUP: the load free-edge sentence removed (the free
+  condition stands at §2); the zero-participation partner case is now
+  a reference to §2 with its free-edge point kept.
+- §3.3 #3 — DE-DUP: the map sentence removed (home §3.3 #2); the
+  notification-surface restatement is now a reference to §1.3.
+- §3.6 — DE-DUP: the free-edge restatement compressed to references to
+  §3.2 #4 and §3.3 #3; the zero-participation tail is now a reference
+  to §2.
+- §4 `accept_vec_uop` row — DE-DUP: the record-ownership sentence
+  removed.
+- §4 `execute_vec_load` row — DE-DUP: the restated premises compressed
+  to references to §1.1, §2, §3.1 #3.
+- §4 `squash` row — DE-DUP: the range-test restatement removed; the
+  §3.5 #1 pointer stands alone.
+- §4.1 #1 — DE-DUP: the rule is now a reference to §3.1 #4 and §2
+  (number kept).
+- §4.1 #2 — DE-DUP: the completion restatement compressed to a §3.6
+  reference.
+- §4.1 #5 — DE-DUP: the `EEW = 64` sentences and the `vl1re8.v` form
+  sentences are now references to §2.
+
+## RAW — `LSQv2_LoadQueueRAW_SubBlock_Spec.md`
+
+- §1.1 `register` row — DE-DUP: the registration/release test sentences
+  are now a reference to §1.4 (`visibility_frontier` row).
+- §1.1 `store_addr_writeback` row — DE-DUP: the age-operand and re-key
+  restatement is now references to §3.3 P0 and §3.4.
+- §1.3 `nuke_out` row — DE-DUP: the store-operand justification is now
+  the §3.4 reference alone.
+- §2 `nuke_pipe` row — DE-DUP: the `P0Slots` census restatement
+  compressed; the census stands at §3.3.
+- §3.1 #1 — DE-DUP: the intra-uop guard paragraph is now a reference
+  to §3.3 P1 with the registration-local point (no candidate at
+  registration) kept.
+- §3.2 #1 — DE-DUP: the addr-ready restatement is now a reference to
+  §3.1 #1.
+- §3.3 P1 — DE-DUP: the `byte_present` footprint definition is now a
+  reference to §1.1; the in-flight consequence is kept.
+- §3.3 #4 — DE-DUP: the settle-pulse semantics are now a reference to
+  §1.3; the detection-suppression cluster is now a reference to §1.1.
+- §3.3 #5 — DE-DUP: the deferred-register frees enumeration removed;
+  the lifecycle stands at the §2 `deferred` row.
+
+## RAR — `LSQv2_LoadQueueRAR_SubBlock_Spec.md`
+
+- §1.1 `alloc_and_query` row — DE-DUP: the query-width cluster
+  compressed to references to §3.4.
+- §1.2 — DE-DUP: the `include_anchor` sibling sentence is now a
+  reference to §3.4.
+- §1.4 — DE-DUP: the boundary-reconstruction sentences are now a
+  reference to §1.2.
+- §2 mutation discipline — DE-DUP: the NC `released` sentence removed
+  (home §2 `is_nc_or_device` row).
+- §3.2 — DE-DUP: the NC `released` sentence removed (homes §2, §3.1 #2).
+- §3.3 #1 — DE-DUP: the association cluster is now a reference to §2;
+  the never-learns-of-an-LRQ-free consequence is kept.
+- §3.4 — DE-DUP: the safe-distance gloss sentence removed (home §2
+  `lq_idx` row).
+- §3.4 slot-validity bullet — DE-DUP: the response-timing restatement
+  is now a reference to §1.2.
+- §3.4 admission-wait paragraph — DE-DUP: the scan-timing restatement
+  compressed to the per-cycle-bound reference.
+- §5 misaligned bullet — DE-DUP: the bullet is now a reference to
+  §3.1 #1 (lead kept).
+
+## §0 adjudication (2026-12-05)
+
+Rule applied: a §0 sentence was compressed only where its content is
+fully homed in the body; the bullet head, a one-line gist, and a pointer
+to the home remain. Sentences not fully homed stay verbatim. Intro
+paragraphs: only pointer-less full repeats compressed.
+
+### MergeBuffer
+
+- §0 "One `create_vec_load` for each uop" — DE-DUP (one clause only,
+  per the flag): "This call is the completion signal, not the data
+  path." now carries its home pointer (§1.2, whose row states the
+  sentence verbatim). Rest of the bullet unchanged.
+- §0 "Slot identity" — DE-DUP: the `entry_id`/`rob_idx` identity facts
+  (homes §2, §3.1 #1), the dispatch reservation and `mb_free_count`
+  admission facts (homes §1.1, §1.2), and the release rule (homes
+  §3.2 #3, §3.3) are now gist + pointers. All facts retained in the
+  bullet in short form.
+- §0 "The exec context is one context behind one flag" — DE-DUP: the
+  participation-window formula sentence compressed to a pointer to
+  §2's Participation paragraph, which states the three terms
+  normatively; the `vec_exec_context` arrival sentence gained its
+  (§1.1, §2) pointer. KEPT VERBATIM: "The context never rides the
+  dispatch payload, because a dispatch-time register value is not
+  readable." (the rationale clause is not stated in the body) and the
+  three unit sentences (`vl`/`vstart` in SEW units, uop range unit,
+  byte stride) — not stated in the body in that form.
+- §0 "Slot shape and the re-write rule" — DE-DUP: the §3.1 #3 (i)
+  detail clause ("`elem_valid` never un-sets, and the beat's keys stay
+  inside the uop's element range") compressed to the (i) pointer;
+  §3.1 #3 states it in full. Rest of the bullet already pointer-form.
+- Intro — DE-DUP: the pointer-less full repeat "The `create_vec_load`
+  call is the completion signal, not the data path." deleted (homed at
+  §1.2 and retained in the §0 bullet). The §3.1 #1 filter sentence and
+  the §3.2 completion-timing sentences in the intro already carry
+  pointers — left alone.
+
+### VectorLSQ
+
+- §0 "The per-uop record is the IQ entry" — DE-DUP: the free condition
+  in full (both free edges and the latch resolution; homes §2's
+  free-condition statement, §3.2 #4, §3.3 #3) and the squash range-test
+  formula (home §3.5 #1) compressed to gist + pointers. The
+  `set_store_delivery_done` keyed-surface sentences stay (their home
+  detail is §1.3/§3.3 #3, cited in place).
+- §0 "Operand delivery" — DE-DUP (partial): the replay re-read pair
+  (re-translate/re-query from the LRQ entry's stored resolved address;
+  the operand group is never re-read) merged into one sentence with
+  its home pointer (§3.2 #3). KEPT VERBATIM: the operand-set /
+  ReadOperand / never-reads-a-register sentences (not stated in the
+  body in full) and the two replayed-store sentences (the store
+  recompute and re-delivery facts are not homed in this file's body).
+- §0 "The cflow-compute boundary" — DE-DUP: the computation-parts
+  enumeration (coalescing, splits, PSQ/LRQ allocation, reverse bank
+  map, credit release) and the map housing compressed to one pointer
+  sentence (§3.2 #2, §3.3 #2). The boundary's own statements stay.
+- Intro — DE-DUP: the reservation-form pair (loads: VLQ entry +
+  MergeBuffer slot; stores: VSQ entry + `nsLsElem` PSQ credits) was a
+  pointer-less full repeat of §3.1 #2 — deleted, and the router
+  sentence now carries the (§3.1 #2) pointer. The `vec_exec_context`
+  non-firing pair compressed to one pointer sentence (§1.2).
+
+### RAW
+
+- §0 "The registration and release key is the visibility condition" —
+  DE-DUP: both condition sentences gained their home pointers
+  (§3.1 #1, §3.2 #1); the two covered-store sentences folded into one
+  (§3.1 #1); the addr-ready direction pair compressed to §3.1 #1's own
+  form ("releases too early for a replay-freed store"). KEPT VERBATIM:
+  "A per-entry VSQ check over all VSQ entries `< sq_snap` is
+  equivalent to the published frontier." (not stated in the body) and
+  the parent/PSQ publication pointers.
+- §0 "The deferred fire is the second fire site" — DE-DUP (partial):
+  the once-per-(cflow, generation) / replaces / does-not-duplicate
+  triple merged with its home pointers (§1.1, §3.3); the two-site
+  enumeration compressed to one sentence (§3.3). KEPT VERBATIM: the
+  untrustworthy-address rationale pair (the s1 address is
+  untrustworthy; no later fire presents the re-translated address) and
+  the `has_exception` vacuous-completeness triple (its home is
+  PSQ §3.4, cross-file; not stated in this file's body).
+- §0 "The age operand is `vsq_id`, not `rob_idx`" — DE-DUP: the
+  derivation restatement (the `write_addr` tuple / PSQ §2 field-table
+  absences, the forward-only `vsq_id_of` export, the payload-carriage
+  sentences) compressed; homes §3.3 P0 (the standalone age-operand
+  statement) and §3.4 (the re-key derivation in full). KEPT VERBATIM:
+  the closing equivalence sentence ("VSQ ids are program-order, so the
+  compare is equivalent to the `rob_idx` form.") and the no-new-state
+  sentence — neither is stated as a standalone fact in the body.
+- Intro — NO CHANGE: the visibility-condition sentences are summary
+  form and carry the PSQ §3.8 pointer; no pointer-less full repeat of
+  §1.4 exists in the intro paragraphs.
+
+### RAR
+
+- §0 E1 bullet — DE-DUP (partial): the two-arm repair restatement
+  compressed behind a §3.4 pointer lead (the `include_anchor`-set
+  detail dropped into the home). KEPT VERBATIM: the `snoop_inv`
+  surface and TB-producer sentences (the bullet's primary content) and
+  the `kind`-default / age-sense sentences (not homed in this file's
+  body).
+- §0 "The age key is `lq_idx`" — DE-DUP: the sibling-`rob_idx`
+  derivation sentence merged with its home pointers (§2, §3.4, which
+  state the derivation in full). KEPT VERBATIM: the VSQ age-matrix
+  sentences (the matrix's consumers and this file's non-ownership are
+  not stated in the body).
+- §0 "The registration lifetime is RAR's own law" — DE-DUP: the birth
+  sentences merged, the association sentences merged behind the §2
+  pointer (home: §2's no-`lrq_idx` row), and the outlives-completion
+  sentence gained its home pointer (§3.3 #1). The four-arms sentence
+  stays (it is the bullet's gist of §3.3).
+- §0 "No association field exists" — DE-DUP: the recorded-nowhere
+  sentence folded into the follows-in-either-direction sentence behind
+  the §2 pointer (home: §2's no-`lrq_idx` row, near-verbatim). KEPT
+  VERBATIM: "A writer must not re-introduce a `rar_reg` name on the
+  LRQ side." (a writer instruction, not stated in the body).
+- §0 "Squash marks" — DE-DUP: the death-sentence / logically-dead /
+  asynchronous-free triple merged behind the (§3.3 #2) pointer, and
+  the drains-locally sentence dropped into its home (§3.3 #2 states
+  the paced drain).
+
+# De-dup pass (corrected Q3) — small files: LQSupport, StoreSetCL, VLQ, TestbenchInjection, DTLBProbeCL
+
+Each entry: a source unit whose twin rendering changed from a statement
+to a reference. The home statement stands untouched at the named home.
+Disposition remains CARRIED for every unit; only the rendering at the
+repeat site changed.
+
+## LQSupport — `LSQv2_LQSupport_SubBlock_Spec.md`
+
+- Shared vocabulary ¶ (ORB) — the sentence "No ORB array exists, and no
+  ORB policy home remains" is now a reference at the introduction
+  ("The ORB boundary is stated at §1.1a"). Home: §1.1a main paragraph.
+- `num_write = 3` paragraph — the three per-kind bound sentences
+  (`violation_match` `P0Slots`, `release_violation_match` `LoadPorts`,
+  `release_match` 1) are now a reference ("Each kind's bound stands in
+  the table"). Home: the §1.2 table's Bound column.
+- §3.5 ¶2 free drain — the `size % free_width == 0` invariant sentence
+  is now a reference ("stands at §1.1 (the `free` row)"), and the burst
+  delay sentence is now a reference ("The burst delay stands at §1.1
+  (FL-2)"). Homes: §1.1 table row `free`; §1.1 invariant FL-2.
+- §3.5 ¶3 consumer stages — three restatements are now references: the
+  generation-union bounds ("The union's bounds stand at §1.1 (the
+  pacing pair)"), the `≤ LoadPorts` scalar-instance form ("The
+  scalar-instance form stands at §1.1"), and the PSQ `write_addr`
+  aggregation trio ("The aggregation and its count bound stand at
+  §1.1"). Homes: §1.1 pacing-pair bullet; §1.1 alloc-width bullet.
+
+## StoreSetCL — `LSQv2_StoreSetCL_SubBlock_Spec.md`
+
+- §3.1 item 1 (index) — the mask no-op sentence is now a pointing
+  clause ("The mask is a no-op (§2)"). Home: §2 `xor_fold_hash`
+  passage.
+- §3.3 Delivery paragraph — "One call per store uop, never per cflow"
+  and the per-cycle bound (the Block §2.3 census sum, 4 at parity) are
+  now one reference ("The call's rate and per-cycle bound stand at
+  §1.1 (`mark_store_addr_ready`)"). Home: §1.1 row
+  `mark_store_addr_ready`.
+- §3.4 #5 (`free_store`, the second removal edge) — the reused-`vsq_id`
+  stale-entry chain (id reuse, no-squash commit path, stale entry,
+  second live entry) is now a reference ("the reused-`vsq_id`
+  stale-entry chain stands at §2 (invariant 2)"). Home: §2 invariant 2
+  (storeList uniqueness). §3.4 #5 keeps its own conclusions (the commit
+  path / flush path removal edges).
+
+## VLQ — `LSQv2_VirtualLoadQueue_SubBlock_Spec.md`
+
+- Introduction ¶ (`ld_wb_ptr` export) — the pointer's definition ("the
+  oldest load uop that has not yet completed") is now a reference
+  ("`ld_wb_ptr` (§1.2)"). Home: §1.2 row `ld_wb_ptr`.
+- §1.1 row `enq_alloc` — the AMO because-clause (entry held past
+  completion, re-issue reuses the held `lq_idx`) is now a reference
+  ("(§3.4)"). Home: §3.4 "Replay-free: no VLQ kill" paragraph.
+- §1.1 row `cancel_after` — the derivation trio (no `uop_idx` emitted,
+  entries carry `rob_idx`/`isvec` only, no pair expansion / parent
+  resolution / CAM over `rob_idx`, `boundary_rob_idx` never a lookup
+  key) is now one reference ("The range derivation stands at §3.4").
+  Home: §3.4 "How the cancel range is derived" paragraph.
+- §1.3 latency paragraph — "No fresh index is ever taken, because the
+  entry is held past completion" is now a reference ("The held entry is
+  the replay-free case of §3.4"). Home: §3.4.
+- §2 row `entries[i].amo_hold` — the `release_amo_hold` trigger
+  sentence and the squash-frees sentence are now references ("The
+  release trigger stands at §3.3." / "The hold's squash behaviour
+  stands at §1.1 (`release_amo_hold`)"). Homes: §3.3 AMO-hold
+  paragraph; §1.1 row `release_amo_hold`.
+- §3.3 free rule's hold paragraph (AMO hold part) — the class-3 pass
+  condition restatement is now a reference ("The entry's pass
+  condition is class 3's"), and the squash trio (hold does not block
+  the fan-out, squashed entry freed in any case, no release necessary)
+  is now a reference ("The hold's squash behaviour stands at §1.1
+  (`release_amo_hold`)"). Homes: §3.3 three-class walk, class 3;
+  §1.1 row `release_amo_hold`.
+- §3.4 step 1 row (cancel-MARK) — the echo-hold condition sentence
+  ("not freed and not recyclable until every D-Cache response … has
+  landed and been matched or dropped") is now a pointing clause
+  ("while the hold binds (§3.3)"). Home: §3.3 free rule's hold
+  paragraph.
+- §3.5 `commit_loads` frees nothing paragraph — the never-completing
+  hold's case appositive and the zero-participation mechanism
+  restatement (the `create_vec_load` edge, the undisturbed `old_vd`
+  under the `vta` policy, the two-homes trigger sentence) are now
+  references ("holds its VLQ entry open (§3.2 #2)"; "Its vacuous
+  completion stands at §3.2 #2"). Home: §3.2 #2.
+- §4.1 step 5 — the freed-entries sentence now carries its home
+  pointer ("(§3.3)"). Home: §3.3 "Freed entries return at the next
+  edge" bullet.
+
+## TestbenchInjection — `LSQv2_TestbenchInjection_Spec.md`
+
+- §3 scalar table, row Cross-line pair — the pair's form sentences
+  (two ordinary cflows under one VSQ entry, one shared `idx`, nothing
+  in the tag tells them apart, both `is_frag1 = 0`, each request's own
+  line-specific `vaddr`, attribution by `tlb_hint`) are now one
+  reference ("The cross-line pair's form stands at §4 #7"). Home:
+  §4 #7. The row keeps its stub-side obligations.
+- §4 #4 Beat and frontier samplers — the `sq_empty_sample` definition
+  sentences (records the `sq_empty` disjunct; without it the disjunct
+  is unassertable) are now a reference ("The companion sample is
+  `sq_empty_sample` (#10)"). Home: §4 #10.
+
+## DTLBProbeCL — `DTLBProbeCL_SubBlock_Spec.md`
+
+- §1.1 post-table paragraph (no era field) — the two consumer-side
+  freshness sentences (the PSQ store-side slot flag; the LRQ
+  serialized load-side re-issue) are now a pointing clause on the
+  summary sentence ("structural at the consumers (§1.6)"). Home: §1.6
+  Removed-epoch bullet.
+- §1.1 Probe-groups passage — the `min(DTLBPorts, count)` service
+  sentences are now a reference ("The shared DTLB's service rule is
+  property 2 of the census below"). Home: §1.1 normative property 2.
+- §1.6 `tlb_hint` bullet — the tag-limit restatement ("`tag = [is_sq]
+  [is_frag1][idx]` is per-uop plus a single `is_frag1` bit. The tag
+  therefore cannot identify one cflow of a multi-cflow uop") and the
+  duplicate "The hint is not `tag`" are now one reference ("The tag's
+  limit stands at §1.1"). Home: §1.1 `translate_req` row.
+- §3.1 miss-arm passage — the tag-limit pair ("A tag cannot identify
+  one cflow of a multi-cflow uop. With `tlb_hint_id := tag`, two
+  cflows of one vector uop on different pages would be
+  indistinguishable") is now a reference ("The tag's limit stands at
+  §1.1"). Home: §1.1 `translate_req` row.
+- §3.1 step 1 (identity-keyed save) — "Two requests that share a tag
+  hold two independent entries" is now a reference ("The identity
+  keying stands at §2"). Home: §2 `state_in_flight` row.
+- §3.4 step 2 (probe-pair completion by cancel) — the abort sentences
+  (L1D frees the probe-track entry and synthesizes the `hit = False`
+  abort; §3.3 consumes and discards it; the cancel leg produces the
+  abort) are now one reference ("The abort's synthesis and
+  consumption stand at §3.3"). Home: §3.3 probe-pair completion
+  invariant and attribution paragraphs.
+- §5 `DTLBPorts` service-width bullet — the `min(DTLBPorts, count)`
+  service sentence, the census pointer sentence, and the upper-bound
+  sentence (7 at the current parameter values) are now one reference
+  ("The service rule, the bound, and the census stand at §1.1"). Home:
+  §1.1 census and normative property 2. The bullet keeps its
+  three-way-sharing statement.
+
+## §0 adjudication
+
+The flagged §0 bullets of the five small files, adjudicated sentence by
+sentence against the named body homes. A sentence was compressed only
+where the home states it in full; every other sentence stands verbatim.
+Disposition remains CARRIED for every unit.
+
+### LQSupport
+
+- §0 "Hash match semantics" — the `size % free_width == 0` invariant
+  sentence and the four-consumer scope sentence are now one reference
+  ("stand at §1.1"). Homes: §1.1 `free` row (the invariant); §1.1's
+  opening instantiation sentences (RAR, RAW, LRQ, PSQ).
+- §0 "The PSQ consumes the FreeList primitive" — the instance, counter
+  identity, initial value, ownership, parent-read, no-flip-flop, and
+  slot-id-only sentences are now a reference to §1.1a. KEPT VERBATIM:
+  "The counter decrements by `nsLsElem` at admission" and "The counter
+  increments at the STA-time release and at drain frees" — §1.1a states
+  the counter's granularity and that it moves at admission reserve, but
+  states neither rule; no body section of this file states them (§5
+  defers credit arithmetic to the PSQ).
+
+### StoreSetCL
+
+- §0 "W-row pins" — the four `free_store` removal-chain sentences are
+  now one reference ("stands at §1.1 and §3.4 #5"). Homes: §1.1
+  `free_store` row (the parent-routed chain); §3.4 #5 (the chain, the
+  second removal edge). The bullet's other W pins stand verbatim (not
+  flagged).
+- §0 "Vector LFST entries" — the whole bullet is now head, gist, and
+  pointers. Homes: §1.1 `alloc_store` row and §3.1 #4 (gate, per-uop
+  form, thrash, CSR-off invisibility, RAW-orders consequence); §5 CSR
+  row and §5 vector-MDP scope (the bit; instruction-PC query/training).
+- §0 "Strict mode" — the set-condition sentence and the
+  failing-training clear sentence are now one reference ("stand at
+  §3.2 rule 3"). Homes: §3.2 rule 3 (`strict_new` computation, the
+  unconditional write); §3.5 set-condition entry. The bullet's other
+  sentences stand verbatim (not flagged).
+- §0 "Rates and sizes" — the `mark_store_addr_ready` exception
+  sentences are now one reference ("its per-cycle bound stands at
+  §1.1"). Home: §1.1 `mark_store_addr_ready` row (the census bound, 4
+  at parity). The bullet's other sentences stand verbatim (not
+  flagged).
+
+### VLQ
+
+- §0 "The AMO load-half exception" — the no-invalidation, `lq_idx`
+  retention, held-past-completion, no-completed-corner, and
+  no-fresh-entry sentences are now a gist with a §3.4 pointer. Home:
+  §3.4 "Replay-free: no VLQ kill" paragraph. KEPT VERBATIM: "No second
+  `enq_alloc` call is made for the load half" — §3.4 states the entry
+  stays allocated and keeps its original `lq_idx`, but no body section
+  states the no-second-`enq_alloc` rule in call terms.
+- §0 "The cancel range" — the whole bullet is now head, gist, and a
+  §3.4 pointer. Home: §3.4 step 1 and "How the cancel range is
+  derived" (range start as `boundary_pos`, `include_inst`, no
+  `uop_idx`, no pair expansion / parent resolution / CAM).
+
+### TestbenchInjection
+
+- §0 "The stale re-arm fires at the TLBI mark" — the walk-drain
+  aggregation sentences, the `tlbi_sync_comp` feed, and the
+  no-epoch-level sentences are now one reference ("stand at §4 #3").
+  Homes: §4 #3 "No responder-owned state" and "The stale case"
+  paragraphs. KEPT VERBATIM: "The re-arm fires at the `tlbi_inv(tid)`
+  landing itself, before the entries are marked" (§4 #3 states the
+  re-arm fires on the mark; it does not state the before-the-mark
+  timing) and "The re-arm fires on the mark, never on a comparison"
+  (§4 #3's no-era-compared statement covers the stale-result
+  rejection, not the re-arm trigger).
+- §0 "The retire-gate facts are parent-published" — the whole bullet
+  is now head, gist, and pointers to §4 #4 and §4 #10. Home: §4 #4
+  "The beat and frontier samplers" (the `retire_ready` publication,
+  the sampler, the hold assertion, the settled escape).
+- §0 "The responder serves cflow beats" — the beat-service gist
+  stands; the cross-line sentences are now a pointer sentence (§4 #6,
+  §4 #7). Homes: §4 #6 (the beat contract); §4 #7 (two cflows, two
+  beats, link-list order). KEPT VERBATIM: "No UnalignQueue exists and
+  no second PA exists" (no body statement; `UnalignQueue` occurs in
+  this file only in §0), "Each cflow has its own line PA and its own
+  `memoryType`" (§4 #7 states the own line PA; it does not state the
+  per-cflow `memoryType`), and "The high line comes first, because
+  the high side is the link head" (no body statement anywhere in the
+  file).
+- §0 "A zero-participation load uop completes vacuously" — STANDS
+  UNTOUCHED. §3, its only in-file pointer, homes only the emission
+  capability (the coverage knobs `vl`, `vstart`, mask pattern) and
+  expressly defers the vacuous completion to §0 (the `vstart_resume`
+  knob paragraph). The empty-set conditions, the DUT completion edge
+  (MergeBuffer §3.2, cross-file), the negative-case assertion, and the
+  `create_vec_load` firing have no home in this file's body.
+- §0 "A zero-participation store uop completes vacuously" — STANDS
+  UNTOUCHED: no body home in this file (its facts are StoreUnit/PSQ
+  homes, cross-file).
+- §0 "The vector-LFST gate has a real CSR target" — STANDS UNTOUCHED:
+  no body home in this file (`VEC_LFST_ENABLE` occurs only in this
+  bullet).
+
+### DTLBProbeCL
+
+- §0 "Routing is not identification" — the whole bullet is now head,
+  gist, and pointers. Homes: §1.1 `translate_req` row (requester
+  supplies the hint; the hint does not ride the tag; `ReqTagW`
+  unchanged); §1.6 `tlb_hint` bullet (the per-request match datum; the
+  echo); §2 (the tag is requester-supplied routing).
+- §0 "The tables key on identity" — the whole bullet is now head,
+  gist, and pointers. Homes: §2 state rows (both tables keyed
+  `(is_sq, tlb_hint)`; two same-tag requests never overwrite); §1.6
+  (the echo).
+- §0 "The command class has three values" — the whole bullet is now
+  head, gist, and a §1.1 pointer. Home: §1.1 `translate_req` row (the
+  three-valued class, the `atom_w` arms, the store-class fault at both
+  halves, no `is_load`).
+- §0 "`DTLBPorts` is a service width" — the two restated sentences are
+  now a pointer. Home: §1.1 (the service rule, property 2's bound, the
+  derived census). The bullet's census citation was already a §1.1
+  pointer; only the service rule/bound restatement was compressed.
+- §0 "No UnalignQueue exists" — STANDS UNTOUCHED: no body home in
+  this file (`UnalignQueue` occurs only in this bullet).
+
+
+## Re-audit fix batch — 2026-12-05 (F1–F16)
+
+A full re-audit (record: audit_2026-12-05-ste100-full-reaudit-DRAFT.md)
+verified every de-dup merge in this ledger against its home — zero
+losses — and dispositioned every review finding. The fixes below
+landed in the twins the same day. No source unit's disposition changes
+except the TestbenchInjection §4 #6(i) entry, corrected in place above.
+
+- TestbenchInjection §4 #6(i)/(ii) (F1): the responder payloads are
+  the frozen Block §3.1 pair and the `LoadDCacheResp` response; the
+  `cflow_hint` intake-and-echo is stated on the load channel, and the
+  store side echoes its tag (`idx`, `is_frag1`).
+- LRQ §1.1, §3.6 (F5): `tlbi_inv` payload is `(tid)`; the invented
+  VA-match sentence is deleted. LRQ §3.3 (F16): the gated classes'
+  `memory_type` values are stated by enumeration.
+- StoreSetCL §3.1 #2 (F6): the `LoadInsertPorts` per-tid call rate is
+  stated at the `check_inst` item.
+- MergeBuffer §5 (F7): the whole-chunk bullet states the `VLENB/8`
+  slice count. MergeBuffer §1.2 and LoadUnit §1.2 (F14): the
+  PhysRegFile reference takes the qualified form.
+- Block §2 (F8): the `ReqTagW` row names the DTLB in-flight state
+  fields (`state_in_flight`, `state_pending_pa`).
+- LoadUnit §3.3, §3.5, §3.6 (F2, F3): the Q36 tags and the
+  deleted-form history sentences are restated in fact form.
+- VSQ §0, §3.2 (F4, F10): the `preCommitRelease` provenance clause is
+  restated in fact form; prose semicolons are split or comma-joined
+  (13 lines; the §3.3 heading's semicolon stands as source-mirroring).
+- VLQ §3.4 (F9): the recovery table's XS-equivalent column is dropped.
+- Parent §1.1 (F13): the source's §1.1 heading is restored over the
+  external-ports content. Parent §3.4, §3.6 area (F11, F12): the
+  StoreSetCL and L1DCache short names are spelled in registry form.
+- TestbenchInjection §6 table, DTLBProbeCL §3.4 (F15): two de-dup
+  pointers made precise (§4 #3 for the `tlb_hint` attribution; §1.4
+  for the abort's synthesis leg, at the `dcache_va_probe_cancel`
+  row). No content moved.

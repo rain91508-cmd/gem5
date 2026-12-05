@@ -41,10 +41,16 @@ incomplete landing.
   carried as spec text. Each source test row is mapped in
   `COVERAGE_LEDGER.md` (the test map) to the twin sections whose
   statements the test verifies.
-- **Q3 (a) — the mapping is content-level 1:1.** Each twin carries its
-  source file's functional statements, restatements included. Concision
-  is won inside each file (strip + STE), never by moving statements
-  between files.
+- **Q3 (a) — the 1:1 is the file mapping** (corrected 2026-12-05: the
+  1:1 binds files, not sentences). Each source file has exactly one
+  twin, and every functional statement of the source file is covered by
+  its twin. A statement is stated once, at its mechanism home; a source
+  restatement of the same fact inside the same file is carried as a
+  reference to the stating section, not as a second statement.
+  Concision (requirement 4) is won by the strip, by STE, and by this
+  within-file de-duplication. Statements never move between files: a
+  fact whose home is another file is stated in that file's twin and
+  reached by the short-name reference.
 - **Q4 (a) — one coverage ledger.** Every source unit (numbered rule,
   bullet, paragraph, table row) has a ledger entry with a disposition:
   CARRIED (to a twin section), TEST-MAPPED, DROPPED-provenance, or
@@ -153,3 +159,20 @@ checked, the seven dangling pointers to dropped sections fixed, no
 ruling tags, ADR cites, or file links in any twin. From here the set
 lives under the Q4 rule: a source landing updates its twin in the same
 step.
+FIX BATCH 2026-12-05: the Gemini audit validation's fix batch landed
+in the twins (content restorations in LRQ and Block, clause
+restorations in MergeBuffer, reference and strip corrections across
+15 files; ledger corrections appended to the ledger).
+RE-AUDIT FIX BATCH 2026-12-05: a full re-audit of the set (every
+de-dup merge verified against its home, zero losses; 5,543 references,
+zero real dangles) found two fabrication-class defects the first audit
+did not reach — invented responder payload tuples in
+TestbenchInjection §4 #6(i) and invented fields on LRQ's `tlbi_inv` —
+plus a small residue list (F1–F16 in the re-audit record). All landed
+in the twins the same day; the ledger entry for TestbenchInjection
+§4 #6(i) is corrected in place.
+DE-DUP PASS 2026-12-05: the within-file de-duplication under the
+corrected Q3 landed — about 177 restatements converted to references
+to their mechanism homes, plus about 55 §0 bullets compressed where
+fully homed (partial bullets keep their own content; bullets with no
+in-file home stand as statements). Ledger entries appended.
