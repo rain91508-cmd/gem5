@@ -3507,25 +3507,25 @@ Rationale fragments dropped inside carried units (not whole units): the §3.1 #3
 
 | Source unit | Disposition | Twin location / note |
 |---|---|---|
-| Item 1 (index) | CARRIED | Twin §3.1 #1 |
-| Item 2 (read, owner match, liveness gate) | CARRIED | Twin §3.1 #2 |
-| Item 3 (fold collisions) | CARRIED | Twin §3.1 #3. The collision costs are carried as functional behaviour. |
-| Item 4 (alloc; insert on hit and on miss) | CARRIED | Twin §3.1 #4. The insert-on-hit-and-miss consequence is carried; the circularity argument inside the item is DROPPED-rationale. |
-| Item 5 (not the update point) | CARRIED | Twin §3.1 #5 |
+| Item 1 (index, partitioning) | CARRIED | Twin §3.1 #1 |
+| Item 2 (miss tuple, LFST owner match, fold-collision semantics) | CARRIED | Twin §3.1 #2 |
+| Item 3 (`ss_dep` composition, consumer liveness-gate obligation) | CARRIED | Twin §3.1 #3 |
+| Item 4 (`alloc_store`, insert on hit and miss, `k=3/4` wrap overwrite, `StoreInsertPorts` bound) | CARRIED | Twin §3.1 #4 |
+| Item 5 (same-cycle ordering, `check_inst` load/store call bounds) | CARRIED | Twin §3.1 #5 |
 | XS-mapping blockquote | DROPPED-provenance | The stage-mapping deviation is carried at §5 bullet 1; the return-widening half is v1 history. |
 
 ### §3.2 Violation training
 
 | Source unit | Disposition | Twin location / note |
 |---|---|---|
-| Intro paragraph (resolver framing) | CARRIED | Twin §3.2 opening |
-| #0 (the resolver) | CARRIED | Twin §3.2 #0. The re-key history narrative inside #0 is DROPPED-provenance; the mechanism, the drop rule, and the two-consumers statement are carried. |
-| Rule 1 (store side) | CARRIED | Twin §3.2 rule 1 |
-| Rule 2 (load side) | CARRIED | Twin §3.2 rule 2 |
-| Rule 3 (merge; `strict_new`) | CARRIED | Twin §3.2 rule 3 |
-| Rule 4 (LFST write) | CARRIED | Twin §3.2 rule 4 |
-| Rule 5 (threshold clear) | CARRIED | Twin §3.2 rule 5 |
-| Closing note (training rate) | CARRIED | Twin §3.2 closing paragraph |
+| Intro paragraph (`violation` rate, `kind=breaker` non-training) | CARRIED | Twin §3.2 opening |
+| #0 (the `store_pc` resolver) | CARRIED | Twin §3.2 #0. Re-key history is DROPPED-provenance; lookup, drop rule, and two-consumer fact are carried. |
+| Rule 1 (hash both PCs, read pre-rewrite SSIT slots) | CARRIED | Twin §3.2 #1 |
+| Rule 2 (SSID link: store else load else LRU, owner `tid`, false sharing) | CARRIED | Twin §3.2 #2 |
+| Rule 3 (`strict` set rule on pre-rewrite SSIT slots) | CARRIED | Twin §3.2 #3 |
+| Rule 4 (absent-record guard — drop, never mis-train, no retroactive insert) | CARRIED | Twin §3.2 #4 |
+| Rule 5 (threshold clear with same-owner LFST exemption) | CARRIED | Twin §3.2 #5 |
+| Closing note (`strict` sole producer, violation never touches LFST) | CARRIED | Twin §3.2 closing paragraph |
 | Amendment blockquote (C-E21) | DROPPED-provenance | Ruling record; the content is already in the rules. |
 
 ### §3.3 Store address ready and wakeup
@@ -3533,25 +3533,24 @@ Rationale fragments dropped inside carried units (not whole units): the §3.1 #3
 | Source unit | Disposition | Twin location / note |
 |---|---|---|
 | Delivery paragraph | CARRIED | Twin §3.3 opening |
-| Zero-participation block | CARRIED | Twin §3.3 |
+| Zero-participation store uop (zero calls, `addr_ready=False`, frontier exclusion, `free_store` exit) | CARRIED | Twin §3.3 |
 | Step 1 (mark) | CARRIED | Twin §3.3 step 1 |
-| Step 2 (wake) | CARRIED | Twin §3.3 step 2 |
-| Step 3 (translation clear) | CARRIED | Twin §3.3 step 3 |
-| Step 4 (replay re-mark) | CARRIED | Twin §3.3 step 4. The one-handler fact is carried; the rejected-alternative discussion is compressed to the prohibition "No second `alloc_store` call is delivered for a replay." |
+| Step 2 (bundled `mdp_wakeup`, `DependentBroadcastWidth` no-overflow bound) | CARRIED | Twin §3.3 step 2 |
+| Step 3 (translation `clear_lfst`, pointer repair) | CARRIED | Twin §3.3 step 3 |
+| Step 4 (replay re-mark `replay_free`, identity-guarded resurrect no-overwrite rule, re-STA `has_exception` suppression) | CARRIED | Twin §3.3 step 4 |
 
 ### §3.4 Squash and LFST clear
 
 | Source unit | Disposition | Twin location / note |
 |---|---|---|
-| Intro paragraph | CARRIED | Twin §3.4 opening (folded into #1's lead) |
-| #1 (the walk and the clear) | CARRIED | Twin §3.4 #1 |
+| Intro paragraph (synchronous mark, non-conserved, replay is not squash) | CARRIED | Twin §3.4 opening |
+| #1 (`storeList` walk, `is_not_before` in both arms) | CARRIED | Twin §3.4 #1 |
 | Amendment blockquote (C-C20/C-B09) | DROPPED-provenance | Ruling record; the content is already in #1. |
-| #2 (per-entry clear; pointer repair) | CARRIED | Twin §3.4 #2. The four-case enumeration is fully determined by the rule and is carried as the rule's cases; the XS two-step derivation is DROPPED-rationale, and the RAR/PSQ precedent discussion is DROPPED-rationale (the bound is carried). |
-| #3 (the clear counter) | CARRIED | Twin §3.4 #3. The counter's existence and its observable requirement are carried; the v1-records-zero clause is dropped as history. |
-| #4 (what squash does not touch) | CARRIED | Twin §3.4 #4 |
-| #5 (`free_store`, the second removal edge) | CARRIED | Twin §3.4 #5. The generation-tagged-key alternative discussion inside #5 is DROPPED-rationale. |
-| #6 (same-cycle composition) | CARRIED | Twin §3.4 #6 |
-
+| #2 (unconditional `clear_lfst`, pointer repair, per-cycle work bound `VSQSize/NumEnabledThreads + 2·LFSTEntries`) | CARRIED | Twin §3.4 #2 |
+| #3 (`clear_lfst_fires > 0` requirement) | CARRIED | Twin §3.4 #3 |
+| #4 (what squash preserves) | CARRIED | Twin §3.4 #4 |
+| #5 (`free_store`, two-trigger agnosticism, unconditional `clear_lfst`, explicitly no pointer repair) | CARRIED | Twin §3.4 #5 |
+| #6 (three-edge `clear_lfst_fires` accounting: squash, `free_store`, translation clear) | CARRIED | Twin §3.4 #6 |
 ### §3.5 Strict mode
 
 | Source unit | Disposition | Twin location / note |
@@ -5053,3 +5052,11 @@ Fixes applied one file at a time from `docs/reviews/gemini_ste100_audit_2026-12-
 - §4 #10 Samplers: restored missing 6th frontier sampler `resp_frontier_sample` and exact `bc_free_sq_sample` formula `bc_free_sq_entries[tid] = min(VSQ_free[tid], free_credits_global)` (global credits, per-thread `VSQ_free[tid]`).
 - §4 #11 Store-buffer absorb completion: restored back-pressure withhold obligation and per-beat absorb recording; removed false drain-free-at-absorption-edge claim.
 - §3 & polish: added strided-segment bound to §3 kind-split paragraph, fixed `RAW §1.4` → `RAW §1.1` (and `VectorLSQ §2, §3.4`, `PSQ §3.9`, `Parent §1.2b W31`/`W46`), split 30w sentence at `fault_state_free`, removed remaining `would`/perfect tenses and British spellings (`behaviour*`/`neighbour`), and corrected ledger L3632 filename note.
+
+## StoreSetCL — `LSQv2_StoreSetCL_SubBlock_Spec.md`
+
+- §3.1: restored exact 5-item source structure — miss tuple `(False, 0, False, False, 0)` and SSIT fold-collision rules (#2), `ss_dep` composition and consumer liveness gate (#3), `k=3/4` same-SSID wrap-overwrite rule (#4), and replaced fabricated #5 with same-cycle ordering plus both `LoadInsertPorts` and `StoreInsertPorts` `check_inst` bounds.
+- §3.2: rebuilt directly from source — added `kind=breaker` non-training rule and fixed `Parent §3.6 rule 0` → `Parent §3.5`; removed fabricated LFST write on `violation` (restored Rule 4 absent-record guard + closing no-LFST-write rule); replaced fabricated LFST `strict_new` formula with pre-rewrite SSIT slot check (`old_load_slot.valid ∧ old_store_slot.valid ∧ same ssid`); restored store-else-load-else-LRU SSID linking without fabricated LFST eviction or SSIT merge sweeps.
+- §3.3: restored zero-participation store uop zero-call rule (removing garbled "untracked stores" rewrite); restored `DependentBroadcastWidth` no-overflow proof in step 2; fixed step 4 replay-free resurrect guard so two valid slots naming other stores are a no-op (never overwriting a live producer) and added U-F30 re-STA `has_exception=True` suppression.
+- §3.4: fixed `free_store` (#5) to explicitly run no pointer repair (drain order clears older slot first) and restored two-trigger agnosticism; restored #2 per-cycle work bound `VSQSize / NumEnabledThreads + 2·LFSTEntries`; replaced fabricated #6 with three-edge `clear_lfst_fires` accounting (squash, `free_store`, translation clear).
+- §3.5, §4, §5 & ledger: aligned §3.5 set condition to old SSIT slots; restored §4 `| Operation | Latency |` schema and squash-before-`alloc_store` composition with `free_store` explicitly unordered; restored §5 `| Input | Kind | Read | Why |` table, `StoreSetEnable`, and clean `reader_guard` absence statement; stripped all 31 semicolons, all 13 `XS` citations, all `would`/perfect tenses, all walls ≥ 250w, and all >25w sentences; corrected `COVERAGE_LEDGER.md` §3.1–§3.4 in place.
