@@ -77,10 +77,14 @@ written in STE.
 
 ## References (ruled (a), 2026-12-05)
 
-- Form: document short name + chapter + section + optional identifier —
+- Form: document short name + chapter + section + identifier —
   `LRQ §3.2 generation_alloc`, `Block §2.3`, `Parent §3.6 rule 0`. A
   reference to the same document is a bare `§3.2`. The identifier is
-  spelled as the target document spells it.
+  spelled as the target document spells it. The identifier is
+  required when the target is a mechanism, a port, or a row: the
+  number locates the target and the name verifies it (ruled
+  2026-12-06). A structural section (for example §0 or §2) takes a
+  number-only reference.
 - Short names: Block, Parent, LQSupport, LRQ, RAR, RAW, LoadUnit,
   MergeBuffer, PSQ, StoreSetCL, StoreUnit, TestbenchInjection,
   VectorLSQ, VLQ, VSQ, DTLBProbeCL. Documents outside the 16 that have
@@ -88,7 +92,14 @@ written in STE.
   short-name form.
 - **Numbering is preserved.** A twin keeps its source's chapter and
   section numbers for every carried section. A dropped section leaves a
-  gap. Never renumber a twin.
+  gap. Never renumber a twin. A removed section's number is retired
+  and is never reused. A new section takes a fresh number or a
+  lettered insertion (the §3.2a form), never a retired number (ruled
+  2026-12-06).
+- **Removal tombstone.** A landing that removes a section records the
+  removal in the coverage ledger: the number, what the section held,
+  and where the content went. No tombstone text stands in a twin
+  (ruled 2026-12-06).
 - **The final set never references the source set.** No source file
   names, no markdown links to spec files, no "the source spec" phrasing
   in a twin. While a referenced document has no twin yet, its short-name
@@ -97,7 +108,11 @@ written in STE.
 - **Landing scan.** When a twin lands, scan every existing twin for
   references to the new twin's document. Each reference must resolve to
   a real section, and identifier where named, in the new twin. Fix
-  failures in the referencing twin and note the fix in the ledger.
+  failures in the referencing twin and note the fix in the ledger. A
+  landing that removes or moves a section scans twice: before the
+  change, to find every reference that points at the section, and
+  after, to confirm that every reference still resolves (ruled
+  2026-12-06).
 - **Wiring-row mentions.** A mention that points at a wiring row's
   definition takes the anchored form (`Parent §1.2b W2a`). A passing
   mention that names an edge with its owner in words ("the parent W5
