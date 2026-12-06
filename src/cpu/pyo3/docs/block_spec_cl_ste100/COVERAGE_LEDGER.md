@@ -3629,7 +3629,7 @@ Rationale fragments dropped inside carried units (not whole units): the §3.1 #3
 
 ## TestbenchInjection — `LSQv2_TestbenchInjection_Spec.md`
 
-Note on the source name: the source file is `LSQv2_TestbenchInjection_Spec.md` (no `_SubBlock`); the twin keeps the set's `_SubBlock` naming. This file specifies the testbench itself, so it has no test section of its own in the twin: its §6 test obligations are TEST-MAPPED like every other file's, and the twin's sections end at §5 (§6, §7, §8 are gaps).
+Note on the source name: the source file is `LSQv2_TestbenchInjection_Spec.md` (no `_SubBlock`); the twin keeps the same filename (`LSQv2_TestbenchInjection_Spec.md`). This file specifies the testbench itself, so it has no test section of its own in the twin: its §6 test obligations are TEST-MAPPED like every other file's, and the twin's sections end at §5 (§6, §7, §8 are gaps).
 
 ### Header and introduction
 
@@ -5038,3 +5038,18 @@ except the TestbenchInjection §4 #6(i) entry, corrected in place above.
   pointers made precise (§4 #3 for the `tlb_hint` attribution; §1.4
   for the abort's synthesis leg, at the `dcache_va_probe_cancel`
   row). No content moved.
+
+---
+
+# 2nd-Round Gemini Audit Fix Batch — 2026-12-06
+
+Fixes applied one file at a time from `docs/reviews/gemini_ste100_audit_2026-12-05-2nd/`, verified against `block_spec_cl/` and `REQUIREMENTS.md`.
+
+## TestbenchInjection — `LSQv2_TestbenchInjection_Spec.md`
+
+- §4 #6(iii)/(iv) & System-monitor model: restored `bankaddr`-level byte placement, K-beat discipline (`≤ DcacheWritePorts` beats/cycle per VSQ entry), and exact System-monitor semantics (`excl=1` read registers, `excl=1` write checks, `exok:1` pass/fail with data transfer, overflow fail, unsupported-range Normal Okay + async fault record, invalidation on another hart's overlapping write or same-hart intervening store, SC consumption on pass or fail; removed fabricated `snoop_resp` clear).
+- §4 #8 Maintenance-action responder: replaced fabricated `maintenance_action_count`, nonexistent non-addressed form, false exclusive-beat claim, and wrong `Block §0 I5` citation with exact `cbo.clean`/`cbo.flush`/`cbo.inval` (record action + line, no memory mutation), `cbo.zero` (real zero-byte write), `cbo_action_count`, and FENCE-vs-CBO never-share-VSQ-entry rule.
+- §4 #9 Control plane: restored exact APIs and semantics from source (`tlbi_inv(tid)` driving frozen `tlbi_inv(tid)`, `translate_nack(tag)`, `translate_fault(tag, FaultInfo)`, `respond_after(tag, data, delay_cycles)`, `respond_bytes(tag, round → data)` opt-in per-round script; removed fabricated `ic_tlbi_inv`, delayed-nack inversion, and wrong signatures).
+- §4 #10 Samplers: restored missing 6th frontier sampler `resp_frontier_sample` and exact `bc_free_sq_sample` formula `bc_free_sq_entries[tid] = min(VSQ_free[tid], free_credits_global)` (global credits, per-thread `VSQ_free[tid]`).
+- §4 #11 Store-buffer absorb completion: restored back-pressure withhold obligation and per-beat absorb recording; removed false drain-free-at-absorption-edge claim.
+- §3 & polish: added strided-segment bound to §3 kind-split paragraph, fixed `RAW §1.4` → `RAW §1.1` (and `VectorLSQ §2, §3.4`, `PSQ §3.9`, `Parent §1.2b W31`/`W46`), split 30w sentence at `fault_state_free`, removed remaining `would`/perfect tenses and British spellings (`behaviour*`/`neighbour`), and corrected ledger L3632 filename note.
