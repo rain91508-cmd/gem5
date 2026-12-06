@@ -98,7 +98,7 @@ This block reads the following surfaces combinationally:
 - **PSQ transaction table state:** `tlb_txn[tlb_hint].invalidated` (PSQ §2) for §3.2 #1's freshness check.
 - **AMO and SC operands:** PSQ entry `data` buffer by `entry_id` (AMO `rs2`, §3.3 #3). Also VSQ `amo_op` and `dest_phys_reg` by `(tid, vsq_id)` (VSQ §2, §3.3 #3, §3.4 #2). Nothing is latched at STA s1 for the SC poll.
 - **Chain-resolution surface:** VSQ `link_head` and PSQ `link_next` / element sets, plus first-byte entry `line_paddr`, `memory_type`, and `addrValid`. Shared by §3.3 #1 scalar STD accept, §3.5 #2 VStd loop, and §3.4 #2 SC poll. The SC poll reads no PSQ state outside this declared chain walk.
-- **Parent-published status:** `cflow-resident` for `(tid, vsq_id)` (PSQ §3.4, park-first checks §3.3 #1, §3.5 #2), `sc_verdict_pending[tid]` (Parent §3.4, §3.4 #2 poll), and PSQ `free_credits` / `psq_resv_ptr` (§3.2 #1a).
+- **Parent-published status:** `cflow-resident` for `(tid, vsq_id)` (PSQ §3.4, park-first checks §3.3 #1, §3.5 #2), `sc_verdict_pending[tid]` (Parent §3.4, §3.4 #2 poll). PSQ `free_credits` / `psq_resv_ptr` (§3.2 #1a) complete the set.
 
 **Timing note:** scalar STA is two stages (s0 → s1). Vector STA adds s0a coalesce (+1 cycle to first `write_addr`, §3.1a). STD accept iterates the uop's ≤ 2-entry chain in one cycle. SC resolution is edge-delivered so PSQ drain reads it on the next cycle (PSQ §4).
 
@@ -144,7 +144,7 @@ Coalesce active element bytes by 64 B line membership (not contiguity), at most 
 
 **Element-to-cflow map ownership.** StoreUnit STA is the sole builder of the element-to-cflow map (Block §4 rows 12–13). VectorLSQ holds shape only and never builds or carries the map (VectorLSQ §3.3 #2).
 - **Per-entry storage:** each `write_addr` call writes that cflow's `elem_set` into the allocated PSQ entry's `data` buffer (§1.2, PSQ §2). A park-reused entry keeps its parked bytes and takes no element-set write.
-- **No uop-level map:** VStd reads `elem_set` directly from each PSQ entry (§3.5 #2), so the map outlives the IQ and VectorLSQ records with no deadlock.
+- **No uop-level map:** VStd reads `elem_set` directly from each PSQ entry (§3.5 #2). The map outlives the IQ and VectorLSQ records with no deadlock.
 
 ### 3.2 STA s1 — translate result and the effect set
 

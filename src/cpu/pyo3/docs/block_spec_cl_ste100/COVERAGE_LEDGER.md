@@ -358,7 +358,7 @@ Every §8 unit is DROPPED-provenance. The register records closed rulings; each 
 | I4 (post-commit per-uop drain), incl. Check | CARRIED | §0 I4 |
 | I5 (one call per interface per cycle), incl. Check | CARRIED | §0 I5 |
 | I6 (determinism), incl. Check | CARRIED | §0 I6 |
-| I7 (v1 delta), incl. Check | CARRIED | §0 I7 |
+| I7 (v1 delta), incl. Check | DROPPED-provenance | — (removed 2026-12-06 by the 2nd-round fix batch; disposition corrected 2026-12-06, repair batch) |
 | I8 (red tests first), incl. Check and STATUS | CARRIED | §0 I8; the PENDING status is a functional fact for implementers and is carried |
 | I9 (vector boundary), incl. Check | CARRIED | §0 I9 |
 | I10 (no Sbuffer), incl. Check | CARRIED | §0 I10 |
@@ -450,7 +450,7 @@ Notation rows of the §2 tables are carried character-for-character; the ledger 
 | §3.6 `retire_ready` consumer + barrier hold | CARRIED | §3.6 |
 | §3.6 `st_data_ready_vec` retirement | CARRIED | §3.6 |
 | §3.6 visibility consumers + violation register + head priority + NSQ | CARRIED | §3.6 |
-| §3.7 Authority order and future consequences | CARRIED | §3.7 |
+| §3.7 Authority order and future consequences | SPLIT: future consequences CARRIED; authority order DROPPED-provenance (removed 2026-12-06) | §3.7 |
 | §3.8 Async fault record output (tuple, attribution, emission, return path, boundary) | CARRIED | §3.8 |
 
 ### §4 Sub-block Map
@@ -5137,3 +5137,12 @@ Fixes applied one file at a time from `docs/reviews/gemini_ste100_audit_2026-12-
 ## DTLBProbeCL — `DTLBProbeCL_SubBlock_Spec.md`
 
 - Polish pass: fixed `Block §2.1` → `Block §2` (`ReqTagW` in §0 and §1.1), qualified header `Block §3.1`/`§3.3`/`§5`/`§3.6`, trimmed the single 26w sentence at §2 (`0 > 25w`), removed the 1 `would` and 2 present-perfect clauses, and logged the completion of all 16 specifications.
+
+# Repair Batch — 2026-12-06 (post-2nd-round audit)
+
+Landed from §3 of the audit record `audit_2026-12-06-ste100-2nd-round-and-fixes-DRAFT.md`:
+
+- Block §0 I19: the hold condition is restored to the source form — a response counts when it lands and is matched or dropped. The 2nd-round rewrite's "lands and drops" never fired for a matched response.
+- MergeBuffer: ten statements the 2nd-round rewrite dropped are restored — §1.2 scoreboard ready-bit timing and offer/grant equality, the `WritePorts[Vec]` derivation, §1.1 the `ElemDataW` payload shape, §3.2 #3 the `wbOutstanding` drain tie, §3.1 #2 the same-cycle arrivals bound, §3.4 #5 the no-stall and no-cap sentences, §3.3 the vacuous no-completion-record sentence, §3.3 the `pass_in_flight` ground and the `cause = C_KILLED` free, §0 the LoadUnit/StoreUnit alignment check, §2 the shape-tuple home. The affected units' CARRIED dispositions are correct again as of this batch.
+- Ledger corrections: the I7 unit entry now reads DROPPED-provenance, and the §3.7 unit entry is split (future consequences CARRIED, authority order DROPPED-provenance).
+- Corrections to the 2nd-round appendix's mechanical claims: "stripped all remaining semicolons" did not hold at that commit — Block §3.5(a)'s code comments held 9 semicolons, and no §1 `C_SMF` semicolon existed at the baseline. The comment semicolons are removed by this batch, so the set is now semicolon-free. The "100% functional coverage" wording for the VSQ and LoadUnit compressions is qualified: load-bearing mechanisms were verified by spot audit, and the MergeBuffer losses above show that full certification was not achieved by that pass. The over-length prose sentences the audit named are split in this batch (MergeBuffer §3.2 #3 and §3.4 #5, Parent §3.1, StoreUnit's two named bullets, Block §2.1's decoder contract). Sentences whose length is notation enumeration stand under Q1 (a).

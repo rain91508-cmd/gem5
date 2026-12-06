@@ -113,6 +113,10 @@ written in STE.
 - Rationale: why a mechanism was chosen, what was rejected, cost
   arguments, proof sketches. A bound is functional and is carried; the
   derivation that justifies it is rationale.
+- External implementations: another implementation's name (for
+  example XS) and identity or equivalence claims about it (ruled
+  2026-12-06). The functionality such a claim pointed at is stated
+  in the set's own terms, so the removal loses no function.
 - Meta-commentary about the spec set (gate names, census counts,
   landing records).
 
@@ -131,7 +135,8 @@ citation wrapper.
    paragraph is the form).
 3. Write the prose in STE: descriptive sentences of at most 25 words,
    one idea per sentence, active voice, simple tenses, no semicolons,
-   no contractions, no omitted words. Keep each condition and exception
+   no contractions, no omitted words. The sentence discipline governs
+   table-cell prose as it governs body prose (ruled 2026-12-06). Keep each condition and exception
    attached to its statement; a quantifier keeps its original scope.
 4. Carry notation character-for-character. Tables keep their rows and
    their order; only prose cells are rewritten.
@@ -176,3 +181,19 @@ corrected Q3 landed — about 177 restatements converted to references
 to their mechanism homes, plus about 55 §0 bullets compressed where
 fully homed (partial bullets keep their own content; bullets with no
 in-file home stand as statements). Ledger entries appended.
+
+REVIEW AND CHANGE DISCIPLINE (ruled 2026-12-06): reviews of the
+spec are carried on this rewritten set. Rationale and history are
+recorded in the original set, not here. A change to this set
+conforms with these requirements. The VSQ §0 decision-label strip
+and the RAW/RAR heading-semicolon removal stand as landed.
+2ND-ROUND FIX BATCH AND REPAIR 2026-12-06: a second Gemini audit
+(baseline 816795bd9d; graded A- on validation) found deeper
+fabrication classes in LRQ, PSQ, StoreUnit, StoreSetCL, and
+TestbenchInjection §4. Fix commits 16fcc11c96, 0b6bb96028, and
+a191e65442 resolved them and were audited the same day (record in
+docs/reviews). The audit's repair list then landed: Block §0 I19's
+matched-or-dropped form restored, ten MergeBuffer statements
+restored, ledger dispositions corrected (I7, §3.7), Block §3.5(a)
+comment semicolons removed, and the named over-length prose
+sentences split.
