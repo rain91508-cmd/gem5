@@ -49,6 +49,17 @@ BUILD_TIMEOUTS = {"MMUCL": 1800}
 # full-state differential opts in by name here.
 FIELDS_ALL = set()
 
+# Generation-clean roots whose build is HELD: enrolled and
+# reported HELD, not attempted, and not counted as a fail.
+# CommitCL was held here by the commit-clean landing (its
+# build carried the latent B-chain); the B-chain landing
+# emptied the hold. L1DCacheCL was held by the bank_map
+# removal landing (2026-12-07) for its own latent build
+# chain (the _make_*_slots seed family); the L1D build-chain
+# landing (2026-12-07) emptied the hold. A held root is
+# named here, never silently unenrolled.
+BUILD_HOLD = set()
+
 
 def one(job, out_root, timeout):
     mod, cls = job["module"], job["class"]
@@ -79,6 +90,9 @@ def one(job, out_root, timeout):
         return (cls, f"GENERATION FAILED rc={gen_rc}", "")
     if probs > 0:
         return (cls, f"GENERATION REFUSED ({probs} problems)", "")
+    if cls in BUILD_HOLD:
+        return (cls, "HELD", "build held: L1D build chain "
+                "(bankmap_pricing.md S3)")
     budget = BUILD_TIMEOUTS.get(cls, timeout)
     t_build = time.time()
     # S-C: an engine carrying the extern-link marker declares

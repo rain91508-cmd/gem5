@@ -54,6 +54,7 @@ from riscv.decoder import Decoder as _RiscvDecoder
 
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.dispatch_iq_ifc import IQDispatchReq
+from .interfaces.rename_iew_ifc import RenameToIEWReq
 from .decode_cl import _extract_cbo_type, _extract_is_signed, _extract_mem_size
 from .interfaces.inst_snapshot_ifc import InstSnapshot, snapshot_from_pyisa
 from .interfaces.static_isa_dialect import sb_snapshot
@@ -122,7 +123,12 @@ class DispatchCL(Component):
         # -------------------------------------------------------------------
         # Pending buffers — Layer 1 (CalleeIfcCL)
         # -------------------------------------------------------------------
-        s.pending_rename_req = None
+        # cl_check: const_func
+        def _make_rename_req_slot() -> Optional[RenameToIEWReq]:
+            """Initial rename_to_iew slot value (None = no request)."""
+            return None
+
+        s.pending_rename_req = _make_rename_req_slot()
         s.pending_squash_seqnum = [0] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
@@ -1410,7 +1416,7 @@ class DispatchCL(Component):
                 s.state_fifos = _make_state_fifos()
                 s.state_fsm = _make_state_fsm()
                 s.state_squash_boundary = [0] * s.cfg_max_threads
-                s.pending_rename_req = None
+                s.pending_rename_req = _make_rename_req_slot()
                 s.pending_squash_seqnum = [0] * s.cfg_max_threads
                 s.pending_fifo_pops = [0] * s.cfg_max_threads
                 s.pending_fifo_filter = [0] * s.cfg_max_threads

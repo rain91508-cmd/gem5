@@ -7146,3 +7146,448 @@ computed-dispatch follow-on. Detail: ifc_record.md.
 Still owed: (V); the two (W)-named fictions;
 bank_map; the ZCMP_STACK rider; the commit/push
 ruling. UNCOMMITTED.
+
+## (W) fictions fix (2026-12-06) — LANDED + VERIFIED; warnings 148 → 143, problems 712 → 715 (the priced honest-refusal trade)
+
+The two remaining (W)-named fictions (S-B2 rider 3's
+census correction) are fixed with the (M) typed-slot
+seed idiom, model-only, translator ZERO lines
+(gen_engine c1802f77 throughout). commit_cl.py
+(+6/−2): `# cl_check: const_func`
+`_make_rob_resp_slot() -> Optional[ROBToCommitResp]`
+seeding `_pending_rob_resp` at construct AND the
+reset arm (R17 form). dispatch_cl.py (+7/−2):
+RenameToIEWReq import + `_make_rename_req_slot() ->
+Optional[RenameToIEWReq]` seeding
+`pending_rename_req` at construct AND the up_commit
+reset arm. Consume-clears stay bare. The edited files
+are byte-identical to the pricing probe's copies.
+Sweep (direct vs cl_sweep_ifc, header accounting):
+problems 712 → 715, warnings 148 → 143, clean roots
+22 — only the five carriers move, exactly as priced:
+Commit/Dispatch/IEW +1 problem each (the export-ABI
+refusal naming the true payload: ROBToCommitResp,
+blocked on the robhi_trap_updates Dict leaf;
+RenameToIEWReq, blocked on ri_insts List[dict] —
+the inst_dict family), all five −1 warning (the (W)
+lines retired); O3Control/O3Core pure retirements;
+6 count-neutral unknown → Dict[unknown, unknown]
+text improvements in Dispatch/IEW; IQCL order-only
+(the standing two-line swap). Engine identity: all
+22 clean roots byte-identical (16) or
+permutation-only (six RO roots) outside the field
+table, schedule multisets equal. run_builds unmoved:
+22 PASS / 1 FAIL (FUPool, VecBits). Battery exactly
+3,510 / 0 / 3 (Commit 97, Dispatch 50, IEW 113).
+cl_checker identical to pre-edit at both files' own
+baselines (commit 20e/6w, dispatch 2e/0w — verified
+against the pre-edit copies). New fixture wfixfix
+(3 arms): seeded (no (W), Optional[ToyResp], builds,
+round-trip PASS), control ((W) fires, Optional[int]
+fiction), dict arm (ABI ERROR naming ToyDictResp,
+no (W) — the trade pinned). One fixture correction
+on the record: single-slot miniatures do NOT
+reproduce the fiction (the probe's reads on the
+stored field are duck-evidence-rescued), so arms 1–2
+use the family's pair/move miniature (sb2fix shape);
+the real sites' consumers are @update_once bodies
+where no rescue occurs. All 40 fixtures PASS
+unmodified; pairfix DIFFERENTIAL PASS; stageffix at
+its bar; demo (79, 5) + FTQ differentials PASS.
+The (W) family is closed (7 of 7). Commit's chain
+to clean is now steps 2–3 only: the
+robhi_trap_updates Dict leaf, then the
+_csr_read_value probe pair. Detail: wfix_record.md.
+Still owed: (V); bank_map; the ZCMP_STACK rider;
+Commit steps 2–3; the commit/push ruling.
+UNCOMMITTED.
+
+## Commit steps 2+3 (2026-12-07) — LANDED + VERIFIED; CommitCL generation-clean (clean roots 23), gate 22 PASS / 1 FAIL / 1 HELD
+
+Step 2 (M-fixed)(a): ROBHeadInst.robhi_trap_updates (the
+Dict leaf, sole failing leaf of ROBToCommitResp) replaced
+by the pair robhi_trap_prv / robhi_trap_mstatus
+(Optional[int]) — the field's true payload is FUPool's
+return-from-trap dict over the closed 2-key space
+{MISCREG_PRV_KEY, 0x300}. Conversion at ROB's two head
+stamps (pair-stamps from the source dict) and Commit's
+consumption (the 2-entry dict rebuilt for trap_write);
+cosim_cl_readout rebuilds the snapshot dict from the pair.
+Every dict upstream (FUCompleteBundle, WBToROBUpdate, ROB
+entry/FaultSlot) untouched. Step 3 (3b): _csr_read_value's
+getattr/hasattr probe pair replaced by the sibling
+wired-test idiom (csr_read.rdy.method is not None + direct
+call, try/except kept). The three probe files landed
+BYTE-IDENTICAL to the pricing probe's copies; model
+measured +38/−26 across 4 files, translator 0 (gen_engine
+c1802f77… unchanged). run_builds gains BUILD_HOLD =
+{"CommitCL"} (+12): Commit enrolled, reported HELD, not
+attempted — its build carries the latent B-chain.
+Sweep: problems 715 → 702, warnings 143 → 143, clean
+roots 22 → 23 — exactly the pricing table (Commit −5,
+O3Control −4, O3Core −4, all the probe pair + Dict leaf;
+IEW raw-identical; ROB text-identical after line
+normalization). Battery exactly 3,510 / 0 / 3 (Commit 97,
+ROB 59). cl_checker identical pre/post at all four files'
+own baselines (commit 20e/6w, rob 2e/1w, ifc + readout
+CLEAN). run_builds: 22 PASS / 1 FAIL (FUPool, VecBits
+first error unchanged) / 1 HELD, clean roots 23. Engine
+identity for the 22 standing roots: 16 byte-identical,
+6 permutation-only (ViolationSink + five RO roots),
+schedule multisets equal. New fixture cclfix: head arm
+FULL PASS (ROBToCommitResp crosses the ABI; pair
+round-trips both arms; rebuilt dict equals the retired
+field's dict; compiled differential [-1, -2, 300006144]);
+csr arm PASS with a DISCOVERY — in a wired tree the
+translator materializes a caller port as forwarding
+methods and emits no port object, so the (3b) helper's
+.rdy.method read fails the CsrWiredCL build
+("'CsrReaderCL' object has no attribute 'csr_read'").
+Named B4-candidate for the B-chain (same shape awaits
+real Commit in O3Core, and the trap_write idiom): the
+wired value outcome is pinned by the Python arm, the
+compiled unwired outcome passes, and the fixture pins
+the exact build error as its standing bar (stageffix
+pattern). All 41 fixtures PASS (40 standing unmodified
++ cclfix); pairfix DIFFERENTIAL PASS; stageffix at its
+bar; demo (79, 5) + FTQ differentials PASS. Residue:
+two prose comments in commit_cl.py (2751, 3747) still
+name robhi_trap_updates (probe left them; recorded).
+Detail: commit_clean_record.md. Still owed: the
+B-chain (B1+B2+B3+B4-candidate; bar 23 PASS / 1 FAIL,
+hold emptied); (V); bank_map; the ZCMP_STACK rider; the
+push ruling. UNCOMMITTED.
+
+## B-chain (2026-12-07) — LANDED + VERIFIED; run_builds 23 PASS / 1 FAIL, BUILD_HOLD empty
+
+The B-chain as priced (B1–B3 + B5–B18, no B19; B4
+separate, untouched — cclfix's wired arm stays at its
+pinned error, verified byte-identical), landed per the
+user's ruling. CommitCL BUILD PASS (12.36 s direct
+timed build); the gate is 23 PASS / 1 FAIL (FUPool,
+VecBits first error unchanged) / 0 HELD. Battery
+exactly 3,510 / 0 / 3 (Commit 97, ROB 59, IEW 113).
+cl_checker at baselines. Sweep 702 → 697 problems
+(B10 retires ROB −3 / WriteBack −2: the whole-quoted
+ROBHeadInst / FaultInfo / WBInfo fields classify),
+warnings 143 → 141 (L1DCache duck narrows), clean
+roots 23. Engine identity: 8 roots byte-identical, 7
+permutation-only, the REAL-DIFFs all attributed (B9a
+placeholder signatures on Type=-declared ports in
+CacheCtrl/ITLB/MMU; B3's mirror type in ViolationSink;
+B10's FaultInfo/WBInfo classes in FUPool). New
+fixture b1fix pins B1 (base build fails on the
+clashing splice; new builds, differential exact); all
+42 standing fixtures PASS; demo engine byte-identical
++ differential (79, 5); FTQ differential PASS (engine
+delta = one SCHED_UPDATE id permutation). Equiv
+run_all.sh: every completed leg PASS (M1/M2 gates, SM
++ FTQ reference gates, FTQ TIR gate); the final FTQ
+symbolic-op proof was still running at record time,
+no leg failed.
+
+Three priced "Translator 0" claims were falsified at
+landing — the walk's stand-ins were hand-shaped
+ENGINE text, sufficient as shapes but not proof the
+translator produces them; the completions are named
+in the record, not folded in silently: (1) def
+parameter annotations are now seeded for
+construct-local defs (B8/B14 — Inference._sig +
+declared slots; ITLB's declared ITLBReq params
+narrow likewise); (2) a bare list parameter's export
+capacity is proven from the method body's storage
+anchor (B8 — _caps_for_param; eng_interrupt_in
+flattens at cap 1 = the generation's MaxThreads);
+(3) the divert-sink reverse flow (B7(T-c)) — the
+callee's declared parameter type types the caller's
+list local in Inference._record_args and in the
+Rewriter, whose subscript writes also refine element
+types; the _companion unwrap now engages
+(_r5uw2). B9b's priced Type= port declaration failed
+(PyMTL3 instantiates the Type; typing.List cannot be
+instantiated) — the pricing's own fallback landed
+instead: the _rob_sre_query wrapper closure, whose
+direct return types the placeholder
+List[SreThreadShadow] via the Return-evidence arm.
+B16 landed as the priced pair return (not the walk's
+-1 sentinel): the builder declares
+Tuple[Dict[int, int], Optional[int]] and the
+fault_code==0 arm returns ({}, None) — the empty dict
+is the no-updates value the call sites already test
+by truthiness. Translator 16,239 → 16,715 lines
+(pricing estimated ~+105–170 for the six priced
+links; the excess is B1's emitter, B9a's walker, and
+the three completions). Detail: bchain_record.md.
+Still owed: B4 (its own landing); (V); bank_map; the
+ZCMP_STACK rider; the push ruling. UNCOMMITTED.
+
+## B4 (2026-12-07) — LANDED + VERIFIED; proxy materialization, cclfix wired arm full PASS
+
+B4 as priced (bchain_pricing.md §B4), the (T-b) route:
+one port object for wired and unwired caller ports, the
+target bound by the parent's emitted init. The Scanner
+records parent-declared wirings raw (ClassInfo
+.port_wirings); Translator.resolve_wired_callers resolves
+them (top-level construct statements only), chasing caller
+ports transitively to the ultimate callee — probe basis:
+PyMTL3 method nets resolve transitively, an rdy-less
+ultimate callee fails elaboration itself, and the wired
+test is `port.rdy.method is not None` (a bare `.method`
+read is a placeholder object even unwired, never a wired
+test). The Emitter's proxy is the BL-3 placeholder plus a
+target slot: method starts None, `__call__` delegates or
+raises the placeholder's RuntimeError; the declaring
+component's init binds `.method` / `.rdy.method` at the
+`//=` statement's own position. Unwired emission text is
+unchanged. Translator-only, no model file touched;
+16,715 → 17,071 lines (priced +100–180; the excess is the
+transitive chase machinery, named in the record).
+
+Headline bar met: cclfix's wired arm flips from its
+pinned B4 error to FULL PASS (wired build rc=0, wired
+compiled differential exact); its standing bar is
+re-stated to full PASS, pin removed. New fixture b4fix
+pins the per-instance contract end to end: one instance
+parent-wired (test reads True, rdy delegates, call lands),
+a same-class sibling unwired (test reads False, call
+raises — Python TypeError, compiled abort on the proxy's
+named RuntimeError). Sweep 697 / 141 / 23 clean roots,
+exactly the baseline (O3CoreCL 200 unmoved); engine
+identity for the 23 clean roots ALL OK (10 byte-identical,
+13 permutation-only; Commit's own engine unchanged —
+proxies materialize only in wired trees). run_builds
+23 PASS / 1 FAIL (FUPool, VecBits) / 0 HELD. Battery
+exactly 3,510 / 0 / 3. All 43 standing fixtures PASS
+incl. negatives (stageffix at its standing bar); demo
+differential (79, 5); FTQ differential PASS (engine
+delta = one SCHED_UPDATE id permutation). Equiv
+run_all.sh: every completed leg at its expected outcome;
+the M3 TIR-gate DialectError ('cfg_entry_factory')
+reproduced identically under the pre-B-chain HEAD
+translator — pre-existing, equiv-side, reported not
+fixed; the final FTQ symbolic-op proof (L=4) was still
+running at record time. Named limitation: the proxy's
+callable type is the harvested call-site signature — a
+wired port whose call sites omit defaulted trailing
+arguments could mismatch the bound method's Codon type
+at the binding assignment (not present in cclfix or
+Commit's csr_read sites). Detail: b4_record.md. Still
+owed: (V); bank_map; the ZCMP_STACK rider; the push
+ruling. UNCOMMITTED.
+
+## Bank_map removal (2026-12-07) — LANDED + VERIFIED; L1DCacheCL generation-clean (24 roots)
+
+User ruling (chat): "remove it for now, lsqv2 has not been
+implemented. this can be add back when implement it" —
+overrides bankmap_pricing.md's flag-form recommendation;
+the removal is the pricing's option (c). RE-ADD DUTY,
+recorded prominently in bankmap_record.md and at the
+field's home in lsq_dcache_ifc.py: bank_map is a frozen
+LSQv2 §3.1 census field (ADR 0044) for bank-conflict-split
+cflow beats, removed because the LSQ v2 producers are
+unimplemented; when LSQ v2 lands it is re-added WITH
+count/flag governance (the pricing's flag form
+recommended), never as a bare empty-default list.
+
+Landed: the bank_map field, its to_dict entries and
+from_dict handling deleted from LoadToDCacheReq /
+StoreToDCacheReq (from_dict is explicit-key, so legacy
+dicts carrying the key are tolerated and ignored —
+censused: no in-tree dict carries it non-empty);
+L1DCache's two now-vacuous asserts deleted; the ctor
+with a bank_map argument now fails loudly (TypeError),
+pinned by the new bankmapfix fixture, not softened.
+run_builds BUILD_HOLD = {"L1DCacheCL"}: its build chain
+(the _make_*_slots seed family) is independent of
+bank_map and is the named follow-on (bar 24 PASS /
+1 FAIL, hold emptied). Translator 0 lines (md5
+3112fa54… unchanged).
+
+End state exactly as stated: L1DCacheCL 0 problems —
+generation-clean, clean roots 23 → 24; sweep 697 → 695
+problems (the only differing report is L1DCacheCL's;
+warnings 141 unchanged); battery exactly 3,510 / 0 / 3
+(L1DCache 73, LSQParent 273, LSQv2 10, LQCore 131,
+SQStore 120 re-measured and held); cl_checker at own
+baselines (ifc clean; l1dcache 6e/0w pre-existing);
+run_builds 23 PASS / 1 FAIL (FUPool-VecBits) / 1 HELD;
+engine identity for the 23 standing roots ALL OK;
+bankmapfix PASS (no bank_map text in the generated
+engine, differential exact, contract arms pinned); all
+standing fixtures PASS (pairfix identical, stageffix at
+its bar); demo (79, 5) and FTQ differentials PASS. The
+listcap family is closed 16/16. Detail:
+bankmap_record.md. Still owed: the L1D build chain;
+(V); the ZCMP_STACK rider; the push ruling.
+UNCOMMITTED.
+
+L1D BUILD CHAIN LANDED 2026-12-07 (user ruling: "Land
+the L1D build chain as priced"; l1dchain_pricing.md,
+l1dchain_record.md). L1: the shared _make_probe_slots
+split into three per-field annotated probe helpers,
+load/store annotated in place, six call sites retargeted
+(ends the shared helper's union typing of the pending
+slots). L2: _make_touches' n_touch local inlined. L3:
+up_once_classify's store-section local renamed req -> st.
+L4: _overlay_payload's parameter annotated
+Optional[L1DPL2LoadResp]. L5 (translator, +47 lines):
+the Rewriter wraps int/bool values in UInt[k](...) on
+assignment to bits / optional-bits s-attrs (plain and
+MatMult arms), confined to UInt targets — UInt[ appears
+in exactly 1 of 56 sweep engines (L1DCacheCL's, at
+s.sbuf_empty). run_builds BUILD_HOLD emptied (set stays,
+empty). L6, a landing-time addition the priced fixture
+forced: the compiled DUT answered a cold load as a
+phantom hit with data 0 — Codon's i64 shift masks the
+shift amount mod 64, so (1 << (size*8)) - 1 is 0 at
+size 8 and the buffer-coverage test (fm & span) == span
+went vacuously true; the idiom is rewritten at 9 sites
+to ((1 << (N*4)) - 1) * ((1 << (N*4)) + 1), Python-exact
+for all N >= 0 (the first form tried broke at N = 0 —
+_overlay_payload sees r.size == 0; the L1DCache block
+tests caught it). Recorded boundary, unfixed (no i64
+form): the 512-bit line territory — peek_line's 2^512-1
+mask and _byte_mask_to_bits above line byte 8; line data
+is i64 in compiled land by design.
+
+End state: run_builds 24 PASS / 1 FAIL (FUPoolCL,
+VecBits unchanged) / 0 HELD — L1DCacheCL BUILD PASS
+(~6.8 s); sweep 695 problems / 139 warnings / 24 clean
+roots (the warning delta is L1DCacheCL's alone, 3 -> 1:
+the two _store_effect union warnings retired by L1, one
+line-shift +7; LSQParentCL and O3CoreCL reports
+byte-identical to bm); battery exactly 3,510 / 0 / 3;
+cl_checker l1dcache_cl.py at its 6e/0w baseline; engine
+identity for the other 23 clean roots all OK (11
+byte-identical, 12 permutation-class, per-phase
+multisets verified); l1dbuildfix PASS all arms (root
+build, the carrier lockstep differential — cold miss,
+refill, hit, miss, store absorb with sbuf_empty 1->0->1
+— the old-seed control pinning L1's error text, the
+Bits arm pinning L5); standing fixtures PASS (stageffix
+at its bar); demo (79, 5) and FTQ differentials PASS.
+Equiv run once and reported in the record (M1/M2 gates
+pass; the M3 cfg_entry_factory TIR stop is the
+pre-existing equiv-side state; the M5 L=4 symbolic leg
+still running at record time, the documented wall).
+The listcap/build program's build layer is closed:
+every generation-clean root builds except FUPoolCL,
+whose blocker is (V)'s VecBits mirror. Still owed:
+(V); the ZCMP_STACK rider; the commit/push rulings.
+UNCOMMITTED.
+
+ZCMP_STACK RIDER LANDED 2026-12-07 (user ruling:
+"Land the ZCMP_STACK rider as priced"; zcmp_pricing.md,
+zcmp_record.md). Consumer-side only - the backend
+already exports slots 4/5 in _len/_at form and the
+shipped .so carries all 11 ZCMP symbols, so the pyisa
+generator / .so / abi.json are untouched.
+gen_sb_tables learns the list-export pair (list_slots;
+119 -> 123 externs), emits the ZCMP_STACK arm in
+static_isa_compute (list slots built by _len + a
+bounded _at loop, fault-checked per call; DEFAULT_SRC
+gains sp -> _od(od, 0), num_regs / stack_op -> 0), and
+SB_CAT_LIST_RESULTS is recomputed as list results NOT
+served by the generated externs - ZCMP_STACK flips to
+False; decode tables byte-identical. The bridge drops
+its list_results refusal (_load / covers /
+static_compute) and gains the generic list arm
+(_list_compute + _pending_fault helpers). The dialect
+flips via the generated dict; its sb_compute_or_fault
+docstring's asserting example is truthed to a vector
+class. One landing-time correction: _sb_static_compute's
+seam-absence probe now probes the known-decodable word
+0x13 (sb_snapshot's probe) instead of the snapshot's
+own word - 112 of the 1,024 grid words do not decode
+under the model's zcd=1 configuration, so the own-word
+probe declined hand-built snapshots the bridge serves
+on coverage alone; the priced full-grid differential
+exposed it.
+
+End state: all 393 non-vector classes covered by
+bridge + dialect (census-verified); a hand-built
+Cm_push snapshot is served (reg_list the full 12 at
+rlist=15, reg_values zeros); cm.* words still
+snapshot as C_fsdsp (population pin, both lands).
+Triple differential (dialect vs bridge vs pyisa) over
+the 3,072-case grid incl. the 768 fault-arm cases: 0
+mismatches - int fields compared as 64-bit values (the
+seam's signed-i64 convention vs pyisa's unsigned
+Python ints; bridge vs dialect compared exactly),
+extract_results exercised on every result. zcmpfix
+PASS all arms (123 @C declarations; the two boundary
+arms - Vadd_vv for the vector set, Cm_jt for
+JUMP_CM_JALT - raise/abort naming the instruction in
+both lands). Sweep zero-delta (695/139/24, all 56
+reports identical); engine identity: 23 roots
+identical/permutation, FUPool's engine differing by
+exactly the itemized additive delta (dict flip, 11
+extern decls, the arm, the gate line, the docstring
+line). Battery exactly 3,510/0/3; run_builds 24 PASS
+/ 1 FAIL (FUPoolCL, VecBits intact) / 0 HELD;
+standing fixtures PASS (stageffix at its bar); demo
+(79, 5) and FTQ differentials PASS (FTQ engine
+byte-identical to the L1D landing). gen_engine md5
+unchanged. The coverage boundary is now exactly the
+526 vector classes ((V)) plus Cm_jt/Cm_jalt. Still
+owed: (V); the commit/push rulings. UNCOMMITTED.
+
+CMJT JVT OPERAND FILL LANDED 2026-12-07 (user ruling:
+"Land the jvt operand fill (form (b)) as priced";
+cmjt_pricing.md, cmjt_record.md). The ZCMP record's
+boundary note was stale in the rider's favor once
+more: there is no JUMP_CM_JALT category - Cm_jt is
+JUMP_CJ, Cm_jalt is JUMP_JALR, both already covered -
+and the real defect was one unfilled operand: jvt
+(the JVT CSR, 0x017) defaulted 0 in every land
+(pyisa's readers deferred the fill, FUPool's arms
+omitted it, gen_sb_tables sourced the literal "0"),
+silently wrong under any real JVT base. Landed on
+the csr_val rail: InstSnapshot gains a jvt field;
+ReadOperand stamps it at Execute time, class-gated
+on Cm_jt / Cm_jalt, via csr_read(0x017) (no new
+CSRFile state); FUPool's JUMP_CJ / JUMP_JALR arms
+pass it through and the dead phantom JUMP_CM_JALT
+arm + its import are deleted; pyisa's two phased
+readers fill it from MISCREG_JVT (the constant added
+to RiscvISA, 0x017, CSR-number-keyed); gen_sb_tables
+DEFAULT_SRC sources "snap.jvt" and the regenerated
+compute module changes exactly the two arms' 7 call
+lines (tables + decode tables byte-identical).
+One landing-time completion, named: _read_jump_jalr
+gained the file's numSrcRegs guard on its src read -
+Cm_jalt has no source register and the unguarded
+read crashed the reader (execute_phased absorbed it
+via its fallback, so the phased path was never
+exercisable for the class); inert for Jalr / C_jalr.
+Bridge / ComputeResult / extract_results /
+translator / .so / abi all zero.
+
+End state: Cm_jt / Cm_jalt served with the true jvt
+in all lands. Three-land differential (pyisa
+readers vs bridge vs dialect) over both classes x
+index 0-255 x 5 jvt values = 1,280 cases
+field-identical; shared-category controls (C_j,
+C_jalr, Jalr) identical and jvt-invariant;
+population pins hold (C_fsdsp at zcd=1; true classes
+at zcd=0). zcmpfix re-pinned: the phantom-category
+boundary arm was a fiction - Cm_jt / Cm_jalt move to
+a served feed_cmjt arm (new_npc over the real base,
+Cm_jalt's link pinned), and the boundary keeps
+exactly one resident, Vadd_vv. Sweep zero-delta
+(695/139/24, reports identical after line-number
+normalization); battery exactly 3,510/0/3;
+run_builds 24 PASS / 1 FAIL (FUPoolCL, VecBits
+intact) / 0 HELD; engine identity itemized to the
+landing's lines (FUPool + the six ReadOperand
+roots); standing fixtures PASS (stageffix at its
+bar); demo (79, 5) and FTQ differentials PASS.
+gen_engine md5 unchanged. THE BOUNDARY, documented
+not landed: pyisa itself returns the table entry's
+address as npc and never performs the load Spike
+specifies (no mode check, RV64 entry size
+hardcoded) - architectural completion awaits a
+Zcmt-enablement ruling. The coverage boundary is
+now exactly the 526 vector classes ((V)). Still
+owed: (V); the Zcmt-enablement ruling; the
+commit/push rulings. UNCOMMITTED.

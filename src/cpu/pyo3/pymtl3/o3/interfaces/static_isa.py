@@ -49,8 +49,14 @@ fields), but compute does NOT degrade: with no static
 coverage — including an absent .so — compute_or_fault
 raises AssertionError.  Export values cross as signed i64,
 matching the sign-extended convention of the pyisa results;
-list-valued results are not served (no emitted category
-carries one today) and are uncovered, hence asserted on.
+list-valued results (ZCMP_STACK's reg_list / reg_values)
+are served through the backend's list-export pair —
+sb_compute_<CAT>_<j>_len for the length, _at(k) per
+element, each call fault-checked like a scalar slot.
+Cm_jt / Cm_jalt are covered (categories JUMP_CJ /
+JUMP_JALR; jvt is forwarded from the operands dataclass
+like every other field), so the coverage boundary is
+exactly the 526 vector classes.
 """
 
 import ctypes
@@ -110,8 +116,7 @@ def _load():
         for name, tag in info["tags"].items():
             _tag_to_cat[tag] = cat
             _tag_to_name[tag] = name
-            if not info.get("list_results"):
-                _covered.add(name)
+            _covered.add(name)
     return True
 
 
@@ -129,7 +134,6 @@ def covers(snap):
     return (
         info is not None
         and snap.pyisa_class in info["tags"]
-        and not info.get("list_results")
     )
 
 
@@ -214,6 +218,50 @@ def static_snapshot(mach_inst, rv_type=1, enable_zcd=1):
     )
 
 
+def _pending_fault():
+    """The fault ComputeResult for the sb fault code the
+    last export call left pending (1 = illegal instruction,
+    2 = breakpoint), or None when the call did not fault
+    (S-D: the fault is a result, not raised)."""
+    code = _lib.sb_last_fault()
+    if code == 1:
+        from pyisa.riscv.riscv_isa import RiscvISA
+
+        return _fault_result(
+            RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+        )
+    if code == 2:
+        from pyisa.riscv.riscv_isa import RiscvISA
+
+        return _fault_result(RiscvISA.FAULT_TYPE_BREAKPOINT)
+    return None
+
+
+def _list_compute(cat, j, args):
+    """One list-valued result through the backend's
+    list-export pair: sb_compute_<CAT>_<j>_len returns the
+    length, sb_compute_<CAT>_<j>_at(k) the k-th element,
+    each call fault-checked exactly like a scalar slot.
+    Returns the list, or the fault ComputeResult."""
+    fn = getattr(_lib, f"sb_compute_{cat}_{j}_len")
+    fn.argtypes = [ctypes.c_int64] * len(args)
+    fn.restype = ctypes.c_int64
+    n = fn(*args)
+    fault = _pending_fault()
+    if fault is not None:
+        return fault
+    fn = getattr(_lib, f"sb_compute_{cat}_{j}_at")
+    fn.argtypes = [ctypes.c_int64] * (len(args) + 1)
+    fn.restype = ctypes.c_int64
+    out = []
+    for k in range(n):
+        out.append(fn(*(args + [k])))
+        fault = _pending_fault()
+        if fault is not None:
+            return fault
+    return out
+
+
 def static_compute(snap, operands):
     """Static compute for snap's class: a ComputeResult, or
     None when uncovered.  A compute fault (sb fault code 1/2)
@@ -227,8 +275,6 @@ def static_compute(snap, operands):
     tag = info["tags"].get(snap.pyisa_class)
     if tag is None:
         return None
-    if info.get("list_results"):
-        return None
     # rv_type is the model's decoder configuration constant:
     # Dispatch's decoder singleton yields rv_type 1 for every
     # class (probe-verified, S-C), and the dialect wrapper
@@ -239,8 +285,15 @@ def static_compute(snap, operands):
     args = [tag, snap.mach_inst & _MASK64, rv_type]
     for f in info["operands"]:
         args.append(ctypes.c_int64(int(getattr(operands, f)) & _MASK64).value)
+    listed = set(info.get("list_results") or ())
     values = {}
     for j, rf in enumerate(info["results"]):
+        if rf in listed:
+            val = _list_compute(snap.category, j, args)
+            if isinstance(val, ComputeResult):
+                return val
+            values[rf] = val
+            continue
         fn = getattr(_lib, f"sb_compute_{snap.category}_{j}")
         fn.argtypes = [ctypes.c_int64] * len(args)
         fn.restype = ctypes.c_int64
@@ -426,9 +479,9 @@ def compute_or_fault(snap, operands):
     fault ComputeResult inside static_compute — the
     2026-12-01 ruling: the fault returns as a result, not
     raised.  A class the backend does not cover — a vector
-    class, a list-valued-result class such as ZCMP_STACK, an
-    unservable request, or any class while the .so is absent
-    — raises AssertionError naming the instruction.  There
+    class, an unservable request, or any class while the
+    .so is absent — raises AssertionError naming the
+    instruction.  There
     is no pyisa fallback: the assertion is the discovery
     mechanism for what the tests depend on; the classes it
     names are the ones later support must add.

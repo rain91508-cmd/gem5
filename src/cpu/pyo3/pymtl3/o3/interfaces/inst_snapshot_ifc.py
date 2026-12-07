@@ -144,6 +144,11 @@ class InstSnapshot:
     fp_raw_read: bool = False
     misa_c: int = 1  # FUPool's unstamped getattr default is 1
     csr_val: int = 0
+    # JVT CSR value (0x017) for the Zcmt table jumps
+    # (Cm_jt / Cm_jalt), stamped by ReadOperand at Execute
+    # time on the same rail as csr_val; their computes form
+    # the table-entry address from this base.
+    jvt: int = 0
     # 4 = csr_file_cl.TRIGGER_COUNT (this interface module cannot
     # import the component module that owns the constant; CSRFile.
     # read_triggers always returns exactly this many slots, unarmed

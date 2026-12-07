@@ -137,6 +137,10 @@ SB_EXTERN_NAMES = [
     "sb_compute_ZCMP_STACK_6",
     "sb_compute_ZCMP_STACK_7",
     "sb_compute_ZCMP_STACK_8",
+    "sb_compute_ZCMP_STACK_4_len",
+    "sb_compute_ZCMP_STACK_4_at",
+    "sb_compute_ZCMP_STACK_5_len",
+    "sb_compute_ZCMP_STACK_5_at",
     "sb_compute_FPU_COMPARE_0",
     "sb_compute_FPU_COMPARE_1",
     "sb_compute_FPU_COMPARE_2",
@@ -2316,7 +2320,7 @@ SB_CAT_LIST_RESULTS = {
     'SYSTEM_VSETVL': False,
     'UNKNOWN': False,
     'ZCMP_MV': False,
-    'ZCMP_STACK': True,
+    'ZCMP_STACK': False,
 }
 
 @codon_cl_extern("sb_decode_tag")
@@ -2682,6 +2686,22 @@ def sb_compute_ZCMP_STACK_7(tag: int, mach_inst: int, rv_type: int, op0: int, op
 @codon_cl_extern("sb_compute_ZCMP_STACK_8")
 def sb_compute_ZCMP_STACK_8(tag: int, mach_inst: int, rv_type: int, op0: int, op1: int, op2: int, op3: int) -> int:
     return _SB_LIB["sb_compute_ZCMP_STACK_8"](tag & 0xFFFFFFFFFFFFFFFF, mach_inst & 0xFFFFFFFFFFFFFFFF, rv_type & 0xFFFFFFFFFFFFFFFF, op0 & 0xFFFFFFFFFFFFFFFF, op1 & 0xFFFFFFFFFFFFFFFF, op2 & 0xFFFFFFFFFFFFFFFF, op3 & 0xFFFFFFFFFFFFFFFF)
+
+@codon_cl_extern("sb_compute_ZCMP_STACK_4_len")
+def sb_compute_ZCMP_STACK_4_len(tag: int, mach_inst: int, rv_type: int, op0: int, op1: int, op2: int, op3: int) -> int:
+    return _SB_LIB["sb_compute_ZCMP_STACK_4_len"](tag & 0xFFFFFFFFFFFFFFFF, mach_inst & 0xFFFFFFFFFFFFFFFF, rv_type & 0xFFFFFFFFFFFFFFFF, op0 & 0xFFFFFFFFFFFFFFFF, op1 & 0xFFFFFFFFFFFFFFFF, op2 & 0xFFFFFFFFFFFFFFFF, op3 & 0xFFFFFFFFFFFFFFFF)
+
+@codon_cl_extern("sb_compute_ZCMP_STACK_4_at")
+def sb_compute_ZCMP_STACK_4_at(tag: int, mach_inst: int, rv_type: int, op0: int, op1: int, op2: int, op3: int, k: int) -> int:
+    return _SB_LIB["sb_compute_ZCMP_STACK_4_at"](tag & 0xFFFFFFFFFFFFFFFF, mach_inst & 0xFFFFFFFFFFFFFFFF, rv_type & 0xFFFFFFFFFFFFFFFF, op0 & 0xFFFFFFFFFFFFFFFF, op1 & 0xFFFFFFFFFFFFFFFF, op2 & 0xFFFFFFFFFFFFFFFF, op3 & 0xFFFFFFFFFFFFFFFF, k & 0xFFFFFFFFFFFFFFFF)
+
+@codon_cl_extern("sb_compute_ZCMP_STACK_5_len")
+def sb_compute_ZCMP_STACK_5_len(tag: int, mach_inst: int, rv_type: int, op0: int, op1: int, op2: int, op3: int) -> int:
+    return _SB_LIB["sb_compute_ZCMP_STACK_5_len"](tag & 0xFFFFFFFFFFFFFFFF, mach_inst & 0xFFFFFFFFFFFFFFFF, rv_type & 0xFFFFFFFFFFFFFFFF, op0 & 0xFFFFFFFFFFFFFFFF, op1 & 0xFFFFFFFFFFFFFFFF, op2 & 0xFFFFFFFFFFFFFFFF, op3 & 0xFFFFFFFFFFFFFFFF)
+
+@codon_cl_extern("sb_compute_ZCMP_STACK_5_at")
+def sb_compute_ZCMP_STACK_5_at(tag: int, mach_inst: int, rv_type: int, op0: int, op1: int, op2: int, op3: int, k: int) -> int:
+    return _SB_LIB["sb_compute_ZCMP_STACK_5_at"](tag & 0xFFFFFFFFFFFFFFFF, mach_inst & 0xFFFFFFFFFFFFFFFF, rv_type & 0xFFFFFFFFFFFFFFFF, op0 & 0xFFFFFFFFFFFFFFFF, op1 & 0xFFFFFFFFFFFFFFFF, op2 & 0xFFFFFFFFFFFFFFFF, op3 & 0xFFFFFFFFFFFFFFFF, k & 0xFFFFFFFFFFFFFFFF)
 
 @codon_cl_extern("sb_compute_FPU_COMPARE_0")
 def sb_compute_FPU_COMPARE_0(tag: int, mach_inst: int, rv_type: int, op0: int, op1: int) -> int:

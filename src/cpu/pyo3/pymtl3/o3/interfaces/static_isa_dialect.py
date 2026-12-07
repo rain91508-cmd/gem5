@@ -47,6 +47,17 @@ reproduced through the decode probe rather than a load
 check (a covered class's word always decodes when the lib
 is present).  Compute does not degrade: the decline raises
 AssertionError in sb_compute_or_fault.
+
+Boundary note: the asserting set is exactly the 526
+vector classes (the (V) program).  Cm_jt / Cm_jalt are
+served to pyisa parity - their jvt operand rides the
+csr_val rail (ReadOperand stamps snap.jvt at Execute
+time; the generated arms source it).  The table-entry
+load is unmodeled in pyisa itself (its compute returns
+the entry's address as the new npc and never reads the
+table, where Spike loads the entry through the MMU);
+architectural completion awaits a Zcmt-enablement
+ruling.
 """
 
 from dataclasses import dataclass
@@ -191,10 +202,17 @@ def _sb_static_compute(snap, operands_data):
         return None
     if SB_CAT_LIST_RESULTS[snap.category]:
         return None
-    if sb_decode_tag(snap.mach_inst & _MASK64, 1, 1) < 0:
-        # The seam is absent (the extern is the unbound
-        # stub) or the word does not decode: decline, as
-        # the bridge does when its lib is not loaded.
+    if sb_decode_tag(0x13, 1, 1) < 0:
+        # The seam is absent (the unbound stub declines
+        # every word alike): decline, as the bridge does
+        # when its lib is not loaded. The probe word is a
+        # known-decodable one (addi x0, x0, 0 - the same
+        # probe sb_snapshot uses): the snapshot's own word
+        # is not probed, because a hand-built snapshot's
+        # word need not decode under the model's
+        # configuration (a cm.* word decodes as C_fsdsp or
+        # not at all) while the bridge serves the snapshot
+        # on class coverage alone.
         return None
     return sb_compute_by_category(
         snap.category, snap, operands_data, tag)
@@ -205,9 +223,9 @@ def sb_compute_or_fault(snap, operands_data):
     result; no-handle contract, 2026-12-06): the static arm
     is the only path, and a fault on it returns as the fault
     ComputeResult. A class the static arm declines - a
-    vector class, a list-valued-result class such as
-    ZCMP_STACK, an unservable request, or any class while
-    the seam is absent - raises AssertionError naming the
+    vector class such as Vadd_vv, an unservable request,
+    or any class while the seam is absent - raises
+    AssertionError naming the
     instruction (class, category, mach_inst - the identical
     message the bridge raises). There is no pyisa fallback
     in either land: in compiled land the raise aborts the

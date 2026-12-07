@@ -58,7 +58,6 @@ from pyisa.riscv.phase_dataclasses import (
     IntAluRROperands,
     JumpCJOperands,
     JumpCJROperands,
-    JumpCmJaltOperands,
     JumpJalOperands,
     JumpJalrOperands,
     LsuAtomicOperands,
@@ -1230,21 +1229,18 @@ class FUPoolCL(Component):
                 src_val_0=od[0] if len(od) > 0 else 0,
                 npc_val=inst.npc,
                 imm=inst.imm,
+                jvt=inst.jvt,
             )
         elif category == "JUMP_CJ":
             return JumpCJOperands(
                 pc_val=inst.pc,
                 imm=inst.imm,
+                jvt=inst.jvt,
             )
         elif category == "JUMP_CJR":
             return JumpCJROperands(
                 src_val_0=od[0] if len(od) > 0 else 0,
             )
-        elif category == "JUMP_CM_JALT":
-            return JumpCmJaltOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-            )
-
         # --- System/Priv (Branch cluster per IQ spec §2.1) ---
         elif category == "SYSTEM_PRIV":
             return SystemPrivOperands(

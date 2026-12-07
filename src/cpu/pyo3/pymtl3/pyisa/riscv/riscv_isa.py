@@ -93,6 +93,7 @@ class RiscvISA:
     MISCREG_VL = 0xC20
     MISCREG_VTYPE = 0xC21
     MISCREG_VLENB = 0xC22
+    MISCREG_JVT = 0x017  # JVT CSR (Zcmt); CSR-numbered key, like VL/VTYPE
     MISCREG_MEPC = 3
     MISCREG_SEPC = 4
     MISCREG_MCAUSE = 5

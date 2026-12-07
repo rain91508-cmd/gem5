@@ -50,6 +50,8 @@ from .interfaces.commit_rob_ifc import (
     ROBSquashReq,
     ROBSquashResp,
     ROBToCommitResp,
+    SreQueryEntry,
+    SreThreadShadow,
 )
 from .interfaces.rename_rob_ifc import (
     RenameROBInsertReq,
@@ -63,6 +65,7 @@ from .interfaces.types import (
     RegId,
 )
 from .interfaces.wb_rob_ifc import WBToROBUpdate
+from .csr_file_cl import MISCREG_PRV_KEY
 from .params import O3Params as P
 
 # ---------------------------------------------------------------------------
@@ -83,40 +86,6 @@ class FaultSlot:
     rob_idx: int = 0
     fault: FaultInfo = field(default_factory=FaultInfo)
     trap_updates: Optional[Dict] = None
-
-
-# ---------------------------------------------------------------------------
-# SRE payloads -- ADR 0034 §2/§6 rob_sre_query + IQ shadow contract
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class SreQueryEntry:
-    """One SRE as exported by ``rob_sre_query`` (per-thread row entry).
-
-    ``boundary`` mirrors ``boundary_pos`` (the seqnum-era name kept for
-    the consumers that still read it).
-    """
-
-    state: int = 0
-    boundary: int = 0
-    boundary_pos: int = 0
-
-
-@dataclass
-class SreThreadShadow:
-    """Per-thread ``rob_sre_query`` return: the SRE row plus the
-    thread's position meta (alloc counter / tail / ring size)."""
-
-    # 4 = the ROB's cfg_num_sres (rob_sre_query builds a row of
-    # exactly cfg_num_sres entries; every construct site in the
-    # tree uses the default 4).
-    sres: List[Optional[SreQueryEntry]] = field(
-        default_factory=lambda: [SreQueryEntry() for _ in range(4)]
-    )
-    alloc_count: int = 0
-    tail_ptr: int = 0
-    max_entries: int = 0
 
 
 @dataclass
@@ -2935,9 +2904,27 @@ class ROBCL(Component):
         # P1: head-vs-slot match keyed on rob_idx (slot identity).
         if _slot.fault.fault_valid and _slot.rob_idx == entry.rob_idx:
             head_inst.robhi_fault = _slot.fault
-            head_inst.robhi_trap_updates = _slot.trap_updates
+            head_inst.robhi_trap_prv = (
+                _slot.trap_updates[MISCREG_PRV_KEY]
+                if _slot.trap_updates is not None
+                else None
+            )
+            head_inst.robhi_trap_mstatus = (
+                _slot.trap_updates[0x300]
+                if _slot.trap_updates is not None
+                else None
+            )
         else:
-            head_inst.robhi_trap_updates = entry.trap_updates
+            head_inst.robhi_trap_prv = (
+                entry.trap_updates[MISCREG_PRV_KEY]
+                if entry.trap_updates is not None
+                else None
+            )
+            head_inst.robhi_trap_mstatus = (
+                entry.trap_updates[0x300]
+                if entry.trap_updates is not None
+                else None
+            )
         head_inst.robhi_is_store = entry.is_store
         # Perf-counter classification fields (plan-set 2026-09-02).
         head_inst.robhi_is_load = entry.is_load

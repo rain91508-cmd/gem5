@@ -325,17 +325,28 @@ def _read_jump_jal(inst, xc):
 
 
 def _read_jump_jalr(inst, xc):
+    from pyisa.riscv.riscv_isa import RiscvISA
+
+    # Cm_jalt shares this category and has no source
+    # register (numSrcRegs == 0): its src_val_0 is 0.
+    src_val_0 = 0
+    if inst.numSrcRegs > 0:
+        src_val_0 = xc.get_int_reg(inst.get_src_reg_idx(0))
     return JumpJalrOperands(
-        src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
+        src_val_0=src_val_0,
         npc_val=xc.get_npc(),
         imm=inst.imm,
+        jvt=xc.read_misc_reg(RiscvISA.MISCREG_JVT),
     )
 
 
 def _read_jump_cj(inst, xc):
+    from pyisa.riscv.riscv_isa import RiscvISA
+
     return JumpCJOperands(
         pc_val=xc.get_pc(),
         imm=inst.imm,
+        jvt=xc.read_misc_reg(RiscvISA.MISCREG_JVT),
     )
 
 

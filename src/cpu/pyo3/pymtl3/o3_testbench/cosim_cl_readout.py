@@ -526,7 +526,9 @@ def capture_head(tb, tid: int = 0) -> Optional[CLHeadSnapshot]:
         fault_addr2=int(hi.robhi_fault.fault_addr2) & U64,
         fault_inst=int(hi.robhi_fault.fault_inst) & U64,
         trap_updates=(
-            dict(hi.robhi_trap_updates) if hi.robhi_trap_updates else None
+            {MISCREG_PRV_KEY: hi.robhi_trap_prv, 0x300: hi.robhi_trap_mstatus}
+            if hi.robhi_trap_prv is not None
+            else None
         ),
         dest_fflags_val=int(hi.robhi_dest_fflags_val) & 0xFF,
         has_fflags_dest=has_fflags,

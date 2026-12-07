@@ -249,14 +249,14 @@ class JumpJalrOperands:
     src_val_0: int = 0
     npc_val: int = 0
     imm: int = 0
-    jvt: int = 0  # JVT CSR value (cm.jalt); reader filling deferred
+    jvt: int = 0  # JVT CSR value (cm.jalt); filled by _read_jump_jalr
 
 
 @dataclass
 class JumpCJOperands:
     pc_val: int = 0
     imm: int = 0
-    jvt: int = 0  # JVT CSR value (cm.jt); reader filling deferred
+    jvt: int = 0  # JVT CSR value (cm.jt); filled by _read_jump_cj
 
 
 @dataclass

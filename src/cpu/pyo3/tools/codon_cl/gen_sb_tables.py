@@ -25,6 +25,8 @@ interfaces tree:
   bridge (fault check via sb_last_fault after every result
   call, bool_results as != 0, the self_csr_* mirrors stamped
   on the snapshot, everything else onto the ComputeResult).
+  List-valued results are built element-wise through the
+  backend's list-export pair (_len / _at).
 
 - static_isa_decode_tables.py (seam stage S-E): the per-class
   decode records Decode's six pyisa per-field functions serve
@@ -55,7 +57,7 @@ MASK = "0xFFFFFFFFFFFFFFFF"
 # Operand-field sourcing: field name -> expression over
 # (snap, od). Mirrors fu_pool_cl._build_operands arm by arm,
 # including the dataclass defaults for fields the arms never
-# set (csr_num, jvt, fm, mstatus all default 0 in the pyisa
+# set (csr_num, fm, mstatus all default 0 in the pyisa
 # phase dataclasses, and the bridge's getattr reads those 0s).
 DEFAULT_SRC = {
     "src_val_0": "_od(od, 0)",
@@ -67,7 +69,7 @@ DEFAULT_SRC = {
     "csr_val": "snap.csr_val",
     "csr_num": "0",
     "frm": "_sb_frm(snap, od)",
-    "jvt": "0",
+    "jvt": "snap.jvt",
     "fm": "0",
     "pred": "snap.fence_pred",
     "succ": "snap.fence_succ",
@@ -83,6 +85,15 @@ DEFAULT_SRC = {
     # arm's intent is old_vtype -> vtype_val, old_vl -> csr_vl.
     "vtype_val": "snap.old_vtype",
     "csr_vl": "snap.old_vl",
+    # ZCMP_STACK: sp is the class's sole source register
+    # (StackPointerReg spec -> od[0], the same value src_val_0
+    # carries - pyisa's phased reader _read_zcmp_stack sources
+    # it identically); num_regs / stack_op are getattr-
+    # default-0 attributes the classes never set, and the
+    # compute bodies recompute both from the word in any case.
+    "sp": "_od(od, 0)",
+    "num_regs": "0",
+    "stack_op": "0",
 }
 
 # Categories whose float sources _build_operands NaN-boxes
@@ -99,13 +110,26 @@ FIXED_EXTERNS = [
 
 
 def compute_slots(info):
-    """Result indices that have an sb_compute_<CAT>_<j> export:
-    every result except the list-valued ones (the abi's
-    list_results names them - ZCMP_STACK's reg_list/reg_values
-    slots 4/5 have no export in the .so)."""
+    """Result indices that have a scalar sb_compute_<CAT>_<j>
+    export: every result except the list-valued ones (the
+    abi's list_results names them - ZCMP_STACK's reg_list /
+    reg_values slots 4/5), which the .so serves through the
+    _len / _at export pair instead (see list_slots)."""
     listed = info.get("list_results") or []
     return [j for j, rf in enumerate(info["results"])
             if rf not in listed]
+
+
+def list_slots(info):
+    """(index, field) pairs for the list-valued results: the
+    abi's list_results names them, and the static backend
+    serves each through the sb_compute_<CAT>_<j>_len (the
+    length) and sb_compute_<CAT>_<j>_at (element k) exports
+    - its list-export form, re-evaluating the compute body
+    statelessly per call."""
+    listed = info.get("list_results") or []
+    return [(j, rf) for j, rf in enumerate(info["results"])
+            if rf in listed]
 
 
 def extern_def(name, params):
@@ -158,8 +182,17 @@ def gen_tables(abi):
     mnemonics["Unknown"] = "unknown"
     for name in name_to_tag:
         assert name in mnemonics, f"no mnemonic for {name}"
-    list_results = {c: bool(i.get("list_results"))
-                    for c, i in cats.items()}
+    # SB_CAT_LIST_RESULTS means: the category carries
+    # list-valued results the generated externs do NOT
+    # serve. Every list result gets its _len / _at extern
+    # pair below, so a category is flagged only if it names
+    # a list result outside its results list (an abi
+    # inconsistency the flag then reports honestly).
+    list_results = {}
+    for c, i in cats.items():
+        served = {rf for _j, rf in list_slots(i)}
+        listed = i.get("list_results") or []
+        list_results[c] = any(rf not in served for rf in listed)
     list_results["UNKNOWN"] = False
 
     L = []
@@ -216,6 +249,9 @@ def gen_tables(abi):
     for cat, info in cats.items():
         for j in compute_slots(info):
             names.append(f"sb_compute_{cat}_{j}")
+        for j, _rf in list_slots(info):
+            names.append(f"sb_compute_{cat}_{j}_len")
+            names.append(f"sb_compute_{cat}_{j}_at")
     for n in names:
         L.append(f'    "{n}",')
     L.append("]")
@@ -241,6 +277,10 @@ def gen_tables(abi):
             [f"op{i}" for i in range(len(info["operands"]))]
         for j in compute_slots(info):
             L.append(extern_def(f"sb_compute_{cat}_{j}", params))
+        for j, _rf in list_slots(info):
+            L.append(extern_def(f"sb_compute_{cat}_{j}_len", params))
+            L.append(extern_def(f"sb_compute_{cat}_{j}_at",
+                                params + ["k"]))
     L.append("")
     L.append("# Python-land binding: fill _SB_LIB from the")
     L.append("# bridge's ctypes lib (or stubs when the .so is")
@@ -274,15 +314,19 @@ def gen_compute(abi):
     L.append("the static backend's abi.json - do not edit by hand.")
     L.append("")
     L.append("The dialect port of the bridge's static_compute")
-    L.append("(static_isa.py): one arm per abi category (ZCMP_STACK")
-    L.append("excluded - the abi flags it list_results and the")
-    L.append("bridge refuses it), each calling the category's")
-    L.append("sb_compute_<CAT>_<j> externs in result order, checking")
-    L.append("sb_last_fault after every call (a fault code returns")
-    L.append("the fault ComputeResult immediately, as the bridge")
-    L.append("does), converting bool_results with != 0, stamping")
-    L.append("the self_csr_* mirrors on the snapshot, and setting")
-    L.append("the remaining result fields on the ComputeResult.")
+    L.append("(static_isa.py): one arm per abi category, each")
+    L.append("calling the category's sb_compute_<CAT>_<j> externs")
+    L.append("in result order, checking sb_last_fault after every")
+    L.append("call (a fault code returns the fault ComputeResult")
+    L.append("immediately, as the bridge does), converting")
+    L.append("bool_results with != 0, stamping the self_csr_*")
+    L.append("mirrors on the snapshot, and setting the remaining")
+    L.append("result fields on the ComputeResult. A list-valued")
+    L.append("result (the abi's list_results - ZCMP_STACK's")
+    L.append("reg_list / reg_values) is built through the")
+    L.append("backend's list-export pair: sb_compute_<CAT>_<j>_len")
+    L.append("gives the length, sb_compute_<CAT>_<j>_at(k) the")
+    L.append("k-th element, each call fault-checked the same way.")
     L.append("Operand sourcing is the port of FUPool's")
     L.append("_build_operands (see gen_sb_tables.py's SOURCING")
     L.append("notes, incl. the SYSTEM_VSETVL judgment). rv_type is")
@@ -296,10 +340,13 @@ def gen_compute(abi):
     for n, _ in FIXED_EXTERNS:
         L.append(f"    {n},")
     for cat, info in cats.items():
-        if info.get("list_results"):
-            continue
-        for j in range(len(info["results"])):
-            L.append(f"    sb_compute_{cat}_{j},")
+        listed = {rf for _j, rf in list_slots(info)}
+        for j, rf in enumerate(info["results"]):
+            if rf in listed:
+                L.append(f"    sb_compute_{cat}_{j}_len,")
+                L.append(f"    sb_compute_{cat}_{j}_at,")
+            else:
+                L.append(f"    sb_compute_{cat}_{j},")
     L.append(")")
     L.append("")
     L.append("")
@@ -374,25 +421,39 @@ def gen_compute(abi):
     L.append("        flags=0,")
     L.append("    )")
     L.append("")
+    def fault_check(indent):
+        pad = " " * indent
+        return [
+            f"{pad}code = sb_last_fault()",
+            f"{pad}if code == 1:",
+            f"{pad}    return _sb_fault_result(SB_FAULT_ILLEGAL)",
+            f"{pad}if code == 2:",
+            f"{pad}    return _sb_fault_result(SB_FAULT_BREAKPOINT)",
+        ]
+
     served = []
     for cat, info in cats.items():
-        if info.get("list_results"):
-            continue
         served.append(cat)
         fn = f"_sb_cat_{cat.lower()}"
         ops = ", ".join(src_expr(cat, f) for f in info["operands"])
         head = "tag, snap.mach_inst & " + MASK + ", 1"
         if ops:
             head += ", " + ops
+        listed = {rf for _j, rf in list_slots(info)}
         L.append("")
         L.append(f"def {fn}(snap, od, tag):")
         for j, rf in enumerate(info["results"]):
-            L.append(f"    v_{rf} = sb_compute_{cat}_{j}({head})")
-            L.append("    code = sb_last_fault()")
-            L.append("    if code == 1:")
-            L.append("        return _sb_fault_result(SB_FAULT_ILLEGAL)")
-            L.append("    if code == 2:")
-            L.append("        return _sb_fault_result(SB_FAULT_BREAKPOINT)")
+            if rf in listed:
+                L.append(f"    n_{rf} = sb_compute_{cat}_{j}_len({head})")
+                L.extend(fault_check(4))
+                L.append(f"    v_{rf} = []")
+                L.append(f"    for _k in range(n_{rf}):")
+                L.append(f"        v_{rf}.append("
+                         f"sb_compute_{cat}_{j}_at({head}, _k))")
+                L.extend(fault_check(8))
+            else:
+                L.append(f"    v_{rf} = sb_compute_{cat}_{j}({head})")
+                L.extend(fault_check(4))
         L.append("    out = ComputeResult()")
         bools = set(info.get("bool_results", ()))
         for rf in info["results"]:

@@ -442,6 +442,20 @@ class ReadOperandBaseCL(Component):
                     # uses.  Single _mstatus_csr read, no extra CSR read.
                     inst.mstatus_fs = (_mstatus_csr >> 13) & 0x3
 
+            # cm.jt / cm.jalt (Zcmt table jumps): read the JVT
+            # CSR (0x017) at Execute time so FUPool's compute
+            # forms the table-entry address from the real base
+            # - the csr_val rail above, class-gated on the two
+            # cm classes (their categories JUMP_CJ / JUMP_JALR
+            # are shared with C_j / C_jalr / Jalr, whose
+            # computes ignore this operand). Unstamped, jvt
+            # defaults 0 in every land and the jump silently
+            # targets the table at base 0.
+            if inst is not None and inst.pyisa_class in ("Cm_jt", "Cm_jalt"):
+                if s.csr_read.method is not None:
+                    _tid = inst.tid
+                    inst.jvt = s.csr_read(_tid, 0x017)
+
             # mstatus.FS for floating-point ops (plan-set 2026-08-12 FS-trap
             # gap): read mstatus.FS bits [14:13] at Execute time so FUPool's
             # up_execute can raise an illegal-instruction trap when FS=OFF
