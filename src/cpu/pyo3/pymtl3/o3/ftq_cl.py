@@ -48,15 +48,14 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-
 from .interfaces.ftq_ctrl_ifc import (
     FTQInsertReq,
     TermKind,
 )
+from .interfaces.ftq_head_entry_ifc import FTQHeadEntry
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
 )
-from .interfaces.ftq_head_entry_ifc import FTQHeadEntry
 from .params import O3Params as P
 from .storage_manager_cl import StorageManagerCL
 
@@ -103,8 +102,6 @@ class FTQEntry:
     # other field: `clear_head_history` was the only post-insert mutation.
     window_base: int = 0  # align_down(start_pc, FT_SIZE)
     slots_valid: int = 0  # 16-bit ABSOLUTE member bitmap (== BPU ft_bitmap)
-
-
 
 
 class FTQCL(Component):
@@ -552,12 +549,22 @@ class FTQCL(Component):
             try:
                 _hi = s.sm._next_head[tid]
                 _pi = s.sm._next_peek_head[tid]
-                _pe = s.sm._state_data[_pi] if (
-                    _pi != s.sm.INVALID and s.sm._state_data[_pi] is not None
-                ) else None
-                _ce = s.sm._state_data[_hi] if (
-                    _hi != s.sm.INVALID and s.sm._state_data[_hi] is not None
-                ) else None
+                _pe = (
+                    s.sm._state_data[_pi]
+                    if (
+                        _pi != s.sm.INVALID
+                        and s.sm._state_data[_pi] is not None
+                    )
+                    else None
+                )
+                _ce = (
+                    s.sm._state_data[_hi]
+                    if (
+                        _hi != s.sm.INVALID
+                        and s.sm._state_data[_hi] is not None
+                    )
+                    else None
+                )
             except Exception:
                 pass
             # D13: no refusal path exists, so a pop against a thread with no head
@@ -610,7 +617,6 @@ class FTQCL(Component):
         # ------------------------------------------------------------------
 
         # D13: `clear_head_history` is deleted with the bit it cleared.
-
 
         def bb_idx_covering_pc_method(tid, pc):
             """Return the `bb_idx` of the QUEUED entry covering `pc`.
@@ -1075,6 +1081,7 @@ class FTQCL(Component):
                 ):
                     s._pending_invalidate[tid] = False
                     s._next_ftq_status[tid] = FTQCL.INVALID
+
         # Expose up_ftq_sm so parent components (e.g. BAC) can add
         # cross-component scheduling constraints.
         s.up_ftq_sm = up_ftq_sm
@@ -1104,19 +1111,10 @@ class FTQCL(Component):
             """
 
             # --- Phase 2: Apply pending control signals ---
-            # Arbitration priority: reset_state > squash
-            # Track which tids had control signals so insert can be skipped
-            # NOTE: flags are NOT cleared here — up_ftq_sm (@update_once)
-            # clears them after consuming.
-            _control_signal_tids = set()
-            # Bounded by max_threads (small constant, power of 2)
-            for tid in range(s._cfg_max_threads):
-                if s._pending_reset_state[tid]:
-                    _control_signal_tids.add(tid)
-                    # State updates handled in up_ftq_sm (@update_once)
-                elif s._pending_squash[tid]:
-                    _control_signal_tids.add(tid)
-                    # State updates handled in up_ftq_sm (@update_once)
+            # Arbitration priority: reset_state > squash. Nothing is
+            # applied here: up_ftq_sm (@update_once) consumes the
+            # _pending_reset_state / _pending_squash flags directly,
+            # so the flags are NOT cleared in this block.
 
             # --- Phase 3: Process pending pop_head (FTQ register updates) ---
             # pop_head SM operations (pop_front, FTQ status updates) are done
