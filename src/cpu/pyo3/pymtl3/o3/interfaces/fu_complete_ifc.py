@@ -24,11 +24,10 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
-if TYPE_CHECKING:
-    from .iq_issue_ifc import MemUopType
-
+from .iq_issue_ifc import MemUopType
 from .types import FaultInfo
 
 
@@ -232,7 +231,7 @@ class FUCompleteBundle:
     # ADR 0030: Mem micro-op routing info for FUPool->LSQ direct eff_addr.
     # Copied from FUOperandReq by FUPool at compute-latch time. Used by
     # up_fire_completions to fire fu_complete_lsq_load/store.
-    uop_type: "MemUopType" = None
+    uop_type: Optional["MemUopType"] = None
     lq_idx: int = -1
     sq_idx: int = -1
     wbinfo: "WBInfo" = field(default_factory=WBInfo)
@@ -250,7 +249,7 @@ class FUCompleteBundle:
     # ecall/wfi) and Mechanism 2 (fault-taken update: mcause/mepc/mtval/
     # priv for ANY faulted instruction, incl. a wrong-path c.unimp whose
     # fault is only taken if it survives to the head). None = no update.
-    trap_updates: dict = None
+    trap_updates: Optional[Dict[int, int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {

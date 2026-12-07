@@ -6416,3 +6416,733 @@ fields — stage F does not make BPU
 generate. Battery not run
 (translator-only). Detail:
 stagef_record.md.
+SEAM S-A (2026-12-05; seam program
+stage 1, as priced in
+seam_pricing.md): type the snapshot
+channel. The three interface `inst`
+fields (IQDispatchReq / IQIssueReq /
+FUOperandReq) retype Any/object ->
+Optional[InstSnapshot];
+InstSnapshot.trigger_snapshot typed
+List[TriggerData] from its element
+census (CSRFile read_triggers
+output; TriggerData moved into
+inst_snapshot_ifc.py, csr_file_cl
+imports it back); iq_cl.py's
+hasattr(preq.inst, "seqnum") probe
+-> the direct read. The pricing's
+fields.json verification item FAILED
+at baseline by probe: the mirror
+carried `pyisa_inst: int = None`,
+which Codon cannot realize - any
+engine mirroring the snapshot would
+fail to build - so the priced
+translator contingency landed: the
+codon_cl_python_only field-metadata
+marker; DataclassInfo records it,
+emit_dataclass and dc_leaves drop
+marked fields, analysis keeps them
+as UNKNOWN. gen_engine 09dd57f5...
+-> df029eb7... (+44/-4); model
++48/-35 over 6 files. Sweep:
+problems 951 -> 945 (exactly the iq
+probe pair x3 roots: IEW 235->233,
+IQ 32->30, O3Core 278->276),
+warnings 143 unchanged, clean roots
+14; engines 10 byte-identical, 4
+permutation-only (footprint class).
+Checker: all six files at own
+baselines. Block dirs FUPool 63 /
+Dispatch 50 / ReadOperand 43 /
+IEW 113 at baseline; FULL battery
+3,510 / 0 / 3 exactly. run_builds
+14 of 14 + demo PASS, fails 0
+(MMU 901s of 1800s). Demo
+byte-identical + PASS (79, 5);
+FTQ build + differential PASS;
+all fixtures PASS incl. negatives
++ pairfix + stageffix + new safix
+(guards the marker: baseline engine
+leaks pyisa_inst and fails the
+build; control arm pins unmarked
+Any unchanged). FUPool's 34 seam
+problems stand for S-B/S-D, as
+priced. Detail: sa_record.md.
+
+SEAM S-B (2026-12-05; seam program
+stage 2, as priced in
+seam_pricing.md): the flat
+ComputeResult contract. NEW
+o3/interfaces/compute_result_ifc.py
+(594 lines): ComputeResult (24
+fields, the abi union + the
+pyisa-only vec fields vec_result /
+eff_addrs / vec_store_data split
+from the scalar store_data),
+ExtractedResult (pyisa's 10
+fields), and extract_results +
+the 36 extractors ported once
+from pyisa's phase_executor as a
+category if/elif chain (executor
+behavior governs where the stale
+SystemPrivResult docstring
+disagrees; dest_vals lengths
+preserved exactly). Bridge
+(static_isa.py): static_compute
+builds ComputeResult from the abi
+dict; new compute_result_from_
+pyisa adapter + pyisa_compute
+entry (owns the csr mirrors on
+both paths). FUPool: 13
+result-getattr + 2 hasattr ->
+direct reads, extraction
+unconditional via the dialect
+module, the inline mirror block
+deleted, the except arm's
+SimpleNamespace -> ComputeResult
+(identical kwargs; the try stays
+for S-D), and the fast-path seed
+pair via a const_func helper
+(SIP pattern) - both fields land
+List[Tuple[int, int]], both
+field ERRORs retired. THE NAMED
+BEHAVIOR CHANGE: ReadOperand's
+fp_raw_read stamp, dead since
+the isinstance ran pyisa classes
+against a snapshot, converted to
+the intent form (pyisa_class in
+{Fmv_x_h, Fmv_x_w, Fmv_x_d});
+verified CORRECT activation -
+the FMV.X.H consumer arm
+discriminates (marker ON raw
+0x12345678, OFF canonical h-NaN
+0x7E00) and the FULL battery is
+exact with it live. Translator
+UNCHANGED (md5 df029eb7...).
+Sweep: problems 945 -> 750
+(-195, all removals: FUPool
+34 -> 1 - the try alone remains,
+S-D's item; IEW 233 -> 170,
+O3Core 276 -> 213; the six
+ReadOperand roots 6 -> 0),
+warnings 143 unchanged, clean
+roots 14 -> 20. Engines of the
+14 old clean roots: 8
+byte-identical, 2 permutation-
+only, 3 SCHED-line permutation
+class, demo byte-identical +
+PASS (79, 5); FTQ build +
+differential PASS. Checker: all
+touched files at own baselines.
+Block dirs FUPool 63 / Dispatch
+50 / ReadOperand 43 / IEW 113;
+FULL battery 3,510 / 0 / 3
+exactly. New fixture sbfix:
+contract consumption generates
+0 problems, builds, compiled
+differential PASS, plus the
+round-trip arm (pyisa compute ->
+contract -> dialect extract ==
+pyisa extract: 15 real insts,
+static arm, fault arm, 42
+synthetic category cases, fp
+arms) ALL PASS. All standing
+fixtures PASS incl. negatives.
+EXPOSED, NOT CAUSED: the six
+new ReadOperand roots fail
+run_builds ('int' object has no
+attribute 'inst' in ic_squash):
+state_fromiq / pending_fromiq
+type Optional[int] in EVERY tree
+incl. IEW - the fromIQ req has
+no typing source anywhere (no
+import, no declared Type, no
+call-site reach); invisible to
+every sweep, enrolled by the
+gate only now that the roots
+generate clean. Gate outcome:
+the original 14 + demo BUILD
+PASS (MMU 933s of 1800s), exit
+1 on the 6 new rows. The fix is
+unpriced design surface - priced
+as follow-on S-B2, not landed
+here. Next: S-D (fault-as-
+result; retires FUPool's last
+problem), S-C, S-E. Detail:
+sb_record.md. UNCOMMITTED.
+SEAM S-D (2026-12-05; seam program
+stage 3, as priced in
+seam_pricing.md): fault as result -
+the 2026-12-01 ruling landed
+literally. Bridge (static_isa.py,
+311 -> 380 lines): static_compute
+stops raising - sb fault codes 1/2
+return _fault_result (the deleted
+except arm's 12 kwargs,
+parameterized by fault_type); new
+compute_or_fault entry (static
+first, pyisa fallback, Illegal /
+Breakpoint converted there; None
+exactly under FUPool's old gate).
+pyisa_compute unchanged (still
+raises; its S-B contract). Model
+(fu_pool_cl.py, -33 net): the
+try/except (:450 era) and the
+except-arm ComputeResult DELETED -
+one compute_or_fault call;
+IllegalInstFault + ComputeResult
+imports dropped (the arm was their
+only code use); Dispatch funnel
+comment truthed. Baseline probe
+corrections: fault_type values are
+mcause codes (ILLEGAL=2,
+BREAKPOINT=3; the pricing's 1/2
+are the sb codes mapping to them);
+C_ebreak faults on BOTH paths and
+at baseline PROPAGATED out of
+FUPool uncaught - carrying it is
+the contract change the pricing
+prescribed (battery arbitrated:
+nothing pinned the propagation).
+Fixture sdfix: fault round-trip
+arms (illegal static+pyisa
+identical to the S-B arm
+field-for-field; breakpoint
+carried on both paths; non-fault
+results unchanged vs the S-B
+dumps; unservable -> None;
+extraction parity) ALL PASS.
+Checker = own baselines (fu_pool
+0e/5w, bridge clean, dispatch
+2e/0w). Block dirs FUPool 63 /
+IEW 113 / Dispatch 50 exact;
+battery 3,510/0/3 exact. Sweep
+750 -> 747 (the try item x3
+roots), clean roots 20 -> 21 -
+FUPoolCL at literal zero. Engines:
+10 byte-identical, 8
+multiset-permutation, FTQ/RAS
+SCHED-permutation (proven class).
+Demo byte-identical + PASS
+(79, 5); FTQ build + differential
+PASS. run_builds: original 14 +
+demo PASS (MMU 919s of 1800s);
+FUPool's new row FAILS at
+engine:234 'VecBits' is not
+defined (no Codon mirror - the
+(V) follow-on owns it; a passing
+FUPool build is S-C's bar) and
+the 6 ReadOperand rows fail
+unchanged on S-B2. All standing
+fixtures PASS incl. negatives.
+Next: S-C (externs + wrapper),
+S-E (Decode tables). Detail:
+sd_record.md. UNCOMMITTED.
+
+## S-C (2026-12-06) — the dialect bridge: extern declarations + dialect wrapper + generated abi tables — LANDED + VERIFIED, priced FUPool build bar STOPPED on (V), carrier bar landed
+
+The program's ONE new translator mechanism: two
+declared forms for module defs, keyed on decorator
+names at helper collection. @codon_cl_extern("sym")
+seeds the signature from the def's annotations, never
+walks/scans/infers its body, and the Emitter renders a
+Codon @C declaration under the C symbol (call sites
+rewrite to the symbol); engines carrying externs gain
+the header marker `# codon_cl: extern-link
+libstatic_isa.so`, which run_builds keys on to add
+`-l static_isa` + LIBRARY_PATH/LD_LIBRARY_PATH.
+@codon_cl_python_only seeds the return from its
+annotation and emits a zero-value stub. One general
+fix the stage required: module_func_key's line check
+now starts above the def line by the decorator count
+(a decorated def's code starts at its first decorator
+line; every decorated helper was previously refused —
+218 problems on the first attempt). Generated by
+tools/codon_cl/gen_sb_tables.py from the in-tree
+abi.json (byte-idempotent): o3/interfaces/
+static_isa_tables.py (393-entry dicts; 119 extern
+defs forwarding masked args through _SB_LIB;
+ZCMP_STACK's list-valued slots 4/5 have NO .so export
+— excluded; the rider stays a separate stage) and
+static_isa_compute.py (the bridge's static_compute
+ported once: 28 category arms + ZCMP_MV, sb_last_fault
+checked after every call, fault codes → the S-D fault
+result, csr mirrors stamped on the snapshot).
+o3/interfaces/static_isa_dialect.py (new): sb_snapshot
+/ sb_covers (tables-only), _sb_static_compute (with
+the decode availability probe), sb_compute_or_fault
+(static → has_pyisa gate → python-only fallback, the
+(F-a) dual path in dialect form), and the two
+python-only defs (sb_has_pyisa, sb_pyisa_compute_or_
+fault). Bridge shim: pyisa_compute_or_fault factored
+out of compute_or_fault; bind_dialect_externs fills
+only _SB_LIB (defs never rebound; 119/119 bound).
+Operand sourcing ports _build_operands faithfully
+(csr_num → 0 as the model's builder leaves it;
+SYSTEM_VSETVL judgment: the model's arm is broken —
+TypeError kwargs — so the wrapper sources vtype_val /
+csr_vl from the snapshot's old_vtype / old_vl).
+rv_type=1 verified exact for the model's decoder
+config. Model switches: FUPool's gate + call and
+Dispatch's population now go through the wrapper —
+the model's only translated pyisa_inst read is gone.
+Python-land differentials (wrapper vs bridge,
+field-for-field): 28-category battery × 4 operand
+sets, hand-built ZCMP_MV / ZCMP_STACK (covers False,
+compute None, both) / PSEUDO_OP arms, fault (type 2)
++ ebreak (type 3) arms, FMV.X.H fp_raw_read
+discrimination (OFF 0x7E00 / ON 0x5678, both) — 0
+mismatches. FUPool generates at 0 problems with the
+full backing (109/119 externs, reachability-exact;
+zero residual bridge references); its extractors
+retype result: int → Optional[ComputeResult].
+PRICED BAR STOPPED: the FUPool build, attempted WITH
+the link, fails at blockers all independent of the
+bridge — (1) engine:239 VecBits not defined, the (V)
+item, FIRST as at S-D; (2) FaultInfo/WBInfo not
+defined (quoted-annotation field materialization,
+kin to S-B2's rider); (3) _build_opclass_list
+List[int] vs List[List[str]] closure fiction;
+(4) the FaultInfo/int mismatch at the construction
+site; behind them the unbound RiscvISA.validate_
+csr_access_for_prv call (not a bridge entry, not
+S-C scope). Enumeration by diagnostic stubbing,
+not exhaustive past (4); no bridge-attributable
+error anywhere. SUBSTITUTE BAR LANDED: new fixture
+scfix — a non-vector BridgeCL carrier crossing the
+seam only through the wrapper: 0 problems, 112 @C
+declarations, builds + links, compiled differential
+PASS end-to-end (addi/add/beq/csrrw, fault arm,
+ebreak arm, uncovered arm). run_builds: original
+14 + demo PASS (MMU 944s of 1800s); fails = FUPool
+(VecBits) + the 6 ReadOperand rows at the unchanged
+S-B2 error. Sweep 747 → 747, warnings 143 → 143,
+clean roots 21 → 21, zero per-root deltas. Engines:
+11 byte-identical, 9 permutation class, FUPool by
+design (itemized in the record). Battery 3,510/0/3
+exact; checker = own baselines (new files clean).
+Demo byte-identical + PASS (79, 5); FTQ build +
+differential PASS (SCHED permutation only). All
+standing fixtures PASS incl. negatives (TAG-gated
+arms at TAG=new; stageffix at its standing bar).
+Detail: sc_record.md. Next: S-E (Decode tables).
+UNCOMMITTED.
+
+## S-E (2026-12-06) — Decode's static tables — LANDED + VERIFIED; the seam program is COMPLETE
+
+Decode's six pyisa decode_* free functions + the
+branch_target hasattr (8 of DecodeCL's 9 problems)
+get the static-table treatment. CONTINGENCY, on
+the record: the pricing's check FAILED as sketched
+— sb_tag_word_fields packs no register indices, so
+the priced remedy would have needed a pyisa-
+generator packing extension + .so rebuild. NO
+generator change landed; the stage took an alternate
+route inside the existing machinery: register
+indices computed wrapper-side from the raw word
+over generated per-tag spec tables (ground truth =
+isa_parser's decode records in isa_header.py; 20
+distinct spec strings; all 18 fields already
+sb_bits extractors in the .so). Table-size note:
+Decode serves all 919 classes (vector words decode
+in Decode), so the decode tables span the full tag
+space, not the 393-sparse abi numbering. Landed:
+gen_sb_tables.py gains gen_decode_tables
+(byte-idempotent; the two S-C modules regenerate
+byte-identical); new generated module
+static_isa_decode_tables.py (3,213 lines); the
+dialect wrapper gains DecodeBranchFlags +
+sb_decode_opclass/num_src/num_dest/src_regs/
+dest_regs/branch_flags + sb_branch_target (gates:
+has-branch_target ∧ isDirectControl → pc + imm,
+else None, declining to the model's manual
+extraction); decode_cl.py switches all 6 call
+sites + the hasattr arm. REPRESENTATION FINDING:
+a Dict[int, List[int]] module constant is NOT
+materialized into engines (silently skipped) —
+the specs ship FLAT (FLAT List[int] + SPAN
+Dict[int, int], offset | count<<40), and the span
+is resolved in the caller because a dict helper
+parameter is mistyped int by signature inference.
+JUDGMENT CALL (named): the DECODE-2 test pinning
+the retired lazy arm's TypeError-propagation
+contract was rewritten to assert the successor
+property (isolation: tick proceeds, mispredict
+still detected) — Decode dir 126 passed = baseline.
+EQUIVALENCE: wrapper vs pyisa over 371,411 words,
+0 mismatches on all six functions; branch target
+vs the pre-S-E form over 37,795 control words ×
+4 PCs, 0 mismatches — both run twice (dict form
+and landed flat form). New fixture sefix: 0
+problems, builds + links, compiled differential
+PASS. Sweep 747 → 723 (−24 = 8 items × 3 carriers:
+DecodeCL 9→1, FrontendV2 −8, O3CoreCL −8),
+warnings 143 → 143, clean roots 21 → 21. Residue,
+exact: DecodeCL's sole problem is the ruled
+_decode_inst ERROR (2026-12-02 leave-as-is).
+Engines: 11 byte-identical, 7 permutation class,
+FUPool +17 lines purely additive (the new
+dataclass). Battery 3,510/0/3 exact; checker =
+own baselines. run_builds: 14 + demo PASS (MMU
+928s of 1800s); fails = FUPool (VecBits) + the 6
+ReadOperand rows (S-B2 error), both unchanged.
+Demo byte-identical + PASS (79, 5); FTQ build +
+differential PASS. All standing fixtures PASS
+incl. negatives (pairfix all arms; stageffix at
+its standing bar). Translator unchanged
+(a8107514…). Detail: se_record.md. The seam
+program (S-A, S-B, S-D, S-C, S-E) is COMPLETE.
+Still owed: the S-B2 ruling; the ZCMP_STACK
+rider; (V) as its own program. UNCOMMITTED.
+
+NO-HANDLE landed 2026-12-06 (user ruled (a)):
+InstSnapshot.pyisa_inst DELETED — the snapshot is
+pure flat data; snapshot_from_pyisa no longer
+populates a handle. compute_or_fault (bridge +
+dialect wrapper) RAISES AssertionError naming
+class/category/mach_inst on uncovered instead of
+falling back; faults (illegal=2, breakpoint=3)
+still return fault RESULTS. FUPool's gate is
+req.inst is not None alone; the wrapper's
+operands parameter dropped. Bridge pyisa entries
+retained with an explicit-object signature for
+the backend's own differential gates — zero
+model callers (grep-proven). The S-A field
+marker and the S-C def marker both now have ZERO
+in-tree users (mechanisms stay). Fixtures
+sbfix/sdfix/scfix RE-PINNED to the assertion
+contract. Sweep 723/143/21 EXACT (zero per-root
+deltas; FUPool engine differs by design, rest
+identical/permutation). DISCOVERY MAP (battery
+3,508/2/3 — the only failures are the hits):
+decoder-unknown sentinel snapshots (hand-built
+class-less "unknown" snapshots in 2 FUPool
+tval tests) assert — a contract question, not a
+coverage gap; vector: NO hits; ZCMP_STACK: NO
+hits; scalar declines: NO hits. ELF suites not
+run (no go-ahead) — their map arrives on their
+next runs. run_builds 14 + demo PASS; FUPool
+still VecBits-blocked (engine:239); 6 RO rows
+unchanged. S-B2 LANDSCAPE: the export-ABI
+refusal premise is GONE (IQIssueReq now embeds
+only flat data) — (M) becomes a pure typing fix
+with no refusal rider; S-B2 itself still
+unruled. Translator unchanged (a8107514…).
+Detail: nohandle_record.md. Still owed: the
+S-B2 ruling; the ZCMP_STACK rider; (V);
+a route for class-less snapshots. UNCOMMITTED.
+
+UNKNOWN-CLASS (user ruled "go" 2026-12-06 on the
+proposal: give decode-failure an explicit class in
+the taxonomy rather than special-casing the
+consumer) — LANDED, UNCOMMITTED. The no-handle
+map's one open contract question is closed:
+decode failure is a class, not an absence.
+Decided values: pyisa_class "Unknown", category
+"UNKNOWN", mnemonic "unknown" (pyisa's own),
+reserved tag 919 (SB_UNKNOWN_TAG — one past the
+919-tag decode space; numbering probe-verified
+against abi.json). The snapshot factory stamps
+it when the populated category is empty (pyisa's
+base Instruction is the only category-less decode
+product); the bridge's static_snapshot and the
+dialect's sb_snapshot stamp it for an undecodable
+word (the dialect tells seam-absent from
+undecodable by a probe on a known-decodable word,
+preserving the population degradation).
+compute_or_fault + sb_compute_or_fault check the
+UNKNOWN pair BEFORE the coverage question and
+return the illegal-fault RESULT (S-D discipline:
+a result, not a raise); extract_results gains an
+UNKNOWN arm carrying the fault fields (without
+it the all-default return dropped the fault);
+sb_covers excludes UNKNOWN (a contract serve is
+not backend coverage). FUPool's dead _is_illegal
+residue (the pre-seam no-compute discriminator,
+unreachable since the no-handle gate change) is
+removed — the unknown case now takes the normal
+compute path and the F1 choke point stamps its
+tval, reproducing the baseline side path's
+observable behavior exactly. A still-empty class
+keeps asserting: a construction error, correctly
+loud; the uncovered assertion now names exactly a
+KNOWN unserved class. gen_sb_tables.py injects
+the reserved entries + a tag-numbering integrity
+assert; regeneration byte-idempotent, compute +
+decode tables byte-identical. The 2 FUPool
+sentinel tests RE-PINNED by explicit stamping
+(the factory path probe-disproven for their
+words — they decode to Csrrwi / C_jr; the words
+are tval payloads). New fixture unkfix (compiled
+differential: population, contract fault execute,
+both tval arms, bridge arm, assertion arms) PASS.
+Battery EXACTLY 3,510/0/3; FUPool dir 63;
+checker at own baselines; sweep 723/143/21 ZERO
+deltas (FUPool engine differs by design,
+itemized; rest identical/permutation); all
+standing fixtures PASS, stageffix at its bar;
+demo byte-identical + differential PASS (79, 5);
+FTQ build + differential PASS; run_builds 14 +
+demo PASS (MMU 1,041s), fails exactly FUPool
+(VecBits, the (V) item) + the 6 RO rows (S-B2).
+Translator UNCHANGED (a8107514…). Detail:
+unkclass_record.md. Still owed: the S-B2 ruling;
+the ZCMP_STACK rider; (V). UNCOMMITTED.
+
+S-B2 (fromIQ typing fiction) LANDED as priced —
+(M) + three riders — with the headline bar
+STOPPED and decomposed. (M): a typed-slot
+const_func seed (_make_fromiq_slot ->
+Optional[IQIssueReq]) types ReadOperand's two
+fromIQ slots; the reset arm carries the same
+call (checker R17, the fu_pool precedent).
+Rider 1: InstSnapshot's phys lists declared
+List[PhysRegId] (3 lines, the baremetal truth).
+Rider 2: plain-Enum field materialization — a
+field naming a plain Enum folds to its value
+type at DataclassInfo and _refine_dc_field
+(IQIssueReq.uop_type is Optional[int]). Rider 3:
+the (W) honesty warning — a no-evidence-defaulted
+parameter stored whole into a None-seeded,
+attribute-read field is named at generation.
+STOP: the six RO roots still do not build. The
+export-ABI refusal persists, re-grounded by
+probe on ONE cause: InstSnapshot's three list
+fields (phys_src/dest_reg, trigger_snapshot)
+have empty defaults, and the ABI's list-capacity
+proof requires a non-empty default instance —
+the capacity leaf the pricing's probe 3 (which
+attributed the refusal to the pyisa object) and
+no-handle section 6 (which reported the premise
+gone) both missed. End state = the pricing's
+Q2 refusal-first, by the capacity route:
+problems 723 -> 729, clean roots 21 -> 15,
+run_builds exit 1 with FUPool (VecBits) the
+sole build fail of 16 enrolled (MMU 1,154s).
+(M)'s substance probe-verified in IEW's tree:
+all five RO plans type the slots
+Optional[IQIssueReq], the param IQIssueReq.
+(W) census correction: the family is 7, not 5 —
+two live fictions the census missed (Commit
+rob_resp, Dispatch rename_to_iew; warnings
+143 -> 148, named per carrier root); IEW's
+three bc-bus methods did NOT fire (evidence-
+typed, like FTQ's) and take no seed. Battery
+EXACTLY 3,510/0/3; checker at baselines;
+engines itemized (FUPool differs by rider 1
+only; RO engines gone); new fixture sb2fix
+PASS both arms (control arm fires (W)); all
+standing fixtures PASS, stageffix at its bar,
+pairfix all arms; demo byte-identical +
+PASS (79, 5); FTQ permutation-only + build +
+differential PASS. gen_engine a8107514… ->
+1327135d… (+238/-0; rider 3 over its estimate,
+named in the record). Detail: sb2_record.md.
+Still owed: the list-capacity pricing (the
+only item between the RO roots and the build
+gate); the two (W)-named fictions with their
+trees; the ZCMP_STACK rider; (V). UNCOMMITTED.
+
+LISTCAP (2026-12-06): (M) generalized LANDED —
+padded factory defaults for the pure list-capacity
+family (user ruled (M) to all 16 dataclasses;
+placeholder completion NOT in scope). Per-dataclass
+capacity audit first: 14 of 16 landed (trio 4/2/4;
+IQDispatchReq 4/2/4; BPU records / BTB records /
+CPred keys+window_keys 16 = FtSizeSlots; fd/dr/pop/
+pt vectors 8 = MaxWidth; SreThreadShadow 4 =
+cfg_num_sres; FUOperandReq latent via inst, no edit).
+bank_map STOPPED at the audit: cap 64 established
+but NO count governance — no producer sets it, "[] =
+scalar contiguous", no count field, and L1DCache
+asserts it empty; padding would assert-fail every
+current request. Bulk/CommitEntryData confirmed out
+(no default instance; RenameMap's pricing). Two
+in-landing corrections, battery-arbitrated: instance
+fills not None fills (a None fill crashes every
+default instance's own unguarded to_dict — the 2
+Fetch failures), and Optional element declarations
+on the six None-carrying vectors (the declaration
+now states the census's refined type). End state:
+problems 729 -> 719, warnings 148 -> 148, clean
+roots 15 -> 22 (six RO + BTBBank); battery EXACTLY
+3,510/0/3; checker at baselines; engines itemized
+(7 identical, 5 permutation class, BTBv2/FUPool
+by-design mirror defaults). run_builds: 23 enrolled,
+original 14 + demo PASS (MMU 1,475s of 1,800s,
+contention-noted), fails = FUPool (VecBits), six RO
+at the bypass_query placeholder (the unruled T2
+completion, verified first-hand), BTBBank TIMEOUT
+at the 900s default budget (107,081-line engine;
+manual build still compiling at record time — a
+budget ruling is the remedy, not taken here).
+New fixture listcapfix PASS (trio signature 4/2/4,
+fd_insts 8 generation-only by the unwired-tree
+mechanism, BTB records compiled differential
+[0, 0, 303, 439], poison slots never observed);
+all standing fixtures PASS, stageffix at its bar,
+pairfix reports identical + differential PASS;
+demo byte-identical + PASS (79, 5); FTQ build +
+differential PASS. gen_engine UNCHANGED 1327135d…
+(translator zero, as priced). Detail:
+listcap_record.md. Still owed: the bypass_query
+placeholder completion; a BTBBank build-budget
+ruling; the bank_map consumer contract; the two
+(W)-named fictions; the ZCMP_STACK rider; (V).
+UNCOMMITTED.
+
+T2 PLACEHOLDER COMPLETION (P′) LANDED 2026-12-06
+(user ruled: "Land (P′), then price the companion
+chain"): _caller_ret_evidence gains the two missing
+consuming shapes — tuple-unpack targets (element
+types from each name's own downstream uses: a typed
+store carries the declared type, a boolean-position
+use is bool, else int; conflicting declared types
+void the arm) and attribute-of-typed-local targets
+(the field's declared type, via a bounded evidence
+env: harvested-signature parameters + shallow-typed
+assignment chains, declared evidence only).
+gen_engine 1327135d… → c3afd321… (+173/−9,
+translator only, 0 model lines; over the +60–110
+sketch — the general typed-receiver env the priced
+arm-2 generalization requires, named in the record).
+The pricing prescribes NO E′ warning for the
+still-defaulted case (re-verified against
+t2ph_pricing.md §5–6); none landed — the silent int
+default remains for unrecognized shapes, pinned as
+intentional by t2phfix's control arm. The two ports
+type in all 12 instances: bypass_query
+Tuple[bool, int], read_triggers List[TriggerData].
+Battery exactly 3,510 / 0 / 3; sweep 719 / 148 / 22,
+zero per-root deltas; clean engines 10 byte-identical,
+6 permutation class, the six RO engines differing by
+exactly the four placeholder signature lines each.
+run_builds (23 enrolled): 15 PASS (original 14 +
+demo; MMU 1,084s of 1,800s); fails = BTBBank timeout
+(>900s, budget ruling still pending), FUPool VecBits,
+and the six RO roots — placeholder errors GONE from
+all six; each now stops at the companion chain's
+link 3 (engine:588, MemCL:612, fp_raw_read bool vs
+declared int), verified first-hand. New fixture
+t2phfix PASS both tags (base: clean generation, int
+fictions, build fails on the 2-unpack; new: typed
+signatures + int control, builds, Python arm
+TypeError, compiled arm dies with the placeholder's
+RuntimeError). All standing fixtures PASS incl.
+negatives (rem2/3/4 need GEN exported — runner
+environment, not a regression); stageffix at its
+bar; pairfix reports identical, engines
+permutation-only, differential PASS; demo
+byte-identical + PASS (79, 5); FTQ byte-identical +
+differential PASS. Detail: t2ph_record.md. Still
+owed: the companion-chain pricing (next, per the
+ruling); the BTBBank budget ruling; the bank_map
+contract; the two (W)-named fictions; the
+ZCMP_STACK rider; (V). UNCOMMITTED.
+
+## Companion chain landed (2026-12-06)
+
+All six links as priced (companion_pricing.md):
+link 3 InstSnapshot.fp_raw_read declared bool;
+link 4 (T-ann) the translator seeds plain helpers'
+signature slots from their parameter annotations
+(a declaration outranks harvest; _record_args skips
+the merge for declared slots) + the fault_addr
+helper annotated — its sole call site passes an
+`or` fallback, which harvest types BOOL, so the
+declaration is the only honest source; link 5
+FUCompleteBundle's uop_type / trap_updates declared
+Optional (plus the translator's Optional-arm
+unquoting of a quoted inner name, and — landing-time
+completion — MemUopType's move from TYPE_CHECKING to
+a runtime import in fu_complete_ifc.py, since the
+enum fold resolves the name in the module __dict__);
+link 6 the operands seed [0]; link 7 the dead
+defensive try around inst.mach_inst deleted;
+link 8 the Rewriter falls back to module_lookup for
+inherited cross-module helper calls, agreeing with
+Inference. Battery exactly 3,510 / 0 / 3; block dirs
+at baselines; cl_checker diff 0. Sweep 712 / 148 /
+22: the only deltas are 7 problems RETIRED (0 added)
+— the unquote arm also resolves BackwardCtrlBus's
+Optional["BcMispredictInst"], retiring the export-ABI
+"cannot represent" ERRORs in Commit (−2), IEW (−4),
+O3Control (−1), and ViolationSink's engine now
+materializes BcMispredictInst honestly (still BUILD
+PASS). Clean engines: 10 byte-identical, 4
+permutation class (MMU, RAS, BTBv2, SIP), FUPool
+mirror-only, ViolationSink as itemized, the six RO
+engines by design. run_builds (23 enrolled, 1,459s):
+21 PASS — original 14 + demo + ALL SIX ReadOperand
+roots; MMU 1,167s of 1,800s. Fails exactly 2:
+FUPool VecBits (the (V) item) and BTBBankV2 timeout
+(>900s, as-is; budgets untouched). New fixture
+compfix PASS both tags (base documents the bare-name
+subclass engine + a failing base build; new: both
+roots build, differential PASS incl. the `or`-fallback
+fault address and the None-vs-NONE distinction).
+All standing fixtures PASS incl. negatives (rem2/3/4
+need GEN and TAG exported — runner environment);
+stageffix at its bar; pairfix permutation-only +
+differential PASS; demo byte-identical + PASS
+(79, 5); FTQ byte-identical + differential PASS.
+Detail: companion_record.md. Still owed: the BTBBank
+budget ruling; the bank_map contract; the two
+(W)-named fictions; the ZCMP_STACK rider; (V);
+the commit/push ruling. UNCOMMITTED.
+
+## Interface-only census (2026-12-06) — LANDED + VERIFIED; run_builds 22 PASS / 1 FAIL
+
+The field census defaults to INTERFACE-ONLY (user
+proposal + ruling): gen_engine gains `--fields-mode
+{interface,all}`, default `interface` — the root walk
+keeps only `plan.info.port_fields` and does not
+recurse into sub-plans; `collect_leaves` is retained
+in full as the all-mode path; fields.json gains a
+`fields_mode` marker (gen_engine c82f0f36 → c1802f77;
+landed file differs from the pricing probe only by
+the two default flips + the marker). run_builds gains
+`FIELDS_ALL = {}` (empty; MMU's 1800 s budget entry
+vestigial, left in place); gen_tb +3 asserts the
+marker is `all`. Every exception takes the opt-in:
+15 one-token `--fields-mode all` edits across the 14
+fixture scripts (mechanism family, r0fix, ext3fix) +
+the FTQ differential's generation; ftq_diff.py and
+all testbenches untouched; no model file touched.
+Sweep zero-delta: 712 / 148 / 22, per-root problem
+texts identical (IQCL's report differs only in the
+order of two problem lines — sorted-text identical;
+the §6.3 census-reporter mechanism did not fire).
+Census 47,906 leaves → 0 across the 22 clean roots;
+engines 225,890 → 26,335 lines (BTB 107,081 →
+1,132). Engine identity mechanized: outside the
+field-table block byte-identical or permutation-only
+(line-multiset + the SCHED-line id-permutation form;
+RAS is the one sched-form case), schedule
+name-multisets equal everywhere. run_builds:
+22 PASS / 1 FAIL — FUPool only, VecBits first error
+unchanged; BTBBankV2CL PASS inside the 900 s default
+(16.6 s probe); MMU built in 9 s; the whole gate ran
+in ~4.5 min against ~3.5 h of dispatch compilation
+before. Battery exactly 3,510 / 0 / 3. All 39
+run_fixture.sh fixtures PASS in their priced modes
+(r0fix in all-mode is the carve-out's regression;
+fields marker verified); pairfix reports identical +
+differential PASS; stageffix at its bar (arm1 build
+fails with the comp era's identical first error —
+the ('lambda', None) hole; arm2 PASS). Demo all-mode
+engine byte-identical + differential PASS (79, 5)
+via demo_tb_r1.py (the accum_tb_engine.py in the
+script pattern predates the eng_configure ABI);
+FTQ all-mode engine permutation-class only
+(multiset-verified) + differential PASS. Equiv
+run_all.sh run once: all differential gates PASS
+(M1 A2/B/C, M2, M3 SM REF, M5 FTQ REF + TIR); at
+record time it remains inside its own long
+ftq_check_ind adv cell — reported to that chat, not
+fixed here. RETIRED as moot: the BTB budget ruling,
+the nested-list BTB restructure, the
+computed-dispatch follow-on. Detail: ifc_record.md.
+Still owed: (V); the two (W)-named fictions;
+bank_map; the ZCMP_STACK rider; the commit/push
+ruling. UNCOMMITTED.

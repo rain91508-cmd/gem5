@@ -202,7 +202,11 @@ class FetchToDecodeReq:
     """
 
     fd_valid: List[bool] = field(default_factory=lambda: [False] * P.MaxWidth)
-    fd_insts: List[DynInstFetchDecode] = field(default_factory=list)
+    fd_insts: List[Optional[DynInstFetchDecode]] = field(
+        default_factory=lambda: [
+            DynInstFetchDecode() for _ in range(P.MaxWidth)
+        ]
+    )
     fd_size: int = 0
     fd_tid: int = 0
     # Pull model signals (Spec Change 7): Decode→Fetch

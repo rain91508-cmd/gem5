@@ -202,7 +202,11 @@ class DecodeToRenameReq:
     """Decode → Rename request (Section 3.1.4)"""
 
     dr_valid: List[bool] = field(default_factory=lambda: [False] * P.MaxWidth)
-    dr_insts: List[DynInstDecodeRename] = field(default_factory=list)
+    dr_insts: List[Optional[DynInstDecodeRename]] = field(
+        default_factory=lambda: [
+            DynInstDecodeRename() for _ in range(P.MaxWidth)
+        ]
+    )
     dr_size: int = 0
 
     def to_dict(self) -> Dict[str, Any]:

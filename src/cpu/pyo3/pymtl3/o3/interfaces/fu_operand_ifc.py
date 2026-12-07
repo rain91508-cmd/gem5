@@ -23,10 +23,12 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
     TYPE_CHECKING,
 )
 
 from .fu_complete_ifc import WBInfo
+from .inst_snapshot_ifc import InstSnapshot
 
 if TYPE_CHECKING:
     from .iq_issue_ifc import MemUopType
@@ -37,15 +39,19 @@ class FUOperandReq:
     """ReadOperand → FUPool Phase B compute request (Spec §1.1).
 
     One request per Execute-slot. FUPool latches the request into the
-    allocated FU's shift-register, calls inst.compute(operands_data),
-    then calls extract_results(result) to populate the completion bundle.
+    allocated FU's shift-register, computes the snapshot through the
+    static backend (sb_compute_or_fault), then calls
+    extract_results(result) to populate the completion bundle.
 
     Fields:
         valid:        request valid (non-squashed, non-faulted, predicate-true).
-        inst:         pyisa Instruction object reference (Python object, NOT
-                      a Bits wire). Carries decode-scope metadata + compute()
-                      method. ReadOperand dereferences instList_idx to obtain
-                      this reference (grilling session decision).
+        inst:         InstSnapshot reference (Python object, NOT a Bits
+                      wire). Carries the decode-scope metadata as flat
+                      fields (no pyisa back-reference — no-handle
+                      contract, 2026-12-06); FUPool computes it through
+                      the static backend. ReadOperand dereferences
+                      instList_idx to obtain this reference (grilling
+                      session decision).
         operands_data: packaged source operand values (MaxSrcRegs entries).
                       FUPool indexes by the op's actual source count.
         op_class:     instruction opClass (convenience mirror of inst.op_class;
@@ -59,7 +65,7 @@ class FUOperandReq:
                       with squashed=True.
     """
     valid: bool = False
-    inst: object = None  # pyisa Instruction object (Python reference)
+    inst: Optional[InstSnapshot] = None  # the instruction's snapshot
     operands_data: List[int] = field(
         default_factory=lambda: [0] * 4  # MaxSrcRegs
     )

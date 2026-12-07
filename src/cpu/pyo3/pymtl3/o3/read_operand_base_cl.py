@@ -9,6 +9,7 @@ ReadOperandMemCL overrides handoff routing for STA/STD/LDA.
 
 import os
 import sys
+from typing import Optional
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -30,6 +31,7 @@ from .interfaces.fu_complete_ifc import (
     WBInfo,
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
+from .interfaces.iq_issue_ifc import IQIssueReq
 from .interfaces.types import (
     REG_CLASS_FFLAGS,
     FaultInfo,
@@ -38,7 +40,8 @@ from .params import O3Params as P
 
 
 def _make_direct_fault_info(
-    fault_code, fault_addr, fault_addr2=0, fault_inst=0
+    fault_code: int, fault_addr: int, fault_addr2: int = 0,
+    fault_inst: int = 0
 ):
     return FaultInfo(
         fault_valid=True,
@@ -150,8 +153,19 @@ class ReadOperandBaseCL(Component):
         # pending_fromiq. The rdy check includes _pending_fromiq_clear so IQ
         # can issue a new request in the same cycle (preserving 1-tick
         # back-to-back latency).
-        s.state_fromiq = None  # committed IQIssueReq (read by @update_once)
-        s.pending_fromiq = None  # pending from this tick's fromIQ() calls
+        # S-B2 (2026-12-06): the slots' type comes from a typed-slot
+        # seed (the SIP/S-B const_func idiom). The slots hold None or
+        # an IQIssueReq; the seed's declared return is the typing
+        # source the harvest reads. The bare None seeds left the
+        # fields to the no-evidence int default while _fromiq_method
+        # stores IQIssueReq bundles whole into them.
+        # cl_check: const_func
+        def _make_fromiq_slot() -> Optional[IQIssueReq]:
+            """Initial fromIQ slot value (None = no request)."""
+            return None
+
+        s.state_fromiq = _make_fromiq_slot()  # committed IQIssueReq (read by @update_once)
+        s.pending_fromiq = _make_fromiq_slot()  # pending from this tick's fromIQ() calls
         s._pending_fromiq_clear = False  # set by @update_once after processing
 
         # --- CallerIfcCL outputs (wired by parent) ---
@@ -297,7 +311,7 @@ class ReadOperandBaseCL(Component):
             # R_FV02: range bound must be a cfg_ constant; break early when
             # all actual source registers are processed.
             # R24: pre-allocate to max size (no dynamic append).
-            operands = [None] * s.cfg_max_src_regs
+            operands = [0] * s.cfg_max_src_regs
             num_src = inst.num_src_regs if inst else 0
             for s_idx in range(s.cfg_max_src_regs):
                 if s_idx >= num_src:
@@ -443,17 +457,21 @@ class ReadOperandBaseCL(Component):
             # R6: stamp the raw-read marker for the FMV.X family. These
             # are raw bit transfers (not FP reads), so FUPool must not
             # apply D8 NaN-box unboxing to their source. Class identity
-            # against the generated classes -- no mnemonic matching --
-            # and the marker defaults OFF on the Instruction base class.
+            # via the snapshot's pyisa_class name -- no mnemonic
+            # matching -- and the marker defaults OFF (InstSnapshot
+            # declares fp_raw_read = False).
+            # S-B (seam program) NAMED BEHAVIOR FIX: the previous
+            # form tested the snapshot with isinstance() against
+            # the pyisa classes, which is always False for a
+            # snapshot — the marker was dead, and FUPool applied
+            # the D8 NaN-box unboxing to FMV.X sources. The name
+            # check ACTIVATES the marker, per the R6 intent above.
             if inst is not None and inst.category == "FPU_FLOAT_TO_INT":
-                try:
-                    from riscv.isa_header import Fmv_x_d, Fmv_x_h, Fmv_x_w
-
-                    inst.fp_raw_read = isinstance(
-                        inst, (Fmv_x_h, Fmv_x_w, Fmv_x_d)
-                    )
-                except Exception:
-                    inst.fp_raw_read = False
+                inst.fp_raw_read = inst.pyisa_class in (
+                    "Fmv_x_h",
+                    "Fmv_x_w",
+                    "Fmv_x_d",
+                )
 
             # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: pre-read
             # misa.C for control-flow instructions (branches/jumps/calls/
@@ -490,10 +508,7 @@ class ReadOperandBaseCL(Component):
                 # set csr_num but not csr_write_valid, the CSR write was
                 # silently skipped.
                 if inst.category == "CSR":
-                    try:
-                        raw_mach = inst.mach_inst
-                    except (AttributeError, TypeError, ValueError):
-                        raw_mach = None
+                    raw_mach = inst.mach_inst
                     if not wbinfo.csr_num and raw_mach is not None:
                         wbinfo.csr_num = (raw_mach >> 20) & 0xFFF
                     # Spec (unpriv): CSRRS/CSRRC with rs1=x0 and
@@ -631,8 +646,8 @@ class ReadOperandBaseCL(Component):
         @update_ff
         def up_commit():
             if s.reset:
-                s.state_fromiq = None
-                s.pending_fromiq = None
+                s.state_fromiq = _make_fromiq_slot()
+                s.pending_fromiq = _make_fromiq_slot()
                 s._pending_fromiq_clear = False
             else:
                 # CL 5-layer pattern: if @update_once signaled clear

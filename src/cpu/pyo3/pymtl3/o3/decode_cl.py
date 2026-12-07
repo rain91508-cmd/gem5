@@ -29,6 +29,7 @@ from dataclasses import (
     field,
 )
 from enum import IntEnum
+from typing import List, Optional
 
 # ---------------------------------------------------------------------------
 # Path setup: pymtl3 and pyisa
@@ -45,17 +46,8 @@ _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
-from pyisa.riscv.runtime import BranchFlags
 from pymtl3 import *
 from riscv.decoder import Decoder as RiscvDecoder
-from riscv.decoder import (
-    decode_branch_flag,
-    decode_destRegIdx,
-    decode_numDestRegs,
-    decode_numSrcRegs,
-    decode_opClass,
-    decode_srcRegIdx,
-)
 
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.decode_rename_ifc import (
@@ -66,6 +58,15 @@ from .interfaces.fetch_decode_ifc import (
     DynInstFetchDecode,
     FetchToDecodeReq,
 )
+from .interfaces.static_isa_dialect import (
+    sb_branch_target,
+    sb_decode_branch_flags,
+    sb_decode_dest_regs,
+    sb_decode_num_dest_regs,
+    sb_decode_num_src_regs,
+    sb_decode_opclass,
+    sb_decode_src_regs,
+)
 from .interfaces.types import (
     REG_CLASS_FFLAGS,
     REG_CLASS_INT,
@@ -74,7 +75,9 @@ from .interfaces.types import (
 from .params import O3Params as P
 
 # ---------------------------------------------------------------------------
-# pyisa decoder — per-field decode functions (Spec Section 6)
+# Per-field decode: the static-ISA dialect tables (Spec Section 6;
+# seam S-E - the sb_decode_* wrapper in interfaces serves the six
+# per-field functions from generated tables)
 # ---------------------------------------------------------------------------
 
 
@@ -239,7 +242,11 @@ class DecodeRenamePopReq:
 class DecodeRenamePopResp:
     """Decode -> Rename pop response from DR buffer."""
 
-    insts: list = field(default_factory=list)
+    insts: List[Optional[DynInstDecodeRename]] = field(
+        default_factory=lambda: [
+            DynInstDecodeRename() for _ in range(P.MaxWidth)
+        ]
+    )
     count: int = 0
 
 
@@ -1257,7 +1264,7 @@ class DecodeCL(Component):
             )
 
         # ===================================================================
-        # Helper: populate (D) fields using pyisa decoder
+        # Helper: populate (D) fields using the static decode tables
         # (Spec Section 3.2, Section 6)
         # ===================================================================
 
@@ -1265,12 +1272,16 @@ class DecodeCL(Component):
             """Populate (D) fields of DynInstFetchDecode from machInst.
 
             Spec reference: Decode Block Spec Section 3.2, Section 6.
-            Uses pyisa per-field decode functions for opClass, register counts,
-            destination register indices, and branch flags. The full decoder is
-            eliminated; branch flags use decode_branch_flag() which returns all
-            7 booleans in one decode-tree traversal without creating an instruction
-            object. The full decoder is only needed lazily in _compute_branch_target
-            for the branch_target(pc) method.
+            Uses the static-ISA dialect's per-field decode functions
+            (sb_decode_*, seam S-E: the pyisa decode records served
+            from generated tables) for opClass, register counts,
+            destination register indices, and branch flags. The full
+            decoder is eliminated; branch flags use
+            sb_decode_branch_flags() which returns all 7 booleans
+            from the class's table row without creating an
+            instruction object. The full decoder is only needed
+            lazily in _compute_branch_target for the branch_target
+            arm.
 
             In hardware, each per-field decoder shares the decode tree and
             extracts only the specific bits needed, reducing area vs. a full
@@ -1280,14 +1291,14 @@ class DecodeCL(Component):
             opClass separately in fd_inst_op_class.
 
             Returns:
-                BranchFlags namedtuple with all 7 branch flags, or None if machInst is 0.
+                DecodeBranchFlags with all 7 branch flags, or None if machInst is 0.
             """
             if machInst == 0:
                 # No valid encoding — leave (D) fields at defaults
                 return None
 
             # Per-field: opClass (Spec Section 1.3 dr_inst_op_class)
-            op_class_str = decode_opClass(machInst)
+            op_class_str = sb_decode_opclass(machInst)
             op_class_int = _OPCLASS_MAP.get(op_class_str, 0)
 
             # --- static_opcode: store decoded opcode integer ---
@@ -1311,8 +1322,8 @@ class DecodeCL(Component):
             inst.fd_inst_force_virt = _extract_force_virt(machInst)
 
             # Per-field: register counts (Spec Section 1.3)
-            inst.fd_inst_num_srcs = decode_numSrcRegs(machInst)
-            inst.fd_inst_num_dests = decode_numDestRegs(machInst)
+            inst.fd_inst_num_srcs = sb_decode_num_src_regs(machInst)
+            inst.fd_inst_num_dests = sb_decode_num_dest_regs(machInst)
 
             # Per-field: destination register indices (Spec Section 1.3).
             # D1 (plan-set 2026-08-10, fp-ldst + fp-fcmp shared): each
@@ -1322,7 +1333,7 @@ class DecodeCL(Component):
             # (O3_Execution_Spec §4.1): FloatMemReadOp dest is FLOAT but its
             # base src is INT; FloatCmpOp/FloatCvtOp(F→I) dests are INT even
             # though the opClass string starts with "Float".
-            dest_idx_list = decode_destRegIdx(machInst)
+            dest_idx_list = sb_decode_dest_regs(machInst)
             # Pre-allocate to MaxDestRegs with sentinel (R24 compliance)
             dest_regs = [RegId()] * P.MaxDestRegs
             for i in range(2):  # MaxDestRegs
@@ -1346,7 +1357,7 @@ class DecodeCL(Component):
             # element is (index, reg_class) from the per-operand srcRegSpecs
             # (see dest comment above) — FloatMemReadOp/WriteOp base src[0] is
             # INT, FloatCvtOp(I→F) src is INT, FloatMemWriteOp data src FLOAT.
-            src_idx_list = decode_srcRegIdx(machInst)
+            src_idx_list = sb_decode_src_regs(machInst)
             src_regs = [RegId()] * P.MaxSrcRegs
             # R_FV02: range bound must be a cfg_ variable, not P.* constant.
             for i in range(s._cfg_max_src_regs):
@@ -1462,10 +1473,11 @@ class DecodeCL(Component):
             # Per-field: canIssue (Spec Section 1.3)
             inst.fd_inst_can_issue = inst.fd_inst_num_srcs == 0
 
-            # Per-field: branch flags via decode_branch_flag (Phase 2b)
-            # Returns all 7 booleans in one decode-tree traversal,
-            # avoiding full instruction object construction.
-            flags = decode_branch_flag(machInst)
+            # Per-field: branch flags via sb_decode_branch_flags (S-E;
+            # the Phase 2b per-field form, served from the static
+            # decode tables). Returns all 7 booleans from the class's
+            # table row, avoiding full instruction object construction.
+            flags = sb_decode_branch_flags(machInst)
             inst.fd_inst_is_branch = (
                 flags.isBranch or flags.isCondControl or flags.isUncondControl
             )
@@ -1569,9 +1581,12 @@ class DecodeCL(Component):
             """Compute actual branch target for direct PC-relative branches.
 
             Spec reference: Decode Block Spec Section 3.3.
-            Uses BranchFlags for branch classification (avoids full decoder
-            object). Calls full decoder lazily only for branch_target(pc)
-            method when pyisa provides it.
+            Uses the branch flags for classification (avoids the full
+            decoder object). The target comes from the static-table
+            arm (sb_branch_target: pc + the class's imm for a
+            direct-control class that defines branch_target), with
+            the manual immediate extraction below as the fallback
+            for classes the arm declines.
             Returns None for indirect branches (cannot resolve at decode).
             """
             if branch_flags.isIndirectControl:
@@ -1580,25 +1595,17 @@ class DecodeCL(Component):
 
             pc = inst.fd_inst_pc
 
-            # Try pyisa branch_target method — need full decoder for this
-            # Only decode when actually needed for mispredict target computation.
-            try:
-                decoded = _decode_inst_fn(machInst)
-                if decoded is not None and hasattr(decoded, "branch_target"):
-                    target = decoded.branch_target(pc)
-                    if target is not None:
-                        return target & ((1 << 64) - 1)
-            except (KeyError, ValueError, AttributeError):
-                # DECODE-2: catch only expected decode-failure exceptions
-                # (unknown opcode, invalid encoding, missing attribute).
-                # TypeError is deliberately NOT caught — it indicates a
-                # decoder bug (wrong argument types) and must propagate
-                # per project hard constraint.
-                pass
+            # Static-table arm (S-E): pc + imm for a direct-control
+            # class that defines branch_target, via the dialect
+            # wrapper; None declines to the manual extraction below.
+            target = sb_branch_target(pc, machInst)
+            if target is not None:
+                return target
 
             # Fallback: manual RISC-V immediate extraction
-            # Uses branch_flags instead of decoded, avoiding full decoder in
-            # the common case (e.g., pyisa already handled direct branches).
+            # Uses branch_flags instead of the decoded object, avoiding
+            # the full decoder in the common case (the static-table
+            # arm above already handled the table-served branches).
             is_compressed = (machInst & 0x3) != 0x3
             if is_compressed:
                 # 16-bit compressed instruction
@@ -1639,7 +1646,7 @@ class DecodeCL(Component):
             """Check for early mispredict detection.
 
             Spec reference: Decode Block Spec Section 3.3.
-            Uses BranchFlags (per-field decode) instead of full decoder object.
+            Uses the branch flags (per-field decode) instead of full decoder object.
             Returns True if mispredict detected (breaks decode loop).
 
             Case 1: Control miss — predicted taken but not a control inst.
@@ -2069,14 +2076,16 @@ class DecodeCL(Component):
 
                     # Save FTQ's is_branch from fd_inst_ftq_is_branch.
                     # fd_inst_is_branch is set by pyisa pre-decode (in Fetch);
-                    # _populate_d_fields overwrites it with decode_branch_flag result.
+                    # _populate_d_fields overwrites it with the
+                    # sb_decode_branch_flags result.
                     # The original FTQ flag (from FTQ head) is carried in
                     # fd_inst_ftq_is_branch and is needed for BTB miss detection
                     # (Case 3 in _check_early_mispredict).
                     ftq_is_branch = inst.fd_inst_ftq_is_branch
 
-                    # Populate (D) fields using per-field pyisa decoders (Spec Section 3.2)
-                    # Returns BranchFlags namedtuple with all 7 branch flags.
+                    # Populate (D) fields using the per-field static
+                    # decode tables (Spec Section 3.2; seam S-E)
+                    # Returns DecodeBranchFlags with all 7 branch flags.
                     branch_flags = _populate_d_fields(inst, machInst)
 
                     # Early mispredict check (Spec Section 3.3)
@@ -2897,7 +2906,7 @@ class DecodeCL(Component):
         # Expose the (D)-population and early-mispredict decision helpers for
         # testing.  Both are self-contained (no state mutation, no interface
         # calls): _populate_d_fields fills the (D) fields of a
-        # DynInstFetchDecode and returns its BranchFlags; _check_early_mispredict
+        # DynInstFetchDecode and returns its DecodeBranchFlags; _check_early_mispredict
         # evaluates the §3.3 Case-1/Case-2 predicates against the caller's
         # squash/BPU-correction accumulators.  Exposing them lets a test assert
         # the DECISION directly, without round-tripping through the

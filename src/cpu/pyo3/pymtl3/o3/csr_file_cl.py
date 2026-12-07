@@ -14,7 +14,6 @@ Mirrors gem5 C++ O3's RiscvISA::miscRegFile design:
 
 import os
 import sys
-from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
@@ -30,25 +29,14 @@ from pymtl3 import (
     update_ff,
 )
 
+from .interfaces.inst_snapshot_ifc import TriggerData
 from .interfaces.types import VMContext
 from .params import O3Params as P
 
-# ---------------------------------------------------------------------------
-# TriggerData -- one hardware trigger slot (tdata1/tdata2/tdata3)
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class TriggerData:
-    """Committed MCONTROL trigger slot payload (plan-set Problem 1).
-
-    Carried as _state_triggers storage and as the read_triggers snapshot
-    element (a fresh copy per snapshot, as the former dict copy was).
-    """
-
-    tdata1: int = 0
-    tdata2: int = 0
-    tdata3: int = 0
+# TriggerData (one hardware trigger slot, tdata1/tdata2/tdata3) is
+# defined in interfaces/inst_snapshot_ifc.py with the snapshot it
+# rides on (S-A, 2026-12-05); it is carried here as _state_triggers
+# storage and returned by the read_triggers snapshot method.
 
 
 # ---------------------------------------------------------------------------

@@ -193,9 +193,7 @@ class IQCL(Component):
                     pidx = pit[0]
                     if pidx == producer_local_idx:
                         preq = pit[-1]  # req is last element
-                        if preq.inst is not None and hasattr(
-                            preq.inst, "seqnum"
-                        ):
+                        if preq.inst is not None:
                             producer_seqnum = preq.inst.seqnum
                         producer_in_flight = True
                         break

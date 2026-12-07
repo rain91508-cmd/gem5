@@ -42,6 +42,13 @@ DEMO = {"module": "accum_cl", "class": "PulseAccumCL",
 # not a global raise.
 BUILD_TIMEOUTS = {"MMUCL": 1800}
 
+# Interface-only census landing (2026-12-06): roots in this set
+# are generated with the FULL field census (--fields-mode all)
+# instead of the interface-only default. Empty at landing: no
+# clean root needs the full census; a root that grows a
+# full-state differential opts in by name here.
+FIELDS_ALL = set()
+
 
 def one(job, out_root, timeout):
     mod, cls = job["module"], job["class"]
@@ -55,6 +62,8 @@ def one(job, out_root, timeout):
     cmd = [PY, GEN, "--module", mod, "--class", cls, "--out", eng,
            "--fields", os.path.join(d, "fields.json"), "--report", rep,
            "--map", os.path.join(d, "map.json")] + PARAMS.get(cls, [])
+    if cls in FIELDS_ALL:
+        cmd += ["--fields-mode", "all"]
     try:
         g = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=900, env=env, cwd=d)
@@ -72,11 +81,25 @@ def one(job, out_root, timeout):
         return (cls, f"GENERATION REFUSED ({probs} problems)", "")
     budget = BUILD_TIMEOUTS.get(cls, timeout)
     t_build = time.time()
+    # S-C: an engine carrying the extern-link marker declares
+    # sb_* @C externs whose symbols libstatic_isa.so provides;
+    # link it (library name on the command line, its directory
+    # on LIBRARY_PATH for the link and LD_LIBRARY_PATH for any
+    # later run of the produced binary). All other engines
+    # build exactly as before.
+    build_cmd = [CODON, "build", "-release", "-o",
+                 os.path.join(d, "engine"), eng]
+    build_env = None
+    if "codon_cl: extern-link libstatic_isa.so" in open(eng).read():
+        isa_out = (H + "/gem5/src/cpu/pyo3/pymtl3/pyisa/out/riscv")
+        build_cmd += ["-l", "static_isa"]
+        build_env = dict(os.environ)
+        build_env["LIBRARY_PATH"] = isa_out
+        build_env["LD_LIBRARY_PATH"] = isa_out
     try:
-        b = subprocess.run([CODON, "build", "-release", "-o",
-                            os.path.join(d, "engine"), eng],
+        b = subprocess.run(build_cmd,
                            capture_output=True, text=True,
-                           timeout=budget, cwd=d)
+                           timeout=budget, cwd=d, env=build_env)
     except subprocess.TimeoutExpired:
         return (cls, "BUILD FAIL", f"timeout (>{budget}s budget)")
     if b.returncode == 0:

@@ -21,13 +21,14 @@ normative:
   * No `k_cnt` field exists on any cPred_v2 port (§0: derived at use).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Any,
     Dict,
     List,
 )
 
+from ..params import O3Params as P
 from .types import _u64
 
 #: §1.6.2 / S21: the constant XORed into the counter-index group when the key's
@@ -182,9 +183,13 @@ class CPredBatchLookupReq:
     this contract exists to keep single.
     """
 
-    keys: List[int] = None
+    keys: List[int] = field(
+        default_factory=lambda: [0] * P.FtSizeSlots
+    )
     count: int = 0
-    window_keys: List[int] = None
+    window_keys: List[int] = field(
+        default_factory=lambda: [0] * P.FtSizeSlots
+    )
     window_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:

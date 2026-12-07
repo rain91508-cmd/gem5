@@ -29,7 +29,6 @@ cl_checker --fv-strict compliance:
 import os
 import sys
 from enum import Enum
-from types import SimpleNamespace
 
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
@@ -85,14 +84,14 @@ from pyisa.riscv.phase_dataclasses import (
     VecWholeRegMoveOperands,
 )
 from pyisa.riscv.riscv_isa import RiscvISA
-from pyisa.riscv.runtime import IllegalInstFault
 
-# Import extract_results at module level (grilling decision: direct import)
-try:
-    from pyisa.riscv.phase_executor import extract_results as _extract_results
-except ImportError:
-    # Fallback for test environment without pyisa
-    _extract_results = None
+# S-B (seam program): result extraction is the dialect port
+# in the interfaces tree (compute_result_ifc), consuming the
+# flat ComputeResult contract — no pyisa import on the model
+# path, and no ImportError fallback (the module is in-tree).
+from .interfaces.compute_result_ifc import (
+    extract_results as _extract_results,
+)
 from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
@@ -126,7 +125,7 @@ from .interfaces.fu_complete_ifc import (
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
 from .interfaces.iq_issue_ifc import MemUopType
-from .interfaces import static_isa as _static_isa
+from .interfaces.static_isa_dialect import sb_compute_or_fault
 from .params import O3Params as P
 
 
@@ -324,7 +323,7 @@ class FUPoolCL(Component):
     def _fu_operand_impl(s, cluster_name,req):
         """Process a fu_operand request (Spec §3.2).
 
-        Calls inst.compute(operands) + extract_results(), stores
+        Calls sb_compute_or_fault + extract_results(), stores
         result in pending_compute[fu_idx]. If squashed, skips compute.
 
         Accesses s.pending_compute_<cluster> directly (not via closure)
@@ -414,78 +413,45 @@ class FUPoolCL(Component):
                 s.pending_fast_path_completes_count += 1
             return
 
-        # Normal path: call inst.compute(operands) + extract_results
-        # D4: _build_operands handles all ~18 non-Mem categories
-        # D3: compute() may raise IllegalInstFault (reserved encodings)
-        # — caught below and converted to a fault-flags result
-        if req.inst is not None and (
-            req.inst.pyisa_inst is not None
-            or _static_isa.covers(req.inst)
-        ):
-            operands = s._build_operands(req.inst, req.operands_data)
+        # Normal path: static-ISA compute + extract_results
+        # NO-HANDLE (user ruling 2026-12-06): the snapshot
+        # carries no pyisa back-reference and there is no
+        # pyisa fallback — sb_compute_or_fault raises
+        # AssertionError on a class the static backend does
+        # not cover; the assertion is the discovery mechanism
+        # for what the tests depend on.
+        # D3: compute() may fault (reserved encodings) — since S-D
+        # the fault comes back as a result, never raised
+        if req.inst is not None:
             # Plan-set Problem 3 (mi-illegal): some reserved encodings
             # (e.g. the all-zeros c.unimp pattern at bad2/bad5/bad8,
-            # which decodes to C_addi4spn) raise IllegalInstFault from
-            # compute() as a Python exception. The model's illegal-trap
-            # convention is fault-flags-on-result (FUPool §2.4 / ADR
-            # 0012 + pyisa ADR 0002), so convert the exception into a
-            # duck-typed fault result and fall through to the existing
-            # FS=off / CSR-legality blocks and extract_results unchanged.
-            # The fault then propagates FUPool → WriteBack wb_fault →
-            # ROB FaultInfo(2) → Commit trap (mcause=2, mepc = illegal
+            # which decodes to C_addi4spn) fault in compute(). The
+            # model's illegal-trap convention is fault-flags-on-result
+            # (FUPool §2.4 / ADR 0012 + pyisa ADR 0002), and since
+            # S-D the bridge's compute_or_fault entry produces that
+            # fault result itself (2026-12-01 ruling: the fault
+            # returns as a result, not raised), so this block falls
+            # through to the existing FS=off / CSR-legality blocks
+            # and extract_results unchanged. The fault then
+            # propagates FUPool → WriteBack wb_fault → ROB
+            # FaultInfo(2) → Commit trap (mcause=2, mepc = illegal
             # inst's PC, redirect to mtvec); the trap squash retires
             # younger insts (incl. the phantom 2-byte 0x0000 the
             # frontend also fetched).
-            # F2 seam: the static backend serves the
-            # compute when it covers this class (it
-            # raises IllegalInstFault exactly as
-            # pyisa does, and mirrors the csr seam
-            # fields itself); pyisa is the fallback.
-            _static_used = False
-            try:
-                result = _static_isa.static_compute(
-                    req.inst, operands
-                )
-                _static_used = result is not None
-                if result is None:
-                    result = req.inst.pyisa_inst.compute(operands)
-            except IllegalInstFault as _iif:
-                # Duck-typed fault result: every attr the per-category
-                # extractors read directly (no getattr fallback):
-                # result_0/result_1 (ALU/CSR/ZCMP), new_npc/branch_taken
-                # (BRANCH/JUMP/SYSTEM_PRIV), new_csr_val (CSR),
-                # trap_detect/trap_cause (SYSTEM_PRIV), eff_addr/flags.
-                result = SimpleNamespace(
-                    fault_detect=True,
-                    fault_type=RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION,
-                    result_0=0,
-                    result_1=0,
-                    eff_addr=0,
-                    new_npc=0,
-                    branch_taken=False,
-                    new_csr_val=0,
-                    trap_detect=False,
-                    trap_type=0,
-                    trap_cause=0,
-                    flags=0,
-                )
+            # S-C: the call goes through the dialect wrapper
+            # (interfaces/static_isa_dialect) - its generated
+            # tables and extern declarations are the compiled
+            # engine's form of this seam.
+            # S-B: the producer yields the flat ComputeResult
+            # contract, and the wrapper applies the csr seam
+            # mirrors from the static body's own values.
+            result = sb_compute_or_fault(
+                req.inst, req.operands_data)
 
-            # compute() also stamps csr_num / csr_write_valid
-            # on the pyisa object; mirror them onto the
-            # snapshot for the legality blocks below.
-            # (The static path mirrors them in the
-            # bridge, from the body's own values.)
-            if not _static_used:
-                req.inst.csr_num = getattr(
-                    req.inst.pyisa_inst, "csr_num", req.inst.csr_num
-                )
-                req.inst.csr_write_valid = bool(
-                    getattr(
-                        req.inst.pyisa_inst,
-                        "csr_write_valid",
-                        req.inst.csr_write_valid,
-                    )
-                )
+            # compute also stamps csr_num / csr_write_valid;
+            # the wrapper mirrors them onto the snapshot for
+            # the legality blocks below, from the static body's
+            # own values.
 
 
             # mstatus.FS=off illegal-instruction trap (plan-set
@@ -500,8 +466,9 @@ class FUPoolCL(Component):
             # are commit-time (LSQ commit_stores), so memory is
             # untouched; the existing fault propagation (bundle.
             # fault_detect -> WB wb_fault -> ROB FaultInfo(2) ->
-            # Commit mtvec mcause=2) handles the trap. Apply only when
-            # compute returned a result carrying fault fields.
+            # Commit mtvec mcause=2) handles the trap. The
+            # ComputeResult contract always carries the fault
+            # fields (S-B), so no presence probe is needed.
             # F3 (plan-set 2026-11-18 P4, grill Q4): the check ALSO
             # covers fcsr/fflags/frm CSR accesses (0x001/0x002/
             # 0x003) with FS=Off — Spike verify_permissions/
@@ -516,15 +483,13 @@ class FUPoolCL(Component):
                 or (_fs_cat and _fs_cat.startswith("CSR_"))
             ) and (
                 req.inst.csr_num
-                or getattr(result, "csr_num", 0)
+                or result.csr_num
             ) in (FP_FFLAGS, FP_FRM, FP_FCSR)
             if (
                 (
                     req.inst.is_floating
                     or _fp_csr_access
                 )
-                and hasattr(result, "fault_detect")
-                and hasattr(result, "fault_type")
                 and req.inst.mstatus_fs == FPUStatus.OFF
             ):
                 result.fault_detect = True
@@ -551,9 +516,7 @@ class FUPoolCL(Component):
             if category == "CSR" or (
                 category and category.startswith("CSR_")
             ):
-                _csr_num = req.inst.csr_num or getattr(
-                    result, "csr_num", 0
-                )
+                _csr_num = req.inst.csr_num or result.csr_num
                 _priv = req.inst.priv_mode
                 _ok, _err, _min_priv = (
                     RiscvISA.validate_csr_access_for_prv(
@@ -596,7 +559,7 @@ class FUPoolCL(Component):
                 elif category == "CSR" or (
                     category and category.startswith("CSR_")
                 ):
-                    _tvm_csr_num = req.inst.csr_num or getattr(result, "csr_num", 0)
+                    _tvm_csr_num = req.inst.csr_num or result.csr_num
                     if _tvm_csr_num == 0x180:  # satp
                         result.fault_detect = True
                         result.fault_type = (
@@ -642,9 +605,7 @@ class FUPoolCL(Component):
             # IllegalInstFault from compute) must also update mcause/
             # mepc/mstatus (ADR 0040 §4 — the core owns the trap state
             # update for every executed-instruction fault).
-            _any_trap = getattr(
-                result, "fault_detect", False
-            ) or getattr(result, "trap_detect", False)
+            _any_trap = result.fault_detect or result.trap_detect
             # ADR 0040 §4 (FINAL DESIGN, user-grilled 2026-08-21):
             # Mechanism 1 + Mechanism 2 — the FUPool COMPUTES the
             # per-CSR update dict for ANY trap/return instruction
@@ -660,10 +621,8 @@ class FUPoolCL(Component):
             # old execute-time s.trap_write poisoned mepc/mstatus for
             # speculative faults — the rv64mi-p-illegal exit=5 bug).
             if _any_trap:
-                _trap_type = getattr(result, "trap_type", 0)
-                _trap_fc = getattr(result, "fault_type", 0) or getattr(
-                    result, "trap_cause", 0
-                )
+                _trap_type = result.trap_type
+                _trap_fc = result.fault_type or result.trap_cause
                 _is_ret = _trap_type in (3, 4, 7) and _trap_fc == 0
                 if _is_ret:
                     # --- Return-from-trap (mret/sret/mnret) ---
@@ -747,35 +706,33 @@ class FUPoolCL(Component):
                     # above).
                     pass
 
-            # Extract results
-            if _extract_results is not None:
-                extracted = _extract_results(category, result)
-                # M4 (plan-set 2026-09-02 Problem B, RESIDUAL #3 round-4,
-                # grill-authorized 2026-09-04): PC-representation
-                # invariant — normalize the resolved branch redirect
-                # target (Result.new_npc) to UNSIGNED 64-bit where it
-                # ENTERS the CL pipeline. pyisa's generated compute()
-                # sign-flips high-VA (bit-63 set) NPCs via rvSext (Sv39
-                # S-mode handlers at 0xffffffffffe...); unmasked, the
-                # negative Python int flows bundle.actual_target → WB →
-                # IEW ic_next_pc → commit bc_commit_pc → BAC and poisons
-                # bacPC, while BTB entries are installed under positive
-                # tags — BTBCL._tag(pc)=(pc>>1)>>10 carries the sign, so
-                # every negative probe misses (beq predict coverage
-                # 0.4%). The spec ALREADY declares this field unsigned
-                # (FUPool_Block_Spec §2.5 completionActualTarget:
-                # unsigned<PCWidth>); this mask restores the documented
-                # representation at its producing boundary. One site
-                # covers the mispredict redirect AND the mret/sepc
-                # fault_addr consumer (WB forwards the same bundle
-                # field). Fix #1's compare mask below is now an identity
-                # but stays as defense for pred_target's sign.
-                if extracted is not None:
-                    extracted.actual_target = (
-                        extracted.actual_target & ((1 << 64) - 1)
-                    )
-            else:
-                extracted = None
+            # Extract results (S-B: the dialect extractor over
+            # the flat ComputeResult; in-tree, always returns an
+            # ExtractedResult).
+            extracted = _extract_results(category, result)
+            # M4 (plan-set 2026-09-02 Problem B, RESIDUAL #3 round-4,
+            # grill-authorized 2026-09-04): PC-representation
+            # invariant — normalize the resolved branch redirect
+            # target (Result.new_npc) to UNSIGNED 64-bit where it
+            # ENTERS the CL pipeline. pyisa's generated compute()
+            # sign-flips high-VA (bit-63 set) NPCs via rvSext (Sv39
+            # S-mode handlers at 0xffffffffffe...); unmasked, the
+            # negative Python int flows bundle.actual_target → WB →
+            # IEW ic_next_pc → commit bc_commit_pc → BAC and poisons
+            # bacPC, while BTB entries are installed under positive
+            # tags — BTBCL._tag(pc)=(pc>>1)>>10 carries the sign, so
+            # every negative probe misses (beq predict coverage
+            # 0.4%). The spec ALREADY declares this field unsigned
+            # (FUPool_Block_Spec §2.5 completionActualTarget:
+            # unsigned<PCWidth>); this mask restores the documented
+            # representation at its producing boundary. One site
+            # covers the mispredict redirect AND the mret/sepc
+            # fault_addr consumer (WB forwards the same bundle
+            # field). Fix #1's compare mask below is now an identity
+            # but stays as defense for pred_target's sign.
+            extracted.actual_target = (
+                extracted.actual_target & ((1 << 64) - 1)
+            )
 
             # Plan-set 2026-08-13 mi-mafetch SECONDARY: IALIGN=32
             # MRET mepc[1] mask. When misa.C == 0 (RVC disabled,
@@ -785,7 +742,7 @@ class FUPoolCL(Component):
             # no mask). SRET (trap_type != 3) does NOT mask sepc.
             if (
                 extracted is not None
-                and getattr(result, "trap_type", 0) == 3  # MRET
+                and result.trap_type == 3  # MRET
                 and req.inst.misa_c == 0
             ):
                 extracted.actual_target = (
@@ -938,7 +895,7 @@ class FUPoolCL(Component):
                             bundle.result_data[_fd].data = (
                                 _fflags_cur
                                 | (
-                                    getattr(extracted, "flags", 0)
+                                    extracted.flags
                                     & 0x1F
                                 )
                             ) & 0xFF
@@ -966,7 +923,7 @@ class FUPoolCL(Component):
                 # legalizer (idempotent). inst.npc (= pc + inst_size)
                 # is carried by dispatch.
                 _csr_new_val = extracted.new_csr_val
-                _csr_num_local = req.inst.csr_num or getattr(result, "csr_num", 0)
+                _csr_num_local = req.inst.csr_num or result.csr_num
                 if _csr_num_local == 0x301:
                     _old_c = req.inst.csr_val
                     _npc = req.inst.npc
@@ -1036,27 +993,20 @@ class FUPoolCL(Component):
                 for d in range(req.dest_count):
                     bundle.result_data[d].valid = True
         else:
-            # No compute method. Two distinct cases (plan-set Part B):
-            #   (1) decoder's ILLEGAL sentinel — Instruction('unknown')
-            #       (mnemonic == 'unknown', opClass No_OpClass, NO
-            #       compute) — an encoding the decoder does not
-            #       recognize. Raise it as an illegal-instruction
-            #       exception via the existing WriteBack→ROB→Commit
-            #       trap path (wb_fault → FaultInfo → mcause=2, mtvec
-            #       redirect). actual_target was cleared to 0 above, so
-            #       fault_addr=0 → Commit redirects to mtvec.
-            #   (2) test-harness SimpleNamespace mocks / any other
-            #       inst without compute (mnemonic != 'unknown') —
-            #       complete benignly so the pipeline doesn't deadlock.
-            # Legal No_OpClass ops WITH compute (fence / fence.i /
-            # sfence.vma) never reach here (guarded by the has-compute
-            # branch above); the discriminator faults ONLY the
-            # decoder's 'unknown' sentinel — never a legal fence,
-            # never a mock.
-            _is_illegal = (
-                req.inst is not None
-                and req.inst.mnemonic == "unknown"
-            )
+            # No inst to compute: req.inst is None (a test-harness
+            # mock or an unpopulated request) - complete benignly
+            # so the pipeline doesn't deadlock.  The decoder's
+            # unknown case does NOT reach here: decode failure is
+            # a class in the taxonomy (UNKNOWN - inst_snapshot_ifc),
+            # so an undecodable instruction arrives with an inst
+            # and takes the compute path above, where the seam
+            # returns its illegal-fault result and the F1 choke
+            # point below stamps its tval.  (The pre-seam
+            # discriminator that faulted a mnemonic == 'unknown'
+            # sentinel from this branch is gone with the side path
+            # it served; legal No_OpClass ops with a class -
+            # fence / fence.i / sfence.vma - take the compute path
+            # like everything else.)
             bundle.valid = True
             bundle.seqnum = req.seqnum
             # P1: carry the ROB slot identity on the completion.
@@ -1067,11 +1017,6 @@ class FUPoolCL(Component):
             bundle.squashed = False
             bundle.dest_count = req.dest_count
             bundle.wbinfo = req.wbinfo
-            if _is_illegal:
-                bundle.fault_detect = True
-                bundle.fault_type = (
-                    RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
-                )
             # ADR 0030: copy mem uop routing info for LSQ firing
             bundle.uop_type = req.uop_type
             bundle.lq_idx = req.lq_idx
@@ -2129,6 +2074,26 @@ class FUPoolCL(Component):
             rdy=_ic_squash_rdy,
         )
 
+        # cl_check: const_func
+        def _make_fast_path_completes():
+            """Create a fast-path completes buffer (placeholder pairs).
+
+            Entries are (cluster_id, iq_local_id) int pairs.
+            Slots are read only under the count guard, and every
+            slot below the count was written with a real pair
+            before the @update_ff commit swap, so the (0, 0)
+            placeholder is never observed. The declared-shape
+            seed (S-B; the SIP (M) pattern) replaces the
+            [None] * N seed so the field's type is the pair
+            shape, not Optional[unknown].
+            R_FV12: const_func — pure (no comprehension).
+            R_FV08: uses [None] * N + explicit for-loop assignment.
+            """
+            result = [None] * s.cfg_max_fast_path_completes
+            for i in range(s.cfg_max_fast_path_completes):
+                result[i] = (0, 0)
+            return result
+
         # -------------------------------------------------------------------
         # ADR 0033 §9 Q12 + STA/STD dealloc-at-issue fast path buffer.
         # Layer 1 (fu_operand_method) appends (cluster_id, iq_local_id) when:
@@ -2149,9 +2114,9 @@ class FUPoolCL(Component):
         # reference swap + count transfer, up_fire_completions iterates
         # range(cfg_max_fast_path_completes) with count guard.
         # -------------------------------------------------------------------
-        s.pending_fast_path_completes = [None] * s.cfg_max_fast_path_completes
+        s.pending_fast_path_completes = _make_fast_path_completes()
         s.pending_fast_path_completes_count = 0
-        s.state_fast_path_completes = [None] * s.cfg_max_fast_path_completes
+        s.state_fast_path_completes = _make_fast_path_completes()
         s.state_fast_path_completes_count = 0
 
         # -------------------------------------------------------------------
@@ -2574,13 +2539,9 @@ class FUPoolCL(Component):
                 s.state_drain_vector = 0
                 s.state_drain_mem = 0
                 # R17/R_FV07: pre-allocated arrays + count match construct init.
-                s.pending_fast_path_completes = [
-                    None
-                ] * s.cfg_max_fast_path_completes
+                s.pending_fast_path_completes = _make_fast_path_completes()
                 s.pending_fast_path_completes_count = 0
-                s.state_fast_path_completes = [
-                    None
-                ] * s.cfg_max_fast_path_completes
+                s.state_fast_path_completes = _make_fast_path_completes()
                 s.state_fast_path_completes_count = 0
             else:
                 # Commit pending_fast_path_completes -> state_fast_path_completes
@@ -2592,9 +2553,7 @@ class FUPoolCL(Component):
                 s.state_fast_path_completes_count = (
                     s.pending_fast_path_completes_count
                 )
-                s.pending_fast_path_completes = [
-                    None
-                ] * s.cfg_max_fast_path_completes
+                s.pending_fast_path_completes = _make_fast_path_completes()
                 s.pending_fast_path_completes_count = 0
                 # R15: Recycle state_complete_* slots fired by @update_once.
                 # Clear BEFORE shifting so new completions can fill the slots.

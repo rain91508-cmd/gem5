@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from conftest import (
     make_add_instruction,
     make_add_operands,
+    make_add_pyisa_instruction,
     make_csr_instruction,
     make_fcvt_h_w_instruction,
     make_float_add_instruction,
@@ -336,9 +337,9 @@ class TestPyisaIntegration:
 
     def test_real_add_instruction_compute(self):
         """Test that real pyisa ADD instruction compute() works."""
-        inst = make_add_instruction(rs1_val=100, rs2_val=200)
+        inst, _enc = make_add_pyisa_instruction()
         operands = make_add_operands(src_val_0=100, src_val_1=200)
-        result = inst.pyisa_inst.compute(operands)
+        result = inst.compute(operands)
         # ADD x10, x10, x11 → 100 + 200 = 300
         assert result.result_0 == 300
 
@@ -351,9 +352,9 @@ class TestPyisaIntegration:
         """Spec §3.2: end-to-end compute + extract_results for ADD."""
         from pyisa.riscv.phase_executor import extract_results
 
-        inst = make_add_instruction(rs1_val=100, rs2_val=200)
+        inst, _enc = make_add_pyisa_instruction()
         operands = make_add_operands(src_val_0=100, src_val_1=200)
-        result = inst.pyisa_inst.compute(operands)
+        result = inst.compute(operands)
         extracted = extract_results(inst.category, result)
         assert extracted.dest_vals[0] == 300
         assert extracted.fault_detect is False
@@ -487,15 +488,34 @@ class TestFaultTvalStampingF1:
 
     def _run_unknown(self, mach_inst):
         """Drive the decoder-unknown sentinel through fu_operand and return
-        the completed bundle's fault fields."""
+        the completed bundle's fault fields.
+
+        The sentinel carries the UNKNOWN class stamp (inst_snapshot_ifc
+        UNKNOWN_CLASS / UNKNOWN_CATEGORY) - the values the snapshot
+        factory stamps when the decoder produces no instruction.
+        Decode failure is a class in the taxonomy, not an absence:
+        the seam serves it by contract (the illegal-fault result),
+        and FUPool's F1 choke point stamps the tval asserted below.
+        (The mach_inst words are tval payloads; their own decode
+        identity is not the subject here.)
+        """
         from o3.interfaces.fu_operand_ifc import FUOperandReq
-        from o3.interfaces.inst_snapshot_ifc import InstSnapshot
+        from o3.interfaces.inst_snapshot_ifc import (
+            UNKNOWN_CATEGORY,
+            UNKNOWN_CLASS,
+            InstSnapshot,
+        )
         from o3.params import O3Params as P
 
         dut = make_fupool()
         resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
-        inst = InstSnapshot(mnemonic="unknown", mach_inst=mach_inst)
+        inst = InstSnapshot(
+            mnemonic="unknown",
+            pyisa_class=UNKNOWN_CLASS,
+            category=UNKNOWN_CATEGORY,
+            mach_inst=mach_inst,
+        )
         req = FUOperandReq(
             valid=True,
             inst=inst,

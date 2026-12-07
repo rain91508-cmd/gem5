@@ -108,7 +108,12 @@ class SreThreadShadow:
     """Per-thread ``rob_sre_query`` return: the SRE row plus the
     thread's position meta (alloc counter / tail / ring size)."""
 
-    sres: List[SreQueryEntry] = field(default_factory=list)
+    # 4 = the ROB's cfg_num_sres (rob_sre_query builds a row of
+    # exactly cfg_num_sres entries; every construct site in the
+    # tree uses the default 4).
+    sres: List[Optional[SreQueryEntry]] = field(
+        default_factory=lambda: [SreQueryEntry() for _ in range(4)]
+    )
     alloc_count: int = 0
     tail_ptr: int = 0
     max_entries: int = 0

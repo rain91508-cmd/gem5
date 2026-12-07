@@ -56,7 +56,7 @@ from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.dispatch_iq_ifc import IQDispatchReq
 from .decode_cl import _extract_cbo_type, _extract_is_signed, _extract_mem_size
 from .interfaces.inst_snapshot_ifc import InstSnapshot, snapshot_from_pyisa
-from .interfaces import static_isa as _static_isa
+from .interfaces.static_isa_dialect import sb_snapshot
 from .interfaces.types import PhysRegId
 from .params import O3Params as P
 
@@ -452,13 +452,17 @@ class DispatchCL(Component):
             inst = None
             if real_inst is None:
                 # Re-decode the machInst word to recover a real pyisa
-                # Instruction object with `category` (class attribute, needed
-                # by FUPool._build_operands to pick the right Operands
-                # dataclass) and `compute(operands)` (needed by FUPool to
-                # execute). Rename serializes DynInstRename via to_dict(),
-                # which drops any real object reference, so the only way to
-                # recover a runnable Instruction downstream is to re-decode
-                # from the carried machInst word.
+                # Instruction object with `category` (class attribute):
+                # snapshot_from_pyisa reads the flat fields FUPool's
+                # operand sourcing keys on. Rename serializes
+                # DynInstRename via to_dict(), which drops any real
+                # object reference, so the only way to recover the
+                # decoded fields downstream is to re-decode from the
+                # carried machInst word. (NO-HANDLE, 2026-12-06:
+                # downstream never receives the object itself —
+                # executability is the static backend's coverage,
+                # asserted at FUPool, not a property of this
+                # re-decode.)
                 #
                 # Plan-set Problem 3 (mi-illegal, 2026-08-13 revision): the
                 # `mach_inst != 0` conjunct is DROPPED. There is no bubble
@@ -467,19 +471,26 @@ class DispatchCL(Component):
                 # a valid instruction. A genuine all-zeros fetch (bad2's first
                 # 16-bit half of `.word 0`, machInst==0) is a REAL reserved
                 # encoding, not a benign mock: re-decoding it to C_addi4spn
-                # (reserved) lets compute() raise IllegalInstFault at the
-                # correct mepc (0x800001a4), which FUPool's try/except
-                # converts to a fault-flags result.
+                # (reserved) lets compute() fault at the
+                # correct mepc (0x800001a4), which the bridge's
+                # compute_or_fault entry returns to FUPool as a
+                # fault-flags result (S-D: fault as result).
                 #
                 # D3: no try/except — if the decoder raises, it indicates
                 # a real bug (corrupted machInst or decoder gap) and must
                 # propagate rather than be silently swallowed.
                 # F2 seam: population from the static
                 # backend, for classes it also computes
-                # statically (the snapshot then carries
-                # no pyisa back-reference).  Anything else
-                # re-decodes through pyisa as before.
-                inst = _static_isa.static_snapshot(mach_inst)
+                # statically.  Anything else re-decodes
+                # through pyisa for its flat fields.
+                # S-C: population goes through the dialect
+                # wrapper (interfaces/static_isa_dialect),
+                # the compiled engine's form of this seam.
+                # NO-HANDLE (2026-12-06): no snapshot carries
+                # a pyisa back-reference; a pyisa-populated
+                # snapshot of an uncovered class raises
+                # AssertionError when FUPool executes it.
+                inst = sb_snapshot(mach_inst)
                 if inst is None:
                     real_inst = _decoder_singleton.decode_inst(mach_inst)
 

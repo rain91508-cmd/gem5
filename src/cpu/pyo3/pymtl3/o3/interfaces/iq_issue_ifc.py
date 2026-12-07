@@ -7,7 +7,9 @@ FUPool (non-mem ops) or LSQ (mem ops) per op_class.
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
+
+from .inst_snapshot_ifc import InstSnapshot
 
 
 class MemUopType(Enum):
@@ -25,7 +27,7 @@ class IQIssueReq:
     """IQ → ReadOperand issue request (one issued instruction).
 
     Fields:
-        inst:      Instruction object (has all decode/rename metadata per D1).
+        inst:      InstSnapshot (has all decode/rename metadata per D1).
                    ReadOperand reads inst.phys_src_reg[s] for operand read,
                    inst.phys_dest_reg[d] for WBInfo population.
         fu_idx:    Allocated FU index within the target cluster.
@@ -34,7 +36,7 @@ class IQIssueReq:
                    (ADR 0010 `alloc_no > sre.boundary_pos`; the pre-P7
                    spelling was `seqnum > squash_boundary[tid]`).
     """
-    inst: Any = None
+    inst: Optional[InstSnapshot] = None
     fu_idx: int = 0
     squashed: bool = False
     uop_type: Optional[MemUopType] = None  # MemIQ STA/STD/LDA (ADR 0027)

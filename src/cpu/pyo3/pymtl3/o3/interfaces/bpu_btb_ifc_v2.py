@@ -20,6 +20,7 @@ from typing import (
     List,
 )
 
+from ..params import O3Params as P
 from .types import (
     _u1,
     _u8,
@@ -99,7 +100,11 @@ class BTBWindowResp:
     """Spec §1.2: `{window_base, records[16], count}` — raw, unfiltered."""
 
     window_base: int = 0
-    records: List[BTBWindowRecord] = field(default_factory=list)
+    records: List[BTBWindowRecord] = field(
+        default_factory=lambda: [
+            BTBWindowRecord() for _ in range(P.FtSizeSlots)
+        ]
+    )
     count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:

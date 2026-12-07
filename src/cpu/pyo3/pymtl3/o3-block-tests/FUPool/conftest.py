@@ -125,15 +125,14 @@ def _snap(inst, encoding):
     return snapshot_from_pyisa(inst, encoding)
 
 
-def make_add_instruction(rs1_val=100, rs2_val=200):
-    """Create a real pyisa ADD instruction via Decoder.
+def make_add_pyisa_instruction():
+    """Decode a real pyisa ADD instruction via Decoder.
 
     Constructs ADD x10, x10, x11 (opcode=0x33, funct3=0, funct7=0,
-    rd=10, rs1=10, rs2=11). Returns the Instruction object with
-    compute() method ready to call.
-
-    Returns:
-        Instruction object (Add class instance)
+    rd=10, rs1=10, rs2=11). Returns (Instruction, encoding) — the
+    live pyisa object itself, for tests whose subject is the
+    pyisa compute (the snapshot no longer carries the object:
+    no-handle contract, 2026-12-06).
     """
     from riscv.decoder import Decoder
 
@@ -144,6 +143,16 @@ def make_add_instruction(rs1_val=100, rs2_val=200):
     )
     decoder = Decoder()
     inst = decoder.decode_inst(encoding, 1)  # rv_type=1 for RV64
+    return inst, encoding
+
+
+def make_add_instruction(rs1_val=100, rs2_val=200):
+    """Create the ADD instruction's InstSnapshot via Decoder.
+
+    Returns:
+        InstSnapshot of ADD x10, x10, x11.
+    """
+    inst, encoding = make_add_pyisa_instruction()
     return _snap(inst, encoding)
 
 
