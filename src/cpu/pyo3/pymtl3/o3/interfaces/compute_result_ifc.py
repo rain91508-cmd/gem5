@@ -18,13 +18,30 @@ pyisa's phase_executor extractors (the 36 per-category functions,
 dispatched by category if/elif chain). pyisa keeps its own copy
 for execute_phased (pyisa-internal); this port is the one the CL
 model consumes, so FUPool reads declared fields instead of
-probing an untyped namespace with getattr/hasattr.
+probing an untyped namespace with getattr/hasattr. One
+deliberate divergence from pyisa's shape (V-1 link 8, R2):
+ExtractedResult carries an eleventh field, vec_dest_val -
+pyisa's vec extractors place the vector result in
+dest_vals[0], but dest_vals is the i64 scalar channel in
+compiled land and cannot hold a VecValue there, so the five
+vec extractors place the value in vec_dest_val instead and
+dest_vals keeps only its scalar placeholder (see the field
+note below).
 
 Field notes:
   - dest_vals on ExtractedResult keeps pyisa's lengths: the
     extractors construct 1- or 2-element lists per category; the
     dataclass default is the fixed-2 [0, 0] (the WBInfo
-    precedent in fu_complete_ifc.py).
+    precedent in fu_complete_ifc.py). For the five vector
+    categories the 1 element is a scalar placeholder (0): the
+    vector value itself rides vec_dest_val, and FUPool's
+    vec-dest copy arm consumes it from there.
+  - vec_dest_val is the vector destination value (a VecValue,
+    Int[VLEN] in compiled land), populated by the five vec
+    extractors (VEC_ALU_VV / VEC_ALU_VX / VEC_MASK /
+    VEC_WHOLE_REG_MOVE / VEC_SCALAR_MOVE) - the S-B split
+    applied to the extraction, exactly as ComputeResult split
+    vec_result out of the scalar result slots.
   - vec_result carries VecBits.value as a plain int (the
     extractors only ever read .value).
   - store_data is the scalar store datum; a vector store's
@@ -35,6 +52,14 @@ Field notes:
 
 from dataclasses import dataclass, field
 from typing import List
+
+# The flat contract's name for a full vector value (V-0):
+# a plain int in Python land (VecBits.value - see the
+# module docstring's field notes); the translator widens
+# fields annotated with this alias to Int[VLEN] in
+# compiled land, so a vector result wider than 64 bits
+# is never truncated into an i64 field.
+VecValue = int
 
 
 @dataclass
@@ -65,10 +90,17 @@ class ComputeResult:
     mem_base: int = 0
     reg_list: List[int] = field(default_factory=list)
     reg_values: List[int] = field(default_factory=list)
-    # Vector categories (pyisa-only today; no abi category).
-    vec_result: int = 0
+    # Vector categories (VEC_ALU_VV served since V-0;
+    # the remaining categories land with the (V) stages).
+    vec_result: VecValue = 0
     eff_addrs: List[int] = field(default_factory=list)
     vec_store_data: List[int] = field(default_factory=list)
+    # Per-element sizes for the vec-LSU categories (V-3a):
+    # pyisa's Result carries elem_sizes beside eff_addrs;
+    # declared here so the generated arms' assignment is a
+    # field write, and FUPool's vec fire can read the
+    # (uniform) element size from the ComputeResult.
+    elem_sizes: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -77,10 +109,25 @@ class ExtractedResult:
 
     Mirror of pyisa's phase_dataclasses.ExtractedResult: each
     category's extractor populates the relevant fields; unused
-    fields remain at their defaults.
+    fields remain at their defaults. The one added field is
+    vec_dest_val (V-1 link 8, R2): the vector destination
+    value, split out of dest_vals because the scalar dest
+    channel is i64 in compiled land (see the module
+    docstring's field notes).
     """
 
     dest_vals: List[int] = field(default_factory=lambda: [0, 0])
+    # The vector destination value (the five vec extractors);
+    # dest_vals[0] is only its scalar placeholder there.
+    vec_dest_val: VecValue = 0
+    # The vsetvl state update (V-2.6): the SYSTEM_VSETVL
+    # extractor copies ComputeResult.new_vl/new_vtype here;
+    # FUPool turns them into the bundle's trap_updates pair.
+    # (pyisa's own ExtractedResult does NOT carry these -- its
+    # Phase C writer reads the Result directly; same divergence
+    # pattern as vec_dest_val above.)
+    new_vl: int = 0
+    new_vtype: int = 0
     eff_addr: int = 0
     store_data: int = 0
     branch_taken: bool = False
@@ -388,56 +435,70 @@ def _extract_zcmp_mv(result):
 def _extract_system_vsetvl(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
+        new_vl=result.new_vl,
+        new_vtype=result.new_vtype,
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
 
 
 def _extract_vec_alu_vv(result):
-    """Extract VEC_ALU_VV result: vec_result → dest_vals[0]."""
+    """Extract VEC_ALU_VV result: vec_result → vec_dest_val
+    (dest_vals[0] is its scalar placeholder - V-1 link 8)."""
     return ExtractedResult(
-        dest_vals=[result.vec_result],
+        dest_vals=[0],
+        vec_dest_val=result.vec_result,
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
 
 
 def _extract_vec_alu_vx(result):
-    """Extract VEC_ALU_VX result: vec_result → dest_vals[0]."""
+    """Extract VEC_ALU_VX result: vec_result → vec_dest_val
+    (dest_vals[0] is its scalar placeholder - V-1 link 8)."""
     return ExtractedResult(
-        dest_vals=[result.vec_result],
+        dest_vals=[0],
+        vec_dest_val=result.vec_result,
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
 
 
 def _extract_vec_mask(result):
-    """Extract VEC_MASK result: vec_result → dest_vals[0].
+    """Extract VEC_MASK result: vec_result → vec_dest_val
+    (dest_vals[0] is its scalar placeholder - V-1 link 8).
 
     VecMaskResult also carries an int_result (scalar mask
     reduction result) in pyisa, but the primary dest is the
     vector mask register (vec_result).
     """
     return ExtractedResult(
-        dest_vals=[result.vec_result],
+        dest_vals=[0],
+        vec_dest_val=result.vec_result,
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
 
 
 def _extract_vec_whole_reg_move(result):
-    """Extract VEC_WHOLE_REG_MOVE result: vec_result → dest_vals[0]."""
+    """Extract VEC_WHOLE_REG_MOVE result: vec_result →
+    vec_dest_val (dest_vals[0] is its scalar placeholder -
+    V-1 link 8)."""
     return ExtractedResult(
-        dest_vals=[result.vec_result],
+        dest_vals=[0],
+        vec_dest_val=result.vec_result,
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
 
 
 def _extract_vec_scalar_move(result):
-    """Extract VEC_SCALAR_MOVE result: vec_result → dest_vals[0]."""
+    """Extract VEC_SCALAR_MOVE result: vec_result →
+    vec_dest_val (dest_vals[0] is its scalar placeholder -
+    V-1 link 8)."""
     return ExtractedResult(
-        dest_vals=[result.vec_result],
+        dest_vals=[0],
+        vec_dest_val=result.vec_result,
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )

@@ -424,7 +424,7 @@ class TestPyisaIntegration:
         assert dut.pending_compute_float[fu_idx].valid is True
         assert (
             dut.pending_compute_float[fu_idx].fault_detect is False
-        ), "FPU_RR not handled by _build_operands"
+        ), "FPU_RR compute faulted"
         assert dut.pending_compute_float[fu_idx].fault_type == 0
 
 

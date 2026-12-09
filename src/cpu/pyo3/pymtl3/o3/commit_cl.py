@@ -2982,6 +2982,19 @@ class CommitCL(Component):
                             # the batch as an FP-state write (see batch-end
                             # side-port fire below).
                             _batch_fp_dirty = False
+                            # V-2.6: the retiring vsetvl's
+                            # (vl, vtype) pair, if any entry in
+                            # this batch carries one; fired via
+                            # trap_write at batch end (below).
+                            # Carried as a flag + two plain-int
+                            # locals: an Optional-element tuple
+                            # makes the compiled engine's
+                            # trap_write dict infer Optional
+                            # values, which the callee's
+                            # Dict[int, int] rejects.
+                            _batch_vl_update = False
+                            _batch_vl_val = 0
+                            _batch_vtype_val = 0
                             # Last RETIRED entry (the loop reassigns `head`
                             # per candidate; on a stop-condition break `head`
                             # names the UNRETired entry — the aggregate must
@@ -3047,6 +3060,26 @@ class CommitCL(Component):
                                     # guard, so the ROB retires exactly
                                     # _batch_count entries.
                                     break
+                                if (
+                                    head.robhi_trap_vl is not None
+                                    and s.trap_write.rdy.method is not None
+                                    and not s.trap_write.rdy()
+                                ):
+                                    # V-2.6 rdy-hold: a vsetvl whose
+                                    # trap_write slot is not rdy stops
+                                    # the batch BEFORE it (it retires
+                                    # next cycle, once the pending
+                                    # slot has drained at the edge) --
+                                    # the pair must never be dropped
+                                    # or applied late.
+                                    break
+                                if head.robhi_trap_vl is not None:
+                                    _vl_l = head.robhi_trap_vl
+                                    _vt_l = head.robhi_trap_vtype
+                                    if _vl_l is not None and _vt_l is not None:
+                                        _batch_vl_update = True
+                                        _batch_vl_val = _vl_l
+                                        _batch_vtype_val = _vt_l
                                 # HD-4: the batch NEVER spans a fetch-BB
                                 # boundary — bb_idx must be constant across
                                 # the batch (the BB's last instruction may
@@ -3319,6 +3352,32 @@ class CommitCL(Component):
                                         and s.fp_dirty.rdy()
                                     ):
                                         s.fp_dirty(selected_tid)
+
+                                # V-2.6: the vsetvl state update --
+                                # fired in the vsetvl's own retire
+                                # tick, same rdy discipline as the
+                                # trap-branch sites (the batch-walk
+                                # rdy-hold above guarantees the slot
+                                # is rdy whenever a pair is present).
+                                # CSRFile applies it at this tick's
+                                # @update_ff edge, so it is visible
+                                # to every RO stamp from the next
+                                # cycle on; program order against
+                                # younger readers is guaranteed by
+                                # vsetvl's serialize-after squash
+                                # (V-2.6c), not by this timing.
+                                if _batch_vl_update:
+                                    if (
+                                        s.trap_write.rdy.method is not None
+                                        and s.trap_write.rdy()
+                                    ):
+                                        s.trap_write(
+                                            selected_tid,
+                                            {
+                                                0xC20: _batch_vl_val,
+                                                0xC21: _batch_vtype_val,
+                                            },
+                                        )
 
                                 # ADR 0050 (D9 revision): the D9-1 architectural
                                 # copy commit write (cmt_csr_write of the retired

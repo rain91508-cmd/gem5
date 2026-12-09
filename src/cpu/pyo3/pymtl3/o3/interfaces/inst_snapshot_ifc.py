@@ -117,6 +117,26 @@ class InstSnapshot:
     phys_dest_reg: List[PhysRegId] = field(
         default_factory=lambda: [PhysRegId() for _ in range(P.MaxDestRegs)]
     )
+    # The mask register's (v0's) phys reg, for vector categories:
+    # v0 is never a declared source, so phys_src_reg has no slot
+    # for it, but the operand channel needs its value (masked
+    # carry/merge forms, slide1). Stamped by Rename in the real
+    # flow exactly like phys_src_reg (the harness stamps it in
+    # fixtures); the default PhysRegId (REG_CLASS_INT) marks it
+    # unstamped, which ReadOperandVectorCL's pack guards on.
+    phys_mask_reg: PhysRegId = field(default_factory=PhysRegId)
+    # The OLD dest phys reg (the mapping dest 0 replaced at
+    # Rename), for vector categories: the operand packs read
+    # the old vd value through it (bypass first, then rf_read,
+    # the v0 pattern) so the dialect's compute seeds its
+    # result with the undisturbed elements (V-5b, V5-R2 (a)).
+    # Stamped through the phys_dest_reg chain (Rename fills
+    # ri_inst_phys_old_dest_reg from the rename response's
+    # prev phys regs; Dispatch's funnel copies dest 0 here);
+    # the default PhysRegId marks it unstamped, which the
+    # packs guard on exactly like phys_mask_reg.
+    phys_old_dest_reg: PhysRegId = field(
+        default_factory=PhysRegId)
     num_src_regs: int = 0
     num_dest_regs: int = 0
     pc: int = 0

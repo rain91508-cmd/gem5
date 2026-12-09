@@ -2907,22 +2907,55 @@ class ROBCL(Component):
             head_inst.robhi_trap_prv = (
                 _slot.trap_updates[MISCREG_PRV_KEY]
                 if _slot.trap_updates is not None
+                and MISCREG_PRV_KEY in _slot.trap_updates
                 else None
             )
             head_inst.robhi_trap_mstatus = (
                 _slot.trap_updates[0x300]
                 if _slot.trap_updates is not None
+                and 0x300 in _slot.trap_updates
+                else None
+            )
+            # V-2.6: the vsetvl pair -- membership tests (a
+            # fault slot's exception dict never carries the
+            # keys, so both stay None there).
+            head_inst.robhi_trap_vl = (
+                _slot.trap_updates[0xC20]
+                if _slot.trap_updates is not None
+                and 0xC20 in _slot.trap_updates
+                else None
+            )
+            head_inst.robhi_trap_vtype = (
+                _slot.trap_updates[0xC21]
+                if _slot.trap_updates is not None
+                and 0xC21 in _slot.trap_updates
                 else None
             )
         else:
             head_inst.robhi_trap_prv = (
                 entry.trap_updates[MISCREG_PRV_KEY]
                 if entry.trap_updates is not None
+                and MISCREG_PRV_KEY in entry.trap_updates
                 else None
             )
             head_inst.robhi_trap_mstatus = (
                 entry.trap_updates[0x300]
                 if entry.trap_updates is not None
+                and 0x300 in entry.trap_updates
+                else None
+            )
+            # V-2.6: the vsetvl pair (own-entry branch -- the
+            # benign vsetvl's dict lands here).
+            head_inst.robhi_trap_vl = (
+                entry.trap_updates[0xC20]
+                if entry.trap_updates is not None
+                and 0xC20 in entry.trap_updates
+                else None
+            )
+            head_inst.robhi_trap_vtype = (
+                entry.trap_updates[0xC21]
+                if entry.trap_updates is not None
+                and 0xC21 in entry.trap_updates
                 else None
             )
         head_inst.robhi_is_store = entry.is_store

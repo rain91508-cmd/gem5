@@ -164,7 +164,7 @@ def bitfield WIDTH      <14:12>;
 def bitfield BIT31      <31>;
 def bitfield BIT30      <30>;
 def bitfield SIMM5      <19:15>;
-def bitfield SIMM3      <12:10>;
+def bitfield SIMM3      <17:15>;
 
 // Vector config bitfields
 def bitfield ZIMM_VSETVLI  <30:20>;

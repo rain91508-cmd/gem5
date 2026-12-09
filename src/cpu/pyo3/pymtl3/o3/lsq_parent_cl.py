@@ -45,14 +45,18 @@ from pymtl3 import (
     update_once,
 )
 
-from typing import Dict
+from typing import Dict, List
 
 from .dtlb_probe_cl import DTLBProbeCL
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
-from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
+from .interfaces.fu_complete_ifc import (
+    LSQExecuteRespBundle,
+    VecLsuPayload,
+)
 from .interfaces.lsq_dcache_ifc import (
     CboType,
     LoadDCacheResp,
+    LoadToDCacheReq,
     StoreDCacheResp,
     VAProbeResp,
 )
@@ -65,6 +69,12 @@ from .params import O3Params as P
 from .sq_store_cl import SQStoreCL
 from .store_set_cl import StoreSetCL
 
+
+
+# V-3b: cflow_hint marker for walker-issued load requests
+# (LoadDCacheResp echoes it; scalar hints are entry indices,
+# far below this base).  hint = base + walker slot.
+_VEC_WALKER_HINT_BASE = 1 << 30
 
 class LSQParentCL(Component):
     """LSQ Parent: wires DTLBProbeCL + SQStoreCL + LQCoreCL."""
@@ -578,6 +588,10 @@ class LSQParentCL(Component):
         s.parent_sq_set_execute_fields = CallerIfcCL()
         s.parent_sq_set_execute_fields //= s.sq_store.set_execute_fields
         s.parent_sq_set_store_data = CallerIfcCL()
+        # V-3b: the vec payload channel into SQStore (the
+        # SQ entry gains the list payload - pricing SS3.4).
+        s.parent_sq_set_vec_payload = CallerIfcCL()
+        s.parent_sq_set_vec_payload //= s.sq_store.set_vec_payload
         s.parent_sq_set_store_data //= s.sq_store.set_store_data
         # P1 class H: squashed-store bypass completion routed through the
         # child's force_complete CalleeIfcCL (mirrors parent_lq_force_complete).
@@ -677,6 +691,34 @@ class LSQParentCL(Component):
 
         def _sq_store_sb_fwd(dest_phys_reg):
             s.sb_setReg(dest_phys_reg)
+
+        # V-3b: SQStore's vec walk fires its per-element
+        # translation requests through this bridge (the
+        # resp-bridge pattern): the parent composes the SQ
+        # tag + era record and fires parent_translate_req,
+        # exactly as its own STA path does.
+        def _sq_vec_translate_bridge_method():
+            def method(sq_idx, vaddr, tid, rob_idx):
+                tag = (1 << (s.cfg_tag_n + 1)) | sq_idx
+                s.trans_req_era[tag] = s.state_trans_epoch[tid]
+                s.parent_translate_req(
+                    tag,
+                    vaddr,
+                    tid,
+                    False,
+                    ident=rob_idx,
+                    era=s.trans_req_era[tag],
+                )
+
+            return method
+
+        s.sq_store_vec_translate_bridge = CalleeIfcCL(
+            method=_sq_vec_translate_bridge_method(),
+            rdy=lambda: True,
+        )
+        s.sq_store.vec_translate_req //= (
+            s.sq_store_vec_translate_bridge
+        )
 
         s.sq_store_lsq_execute_resp_bridge = CalleeIfcCL(
             method=_sq_store_resp_fwd, rdy=lambda: True
@@ -780,6 +822,18 @@ class LSQParentCL(Component):
         # arrival order is irrelevant.
         s.pending_exec_store_addr = [None] * s.cfg_store_addr_ports
         s.pending_exec_store_data = [None] * s.cfg_store_data_ports
+        # V-3b: vec-LSU pending slots + load-walker state.
+        # The walker owns a vec load's LQ entry from the
+        # execute_vec_load claim until it completes the
+        # instruction through the resp currency; vec_lq_owner
+        # maps lq_idx -> walker slot for the translate
+        # dispatch's vec branch and the DCache resp bridge.
+        s.pending_exec_vec_load_slots = [None] * s.cfg_load_ports
+        s.pending_exec_vec_store_slots = [
+            None
+        ] * s.cfg_store_addr_ports
+        s.vec_walkers = [None] * s.cfg_load_ports
+        s.vec_lq_owner = [-1] * s.cfg_lq_size
 
         # C3: pending TLBI invalidation (Spec §1.9, ADR 0013/0021).  Buffered
         # by tlbi_inv CalleeIfcCL; up_process forwards to both sub-blocks.
@@ -969,6 +1023,81 @@ class LSQParentCL(Component):
             method=_exec_store_data_method(),
             rdy=lambda: any(
                 slot is None for slot in s.pending_exec_store_data
+            ),
+        )
+
+        # --- Layer 1: execute_vec_load / execute_vec_store
+        # (V-3b) ---
+        # The vec siblings of execute_load / execute_store_addr
+        # (ADR 0030's fire, list payload form): buffer into
+        # pending slots in the same idiom; up_process claims a
+        # walker (loads) or routes the payload onto the SQ
+        # entry (stores - SQStore's own walk consumes it at
+        # the commit-ready drain point).
+        def _exec_vec_load_method():
+            def method(
+                lq_idx: int,
+                payload: VecLsuPayload,
+                tid: int,
+                squashed: bool = False,
+                cluster_id: int = 0,
+                iq_local_id: int = 0,
+            ):
+                for p in range(s.cfg_load_ports):
+                    if s.pending_exec_vec_load_slots[p] is None:
+                        s.pending_exec_vec_load_slots[p] = {
+                            "lq_idx": lq_idx,
+                            "eff_addrs": list(payload.eff_addrs),
+                            "elem_size": payload.elem_size,
+                            "old_vd": payload.old_vd,
+                            "tid": tid,
+                            "squashed": squashed,
+                            "cluster_id": cluster_id,
+                            "iq_local_id": iq_local_id,
+                            "seqnum": s.lq_core.state_lq[lq_idx][
+                                "seqnum"
+                            ],
+                            "processed": False,
+                        }
+                        return
+
+            return method
+
+        s.execute_vec_load = CalleeIfcCL(
+            method=_exec_vec_load_method(),
+            rdy=lambda: any(
+                slot is None for slot in s.pending_exec_vec_load_slots
+            ),
+        )
+
+        def _exec_vec_store_method():
+            def method(
+                sq_idx: int,
+                payload: VecLsuPayload,
+                tid: int,
+                squashed: bool = False,
+            ):
+                for p in range(s.cfg_store_addr_ports):
+                    if s.pending_exec_vec_store_slots[p] is None:
+                        s.pending_exec_vec_store_slots[p] = {
+                            "sq_idx": sq_idx,
+                            "eff_addrs": list(payload.eff_addrs),
+                            "elem_size": payload.elem_size,
+                            "vec_store_data": list(
+                                payload.store_data),
+                            "tid": tid,
+                            "squashed": squashed,
+                            "processed": False,
+                        }
+                        return
+
+            return method
+
+        s.execute_vec_store = CalleeIfcCL(
+            method=_exec_vec_store_method(),
+            rdy=lambda: any(
+                slot is None
+                for slot in s.pending_exec_vec_store_slots
             ),
         )
 
@@ -1255,10 +1384,40 @@ class LSQParentCL(Component):
         s.dcache_va_probe_resp //= s.dtlb_probe.dcache_va_probe_resp
 
         # --- Layer 1: dcache_load_resp CalleeIfcCL (ADR 0022, ADR 0023 G6) ---
-        # D-Cache → LQ load-data response.  P1 R30: CallerIfcCL pass-through
-        # to lq_core.dcache_resp.
-        s.dcache_load_resp = CallerIfcCL()
-        s.dcache_load_resp //= s.lq_core.dcache_resp
+        # D-Cache → LQ load-data response.  P1 R30: was a
+        # CallerIfcCL pass-through to lq_core.dcache_resp.
+        # V-3b: it is now a bridge callee (the
+        # sq_store_lsq_execute_resp_bridge pattern) - walker
+        # responses (cflow_hint carries the walker marker)
+        # divert into the walker slot; every other response
+        # forwards unchanged to LQCore's dcache_resp through
+        # the parent_lq_dcache_resp caller alias.
+        s.parent_lq_dcache_resp = CallerIfcCL()
+        s.parent_lq_dcache_resp //= s.lq_core.dcache_resp
+
+        def _dcache_load_resp_bridge_method():
+            def method(resp):
+                hint = resp.cflow_hint
+                if hint >= _VEC_WALKER_HINT_BASE:
+                    wi = hint - _VEC_WALKER_HINT_BASE
+                    if wi < len(s.vec_walkers):
+                        walker = s.vec_walkers[wi]
+                        if (
+                            walker is not None
+                            and walker["phase"] == "dcache_wait"
+                        ):
+                            walker["dc_data"] = resp.data
+                            walker["dc_fault"] = resp.fault
+                            walker["phase"] = "dcache_done"
+                            return
+                s.parent_lq_dcache_resp(resp)
+
+            return method
+
+        s.dcache_load_resp = CalleeIfcCL(
+            method=_dcache_load_resp_bridge_method(),
+            rdy=lambda: True,
+        )
 
         # --- Layer 1: dcache_store_resp CalleeIfcCL (ADR 0022, ADR 0023 G6) ---
         # D-Cache → SQ store-completion response.  Routes to sq_store.store_complete.
@@ -1353,6 +1512,58 @@ class LSQParentCL(Component):
                     ident=ident,
                     era=s.trans_req_era[tag],
                 )
+
+        # V-3b: vec load completion - the walker completes
+        # the instruction through the EXISTING resp currency
+        # (LSQExecuteRespBundle.create_load; the assembled
+        # VecValue rides result -> WriteBack -> PRF), with
+        # the LDA completion side effects the parent's own
+        # fault_complete arm fires (fu_real_complete +
+        # sb_setReg + force_complete marking the entry).
+        # A fault completes with NO partial register
+        # writeback beyond the fault resp itself.
+        def _vec_load_complete(walker, fault_info):
+            lq_idx = walker["lq_idx"]
+            entry = s.lq_core.state_lq[lq_idx]
+            if fault_info is not None:
+                resp = LSQExecuteRespBundle.create_load(
+                    entry["seqnum"],
+                    walker["tid"],
+                    0,
+                    entry["dest_phys_reg"],
+                    is_async=False,
+                    fault_info=fault_info,
+                    rob_idx=entry["rob_idx"],
+                    alloc_no=entry.get("alloc_no", 0),
+                    dest_valid=entry["dest_valid"],
+                    cluster_id=walker["cluster_id"],
+                    iq_local_id=walker["iq_local_id"],
+                )
+            else:
+                resp = LSQExecuteRespBundle.create_load(
+                    entry["seqnum"],
+                    walker["tid"],
+                    walker["assembled"],
+                    entry["dest_phys_reg"],
+                    is_async=True,
+                    rob_idx=entry["rob_idx"],
+                    alloc_no=entry.get("alloc_no", 0),
+                    dest_valid=entry["dest_valid"],
+                    cluster_id=walker["cluster_id"],
+                    iq_local_id=walker["iq_local_id"],
+                )
+            s.lsq_execute_resp(resp)
+            # ADR 0033 SS9: LSQ owns fu_real_complete for LDA.
+            s.fu_real_complete(
+                walker["cluster_id"], walker["iq_local_id"]
+            )
+            if entry["dest_valid"]:
+                s.sb_setReg(entry["dest_phys_reg"])
+            s.parent_lq_force_complete(lq_idx)
+            wi = s.vec_lq_owner[lq_idx]
+            s.vec_lq_owner[lq_idx] = -1
+            if wi >= 0:
+                s.vec_walkers[wi] = None
 
         # --- Layer 2-4: @update_once — forward to sub-blocks ---
         @update_once
@@ -2251,6 +2462,32 @@ class LSQParentCL(Component):
                     continue
                 # ---- end Gap 1/Gap 2 consumer gates -------------------
 
+                # V-3b: a vec-owned LQ entry's element
+                # translation - record it on the walker and
+                # skip every scalar side effect (no
+                # set_phys_addr, so the entry never becomes
+                # eff_addr_valid and LQCore never auto-issues
+                # it; no L2 speculation push; no R2 recheck -
+                # the walker owns the entry until it
+                # completes the instruction through the resp
+                # currency).
+                if (
+                    not is_sq
+                    and not is_frag1
+                    and s.vec_lq_owner[actual_idx] >= 0
+                ):
+                    _walker = s.vec_walkers[
+                        s.vec_lq_owner[actual_idx]
+                    ]
+                    if _walker is not None:
+                        if fault.fault_code != 0:
+                            _vec_load_complete(_walker, fault)
+                        else:
+                            _walker["paddr"] = paddr
+                            _walker["phase"] = "dcache"
+                            _walker["xlate_inflight"] = False
+                    continue
+
                 if is_sq:
                     # SQ entry (is_sq=1).  P1 class J: the split-frag / fault /
                     # fsm / eff_addr_valid state writes moved into
@@ -2460,6 +2697,211 @@ class LSQParentCL(Component):
             # so an up_clear-side clear would drop results appended
             # since the previous tick.
             s.pending_translate_results = []
+
+            # V-3b: vec channel - claim walkers for pending
+            # execute_vec_load slots, route execute_vec_store
+            # payloads onto SQ entries, and step the walkers.
+            # Deliberately a sequential walker (pricing SS3.3):
+            # one element at a time per walker - DTLB translate,
+            # then a DCache access on the existing ports -
+            # in element order.
+            for p in range(s.cfg_load_ports):
+                slot = s.pending_exec_vec_load_slots[p]
+                if slot is None or slot["processed"]:
+                    continue
+                lq_idx = slot["lq_idx"]
+                entry = s.lq_core.state_lq[lq_idx]
+                if slot["squashed"]:
+                    # Mirror the scalar squashed LDA bypass
+                    # (Spec SS3.11): resp + fu_real_complete +
+                    # force_complete, no memory access.
+                    s.lsq_execute_resp(
+                        LSQExecuteRespBundle.create_load(
+                            entry["seqnum"],
+                            slot["tid"],
+                            0,
+                            entry["dest_phys_reg"],
+                            squashed=True,
+                            is_async=False,
+                            rob_idx=entry["rob_idx"],
+                            dest_valid=entry["dest_valid"],
+                        )
+                    )
+                    s.fu_real_complete(
+                        slot["cluster_id"], slot["iq_local_id"]
+                    )
+                    s.parent_lq_force_complete(lq_idx)
+                    slot["processed"] = True
+                    continue
+                if not entry["valid"]:
+                    # Squashed between insert and execute
+                    # (the scalar path's H3 complement): fire
+                    # from the slot identity only on a seqnum
+                    # match; a recycled entry is not ours.
+                    if entry["seqnum"] == slot["seqnum"]:
+                        s.fu_real_complete(
+                            slot["cluster_id"], slot["iq_local_id"]
+                        )
+                    slot["processed"] = True
+                    continue
+                _wi = None
+                for _cand in range(len(s.vec_walkers)):
+                    if s.vec_walkers[_cand] is None:
+                        _wi = _cand
+                        break
+                if _wi is None:
+                    continue  # no free walker: retry next cycle
+                _walker = {
+                    "lq_idx": lq_idx,
+                    "tid": slot["tid"],
+                    "eff_addrs": slot["eff_addrs"],
+                    "elem_size": slot["elem_size"],
+                    "cursor": 0,
+                    "assembled": slot["old_vd"],
+                    "cluster_id": slot["cluster_id"],
+                    "iq_local_id": slot["iq_local_id"],
+                    "seqnum": slot["seqnum"],
+                    "phase": "xlate",
+                    "xlate_inflight": False,
+                    "paddr": 0,
+                    "dc_data": 0,
+                    "dc_fault": 0,
+                }
+                s.vec_walkers[_wi] = _walker
+                s.vec_lq_owner[lq_idx] = _wi
+                slot["processed"] = True
+                if not slot["eff_addrs"]:
+                    # vl=0 (or a vl-independent empty list):
+                    # no elements to walk - complete now with
+                    # the assembled value still at its seed
+                    # (the old vd, V-5b: a vl=0 load leaves
+                    # vd undisturbed).
+                    _vec_load_complete(_walker, None)
+            for p in range(s.cfg_store_addr_ports):
+                slot = s.pending_exec_vec_store_slots[p]
+                if slot is None or slot["processed"]:
+                    continue
+                sq_idx = slot["sq_idx"]
+                if slot["squashed"]:
+                    # Mirror the scalar squashed STA bypass.
+                    s.lsq_execute_resp(
+                        LSQExecuteRespBundle.create_store_bypass(
+                            s.sq_store.state_sq[sq_idx]["seqnum"],
+                            slot["tid"],
+                            squashed=True,
+                            rob_idx=s.sq_store.state_sq[sq_idx][
+                                "rob_idx"
+                            ],
+                        )
+                    )
+                    s.parent_sq_force_complete(sq_idx)
+                    slot["processed"] = True
+                    continue
+                s.parent_sq_set_execute_fields(
+                    sq_idx,
+                    slot["eff_addrs"][0] if slot["eff_addrs"] else 0,
+                    0,
+                    0,
+                    None,
+                )
+                s.parent_sq_set_vec_payload(
+                    sq_idx,
+                    VecLsuPayload(
+                        eff_addrs=slot["eff_addrs"],
+                        elem_size=slot["elem_size"],
+                        store_data=slot["vec_store_data"],
+                    ),
+                )
+                slot["processed"] = True
+            for wi in range(len(s.vec_walkers)):
+                walker = s.vec_walkers[wi]
+                if walker is None:
+                    continue
+                entry = s.lq_core.state_lq[walker["lq_idx"]]
+                if (
+                    not entry["valid"]
+                    or entry["seqnum"] != walker["seqnum"]
+                ):
+                    # Squashed (or recycled) mid-walk: abandon
+                    # silently - the squash machinery owns the
+                    # entry's completion accounting, as for an
+                    # in-flight scalar load.
+                    s.vec_walkers[wi] = None
+                    s.vec_lq_owner[walker["lq_idx"]] = -1
+                    continue
+                if walker["phase"] == "xlate":
+                    if walker["xlate_inflight"]:
+                        continue
+                    _va = walker["eff_addrs"][walker["cursor"]]
+                    # The entry's vaddr tracks the element
+                    # (the DTLB identity tie's page fold keys
+                    # on it), exactly as the scalar path sets
+                    # it before its translate_req.
+                    s.parent_lq_set_execute_fields(
+                        walker["lq_idx"],
+                        _va,
+                        walker["cluster_id"],
+                        walker["iq_local_id"],
+                        None,
+                    )
+                    _tag = walker["lq_idx"]
+                    s.trans_req_era[_tag] = s.state_trans_epoch[
+                        walker["tid"]
+                    ]
+                    s.parent_translate_req(
+                        _tag,
+                        _va,
+                        walker["tid"],
+                        True,
+                        ident=entry.get("rob_idx", 0),
+                        era=s.trans_req_era[_tag],
+                    )
+                    walker["xlate_inflight"] = True
+                elif walker["phase"] == "dcache":
+                    s.dcache_load_pa_req(
+                        LoadToDCacheReq(
+                            paddr=walker["paddr"],
+                            size=walker["elem_size"],
+                            idx=walker["lq_idx"],
+                            is_frag1=False,
+                            cflow_hint=_VEC_WALKER_HINT_BASE + wi,
+                        )
+                    )
+                    walker["phase"] = "dcache_wait"
+                elif walker["phase"] == "dcache_done":
+                    if walker["dc_fault"] != 0:
+                        _vec_load_complete(
+                            walker,
+                            FaultInfo(
+                                fault_valid=True,
+                                fault_code=walker["dc_fault"],
+                                fault_addr=walker["eff_addrs"][
+                                    walker["cursor"]
+                                ],
+                            ),
+                        )
+                    else:
+                        _sz = walker["elem_size"]
+                        _val = walker["dc_data"] & (
+                            (1 << (_sz * 8)) - 1
+                        )
+                        # Masked placement, not an OR: the
+                        # assembly is seeded with the old vd
+                        # (V-5b), so the element's field is
+                        # cleared before the loaded value lands.
+                        _shift = walker["cursor"] * _sz * 8
+                        _emask = ((1 << (_sz * 8)) - 1) << _shift
+                        walker["assembled"] = (
+                            walker["assembled"] & ~_emask
+                        ) | (_val << _shift)
+                        walker["cursor"] += 1
+                        if walker["cursor"] >= len(
+                            walker["eff_addrs"]
+                        ):
+                            _vec_load_complete(walker, None)
+                        else:
+                            walker["phase"] = "xlate"
+                            walker["xlate_inflight"] = False
 
 
             # ADR 0017 + ADR 0024 D2: Direct LSQ→StoreSet training path.
@@ -2866,6 +3308,15 @@ class LSQParentCL(Component):
                 s.pending_exec_load_slots = [None] * s.cfg_load_ports
                 s.pending_exec_store_addr = [None] * s.cfg_store_addr_ports
                 s.pending_exec_store_data = [None] * s.cfg_store_data_ports
+                # V-3b: reset the vec channel state.
+                s.pending_exec_vec_load_slots = [
+                    None
+                ] * s.cfg_load_ports
+                s.pending_exec_vec_store_slots = [
+                    None
+                ] * s.cfg_store_addr_ports
+                s.vec_walkers = [None] * s.cfg_load_ports
+                s.vec_lq_owner = [-1] * s.cfg_lq_size
                 # C3: reset TLBI pending state
                 s.pending_tlbi_inv = False
                 s.pending_tlbi_inv_tid = 0
@@ -2926,6 +3377,14 @@ class LSQParentCL(Component):
                 for _arr in (
                     s.pending_exec_store_addr,
                     s.pending_exec_store_data,
+                ):
+                    for p in range(len(_arr)):
+                        if _arr[p] is not None and _arr[p]["processed"]:
+                            _arr[p] = None
+                # V-3b: free processed vec pending slots.
+                for _arr in (
+                    s.pending_exec_vec_load_slots,
+                    s.pending_exec_vec_store_slots,
                 ):
                     for p in range(len(_arr)):
                         if _arr[p] is not None and _arr[p]["processed"]:

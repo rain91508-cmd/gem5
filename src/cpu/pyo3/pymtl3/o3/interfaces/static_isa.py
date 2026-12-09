@@ -55,8 +55,28 @@ sb_compute_<CAT>_<j>_len for the length, _at(k) per
 element, each call fault-checked like a scalar slot.
 Cm_jt / Cm_jalt are covered (categories JUMP_CJ /
 JUMP_JALR; jvt is forwarded from the operands dataclass
-like every other field), so the coverage boundary is
-exactly the 526 vector classes.
+like every other field), and Vmv1r_v is covered since
+V-0 (category VEC_ALU_VV, admitted one class at a time
+by the backend's allowlist) and the 219 integer
+classes since V-2, the vec-LSU classes since V-3
+(32 at V-3a, the 32 strided classes re-admitted at
+V-5a, the 15 authored single-dest classes at V-5e),
+the 100 vector FP classes since V-4 (49 at V-4a, 51
+at V-4b, all in VEC_ALU_VV; V-4c carries them
+end-to-end through the model's operand channel),
+the four extract classes and Vcompress_vm since
+V-5c - 797 of the 919 classes in all, 404 of the
+526 vector classes. The coverage boundary is
+exactly the 122 named exceptions of the (V)
+close-out, every one owned by the register-group /
+LMUL program; the registry lives in
+static_isa_dialect's boundary note and is enforced
+against the abi by the close-out audit.  A VecBits operand
+or result crosses the seam as VLEN // 64 consecutive
+i64 lanes (the abi's "vlen" stamp - pyisa's isa_config
+value, via the static backend); a vec-carrying abi
+without a usable stamp leaves those categories
+uncovered here.
 """
 
 import ctypes
@@ -77,10 +97,12 @@ _tried = False
 _tag_to_cat = {}
 _tag_to_name = {}
 _covered = set()
+_vec_lanes = 0
+_vec_ok = True
 
 
 def _load():
-    global _lib, _abi, _tried
+    global _lib, _abi, _tried, _vec_lanes, _vec_ok
     if _tried:
         return _lib is not None
     _tried = True
@@ -112,10 +134,28 @@ def _load():
     _lib.sb_tag_imm.restype = ctypes.c_int64
     _lib.sb_tag_consts.argtypes = [ctypes.c_int64]
     _lib.sb_tag_consts.restype = ctypes.c_int64
+    vlen = _abi.get("vlen")
+    if any(
+        info.get("vec_operands") or info.get("vec_results")
+        for info in _abi["categories"].values()
+    ):
+        if (
+            isinstance(vlen, int)
+            and not isinstance(vlen, bool)
+            and vlen >= 64
+            and vlen % 64 == 0
+        ):
+            _vec_lanes = vlen // 64
+        else:
+            _vec_ok = False
     for cat, info in _abi["categories"].items():
+        vec_cat = bool(
+            info.get("vec_operands") or info.get("vec_results"))
         for name, tag in info["tags"].items():
             _tag_to_cat[tag] = cat
             _tag_to_name[tag] = name
+            if vec_cat and not _vec_ok:
+                continue
             _covered.add(name)
     return True
 
@@ -131,10 +171,12 @@ def covers(snap):
     if not _load():
         return False
     info = _abi["categories"].get(snap.category)
-    return (
-        info is not None
-        and snap.pyisa_class in info["tags"]
-    )
+    if info is None:
+        return False
+    if (info.get("vec_operands") or info.get("vec_results")) \
+            and not _vec_ok:
+        return False
+    return snap.pyisa_class in info["tags"]
 
 
 def static_snapshot(mach_inst, rv_type=1, enable_zcd=1):
@@ -282,19 +324,50 @@ def static_compute(snap, operands):
     # contract this was read off the snapshot's pyisa
     # back-reference when one was present.)
     rv_type = 1
+    vec_ops = set(info.get("vec_operands") or ())
+    vec_res = set(info.get("vec_results") or ())
+    if (vec_ops or vec_res) and not _vec_ok:
+        # A vec-carrying category without a usable vlen
+        # stamp: the lane arity is unknowable, so the class
+        # is uncovered (compute_or_fault asserts, per the
+        # no-handle contract).
+        return None
     args = [tag, snap.mach_inst & _MASK64, rv_type]
     for f in info["operands"]:
-        args.append(ctypes.c_int64(int(getattr(operands, f)) & _MASK64).value)
+        v = int(getattr(operands, f))
+        if f in vec_ops:
+            for k in range(_vec_lanes):
+                args.append(
+                    ctypes.c_int64((v >> (64 * k)) & _MASK64).value)
+        else:
+            args.append(ctypes.c_int64(v & _MASK64).value)
     listed = set(info.get("list_results") or ())
     values = {}
+    slot = 0
     for j, rf in enumerate(info["results"]):
         if rf in listed:
             val = _list_compute(snap.category, j, args)
             if isinstance(val, ComputeResult):
                 return val
             values[rf] = val
+            slot += 1
             continue
-        fn = getattr(_lib, f"sb_compute_{snap.category}_{j}")
+        if rf in vec_res:
+            combined = 0
+            for k in range(_vec_lanes):
+                fn = getattr(
+                    _lib, f"sb_compute_{snap.category}_{slot + k}")
+                fn.argtypes = [ctypes.c_int64] * len(args)
+                fn.restype = ctypes.c_int64
+                lane = fn(*args)
+                fault = _pending_fault()
+                if fault is not None:
+                    return fault
+                combined |= (lane & _MASK64) << (64 * k)
+            values[rf] = combined
+            slot += _vec_lanes
+            continue
+        fn = getattr(_lib, f"sb_compute_{snap.category}_{slot}")
         fn.argtypes = [ctypes.c_int64] * len(args)
         fn.restype = ctypes.c_int64
         val = fn(*args)
@@ -312,6 +385,7 @@ def static_compute(snap, operands):
         if rf in info.get("bool_results", ()):
             val = bool(val)
         values[rf] = val
+        slot += 1
     # Seam mirrors: the values compute() would have stamped on
     # the pyisa object, applied to the snapshot here instead.
     if "self_csr_num" in values:
@@ -320,8 +394,14 @@ def static_compute(snap, operands):
         snap.csr_write_valid = bool(values.pop("self_csr_write_valid"))
     # The remaining values are abi result fields, whose names
     # are the ComputeResult contract's field names by design.
+    # One rename: a LIST-valued store_data (the vec-store
+    # categories) rides vec_store_data - store_data is the
+    # scalar store datum (gen_sb_tables applies the same
+    # rename in the generated dialect arms).
     out = ComputeResult()
     for fname, val in values.items():
+        if fname == "store_data" and isinstance(val, list):
+            fname = "vec_store_data"
         setattr(out, fname, val)
     return out
 
@@ -478,8 +558,9 @@ def compute_or_fault(snap, operands):
     when it covers it, and its sb fault codes become the
     fault ComputeResult inside static_compute — the
     2026-12-01 ruling: the fault returns as a result, not
-    raised.  A class the backend does not cover — a vector
-    class, an unservable request, or any class while the
+    raised.  A class the backend does not cover — an
+    uncovered vector class, an unservable request, or any
+    class while the
     .so is absent — raises AssertionError naming the
     instruction.  There
     is no pyisa fallback: the assertion is the discovery

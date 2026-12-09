@@ -288,6 +288,26 @@ class ReadOperandBaseCL(Component):
 
         s._route_handoff = _route_handoff
 
+        # --- Pack hook (overridden by ReadOperandVectorCL
+        # --- and ReadOperandMemCL) ---
+        def _pack_operands(inst, operands, num_src):
+            """Default: identity — the req carries the source
+            values exactly as read. ReadOperandVectorCL overrides
+            this to pack a VEC_ALU_VV instruction's sources into
+            the dialect's lane layout (see that class);
+            ReadOperandMemCL overrides it for the vec-LSU
+            categories (V-3b, see that class). Called
+            between the source-read loop and the handoff; its
+            (operands, num_src) result feeds FUOperandReq
+            construction. ReadOperandMemCL's _route_handoff
+            sees the PACKED operands for vec-LSU instructions
+            (its STD intercept keys on uop_type, not values,
+            so the order is inert there).
+            """
+            return operands, num_src
+
+        s._pack_operands = _pack_operands
+
         # R32: construct-local helper — stamp priv_mode + MCONTROL trigger
         # snapshot on a dispatched instruction (plan-set Problem 1, GRILL
         # DECISION 1). The csr_read / read_triggers ports are always
@@ -456,6 +476,32 @@ class ReadOperandBaseCL(Component):
                     _tid = inst.tid
                     inst.jvt = s.csr_read(_tid, 0x017)
 
+            # V-2.6: vl/vtype stamps -- the two categories whose
+            # dialect arms read snap.old_vl/old_vtype (the
+            # vec-LSU arms since V-3a). vsetvl
+            # routes to the Int cluster and never passes
+            # ReadOperandVectorCL, so the stamp lives here in
+            # the base: one site serving both consumers (vsetvl
+            # via Int RO, VV via Vector RO, both inherit this
+            # up_process). Committed state only -- program order
+            # against younger readers is guaranteed by vsetvl's
+            # serialize-after squash (Decode's mark), not by
+            # this timing. Extension rule: any category whose
+            # dialect arm starts reading these fields joins
+            # this gate in the same landing that admits it
+            # (the V-3/V-4 families) -- not stamped
+            # speculatively before then.
+            if inst is not None and inst.category in (
+                "VEC_ALU_VV",
+                "SYSTEM_VSETVL",
+                "VEC_LSU_UNIT_STRIDE_LOAD",
+                "VEC_LSU_UNIT_STRIDE_STORE",
+            ):
+                if s.csr_read.method is not None:
+                    _tid = inst.tid
+                    inst.old_vl = s.csr_read(_tid, 0xC20)
+                    inst.old_vtype = s.csr_read(_tid, 0xC21)
+
             # mstatus.FS for floating-point ops (plan-set 2026-08-12 FS-trap
             # gap): read mstatus.FS bits [14:13] at Execute time so FUPool's
             # up_execute can raise an illegal-instruction trap when FS=OFF
@@ -617,6 +663,12 @@ class ReadOperandBaseCL(Component):
                 # CL 5-layer: signal clear to @update_ff (preserves 1-tick latency)
                 s._pending_fromiq_clear = True
                 return
+
+            # Pack hook: the Vector cluster repacks a VV
+            # instruction's sources into the dialect's lane
+            # layout here; every other cluster's hook is the
+            # identity (see construct).
+            operands, num_src = s._pack_operands(inst, operands, num_src)
 
             # Handoff: ask routing hook whether to send to fu_operand.
             # ReadOperandMemCL overrides _route_handoff to intercept STD

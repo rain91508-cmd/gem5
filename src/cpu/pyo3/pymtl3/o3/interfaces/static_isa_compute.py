@@ -17,6 +17,13 @@ reg_list / reg_values) is built through the
 backend's list-export pair: sb_compute_<CAT>_<j>_len
 gives the length, sb_compute_<CAT>_<j>_at(k) the
 k-th element, each call fault-checked the same way.
+A vec result (the abi's vec_results -
+VEC_ALU_VV's vec_result) is assembled from its
+SB_VEC_LANES consecutive lane slots, each
+fault-checked like a scalar slot; a VecBits
+operand's lanes are sourced from od in
+dataclass field order (the k-th VecBits field
+occupies od[SB_VEC_LANES * k .. +SB_VEC_LANES)).
 Operand sourcing is the port of FUPool's
 _build_operands (see gen_sb_tables.py's SOURCING
 notes, incl. the SYSTEM_VSETVL judgment). rv_type is
@@ -26,6 +33,7 @@ produce), which is also the bridge's fallback value.
 """
 
 from .compute_result_ifc import ComputeResult
+from pyisa.riscv.phase_dataclasses import VecBits
 from .static_isa_tables import (
     sb_decode_tag,
     sb_tag_word_fields,
@@ -107,6 +115,27 @@ from .static_isa_tables import (
     sb_compute_SYSTEM_VSETVL_2,
     sb_compute_SYSTEM_VSETVL_3,
     sb_compute_SYSTEM_VSETVL_4,
+    sb_compute_VEC_ALU_VV_0,
+    sb_compute_VEC_ALU_VV_1,
+    sb_compute_VEC_ALU_VV_2,
+    sb_compute_VEC_ALU_VV_3,
+    sb_compute_VEC_EXTRACT_TO_SCALAR_0,
+    sb_compute_VEC_EXTRACT_TO_SCALAR_1,
+    sb_compute_VEC_EXTRACT_TO_SCALAR_2,
+    sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_0_len,
+    sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_0_at,
+    sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_1_len,
+    sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_1_at,
+    sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_2,
+    sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_3,
+    sb_compute_VEC_LSU_UNIT_STRIDE_STORE_0_len,
+    sb_compute_VEC_LSU_UNIT_STRIDE_STORE_0_at,
+    sb_compute_VEC_LSU_UNIT_STRIDE_STORE_1_len,
+    sb_compute_VEC_LSU_UNIT_STRIDE_STORE_1_at,
+    sb_compute_VEC_LSU_UNIT_STRIDE_STORE_2_len,
+    sb_compute_VEC_LSU_UNIT_STRIDE_STORE_2_at,
+    sb_compute_VEC_LSU_UNIT_STRIDE_STORE_3,
+    sb_compute_VEC_LSU_UNIT_STRIDE_STORE_4,
     sb_compute_ZCMP_MV_0,
     sb_compute_ZCMP_MV_1,
     sb_compute_ZCMP_MV_2,
@@ -204,6 +233,16 @@ def _sb_f2i_src(snap, od):
     if snap.fp_raw_read:
         return _od(od, 0)
     return _sb_nan_box(_od(od, 0), _sb_read_width(snap))
+
+
+def _sb_vv_scalar(tag, od):
+    # V-4c disposition (a): the .vf FMA classes'
+    # scalar rides od[8] (the RO pack's 9-lane
+    # arm); every other VV class sources it
+    # from od[0], the scalar overlay.
+    if tag == 424 or tag == 426 or tag == 433 or tag == 435 or tag == 450 or tag == 452 or tag == 454 or tag == 456:
+        return _od(od, 8)
+    return _od(od, 0)
 
 
 def _sb_fault_result(fault_type):
@@ -834,6 +873,178 @@ def _sb_cat_system_vsetvl(snap, od, tag):
     out.fault_type = v_fault_type
     return out
 
+def _sb_cat_vec_alu_vv(snap, od, tag):
+    v_vec_result_0 = sb_compute_VEC_ALU_VV_0(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 1), _od(od, 2), _od(od, 3), snap.old_vl, snap.old_vtype, (snap.mach_inst >> 25) & 1, _od(od, 4), _od(od, 5), _sb_vv_scalar(tag, od), _od(od, 0), _od(od, 6), _od(od, 7), _od(od, 9), _od(od, 10))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_vec_result_1 = sb_compute_VEC_ALU_VV_1(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 1), _od(od, 2), _od(od, 3), snap.old_vl, snap.old_vtype, (snap.mach_inst >> 25) & 1, _od(od, 4), _od(od, 5), _sb_vv_scalar(tag, od), _od(od, 0), _od(od, 6), _od(od, 7), _od(od, 9), _od(od, 10))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_vec_result_vb = VecBits()
+    for _vb_b in range(8):
+        v_vec_result_vb.set_element(_vb_b + 0, (v_vec_result_0 >> (8 * _vb_b)) & 0xFF, 8)
+        v_vec_result_vb.set_element(_vb_b + 8, (v_vec_result_1 >> (8 * _vb_b)) & 0xFF, 8)
+    v_vec_result = v_vec_result_vb.value
+    v_fault_detect = sb_compute_VEC_ALU_VV_2(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 1), _od(od, 2), _od(od, 3), snap.old_vl, snap.old_vtype, (snap.mach_inst >> 25) & 1, _od(od, 4), _od(od, 5), _sb_vv_scalar(tag, od), _od(od, 0), _od(od, 6), _od(od, 7), _od(od, 9), _od(od, 10))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_fault_type = sb_compute_VEC_ALU_VV_3(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 1), _od(od, 2), _od(od, 3), snap.old_vl, snap.old_vtype, (snap.mach_inst >> 25) & 1, _od(od, 4), _od(od, 5), _sb_vv_scalar(tag, od), _od(od, 0), _od(od, 6), _od(od, 7), _od(od, 9), _od(od, 10))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    out = ComputeResult()
+    out.vec_result = v_vec_result
+    out.fault_detect = v_fault_detect != 0
+    out.fault_type = v_fault_type
+    return out
+
+def _sb_cat_vec_extract_to_scalar(snap, od, tag):
+    v_result_0 = sb_compute_VEC_EXTRACT_TO_SCALAR_0(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 1), _od(od, 2), _od(od, 3), snap.old_vl, snap.old_vtype)
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_fault_detect = sb_compute_VEC_EXTRACT_TO_SCALAR_1(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 1), _od(od, 2), _od(od, 3), snap.old_vl, snap.old_vtype)
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_fault_type = sb_compute_VEC_EXTRACT_TO_SCALAR_2(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 1), _od(od, 2), _od(od, 3), snap.old_vl, snap.old_vtype)
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    out = ComputeResult()
+    out.result_0 = v_result_0
+    out.fault_detect = v_fault_detect != 0
+    out.fault_type = v_fault_type
+    return out
+
+def _sb_cat_vec_lsu_unit_stride_load(snap, od, tag):
+    n_eff_addrs = sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_0_len(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), snap.old_vl, _od(od, 0), _od(od, 1), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 2), _od(od, 3))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_eff_addrs = []
+    for _k in range(n_eff_addrs):
+        v_eff_addrs.append(sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_0_at(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), snap.old_vl, _od(od, 0), _od(od, 1), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 2), _od(od, 3), _k))
+        code = sb_last_fault()
+        if code == 1:
+            return _sb_fault_result(SB_FAULT_ILLEGAL)
+        if code == 2:
+            return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    n_elem_sizes = sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_1_len(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), snap.old_vl, _od(od, 0), _od(od, 1), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 2), _od(od, 3))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_elem_sizes = []
+    for _k in range(n_elem_sizes):
+        v_elem_sizes.append(sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_1_at(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), snap.old_vl, _od(od, 0), _od(od, 1), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 2), _od(od, 3), _k))
+        code = sb_last_fault()
+        if code == 1:
+            return _sb_fault_result(SB_FAULT_ILLEGAL)
+        if code == 2:
+            return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_fault_detect = sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_2(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), snap.old_vl, _od(od, 0), _od(od, 1), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 2), _od(od, 3))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_fault_type = sb_compute_VEC_LSU_UNIT_STRIDE_LOAD_3(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), snap.old_vl, _od(od, 0), _od(od, 1), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 2), _od(od, 3))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    out = ComputeResult()
+    out.eff_addrs = v_eff_addrs
+    out.elem_sizes = v_elem_sizes
+    out.fault_detect = v_fault_detect != 0
+    out.fault_type = v_fault_type
+    return out
+
+def _sb_cat_vec_lsu_unit_stride_store(snap, od, tag):
+    n_eff_addrs = sb_compute_VEC_LSU_UNIT_STRIDE_STORE_0_len(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 0), _od(od, 1), snap.old_vl, _od(od, 2), _od(od, 3), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 4), _od(od, 5), _od(od, 6), _od(od, 7))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_eff_addrs = []
+    for _k in range(n_eff_addrs):
+        v_eff_addrs.append(sb_compute_VEC_LSU_UNIT_STRIDE_STORE_0_at(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 0), _od(od, 1), snap.old_vl, _od(od, 2), _od(od, 3), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 4), _od(od, 5), _od(od, 6), _od(od, 7), _k))
+        code = sb_last_fault()
+        if code == 1:
+            return _sb_fault_result(SB_FAULT_ILLEGAL)
+        if code == 2:
+            return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    n_elem_sizes = sb_compute_VEC_LSU_UNIT_STRIDE_STORE_1_len(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 0), _od(od, 1), snap.old_vl, _od(od, 2), _od(od, 3), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 4), _od(od, 5), _od(od, 6), _od(od, 7))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_elem_sizes = []
+    for _k in range(n_elem_sizes):
+        v_elem_sizes.append(sb_compute_VEC_LSU_UNIT_STRIDE_STORE_1_at(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 0), _od(od, 1), snap.old_vl, _od(od, 2), _od(od, 3), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 4), _od(od, 5), _od(od, 6), _od(od, 7), _k))
+        code = sb_last_fault()
+        if code == 1:
+            return _sb_fault_result(SB_FAULT_ILLEGAL)
+        if code == 2:
+            return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    n_store_data = sb_compute_VEC_LSU_UNIT_STRIDE_STORE_2_len(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 0), _od(od, 1), snap.old_vl, _od(od, 2), _od(od, 3), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 4), _od(od, 5), _od(od, 6), _od(od, 7))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_store_data = []
+    for _k in range(n_store_data):
+        v_store_data.append(sb_compute_VEC_LSU_UNIT_STRIDE_STORE_2_at(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 0), _od(od, 1), snap.old_vl, _od(od, 2), _od(od, 3), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 4), _od(od, 5), _od(od, 6), _od(od, 7), _k))
+        code = sb_last_fault()
+        if code == 1:
+            return _sb_fault_result(SB_FAULT_ILLEGAL)
+        if code == 2:
+            return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_fault_detect = sb_compute_VEC_LSU_UNIT_STRIDE_STORE_3(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 0), _od(od, 1), snap.old_vl, _od(od, 2), _od(od, 3), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 4), _od(od, 5), _od(od, 6), _od(od, 7))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    v_fault_type = sb_compute_VEC_LSU_UNIT_STRIDE_STORE_4(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 0), _od(od, 1), snap.old_vl, _od(od, 2), _od(od, 3), _od(od, 0), _od(od, 1), _od(od, 0), snap.old_vtype, _od(od, 4), _od(od, 5), _od(od, 6), _od(od, 7))
+    code = sb_last_fault()
+    if code == 1:
+        return _sb_fault_result(SB_FAULT_ILLEGAL)
+    if code == 2:
+        return _sb_fault_result(SB_FAULT_BREAKPOINT)
+    out = ComputeResult()
+    out.eff_addrs = v_eff_addrs
+    out.elem_sizes = v_elem_sizes
+    out.vec_store_data = v_store_data
+    out.fault_detect = v_fault_detect != 0
+    out.fault_type = v_fault_type
+    return out
+
 def _sb_cat_zcmp_mv(snap, od, tag):
     v_result_0 = sb_compute_ZCMP_MV_0(tag, snap.mach_inst & 0xFFFFFFFFFFFFFFFF, 1, _od(od, 0), _od(od, 1))
     code = sb_last_fault()
@@ -1217,6 +1428,14 @@ def sb_compute_by_category(cat, snap, od, tag):
         return _sb_cat_system_priv(snap, od, tag)
     elif cat == "SYSTEM_VSETVL":
         return _sb_cat_system_vsetvl(snap, od, tag)
+    elif cat == "VEC_ALU_VV":
+        return _sb_cat_vec_alu_vv(snap, od, tag)
+    elif cat == "VEC_EXTRACT_TO_SCALAR":
+        return _sb_cat_vec_extract_to_scalar(snap, od, tag)
+    elif cat == "VEC_LSU_UNIT_STRIDE_LOAD":
+        return _sb_cat_vec_lsu_unit_stride_load(snap, od, tag)
+    elif cat == "VEC_LSU_UNIT_STRIDE_STORE":
+        return _sb_cat_vec_lsu_unit_stride_store(snap, od, tag)
     elif cat == "ZCMP_MV":
         return _sb_cat_zcmp_mv(snap, od, tag)
     elif cat == "ZCMP_STACK":

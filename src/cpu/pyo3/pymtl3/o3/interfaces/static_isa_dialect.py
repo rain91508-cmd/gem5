@@ -30,6 +30,13 @@ port into code the translator can generate into an engine:
   generated decode tables (static_isa_decode_tables).
   DecodeBranchFlags is the dialect form of pyisa's
   BranchFlags namedtuple.
+- sb_validate_csr_access(csr_num, is_write, current_prv,
+  rv_type) (V-1 link 7): the dialect form of pyisa's
+  RiscvISA.validate_csr_access_for_prv - its five rules
+  verbatim over the generated flat SB_CSR_INFO table,
+  returning (ok, min_priv) with min_priv -1 for an unknown
+  CSR (pyisa's None). FUPool's CSR-legality check calls
+  this entry; only ok is consumed there.
 
 Everything in this module is plain dialect and runs
 identically as Python in the testbench (the externs there
@@ -48,8 +55,64 @@ check (a covered class's word always decodes when the lib
 is present).  Compute does not degrade: the decline raises
 AssertionError in sb_compute_or_fault.
 
-Boundary note: the asserting set is exactly the 526
-vector classes (the (V) program).  Cm_jt / Cm_jalt are
+Boundary note (the (V) program, CLOSED at V-5,
+2026-12-09): the seam serves 797 of the 919 classes -
+404 of the 526 vector classes (VEC_ALU_VV 321,
+VEC_EXTRACT_TO_SCALAR 4, VEC_LSU_UNIT_STRIDE_LOAD 62,
+VEC_LSU_UNIT_STRIDE_STORE 17) plus all 393 non-vector
+classes. The asserting set is exactly the 122 named
+exceptions below, every one owned by the
+register-group / LMUL program (the close-out audit
+enforces this registry against the abi in both
+directions - an exception that starts being served
+must leave the registry):
+
+  - segment loads and stores (112): the Vlseg /
+    Vsseg / Vssseg families (56 + 28 + 28 over
+    nf in 2..8 and EEW in 8..64, including the ff
+    load forms) - multi-dest register-group shapes;
+    their .isa bodies are stubs (no oracle exists).
+  - whole-register group loads at EEW8 (3):
+    Vl2re8_v, Vl4re8_v, Vl8re8_v - group shapes (the
+    single-register Vl1re8_v is served since V-5e).
+  - whole-register group stores (4): Vs1r_v,
+    Vs2r_v, Vs4r_v, Vs8r_v - group shapes; .isa stubs.
+  - register-group moves (3): Vmv2r_v, Vmv4r_v,
+    Vmv8r_v - a group result has no representation
+    under the single-dest contract.
+
+Two oracle pins stand NAMED (the classes are served;
+the pins are pyisa-internal, carried in the audit's
+pin registry): (8a) the vlNre monolithic
+register-group defect - monolithic execute() writes
+the group elements at vd via write_vec_element,
+whose range guard drops the elements past the first
+register, so the upper registers are never written;
+the phased lists are the serving oracle (owned by
+the LMUL program). (8d) the .vf scalar provenance
+divergence - monolithic COMPARE and SLIDE .vf read
+the FP register file while monolithic ARITH .vf and
+the phased reader read the INT file; the seam
+follows the phased reader uniformly (INT) - a
+spec-divergence pin whose reopening is a semantics
+ruling. The V-5d investigation (STOP-8b) proved the
+widening .wf pair and the widening-MAC .vf family
+diverge ONLY through pin (8d): both lands' bodies
+are spec-correct (Spike's VI_VFP_WF_LOOP_WIDE reads
+vs2 at the double width for .wf; the sew read
+belongs to vfwmul's different macro).
+The FP value postures are the oracle's own
+(v4_record.md): NaN payloads are a boundary (the
+compiled domain's SBFloat carries no payload -
+payload inputs and NaN-manufacturing combos sit
+outside the served grid, pinned in the fixtures);
+the oracle's raise domains (NaN / inf converts, zero
+divisors, negative sqrt sources) are out-of-grid the
+same way; no FP body reads frm (the converts are
+RTZ by construction); no vector FP result carries
+fflags (VecAluVVResult has no flags field).
+Cm_jt /
+Cm_jalt are
 served to pyisa parity - their jvt operand rides the
 csr_val rail (ReadOperand stamps snap.jvt at Execute
 time; the generated arms source it).  The table-entry
@@ -82,6 +145,7 @@ from .static_isa_decode_tables import (
 )
 from .static_isa_tables import (
     SB_CAT_LIST_RESULTS,
+    SB_CSR_INFO,
     SB_MNEMONICS,
     SB_NAME_TO_TAG,
     SB_TAG_TO_CATEGORY,
@@ -108,7 +172,7 @@ def sb_covers(snap):
     if snap.pyisa_class not in SB_NAME_TO_TAG:
         return False
     tag = SB_NAME_TO_TAG[snap.pyisa_class]
-    if SB_TAG_TO_CATEGORY[tag] != snap.category:
+    if SB_TAG_TO_CATEGORY.get(tag) != snap.category:
         return False
     return not SB_CAT_LIST_RESULTS[snap.category]
 
@@ -198,7 +262,7 @@ def _sb_static_compute(snap, operands_data):
     if snap.pyisa_class not in SB_NAME_TO_TAG:
         return None
     tag = SB_NAME_TO_TAG[snap.pyisa_class]
-    if SB_TAG_TO_CATEGORY[tag] != snap.category:
+    if SB_TAG_TO_CATEGORY.get(tag) != snap.category:
         return None
     if SB_CAT_LIST_RESULTS[snap.category]:
         return None
@@ -223,7 +287,7 @@ def sb_compute_or_fault(snap, operands_data):
     result; no-handle contract, 2026-12-06): the static arm
     is the only path, and a fault on it returns as the fault
     ComputeResult. A class the static arm declines - a
-    vector class such as Vadd_vv, an unservable request,
+    vector class such as Vfadd_vv, an unservable request,
     or any class while the seam is absent - raises
     AssertionError naming the
     instruction (class, category, mach_inst - the identical
@@ -251,6 +315,42 @@ def sb_compute_or_fault(snap, operands_data):
         f"(category {snap.category}) mach_inst={snap.mach_inst}: "
         "no static-ISA coverage (no-handle contract)"
     )
+
+
+# ------------------------------------------------------------------
+# CSR legality (V-1 link 7): the dialect form of pyisa's
+# RiscvISA.validate_csr_access_for_prv, serving its five
+# rules over the generated flat SB_CSR_INFO table. The
+# classmethod is pure over the class-level _CSR_INFO dict
+# (a table-shaped function), so the generated table is its
+# exact compiled form - no compiled-out stub. Only (ok,
+# min_priv) is returned: pyisa's error string has no
+# consumer at any call site, and min_priv is -1 where
+# pyisa returns None (an unknown CSR).
+# ------------------------------------------------------------------
+
+
+def sb_validate_csr_access(
+    csr_num: int, is_write: bool, current_prv: int, rv_type: int
+) -> Tuple[bool, int]:
+    """pyisa's validate_csr_access_for_prv over SB_CSR_INFO:
+    (ok, min_priv); an absent CSR (or one outside the
+    12-bit space) is rejected with min_priv -1."""
+    if csr_num < 0 or csr_num >= 4096:
+        return (False, -1)
+    packed = SB_CSR_INFO[csr_num]
+    if packed < 0:
+        return (False, -1)
+    min_priv = packed & 3
+    if current_prv < min_priv:
+        return (False, min_priv)
+    if is_write and (packed & 4) != 0:
+        return (False, min_priv)
+    if (packed & 8) != 0 and rv_type != 0:
+        return (False, min_priv)
+    if (packed & 16) != 0 and rv_type != 1:
+        return (False, min_priv)
+    return (True, min_priv)
 
 
 # ------------------------------------------------------------------

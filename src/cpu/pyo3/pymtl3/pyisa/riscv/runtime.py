@@ -140,6 +140,7 @@ from .fp import (
 )
 
 # Import from extracted modules
+from .isa_config import VLEN
 from .riscv_isa import RiscvISA
 from .rvk import (
     _AES_INV_SBOX,
@@ -333,6 +334,19 @@ def StackPointerReg(machInst) -> int:
 def ReturnAddrReg(machInst) -> int:
     """Return the return address register index (x1)."""
     return 1
+
+
+def A0Reg(machInst) -> int:
+    """Return the a0 register index (x10). V-5d: the
+    fixed-register operand of the Cm_mv pair, in the
+    StackPointerReg constant-field form."""
+    return 10
+
+
+def A1Reg(machInst) -> int:
+    """Return the a1 register index (x11). V-5d: see
+    A0Reg."""
+    return 11
 
 
 def insertBits(dest: int, hi: int, lo: int, value: int) -> int:
@@ -736,6 +750,8 @@ class Instruction:
         _SPECIAL_REGS = {
             "StackPointerReg": 2,
             "ReturnAddrReg": 1,
+            "A0Reg": 10,
+            "A1Reg": 11,
         }
         if spec in _SPECIAL_REGS:
             return _SPECIAL_REGS[spec]
@@ -1894,7 +1910,7 @@ class VTYPE:
         return (vtype >> 6) & 0x1
 
     @staticmethod
-    def get_vlmax(vtype, vlen=128):
+    def get_vlmax(vtype, vlen=VLEN):
         """Get maximum vector length."""
         sew = VTYPE.get_sew(vtype)
         lmul = VTYPE.get_vflmul(vtype)
@@ -1961,7 +1977,7 @@ def get_sew_from_vtype(vtype):
     return VTYPE.get_sew(vtype)
 
 
-def get_vlmax(vtype, vlen=128):
+def get_vlmax(vtype, vlen=VLEN):
     """Get maximum vector length."""
     return VTYPE.get_vlmax(vtype, vlen)
 

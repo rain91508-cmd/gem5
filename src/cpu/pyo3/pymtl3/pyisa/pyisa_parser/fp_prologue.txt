@@ -217,7 +217,20 @@ class SBFloat:
         if o.kind == Int[128](1):
             return o
         fr = self.frac + o.frac
-        sgn = Int[128](1) if fr.num < Int[4096](0) else Int[128](0)
+        if fr.num == Int[4096](0):
+            # IEEE zero-sign rule (V-4 correction): an exact
+            # zero sum is negative iff both operands are
+            # negative zeros; an exact cancellation of nonzero
+            # opposites is +0. (Was: sign taken from the zero
+            # fraction, so (-0) + (-0) yielded +0.)
+            sgn = Int[128](1) if (
+                self.frac.num == Int[4096](0)
+                and self.sign == Int[128](1)
+                and o.frac.num == Int[4096](0)
+                and o.sign == Int[128](1)
+            ) else Int[128](0)
+        else:
+            sgn = Int[128](1) if fr.num < Int[4096](0) else Int[128](0)
         return SBFloat(fr, Int[128](0), sgn, self.tag)
 
     def __sub__(self, o: SBFloat) -> SBFloat:
@@ -237,6 +250,47 @@ class SBFloat:
                            Int[128](1), sgn, self.tag)
         fr = self.frac * o.frac
         return SBFloat(fr, Int[128](0), sgn, self.tag)
+
+    # V-4: the vector FP bodies do raw Python-float arithmetic,
+    # which needs the remaining operators on the mirror. The
+    # scalar land never reaches them (its finite cores are
+    # integer), so these are pure additions to the domain.
+    def __truediv__(self, o: SBFloat) -> SBFloat:
+        if self.kind == Int[128](2) or o.kind == Int[128](2):
+            return sb_float_nan()
+        sgn = Int[128](1) if self.sign != o.sign else Int[128](0)
+        if self.kind == Int[128](1) and o.kind == Int[128](1):
+            return sb_float_nan()
+        if self.kind == Int[128](1):
+            return SBFloat(SBFrac(Int[4096](0), Int[4096](1)),
+                           Int[128](1), sgn, self.tag)
+        if o.kind == Int[128](1):
+            return SBFloat(SBFrac(Int[4096](0), Int[4096](1)),
+                           Int[128](0), sgn, self.tag)
+        if o.frac.num == Int[4096](0):
+            if self.frac.num == Int[4096](0):
+                return sb_float_nan()
+            # Finite / zero: Python raises (the bodies' raising
+            # domain is out-of-grid, boundary-pinned); the
+            # compiled domain returns the IEEE value, as fp.py's
+            # own division core does.
+            return SBFloat(SBFrac(Int[4096](0), Int[4096](1)),
+                           Int[128](1), sgn, self.tag)
+        if self.frac.num == Int[4096](0):
+            return SBFloat(SBFrac(Int[4096](0), Int[4096](1)),
+                           Int[128](0), sgn, self.tag)
+        fr = self.frac / o.frac
+        return SBFloat(fr, Int[128](0), sgn, self.tag)
+
+    def __neg__(self) -> SBFloat:
+        return SBFloat(-self.frac, self.kind,
+                       Int[128](1) - self.sign, self.tag)
+
+    def __abs__(self) -> SBFloat:
+        fr = self.frac
+        if fr.num < Int[4096](0):
+            fr = -fr
+        return SBFloat(fr, self.kind, Int[128](0), self.tag)
 
 
 def sb_float_nan() -> SBFloat:
@@ -259,6 +313,120 @@ def sb_trunc(f: SBFloat) -> Int[4096]:
     # toward zero (SBFrac.__int__). Callers guard inf/NaN first,
     # as the Python bodies do.
     return f.frac.trunc()
+
+
+# ---- V-4 additions: the Python-float surface of the VV FP
+# bodies. The stage-1c transform wraps every FP arithmetic
+# result in sb_round_dbl so the compiled value equals the
+# Python double after every step (Python rounds each op to
+# double; SBFloat arithmetic is exact) -- single ops coincide
+# by the Figueroa bound, chains (FMA, reductions) only via
+# the wrap.
+
+def sb_round_dbl(f: SBFloat) -> SBFloat:
+    # Round an exact SBFloat to the double value it denotes:
+    # kinds pass through; a finite value round-trips through
+    # its f64 bits (which preserves a zero's sign -- the sign
+    # bit comes from the sign field of a zero fraction).
+    if f.kind != Int[128](0):
+        return f
+    return sb_decode_float(sb_float_to_bits(f, SB_FMT64), SB_FMT64)
+
+
+def sb_sqrt_dbl(f: SBFloat) -> SBFloat:
+    # math.sqrt of a double value: the correctly rounded (RNE)
+    # double square root of the exact value. Python raises on
+    # a negative input (out-of-grid, boundary-pinned); the
+    # compiled domain returns NaN there. Approximation is a
+    # scaled integer sqrt; the final ulp is decided by exact
+    # midpoint-square comparisons, so no precision bound is
+    # trusted.
+    if f.kind == Int[128](2):
+        return f
+    if f.kind == Int[128](1):
+        if f.sign == Int[128](1):
+            return sb_float_nan()
+        return f
+    if f.frac.num == Int[4096](0):
+        return f
+    if f.frac.num < Int[4096](0):
+        return sb_float_nan()
+    v = f.frac
+    k = Int[4096](700)
+    t = (v.num << (k + k)) // v.den
+    r = sb_isqrt(t)
+    approx = SBFloat(SBFrac(r, Int[4096](1) << k), Int[128](0),
+                     Int[128](0), Int[128](64))
+    bits = sb_float_to_bits(approx, SB_FMT64)
+    d = sb_decode_float(bits, SB_FMT64)
+    d2 = d.frac * d.frac
+    if d2 == v:
+        return d
+    if d2 < v:
+        u = sb_decode_float(bits + Int[4096](1), SB_FMT64)
+        mid = (d.frac + u.frac) * SBFrac(Int[4096](1), Int[4096](2))
+        m2 = mid * mid
+        if m2 < v:
+            return u
+        if m2 == v and bits % Int[4096](2) == Int[4096](1):
+            return u
+        return d
+    u = sb_decode_float(bits - Int[4096](1), SB_FMT64)
+    mid = (d.frac + u.frac) * SBFrac(Int[4096](1), Int[4096](2))
+    m2 = mid * mid
+    if m2 > v:
+        return u
+    if m2 == v and bits % Int[4096](2) == Int[4096](1):
+        return u
+    return d
+
+
+def sb_isinf(f: SBFloat) -> bool:
+    return f.kind == Int[128](1)
+
+
+def sb_isnan(f: SBFloat) -> bool:
+    return f.kind == Int[128](2)
+
+
+def sb_copysign(a: SBFloat, b: SBFloat) -> SBFloat:
+    # math.copysign: magnitude (and kind) of a, sign of b. The
+    # fraction carries the sign of a nonzero value; the sign
+    # field carries it for zeros and infinities.
+    fr = a.frac
+    if fr.num < Int[4096](0):
+        fr = -fr
+    if b.sign == Int[128](1):
+        fr = -fr
+    return SBFloat(fr, a.kind, b.sign, a.tag)
+
+
+def sb_widen4096(x: Int[128]) -> Int[4096]:
+    # The seam's Int[128] element bits widened to the FP
+    # domain's working width (sign-extending construction;
+    # Codon has no implicit cross-width widening). Lives
+    # here, not in the translated body: the backend's name
+    # validation rejects Int[...] subscripts in body ASTs,
+    # so the bits_to_float resolution calls this instead.
+    return Int[4096](x)
+
+
+def sb_float_from_int(x: Int[128]) -> SBFloat:
+    # The exact SBFloat of an integer value: the VV domain's
+    # coercion of int operands into FP expressions, and the
+    # first half of the float() rule (rounding to double is
+    # the caller's sb_round_dbl wrap).
+    sgn = Int[128](1) if x < Int[128](0) else Int[128](0)
+    return SBFloat(SBFrac(Int[4096](x), Int[4096](1)),
+                   Int[128](0), sgn, Int[128](64))
+
+
+def sb_float_lit(n, d):
+    # A float literal from a VV FP body, carried exactly as
+    # its generation-time as_integer_ratio pair (n, d).
+    sgn = Int[128](1) if n < 0 else Int[128](0)
+    return SBFloat(SBFrac(Int[4096](n), Int[4096](d)),
+                   Int[128](0), sgn, Int[128](64))
 
 
 def sb_frac_from_bits(bits: Int[4096], fmt: SBFormat) -> SBFrac:

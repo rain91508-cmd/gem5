@@ -78,13 +78,18 @@ def main() -> int:
     sys.path.insert(0, str((repo_root / "util/pyisa").resolve()))
 
     from pyisa_parser.isa_parser import ISAParser  # noqa: E402
+    from riscv.isa_config import VLEN  # noqa: E402
 
-    parser = ISAParser(str(out_dir))
+    parser = ISAParser(str(out_dir), vlen=VLEN)
 
     isa_desc = pathlib.Path(args.isa)
     if not isa_desc.is_absolute():
         isa_desc = tree / isa_desc
     parser.parse_isa_desc(str(isa_desc.resolve()))
+    print(
+        f"step1cfg: vlen={parser.vlen} "
+        f"substitutions={parser.vlen_subst_count}"
+    )
 
     if args.static_out:
         from pyisa_parser.static_backend import emit_static

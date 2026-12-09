@@ -15,6 +15,12 @@ interfaces tree:
   in a generated engine the translator drops the body and emits
   a Codon @C declaration for the symbol, linked against
   libstatic_isa.so. All signatures are i64-flat by abi design.
+  The tables also carry SB_CSR_INFO (V-1 link 7): the flat
+  4096-entry CSR-legality table packed from pyisa's
+  materialized RiscvISA._CSR_INFO dict, which this generator
+  imports (the pymtl3 tree is placed on sys.path in main) -
+  the one table whose source is the pyisa runtime rather
+  than the abi.
 
 - static_isa_compute.py: the per-category compute arms over
   the externs - the dialect port of the bridge's static_compute
@@ -27,6 +33,20 @@ interfaces tree:
   on the snapshot, everything else onto the ComputeResult).
   List-valued results are built element-wise through the
   backend's list-export pair (_len / _at).
+
+  Vector values (V-0): a VecBits operand or result crosses
+  the seam as VLEN // 64 consecutive i64 lanes, VLEN read
+  from the abi's "vlen" stamp (pyisa's isa_config value,
+  written by the static backend).  The tables module
+  carries SB_VLEN / SB_VEC_LANES; a vec operand field
+  expands to SB_VEC_LANES extern params, a vec result to
+  SB_VEC_LANES consecutive sb_compute slots, and the
+  generated compute arm sources a VecBits operand's lanes
+  from od in dataclass field order (the k-th VecBits field
+  occupies od[SB_VEC_LANES * k .. +SB_VEC_LANES)) and
+  assembles a vec result from its lane slots.  An abi
+  carrying vec fields without a usable vlen stamp is a
+  configuration error: generation refuses (vec_lanes).
 
 - static_isa_decode_tables.py (seam stage S-E): the per-class
   decode records Decode's six pyisa per-field functions serve
@@ -51,6 +71,7 @@ import ast
 import json
 import os
 import re
+import sys
 
 MASK = "0xFFFFFFFFFFFFFFFF"
 
@@ -60,6 +81,9 @@ MASK = "0xFFFFFFFFFFFFFFFF"
 # set (csr_num, fm, mstatus all default 0 in the pyisa
 # phase dataclasses, and the bridge's getattr reads those 0s).
 DEFAULT_SRC = {
+    # V-3a: the vec-LSU dataclasses' base field is the RS1
+    # source value (the RO-Mem pack places it at od[0]).
+    "base": "_od(od, 0)",
     "src_val_0": "_od(od, 0)",
     "src_val_1": "_od(od, 1)",
     "src_val_2": "_od(od, 2)",
@@ -94,6 +118,18 @@ DEFAULT_SRC = {
     "sp": "_od(od, 0)",
     "num_regs": "0",
     "stack_op": "0",
+    # VEC_ALU_VV: vl / vtype source from the snapshot's
+    # old_vl / old_vtype - the vsetvl-stamped values the
+    # SYSTEM_VSETVL arm already trusts (V-2a; at V-0 they
+    # had no dialect source and defaulted to 0).  vm is
+    # the encoding word's bit 25.  scalar_val joins
+    # src_val_0 at od[0]: in the model's operands_data
+    # the scalar source rides the first source slot, and
+    # the .vx bodies read both names for the same value.
+    "vl": "snap.old_vl",
+    "vtype": "snap.old_vtype",
+    "vm": "(snap.mach_inst >> 25) & 1",
+    "scalar_val": "_od(od, 0)",
 }
 
 # Categories whose float sources _build_operands NaN-boxes
@@ -109,15 +145,63 @@ FIXED_EXTERNS = [
 ]
 
 
-def compute_slots(info):
-    """Result indices that have a scalar sb_compute_<CAT>_<j>
+def vec_lanes(abi):
+    """i64 lanes per VecBits value at the seam: VLEN // 64
+    from the abi's "vlen" stamp (pyisa's isa_config, via
+    the static backend).  Returns None when no category
+    carries vec fields and the stamp is absent/unusable;
+    a category carrying vec fields without a usable stamp
+    is a configuration error - generation refuses rather
+    than emitting a wrong-arity seam."""
+    vlen = abi.get("vlen")
+    lanes = None
+    if isinstance(vlen, int) and not isinstance(vlen, bool) \
+            and vlen >= 64 and vlen % 64 == 0:
+        lanes = vlen // 64
+    has_vec = any(
+        info.get("vec_operands") or info.get("vec_results")
+        for info in abi["categories"].values())
+    if has_vec and lanes is None:
+        raise SystemExit(
+            "gen_sb_tables: the abi carries vec fields but "
+            f"its vlen stamp is unusable ({vlen!r}); refusing "
+            "to generate a wrong-arity seam")
+    return lanes
+
+
+def _result_slots(info, lanes):
+    """(slot, field) per result field, in field order: a
+    vec field occupies `lanes` consecutive sb_compute
+    slots, every other field one (a list field included -
+    its _len / _at exports are named by field index, but
+    the slot still advances by one)."""
+    vec = set(info.get("vec_results") or ())
+    out = []
+    slot = 0
+    for rf in info["results"]:
+        out.append((slot, rf))
+        slot += lanes if rf in vec else 1
+    return out
+
+
+def compute_slots(info, lanes=1):
+    """Result slots that have a scalar sb_compute_<CAT>_<j>
     export: every result except the list-valued ones (the
     abi's list_results names them - ZCMP_STACK's reg_list /
-    reg_values slots 4/5), which the .so serves through the
-    _len / _at export pair instead (see list_slots)."""
-    listed = info.get("list_results") or []
-    return [j for j, rf in enumerate(info["results"])
-            if rf not in listed]
+    reg_values), which the .so serves through the
+    _len / _at export pair instead (see list_slots).  A
+    vec result contributes one slot per lane."""
+    listed = set(info.get("list_results") or [])
+    vec = set(info.get("vec_results") or ())
+    out = []
+    for slot, rf in _result_slots(info, lanes):
+        if rf in listed:
+            continue
+        if rf in vec:
+            out.extend(range(slot, slot + lanes))
+        else:
+            out.append(slot)
+    return out
 
 
 def list_slots(info):
@@ -144,7 +228,30 @@ def extern_def(name, params):
             f"def {name}({args}){ret}:\n{body}\n")
 
 
-def gen_tables(abi):
+def csr_info_packed(pymtl3_dir):
+    """The flat SB_CSR_INFO table from pyisa's materialized
+    RiscvISA._CSR_INFO dict (V-1 link 7): a List[int] of
+    4096 entries, index = CSR address, -1 = absent (pyisa
+    rejects the access), else the packed fields
+    min_priv | read_only<<2 | rv32_only<<3 | rv64_only<<4.
+    The dict's fifth field (virtual) is unpacked by pyisa
+    but used by no check in validate_csr_access_for_prv,
+    so it is not carried. The dialect entry
+    sb_validate_csr_access serves pyisa's five rules over
+    this table verbatim."""
+    if pymtl3_dir not in sys.path:
+        sys.path.insert(0, pymtl3_dir)
+    from pyisa.riscv.riscv_isa import RiscvISA
+    out = [-1] * 4096
+    for csr, info in RiscvISA._CSR_INFO.items():
+        min_priv, read_only, rv32_only, rv64_only, _virt = info
+        out[csr] = (min_priv | (int(read_only) << 2)
+                    | (int(rv32_only) << 3) | (int(rv64_only) << 4))
+    return out
+
+
+def gen_tables(abi, csr_packed=None):
+    lanes = vec_lanes(abi)
     cats = abi["categories"]
     tag_to_cat = {}
     tag_to_name = {}
@@ -213,6 +320,17 @@ def gen_tables(abi):
     L.append("contract arm - it has no sb_compute arm and no")
     L.append("decode-table record.")
     L.append("")
+    L.append("SB_CSR_INFO is the flat CSR-legality table (V-1")
+    L.append("link 7): 4096 entries, index = CSR address, -1 =")
+    L.append("absent, else min_priv | read_only<<2 |")
+    L.append("rv32_only<<3 | rv64_only<<4, packed from pyisa's")
+    L.append("materialized RiscvISA._CSR_INFO. The dialect's")
+    L.append("sb_validate_csr_access serves pyisa's")
+    L.append("validate_csr_access_for_prv rules over it. The")
+    L.append("flat list form is deliberate (a dict module")
+    L.append("constant is not materialized into engines - the")
+    L.append("S-E lesson).")
+    L.append("")
     L.append("The sb_* defs are the seam's extern declarations")
     L.append("(S-C): @codon_cl_extern names the C symbol in")
     L.append("libstatic_isa.so. In Python-land the def body runs:")
@@ -247,7 +365,7 @@ def gen_tables(abi):
     L.append("SB_EXTERN_NAMES = [")
     names = [n for n, _ in FIXED_EXTERNS]
     for cat, info in cats.items():
-        for j in compute_slots(info):
+        for j in compute_slots(info, lanes):
             names.append(f"sb_compute_{cat}_{j}")
         for j, _rf in list_slots(info):
             names.append(f"sb_compute_{cat}_{j}_len")
@@ -260,6 +378,17 @@ def gen_tables(abi):
     L.append('SB_UNKNOWN_CLASS = "Unknown"')
     L.append('SB_UNKNOWN_CATEGORY = "UNKNOWN"')
     L.append("")
+    if lanes is not None:
+        L.append("# The abi's vlen stamp (pyisa's isa_config,")
+        L.append("# via the static backend): a VecBits operand")
+        L.append("# or result crosses the seam as SB_VEC_LANES")
+        L.append("# consecutive i64 lanes - operand lanes are")
+        L.append("# the extern's op<i>_<k> params, a vec result")
+        L.append("# occupies SB_VEC_LANES consecutive")
+        L.append("# sb_compute slots (see gen_sb_tables.py).")
+        L.append(f"SB_VLEN = {abi['vlen']}")
+        L.append(f"SB_VEC_LANES = {lanes}")
+        L.append("")
     for dname, d in (("SB_TAG_TO_CATEGORY", tag_to_cat),
                      ("SB_TAG_TO_NAME", tag_to_name),
                      ("SB_NAME_TO_TAG", name_to_tag),
@@ -270,12 +399,24 @@ def gen_tables(abi):
             L.append(f"    {k!r}: {d[k]!r},")
         L.append("}")
         L.append("")
+    if csr_packed is not None:
+        L.append("SB_CSR_INFO = [")
+        for i in range(0, len(csr_packed), 16):
+            L.append("    " + ", ".join(
+                str(v) for v in csr_packed[i:i + 16]) + ",")
+        L.append("]")
+        L.append("")
     for name, params in FIXED_EXTERNS:
         L.append(extern_def(name, params))
     for cat, info in cats.items():
-        params = ["tag", "mach_inst", "rv_type"] + \
-            [f"op{i}" for i in range(len(info["operands"]))]
-        for j in compute_slots(info):
+        vec_ops = set(info.get("vec_operands") or ())
+        params = ["tag", "mach_inst", "rv_type"]
+        for i, f in enumerate(info["operands"]):
+            if f in vec_ops:
+                params += [f"op{i}_{k}" for k in range(lanes)]
+            else:
+                params.append(f"op{i}")
+        for j in compute_slots(info, lanes):
             L.append(extern_def(f"sb_compute_{cat}_{j}", params))
         for j, _rf in list_slots(info):
             L.append(extern_def(f"sb_compute_{cat}_{j}_len", params))
@@ -296,16 +437,30 @@ def gen_tables(abi):
     return "\n".join(L)
 
 
+# V-4c disposition (a): the .vf FMA classes' scalar does
+# not ride the od[0] overlay (vs1 owns lanes 0..1 in
+# their pack), so the RO pack diverts it to od[8] and the
+# generated VV arm sources scalar_val per-tag through
+# _sb_vv_scalar. Exactly these eight tags.
+_FMA_VF_CLASSES = (
+    "Vfmacc_vf", "Vfmsac_vf", "Vfnmacc_vf", "Vfnmsac_vf",
+    "Vfmadd_vf", "Vfmsub_vf", "Vfnmadd_vf", "Vfnmsub_vf",
+)
+
+
 def src_expr(cat, field):
     if cat in NANBOX_CATS and field.startswith("src_val_"):
         k = field[-1]
         return f"_sb_nan_box(_od(od, {k}), _sb_read_width(snap))"
     if cat == "FPU_FLOAT_TO_INT" and field == "src_val_0":
         return "_sb_f2i_src(snap, od)"
+    if cat == "VEC_ALU_VV" and field == "scalar_val":
+        return "_sb_vv_scalar(tag, od)"
     return DEFAULT_SRC[field]
 
 
 def gen_compute(abi):
+    lanes = vec_lanes(abi)
     cats = abi["categories"]
     L = []
     L.append('"""Static compute arms (GENERATED).')
@@ -327,6 +482,13 @@ def gen_compute(abi):
     L.append("backend's list-export pair: sb_compute_<CAT>_<j>_len")
     L.append("gives the length, sb_compute_<CAT>_<j>_at(k) the")
     L.append("k-th element, each call fault-checked the same way.")
+    L.append("A vec result (the abi's vec_results -")
+    L.append("VEC_ALU_VV's vec_result) is assembled from its")
+    L.append("SB_VEC_LANES consecutive lane slots, each")
+    L.append("fault-checked like a scalar slot; a VecBits")
+    L.append("operand's lanes are sourced from od in")
+    L.append("dataclass field order (the k-th VecBits field")
+    L.append("occupies od[SB_VEC_LANES * k .. +SB_VEC_LANES)).")
     L.append("Operand sourcing is the port of FUPool's")
     L.append("_build_operands (see gen_sb_tables.py's SOURCING")
     L.append("notes, incl. the SYSTEM_VSETVL judgment). rv_type is")
@@ -336,17 +498,22 @@ def gen_compute(abi):
     L.append('"""')
     L.append("")
     L.append("from .compute_result_ifc import ComputeResult")
+    L.append("from pyisa.riscv.phase_dataclasses import VecBits")
     L.append("from .static_isa_tables import (")
     for n, _ in FIXED_EXTERNS:
         L.append(f"    {n},")
     for cat, info in cats.items():
         listed = {rf for _j, rf in list_slots(info)}
-        for j, rf in enumerate(info["results"]):
+        vec_res = set(info.get("vec_results") or ())
+        for j, (slot, rf) in enumerate(_result_slots(info, lanes)):
             if rf in listed:
                 L.append(f"    sb_compute_{cat}_{j}_len,")
                 L.append(f"    sb_compute_{cat}_{j}_at,")
+            elif rf in vec_res:
+                for k in range(lanes):
+                    L.append(f"    sb_compute_{cat}_{slot + k},")
             else:
-                L.append(f"    sb_compute_{cat}_{j},")
+                L.append(f"    sb_compute_{cat}_{slot},")
     L.append(")")
     L.append("")
     L.append("")
@@ -403,6 +570,20 @@ def gen_compute(abi):
     L.append("    return _sb_nan_box(_od(od, 0), _sb_read_width(snap))")
     L.append("")
     L.append("")
+    fma_vf_tags = sorted(
+        cats["VEC_ALU_VV"]["tags"][n] for n in _FMA_VF_CLASSES
+        if n in cats["VEC_ALU_VV"]["tags"])
+    L.append("def _sb_vv_scalar(tag, od):")
+    L.append("    # V-4c disposition (a): the .vf FMA classes'")
+    L.append("    # scalar rides od[8] (the RO pack's 9-lane")
+    L.append("    # arm); every other VV class sources it")
+    L.append("    # from od[0], the scalar overlay.")
+    L.append("    if " + " or ".join(
+        f"tag == {t}" for t in fma_vf_tags) + ":")
+    L.append("        return _od(od, 8)")
+    L.append("    return _od(od, 0)")
+    L.append("")
+    L.append("")
     L.append("def _sb_fault_result(fault_type):")
     L.append("    # The fault ComputeResult - the bridge's")
     L.append("    # _fault_result field-for-field (S-D).")
@@ -435,14 +616,35 @@ def gen_compute(abi):
     for cat, info in cats.items():
         served.append(cat)
         fn = f"_sb_cat_{cat.lower()}"
-        ops = ", ".join(src_expr(cat, f) for f in info["operands"])
+        # V-5b: vd is a vec operand by type but NOT by lane
+        # position - the RO-Vector pack places the old dest at
+        # operands_data[9..10] (after the FMA .vf scalar's
+        # lane 8), so it is excluded from the positional
+        # vec_ops sequence and sourced explicitly below.
+        vec_ops = [f for f in info["operands"]
+                   if f in set(info.get("vec_operands") or ())
+                   and f != "vd"]
+        ops_parts = []
+        for f in info["operands"]:
+            if f == "vd":
+                ops_parts.append("_od(od, 9)")
+                ops_parts.append("_od(od, 10)")
+            elif f in vec_ops:
+                k = vec_ops.index(f)
+                for lane in range(lanes):
+                    ops_parts.append(
+                        f"_od(od, {k * lanes + lane})")
+            else:
+                ops_parts.append(src_expr(cat, f))
+        ops = ", ".join(ops_parts)
         head = "tag, snap.mach_inst & " + MASK + ", 1"
         if ops:
             head += ", " + ops
         listed = {rf for _j, rf in list_slots(info)}
+        vec_res = set(info.get("vec_results") or ())
         L.append("")
         L.append(f"def {fn}(snap, od, tag):")
-        for j, rf in enumerate(info["results"]):
+        for j, (slot, rf) in enumerate(_result_slots(info, lanes)):
             if rf in listed:
                 L.append(f"    n_{rf} = sb_compute_{cat}_{j}_len({head})")
                 L.extend(fault_check(4))
@@ -451,20 +653,43 @@ def gen_compute(abi):
                 L.append(f"        v_{rf}.append("
                          f"sb_compute_{cat}_{j}_at({head}, _k))")
                 L.extend(fault_check(8))
+            elif rf in vec_res:
+                for k in range(lanes):
+                    L.append(f"    v_{rf}_{k} = "
+                             f"sb_compute_{cat}_{slot + k}({head})")
+                    L.extend(fault_check(4))
+                L.append(f"    v_{rf}_vb = VecBits()")
+                L.append("    for _vb_b in range(8):")
+                for k in range(lanes):
+                    L.append(
+                        f"        v_{rf}_vb.set_element("
+                        f"_vb_b + {8 * k}, "
+                        f"(v_{rf}_{k} >> (8 * _vb_b)) & 0xFF, 8)")
+                L.append(f"    v_{rf} = v_{rf}_vb.value")
             else:
-                L.append(f"    v_{rf} = sb_compute_{cat}_{j}({head})")
+                L.append(f"    v_{rf} = sb_compute_{cat}_{slot}({head})")
                 L.extend(fault_check(4))
         L.append("    out = ComputeResult()")
         bools = set(info.get("bool_results", ()))
         for rf in info["results"]:
+            # List-valued result-field rename: pyisa's vec
+            # store Result names its data list store_data,
+            # but the model's ComputeResult.store_data is
+            # the scalar store datum - the list rides
+            # vec_store_data (the field the in-tree
+            # extractor reads).  Only list-valued results
+            # rename; scalar store_data keeps its field.
+            tgt = rf
+            if rf in listed and rf == "store_data":
+                tgt = "vec_store_data"
             if rf == "self_csr_num":
                 L.append(f"    snap.csr_num = v_{rf}")
             elif rf == "self_csr_write_valid":
                 L.append(f"    snap.csr_write_valid = v_{rf} != 0")
             elif rf in bools:
-                L.append(f"    out.{rf} = v_{rf} != 0")
+                L.append(f"    out.{tgt} = v_{rf} != 0")
             else:
-                L.append(f"    out.{rf} = v_{rf}")
+                L.append(f"    out.{tgt} = v_{rf}")
         L.append("    return out")
     L.append("")
     L.append("")
@@ -493,7 +718,8 @@ _DECODE_BRANCH_FLAGS = [
 # The runtime's constant register accessors (pyisa/riscv/
 # runtime.py): StackPointerReg -> x2, ReturnAddrReg -> x1.
 # Encoded as fields with lo = -1 and hi = the constant.
-_DECODE_CONST_FIELDS = {"StackPointerReg": 2, "ReturnAddrReg": 1}
+_DECODE_CONST_FIELDS = {"StackPointerReg": 2, "ReturnAddrReg": 1,
+                        "A0Reg": 10, "A1Reg": 11}
 
 _SPEC_RE = re.compile(
     r"^([A-Za-z][A-Za-z0-9_]*)(?:\s*([+-])\s*(\d+))?$")
@@ -695,8 +921,9 @@ def main():
     a = ap.parse_args()
     with open(a.abi) as f:
         abi = json.load(f)
+    csr_packed = csr_info_packed(os.path.abspath(base))
     with open(os.path.join(a.out_dir, "static_isa_tables.py"), "w") as f:
-        f.write(gen_tables(abi))
+        f.write(gen_tables(abi, csr_packed))
     with open(os.path.join(a.out_dir, "static_isa_compute.py"), "w") as f:
         f.write(gen_compute(abi))
     with open(a.header) as f:

@@ -691,6 +691,11 @@ class ROBHeadInst:
     # None = no per-CSR update (e.g. fetch faults set at ROB insert).
     robhi_trap_prv: Optional[int] = None
     robhi_trap_mstatus: Optional[int] = None
+    # V-2.6: the vsetvl writeback pair, flattened from the
+    # entry's trap_updates dict (0xC20/0xC21) by the ROB. None =
+    # no vl/vtype update (every benign instruction but vsetvl).
+    robhi_trap_vl: Optional[int] = None
+    robhi_trap_vtype: Optional[int] = None
     robhi_branch_type: int = 0
     robhi_is_uncond: bool = False
 
@@ -737,6 +742,8 @@ class ROBHeadInst:
             "robhi_is_uncond": bool(self.robhi_is_uncond),
             "robhi_trap_prv": self.robhi_trap_prv,
             "robhi_trap_mstatus": self.robhi_trap_mstatus,
+            "robhi_trap_vl": self.robhi_trap_vl,
+            "robhi_trap_vtype": self.robhi_trap_vtype,
         }
 
     @classmethod
@@ -798,6 +805,8 @@ class ROBHeadInst:
             robhi_is_uncond=d.get("robhi_is_uncond", False),
             robhi_trap_prv=d.get("robhi_trap_prv", None),
             robhi_trap_mstatus=d.get("robhi_trap_mstatus", None),
+            robhi_trap_vl=d.get("robhi_trap_vl", None),
+            robhi_trap_vtype=d.get("robhi_trap_vtype", None),
         )
 
 

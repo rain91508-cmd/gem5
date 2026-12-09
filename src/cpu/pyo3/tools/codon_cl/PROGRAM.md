@@ -7591,3 +7591,689 @@ Zcmt-enablement ruling. The coverage boundary is
 now exactly the 526 vector classes ((V)). Still
 owed: (V); the Zcmt-enablement ruling; the
 commit/push rulings. UNCOMMITTED.
+
+## Step-1 configuration socket (2026-12-07) — LANDED + VERIFIED; VLEN is a configuration constant from the start, regeneration byte-reproducible
+
+Priced in step1cfg_pricing.md (user ruling: "Land the
+step-1 config socket as priced (stages A → B, before
+V-0)"). Record: step1cfg_record.md. pyisa generation
+(step 1) took NO configuration — VLEN lived as
+hardcoded spellings (the isa_parser prologue literal,
+VecBits defaults, the VLENB seed, 14 decoder.isa
+sites). It now reads a checked-in configuration of
+record, pyisa/riscv/isa_config.py (VLEN = 128,
+VLENB = VLEN // 8). Extension enables stay runtime
+over superset tables, untouched.
+
+Stage A (reproducibility first): the static backend's
+runtime-helper closure seeded its work queue from a
+set, permuting the emitted helper blocks between
+regenerations; the queue is now sorted. New checked-in
+harness pyisa/regen_check.py (two staged regens,
+black -l 79, 4-file byte diff + stamp check). The
+one-time re-baseline's entire content delta is the 3
+named stale _fdiv_diag lines (line-multiset proven);
+decoder.py / isa_header.py / abi.json byte-identical.
+libstatic_isa.so rebuilt from the re-baselined module
+(123 @export symbols = the abi surface); sbfix /
+scfix / zcmpfix PASS on it. regen_check PASS — two
+independent regenerations byte-identical and
+reproducing the checked-in set, demonstrated again
+after Stage B.
+
+Stage B (the socket): gen_riscv.py imports the config
+and passes vlen into ISAParser (vlen=None lazily reads
+the config, keeping direct callers working);
+InstObjParams threads VLEN at snippet intake — the
+two census shapes (a body local named vlen;
+get_vlmax's second argument) rewritten over the one
+stored snippet both generated forms derive from —
+and _transform_vector_code's prologue becomes an
+f-string over it; the abi writer stamps "vlen" into
+abi.json; the hand-written runtime readers
+(phase_dataclasses x3, riscv_isa's VLENB seed,
+runtime's get_vlmax x2) import the config.
+Coincidental 128s untouched. Generation log:
+substitutions=14, the census count to the site.
+Regeneration after Stage B is byte-identical to the
+Stage A baseline except the abi's single additive
+"vlen": 128 line. The 256 probe through the real
+socket (a copy whose only edit is VLEN = 256 in its
+isa_config.py) confines its delta exactly: isa_header
+554/554 lines, every new line carrying 256; decoder
+and static_isa.codon byte-identical; abi stamp only;
+the Python backend self-consistent at 256 (VecBits
+default 256, VLENB seed 32, Vmv1r_v an exact 256-bit
+copy). 256 is a generator/oracle probe, not a
+supported configuration.
+
+Verification: battery exactly 3,510 / 0 / 3; sweep
+695 / 139 / 24 clean roots, zero-delta in substance
+(five reports carry only line-number shifts from
+concurrent tree movement — gem5 HEAD advanced to
+e47239bc8b during the window — identical after
+line-number normalization); run_builds 24 PASS +
+demo / 1 FAIL (FUPoolCL, VecBits first error intact)
+/ 0 HELD; all standing fixtures PASS (pairfix
+differential PASS; stageffix at its standing bar —
+arm1's pinned cfg_entry_factory build failure, arm2
+differential PASS); demo (79, 5) and FTQ
+differentials PASS. gen_engine untouched (md5
+89ca6e3e…).
+
+V-0 CONSEQUENCE: this landing is BEFORE V-0 (the
+pricing's order A). V-0's seam constant now sources
+from riscv/isa_config.py — through the abi "vlen"
+stamp emitted here — and its priced drift-guard
+design is SUPERSEDED by the shared config read (both
+guard legs read the same config; the guard is a
+tautology). V-0 keeps its admission machinery and
+the SB_VLEN chain downstream of the stamp. Still
+owed: (V) (V-0 next, re-sourced per above); the
+Zcmt-enablement ruling; the commit/push rulings.
+UNCOMMITTED.
+
+## V-0 — the vector representation + ABI stage (2026-12-07)
+
+LANDED, UNCOMMITTED (record: v0_record.md). Vmv1r_v
+is SERVED end-to-end in compiled land: representation
+(a) as ruled — VecBits = VLEN//64 i64 lanes at the
+export seam, Int[128] in the backend's internal
+domain, the mirror type in gen_engine, and the
+VecValue alias widening ComputeResult.vec_result to
+Int[128] (no silent i64 truncation). The seam
+constant sources from isa_config through the abi
+"vlen" stamp (step1cfg): gen_sb_tables emits
+SB_VLEN / SB_VEC_LANES, gen_engine reads SB_VLEN
+from the loaded tables module; the pricing's drift
+guard is superseded by the shared config read, and
+what remains guarded is a malformed stamp — a
+vec-carrying abi without a usable vlen makes
+gen_sb_tables refuse and the bridge treat the
+category as uncovered (both pinned). Backend:
+VEC_ALU_VV admitted with allowlist {Vmv1r_v} only,
+the VecBits ctor / get_element / set_element
+transform surface, slot-numbered exports (a vec
+result occupies VLEN//64 consecutive slots).
+gen_sb_tables: lane-expanded externs, the VV arm
+under the od lane convention (the k-th VecBits field
+at od[SB_VEC_LANES*k .. +SB_VEC_LANES)). Bridge:
+lane expansion + slot assembly + the covers() guard
+(a landing find: covers() was stamp-blind). Dialect:
+.get() at the two SB_TAG_TO_CATEGORY sites. The
+priced i64 shift-combine was replaced on evidence —
+Codon has no implicit int → Int[128] widening and
+an i64 << 64 is a compile error — the generated arm
+assembles through the VecBits value itself (byte
+lanes via set_element, read back as .value), exact
+in both lands. Population finding: the real vmv1r.v
+word 0x9E5031D7 decodes UNKNOWN in pyisa (decoder.isa
+SIMM3 sits at <12:10>, the spec encodes nr in
+[17:15]) — the served arm uses hand-built snapshots;
+the SIMM3 defect and the Vmv2r/4r/8r overflow defect
+are .isa-source business for V-2/V-5, untouched here.
+
+Verification: four-land differential exact (vecfix:
+17 served patterns, 10 mirror seeds, boundary arms
+Vadd_vv + Vmv2r_v asserting in both lands, the
+population pin); regen_check PASS, isa_header +
+decoder byte-identical, abi delta the one added
+category; battery exactly 3,510 / 0 / 3; sweep
+695 / 139 / 24 reconciled (clean engines vs the
+cmjt baseline: 9 identical, 14 permutation-only,
+FUPool's itemized delta only); run_builds 24 PASS /
+1 FAIL / 0 HELD with FUPool's first error moved to
+engine.codon:3368, 'List[int]' does not match
+'List[List[str]]' — the _build_opclass_list fiction,
+V-1's first named link; sbfix / scfix / zcmpfix PASS
+unmodified, b4fix / cclfix / stageffix / pairfix
+PASS; demo (79, 5) + FTQ differentials PASS.
+Hand-written +716/−60 over the priced 430–690 (the
+backend slot generalization + the mirror template).
+The asserting boundary is now the remaining 525
+vector classes. Still owed: V-1 (FUPool builds —
+25/0/0) through V-5; the Zcmt-enablement ruling;
+the commit/push rulings. UNCOMMITTED.
+
+V-1 LANDED 2026-12-07 (user ruling: "Land V-1 with R2
+(loud boundary at the vec dest copy; R1 widening
+later)"; record v1_record.md). FUPool builds:
+run_builds 25 PASS / 0 FAIL / 0 HELD — the gate fully
+green for the first time. All 9 priced links landed:
+L2 opclass annotation; L3 pipeline-stages hoist (the
+pre-priced (T) fallback taken at reduced scope —
+STOP-2: the absorption only reconciled
+List[Optional[X]] returns, so _fill_pass now records
+the fill proof for a declared List[X] return); L4
+export-wrapper self-drop (argnames pairing; no other
+clean root's export surface moved — STOP 4 clean);
+L5/L6/L10 forward-parameter annotations; L7 the CSR
+validator (gen_sb_tables packs pyisa's _CSR_INFO into
+the flat SB_CSR_INFO table, 166 entries; dialect
+sb_validate_csr_access; exhaustive 65,536-case
+differential vs pyisa, 0 mismatches); L9 — STOP-3
+triggered: the priced Optional["MemUopType"] form
+was unresolvable in the engine, landed instead as a
+runtime import + unquoted declaration (enum fold at
+declaration, mirror Optional[int] in every tree)
+plus the priced (T) fallback (a None-defaulted
+scalar field's mirror annotation wraps in Optional);
+L8 as R2 — ExtractedResult gains vec_dest_val (the
+S-B split, Python land identical), and compiled
+FUPool's vec dest copy is the new python_only
+RAISING-STUB variant (aborts loudly, named; no
+truncation, no zero stub). Two unpriced translator
+fixes the links forced: the intern harvest now reads
+dict-constant comparisons (category/pyisa_class
+close), and a bare str at the top of an exported
+method argument crosses as a real str — which also
+retired the same refusal at LSQParent.insert_store
+and SQStore.insert (sweep 695 -> 693 / 139 / 24;
+IEW 166 and O3Core 200 unmoved, STOP 5 clean).
+Verification: battery exactly 3,510 / 0 / 3; new
+fixture fubuild PASS (scalar + fault + CSR arms in
+lockstep; the opclass configure pin; the Vmv1r_v arm
+as the R2 boundary arm — compiled FUPool aborts at
+the vec dest copy, named AssertionError; the busy
+arm landed as a saturation pin after a probe proved
+busy unreachable by feeding in the default
+geometry); vecfix / sbfix / scfix / zcmpfix /
+l1dbuildfix / bankmapfix / b4fix / cclfix PASS
+unmodified; stageffix at its bar; demo (79, 5) +
+FTQ differentials PASS; regen_check PASS; cl_checker
+at baselines. R1 (dest-channel widening) is later
+work in V-2..V-5 territory and deletes the R2
+boundary when it lands. Still owed: V-2..V-5; the
+Zcmt-enablement ruling; the commit/push rulings.
+UNCOMMITTED.
+
+V-2 LANDED 2026-12-08 (user ruling: "Land the V-2
+program as priced (V-2.0 → V-2a → V-2b → V-2c)";
+record v2_record.md). 220 of 526 vector classes
+served (613 of 919 covered); the asserting remainder
+is exactly the 306 named (FP 101 → V-4; 134
+stub-bodied LSU-in-VV + 64 VEC_LSU → V-3; the 7
+exclusions → V-5). V-2.0: SIMM3 → [17:15] at the .isa
+source; the Vmv2r/4r/8r bodies rewritten to form A
+(low-register copy, group tails commented as
+unimplemented under the single-dest contract; classes
+stay unadmitted); the 371,653-word decode comparison
+shows 19,456 transitions, ALL inside the vmv family
+(STOP-5 clear); vecfix's population pin re-stated.
+V-2a (core 92): the VTYPE helpers emitted flat in the
+Int[128] domain (get_vlmax = (vlen·num)//(sew·den),
+vlen default bound at generation); gen_sb_tables
+DEFAULT_SRC re-sourced (vl → snap.old_vl, vtype →
+snap.old_vtype, vm → word bit 25, scalar_val →
+_od(od, 0); STOP-2 census precondition verified);
+admission by name to 93; the sbfix/zcmpfix/vecfix
+boundary arms re-pinned Vadd_vv → Vfadd_vv; fixture
+vecaluA 2,790 four-land cases 0 mismatches +
+monolithic spot-check 24/24. V-2b (width 74): the
+priced sew=64 contingency fired — 38 of 74 classes
+mismatched at sew=64 only, bridge 0 — and was landed
+as priced, never by shrinking the grid: the width-edge
+family in static_backend.py around the flat helper
+sb_vec_pow2 (2**e mod 2**128, exact at e = 128): the
+sew*2 mask/sign-dance sites route through it, wide
+get_element shifts turn logical (sign fill masked),
+undanced wide locals' body shifts turn logical
+(danced locals keep arithmetic), and ordering
+compares over taint-propagated wide values take the
+sign-bit-flip form; vecaluB 2,055 cases 0 mismatches.
+V-2c (mask/permute 53): the `.value` transform rule
+(vec_params plumbed from cat_vec; pre-admission
+emission byte-identical) and the get_element range
+guard the batch-C differential caught (Codon masks
+Int[128] shift amounts mod 128 — Vrgatherei16's
+16-bit index reads under a sew=8 vl reached shift
+240; shift ≥ VLEN now yields element 0); admission
+to 220 (499 compute functions, 0 deferred); vecaluC
+1,633 cases 0 mismatches incl. the vtype helper pin
+(32 (vsew, vlmul) encodings through Vrgather_vv);
+vecaluA/B re-run green against the guarded .so;
+docstring truth 525 → 306 in the dialect + bridge
+(the decline example is Vfadd_vv now); covers()
+audit PASS (919 classes, 613 served, the uncovered
+set exactly the 306 named). Verification at every
+stage: sweep zero-delta 693 / 139 / 24 (per-root
+reports byte-identical), battery exactly
+3,510 / 0 / 3, run_builds 25 / 0 / 0, regen_check
+PASS, abi diffs confined to VEC_ALU_VV tags,
+isa_header.py / decoder.py byte-identical, standing
+fixtures PASS (with the 2a re-pins), demo (79, 5) +
+FTQ PASS. Still owed: V-2.5 (data path + R1, which
+deletes the R2 boundary), V-3, V-4, V-5; the
+Zcmt-enablement ruling; the commit/push rulings.
+UNCOMMITTED.
+
+## V-2.5 — the data-path program (2026-12-08) — LANDED + VERIFIED, UNCOMMITTED
+
+Ruled as priced (v25_pricing.md; vl/vtype deferred
+under (c), (a) queued as V-2.6). 2.5a (oracle):
+pyisa's Phase A reader completed spec-driven —
+v0/vec_src_2/scalar_val filled by srcRegSpecs
+position, vm from machInst bit 25, the idx>0 guards
+that zeroed genuine v0 sources dropped; probe found
+the old positional fill also wrong for [VS2]-only
+forms (.vi bodies read vec_src_1). Reader fixture
+49/49 (30 full-state, 19 pinned-divergent).
+STOP-1 fired as priced: the phased bodies build a
+fresh VecBits, so elements outside a body's write
+set return zero where monolithic execute()
+preserves the old vd — named as the V-5 oracle
+defect, pinned in the fixture's divergent shape.
+2.5b (operand channel): snapshot phys_mask_reg;
+RO base pack hook (identity outside the vector
+cluster); the RO-Vector pack (five spec-position
+layouts over the 220, census-verified, Vmv_v_v the
+named [VS1]-only exception, v0 via bypass/rf_read,
+8-lane layout [src0, src1, v0, src2] + scalar
+overlay); _build_operands DELETED (−290; the CL
+spec names it only inside the stale pre-seam §3.2
+flow — staleness note in v25_record.md). Pack block
+tests +9. vecpath Python arm green end-to-end vs
+the oracle. vl/vtype has NO home in the model
+under (c): the fixture stamps old_vl/old_vtype;
+THE PRODUCTION FLOW COMPUTES VECTOR INSTRUCTIONS
+AT vl=0 until V-2.6 lands ruling (a) (CSRFile
+0xC20/0xC21 + 0xC22 seed + RO stamp rail +
+Commit-ordered writeback via ADR 0040
+trap_updates; its landing must demonstrate the
+Execute-vs-Commit window, not assume it). 2.5c
+(R1): FUDestResult.data folded to VecValue (the
+ExtractedResult split stays), four VecValue(...)
+wrap sites, _copy_vec_dest undecorated — the R2
+raising stub greps OUT of FUPool's engine (0
+occurrences); gen_engine gained the VecValue call
+fold (source VecValue(x) → Int[VLEN](x), the
+annotation fold's sibling) plus a literalize
+companion (nested factory defaults carry
+Int[VLEN] literals for VecValue-annotated fields).
+The compiled arm exposed a latent seam-era defect:
+FUOperandReq.operands_data's factory default was
+[0]*4, truncating lanes 4..7 (v0, vec_src_2) at
+every compiled export surface — widened to [0]*8
+(MaxSrcRegs × VLEN//64 lanes, derivation on the
+field). fubuild's Vmv1r_v boundary arm is a full
+data arm (vec_abort.py retired); vecpath compiled
+arm green (compiled bundles == Python field-by-
+field, PRF tail == oracle shadow). Verification:
+battery 3,510 → 3,519 / 0 / 3 (the +9 are the pack
+block tests, named in the record), sweep zero-delta
+693 / 139 / 24 in counts at every stage,
+run_builds 25 / 0 / 0, regen_check PASS, demo
+(79, 5) + FTQ byte-identical PASS, standing
+fixtures PASS (sbfix's roundtrip restored to its
+V-2-era baseline by a rider — it was the deleted
+function's last consumer, missed at pricing;
+scfix's no-handle arm stale since V-2a, both noted
+in the record as owed fixture debt). Asserting set
+unchanged at 306. Record: v25_record.md.
+UNCOMMITTED.
+
+## V-2.6 — the vl/vtype home (2026-12-08) — LANDED + VERIFIED, UNCOMMITTED
+
+Ruled as priced (v26_pricing.md; ruling (a)).
+2.6a (oracle rider): pyisa's phased vsetvl path
+made real — the phase_executor rider as priced
+(reader src guards; Phase C writer vtype key
+0x0C1 → 0xC21, both `!= 0` guards dropped) plus
+the evidence-driven expansion in the same defect
+family: the reader fills src_val_0/src_val_1 and
+the writer's dest from the machInst fields, the
+VectorConfDeclare template tail constructs the
+result (the generated computes returned
+all-default zeros before — the model's vsetvl rd
+writeback through the dialect was 0 in every land,
+masked by posture (c)), the static_backend
+dead-computation shortcut no longer fires for
+keyword-carrying handler calls, and get_new_vl /
+get_new_vtype gained flat Int[128]-domain forms
+(oracle-faithful: vill is never set). readerfix
+72/72 (23 SYSTEM_VSETVL cases, all phased, 0
+fallback). 2.6b (state home + writeback):
+CSRFile 0xC20/0xC21 are real trap-writable
+entries (TRAP_WRITE_KEYS 12 → 14), 0xC22 vlenb
+seeded at reset from the config (16), read-only
+by discipline; ExtractedResult gains new_vl /
+new_vtype; FUPool's SYSTEM_VSETVL site builds
+bundle.trap_updates = {0xC20, 0xC21} (fault-
+gated); ROB head-info flattens the pair; Commit
+applies it at the batch retire walk (fp_dirty
+precedent, with the priced rdy-hold). 2.6c
+(stamp + mark + fixture): ReadOperandBaseCL
+stamps old_vl/old_vtype from committed CSRFile
+state for VEC_ALU_VV and SYSTEM_VSETVL (one base
+site, both consumers); Decode marks the
+funct3=111 OP-V family serialize-after (the
+csrw EXTENSION 2 mechanism); vecpath converts
+to interleaved vsetvl + vector ops through RO +
+FUPool in both arms, trap_updates compared by
+CONTENT in the compiled arm, end state PRF +
+CSRFile vl/vtype == the oracle's. THE (c)
+POSTURE IS RETIRED: the production flow stamps
+and updates vl/vtype — vector instructions
+compute at their architected vl. Two findings
+named in v26_record.md: the pricing's Int-cluster
+routing premise fails against the model's opclass
+table (sb_decode_opclass gives SimdAddOp →
+Vector cluster; the stamp is in the shared RO
+base, so no model change resulted), and the
+vsetvl family's register operands are declared
+nowhere (pyisa classes and the model's decode
+tables both return no src/dest regs for the
+family), so the production AVL/vtype operand
+feed and the rd writeback have no Rename path —
+the fixture fills the implicit operands from the
+machInst fields (readerfix pattern); fixing the
+production feed is a gen_sb_tables matter, posed
+as its own question. Verification: battery
+3,519 → 3,531 / 0 / 3 (delta = the 12 new block
+tests only, named in the record), sweep
+zero-delta 693 / 139 / 24 with every per-root
+hold exact, run_builds 25 / 0 / 0, asserting set
+unchanged at 306, regen_check PASS, demo (79, 5)
++ FTQ differential PASS (engine delta confined
+to the schedule-permutation class). Record:
+v26_record.md. UNCOMMITTED.
+
+## VSETVLFEED — the vsetvl production-feed fix (2026-12-08) — LANDED + VERIFIED, UNCOMMITTED
+
+The V-2.6 finding is closed: the vsetvl family
+declares its register operands everywhere. Root
+cause was a scanner gap, not a missing declaration:
+pyisa derives each class's src/dest specs by
+scanning its .isa body, and the VConfOp bodies —
+written in the xc dialect — fell through two gaps
+in the parser's xc→fragment scan-rendering bridge
+(the gate fired only for vec-element bodies, and
+there was no dest rendering for xc.set_int_reg).
+The fix completes the bridge in isa_parser.py
+(+19/−3: gate widened to the scalar xc idioms,
+`xc.set_int_reg(RD…)` rendered as `Rd = 0`) — the
+only production-code change; the .isa bodies are
+untouched and every downstream artifact moved by
+regeneration. STOP-1 held exactly: regen delta =
+the probed itemization (isa_header 39, decoder.py
+40, static_isa.codon 11 diff lines, abi
+byte-identical); the model's decode tables change
+semantically at exactly tags 768–770 (Vsetivli
+[]/["RD"], Vsetvl ["RS1","RS2"]/["RD"], Vsetvli
+["RS1"]/["RD"]); static_isa_tables.py and
+static_isa_compute.py byte-identical;
+libstatic_isa.so rebuilt (127 sb_ symbols).
+vecpath's machInst hand-fill block is deleted
+(−29 lines) — the family now flows through the
+generic construction in both arms, which PASS.
+New word-level fixture vsetvlfeed: snapshots built
+from the production tables only (never a machInst
+fill), under a free-pool rename discipline with
+Decode's x0-discard; 105 grid cases + an
+interleaved vadd.vv stream (Python arm) and 15
+compiled-carrier cases, rd writeback and CSRFile
+vl/vtype compared against the monolithic oracle
+per instruction. Block tests +6 (Decode +3,
+Rename +3). Verification: battery 3,531 → 3,537 /
+0 / 3 (per-dir delta exactly the new tests),
+sweep zero-delta 693 / 139 / 24, run_builds
+25 / 0 / 0, asserting set unchanged at 306,
+regen_check PASS, readerfix 72/72 unmodified,
+vecfix/vecaluA/B/C/fubuild PASS, demo (79, 5) +
+FTQ PASS. Cm_mvsa01/Cm_mva01s (fixed architectural
+registers) stay out of scope per STOP-3. The ELF
+suites were not run; the first -p-/-v- run after
+this landing is where vsetvl executes end-to-end
+in anger. Record: vsetvlfeed_record.md.
+UNCOMMITTED.
+
+## V-3 — VECTOR LSU (2026-12-08) — LANDED + VERIFIED, UNCOMMITTED; STOP-4 fired (strided 32 excluded)
+
+V-3a (oracle + seam) serves 32 population-A classes
+(Vl{1,2,4,8}re{16,32,64}_v, Vle{8,16,32,64}_v,
+Vle{8,16,32,64}ff_v, Vloxei/Vluxei{8,16,32,64}_v,
+Vse{8,16,32,64}_v): pyisa reader completion by spec
+position (the V-2.5a pattern), the `.append`
+transform rule and `_body_result_class` (B1) in
+static_backend, category admission by name,
+gen_sb_tables' DEFAULT_SRC `base` entry,
+`elem_sizes` declared on the model's ComputeResult,
+libstatic_isa.so rebuilt (141 sb_ symbols), regen
+byte-stable outside the two new categories. The
+fault posture lands as the oracle has it (pyisa
+memory never faults; vle*ff = regular load; no body
+reads the mask; vstart absent everywhere — deferral
+recorded). STOP-4 fired for the 32 strided classes
+(Vlse{8,16,32,64}_v + Vlsseg{2..8}e{8,16,32,64}_v):
+the xc→fragment transform collapses every
+get_int_reg read to the single scalar_val, so phased
+compute uses base as stride (probe-pinned); the
+classes leave the served set, the defect (no
+per-source scalar sourcing in the transform) is
+named and queued to V-5 with the population-B
+ruling family. Two further defects: the store_data
+list/scalar name collision (fixed in gen_sb_tables
++ the bridge — the list rides vec_store_data), and
+the vlNre (N>1) monolithic register-group defect
+(pinned, not fixed; owned by the register-group
+program / V-5). V-3a bars: battery 3,537 / 0 / 3,
+sweep 693 / 139 / 24 zero-delta, run_builds
+25 / 0 / 0, regen_check PASS, readerfix 108/108
+(LSU arm added), veclsu seam fixture 396 cases
+four-land exact.
+
+V-3b (model channel) takes 23 single-dest classes
+end-to-end (vle/vleff/vluxei/vloxei/vl1re/vse; the
+9 vlNre group classes are seam-served only): the
+RO-Mem pack (spec positions recovered from
+per-source reg_class; loud assert outside the
+closed census; the STD intercept recovers the full
+VecValue from the packed lanes), the stamp gate
+extended to the LSU categories, FUCompleteBundle's
+vec list fields (ExtractedResult not widened) and
+the vec siblings of the ADR 0030 FUPool→LSQ fire,
+the lists riding a VecLsuPayload dataclass
+(export-ABI representability; VLMAX-capacity list
+defaults), the sequential per-element walker in
+LSQParent over the existing DTLB/DCache ports
+(translate responses diverted in the parent's
+drain — no LQCore gate needed, the entry never
+becomes eff_addr_valid; DCache responses diverted
+at the parent's new dcache_load_resp bridge on the
+cflow_hint walker marker; completion through the
+existing resp currency; zero-base assembly, the
+STOP-1 convention), and SQStore's own walk
+(set_vec_payload as a direct entry write, the
+set_phys_addr divert, per-element writeback drain,
+per-element ack counting). Verification: veclsu
+model fixture 23/23 end-to-end vs the monolithic
+oracle; fuvec compiled-carrier fires identical +
+replay to the same end state (3/3); battery
+3,548 / 0 / 3 (delta exactly the 11 new block
+tests); sweep zero-delta 693 / 139 / 24 with
+per-class counts identical to V-3a; run_builds
+25 / 0 / 0; regen_check PASS; covers() audit:
+served 220 → 252 (645 of 919), asserting remainder
+exactly 274 (FP 101 + population B 134 + strided
+32 + 7 exclusions); standing fixtures PASS, demo
+(79, 5) + FTQ PASS. Population B untouched.
+Record: v3_record.md. UNCOMMITTED.
+
+V-4 (2026-12-08, ruled "Land V-4 as priced
+(V-4a → V-4b → V-4c)"): vector FP — the prologue
+completion (SBFloat __truediv__/__neg__/__abs__,
+the (−0)+(−0) zero-sign correction in __add__,
+sb_round_dbl wrapping every FP BinOp so the
+compiled land rounds per-step exactly like
+Python, sb_sqrt_dbl, sb_isinf/sb_isnan/
+sb_copysign/sb_float_from_int/sb_float_lit/
+sb_widen4096) and the static_backend vecfp
+transform (bits_to_float/float_to_bits to the tag
+forms, float()/int() rules, math.* rules, FP
+type tracking), admission by name of the 49
+V-4a classes; then the VD two-half fix
+(isa_parser rule 8 → vec_src_2, blast radius
+exactly 8 reads; phase_executor fills vec_src_2
+per the VD spec; regen_check PASS) and admission
+of the 51 V-4b classes (FMA, widening MAC,
+converts, reductions); then the model channel:
+ReadOperandVectorCL's FP pack arms ([VD,VS1,VS2]
+→ [2,0,1], [VD,RS1,VS2] → [2,−1,1],
+[VS1,RS1,VS2,VS3] → [0,−2,1,2] with the scalar
+diverted to lane 8, keyed on pyisa_class as
+literal equality chains — set membership breaks
+the interning closure) and gen_sb_tables
+disposition (a) (the generated VV arm sources
+scalar_val per-tag through _sb_vv_scalar: od[8]
+for the 8 FMA .vf tags). Served oracle-faithfully
+with divergences named, not fixed (vfclass bits,
+vfncvt_rod, vfrec7/vfrsqrt7 exact forms, the
+.vf INT-file provenance; NaN payloads and the
+oracle's raise domains out-of-grid and pinned;
+frm and fflags need nothing). New fixtures
+vecfpA (2,495 cases), vecfpB (1,983 cases),
+vecfpC (end-to-end, both arms; the compiled
+arm pins the gen_engine feed-slot bound —
+operands_data flattens to the default's 8 slots,
+so the FMA .vf lane 8 cannot cross into the
+compiled carrier — at its exact shape);
+readerfix FP arm 148/148 with three pinned
+pyisa cross-land divergences (compare/slide .vf
+FP-file provenance, the .wf monolithic
+non-computation, the .vf MAC monolithic
+no-write). Verification: battery 3,554 / 0 / 3
+(+6 exactly, the ReadOperand FP pack tests);
+sweep zero-delta 693 / 139 / 24; run_builds
+25 / 0 / 0; regen_check PASS; fp_diff
+1,125,300 / 0; covers() audit: served 252 → 352
+(745 of 919), asserting remainder exactly 174
+(population B 134 + strided 32 + 7 exclusions +
+Vfmv_f_s, never admitted — V-5 recategorization
+rider); standing fixtures PASS, demo (79, 5) +
+FTQ PASS. End-to-end scope: 100/100 FP classes
+in the model channel, 92/100 through the
+compiled carrier (the 8 FMA .vf blocked by the
+named feed bound). Record: v4_record.md.
+UNCOMMITTED.
+
+V-5 — CLOSE-OUT (2026-12-09, ruled V5-R1 = (c)
+split by completion shape, V5-R2 = (a) fix
+tail-zeroing at the source; staged V-5a → V-5f):
+the (V) program CLOSES. V-5a: the operands_data
+capacity truth-up ([0]*11 — 8 dialect lanes + the
+FMA .vf scalar lane + the vd pair; the
+translator-side generalization stays rejected)
+flips vecfpC's compiled-replay pin (FP compiled
+scope 100/100), and the _rewrite_xc_calls
+per-source scalar dispatch (rs2-shaped get_int_reg
+args → operands.src_val_1; census exactly the 32
+strided sites) re-admits the 32 strided classes
+(STOP-2b held exactly: execute() bodies
+byte-identical, abi +32). V-5b (R2 (a)): the
+phased prologue seeds result_vec from the new
+reader-filled vd operand; the model chain
+(snapshot phys_old_dest_reg — RenameMap's
+rename_prev_phys_reg through Rename/Dispatch —
+the Vector pack at lanes 9..10, the Mem pack at
+6..7 for loads, FUPool's vec_old_vd latch,
+LSQParent's walker seed with masked-placement
+assembly) carries the same seed, and every served
+family re-arbitrates at FULL-WIDTH equality (the
+19 STOP-1 pinned-divergent readerfix cases flip
+to exact; judgment call recorded: vd added only
+to VecAluVVOperands — the parser categorizes every
+non-memory vector class VEC_ALU_VV, so the four
+sibling dataclasses serve no generated class).
+V-5c: the recategorization rider — a VD-local
+scalar write renders as a dest in the scanner
+bridge (the vsetvlfeed precedent), a single
+scalar-dest vector class categorizes
+VEC_EXTRACT_TO_SCALAR, its operands dataclass and
+reader are completed, and Vmv_x_s / Vcpop_m /
+Vfirst_m / Vfmv_f_s are admitted with a compiled
+carrier differential (vecext, 54 cases × 4 lands;
+the arbitration caught and fixed the extract
+writer's missing FD dispatch); Vcompress_vm joins
+the VV allowlist (veccomp, 45 × 4). V-5d: the
+OPFVF investigation (STOP-8b, mirrored) — Spike's
+VI_VFP_WF_LOOP_WIDE reads vs2 at the double width
+for .wf, so the pricing's dsew token is a red
+herring and both lands' bodies are spec-correct;
+the widening .wf pair and the widening-MAC .vf
+family diverge ONLY through the .vf provenance
+pin (8d), and readerfix's pins are re-expressed in
+the provenance form with FP-seeded agreement
+checks (FP arm 12 → 15). Item 9 lands
+description-side (no STOP-9 fallback): operands
+.isa gains 'Rp1b' (the bare RP1 field), the fixed
+a0/a1 operands take the A0Reg/A1Reg constant-field
+form (runtime accessors + _SPECIAL_REGS,
+gen_sb_tables _DECODE_CONST_FIELDS, the isa_header
+import list — the StackPointerReg precedent in
+all three places), the scan-lines bridge renders
+the pair's register shapes gated on its bits(9,7)
++ bits(4,2) signature, _read_zcmp_mv becomes the
+generic spec-driven fill (its hardcoded a0/a1 was
+wrong for cm.mva01s), and the templates bind dest
+operand names for the generated write section;
+ccmv fixture 72 cases × 4 lands, Decode tests +2.
+Observed and named, not fixed: the pair's slot-0
+register is the raw RP1 field in pyisa's bodies
+where Spike (RVC_R1S) and gem5 C++ (StackRegs)
+both apply the +8 mapping — an oracle-semantics
+question for a future ruling; the declaration
+follows the bodies, as priced. V-5e (R1 (c)): the
+15 single-dest population-B bodies authored at
+the .isa source (vsse/vsuxei/vsoxei mirrored from
+vlse/vluxei/vloxei, vl1re8 from vl1re16, vlm/vsm
+byte-granular at ceil(vl/8)) with the store-side
+operand contract completed (dataclass fields,
+spec-driven store reader, the RO-Mem pack's
+strided/indexed store shapes with the
+category-relative idx lanes); veclsu seam fixture
+79 classes, model fixture 42 classes 0 failures
+incl. the mask pair's ceil edge. V-5f: sbfix's
+roundtrip comparison learns the S-B split and
+both no-handle arms re-pin to Vmv2r_v (scfix's
+arm made gating); the exceptions audit runs in
+both directions. FINAL ACCOUNTING: served 404 of
+526 vector classes (VEC_ALU_VV 321,
+VEC_EXTRACT_TO_SCALAR 4, VEC_LSU_UNIT_STRIDE_LOAD
+62, VEC_LSU_UNIT_STRIDE_STORE 17), covered 797 of
+919; exceptions exactly 122, every one named with
+its owner — the register-group / LMUL program:
+segment loads/stores 112 (Vlseg/Vsseg/Vssseg),
+whole-register group loads at EEW8 3 (Vl2re8_v,
+Vl4re8_v, Vl8re8_v), whole-register group stores
+4 (Vs1r_v, Vs2r_v, Vs4r_v, Vs8r_v), register-group
+moves 3 (Vmv2r_v, Vmv4r_v, Vmv8r_v). Two named
+oracle pins stand (classes served): (8a) the
+vlNre monolithic register-group defect (phased
+lists are the serving oracle; LMUL-owned), (8d)
+the .vf scalar provenance divergence (the seam
+follows the phased reader's uniform INT
+provenance; reopening is a semantics ruling).
+The registry lives in static_isa_dialect's
+boundary note and is enforced by the audit
+fixture. (The pricing table's parenthetical
+covered figure for R1(c), 779, undercounts the
+abi measure by 18; the served 404 and exceptions
+122 agree with the abi exactly.) Verification at
+the close: battery 3,565 / 0 / 3 (V-5's priced
+new tests: +5 V-5b pack/walker, +2 V-5c extract
+pack, +2 V-5d Decode, +2 V-5e store pack, over
+the 3,554 V-4 close); sweep zero-delta 693 / 139
+at every stage; run_builds 25 / 0 / 0;
+regen_check PASS at every regen with deltas
+itemized to the named classes; standing fixtures
+PASS incl. the repaired sbfix/scfix; demo (79, 5)
++ FTQ PASS. POST-CLOSE OBLIGATIONS (not landing
+bars): the ELF -p- (204) / -v- (173) suites have
+never run against the (V) stack — the first run
+needs the user's explicit go-ahead and produces
+the no-handle dependency map; a commit/push
+ruling for the whole uncommitted stack (step-1
+socket through V-5) is still owed; the LMUL
+program owns the 122 exceptions, the vlNre pin,
+and multi-dest completion currency. Record:
+v5_record.md. UNCOMMITTED.

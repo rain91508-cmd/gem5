@@ -638,6 +638,9 @@ class IEWCL(Component):
         # --- Internal wiring: FUPool -> LSQ (ADR 0030: direct eff_addr) ---
         s.fu_pool.fu_complete_lsq_load //= s.lsq.execute_load
         s.fu_pool.fu_complete_lsq_store //= s.lsq.execute_store_addr
+        # V-3b: the vec siblings (list payloads).
+        s.fu_pool.fu_complete_lsq_vec_load //= s.lsq.execute_vec_load
+        s.fu_pool.fu_complete_lsq_vec_store //= s.lsq.execute_vec_store
 
         # --- Internal wiring: FUPool -> IQ (ADR 0033 §10: fu_real_complete) ---
         # FUPool fires fu_real_complete(cluster_id, iq_local_id) for:

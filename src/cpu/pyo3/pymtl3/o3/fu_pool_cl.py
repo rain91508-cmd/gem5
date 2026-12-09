@@ -29,6 +29,7 @@ cl_checker --fv-strict compliance:
 import os
 import sys
 from enum import Enum
+from typing import List
 
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
@@ -89,6 +90,7 @@ from pyisa.riscv.riscv_isa import RiscvISA
 # flat ComputeResult contract — no pyisa import on the model
 # path, and no ImportError fallback (the module is in-tree).
 from .interfaces.compute_result_ifc import (
+    VecValue,
     extract_results as _extract_results,
 )
 from pymtl3 import (
@@ -121,10 +123,14 @@ from .interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     FUDestResult,
     ROInstExecutedReq,
+    VecLsuPayload,
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
 from .interfaces.iq_issue_ifc import MemUopType
-from .interfaces.static_isa_dialect import sb_compute_or_fault
+from .interfaces.static_isa_dialect import (
+    sb_compute_or_fault,
+    sb_validate_csr_access,
+)
 from .params import O3Params as P
 
 
@@ -307,6 +313,40 @@ def _nan_box_fp_operand(val, width, seq=None):
     return val
 
 
+def codon_cl_python_only(arg=None):
+    """Marker for the codon_cl translator (see gen_engine):
+    a def carrying this decorator exists only in Python
+    land - the translator never walks its body and emits a
+    stub in its place. The bare form's stub returns the
+    return type's zero value; the string form
+    (@codon_cl_python_only("message")) makes the stub
+    raise AssertionError with that message instead - a
+    loud, named boundary rather than a silent zero."""
+    if callable(arg):
+        return arg
+
+    def wrap(fn):
+        return fn
+
+    return wrap
+
+
+def _copy_vec_dest(bundle, extracted, dest_count):
+    """Copy a vector completion's dest value into the
+    bundle (V-1 link 8). result_data[0] takes the
+    extraction's vec_dest_val, valid = (0 < dest_count) -
+    the write the scalar dest_vals loop performs for
+    every other category. The copy is an ordinary
+    function in both lands: R1 (V-2.5c) folded
+    FUDestResult.data to VecValue, so the value crosses
+    the dest channel at full width in compiled land
+    too. (At V-1 this copy was the R2 boundary - a
+    python-only raising stub in compiled land, because
+    the channel was i64; the fold deleted the boundary.)"""
+    bundle.result_data[0].valid = 0 < dest_count
+    bundle.result_data[0].data = extracted.vec_dest_val
+
+
 class FUPoolCL(Component):
     """FUPool CL (Spec: FUPool_Block_Spec.md).
 
@@ -319,7 +359,7 @@ class FUPoolCL(Component):
     Layer 5: @update_ff shifts pipelines, commits allocations
     """
 
-    def _fu_operand_impl(s, cluster_name,req):
+    def _fu_operand_impl(s, cluster_name: str, req):
         """Process a fu_operand request (Spec §3.2).
 
         Calls sb_compute_or_fault + extract_results(), stores
@@ -364,6 +404,13 @@ class FUPoolCL(Component):
             bundle.fault_info.fault_addr = 0
             bundle.fault_info.fault_addr2 = 0
             bundle.fault_info.fault_inst = 0
+        # V-3b: same stale-clear discipline for the vec-LSU
+        # list payload (set only by the two vec categories at
+        # populate time below).
+        bundle.vec_eff_addrs = []
+        bundle.vec_store_data = []
+        bundle.vec_elem_size = 0
+        bundle.vec_is_lsu = False
 
         if req.squashed:
             # Squashed bypass: skip compute, set squashed=True
@@ -499,7 +546,16 @@ class FUPoolCL(Component):
             # CSR legality check (FUPool §2.4 / Commit §3.6): use
             # pyisa's existing validate_csr_access mechanism instead
             # of a parallel whitelist (Trap #5: don't add a parallel
-            # mechanism when an existing one already works).
+            # mechanism when an existing one already works). The
+            # call goes through the dialect entry
+            # sb_validate_csr_access (V-1 link 7): pyisa's
+            # classmethod is pure over its _CSR_INFO table, so
+            # the entry serves the same five rules over the
+            # generated flat form of that table — the same
+            # mechanism, in the form compiled land can call
+            # (a method call on the pyisa class has no dialect
+            # form). Only _ok is consumed here, as before
+            # (_err / _min_priv were bound and never read).
             # is_write = inst.csr_write_valid, set by compute() with
             # the exact funct3/rs1 semantics: Csrrw/Csrrwi always
             # write (True); Csrrs/Csrrc write only when RS1 != 0;
@@ -517,13 +573,11 @@ class FUPoolCL(Component):
             ):
                 _csr_num = req.inst.csr_num or result.csr_num
                 _priv = req.inst.priv_mode
-                _ok, _err, _min_priv = (
-                    RiscvISA.validate_csr_access_for_prv(
-                        _csr_num,
-                        is_write=req.inst.csr_write_valid,
-                        current_prv=_priv,
-                        rv_type=RiscvISA.RV64,
-                    )
+                _ok, _min_priv = sb_validate_csr_access(
+                    _csr_num,
+                    req.inst.csr_write_valid,
+                    _priv,
+                    RiscvISA.RV64,
                 )
                 if not _ok:
                     result.fault_detect = True
@@ -709,6 +763,20 @@ class FUPoolCL(Component):
             # the flat ComputeResult; in-tree, always returns an
             # ExtractedResult).
             extracted = _extract_results(category, result)
+            # V-2.6: a benign vsetvl's state update rides the
+            # same per-CSR dict kind as the trap/return updates
+            # above (ADR 0040): {0xC20: new_vl, 0xC21: new_vtype}
+            # -> WB -> ROB -> head-info -> Commit's batch-end
+            # trap_write. The fault gate is load-bearing: a
+            # faulting vsetvl takes Commit's head-time exception
+            # path and must not update state. (vsetvl is not a
+            # trap/return instruction, so this never collides
+            # with the Mechanism-1 dict above.)
+            if category == "SYSTEM_VSETVL" and not extracted.fault_detect:
+                bundle.trap_updates = {
+                    0xC20: extracted.new_vl,
+                    0xC21: extracted.new_vtype,
+                }
             # M4 (plan-set 2026-09-02 Problem B, RESIDUAL #3 round-4,
             # grill-authorized 2026-09-04): PC-representation
             # invariant — normalize the resolved branch redirect
@@ -835,8 +903,56 @@ class FUPoolCL(Component):
                                 _rd_val |= 0xFFFFFFFFFFFF0000
                             else:
                                 _rd_val |= 0xFFFFFFFF00000000
-                    bundle.result_data[d].data = _rd_val
+                    bundle.result_data[d].data = VecValue(_rd_val)
+                # Vec dest arm (V-1 link 8): the five vec
+                # categories' dest value rides
+                # extracted.vec_dest_val, not the scalar
+                # dest_vals channel (its [0] slot above is a
+                # placeholder the arm overwrites with the real
+                # value). The copy goes through _copy_vec_dest,
+                # an ordinary function in both lands since R1
+                # (V-2.5c) folded the dest channel to VecValue.
+                if category in (
+                    "VEC_ALU_VV",
+                    "VEC_ALU_VX",
+                    "VEC_MASK",
+                    "VEC_WHOLE_REG_MOVE",
+                    "VEC_SCALAR_MOVE",
+                ):
+                    _copy_vec_dest(
+                        bundle, extracted, req.dest_count
+                    )
                 bundle.eff_addr = extracted.eff_addr
+                # V-3b: the vec-LSU categories' list payload
+                # routes from the raw ComputeResult (the
+                # extractor's eff_addr[0] reduction above is
+                # for every other consumer; ExtractedResult is
+                # NOT widened).  elem_sizes is uniform per
+                # class; a vl=0 instruction carries empty
+                # lists and vec_elem_size 0 - the LSQ walker
+                # completes it immediately, no element walks.
+                if category in (
+                    "VEC_LSU_UNIT_STRIDE_LOAD",
+                    "VEC_LSU_UNIT_STRIDE_STORE",
+                ):
+                    bundle.vec_eff_addrs = list(result.eff_addrs)
+                    bundle.vec_store_data = list(
+                        result.vec_store_data)
+                    bundle.vec_elem_size = (
+                        result.elem_sizes[0]
+                        if result.elem_sizes
+                        else 0
+                    )
+                    bundle.vec_is_lsu = True
+                    if category == "VEC_LSU_UNIT_STRIDE_LOAD":
+                        # V-5b: the RO-Mem pack rides the old
+                        # vd at lanes 6..7 of the req; it seeds
+                        # the LSQ walker's assembly through
+                        # the payload built at fire time.
+                        bundle.vec_old_vd = (
+                            req.operands_data[6]
+                            | (req.operands_data[7] << 64)
+                        ) if len(req.operands_data) > 7 else 0
                 bundle.fault_detect = extracted.fault_detect
                 bundle.fault_type = extracted.fault_type
                 bundle.branch_taken = extracted.branch_taken
@@ -887,17 +1003,17 @@ class FUPoolCL(Component):
                         if _cat == "CSR" or (
                             _cat and _cat.startswith("CSR_")
                         ):
-                            bundle.result_data[_fd].data = (
+                            bundle.result_data[_fd].data = VecValue(
                                 extracted.new_csr_val & 0xFF
                             )
                         else:
-                            bundle.result_data[_fd].data = (
-                                _fflags_cur
-                                | (
-                                    extracted.flags
-                                    & 0x1F
+                            bundle.result_data[_fd].data = VecValue(
+                                (
+                                    _fflags_cur
+                                    | (extracted.flags & 0x1F)
                                 )
-                            ) & 0xFF
+                                & 0xFF
+                            )
                         bundle.result_data[_fd].valid = True
 
                         break
@@ -1104,310 +1220,20 @@ class FUPoolCL(Component):
         # at fu_real_complete fired by LSQ) - LDA has phys-reg dest.
 
 
-    def _fu_operand_int(s, req):
+    def _fu_operand_int(s, req: FUOperandReq):
         return s._fu_operand_impl(Cluster.INT, req)
 
-    def _fu_operand_float(s, req):
+    def _fu_operand_float(s, req: FUOperandReq):
         return s._fu_operand_impl(Cluster.FLOAT, req)
 
-    def _fu_operand_branch(s, req):
+    def _fu_operand_branch(s, req: FUOperandReq):
         return s._fu_operand_impl(Cluster.BRANCH, req)
 
-    def _fu_operand_vector(s, req):
+    def _fu_operand_vector(s, req: FUOperandReq):
         return s._fu_operand_impl(Cluster.VECTOR, req)
 
-    def _fu_operand_mem(s, req):
+    def _fu_operand_mem(s, req: FUOperandReq):
         return s._fu_operand_impl(Cluster.MEM, req)
-
-    def _build_operands(s,inst, operands_data):
-        """Build a category-typed Operands dataclass from raw operands_data.
-
-        D4: Handles all categories including LSU_* (STA/LDA uops route to
-        FUPool's AddressCalcFU per ADR 0027 Routing B; STD bypasses FUPool
-        via ReadOperandMemCL._route_handoff and goes directly to LSQ).
-        CSR/System → Int/Branch clusters per IQ spec §2.1.
-        Imports are at module level (no runtime ImportError catching).
-        """
-        category = inst.category
-        if category is None:
-            raise ValueError("Instruction has no category attribute")
-
-        od = operands_data  # shorthand
-
-        # SIG-B transport (design SS3, option i): the dynamic frm for
-        # the FPU categories rides the D9 implicit fflags source --
-        # the LAST operands_data slot (same slot/expression FUPool
-        # uses post-compute for the fflags dest). Its bits [7:5] are
-        # the speculative, program-order-correct frm. Default 0
-        # (= RNE) when the slot is absent.
-        _fflags_idx = max(0, inst.num_src_regs - 1)
-        _frm = (
-            (od[_fflags_idx] >> 5) & 0x7
-            if 0 <= _fflags_idx < len(od)
-            else 0
-        )
-
-        # --- Int cluster ---
-        if category == "INT_ALU_RR":
-            return IntAluRROperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                src_val_1=od[1] if len(od) > 1 else 0,
-            )
-        elif category == "INT_ALU_RI":
-            return IntAluRIOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                imm=inst.imm,
-            )
-        elif category == "LUI_AUIPC":
-            return LuiAuipcOperands(
-                pc_val=inst.pc,
-                imm=inst.imm,
-            )
-        elif category == "INT_ALU_CM_MVSA":
-            return IntAluCmMVSAOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-            )
-        elif category == "INT_ALU_CM_MV":
-            # C.MV (compressed register move): 1 src, 1 dest.  Its
-            # compute() produces an IntAluRRResult from src_val_0 only.
-            return IntAluRROperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                src_val_1=od[1] if len(od) > 1 else 0,
-            )
-
-        # --- CSR/System (Int cluster per IQ spec §2.1) ---
-        # csr_val is the OLD CSR value read by ReadOperand at Execute time
-        # (ReadOperand_Block_Spec §1.7, ADR 0011). It is NOT in operands_data
-        # (which holds only source-register values from PhysRegFile). Read
-        # it from the inst attribute set by ReadOperandBaseCL — same pattern
-        # as SYSTEM_PRIV's inst.mepc/inst.priv_mode above.
-        elif category == "CSR" or category.startswith("CSR_"):
-            _csr_src = od[0] if len(od) > 0 else 0
-
-            return CsrOperands(
-                src_val_0=_csr_src,
-                csr_val=inst.csr_val,
-            )
-        elif category == "SYSTEM_VSETVL":
-            return SystemVsetvlOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                src_val_1=od[1] if len(od) > 1 else 0,
-                old_vl=inst.old_vl,
-                old_vtype=inst.old_vtype,
-                imm=inst.imm,
-            )
-        elif category == "SYSTEM_FENCE":
-            return SystemFenceOperands(
-                pred=inst.fence_pred,
-                succ=inst.fence_succ,
-            )
-        elif category == "SYSTEM_FENCE_I":
-            return SystemFenceIOperands()
-
-        # --- Branch cluster ---
-        elif category == "BRANCH":
-            _bpc = inst.pc
-            _bv0 = od[0] if len(od) > 0 else 0
-            _bv1 = od[1] if len(od) > 1 else 0
-            return BranchOperands(
-                src_val_0=_bv0,
-                src_val_1=_bv1,
-                pc_val=_bpc,
-                npc_val=inst.npc,
-                imm=inst.imm,
-            )
-        elif category == "JUMP_JAL":
-            _pc = inst.pc
-            _imm = inst.imm
-            return JumpJalOperands(
-                pc_val=_pc,
-                npc_val=inst.npc,
-                imm=_imm,
-            )
-        elif category == "JUMP_JALR":
-            return JumpJalrOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                npc_val=inst.npc,
-                imm=inst.imm,
-                jvt=inst.jvt,
-            )
-        elif category == "JUMP_CJ":
-            return JumpCJOperands(
-                pc_val=inst.pc,
-                imm=inst.imm,
-                jvt=inst.jvt,
-            )
-        elif category == "JUMP_CJR":
-            return JumpCJROperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-            )
-        # --- System/Priv (Branch cluster per IQ spec §2.1) ---
-        elif category == "SYSTEM_PRIV":
-            return SystemPrivOperands(
-                priv_mode=inst.priv_mode,  # default M-mode for bare-metal
-                mepc=inst.mepc,
-                sepc=inst.sepc,
-                # Plan-set 2026-08-21 bad5: pass pre-extracted mstatus.TSR
-                # so Sret.compute can gate on TSR=1 in S-mode.
-                mstatus_tsr=inst.mstatus_tsr,
-            )
-        elif category == "SYSTEM_MISC_STUB":
-            return SystemMiscStubOperands()
-
-        # --- Float cluster ---
-        elif category == "FPU_RR":
-            # D8: 32-bit single / 16-bit half sources are NaN-boxed in
-            # the 64-bit reg.
-            _fp_w = _fp_inst_read_width(inst)
-            return FpuRROperands(
-                src_val_0=_nan_box_fp_operand(
-                    od[0] if len(od) > 0 else 0, _fp_w
-                ),
-                src_val_1=_nan_box_fp_operand(
-                    od[1] if len(od) > 1 else 0, _fp_w
-                ),
-                frm=_frm,
-            )
-        elif category == "FPU_RI":
-            _fp_w = _fp_inst_read_width(inst)
-            return FpuRIOperands(
-                src_val_0=_nan_box_fp_operand(
-                    od[0] if len(od) > 0 else 0, _fp_w
-                ),
-                frm=_frm,
-            )
-        elif category == "FPU_FMA":
-            _fp_w = _fp_inst_read_width(inst)
-            return FpuFMAOperands(
-                src_val_0=_nan_box_fp_operand(
-                    od[0] if len(od) > 0 else 0, _fp_w
-                ),
-                src_val_1=_nan_box_fp_operand(
-                    od[1] if len(od) > 1 else 0, _fp_w
-                ),
-                src_val_2=_nan_box_fp_operand(
-                    od[2] if len(od) > 2 else 0, _fp_w
-                ),
-                frm=_frm,
-            )
-        elif category == "FPU_COMPARE":
-            _fp_w = _fp_inst_read_width(inst)
-            return FpuCompareOperands(
-                src_val_0=_nan_box_fp_operand(
-                    od[0] if len(od) > 0 else 0,
-                    _fp_w,
-                    seq=inst.seqnum,
-                ),
-                src_val_1=_nan_box_fp_operand(
-                    od[1] if len(od) > 1 else 0,
-                    _fp_w,
-                    seq=inst.seqnum,
-                ),
-            )
-        elif category == "FPU_FLOAT_TO_INT":
-            # R6: FMV.X raw bit transfers carry the decode-stamped
-            # fp_raw_read marker (default OFF on the Instruction base
-            # class; stamped by ReadOperand for the FMV.X classes) and
-            # are EXEMPT from D8 NaN-box unboxing -- their compute
-            # bodies mask/sign-extend the raw low bits themselves.
-            # fcvt/fclass (marker OFF) keep the unboxing below.
-            if inst.fp_raw_read:
-                return FpuFloatToIntOperands(
-                    src_val_0=od[0] if len(od) > 0 else 0,
-                    frm=_frm,
-                )
-            # D8 read-side contract (R2-C): fcvt.w.s / fclass.s etc. read
-            # a 32-bit single NaN-boxed in the 64-bit reg -> unbox so the
-            # compute body's bits_to_float32(Fs1_bits) never sees a 64-bit
-            # value (struct 'I' format crash) and honors the canonical-qNaN
-            # rule on a non-0xffffffff box (canonical h-NaN 0x7e00 on a
-            # 16-bit read with a non-0xffffffffffff box — Zfh P10).
-            return FpuFloatToIntOperands(
-                src_val_0=_nan_box_fp_operand(
-                    od[0] if len(od) > 0 else 0,
-                    _fp_inst_read_width(inst),
-                ),
-                frm=_frm,
-            )
-        elif category == "FPU_INT_TO_FLOAT":
-            return FpuIntToFloatOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                frm=_frm,
-            )
-        elif category == "FPU_FLI":
-            return FpuFliOperands(imm=inst.imm)
-
-        # --- Vector cluster ---
-        elif category == "VEC_ALU_VV":
-            return VecAluVVOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                src_val_1=od[1] if len(od) > 1 else 0,
-            )
-        elif category == "VEC_ALU_VX":
-            return VecAluVXOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                src_val_1=od[1] if len(od) > 1 else 0,
-            )
-        elif category == "VEC_MASK":
-            return VecMaskOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-            )
-        elif category == "VEC_WHOLE_REG_MOVE":
-            return VecWholeRegMoveOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-            )
-        elif category == "VEC_SCALAR_MOVE":
-            return VecScalarMoveOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                src_val_1=od[1] if len(od) > 1 else 0,
-            )
-        elif category == "VEC_EXTRACT_TO_SCALAR":
-            return VecExtractToScalarOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-            )
-
-        # --- LSU (Mem cluster — AddressCalcFU per ADR 0027 Routing B) ---
-        # STA/LDA uops route here for eff_addr computation. STD bypasses
-        # FUPool via ReadOperandMemCL._route_handoff (goes to LSQ directly).
-        elif category == "LSU_INT_LOAD":
-            return LsuIntLoadOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-            )
-        elif category == "LSU_INT_STORE":
-            return LsuIntStoreOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                src_val_1=od[1] if len(od) > 1 else 0,
-            )
-        elif category == "LSU_FLOAT_LOAD":
-            return LsuFloatLoadOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-            )
-        elif category == "LSU_FLOAT_STORE":
-            return LsuFloatStoreOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                src_val_1=od[1] if len(od) > 1 else 0,
-            )
-        elif category == "LSU_ATOMIC":
-            # rv64ua: AMO compute() reads rs1 (base) + rs2 (data); produces
-            # LsuEaResult(eff_addr). The RMW happens in the LSQ at LQ
-            # completion (D4).
-            return LsuAtomicOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                src_val_1=od[1] if len(od) > 1 else 0,
-            )
-        elif category == "LSU_LR_SC":
-            # rv64ua: LR reads rs1 only; SC reads rs1 + rs2 (data). Both
-            # produce LsuEaResult(eff_addr); the reservation/result handling
-            # is in the LSQ.
-            return LsuLrScOperands(
-                src_val_0=od[0] if len(od) > 0 else 0,
-                src_val_1=od[1] if len(od) > 1 else 0,
-            )
-
-        # Unhandled category — fail hard (D3)
-        raise ValueError(
-            f"Unhandled category in _build_operands: {category}"
-        )
 
     def construct(
         s,
@@ -1487,7 +1313,7 @@ class FUPoolCL(Component):
         s.cfg_fu_latency_mem = _build_latency_list(cfg_fu_config_mem)
 
         # Per-FU supported opClasses (flat list of lists per cluster)
-        def _build_opclass_list(fu_config):
+        def _build_opclass_list(fu_config) -> List[List[str]]:
             opclasses = []
             for fu in fu_config:
                 _, fu_opclasses, _, _, count = fu
@@ -1518,7 +1344,27 @@ class FUPoolCL(Component):
         # -------------------------------------------------------------------
 
         # cl_check: const_func
-        def _make_pipeline_stages():
+        def _make_pipeline_row() -> List[FUCompleteBundle]:
+            """Create one FU's pipeline stages (all empty).
+
+            A list of MaxOpLatency stages, each a
+            FUCompleteBundle (valid=False = empty).
+            R_FV12: const_func — pure (no append, no comprehension).
+            R_FV08: uses [None] * N + explicit for-loop assignment.
+            Hoisted out of _make_pipeline_stages (V-1 link 3):
+            as a top-level seed/loop in its own helper, the
+            row's element type is the declared
+            List[FUCompleteBundle] — nested inside the FU
+            loop, the [None] seed typed the whole stages
+            structure Optional in compiled land.
+            """
+            stages = [None] * s.cfg_max_op_latency
+            for stage in range(s.cfg_max_op_latency):
+                stages[stage] = FUCompleteBundle()
+            return stages
+
+        # cl_check: const_func
+        def _make_pipeline_stages() -> List[List[FUCompleteBundle]]:
             """Create a fresh pipeline stages array.
 
             One entry per FU, each entry is a list of MaxOpLatency stages.
@@ -1528,10 +1374,7 @@ class FUPoolCL(Component):
             """
             result = [None] * s.cfg_max_num_fus
             for fu in range(s.cfg_max_num_fus):
-                stages = [None] * s.cfg_max_op_latency
-                for stage in range(s.cfg_max_op_latency):
-                    stages[stage] = FUCompleteBundle()
-                result[fu] = stages
+                result[fu] = _make_pipeline_row()
             return result
 
         # Per-cluster pipeline state (always declared, sized to max_num_fus)
@@ -1619,7 +1462,7 @@ class FUPoolCL(Component):
         # -------------------------------------------------------------------
 
         # Helper: check if FU supports an opClass
-        def _fu_supports(cluster_opclasses, fu_idx, op_class):
+        def _fu_supports(cluster_opclasses, fu_idx, op_class: str):
             return op_class in cluster_opclasses[fu_idx]
 
         # Helper: find a free FU in a cluster (in_flight < pipeline_depth)
@@ -1629,7 +1472,7 @@ class FUPoolCL(Component):
             cluster_opclasses,
             cluster_latencies,
             rr_ptr,
-            op_class,
+            op_class: str,
         ):
             """Find a free FU that supports op_class. Returns (fu_idx, found)."""
             num_fus = len(cluster_opclasses)
@@ -1650,7 +1493,7 @@ class FUPoolCL(Component):
         def _make_getunit_method(
             cluster_name, cluster_opclasses, cluster_latencies
         ):
-            def method(op_class):
+            def method(op_class: str):
                 # Get per-cluster state directly from s (avoids stale closure)
                 if cluster_name == Cluster.INT:
                     in_flight = s.state_in_flight_int
@@ -1827,6 +1670,12 @@ class FUPoolCL(Component):
         s.fu_complete_lsq_store = CallerIfcCL(
             Type=None
         )  # ADR 0030: STA -> LSQ.execute_store_addr
+        s.fu_complete_lsq_vec_load = CallerIfcCL(
+            Type=None
+        )  # V-3b: vec LDA -> LSQ.execute_vec_load (list payload)
+        s.fu_complete_lsq_vec_store = CallerIfcCL(
+            Type=None
+        )  # V-3b: vec STA -> LSQ.execute_vec_store (list payload)
         s.fu_real_complete = CallerIfcCL(
             Type=None
         )  # ADR 0033 §10: (cluster_id, iq_local_id)
@@ -2287,15 +2136,38 @@ class FUPoolCL(Component):
                             # LSQ can fire fu_real_complete at LDA completion.
                             # These come from the bundle's wbinfo (set by
                             # fu_operand_method when the LDA was issued).
-                            s.fu_complete_lsq_load(
-                                bundle.lq_idx,
-                                bundle.eff_addr,
-                                bundle.tid,
-                                bundle.squashed,
-                                False,
-                                bundle.wbinfo.cluster_id,
-                                bundle.wbinfo.iq_local_id,
-                            )
+                            # V-3b: a vec-LSU load (vec_elem_size
+                            # marked at compute-latch, or a vl=0
+                            # vec load's empty-list shape - the
+                            # category was stashed on the bundle's
+                            # lists; vl=0 keeps elem_size 0, so the
+                            # discriminator is the vec category
+                            # marker vec_is_lsu) fires the vec
+                            # sibling with the whole list payload
+                            # instead of the scalar eff_addr.
+                            if bundle.vec_is_lsu:
+                                s.fu_complete_lsq_vec_load(
+                                    bundle.lq_idx,
+                                    VecLsuPayload(
+                                        eff_addrs=bundle.vec_eff_addrs,
+                                        elem_size=bundle.vec_elem_size,
+                                        old_vd=bundle.vec_old_vd,
+                                    ),
+                                    bundle.tid,
+                                    bundle.squashed,
+                                    bundle.wbinfo.cluster_id,
+                                    bundle.wbinfo.iq_local_id,
+                                )
+                            else:
+                                s.fu_complete_lsq_load(
+                                    bundle.lq_idx,
+                                    bundle.eff_addr,
+                                    bundle.tid,
+                                    bundle.squashed,
+                                    False,
+                                    bundle.wbinfo.cluster_id,
+                                    bundle.wbinfo.iq_local_id,
+                                )
                             # ADR 0033 §9: LSQ owns fu_real_complete for LDA
                             # ADR 0033 §10: LSQ also owns sb_setReg for LDA
                             # (fired at LDA completion, not here)
@@ -2320,14 +2192,33 @@ class FUPoolCL(Component):
                             # to the LSQ (normal), never both.
                             s.fu_complete(bundle)
                         else:
-                            s.fu_complete_lsq_store(
-                                bundle.sq_idx,
-                                bundle.eff_addr,
-                                bundle.tid,
-                                bundle.squashed,
-                                bundle.wbinfo.cluster_id,
-                                bundle.wbinfo.iq_local_id,
-                            )
+                            # V-3b: a vec-LSU store fires the vec
+                            # sibling (list payload to the SQ
+                            # entry) instead of the scalar
+                            # eff_addr; squashed vec STAs keep
+                            # the scalar fire (the parent's
+                            # squashed-STA handling marks the
+                            # entry, no memory effect).
+                            if bundle.vec_is_lsu and not bundle.squashed:
+                                s.fu_complete_lsq_vec_store(
+                                    bundle.sq_idx,
+                                    VecLsuPayload(
+                                        eff_addrs=bundle.vec_eff_addrs,
+                                        elem_size=bundle.vec_elem_size,
+                                        store_data=bundle.vec_store_data,
+                                    ),
+                                    bundle.tid,
+                                    bundle.squashed,
+                                )
+                            else:
+                                s.fu_complete_lsq_store(
+                                    bundle.sq_idx,
+                                    bundle.eff_addr,
+                                    bundle.tid,
+                                    bundle.squashed,
+                                    bundle.wbinfo.cluster_id,
+                                    bundle.wbinfo.iq_local_id,
+                                )
                             # ADR 0033 §9: STA fired fu_real_complete at issue
                             # ADR 0033 §10: STA has no dest reg → no sb_setReg
                     elif bundle.uop_type == MemUopType.AMO:

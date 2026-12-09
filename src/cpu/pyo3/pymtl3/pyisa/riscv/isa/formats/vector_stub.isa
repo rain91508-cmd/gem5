@@ -486,7 +486,11 @@ class %(class_name)s(Instruction):
         try:
             return _result
         except NameError:
-            return %(result_class)s(%(phased_op_wb)s)
+            # VConfOp declares no operands, so phased_op_wb is
+            # empty; the bodies' phased branch sets the result
+            # fields as the locals result_0/new_vl/new_vtype --
+            # construct the result from them.
+            return %(result_class)s(result_0=result_0, new_vl=new_vl, new_vtype=new_vtype)
 
 
 }};

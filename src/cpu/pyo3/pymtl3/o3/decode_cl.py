@@ -1464,10 +1464,21 @@ class DecodeCL(Component):
                 and _funct3 == 0
                 and ((machInst >> 25) & 0x7F) == 0x09
             )
+            # V-2.6: vsetvl rides the same mark (EXTENSION 2's
+            # rationale verbatim: its CSRFile write -- the
+            # Commit-ordered vl/vtype trap_write -- must be
+            # visible to younger instructions that read the
+            # archival CSR path; the squash-after chain refetches
+            # so younger insts re-stamp and re-execute after the
+            # write lands). funct3=111 at OP-V (0x57) is
+            # architecturally the whole vsetvl/vsetvli/vsetivli
+            # family and nothing else.
+            _is_vsetvl = _opcode == 0x57 and _funct3 == 0x7
             inst.fd_inst_serialize_after = (
                 _serialize_after_csr
                 or (_opcode == 0x0F and _funct3 == 0x1)
                 or _is_sfence_vma
+                or _is_vsetvl
             )
 
             # Per-field: canIssue (Spec Section 1.3)

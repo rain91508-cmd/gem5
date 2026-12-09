@@ -333,9 +333,11 @@ TRAP_WRITE_KEYS = (
     0x643,  # htval (delegated hypervisor)
     0x64A,  # htinst (delegated hypervisor)
     MISCREG_PRV_KEY,  # priv_mode (gem5 MISCREG key)
+    0xC20,  # vl (V-2.6: the vsetvl writeback pair)
+    0xC21,  # vtype (V-2.6)
 )
-# R_FV02 forces the loop bound to the literal 12; keep table/bound in sync.
-assert len(TRAP_WRITE_KEYS) == 12
+# R_FV02 forces the loop bound to the literal 14; keep table/bound in sync.
+assert len(TRAP_WRITE_KEYS) == 14
 
 # Gap 2 (plan-set 2026-11-11 revision round 2): CSR keys whose writes
 # affect TRANSLATION and therefore bump the translation-CSR generation
@@ -1091,7 +1093,7 @@ class CSRFileCL(Component):
             # the payload dict.  The "_redirect" string key is not in the
             # table and is skipped by construction (same net effect as the
             # old isinstance filter).
-            for _twi in range(12):
+            for _twi in range(14):
                 _csr_num = TRAP_WRITE_KEYS[_twi]
                 if _csr_num not in updates:
                     continue
@@ -1297,6 +1299,15 @@ class CSRFileCL(Component):
                         # the only seed (mi-p-mcsr @c86 x10 readback row).
                         # Reset-seed only — no write-path change.
                         0xF12: 5,  # marchid (Spike gold)
+                        # V-2.6: vlenb -- seed-only (NOT in
+                        # TRAP_WRITE_KEYS; no trap path may write
+                        # it). Read-only-ness is enforced one
+                        # layer up by FUPool's validate step (the
+                        # tinfo division); CSRFile.write itself
+                        # stays guard-less. vl/vtype (0xC20/0xC21)
+                        # get NO seeds: absent-key reads return
+                        # 0, which is their reset value.
+                        0xC22: P.VecDataWidth // 8,  # vlenb
                     }
             else:
                 # CL-5: this component's own cycle tick -- one per
@@ -1327,7 +1338,7 @@ class CSRFileCL(Component):
                     # _updates was filtered to table keys by
                     # _trap_write_method, so this covers exactly the
                     # entries the old .items() loop applied.
-                    for _twi in range(12):
+                    for _twi in range(14):
                         _csr_num = TRAP_WRITE_KEYS[_twi]
                         if _csr_num in _updates:
                             s._state_csr[_ttid][_csr_num] = (

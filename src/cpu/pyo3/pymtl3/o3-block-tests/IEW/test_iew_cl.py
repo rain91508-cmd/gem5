@@ -1681,8 +1681,11 @@ class TestE2EMemClusterFUExecution:
     FU_Mem config: ("AddressCalcFU", [OpClass_MemRead, ...], 1, True, 2) —
     2 AddressCalcFUs, latency 1. Computes effective address from base+offset.
 
-    R28+R29 (2026-07-13): FUPool's _build_operands now handles LSU_* categories
-    (LSU_INT_LOAD/STORE/FLOAT_LOAD/STORE) per ADR 0027 Routing B + ADR 0030.
+    R28+R29 (2026-07-13): LSU_* categories
+    (LSU_INT_LOAD/STORE/FLOAT_LOAD/STORE) are handled per ADR 0027
+    Routing B + ADR 0030 (then by FUPool._build_operands; since the
+    seam program by the static-ISA dialect — _build_operands was
+    deleted in V-2.5b).
     All 3 wires use transparent spying (capture + forward to original) —
     pure E2E under the strict bar.
 
@@ -1718,7 +1721,7 @@ class TestE2EMemClusterFUExecution:
         dut.ro_mem.rf_read.method = _cap_rf_read
 
         # Spy on ro_mem.fu_operand (CallerIfcCL side).  Transparent spy:
-        # capture + forward to FUPool.  FUPool's _build_operands handles
+        # capture + forward to FUPool.  The static-ISA dialect handles
         # LSU_INT_LOAD (computes eff_addr from base register value).
         fu_operand_calls = []
         _orig_fu_operand = dut.ro_mem.fu_operand.method

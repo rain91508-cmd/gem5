@@ -2030,6 +2030,14 @@ class RenameCL(Component):
                             ri_inst.ri_inst_phys_dest_reg[d_idx] = (
                                 rename_resp.rename_new_phys_reg[slot]
                             )
+                            # V-5b: the pre-rename mapping rides
+                            # along - the operand packs read the
+                            # old vd value through it.
+                            ri_inst.ri_inst_phys_old_dest_reg[
+                                d_idx
+                            ] = rename_resp.rename_prev_phys_reg[
+                                slot
+                            ]
                 # --------------------------------------------------
                 # Pre-check: rename_to_iew rdy (must succeed before
                 # we commit to ROB insert).  If dispatch is not ready,

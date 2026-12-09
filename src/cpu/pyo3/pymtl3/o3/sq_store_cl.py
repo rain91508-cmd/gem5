@@ -30,6 +30,7 @@ from pymtl3 import (
 
 from .interfaces.fu_complete_ifc import (
     LSQExecuteRespBundle,  # rv64ua SC result
+    VecLsuPayload,
 )
 from .interfaces.lsq_dcache_ifc import CboType, StoreToDCacheReq
 from .interfaces.types import (
@@ -37,7 +38,7 @@ from .interfaces.types import (
     as_fault_info,
     fault_code_of,
 )
-from typing import Dict
+from typing import Dict, List
 
 from .params import O3Params as P
 
@@ -406,6 +407,21 @@ class SQStoreCL(Component):
                     "iq_local_id": 0,  # rv64ua: SC result fu_real_complete routing
                     "sc_failed": False,  # rv64ua: SC failure (no memory write)
                     "canWB": False,
+                    # V-3b: vec payload + walk state (None =
+                    # scalar entry).  set_vec_payload's drain
+                    # (re)writes all of these; insert resets
+                    # them (entry-reuse safety).
+                    "vec_eff_addrs": None,
+                    "vec_elem_size": 0,
+                    "vec_store_data": None,
+                    "vec_cursor": 0,
+                    "vec_paddrs": None,
+                    "vec_xlate_inflight": False,
+                    "vec_paddr": None,
+                    "vec_fault": None,
+                    "vec_acked": 0,
+                    "vec_issued_upto": 0,
+                    "vec_phase": "",
                     "sc_released": False,
                     # IALIAS (plan-set 2026-08-13): sticky "squashed" marker.
                     # Set by up_clear's squash processing; checked by
@@ -984,6 +1000,11 @@ class SQStoreCL(Component):
         # after TLBI invalidation (Spec §1.11, ADR 0021 C3).
         # Called as (tag, vaddr, tid) by up_once_tlbi_stale_scan.
         s.translate_req = CallerIfcCL()  # @export  (tag, vaddr, tid)
+        # V-3b: the vec walk's translation channel - wired by
+        # the parent to its SQ vec-translate bridge (tag +
+        # era composition live there).  NOT the C3 stale-scan
+        # translate_req above.
+        s.vec_translate_req = CallerIfcCL()  # (sq_idx, vaddr, tid, rob_idx)
 
         # ADR 0024 D3 (C3): dependents_broadcast CallerIfcCL — fires
         # (sq_idx, dependents_bitvector) to LQCoreCL when an SQ entry reaches
@@ -1231,6 +1252,41 @@ class SQStoreCL(Component):
         # P1 class I: set_store_data CalleeIfcCL — execute-store DATA field
         # (store_data + data_valid).  Multi-slot buffer.  Applied in
         # up_process_insert.
+        # Layer 1: set_vec_payload CalleeIfcCL (V-3b) - the
+        # parent's execute_vec_store routes the vec payload
+        # here; written directly onto the entry (the
+        # store_complete Layer-1 direct-state-write
+        # precedent - an append-built pending list of dicts
+        # is the pending_set_phys_addrs undeterminable-type
+        # class, so there is no staging queue).
+        def _set_vec_payload_method():
+            def method(
+                sq_idx: int,
+                payload: VecLsuPayload,
+            ):
+                if sq_idx >= s.cfg_sq_size:
+                    return
+                entry = s.state_sq[sq_idx]
+                if not entry["valid"]:
+                    return
+                entry["vec_eff_addrs"] = payload.eff_addrs
+                entry["vec_elem_size"] = payload.elem_size
+                entry["vec_store_data"] = payload.store_data
+                entry["vec_cursor"] = 0
+                entry["vec_paddrs"] = []
+                entry["vec_xlate_inflight"] = False
+                entry["vec_paddr"] = None
+                entry["vec_fault"] = None
+                entry["vec_acked"] = 0
+                entry["vec_issued_upto"] = 0
+                entry["vec_phase"] = "xlate"
+
+            return method
+
+        s.set_vec_payload = CalleeIfcCL(
+            method=_set_vec_payload_method(), rdy=lambda: True
+        )
+
         def _set_store_data_method():
             def method(idx, data):
                 if s.pending_store_data_count < s.cfg_sq_size:
@@ -1325,7 +1381,21 @@ class SQStoreCL(Component):
                 if not entry["valid"]:
                     return
                 completed_now = False
-                if entry["split"] is not None:
+                if entry.get("vec_eff_addrs") is not None:
+                    # V-3b: one ack per issued element; the
+                    # store completes only when every element
+                    # has acked.  Each ack clears one in-flight
+                    # count (the queue append below in the
+                    # completed_now block serves the final
+                    # ack; non-final acks append here).
+                    entry["vec_acked"] = entry.get("vec_acked", 0) + 1
+                    if entry["vec_acked"] < len(entry["vec_eff_addrs"]):
+                        s.pending_store_inflight_clear_queue.append(tid)
+                        return
+                    entry["completed"] = True
+                    entry["has_stale_translation"] = False
+                    completed_now = True
+                elif entry["split"] is not None:
                     # Split store: track per-fragment completion (ADR 0023).
                     sp = entry["split"]
                     if is_frag1:
@@ -1674,6 +1744,20 @@ class SQStoreCL(Component):
                     False  # IALIAS: clear sticky squash marker on reuse
                 )
                 entry["completed"] = False
+                # V-3b: reset the vec payload + walk state on
+                # insert (entry-reuse safety - a recycled slot
+                # must not look vec to the writeback drain).
+                entry["vec_eff_addrs"] = None
+                entry["vec_elem_size"] = 0
+                entry["vec_store_data"] = None
+                entry["vec_cursor"] = 0
+                entry["vec_paddrs"] = None
+                entry["vec_xlate_inflight"] = False
+                entry["vec_paddr"] = None
+                entry["vec_fault"] = None
+                entry["vec_acked"] = 0
+                entry["vec_issued_upto"] = 0
+                entry["vec_phase"] = ""
                 # P3 round-5 (G2a): reset wb_done on insert (reuse safety).
                 entry["wb_done"] = False
                 entry["fsm"] = "idle"
@@ -1779,6 +1863,22 @@ class SQStoreCL(Component):
                     # self-clearing.  A deferred store still has
                     # eff_addr_valid == 0, so the watermark entry scan
                     # counts it un-scanned -- no fold-in needed for it.
+                    # V-3b: a vec entry's element translation
+                    # lands on the walk state, NOT the scalar
+                    # fields (no eff_addr_valid, no violation
+                    # scan push - the walk owns the entry).
+                    if (
+                        entry.get("vec_eff_addrs") is not None
+                        and entry.get("vec_phase") == "xlate"
+                    ):
+                        entry["vec_paddr"] = _spa["paddr"]
+                        entry["vec_fault"] = (
+                            _spa["fault"]
+                            if _fault_code(_spa["fault"]) != 0
+                            else None
+                        )
+                        entry["vec_xlate_inflight"] = False
+                        continue
                     _vp_cost = _violation_push_cost(
                         entry, _spa["is_frag1"], _spa["fault"]
                     )
@@ -2558,6 +2658,64 @@ class SQStoreCL(Component):
         # so broadcast/store_executed blocks observe fsm='executed'.
         @update_once
         def up_once_waiting_data_to_executed():
+            # V-3b: vec store walk - one element translation
+            # at a time per vec entry, over the parent's
+            # vec-translate bridge (which composes the SQ tag
+            # + era and fires the DTLB request; the response
+            # returns through the parent's ordinary SQ
+            # set_phys_addr arm into the divert above).
+            # Runs before the W seed so the drain transition
+            # (fsm executed + eff_addr_valid, or fault_info)
+            # is visible to the bypass + F2 loops below in
+            # this same cycle.  The entry's vaddr tracks the
+            # element (the DTLB identity tie's page fold keys
+            # on the SQ entry's vaddr, as for loads).
+            for idx in range(s.cfg_sq_size):
+                entry = s.next_sq_T[idx]
+                if (
+                    not entry["valid"]
+                    or entry.get("vec_eff_addrs") is None
+                    or entry.get("vec_phase") != "xlate"
+                ):
+                    continue
+                if entry.get("vec_fault") is not None:
+                    # DECISION-1 F2 posture: record the fault
+                    # descriptor; the F2 loop below fires
+                    # create_store_fault (its gates: valid +
+                    # fault_code != 0 + not notified).
+                    entry["fault_info"] = entry["vec_fault"]
+                    entry["completed"] = True
+                    entry["issued"] = True
+                    entry["fsm"] = "complete"
+                    entry["vec_phase"] = "done"
+                elif entry.get("vec_paddr") is not None:
+                    entry["vec_paddrs"].append(entry["vec_paddr"])
+                    entry["vec_paddr"] = None
+                    entry["vec_cursor"] += 1
+                    if entry["vec_cursor"] >= len(
+                        entry["vec_eff_addrs"]
+                    ):
+                        entry["vec_phase"] = "drain"
+                        entry["phys_addr"] = entry["vec_paddrs"][0]
+                        entry["eff_addr_valid"] = True
+                        entry["fsm"] = "executed"
+                elif not entry.get("vec_xlate_inflight"):
+                    if not entry["vec_eff_addrs"]:
+                        entry["vec_phase"] = "drain"
+                        entry["phys_addr"] = 0
+                        entry["eff_addr_valid"] = True
+                        entry["fsm"] = "executed"
+                    else:
+                        entry["vaddr"] = entry["vec_eff_addrs"][
+                            entry["vec_cursor"]
+                        ]
+                        s.vec_translate_req(
+                            idx,
+                            entry["vaddr"],
+                            entry["tid"],
+                            entry["rob_idx"],
+                        )
+                        entry["vec_xlate_inflight"] = True
             # Seed W from T (shallow alias).
             s.next_sq_W = list(s.next_sq_T)
             for idx in range(s.cfg_sq_size):
@@ -2877,6 +3035,57 @@ class SQStoreCL(Component):
                     ) % s.cfg_sq_per_thread
                     tid += 1
                     continue  # skip, don't decrement storesToWB
+                # V-3b: vec store drain - one element per
+                # cycle per entry, in element order, once the
+                # walk has every element's PA (vec_phase
+                # "drain").  issued is set only when ALL
+                # elements are in flight (the loop's top skip
+                # keys on it); completion arrives per element
+                # through store_complete's vec ack counting.
+                if entry.get("vec_eff_addrs") is not None:
+                    if entry.get("vec_phase") != "drain":
+                        tid += 1
+                        continue  # walk incomplete: retry
+                    _vn = len(entry["vec_eff_addrs"])
+                    if entry["vec_issued_upto"] < _vn:
+                        if not s.dcache_store_pa_req.rdy():
+                            s.pending_isStoreBlocked[tid] = True
+                            break  # retry next cycle (scalar idiom)
+                        s.pending_isStoreBlocked[tid] = False
+                        _vk = entry["vec_issued_upto"]
+                        s.dcache_store_pa_req(  # cl_check: allow=R32  StoreToDCacheReq is an external @dataclass msg constructor (Spec SS1.5)
+                            StoreToDCacheReq(
+                                phys_addr=entry["vec_paddrs"][_vk],
+                                size=entry["vec_elem_size"],
+                                data=entry["vec_store_data"][_vk],
+                                cbo_type=entry["cbo_type"],
+                                idx=idx,
+                                is_frag1=False,
+                            )
+                        )
+                        entry["vec_issued_upto"] = _vk + 1
+                        s.next_storesInFlight[tid] = (
+                            s.next_storesInFlight[tid] + 1
+                        )
+                        _global_issued += 1
+                        tid += 1
+                        continue
+                    if _vn == 0:
+                        # Zero-element store: no D-Cache
+                        # traffic; complete in place (the
+                        # batch-pop consumes
+                        # pending_store_complete).
+                        entry["completed"] = True
+                        s.pending_store_complete = True
+                        s.pending_store_complete_tid = tid
+                    entry["issued"] = True
+                    entry["fsm"] = "issued"
+                    s.next_storeWBIt[tid] = (
+                        local_wb_it + 1
+                    ) % s.cfg_sq_per_thread
+                    s.next_storesToWB[tid] = s.next_storesToWB[tid] - 1
+                    tid += 1
+                    continue
                 # ADR 0029: FENCE store entries skip D-Cache writeback (no
                 # data/PA).  Advance WBIt + dec storesToWB without firing a
                 # D-Cache write.  No storesInFlight (no D-Cache access to wait).

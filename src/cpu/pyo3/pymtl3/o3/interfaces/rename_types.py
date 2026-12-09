@@ -45,7 +45,9 @@ class DynInstRename:
     # Machine instruction word (32-bit RISC-V encoding, or 16-bit compressed
     # in the low bits). Carried from Decode's dr_inst_static_opcode so that
     # IEW (Dispatch) can re-decode the real pyisa Instruction object with
-    # category/compute() — required by FUPool._build_operands. Without this,
+    # category/compute() — required to populate the InstSnapshot at the
+    # Dispatch funnel (FUPool._build_operands was deleted in V-2.5b).
+    # Without this,
     # the only inst reference available to Dispatch is a SimpleNamespace
     # lacking `category`, which breaks FU execution.
     ri_inst_static_opcode: int = 0
@@ -68,6 +70,11 @@ class DynInstRename:
     ri_inst_phys_dest_reg: List[PhysRegId] = field(
         default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
     )  # New physical dest register IDs
+    ri_inst_phys_old_dest_reg: List[PhysRegId] = field(
+        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
+    )  # Previous physical dest register IDs (the pre-rename
+    # mapping each dest replaced; filled by Rename from the
+    # rename response's prev phys regs, V-5b)
 
     # --- Op class / classification ---
     ri_inst_op_class: int = 0  # Operation class
@@ -146,6 +153,9 @@ class DynInstRename:
             "ri_inst_src_ready": [bool(v) for v in self.ri_inst_src_ready],
             "ri_inst_phys_dest_reg": [
                 r.to_dict() for r in self.ri_inst_phys_dest_reg
+            ],
+            "ri_inst_phys_old_dest_reg": [
+                r.to_dict() for r in self.ri_inst_phys_old_dest_reg
             ],
             # BUGFIX: mask must match OpClassWidth=5 (IprAccessOp=16 is 5 bits).
             # & 0xF truncated IprAccessOp (16) → 0 (No_OpClass), causing
@@ -228,6 +238,13 @@ class DynInstRename:
                 PhysRegId.from_dict(r)
                 for r in d.get(
                     "ri_inst_phys_dest_reg",
+                    [PhysRegId().to_dict()] * P.MaxDestRegs,
+                )
+            ],
+            ri_inst_phys_old_dest_reg=[
+                PhysRegId.from_dict(r)
+                for r in d.get(
+                    "ri_inst_phys_old_dest_reg",
                     [PhysRegId().to_dict()] * P.MaxDestRegs,
                 )
             ],

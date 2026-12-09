@@ -506,6 +506,28 @@ def _rewrite_xc_calls(code, is_memory):
     rewrite identically to word forms."""
     import re
 
+    # V-5 item 2: per-source scalar sourcing. The historical
+    # rule mapped EVERY xc.get_int_reg/get_float_reg call to
+    # operands.scalar_val, discarding the argument -- sound
+    # only for bodies with a single scalar source. The
+    # strided LSU bodies read two (base from rs1, stride
+    # from rs2), so the phased compute used base as stride
+    # (V-3 STOP-4). Pre-scan the body's locals: a name
+    # defined as RS1(...) is the first scalar source, a
+    # name defined as RS2(...) the second. The census is
+    # closed (decoder.isa: every `rs1 =` is RS1(...) and
+    # every `rs2 =` is RS2(...); the only other argument
+    # shapes -- the OPMVX bodies' `vs1` local, literals,
+    # computed indices in non-VEC formats -- keep the
+    # legacy scalar_val mapping; STOP-2a: no guessing at
+    # computed register indices).
+    _rs1_locals = set()
+    _rs2_locals = set()
+    for _m in re.finditer(r"(\w+)\s*=\s*RS([12])\s*\(", code):
+        (_rs1_locals if _m.group(2) == "1" else _rs2_locals).add(
+            _m.group(1)
+        )
+
     out = []
     pos = 0
     pat = re.compile(r"xc\.(\w+)\(")
@@ -523,10 +545,19 @@ def _rewrite_xc_calls(code, is_memory):
             elif method == "get_vtype" and not args:
                 repl = "operands.vtype"
             elif method in ("get_int_reg", "get_float_reg") and len(args) == 1:
-                # The argument only selects which scalar register;
-                # the phased operands carry the value. Float forms
-                # read the raw bits and convert in the body.
-                repl = "operands.scalar_val"
+                # The argument selects which scalar register;
+                # the phased operands carry the value. Float
+                # forms read the raw bits and convert in the
+                # body. The second scalar source (rs2-shaped
+                # arguments) reads operands.src_val_1 -- the
+                # field the readers fill from the RS2 spec and
+                # gen_sb_tables sources from od[1]; every other
+                # shape keeps the historical scalar_val.
+                _a = args[0].strip()
+                if _a in _rs2_locals or _a.startswith("RS2("):
+                    repl = "operands.src_val_1"
+                else:
+                    repl = "operands.scalar_val"
             elif method == "get_vreg" and args == ["0"]:
                 repl = "operands.v0.value"
             elif method == "read_vec_element" and len(args) == 3:
@@ -538,9 +569,12 @@ def _rewrite_xc_calls(code, is_memory):
                     "vs3": "operands.vec_src_0"
                     if is_memory
                     else "operands.vec_src_2",
-                    # vd as a source is a read-modify-write read;
-                    # map it to the first source (historical rule 8).
-                    "vd": "operands.vec_src_0",
+                    # vd as a source is a read-modify-write read
+                    # (the MAC accumulator); it maps to the third
+                    # source slot (V-4b rule-8 correction: the
+                    # historical first-source mapping collided
+                    # with vs1, whose fill overwrote it).
+                    "vd": "operands.vec_src_2",
                 }.get(reg)
                 if src is not None:
                     repl = f"{src}.get_element({idx}, {sew})"
@@ -605,6 +639,84 @@ def _vec_idiom_scan_lines(code):
         name = _XC_REG_PHANTOM.get(m.group(1).lower())
         if name:
             lines.append(f"_scan = {name}")
+    # Scalar register writes are destinations: the vsetvl
+    # family (VConfOp) writes rd only through
+    # xc.set_int_reg(RD(...), ...), which the scanner
+    # otherwise never sees -- without this rendering the
+    # family declares no dest regs at all.
+    # V-5c: the extract family (vmv.x.s / vcpop.m / vfirst.m /
+    # vfmv.f.s) writes its scalar dest through a VD(...) local
+    # (vd = VD(machInst); xc.set_int_reg(vd, ...)) -- the same
+    # rendering, keyed on the local's definition; the float
+    # form renders Fd.
+    vd_locals = {
+        m.group(1).lower()
+        for m in re.finditer(r"(\w+)\s*=\s*VD\(", code)
+    }
+    for m in re.finditer(
+        r"xc\.set_int_reg\(\s*([A-Za-z_][\w\.]*)", code
+    ):
+        if m.group(1).lower() == "rd" or \
+                m.group(1).lower() in vd_locals:
+            lines.append("Rd = 0")
+    for m in re.finditer(
+        r"xc\.set_float_reg\(\s*([A-Za-z_][\w\.]*)", code
+    ):
+        if m.group(1).lower() == "rd" or \
+                m.group(1).lower() in vd_locals:
+            lines.append("Fd = 0")
+    # V-5d (item 9): the Cm_mv pair (cm.mvsa01 / cm.mva01s)
+    # addresses its registers by number and by bits()
+    # locals -- fixed a0/a1 and the RP1/RP2 field registers
+    # -- which the scanner otherwise never sees, so the
+    # pair declared no operands at all and the production
+    # feed renamed/read/wrote nothing for it. Render those
+    # shapes, gated on the pair's signature (locals from
+    # bits 9:7 AND 4:2): a get of a fixed reg or a field
+    # local is a source read of the named operand, a set
+    # is its dest. (Ungated, cm.pop's set_int_reg(10, 0)
+    # would sweep an a0 dest into a third class.)
+    r1s_locals = {
+        m.group(1).lower()
+        for m in re.finditer(
+            r"(\w+)\s*=\s*bits\(self\.machInst,\s*9,\s*7\)",
+            code)
+    }
+    r2s_locals = {
+        m.group(1).lower()
+        for m in re.finditer(
+            r"(\w+)\s*=\s*bits\(self\.machInst,\s*4,\s*2\)",
+            code)
+    }
+    if r1s_locals and r2s_locals:
+        for m in re.finditer(
+            r"xc\.get_int_reg\(\s*(\d+|[A-Za-z_]\w*"
+            r"(?:\s*\+\s*8)?)", code
+        ):
+            arg = re.sub(r"\s+", "", m.group(1))
+            if arg == "10":
+                lines.append("_scan = a0")
+            elif arg == "11":
+                lines.append("_scan = a1")
+            elif arg.lower() in r1s_locals:
+                lines.append("_scan = Rp1b")
+            elif arg.lower().endswith("+8") and \
+                    arg[:-2].lower() in r2s_locals:
+                lines.append("_scan = Rp2")
+        for m in re.finditer(
+            r"xc\.set_int_reg\(\s*(\d+|[A-Za-z_]\w*"
+            r"(?:\s*\+\s*8)?)", code
+        ):
+            arg = re.sub(r"\s+", "", m.group(1))
+            if arg == "10":
+                lines.append("a0 = 0")
+            elif arg == "11":
+                lines.append("a1 = 0")
+            elif arg.lower() in r1s_locals:
+                lines.append("Rp1b = 0")
+            elif arg.lower().endswith("+8") and \
+                    arg[:-2].lower() in r2s_locals:
+                lines.append("Rp2 = 0")
     if "xc.read_memory(" in code:
         lines.append("_scan = Mem")
     if "xc.write_memory(" in code:
@@ -612,7 +724,7 @@ def _vec_idiom_scan_lines(code):
     return lines
 
 
-def _transform_vector_code(code, category):
+def _transform_vector_code(code, category, vlen):
     """Transform vector instruction code block for pure compute().
 
     Replaces xc.* calls with VecBits get/set and operand references.
@@ -649,7 +761,19 @@ def _transform_vector_code(code, category):
     # expressions, straight-line set_element calls, scalar-result
     # bodies that never write an element). Element writes pass sew
     # explicitly, so the stored default sew is inert.
-    prologue = "result_vec = VecBits(0, 128, 8)\n"
+    # V-5b (V5-R2 (a)): for VEC_ALU_VV the seed is the OLD vd
+    # the Phase A reader filled, not zero - elements outside
+    # the body's write set (tail, mask-inactive, unwritten
+    # lanes) keep their architectural values, the monolithic
+    # bodies' whole-register semantics. The other categories'
+    # result constructions do not read result_vec (the LSU
+    # lists carry their results), so their seed stays zero.
+    if category == "VEC_ALU_VV":
+        prologue = (
+            f"result_vec = VecBits(operands.vd.value, {vlen}, 8)\n"
+        )
+    else:
+        prologue = f"result_vec = VecBits(0, {vlen}, 8)\n"
     if is_memory or has_mem_ops:
         # The memory-op rewrites append to these lists and the
         # result construction below reads them.
@@ -691,6 +815,31 @@ class InstObjParams:
         self.base_class = base_class
         if not isinstance(snippets, dict):
             snippets = {"code": snippets}
+        if "code" in snippets:
+            # Thread the parser's VLEN through the body's own VLEN
+            # spellings at intake: both generated forms (phased
+            # compute() and monolithic execute()) derive from this
+            # one stored snippet, and the static backend in turn
+            # translates the generated header, so one substitution
+            # here covers every downstream form. Exactly two shapes
+            # are rewritten, both VLEN by construction: a body local
+            # named `vlen`, and get_vlmax's second argument (the
+            # helper's vlen parameter, per riscv/runtime.py). At
+            # the config value the replacement text equals the
+            # original, byte-for-byte.
+            snippets = dict(snippets)
+            code = snippets["code"]
+            import re as _re  # this __init__ imports re locally below
+            code, n1 = _re.subn(
+                r"\bvlen\s*=\s*\d+", f"vlen = {parser.vlen}", code
+            )
+            code, n2 = _re.subn(
+                r"get_vlmax\(([^,()]+?),\s*\d+\)",
+                lambda m: f"get_vlmax({m.group(1)}, {parser.vlen})",
+                code,
+            )
+            snippets["code"] = code
+            parser.vlen_subst_count += n1 + n2
         compositeCode = " ".join(list(map(str, snippets.values())))
         self.snippets = snippets
         # Default post-code for compute() result modification
@@ -704,8 +853,11 @@ class InstObjParams:
         # uses the xc vector idioms, append scan-only renderings of
         # those usages; the emitted code is unchanged.
         scan_code = compositeCode
-        if "xc.read_vec_element(" in scan_code or (
-            "xc.write_vec_element(" in scan_code
+        if (
+            "xc.read_vec_element(" in scan_code
+            or "xc.write_vec_element(" in scan_code
+            or "xc.get_int_reg(" in scan_code
+            or "xc.set_int_reg(" in scan_code
         ):
             scan_code += "\n" + "\n".join(
                 _vec_idiom_scan_lines(scan_code)
@@ -856,7 +1008,7 @@ class InstObjParams:
 
                 phased_code = _tw.dedent(phased_code)
                 phased_code = _transform_vector_code(
-                    phased_code, self.category
+                    phased_code, self.category, parser.vlen
                 )
                 # Set phased_post_code to return _result (set by transformed code)
                 self.phased_post_code = "\n        return _result\n"
@@ -974,6 +1126,21 @@ class InstObjParams:
                 return "VEC_LSU_UNIT_STRIDE_LOAD"
             if "IsStore" in flags_set:
                 return "VEC_LSU_UNIT_STRIDE_STORE"
+            # V-5c: a vector instruction whose single declared
+            # dest is a SCALAR register (the extract family:
+            # vmv.x.s / vcpop.m / vfirst.m / vfmv.f.s, whose
+            # bodies write rd/fd through xc.set_int_reg /
+            # set_float_reg) belongs to the extract category -
+            # its result is a scalar the VV result shape drops.
+            if operands is not None:
+                dests = [
+                    op for op in operands.items
+                    if op.is_dest and op.isReg()
+                ]
+                if len(dests) == 1 and getattr(
+                    dests[0], "reg_class", ""
+                ) != "vecRegClass":
+                    return "VEC_EXTRACT_TO_SCALAR"
             return "VEC_ALU_VV"
 
         # Memory instructions — check IsStore before IsLoad since some
@@ -1120,8 +1287,24 @@ class InstObjParams:
 
 
 class ISAParser(Grammar):
-    def __init__(self, output_dir, decoder_name="Decoder", verbose=False):
+    def __init__(self, output_dir, decoder_name="Decoder", verbose=False,
+                 vlen=None):
         super().__init__()
+        # ISA configuration (step-1 socket): the vector length the
+        # generated artifacts are emitted for. None reads the config
+        # of record (riscv/isa_config.py); gen_riscv.py passes it
+        # explicitly. VLEN-derived spellings in instruction bodies
+        # are threaded from this value at snippet intake (see
+        # InstObjParams) and in the vector transform's prologue.
+        if vlen is None:
+            try:
+                from riscv.isa_config import VLEN as vlen
+            except ImportError:
+                from pyisa.riscv.isa_config import VLEN as vlen
+        self.vlen = vlen
+        # Count of VLEN spellings threaded at snippet intake; the
+        # regeneration record checks it against the .isa census.
+        self.vlen_subst_count = 0
         self.lex_kwargs["reflags"] = int(re.MULTILINE)
         self.output_dir = output_dir
         self.verbose = verbose
@@ -1272,7 +1455,7 @@ class ISAParser(Grammar):
                 "    Instruction, bits, sext, rvSext, rvSelect,\n"
                 "    signed_byte, signed_half, signed_word, signed_dword,\n"
                 "    unsigned_byte, unsigned_half, unsigned_word, unsigned_dword,\n"
-                "    StackPointerReg, ReturnAddrReg,\n"
+                "    StackPointerReg, ReturnAddrReg, A0Reg, A1Reg,\n"
                 "    IllegalInstFault, BreakpointFault, NoFault, warn,\n"
                 "    updateFPUStatus,\n"
                 "    VTYPE, get_vflmul, get_sew, get_sew_from_vtype, get_vlmax, get_new_vtype, get_new_vl,\n"

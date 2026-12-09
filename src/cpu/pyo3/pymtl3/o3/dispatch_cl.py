@@ -47,7 +47,9 @@ from pymtl3 import (
 
 # Module-level decoder singleton. decode_inst(machInst) returns a real
 # pyisa Instruction subclass instance with class-level `category` attribute
-# and a `compute(operands)` method — both required by FUPool._build_operands.
+# and a `compute(operands)` method — the surface snapshot_from_pyisa
+# reads at the Dispatch funnel (FUPool's _build_operands was deleted
+# in V-2.5b; the live compute path is the static-ISA dialect).
 # Lazy import: riscv.decoder triggers `from pyisa.riscv.runtime import ...`,
 # which relies on _pymtl3_dir being on sys.path (added above).
 from riscv.decoder import Decoder as _RiscvDecoder
@@ -335,6 +337,18 @@ class DispatchCL(Component):
                     )
                     for r in inst_dict[dest_key]
                 ]
+            # --- Physical register old destinations (V-5b) ---
+            phys_old_dest = []
+            if "ri_inst_phys_old_dest_reg" in inst_dict:
+                phys_old_dest = [
+                    (
+                        PhysRegId.from_dict(r)
+                        if "reg_class" in r
+                        else PhysRegId()
+                    )
+                    for r in inst_dict[
+                        "ri_inst_phys_old_dest_reg"]
+                ]
             # --- Source ready flags ---
             ready_key = (
                 "ri_inst_src_ready"
@@ -376,6 +390,7 @@ class DispatchCL(Component):
             # consumers (ReadOperand, WriteBack, IQ) see consistent state.
             phys_src = phys_src[:num_srcs]
             phys_dest = phys_dest[:num_dests]
+            phys_old_dest = phys_old_dest[:num_dests]
             ready_src = ready_src[:num_srcs]
 
             # --- Sequence number & thread ID ---
@@ -524,6 +539,8 @@ class DispatchCL(Component):
                 inst.op_class = op_class_str
                 inst.phys_src_reg = phys_src
                 inst.phys_dest_reg = phys_dest
+                if phys_old_dest:
+                    inst.phys_old_dest_reg = phys_old_dest[0]
                 inst.num_src_regs = num_srcs
                 inst.num_dest_regs = num_dests
                 inst.pc = pc
