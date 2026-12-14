@@ -360,7 +360,8 @@ class TestBACV2ProvisionalGeneration:
         lookahead = dut._next_lookaheadPC[0]
         assert lookahead == 0x1020
 
-        dut.bpu.predict_ft(
+        # BT3-A: the occupying call is an accept -- the armed leg.
+        dut.bpu.predict_ft_accept(
             BPUPredictFTReq(
                 valid=True,
                 tid=0,

@@ -642,18 +642,22 @@ class TestADR0005CheckpointState:
         import pytest
 
         from o3.params import O3Params as P
-        from o3.rename_cl import RenameCL
+        from o3.rename_cl import RenameCL, RenameCfg
 
         assert P.MaxCheckpoints == 47
         assert (
             P.MaxCheckpoints * P.SquashCheckpointInterval
             < P.CheckpointWindowCount * P.ROBPartitionSize
         )
-        # Capped pool holds.
-        RenameCL().elaborate()
+        # Capped pool holds: the bundle's -1 sentinel derives
+        # exactly params.MaxCheckpoints at the default geometry.
+        dut = RenameCL()
+        dut.elaborate()
+        assert dut._cfg_num_checkpoints == P.MaxCheckpoints
         # Too large a pool (the pre-fix 64) must assert.
         with pytest.raises(AssertionError):
-            RenameCL(cfg_num_checkpoints=64).elaborate()
+            RenameCL(
+                cfg=RenameCfg(num_checkpoints=64)).elaborate()
 
     def test_branch_confidence_high_default_false(self):
         """ri_inst_branch_confidence_high defaults to False on DynInstRename

@@ -71,7 +71,32 @@ from .interfaces.types import (
     PhysRegId,
 )
 from .interfaces.wb_scoreboard_ifc import SBSetReq
+from dataclasses import dataclass
+
 from .params import O3Params as P
+
+
+@dataclass(frozen=True)
+class ScoreboardCfg:
+    num_int: int = P.NumPhysIntRegs
+    num_float: int = P.NumPhysFloatRegs
+    num_vec: int = P.NumPhysVecRegs
+    num_vecelem: int = P.NumPhysVecElemRegs
+    num_vecpred: int = P.NumPhysVecPredRegs
+    num_mat: int = P.NumPhysMatRegs
+    num_cc: int = P.NumPhysCCRegs
+    num_fflags: int = P.NumPhysFFlagsRegs
+    num_misc: int = P.MaxMiscRegs
+    max_rename_width: int = P.MaxWidth
+    wb_peak_int: int = P.SbWbSetPeak_Int
+    wb_peak_float: int = P.SbWbSetPeak_Float
+    wb_peak_vec: int = P.SbWbSetPeak_Vec
+    wb_peak_fflags: int = P.SbWbSetPeak_FFlags
+    wb_peak_small: int = P.SbWbSetPeak_Small
+    wb_lanes: int = P.SbWbSetPeak_Int
+    squash_width: int = P.SquashWidth
+    max_dest_regs: int = P.MaxDestRegs
+    max_src_regs: int = P.MaxSrcRegs
 
 
 class ScoreboardCL(Component):
@@ -85,76 +110,49 @@ class ScoreboardCL(Component):
     Layer 5: up_commit @update_ff — priority commit + clear pending
     """
 
-    def construct(
-        s,
-        cfg_num_int=P.NumPhysIntRegs,
-        cfg_num_float=P.NumPhysFloatRegs,
-        cfg_num_vec=P.NumPhysVecRegs,
-        cfg_num_vecelem=P.NumPhysVecElemRegs,
-        cfg_num_vecpred=P.NumPhysVecPredRegs,
-        cfg_num_mat=P.NumPhysMatRegs,
-        cfg_num_cc=P.NumPhysCCRegs,
-        # D9: the renamable fflags class occupies a flat-index slice between
-        # CC and Misc in the Scoreboard's flat bit-vector (Spec §2.1).
-        cfg_num_fflags=P.NumPhysFFlagsRegs,
-        cfg_num_misc=P.MaxMiscRegs,
-        cfg_max_rename_width=P.MaxWidth,
-        # ADR-0057 §7: per-class production peaks sizing the pending_wb_set
-        # partitions.  cfg_wb_lanes keeps the legacy per-slot setReg port
-        # count (widest class peak); the lane index no longer sizes or
-        # routes anything.
-        cfg_wb_peak_int=P.SbWbSetPeak_Int,
-        cfg_wb_peak_float=P.SbWbSetPeak_Float,
-        cfg_wb_peak_vec=P.SbWbSetPeak_Vec,
-        cfg_wb_peak_fflags=P.SbWbSetPeak_FFlags,
-        cfg_wb_peak_small=P.SbWbSetPeak_Small,
-        cfg_wb_lanes=P.SbWbSetPeak_Int,
-        cfg_squash_width=P.SquashWidth,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_max_src_regs=P.MaxSrcRegs,
-    ):
+    def construct(s, cfg: ScoreboardCfg = ScoreboardCfg()):
         # -------------------------------------------------------------------
         # Configuration parameters (Spec §7). Stored as cfg_* (only
         # assigned in construct, never modified in @update_ff/@update_once).
         # -------------------------------------------------------------------
-        s.cfg_num_int = cfg_num_int
-        s.cfg_num_float = cfg_num_float
-        s.cfg_num_vec = cfg_num_vec
-        s.cfg_num_vecelem = cfg_num_vecelem
-        s.cfg_num_vecpred = cfg_num_vecpred
-        s.cfg_num_mat = cfg_num_mat
-        s.cfg_num_cc = cfg_num_cc
-        s.cfg_num_fflags = cfg_num_fflags
-        s.cfg_num_misc = cfg_num_misc
-        s.cfg_max_rename_width = cfg_max_rename_width
-        s.cfg_wb_lanes = cfg_wb_lanes
-        s.cfg_squash_width = cfg_squash_width
+        s.cfg_num_int = cfg.num_int
+        s.cfg_num_float = cfg.num_float
+        s.cfg_num_vec = cfg.num_vec
+        s.cfg_num_vecelem = cfg.num_vecelem
+        s.cfg_num_vecpred = cfg.num_vecpred
+        s.cfg_num_mat = cfg.num_mat
+        s.cfg_num_cc = cfg.num_cc
+        s.cfg_num_fflags = cfg.num_fflags
+        s.cfg_num_misc = cfg.num_misc
+        s.cfg_max_rename_width = cfg.max_rename_width
+        s.cfg_wb_lanes = cfg.wb_lanes
+        s.cfg_squash_width = cfg.squash_width
         # ADR-0057 §7: per-class production peaks, in REG_CLASS order
         # (Int, Float, Vec, VecElem, VecPred, Mat, CC, FFlags, Misc).
         s.cfg_wb_peak_per_class = [
-            cfg_wb_peak_int,
-            cfg_wb_peak_float,
-            cfg_wb_peak_vec,
-            cfg_wb_peak_small,
-            cfg_wb_peak_small,
-            cfg_wb_peak_small,
-            cfg_wb_peak_small,
-            cfg_wb_peak_fflags,
-            cfg_wb_peak_small,
+            cfg.wb_peak_int,
+            cfg.wb_peak_float,
+            cfg.wb_peak_vec,
+            cfg.wb_peak_small,
+            cfg.wb_peak_small,
+            cfg.wb_peak_small,
+            cfg.wb_peak_small,
+            cfg.wb_peak_fflags,
+            cfg.wb_peak_small,
         ]
         # Flat-index range per class (same class order), from the class
         # sizes: a request's class is determined from its flat index
         # range, because the FUPool/LSQ producers pass bare flat indices.
         _class_sizes = [
-            cfg_num_int,
-            cfg_num_float,
-            cfg_num_vec,
-            cfg_num_vecelem,
-            cfg_num_vecpred,
-            cfg_num_mat,
-            cfg_num_cc,
-            cfg_num_fflags,
-            cfg_num_misc,
+            cfg.num_int,
+            cfg.num_float,
+            cfg.num_vec,
+            cfg.num_vecelem,
+            cfg.num_vecpred,
+            cfg.num_mat,
+            cfg.num_cc,
+            cfg.num_fflags,
+            cfg.num_misc,
         ]
         s.cfg_wb_class_base = [0] * 9
         for _c in range(1, 9):
@@ -172,35 +170,35 @@ class ScoreboardCL(Component):
                 _c - 1
             ] + s.cfg_wb_peak_per_class[_c - 1]
         s.cfg_wb_seg_size = list(s.cfg_wb_peak_per_class)
-        s.cfg_max_dest_regs = cfg_max_dest_regs
-        s.cfg_max_src_regs = cfg_max_src_regs
+        s.cfg_max_dest_regs = cfg.max_dest_regs
+        s.cfg_max_src_regs = cfg.max_src_regs
 
         # Total renameable + misc count (Spec §2.1, §7)
         s.cfg_num_renameable = (
-            cfg_num_int
-            + cfg_num_float
-            + cfg_num_vec
-            + cfg_num_vecelem
-            + cfg_num_vecpred
-            + cfg_num_mat
-            + cfg_num_cc
-            + cfg_num_fflags
+            cfg.num_int
+            + cfg.num_float
+            + cfg.num_vec
+            + cfg.num_vecelem
+            + cfg.num_vecpred
+            + cfg.num_mat
+            + cfg.num_cc
+            + cfg.num_fflags
         )
-        s.cfg_num_phys_regs = s.cfg_num_renameable + cfg_num_misc
+        s.cfg_num_phys_regs = s.cfg_num_renameable + cfg.num_misc
         # Misc flat-index base (Spec §2.1)
         s.cfg_misc_base = s.cfg_num_renameable
 
         # Pending-slot dimensions (Spec §2.2)
-        s.cfg_pending_unset_size = cfg_max_rename_width * cfg_max_dest_regs
+        s.cfg_pending_unset_size = cfg.max_rename_width * cfg.max_dest_regs
         # ADR-0057 §7: the wb set's size is the SUM of the per-class
         # production-peak partitions (one slot per register write; a
         # request is one register, so a class needs peak[cls] slots).
         s.cfg_pending_wb_set_size = sum(s.cfg_wb_peak_per_class)
-        s.cfg_pending_sq_set_size = cfg_squash_width * cfg_max_dest_regs
+        s.cfg_pending_sq_set_size = cfg.squash_width * cfg.max_dest_regs
         # ADR 0033 §2: pending_set_producer sized to match Dispatch's per-inst
         # dest-reg fanout (MaxRenameWidth * MaxDestRegs), mirroring pending_unset.
         s.cfg_pending_set_producer_size = (
-            cfg_max_rename_width * cfg_max_dest_regs
+            cfg.max_rename_width * cfg.max_dest_regs
         )
 
         # -------------------------------------------------------------------
@@ -405,10 +403,60 @@ class ScoreboardCL(Component):
         s.getReg = [
             [
                 CalleeIfcCL(method=_getReg_method, rdy=_getReg_rdy)
-                for src in range(cfg_max_src_regs)
+                for src in range(cfg.max_src_regs)
             ]
-            for i in range(cfg_max_rename_width)
+            for i in range(cfg.max_rename_width)
         ]
+
+        # -------------------------------------------------------------------
+        # Layer 1: insert_ready interface array, element [c] per
+        # cluster IQ (combinational CalleeIfcCL; backref
+        # replacement, Route B). The IQ insert-time lost-wakeup
+        # recheck predicate, verbatim:
+        #   ready(flat) = state_reg_scoreboard[flat] == 1 AND no
+        #   pending_unset entry with (valid AND
+        #   phys_reg.flat_index == flat).
+        # This is NOT getReg: getReg additionally carries the
+        # pending_sq_set squash bypass and the is_always_ready
+        # short-circuit, which the recheck must not gain (a reg
+        # being squash-set this cycle reads ready via getReg and
+        # not-ready via this predicate). Callers apply their own
+        # flat-index guard (the per-class cfg_num_phys_regs bound,
+        # preserved verbatim from the former IQ call sites).
+        # Every element shares the one plain def (the getReg
+        # form). The named insert_ready_<c> members are the
+        # wiring surface: PyMTL3 cannot wire a CallerIfcCL to a
+        # list-element CalleeIfcCL (the fflags_read hybrid,
+        # static-members record S4a), so IEW connects to the
+        # named members, which are the array's own elements.
+        # Cluster order: 0=int, 1=float, 2=branch, 3=vector, 4=mem.
+        # -------------------------------------------------------------------
+        def _insert_ready_method(flat):
+            if not s.state_reg_scoreboard[flat]:
+                return 0
+            for j in range(s.cfg_pending_unset_size):
+                if (
+                    s.pending_unset[j].valid
+                    and s.pending_unset[j].phys_reg.flat_index == flat
+                ):
+                    return 0
+            return 1
+
+        def _insert_ready_rdy():
+            # Permanently asserted - Scoreboard is always queryable.
+            return True
+
+        s.insert_ready = [
+            CalleeIfcCL(
+                method=_insert_ready_method, rdy=_insert_ready_rdy
+            )
+            for _c in range(5)
+        ]
+        s.insert_ready_0 = s.insert_ready[0]
+        s.insert_ready_1 = s.insert_ready[1]
+        s.insert_ready_2 = s.insert_ready[2]
+        s.insert_ready_3 = s.insert_ready[3]
+        s.insert_ready_4 = s.insert_ready[4]
 
         # -------------------------------------------------------------------
         # Layer 1: unsetReg interface array, element [i][d]
@@ -435,13 +483,13 @@ class ScoreboardCL(Component):
             [
                 CalleeIfcCL(
                     method=_make_unsetReg_method(
-                        i * cfg_max_dest_regs + d
+                        i * cfg.max_dest_regs + d
                     ),
                     rdy=_unsetReg_rdy,
                 )
-                for d in range(cfg_max_dest_regs)
+                for d in range(cfg.max_dest_regs)
             ]
-            for i in range(cfg_max_rename_width)
+            for i in range(cfg.max_rename_width)
         ]
 
         # -------------------------------------------------------------------
@@ -515,9 +563,9 @@ class ScoreboardCL(Component):
         s.setReg = [
             [
                 CalleeIfcCL(method=_setReg_method, rdy=_setReg_rdy)
-                for d in range(cfg_max_dest_regs)
+                for d in range(cfg.max_dest_regs)
             ]
-            for w in range(cfg_wb_lanes)
+            for w in range(cfg.wb_lanes)
         ]
 
         # -------------------------------------------------------------------
@@ -545,13 +593,13 @@ class ScoreboardCL(Component):
             [
                 CalleeIfcCL(
                     method=_make_setRegSquash_method(
-                        sq * cfg_max_dest_regs + d
+                        sq * cfg.max_dest_regs + d
                     ),
                     rdy=_setRegSquash_rdy,
                 )
-                for d in range(cfg_max_dest_regs)
+                for d in range(cfg.max_dest_regs)
             ]
-            for sq in range(cfg_squash_width)
+            for sq in range(cfg.squash_width)
         ]
 
         # -------------------------------------------------------------------
@@ -567,9 +615,9 @@ class ScoreboardCL(Component):
         # Iterates sb_unset_valid[] + sb_unset_phys_reg[] and writes to
         # pending_unset[i * MaxDestRegs + d]. Short-circuits serializing regs.
         def _unset_req_method(req):
-            for i in range(cfg_max_rename_width):
-                for d in range(cfg_max_dest_regs):
-                    slot = i * cfg_max_dest_regs + d
+            for i in range(cfg.max_rename_width):
+                for d in range(cfg.max_dest_regs):
+                    slot = i * cfg.max_dest_regs + d
                     if req.sb_unset_valid[slot]:
                         phys = req.sb_unset_phys_reg[slot]
                         idx = phys.flat_index
@@ -600,9 +648,9 @@ class ScoreboardCL(Component):
         # Iterates sq_sb_set_valid[] + sq_sb_set_phys_reg[] and writes to
         # pending_sq_set[s * MaxDestRegs + d]. Short-circuits serializing regs.
         def _set_req_method(req):
-            for sq in range(cfg_squash_width):
-                for d in range(cfg_max_dest_regs):
-                    slot = sq * cfg_max_dest_regs + d
+            for sq in range(cfg.squash_width):
+                for d in range(cfg.max_dest_regs):
+                    slot = sq * cfg.max_dest_regs + d
                     if req.sq_sb_set_valid[slot]:
                         phys = req.sq_sb_set_phys_reg[slot]
                         idx = phys.flat_index
@@ -634,9 +682,9 @@ class ScoreboardCL(Component):
         def _query_req_method(req):
             # cl_check: allow=R32 -- message-dataclass constructor
             resp = RenameScoreboardQueryResp()
-            for i in range(cfg_max_rename_width):
-                for src in range(cfg_max_src_regs):
-                    slot = i * cfg_max_src_regs + src
+            for i in range(cfg.max_rename_width):
+                for src in range(cfg.max_src_regs):
+                    slot = i * cfg.max_src_regs + src
                     if not req.sb_query_valid[slot]:
                         resp.sb_query_ready[slot] = False
                         continue
@@ -728,8 +776,8 @@ class ScoreboardCL(Component):
         # M(set_req) < M(getReg_*) — squash bypass visibility
         # M(wb_set_req) < M(getReg_*) — no constraint needed (wb doesn't bypass)
         bundle_constraints = []
-        for gi in range(cfg_max_rename_width):
-            for gs in range(cfg_max_src_regs):
+        for gi in range(cfg.max_rename_width):
+            for gs in range(cfg.max_src_regs):
                 get_port = s.getReg[gi][gs]
                 bundle_constraints.append(M(s.unset_req) < M(get_port))
                 bundle_constraints.append(M(s.unset_req.rdy) < M(get_port))
@@ -737,8 +785,8 @@ class ScoreboardCL(Component):
                 bundle_constraints.append(M(s.set_req.rdy) < M(get_port))
         # query_req must run AFTER unset_req and set_req (so it sees their
         # pending writes for bypass). Spec §3.4, §4.4.
-        for gi in range(cfg_max_rename_width):
-            for gs in range(cfg_max_src_regs):
+        for gi in range(cfg.max_rename_width):
+            for gs in range(cfg.max_src_regs):
                 get_port = s.getReg[gi][gs]
                 bundle_constraints.append(M(s.unset_req) < M(s.query_req))
                 bundle_constraints.append(M(s.set_req) < M(s.query_req))
@@ -753,21 +801,21 @@ class ScoreboardCL(Component):
         # M(setRegSquash_*) < M(getReg_*) — squash bypass visibility
         # -------------------------------------------------------------------
         constraints_list = []
-        for i in range(cfg_max_rename_width):
-            for d in range(cfg_max_dest_regs):
+        for i in range(cfg.max_rename_width):
+            for d in range(cfg.max_dest_regs):
                 unset_port = s.unsetReg[i][d]
-                for gi in range(cfg_max_rename_width):
-                    for gs in range(cfg_max_src_regs):
+                for gi in range(cfg.max_rename_width):
+                    for gs in range(cfg.max_src_regs):
                         get_port = s.getReg[gi][gs]
                         constraints_list.append(M(unset_port) < M(get_port))
                         constraints_list.append(
                             M(unset_port.rdy) < M(get_port)
                         )
-        for sq in range(cfg_squash_width):
-            for d in range(cfg_max_dest_regs):
+        for sq in range(cfg.squash_width):
+            for d in range(cfg.max_dest_regs):
                 sq_port = s.setRegSquash[sq][d]
-                for gi in range(cfg_max_rename_width):
-                    for gs in range(cfg_max_src_regs):
+                for gi in range(cfg.max_rename_width):
+                    for gs in range(cfg.max_src_regs):
                         get_port = s.getReg[gi][gs]
                         constraints_list.append(M(sq_port) < M(get_port))
                         constraints_list.append(M(sq_port.rdy) < M(get_port))
@@ -895,15 +943,15 @@ class ScoreboardCL(Component):
         # for the load to write the correct value (0xffffffffffffffcd).
         # -------------------------------------------------------------------
         producer_constraints = []
-        for i in range(cfg_max_rename_width):
-            for d in range(cfg_max_dest_regs):
+        for i in range(cfg.max_rename_width):
+            for d in range(cfg.max_dest_regs):
                 unset_port = s.unsetReg[i][d]
                 producer_constraints.append(M(unset_port) < M(s.get_producer))
                 producer_constraints.append(
                     M(unset_port.rdy) < M(s.get_producer)
                 )
-        for sq in range(cfg_squash_width):
-            for d in range(cfg_max_dest_regs):
+        for sq in range(cfg.squash_width):
+            for d in range(cfg.max_dest_regs):
                 sq_port = s.setRegSquash[sq][d]
                 producer_constraints.append(M(sq_port) < M(s.get_producer))
                 producer_constraints.append(M(sq_port.rdy) < M(s.get_producer))

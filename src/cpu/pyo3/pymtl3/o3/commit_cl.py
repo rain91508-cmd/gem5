@@ -124,6 +124,21 @@ class WinnerSlot:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class CommitCfg:
+    commit_width: int = P.commitWidth
+    max_threads: int = P.MaxThreads
+    commit_policy: str = P.CommitPolicy
+    trap_latency: int = P.trapLatency
+    max_width: int = P.MaxWidth
+    max_dest_regs: int = P.MaxDestRegs
+    squash_width: int = P.SquashWidth
+    rmap_squash_width: int = P.SquashWidth
+    rob_size: int = P.ROBSize
+    num_sres: int = 4
+    initial_pc: int = 0
+
+
 class CommitCL(Component):
     """Commit Stage -- Cycle-Level component.
 
@@ -136,53 +151,40 @@ class CommitCL(Component):
       - _next_* is written by @update_once, committed by @update_ff
     """
 
-    def construct(
-        s,
-        cfg_commit_width=P.commitWidth,
-        cfg_max_threads=P.MaxThreads,
-        cfg_commit_policy=P.CommitPolicy,
-        cfg_trap_latency=P.trapLatency,
-        cfg_max_width=P.MaxWidth,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_squash_width=P.SquashWidth,
-        cfg_rmap_squash_width=P.SquashWidth,
-        cfg_rob_size=P.ROBSize,
-        cfg_num_sres=4,
-        cfg_initial_pc=0,
-    ):
+    def construct(s, cfg: CommitCfg = CommitCfg()):
 
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
         # ------------------------------------------------------------------
 
-        s._cfg_commit_width = cfg_commit_width
-        s._cfg_max_threads = cfg_max_threads
+        s._cfg_commit_width = cfg.commit_width
+        s._cfg_max_threads = cfg.max_threads
         # Plan-set 2026-09-25 P6 (ruling D2): OldestReady is deleted. The
         # parameter is retained for config compatibility; every value maps
         # to round-robin + inline backfill.
         s._cfg_commit_policy = COMMIT_POLICY_ROUND_ROBIN
-        s._cfg_trap_latency = cfg_trap_latency
-        s._cfg_max_width = cfg_max_width
+        s._cfg_trap_latency = cfg.trap_latency
+        s._cfg_max_width = cfg.max_width
         # P1 (plan-set 2026-09-29): the SRE count mirrors ROBCL's default so
         # the stale-resolve classification can bound its rob_sre_query scan
         # with a compile-time constant (R_FV02).  o3_control wires both from
         # the same default; a custom count must be passed to BOTH.
-        s._cfg_num_sres = cfg_num_sres
-        s._cfg_max_dest_regs = cfg_max_dest_regs
-        s._cfg_squash_width = cfg_squash_width
+        s._cfg_num_sres = cfg.num_sres
+        s._cfg_max_dest_regs = cfg.max_dest_regs
+        s._cfg_squash_width = cfg.squash_width
         # ADR 0005 §0.3 / Spec §1.5: N_fip tracks the RenameMap-side walk
         # width (RmapSquashWidth), not the ROB-side walk width.  Defaults
         # to SquashWidth; may be smaller when the skid buffer caps throughput.
-        s._cfg_rmap_squash_width = cfg_rmap_squash_width
-        s._cfg_rob_size = cfg_rob_size
-        s._cfg_n_free = cfg_max_width * cfg_max_dest_regs
-        s._cfg_n_fip = cfg_rmap_squash_width * cfg_max_dest_regs
-        s._cfg_initial_pc = cfg_initial_pc
+        s._cfg_rmap_squash_width = cfg.rmap_squash_width
+        s._cfg_rob_size = cfg.rob_size
+        s._cfg_n_free = cfg.max_width * cfg.max_dest_regs
+        s._cfg_n_fip = cfg.rmap_squash_width * cfg.max_dest_regs
+        s._cfg_initial_pc = cfg.initial_pc
         # FIP FIFO depth stays at 2 * SquashWidth * MaxDestRegs per ADR 0002.
-        s._cfg_fip_fifo_depth = 2 * cfg_squash_width * cfg_max_dest_regs
+        s._cfg_fip_fifo_depth = 2 * cfg.squash_width * cfg.max_dest_regs
         s._cfg_max_misc_regs = P.MaxMiscRegs
 
-        NT = cfg_max_threads
+        NT = cfg.max_threads
         NFREE = s._cfg_n_free
         NFIP = s._cfg_n_fip
 
@@ -3664,12 +3666,8 @@ class CommitCL(Component):
                     # live ROB state.  Guarded for legacy/test resp
                     # objects whose per-thread lists may be shorter than
                     # cfg_max_threads (default 0 = "no window state").
-                    _p8_alloc_list = getattr(
-                        rob_resp, "rob_alloc_ptr_per_thread", []
-                    )
-                    _p8_gen_list = getattr(
-                        rob_resp, "rob_gen_per_thread", []
-                    )
+                    _p8_alloc_list = rob_resp.rob_alloc_ptr_per_thread
+                    _p8_gen_list = rob_resp.rob_gen_per_thread
                     s._next_bc_rob_alloc_ptr[tid] = (
                         _p8_alloc_list[tid]
                         if tid < len(_p8_alloc_list)
@@ -3680,15 +3678,9 @@ class CommitCL(Component):
                     )
                     # P7: refresh the position-domain window state (used by
                     # the squash-origin boundary_pos computation).
-                    _p7_ac_list = getattr(
-                        rob_resp, "rob_alloc_count_per_thread", []
-                    )
-                    _p7_me_list = getattr(
-                        rob_resp, "rob_max_entries_per_thread", []
-                    )
-                    _p7_lr_list = getattr(
-                        rob_resp, "rob_last_retired_alloc_no_per_thread", []
-                    )
+                    _p7_ac_list = rob_resp.rob_alloc_count_per_thread
+                    _p7_me_list = rob_resp.rob_max_entries_per_thread
+                    _p7_lr_list = rob_resp.rob_last_retired_alloc_no_per_thread
                     s._next_bc_rob_alloc_count[tid] = (
                         _p7_ac_list[tid] if tid < len(_p7_ac_list) else 0
                     )

@@ -57,7 +57,7 @@ from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
 )
 from .params import O3Params as P
-from .storage_manager_cl import StorageManagerCL
+from .storage_manager_cl import StorageManagerCL, StorageManagerCfg
 
 # ---------------------------------------------------------------------------
 # FTQEntry — internal storage (Section 2.1, Section 9.2)
@@ -104,6 +104,12 @@ class FTQEntry:
     slots_valid: int = 0  # 16-bit ABSOLUTE member bitmap (== BPU ft_bitmap)
 
 
+@dataclass(frozen=True)
+class FTQCfg:
+    ftq_entries: int = P.FTQEntries
+    max_threads: int = P.MaxThreads
+
+
 class FTQCL(Component):
     """Fetch Target Queue — buffers fetch targets from BAC for the Fetch stage.
 
@@ -118,20 +124,16 @@ class FTQCL(Component):
     INVALID = 0  # Prevents Fetch consumption; entries not cleared
     VALID = 1  # Normal operation
 
-    def construct(
-        s,
-        cfg_ftq_entries=P.FTQEntries,
-        cfg_max_threads=P.MaxThreads,
-    ):
+    def construct(s, cfg: FTQCfg = FTQCfg()):
         # Power-of-2 check: modulo indexing requires power-of-2 for
         # efficient RTL conversion (Section 9.6)
         assert (
-            cfg_ftq_entries > 0
-            and (cfg_ftq_entries & (cfg_ftq_entries - 1)) == 0
-        ), f"cfg_ftq_entries={cfg_ftq_entries} must be power of 2 for modulo indexing"
+            cfg.ftq_entries > 0
+            and (cfg.ftq_entries & (cfg.ftq_entries - 1)) == 0
+        ), f"cfg_ftq_entries={cfg.ftq_entries} must be power of 2 for modulo indexing"
 
-        s._cfg_ftq_entries = cfg_ftq_entries
-        s._cfg_max_threads = cfg_max_threads
+        s._cfg_ftq_entries = cfg.ftq_entries
+        s._cfg_max_threads = cfg.max_threads
 
         # --- StorageManager (Section 9.6) — unified Component ---
         # Plan-set 2026-08-28 round 4: enable the optional 2nd (peek) read
@@ -139,13 +141,23 @@ class FTQCL(Component):
         # I-cache prefetch (FTQ-peek-driven I-cache request).  The peek port
         # is a second read of the head entry that advances at its own pace.
         s.sm = StorageManagerCL(  # cl_check: allow=R30
-            cfg_depth=cfg_ftq_entries,
-            cfg_num_threads=cfg_max_threads,
+            StorageManagerCfg(
+                depth=cfg.ftq_entries,
+                num_threads=cfg.max_threads,
+                support_squash_at_idx=False,
+                max_allocs_per_cycle=1,
+                max_inserts_per_cycle=1,
+                max_squashes_per_cycle=1,
+                max_releases_per_cycle=1,
+                max_pops_per_cycle=1,
+                max_clears_per_cycle=1,
+                max_resets_per_cycle=1,
+                max_write_entries_per_cycle=2,
+                enable_peek_port=True,
+                max_peek_advances=1,
+                pair_tag="",
+            ),
             cfg_entry_factory=lambda: FTQEntry(),
-            cfg_max_write_entries_per_cycle=2,
-            cfg_support_squash_at_idx=False,
-            cfg_enable_peek_port=True,
-            cfg_max_peek_advances=1,
         )
         # Note: s.sm.data is not available until after elaborate().
         # Tests that need direct entry access should use s.sm.data.
@@ -183,10 +195,10 @@ class FTQCL(Component):
         s.sm_next_ptr //= s.sm.next_ptr
 
         # --- Per-thread FTQ status ---
-        s._state_ftq_status = [1] * cfg_max_threads
+        s._state_ftq_status = [1] * cfg.max_threads
         # FTQ's own per-thread count (updated immediately by up_ftq_sm,
         # not subject to SM's 1-cycle alloc/commit delay)
-        s._state_ftq_count = [0] * cfg_max_threads
+        s._state_ftq_count = [0] * cfg.max_threads
 
         # --- Squash-flush record (F-72.1 detector, half 1) -----------------
         # At the site that actually DISCARDS entries for a flush (Phase 2 of
@@ -196,10 +208,10 @@ class FTQCL(Component):
         # per-tid event sequence so the BPU can pair this flush with the
         # hist truncation of the SAME squash (BAC's `_squash` issues both
         # together).  Committed by up_ftq (@update_ff) only.
-        s._state_sq_flush_bits = [0] * cfg_max_threads
-        s._state_sq_flush_seq = [0] * cfg_max_threads
-        s._next_sq_flush_bits = [0] * cfg_max_threads
-        s._next_sq_flush_seq = [0] * cfg_max_threads
+        s._state_sq_flush_bits = [0] * cfg.max_threads
+        s._state_sq_flush_seq = [0] * cfg.max_threads
+        s._next_sq_flush_bits = [0] * cfg.max_threads
+        s._next_sq_flush_seq = [0] * cfg.max_threads
 
         # --- bb_idx (v2 delta §1.2) ---
         # The v1 inheritance machinery (`_state_last_anchor_bb_idx` /
@@ -211,8 +223,8 @@ class FTQCL(Component):
         # --- Next-cycle shadow registers (CL discipline) ---
         # @update_once writes _next_*; @update_ff commits to _state_*
         # This ensures state updates follow proper CL modeling rules (R15)
-        s._next_ftq_status = [1] * cfg_max_threads
-        s._next_ftq_count = [0] * cfg_max_threads
+        s._next_ftq_status = [1] * cfg.max_threads
+        s._next_ftq_count = [0] * cfg.max_threads
         # --- Pending state-update signals (processed in @update_ff) ---
         # All state mutations go through these pending variables,
         # then processed in _process_update_ff(). This ensures no state
@@ -266,9 +278,9 @@ class FTQCL(Component):
         s._state_perf_ftq_inserts_refused = 0
         s._state_perf_ftq_inserts_dropped_control = 0
         s._state_perf_ftq_term_no_target = 0
-        s._pending_squash = [False] * cfg_max_threads
-        s._pending_reset_state = [False] * cfg_max_threads
-        s._pending_invalidate = [False] * cfg_max_threads
+        s._pending_squash = [False] * cfg.max_threads
+        s._pending_reset_state = [False] * cfg.max_threads
+        s._pending_invalidate = [False] * cfg.max_threads
 
         # --- bb_idx-keyed entry lookup: DELETED (v2 delta §1.2) ---
         # `_state_entries_by_bb_idx` / `_next_entries_by_bb_idx` are gone.  In
@@ -648,7 +660,7 @@ class FTQCL(Component):
                 return None
             _idx = s.sm_head(tid)
             _pc = int(pc)
-            for _fi in range(cfg_ftq_entries):
+            for _fi in range(cfg.ftq_entries):
                 if _idx == StorageManagerCL.INVALID or _n <= 0:
                     break
                 _e = s.sm_get_by_index(_idx)
@@ -695,7 +707,7 @@ class FTQCL(Component):
             method=ftq_peek_advance_method, rdy=lambda: True
         )
 
-        def ftq_peek_valid_method(tid):
+        def ftq_peek_valid_method(tid: int) -> bool:
             """Return whether the peek port is positioned on an entry."""
             _e = s.sm_peek_peek(tid)
             return _e is not None
@@ -773,19 +785,19 @@ class FTQCL(Component):
         def up_ftq():
             if s.reset:
                 # Reset FTQ state — SM handles its own reset.
-                s._state_ftq_status = [1] * cfg_max_threads
-                s._state_ftq_count = [0] * cfg_max_threads
-                s._state_sq_flush_bits = [0] * cfg_max_threads
-                s._state_sq_flush_seq = [0] * cfg_max_threads
+                s._state_ftq_status = [1] * cfg.max_threads
+                s._state_ftq_count = [0] * cfg.max_threads
+                s._state_sq_flush_bits = [0] * cfg.max_threads
+                s._state_sq_flush_seq = [0] * cfg.max_threads
                 # Reset shadow registers to match
-                s._next_ftq_status = [1] * cfg_max_threads
-                s._next_ftq_count = [0] * cfg_max_threads
-                s._next_sq_flush_bits = [0] * cfg_max_threads
-                s._next_sq_flush_seq = [0] * cfg_max_threads
+                s._next_ftq_status = [1] * cfg.max_threads
+                s._next_ftq_count = [0] * cfg.max_threads
+                s._next_sq_flush_bits = [0] * cfg.max_threads
+                s._next_sq_flush_seq = [0] * cfg.max_threads
                 # Reset pending flags
-                s._pending_squash = [False] * cfg_max_threads
-                s._pending_reset_state = [False] * cfg_max_threads
-                s._pending_invalidate = [False] * cfg_max_threads
+                s._pending_squash = [False] * cfg.max_threads
+                s._pending_reset_state = [False] * cfg.max_threads
+                s._pending_invalidate = [False] * cfg.max_threads
                 # Reset entry lookup dict
                 s._pending_insert = None
                 s._pending_bac_insert = None
@@ -916,7 +928,7 @@ class FTQCL(Component):
                         _flush_bits = 0
                         _flush_idx = s.sm_head(tid)
                         _flush_n = s.sm_count(tid)
-                        for _fi in range(cfg_ftq_entries):
+                        for _fi in range(cfg.ftq_entries):
                             if (
                                 _flush_idx == StorageManagerCL.INVALID
                                 or _flush_n <= 0

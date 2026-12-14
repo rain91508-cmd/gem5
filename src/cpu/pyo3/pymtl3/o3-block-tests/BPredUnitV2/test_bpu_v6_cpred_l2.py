@@ -83,7 +83,8 @@ INST_SHIFT = 2
 
 def build(**over):
     """A cPred-L2-armed BPU at the block-test geometry."""
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
     cfg = dict(
         cfg_cpred_type="gshare",
@@ -100,7 +101,7 @@ def build(**over):
         cfg_cpred_l2_num_banks=L2_BANKS,
     )
     cfg.update(over)
-    dut = BPredUnitV2CL(**cfg)
+    dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (cfg).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -291,41 +292,34 @@ class TestCpredL2TypeSelection:
         """TAGE is a real L2 selection now: it requires the armed transport and
         `predict_latency = 4`, and the BPU instantiates `TageV2CL`, not a
         larger gshare table."""
-        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
         from o3.tage_v2_cl import TageV2CL
 
-        dut = BPredUnitV2CL(
-            cfg_l2_enable=True,
-            cfg_cpred_l2_type="TAGE",
-            cfg_predict_latency=4,
-        )
+        dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(l2_enable=True, cpred_l2_type="TAGE", predict_latency=4))
         dut.apply(DefaultPassGroup())
         assert isinstance(dut.cpred_l2, TageV2CL)
         assert hasattr(dut, "cpred_l2_window_at")
         assert hasattr(dut, "cpred_l2_window_result")
         assert hasattr(dut, "cpred_l2_train_req")
         assert hasattr(dut, "cpred_l2_counter_at")
+        assert hasattr(dut, "cpred_l2_window_accept")
+        assert hasattr(dut, "cpred_l2_train_tage")
 
     def test_tage_requires_the_transport_armed(self):
-        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
         with pytest.raises(ValueError, match="L2Enable"):
-            dut = BPredUnitV2CL(
-                cfg_l2_enable=False,
-                cfg_cpred_l2_type="TAGE",
-                cfg_predict_latency=4,
-            )
+            dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(l2_enable=False, cpred_l2_type="TAGE", predict_latency=4))
             dut.apply(DefaultPassGroup())
 
     def test_tage_requires_latency_four(self):
-        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
         with pytest.raises(ValueError, match="predict_latency = 4"):
-            dut = BPredUnitV2CL(
-                cfg_l2_enable=True,
-                cfg_cpred_l2_type="TAGE",
-                cfg_predict_latency=2,
-            )
+            dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(l2_enable=True, cpred_l2_type="TAGE", predict_latency=2))
             dut.apply(DefaultPassGroup())
 
     def test_tage_refuses_multiple_threads_until_its_path_is_per_thread(self):
@@ -335,22 +329,19 @@ class TestCpredL2TypeSelection:
         path with nothing to detect it, so it is refused rather than silently
         mispredicting; TAGE-6c.3 owns the per-thread split.
         """
-        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
         with pytest.raises(ValueError, match="single-thread"):
-            dut = BPredUnitV2CL(
-                cfg_l2_enable=True,
-                cfg_cpred_l2_type="TAGE",
-                cfg_predict_latency=4,
-                cfg_num_threads=2,
-            )
+            dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(l2_enable=True, cpred_l2_type="TAGE", predict_latency=4, num_threads=2))
             dut.apply(DefaultPassGroup())
 
     def test_an_unknown_type_raises_naming_the_legal_set(self):
-        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
         with pytest.raises(ValueError, match="unsupported cfg_cpred_l2_type"):
-            dut = BPredUnitV2CL(cfg_cpred_l2_type="perceptron")
+            dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(cpred_l2_type="perceptron"))
             dut.apply(DefaultPassGroup())
 
     def test_bimodal_is_a_legal_l2_engine(self):
@@ -391,7 +382,7 @@ class TestCheckpointsAreShared:
         row_idx = b._state_cur_bb_idx[0]
         assert row_idx >= 0, "the window finalized and allocated a row"
         row = b.hist_get_by_index(row_idx)
-        ck = row["ckpt_idx"]
+        ck = row.ckpt_idx
         assert b.cpred.chkpt_ghr_at(0, ck) is not None
         assert b.cpred_l2.chkpt_ghr_at(0, ck) == b.cpred.chkpt_ghr_at(0, ck), (
             "the two readers must not disagree about the H0 of one row"
@@ -867,7 +858,7 @@ class TestResolveTrainsBothTables:
         predict(b, KEY_TERMINAL, [mk_rec(SLOT_TERMINAL)])
         settle(b)
         row = b.hist_get_by_index(b._state_cur_bb_idx[0])
-        ck = row["ckpt_idx"]
+        ck = row.ckpt_idx
         k1 = KEY_INTERIOR
         k2 = KEY_TERMINAL
         # Two trains, two DIFFERENT keys, one pass: only the first may reach
@@ -918,7 +909,7 @@ class TestResolveTrainsBothTables:
         b = build()
         row_idx = self._one_resolve(b, taken=True)
         row = b.hist_get_by_index(row_idx)
-        image = b.cpred.chkpt_ghr_at(0, row["ckpt_idx"])
+        image = b.cpred.chkpt_ghr_at(0, row.ckpt_idx)
         key = KEY_TERMINAL
         before = b.cpred_l2._state_counters[l2_index(key, image)]
         assert before > STRONG_NT, (

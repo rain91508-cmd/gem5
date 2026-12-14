@@ -63,6 +63,28 @@ def probe_btb_window(dut, wbase):
     return list(resp.records[: resp.count])
 
 
+def probe_btb_storage(dut, wbase):
+    """The window's §3.6 STORAGE records (the slot/is_valid
+    view), read through the owning bank's own read path.
+    BT2-3 (M1): probe_btb_window returns the §1.2 WIRE records
+    the port now carries; the slot assertions read the storage
+    layer that owns them, with the same values."""
+    bank = btb_bank(dut.btb, wbase)
+    set_idx = bank._win_index(wbase)
+    tag = bank._win_tag(wbase)
+    way = bank._find_way_state(bank._state_ways, set_idx, tag)
+    if way < 0:
+        return []
+    count = bank._read_way_count(bank._state_records, set_idx, way)
+    offs = bank._read_offsets_of_num(
+        bank._state_records, set_idx, way, count
+    )
+    recs = bank._read_slot_records(
+        bank._state_records, set_idx, way, offs, count
+    )
+    return list(bank._read_trim(recs, count))
+
+
 def slot_target_of(dut, wbase, offset):
     """The resolved target the record at `offset` claims, via the pool.
 
@@ -74,7 +96,7 @@ def slot_target_of(dut, wbase, offset):
     hold.
     """
     bank = btb_bank(dut.btb, wbase)
-    for r in probe_btb_window(dut, wbase):
+    for r in probe_btb_storage(dut, wbase):
         if int(r.offset) == offset:
             set_idx = bank._index(wbase)
             return int(
@@ -505,7 +527,7 @@ class TestInstallClassesAndSlots:
             br_type=BranchType.DirectUncond,
             is_uncond=True,
         )
-        recs = probe_btb_window(b, WBASE)
+        recs = probe_btb_storage(b, WBASE)
         assert len(recs) == 1
         assert (
             recs[0].is_valid is True
@@ -523,7 +545,7 @@ class TestInstallClassesAndSlots:
         b = make_bpu_v2()
         r = one_member_bb(b)
         correct(b, r.bb_idx, 0x1000, 0x9000, True, br_type=BranchType.Return)
-        recs = probe_btb_window(b, WBASE)
+        recs = probe_btb_storage(b, WBASE)
         assert len(recs) == 1, "a Return still INSTALLS (metadata-only)"
         assert (
             recs[0].is_valid is False
@@ -546,7 +568,7 @@ class TestInstallClassesAndSlots:
             br_type=BranchType.CallIndirect,
             is_call=True,
         )
-        recs = probe_btb_window(b, WBASE)
+        recs = probe_btb_storage(b, WBASE)
         assert len(recs) == 1
         assert (
             recs[0].is_valid is False
@@ -566,7 +588,7 @@ class TestInstallClassesAndSlots:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        recs = probe_btb_window(b, WBASE)
+        recs = probe_btb_storage(b, WBASE)
         assert len(recs) == 1
         assert recs[0].is_valid is True
         assert slot_target_of(b, WBASE, key_slot(0x1000)) == 0x9000

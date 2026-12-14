@@ -11,7 +11,7 @@ allocations via @update_ff.
 
 import pytest
 from pymtl3 import DefaultPassGroup
-from o3.storage_manager_cl import StorageManager
+from o3.storage_manager_cl import StorageManager, StorageManagerCfg
 from conftest import make_storage_manager
 
 
@@ -189,7 +189,7 @@ class TestStorageManagerPowerOfTwoConstraint:
     """Depth must be power of 2."""
 
     def test_non_power_of_two_raises(self):
-        sm = StorageManager(cfg_depth=3, cfg_num_threads=1, cfg_entry_factory=_make_entry)
+        sm = StorageManager(StorageManagerCfg(depth=3, num_threads=1), cfg_entry_factory=_make_entry)
         with pytest.raises(ValueError):
             sm.apply(DefaultPassGroup())
 

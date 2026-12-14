@@ -101,7 +101,7 @@ class TestLSQParentSquashForceAckL1:
             f"silent (no fire); got {fired_acks}"
         )
         for s in dut.lq_core.state_l1_spec_shift_reg:
-            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+            assert not (s.valid and s.cluster_id == 4 and s.iq_local_id == 7), (
                 f"L1 slot holding (4,7) must be cleared after squash; "
                 f"got {s}"
             )
@@ -144,7 +144,7 @@ class TestLSQParentSquashForceAckL1:
 
         # Verify the slot that held (4,7) is cleared.
         for s in dut.lq_core.state_l1_spec_shift_reg:
-            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+            assert not (s.valid and s.cluster_id == 4 and s.iq_local_id == 7), (
                 f"L1 slot holding (4,7) must be cleared after squash; got {s}"
             )
 
@@ -201,7 +201,7 @@ class TestLSQParentSquashForceAckL2:
             f"silent; got {fired_acks}"
         )
         for s in dut.lq_core.state_l2_spec_shift_reg:
-            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+            assert not (s.valid and s.cluster_id == 4 and s.iq_local_id == 7), (
                 f"L2 slot holding (4,7) must be cleared after squash; got {s}"
             )
 
@@ -240,7 +240,7 @@ class TestLSQParentSquashForceAckL2:
         )
 
         for s in dut.lq_core.state_l2_spec_shift_reg:
-            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+            assert not (s.valid and s.cluster_id == 4 and s.iq_local_id == 7), (
                 f"L2 slot holding (4,7) must be cleared after squash; got {s}"
             )
 
@@ -316,9 +316,9 @@ class TestLSQParentSquashForceAckNegativeCases:
         dut.sim_tick()
         b_cleared = True
         for s in dut.lq_core.state_l1_spec_shift_reg:
-            if s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 20:
+            if s.valid and s.cluster_id == 4 and s.iq_local_id == 20:
                 b_cleared = False
         assert b_cleared, (
             f"Force-ack walk must clear Load B's (4,20) L1 slot; "
-            f"got {[ (s['valid'], s['cluster_id'], s['iq_local_id']) for s in dut.lq_core.state_l1_spec_shift_reg ]}"
+            f"got {[ (s.valid, s.cluster_id, s.iq_local_id) for s in dut.lq_core.state_l1_spec_shift_reg ]}"
         )

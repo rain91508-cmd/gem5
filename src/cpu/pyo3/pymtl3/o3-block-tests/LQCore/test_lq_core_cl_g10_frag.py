@@ -26,6 +26,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lq_core
 from o3.interfaces.types import FaultInfo
+from o3.interfaces.lsq_types import SplitRecord
 from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp
 
 
@@ -37,12 +38,12 @@ def _make_split_entry(dut):
     dut.insert(0, seqnum=1, size=8, sq_head=0)
     dut.sim_tick()
     dut.sim_tick()
-    dut.state_lq[0]["split"] = {
-        "frag0_paddr": 0x0FFC,
-        "frag0_size": 4,
-        "frag1_paddr": 0x1000,
-        "frag1_size": 4,
-    }
+    dut.state_lq[0].split = SplitRecord(
+        frag0_paddr= 0x0FFC,
+        frag0_size= 4,
+        frag1_paddr= 0x1000,
+        frag1_size= 4,
+        )
 
 
 def _make_split_entry_ready(dut):
@@ -53,7 +54,7 @@ def _make_split_entry_ready(dut):
     dut.sim_tick()  # frag0 translated
     dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
     dut.sim_tick()  # both translated -> split path fires
-    assert dut.state_lq[0]["fsm"] == "waiting_split_resp"
+    assert dut.state_lq[0].fsm == "waiting_split_resp"
 
 
 def _spy_completion(dut):
@@ -96,9 +97,9 @@ class TestG10SameCycleDCacheFragMerge:
         )
         dut.sim_tick()  # tick 1: ff commits both staged resps into the FIFO
         dut.sim_tick()  # tick 2: ONE batch-drain pass merges both frags
-        assert dut.state_lq[0]["completed"] is True
-        assert dut.state_lq[0]["data"] == 0xAABB | (0xCCDD << (4 * 8))
-        assert dut.state_lq[0]["fsm"] == "complete"
+        assert dut.state_lq[0].completed is True
+        assert dut.state_lq[0].data == 0xAABB | (0xCCDD << (4 * 8))
+        assert dut.state_lq[0].fsm == "complete"
         assert len(resp_calls) == 1, (
             f"expected ONE lsq_execute_resp, got {len(resp_calls)}"
         )
@@ -120,9 +121,9 @@ class TestG10SameCycleDCacheFragMerge:
         )
         dut.sim_tick()  # tick 1: ff commits both staged resps into the FIFO
         dut.sim_tick()  # tick 2: ONE batch-drain pass merges both frags
-        assert dut.state_lq[0]["completed"] is True
-        assert dut.state_lq[0]["data"] == 0xAABB | (0xCCDD << (4 * 8))
-        assert dut.state_lq[0]["fsm"] == "complete"
+        assert dut.state_lq[0].completed is True
+        assert dut.state_lq[0].data == 0xAABB | (0xCCDD << (4 * 8))
+        assert dut.state_lq[0].fsm == "complete"
         assert len(resp_calls) == 1
         assert len(fu_calls) == 1
         assert len(sb_calls) == 1
@@ -141,7 +142,7 @@ class TestG10SameCycleDCacheFragMerge:
         )
         dut.sim_tick()  # tick 1: ff commits both staged resps into the FIFO
         dut.sim_tick()  # tick 2: ONE batch-drain pass merges both frags
-        assert dut.state_lq[0]["completed"] is True
+        assert dut.state_lq[0].completed is True
         assert len(resp_calls) == 1
         fi = resp_calls[0][0].fault_info
         assert fi.fault_valid is True
@@ -174,9 +175,9 @@ class TestG10SameCycleDTLBPeerFrag:
             f"frag1 outcome expected peer-corrected 'ok', got {out1[0]}"
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["split"].get("frag0_valid") is True
-        assert dut.state_lq[0]["split"].get("frag1_valid") is True
-        assert dut.state_lq[0]["fsm"] == "waiting_split_resp"
+        assert dut.state_lq[0].split.frag0_valid is True
+        assert dut.state_lq[0].split.frag1_valid is True
+        assert dut.state_lq[0].fsm == "waiting_split_resp"
         assert len(dcache_calls) == 2  # frag0 + frag1 D-Cache requests
 
     def test_same_cycle_peer_frag_fault_on_frag1(self):

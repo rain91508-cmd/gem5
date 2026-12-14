@@ -65,7 +65,8 @@ THIRD = 0x1040  # the third aligned FT window (FT_SIZE = 32)
 
 def build(bound=2, **over):
     """A BPredUnitV2CL with the transport armed at `bound`."""
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
     cfg = dict(
         cfg_cpred_type="gshare",
@@ -79,7 +80,7 @@ def build(bound=2, **over):
         cfg_predict_latency=bound,
     )
     cfg.update(over)
-    dut = BPredUnitV2CL(**cfg)
+    dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (cfg).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -289,7 +290,7 @@ class TestT3bFinalizeStall:
 
         The transitiveness is the whole mechanism and it is still not a second
         condition: the stall stops the head draining, the ring fills to `bound`,
-        and `predict_ft.rdy()` — which tests ONLY the bound — goes low.  2A.6 also
+        and `predict_ft_accept.rdy()` — which tests ONLY the bound — goes low.
         what a caller that ignores that sees: not a polite refusal but a raise,
         because §3.9 retired the predict reject in this configuration and a
         refusal here would have nothing to mean.  What replaces the old
@@ -303,10 +304,10 @@ class TestT3bFinalizeStall:
         fill_under_stall(dut, [WBASE, SECOND])
         tick(dut, level=True)  # let the bound commit the full occupancy
         assert dut._state_inflight_occupancy[0] == 2
-        assert dut.predict_ft.rdy() is False, (
+        assert dut.predict_ft_accept.rdy() is False, (
             "the stall holds the ring full, and the bound is what `ready` reads"
         )
-        with pytest.raises(RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"):
+        with pytest.raises(RuntimeError, match="while `predict_ft_accept.rdy\\(\\)` is False"):
             accept(dut, THIRD, one_member())
         tick(dut, level=True)
         assert dut._next_finalize_stalled[0] == 1, (

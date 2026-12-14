@@ -40,25 +40,30 @@ from pymtl3 import (
     update_once,
 )
 
-from .csr_file_cl import CSRFileCL
-from .dispatch_cl import DispatchCL
-from .fu_pool_cl import FUPoolCL
+from .csr_file_cl import CSRFileCL, CSRFileCfg
+from .dispatch_cl import DispatchCL, DispatchCfg
+from .fu_pool_cl import FUPoolCL, FUPoolCfg
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus, BranchResolve
 from .interfaces.iew_commit_ifc import (
     IEWCommitBranchSquash,
     IEWCommitLsqSquash,
     IEWToCommitReq,
 )
-from .iq_cl import IQCL
-from .lsq_parent_cl import LSQParentCL
+from .iq_cl import IQCL, IQCfg
+from .lsq_parent_cl import LSQParentCL, LSQParentCfg
+from .phys_reg_file_cl import PhysRegFileCL, PhysRegFileCfg
 from .params import O3Params as P
+from .read_operand_base_cl import ReadOperandCfg
 from .read_operand_branch_cl import ReadOperandBranchCL
 from .read_operand_float_cl import ReadOperandFloatCL
 from .read_operand_int_cl import ReadOperandIntCL
 from .read_operand_mem_cl import ReadOperandMemCL
 from .read_operand_vector_cl import ReadOperandVectorCL
-from .scoreboard_cl import ScoreboardCL
-from .write_back_cl import WriteBackCL
+from .scoreboard_cl import ScoreboardCL, ScoreboardCfg
+from .write_back_cl import WriteBackCL, WriteBackCfg
+
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
 
 class ViolationSink(Component):
@@ -151,38 +156,34 @@ class ViolationSink(Component):
         s.up_reset = up_reset
 
 
+@dataclass(frozen=True)
+class IEWCfg:
+    max_threads: int = P.MaxThreads
+    dispatch_width: int = P.MaxWidth
+    iq_size_int: int = P.IQSize_Int
+    iq_size_float: int = P.IQSize_Float
+    iq_size_branch: int = P.IQSize_Branch
+    iq_size_vector: int = P.IQSize_Vector
+    iq_size_mem: int = P.IQSize_Mem
+    l1_shift_depth_override: int = -1
+    l2_shift_depth_override: int = -1
+    num_arch_int_regs: int = P.NumArchIntRegs
+    lrsc_reservation_set_size_exp: int = P.LRSCReservationSetSizeExp
+
+
 class IEWCL(Component):
     """IEW parent — composes all execution subsystem blocks."""
 
-    def construct(
-        s,
-        cfg_max_threads=P.MaxThreads,
-        cfg_dispatch_width=P.MaxWidth,
-        cfg_iq_size_int=P.IQSize_Int,
-        cfg_iq_size_float=P.IQSize_Float,
-        cfg_iq_size_branch=P.IQSize_Branch,
-        cfg_iq_size_vector=P.IQSize_Vector,
-        cfg_iq_size_mem=P.IQSize_Mem,
-        # R12 (plan-set 2026-11-02 P5): forwarded to LSQParentCL -> LQCoreCL;
-        # -1 keeps the derived L*_HIT_LAT - ISS_LAT wake-chain depth.
-        cfg_l1_shift_depth_override=-1,
-        cfg_l2_shift_depth_override=-1,
-        # WS-2: WS-1's resolved int count, forwarded from O3CoreCL to
-        # CSRFileCL (misa seed) and FUPoolCL (misa/mstatus legalizers).
-        cfg_num_arch_int_regs=P.NumArchIntRegs,
-        # LR/SC reservation-set granularity exponent, forwarded to
-        # LSQParentCL -> SQStoreCL (ruling 2026-11-28).
-        cfg_lrsc_reservation_set_size_exp=P.LRSCReservationSetSizeExp,
-    ):
-        s.cfg_max_threads = cfg_max_threads
+    def construct(s, cfg: IEWCfg = IEWCfg()):
+        s.cfg_max_threads = cfg.max_threads
         # Per-cluster IQ sizes, forwarded to IQCL (OPT_A: IEW's max_sn scan
         # unrolls the 5 clusters with these bounds, mirroring IQCL's own
         # up_bc_contribute convention).
-        s.cfg_iq_size_int = cfg_iq_size_int
-        s.cfg_iq_size_float = cfg_iq_size_float
-        s.cfg_iq_size_branch = cfg_iq_size_branch
-        s.cfg_iq_size_vector = cfg_iq_size_vector
-        s.cfg_iq_size_mem = cfg_iq_size_mem
+        s.cfg_iq_size_int = cfg.iq_size_int
+        s.cfg_iq_size_float = cfg.iq_size_float
+        s.cfg_iq_size_branch = cfg.iq_size_branch
+        s.cfg_iq_size_vector = cfg.iq_size_vector
+        s.cfg_iq_size_mem = cfg.iq_size_mem
         # --- Sub-components (LSQ first — Dispatch needs its reference) ---
 
         # ================================================================
@@ -206,13 +207,26 @@ class IEWCL(Component):
         # slot-order drain exceeded the 1/cycle contract), and
         # pending_mem_violation (the arbitration's priority arm).
         # ================================================================
-        s.slot_resolve = []
+        # cl_check: const_func
+        def _make_slot_resolve() -> List[
+            List[Optional[Tuple[int, bool, int, bool]]]
+        ]:
+            result = []
+            for _tid in range(s.cfg_max_threads):
+                result.append([None] * P.IssueWidth_Branch)
+            return result
+
+        # cl_check: const_func
+        def _make_slot_squash_lsq() -> List[
+            Optional[Tuple[int, int, int, int, str]]
+        ]:
+            return [None] * s.cfg_max_threads
+
+        s.slot_resolve = _make_slot_resolve()
         s.slot_squash_branch = []
-        s.slot_squash_lsq = []
+        s.slot_squash_lsq = _make_slot_squash_lsq()
         for _tid in range(s.cfg_max_threads):
-            s.slot_resolve.append([None] * P.IssueWidth_Branch)
             s.slot_squash_branch.append(None)
-            s.slot_squash_lsq.append(None)
 
         def _wb_report_query(tid, need_resolve, need_corrective):
             """ADR-0057 §3/§4: WriteBack's drain admission query.
@@ -289,12 +303,27 @@ class IEWCL(Component):
             )
 
         s.lsq = LSQParentCL(
-            cfg_max_threads=cfg_max_threads,
-            cfg_lrsc_reservation_set_size_exp=(
-                cfg_lrsc_reservation_set_size_exp
-            ),
-            cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
-            cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
+            cfg=LSQParentCfg(
+                lq_size=P.LQSize,
+                sq_size=P.SQSize,
+                max_threads=cfg.max_threads,
+                load_ports=P.LoadPorts,
+                store_addr_ports=P.storeAddrPorts,
+                store_data_ports=P.storeDataPorts,
+                load_insert_ports=P.LoadInsertPorts,
+                store_insert_ports=P.StoreInsertPorts,
+                LSQDepCheckShift=0,
+                ISS_LAT=P.ISS_LAT,
+                L1_HIT_LAT=P.L1_HIT_LAT,
+                L2_HIT_LAT=P.L2_HIT_LAT,
+                ResponseBufferDepth=P.ResponseBufferDepth,
+                DcacheReadPorts=P.DcacheReadPorts,
+                l1_shift_depth_override=cfg.l1_shift_depth_override,
+                l2_shift_depth_override=cfg.l2_shift_depth_override,
+                lrsc_reservation_set_size_exp=(
+                    cfg.lrsc_reservation_set_size_exp
+                ),
+            )
         )  # cl_check: allow=R30
         # IEW Spec §2.5: the violation_signal push (LSQ→IEW) is the FUNCTIONAL
         # memory-violation delivery path. LQCoreCL fires (tid, load_seq,
@@ -318,43 +347,82 @@ class IEWCL(Component):
         s.stores_pending_ext = InPort(Bits1)
         s.lsq.stores_pending_ext //= s.stores_pending_ext
         s.dispatch = DispatchCL(  # cl_check: allow=R30
-            cfg_max_threads=cfg_max_threads,
-            cfg_dispatch_width=cfg_dispatch_width,
+            cfg=DispatchCfg(
+                max_threads=cfg.max_threads,
+                rename_width=P.MaxWidth,
+                dispatch_width=cfg.dispatch_width,
+                max_src_regs=P.MaxSrcRegs,
+                max_dest_regs=P.MaxDestRegs,
+            )
         )
         s.iq = IQCL(
-            cfg_max_threads=cfg_max_threads,
-            cfg_iq_size_int=cfg_iq_size_int,
-            cfg_iq_size_float=cfg_iq_size_float,
-            cfg_iq_size_branch=cfg_iq_size_branch,
-            cfg_iq_size_vector=cfg_iq_size_vector,
-            cfg_iq_size_mem=cfg_iq_size_mem,
+            cfg=IQCfg(
+                iq_size_int=cfg.iq_size_int,
+                iq_size_float=cfg.iq_size_float,
+                iq_size_branch=cfg.iq_size_branch,
+                iq_size_vector=cfg.iq_size_vector,
+                iq_size_mem=cfg.iq_size_mem,
+                max_threads=cfg.max_threads,
+                num_sres=4,
+                max_broadcasts_per_cycle=P.IssueWidth * 5,
+                num_clusters=5,
+                max_pending_inserts=P.MaxWidth,
+            )
         )
-        # Scoreboard created here (sibling of IQ). Reference passed to IQ
-        # via object.__setattr__ to bypass PyMTL3's Component child detection.
-        s.scoreboard = ScoreboardCL()  # cl_check: allow=R30
-        # Lost-wakeup fix: pass scoreboard reference to each cluster IQ for
-        # insert-time readiness check. Use object.__setattr__ to avoid
-        # PyMTL3 treating the scoreboard as a child of the IQ.
-        for _ciq in (
-            s.iq.int_iq,
-            s.iq.float_iq,
-            s.iq.branch_iq,
-            s.iq.vector_iq,
-            s.iq.mem_iq,
-        ):
-            object.__setattr__(_ciq, "_sb_ref", s.scoreboard)
-        # Pass IQ parent reference to dispatch so it can check per-cluster
-        # IQ rdy() before adding an instruction to the batch. This prevents
-        # the dispatch from popping instructions from the FIFO when the
-        # target cluster's IQ is full (which would lose the instruction —
-        # it would be in ROB but never reach IQ). Uses object.__setattr__
-        # to bypass PyMTL3's Component child detection, mirroring the
-        # _sb_ref pattern above.
-        object.__setattr__(s.dispatch, "_iq_parent_ref", s.iq)
-        s.ro_int = ReadOperandIntCL()
-        s.ro_float = ReadOperandFloatCL()
-        s.ro_branch = ReadOperandBranchCL()
-        s.ro_vector = ReadOperandVectorCL()
+        # Scoreboard created here (sibling of IQ and Dispatch);
+        # the cluster IQs reach it only through its method
+        # interfaces (insert_ready, connected below).
+        s.scoreboard = ScoreboardCL(  # cl_check: allow=R30
+            cfg=ScoreboardCfg(
+                num_int=P.NumPhysIntRegs,
+                num_float=P.NumPhysFloatRegs,
+                num_vec=P.NumPhysVecRegs,
+                num_vecelem=P.NumPhysVecElemRegs,
+                num_vecpred=P.NumPhysVecPredRegs,
+                num_mat=P.NumPhysMatRegs,
+                num_cc=P.NumPhysCCRegs,
+                num_fflags=P.NumPhysFFlagsRegs,
+                num_misc=P.MaxMiscRegs,
+                max_rename_width=P.MaxWidth,
+                wb_peak_int=P.SbWbSetPeak_Int,
+                wb_peak_float=P.SbWbSetPeak_Float,
+                wb_peak_vec=P.SbWbSetPeak_Vec,
+                wb_peak_fflags=P.SbWbSetPeak_FFlags,
+                wb_peak_small=P.SbWbSetPeak_Small,
+                wb_lanes=P.SbWbSetPeak_Int,
+                squash_width=P.SquashWidth,
+                max_dest_regs=P.MaxDestRegs,
+                max_src_regs=P.MaxSrcRegs,
+            )
+        )
+        s.ro_int = ReadOperandIntCL(
+            cfg=ReadOperandCfg(
+                max_src_regs=P.MaxSrcRegs,
+                max_dest_regs=P.MaxDestRegs,
+                max_threads=P.MaxThreads,
+            )
+        )
+        s.ro_float = ReadOperandFloatCL(
+            cfg=ReadOperandCfg(
+                max_src_regs=P.MaxSrcRegs,
+                max_dest_regs=P.MaxDestRegs,
+                max_threads=P.MaxThreads,
+            )
+        )
+        s.ro_branch = ReadOperandBranchCL(
+            cfg=ReadOperandCfg(
+                max_src_regs=P.MaxSrcRegs,
+                max_dest_regs=P.MaxDestRegs,
+                max_threads=P.MaxThreads,
+            )
+        )
+        s.ro_vector = ReadOperandVectorCL(
+            cfg=ReadOperandCfg(
+                max_src_regs=P.MaxSrcRegs,
+                max_dest_regs=P.MaxDestRegs,
+                max_threads=P.MaxThreads,
+            )
+        )
         # R30 (1-level alias rule): lsq.execute_store_data is reached by
         # ReadOperandMemCL via the G5 callable below. The R30 checker only
         # recognizes //= / connect() exposure, so the callable is sourced
@@ -375,13 +443,49 @@ class IEWCL(Component):
         )
         s.lsq_execute_store_data = CallerIfcCL()
         s.lsq_execute_store_data //= s.lsq.execute_store_data
-        s.ro_mem = ReadOperandMemCL()
-        s.ro_mem.execute_store_data //= s.lsq_execute_store_data
-        s.fu_pool = FUPoolCL(
-            cfg_num_arch_int_regs=cfg_num_arch_int_regs
-        )  # cl_check: allow=R30
+        s.ro_mem = ReadOperandMemCL(
+            cfg=ReadOperandCfg(
+                max_src_regs=P.MaxSrcRegs,
+                max_dest_regs=P.MaxDestRegs,
+                max_threads=P.MaxThreads,
+            )
+        )
+        s.ro_mem.execute_store_data //= s.lsq.execute_store_data
+        s.fu_pool = FUPoolCL(  # cl_check: allow=R30
+            cfg=FUPoolCfg(
+                fu_config_int=P.FU_Int,
+                fu_config_float=P.FU_Float,
+                fu_config_branch=P.FU_Branch,
+                fu_config_vector=P.FU_Vector,
+                fu_config_mem=P.FU_Mem,
+                max_src_regs=P.MaxSrcRegs,
+                max_dest_regs=P.MaxDestRegs,
+                max_op_latency=P.MaxOpLatency,
+                max_threads=P.MaxThreads,
+                num_arch_int_regs=cfg.num_arch_int_regs,
+            )
+        )
         s.write_back = WriteBackCL(  # cl_check: allow=R30
-            cfg_max_threads=cfg_max_threads,
+            cfg=WriteBackCfg(
+                max_width=P.MaxWidth,
+                max_dest_regs=P.MaxDestRegs,
+                max_threads=cfg.max_threads,
+                writeback_width_per_class=(
+                    P.WritebackWidth_Int, P.WritebackWidth_Float,
+                    P.WritebackWidth_Vec, P.WritebackWidth_VecElem,
+                    P.WritebackWidth_VecPred, P.WritebackWidth_Mat,
+                    P.WritebackWidth_CC, P.WritebackWidth_FFlags,
+                ),
+                write_ports_per_class=(
+                    P.WritePorts_Int, P.WritePorts_Float,
+                    P.WritePorts_Vec, P.WritePorts_VecElem,
+                    P.WritePorts_VecPred, P.WritePorts_Mat,
+                    P.WritePorts_CC, P.WritePorts_FFlags,
+                ),
+                resolve_drain_width=P.IssueWidth_Branch,
+                control_width=P.WritebackWidth_Control,
+                fflags_write_ports=P.WritePorts_FFlags,
+            )
         )
         s.write_back.wb_mispredict_handler //= s.wb_mispredict_handler
         s.write_back.wb_resolve_handler //= s.wb_resolve_handler
@@ -425,6 +529,16 @@ class IEWCL(Component):
         # (previously passed as cfg_ plain method, bypassing rdy() check).
         # ADR 0033 §2: iq_dispatch is batched (List[IQDispatchReq] -> List[int]).
         s.dispatch.iq_dispatch //= s.iq.iq_dispatch
+        # Backref replacement (Route A): Dispatch's per-cluster
+        # free-count queries connect directly to each cluster IQ's
+        # free_count CalleeIfcCL (the sb_get_producer shape) - the
+        # capacity check that prevents dispatch from popping
+        # instructions the target cluster cannot accept.
+        s.dispatch.iq_free_count_int //= s.iq.int_iq.free_count
+        s.dispatch.iq_free_count_float //= s.iq.float_iq.free_count
+        s.dispatch.iq_free_count_branch //= s.iq.branch_iq.free_count
+        s.dispatch.iq_free_count_vector //= s.iq.vector_iq.free_count
+        s.dispatch.iq_free_count_mem //= s.iq.mem_iq.free_count
         s.dispatch.lsq_insert_load //= s.lsq.insert_load
         s.dispatch.lsq_insert_store //= s.lsq.insert_store
         # R30 exposure vehicles for IQ-internal aggregator CalleeIfcCLs
@@ -448,11 +562,21 @@ class IEWCL(Component):
         s.dispatch.iq_set_dependency //= s.iq.iq_set_dependency
 
         # --- Internal wiring: IQ → ReadOperand[cluster] ---
-        s.iq.iq_issue_int //= s.ro_int.fromIQ
-        s.iq.iq_issue_float //= s.ro_float.fromIQ
-        s.iq.iq_issue_branch //= s.ro_branch.fromIQ
-        s.iq.iq_issue_vector //= s.ro_vector.fromIQ
-        s.iq.iq_issue_mem //= s.ro_mem.fromIQ
+        s.iq.int_iq.iq_issue //= s.ro_int.fromIQ
+        s.iq.float_iq.iq_issue //= s.ro_float.fromIQ
+        s.iq.branch_iq.iq_issue //= s.ro_branch.fromIQ
+        s.iq.vector_iq.iq_issue //= s.ro_vector.fromIQ
+        s.iq.mem_iq.iq_issue //= s.ro_mem.fromIQ
+        # Backref replacement (Route B): each cluster IQ's
+        # insert-time lost-wakeup recheck query connects to the
+        # scoreboard's insert_ready elements (cluster order:
+        # int, float, branch, vector, mem) - the named-element
+        # wiring surface (see scoreboard_cl.py).
+        s.iq.int_iq.sb_insert_ready //= s.scoreboard.insert_ready_0
+        s.iq.float_iq.sb_insert_ready //= s.scoreboard.insert_ready_1
+        s.iq.branch_iq.sb_insert_ready //= s.scoreboard.insert_ready_2
+        s.iq.vector_iq.sb_insert_ready //= s.scoreboard.insert_ready_3
+        s.iq.mem_iq.sb_insert_ready //= s.scoreboard.insert_ready_4
 
         # --- Internal wiring: ReadOperand → FUPool (per-cluster) ---
         s.ro_int.fu_operand //= s.fu_pool.fu_operand_int
@@ -469,9 +593,25 @@ class IEWCL(Component):
         s.ro_mem.ro_inst_issued //= s.write_back.ro_inst_issued_mem
 
         # --- ReadOperand → PhysRegFile: rf_read (G4 fixed: 5 ports) ---
-        from .phys_reg_file_cl import PhysRegFileCL
 
-        s.phys_reg_file = PhysRegFileCL()  # cl_check: allow=R30
+        s.phys_reg_file = PhysRegFileCL(  # cl_check: allow=R30
+            cfg=PhysRegFileCfg(
+                num_int_regs=P.NumPhysIntRegs,
+                num_float_regs=P.NumPhysFloatRegs,
+                num_vec_regs=P.NumPhysVecRegs,
+                num_vecelem_regs=P.NumPhysVecElemRegs,
+                num_vecpred_regs=P.NumPhysVecPredRegs,
+                num_mat_regs=P.NumPhysMatRegs,
+                num_cc_regs=P.NumPhysCCRegs,
+                write_ports_int=P.WritePorts_Int,
+                write_ports_float=P.WritePorts_Float,
+                write_ports_vec=P.WritePorts_Vec,
+                write_ports_vecelem=P.WritePorts_VecElem,
+                write_ports_vecpred=P.WritePorts_VecPred,
+                write_ports_mat=P.WritePorts_Mat,
+                write_ports_cc=P.WritePorts_CC,
+            )
+        )
         s.ro_int.rf_read //= s.phys_reg_file.read_reg_int
         s.ro_float.rf_read //= s.phys_reg_file.read_reg_float
         s.ro_branch.rf_read //= s.phys_reg_file.read_reg_branch
@@ -507,16 +647,55 @@ class IEWCL(Component):
             "mat",
             "cc",
         ]
-        for _cls_idx, _cls_name in enumerate(_wb_cls_names):
-            _has_attr = f"cfg_has_{_cls_name}"
-            if getattr(s.phys_reg_file, _has_attr, False):
-                _n_ports = s.write_back.cfg_write_ports_per_class[_cls_idx]
-                _rf_array = getattr(
-                    s.phys_reg_file, f"writeReg_{_cls_name}"
-                )
-                for _w in range(_n_ports):
-                    _wb_port = s.write_back.rf_write[_cls_idx][_w]
-                    _wb_port //= _rf_array[_w]
+        # SM static-members: the wiring is unrolled per
+        # register class, each target a direct member chain
+        # (the harvester's wiring-shape form; class index =
+        # _wb_cls_names order). Was: one loop resolving
+        # writeReg_<cls> / cfg_has_<cls> by dynamic name via
+        # getattr. (Indexed-list forms - a PhysRegFile field
+        # or a construct local - do not harvest: BT2-1 (a3)
+        # never guesses a target.)
+        if s.phys_reg_file.cfg_has_int:
+            for _w in range(
+                    s.write_back.cfg_write_ports_per_class[0]):
+                s.write_back.rf_write[0][_w] //= \
+                    s.phys_reg_file.writeReg_int[_w]
+
+        if s.phys_reg_file.cfg_has_float:
+            for _w in range(
+                    s.write_back.cfg_write_ports_per_class[1]):
+                s.write_back.rf_write[1][_w] //= \
+                    s.phys_reg_file.writeReg_float[_w]
+
+        if s.phys_reg_file.cfg_has_vec:
+            for _w in range(
+                    s.write_back.cfg_write_ports_per_class[2]):
+                s.write_back.rf_write[2][_w] //= \
+                    s.phys_reg_file.writeReg_vec[_w]
+
+        if s.phys_reg_file.cfg_has_vecelem:
+            for _w in range(
+                    s.write_back.cfg_write_ports_per_class[3]):
+                s.write_back.rf_write[3][_w] //= \
+                    s.phys_reg_file.writeReg_vecelem[_w]
+
+        if s.phys_reg_file.cfg_has_vecpred:
+            for _w in range(
+                    s.write_back.cfg_write_ports_per_class[4]):
+                s.write_back.rf_write[4][_w] //= \
+                    s.phys_reg_file.writeReg_vecpred[_w]
+
+        if s.phys_reg_file.cfg_has_mat:
+            for _w in range(
+                    s.write_back.cfg_write_ports_per_class[5]):
+                s.write_back.rf_write[5][_w] //= \
+                    s.phys_reg_file.writeReg_mat[_w]
+
+        if s.phys_reg_file.cfg_has_cc:
+            for _w in range(
+                    s.write_back.cfg_write_ports_per_class[6]):
+                s.write_back.rf_write[6][_w] //= \
+                    s.phys_reg_file.writeReg_cc[_w]
 
         # --- ScoreboardCL (ADR 0010): peer of PhysRegFile ---
         # IEW owns register-busy state. Per ADR 0033 §10 Primary path,
@@ -553,10 +732,15 @@ class IEWCL(Component):
         # 5 ReadOperand clusters at Execute time. Registered write
         # (wb_csr_write) wired from WriteBack at commit time (internal —
         # was external CallerIfcCL before ADR 0011).
-        s.csr_file = CSRFileCL(
-            cfg_max_threads=cfg_max_threads,
-            cfg_num_arch_int_regs=cfg_num_arch_int_regs,
-        )  # cl_check: allow=R30
+        s.csr_file = CSRFileCL(  # cl_check: allow=R30
+            cfg=CSRFileCfg(
+                max_threads=cfg.max_threads,
+                num_arch_int_regs=cfg.num_arch_int_regs,
+                num_phys_fflags=P.NumPhysFFlagsRegs,
+                num_fflags_read_ports=P.ReadPorts_FFlags,
+                num_fflags_write_ports=P.WritePorts_FFlags,
+            )
+        )
         s.write_back.wb_csr_write //= s.csr_file.write
         # ADR 0040 FINAL DESIGN (2026-08-21): the per-CSR trap/return update
         # is now applied by Commit at the ROB head via csr_file.trap_write
@@ -1137,6 +1321,33 @@ class IEWCL(Component):
             U(up_control) < U(s.iq.branch_iq.up_process),
             U(up_control) < U(s.iq.vector_iq.up_process),
             U(up_control) < U(s.iq.mem_iq.up_process),
+            # RAW-mandated writer-first ordering for the five
+            # IQ->RO _pending_fromiq_clear handshakes (LANDED
+            # 2026-12-13 under the user's RAW scheduling rule:
+            # "the data RAW scheduling is the golden rule; if the
+            # PyMTL3 scheduling violates this, the missing or
+            # incorrect constraint needs to be updated"). Datum:
+            # _pending_fromiq_clear (read_operand_base_cl.py:173);
+            # writer ro_<X>.up_process; reader iq_<X>.up_process
+            # via iq_issue.rdy() -> _fromiq_rdy(). The dependency
+            # is method-carried state, invisible to PyMTL3's
+            # signal-based constraint analysis, so the pair was
+            # unordered and the elaborated schedule drew the
+            # reader-first order, under which the flag term in
+            # _fromiq_rdy is dead. The model's documented intent
+            # is same-cycle visibility ("IQ can issue a new
+            # request in the same cycle, preserving 1-tick
+            # back-to-back latency"), which requires the RO block
+            # to run BEFORE the IQ block in the update phase.
+            # Squash-safety of the now-live back-to-back issue is
+            # proven in squashsafe_record.md (ROB position-domain
+            # walk is the final authority); the cycle goldens
+            # re-based to this schedule by the same ruling.
+            U(s.ro_int.up_process) < U(s.iq.int_iq.up_process),
+            U(s.ro_float.up_process) < U(s.iq.float_iq.up_process),
+            U(s.ro_branch.up_process) < U(s.iq.branch_iq.up_process),
+            U(s.ro_vector.up_process) < U(s.iq.vector_iq.up_process),
+            U(s.ro_mem.up_process) < U(s.iq.mem_iq.up_process),
         )
 
         # Cross-component constraint (lost-wakeup fix, Trap #3 pattern):
@@ -1171,14 +1382,14 @@ class IEWCL(Component):
 
         # cl_check: const_func
         def _make_iew_commit_branch_squash(
-            seqnum,
-            tid,
-            next_pc,
-            branch_taken,
-            rob_idx=0,
-            sre_id=-1,
-            companion=None,
-        ):
+            seqnum: int,
+            tid: int,
+            next_pc: int,
+            branch_taken: bool,
+            rob_idx: int = 0,
+            sre_id: int = -1,
+            companion: Optional[BranchResolve] = None,
+        ) -> IEWCommitBranchSquash:
             return IEWCommitBranchSquash(
                 seqnum=seqnum,
                 tid=tid,
@@ -1229,7 +1440,7 @@ class IEWCL(Component):
             # one — the in-flight squash covers it or it is presented
             # when the slot frees.
             if s.violation_sink.pending_violation_queue:
-                _best = None
+                _best: Optional[Tuple[int, int, int, int, int]] = None
                 for _v in s.violation_sink.pending_violation_queue:
                     if _best is None or _v[1] < _best[1]:
                         _best = _v

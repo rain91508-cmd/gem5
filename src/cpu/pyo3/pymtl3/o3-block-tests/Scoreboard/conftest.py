@@ -83,11 +83,11 @@ def make_scoreboard(**kwargs):
 
     Spec reference: Scoreboard_Block_Spec.md §1, §7.
     """
-    from o3.scoreboard_cl import ScoreboardCL
+    from o3.scoreboard_cl import ScoreboardCL, ScoreboardCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = ScoreboardCL(**defaults)
+    dut = ScoreboardCL(cfg=ScoreboardCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

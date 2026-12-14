@@ -23,10 +23,10 @@ BASE_ENV = dict(os.environ)
 BASE_ENV["PYTHONPATH"] = (H + "/gem5/pymtl3_submodule:" +
                           H + "/gem5/src/cpu/pyo3/pymtl3")
 PARAMS = {  # identical to the sweep drivers'
-    "PerThreadFetchCL": ["--param", "cfg_tid=0"],
-    "RASCL": ["--param", "cfg_depth=32"],
-    "StorageManager": ["--param", "cfg_depth=8"],
-    "StorageManagerCL": ["--param", "cfg_depth=8"],
+    "PerThreadFetchCL": ["--param", "cfg.tid=0"],
+    "RASCL": ["--param", "cfg.depth=32"],
+    "StorageManager": ["--param", "cfg.depth=8"],
+    "StorageManagerCL": ["--param", "cfg.depth=8"],
 }
 DEMO = {"module": "accum_cl", "class": "PulseAccumCL",
         "extra_path": H + "/gem5/pymtl3_submodule/tools/codon_cl/demo"}
@@ -39,15 +39,32 @@ DEMO = {"module": "accum_cl", "class": "PulseAccumCL",
 # so under the gate's own parallel load the 900s limit killed
 # a build already proven good uncapped (see e_record.md).
 # User ruling 2026-12-05 (grill 2): a named budget for MMU,
-# not a global raise.
+# not a global raise. O3CoreCL's entry was DELETED by the
+# R-8 landing (runable2 section 2's disposition): the core
+# engine is the table-free form plus the manifest backdoor,
+# which builds in ~112s - the ordinary 900s roster budget
+# covers it with room to spare.
 BUILD_TIMEOUTS = {"MMUCL": 1800}
 
 # Interface-only census landing (2026-12-06): roots in this set
 # are generated with the FULL field census (--fields-mode all)
-# instead of the interface-only default. Empty at landing: no
-# clean root needs the full census; a root that grows a
-# full-state differential opts in by name here.
+# instead of the interface-only default. O3CoreCL's enrollment
+# was REMOVED by the R-8 landing (runable3): the run-able
+# layer compares at the top-level interface only, TB state
+# access goes through the regulated backdoor (BACKDOOR
+# below), and the core's field table - the 388,910-line
+# FIELDS_ALL engine - is retired. The set stays as the
+# opt-in mechanism for any future root that grows a
+# full-state differential.
 FIELDS_ALL = set()
+
+# R-8a-0 (runable3 section 3): roots generated with the
+# tb_access_manifest backdoor. The generator emits backdoor
+# accessors for exactly the manifest's entries naming the
+# root; tb_access_guard.py regulates the set.
+BACKDOOR = {"O3CoreCL"}
+BACKDOOR_MANIFEST = (H + "/gem5/src/cpu/pyo3/tools/codon_cl/"
+                     "tb_access_manifest.json")
 
 # Generation-clean roots whose build is HELD: enrolled and
 # reported HELD, not attempted, and not counted as a fail.
@@ -75,6 +92,8 @@ def one(job, out_root, timeout):
            "--map", os.path.join(d, "map.json")] + PARAMS.get(cls, [])
     if cls in FIELDS_ALL:
         cmd += ["--fields-mode", "all"]
+    if cls in BACKDOOR:
+        cmd += ["--backdoor-manifest", BACKDOOR_MANIFEST]
     try:
         g = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=900, env=env, cwd=d)

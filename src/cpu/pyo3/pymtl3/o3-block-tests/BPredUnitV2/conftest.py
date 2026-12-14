@@ -138,12 +138,13 @@ def make_btb_v2(**kwargs):
     Applies DefaultPassGroup() then sim_reset(); returns a DUT ready for
     interface calls.
     """
-    from o3.btb_v2_cl import BTBv2CL
+    from o3.btb_v2_cl import BTBv2CL, BTBv2Cfg
+
     from pymtl3 import DefaultPassGroup
 
     defaults = {"cfg_num_sets": 16, "cfg_ways": 4, "cfg_num_threads": 1}
     defaults.update(kwargs)
-    dut = BTBv2CL(**defaults)
+    dut = BTBv2CL(cfg=BTBv2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (defaults).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

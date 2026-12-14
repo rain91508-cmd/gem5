@@ -9,6 +9,7 @@ from o3.interfaces.lsq_dcache_ifc import (
     LoadDCacheResp,
     LoadToDCacheReq,
 )
+from o3.interfaces.lsq_types import SplitRecord
 
 
 def _fabricate_unscanned_older_store(dut, idx=None):
@@ -24,23 +25,23 @@ def _fabricate_unscanned_older_store(dut, idx=None):
     """
     if idx is None:
         for _e in dut.state_lq:
-            if _e.get("valid"):
-                _e["older_stores_scanned"] = False
+            if _e.valid:
+                _e.older_stores_scanned = False
     else:
-        dut.state_lq[idx]["older_stores_scanned"] = False
+        dut.state_lq[idx].older_stores_scanned = False
 
 
 class TestReset:
     def test_after_reset_all_empty(self):
         dut = make_lq_core()
         for i in range(dut.cfg_lq_size):
-            assert dut.state_lq[i]["valid"] is False
+            assert dut.state_lq[i].valid is False
         assert dut.state_lq_count[0] == 0
 
     def test_after_reset_fsm_idle(self):
         dut = make_lq_core()
         for i in range(dut.cfg_lq_size):
-            assert dut.state_lq[i]["fsm"] == "idle"
+            assert dut.state_lq[i].fsm == "idle"
 
 
 class TestInsert:
@@ -49,10 +50,10 @@ class TestInsert:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_lq[0]["valid"] is True
-        assert dut.state_lq[0]["seqnum"] == 1
-        assert dut.state_lq[0]["phys_addr"] == 0
-        assert dut.state_lq[0]["eff_addr_valid"] is False
+        assert dut.state_lq[0].valid is True
+        assert dut.state_lq[0].seqnum == 1
+        assert dut.state_lq[0].phys_addr == 0
+        assert dut.state_lq[0].eff_addr_valid is False
         assert dut.state_lq_count[0] == 1
 
 
@@ -64,10 +65,10 @@ class TestSetPhysAddr:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
-        assert dut.state_lq[0]["phys_addr"] == 0x1000
-        assert dut.state_lq[0]["eff_addr_valid"] is True
+        assert dut.state_lq[0].phys_addr == 0x1000
+        assert dut.state_lq[0].eff_addr_valid is True
         # fsm transitions through translated -> waiting_resp (continuation fires same cycle)
-        assert dut.state_lq[0]["fsm"] == "waiting_resp"
+        assert dut.state_lq[0].fsm == "waiting_resp"
 
 
 class TestViolationCheck:
@@ -143,9 +144,9 @@ class TestDCacheResp:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xDEAD, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["completed"] is True
-        assert dut.state_lq[0]["data"] == 0xDEAD
-        assert dut.state_lq[0]["fsm"] == "complete"
+        assert dut.state_lq[0].completed is True
+        assert dut.state_lq[0].data == 0xDEAD
+        assert dut.state_lq[0].fsm == "complete"
 
 
 class TestViolationPayload:
@@ -246,8 +247,8 @@ class TestMultiThreadInsert:
         dut.insert(0, seqnum=10, size=4, sq_head=0, tid=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_lq[0]["valid"] is True
-        assert dut.state_lq[0]["seqnum"] == 10
+        assert dut.state_lq[0].valid is True
+        assert dut.state_lq[0].seqnum == 10
         assert dut.state_lq_tail[0] == 1
         assert dut.state_lq_count[0] == 1
 
@@ -259,8 +260,8 @@ class TestMultiThreadInsert:
         dut.sim_tick()
         dut.sim_tick()
         # tid=1 partition starts at global index 4
-        assert dut.state_lq[4]["valid"] is True
-        assert dut.state_lq[4]["seqnum"] == 20
+        assert dut.state_lq[4].valid is True
+        assert dut.state_lq[4].seqnum == 20
         assert dut.state_lq_tail[1] == 1
         assert dut.state_lq_count[1] == 1
 
@@ -311,8 +312,8 @@ class TestStrictlyOrdered:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert "strictly_ordered" in dut.state_lq[0]
-        assert dut.state_lq[0]["strictly_ordered"] is False
+        assert hasattr(dut.state_lq[0], "strictly_ordered")
+        assert dut.state_lq[0].strictly_ordered is False
 
     def test_strictly_ordered_insert(self):
         """strictly_ordered flag can be set at insert (Spec §3.10)."""
@@ -320,7 +321,7 @@ class TestStrictlyOrdered:
         dut.insert(0, seqnum=1, size=4, sq_head=0, strictly_ordered=True)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_lq[0]["strictly_ordered"] is True
+        assert dut.state_lq[0].strictly_ordered is True
 
 
 class TestLoadOnLoadViolation:
@@ -330,8 +331,8 @@ class TestLoadOnLoadViolation:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert "possible_load_violation" in dut.state_lq[0]
-        assert dut.state_lq[0]["possible_load_violation"] is False
+        assert hasattr(dut.state_lq[0], "possible_load_violation")
+        assert dut.state_lq[0].possible_load_violation is False
 
     # ----- snoop_inv CalleeIfcCL (ADR 0016) -----
 
@@ -349,11 +350,11 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm -> translated -> waiting_resp (in-flight)
-        assert dut.state_lq[0]["eff_addr_valid"] is True
-        assert dut.state_lq[0]["completed"] is False
+        assert dut.state_lq[0].eff_addr_valid is True
+        assert dut.state_lq[0].completed is False
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()
-        assert dut.state_lq[0]["possible_load_violation"] is True
+        assert dut.state_lq[0].possible_load_violation is True
 
     def test_snoop_inv_skips_completed_loads(self):
         """snoop_inv does NOT mark already-completed loads (ADR 0016)."""
@@ -367,10 +368,10 @@ class TestLoadOnLoadViolation:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xDEAD, fault=0)
         )
         dut.sim_tick()  # completed
-        assert dut.state_lq[0]["completed"] is True
+        assert dut.state_lq[0].completed is True
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()
-        assert dut.state_lq[0]["possible_load_violation"] is False
+        assert dut.state_lq[0].possible_load_violation is False
 
     def test_snoop_inv_skips_untranslated_loads(self):
         """snoop_inv does NOT mark loads without eff_addr_valid (no PA yet)."""
@@ -378,10 +379,10 @@ class TestLoadOnLoadViolation:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_lq[0]["eff_addr_valid"] is False
+        assert dut.state_lq[0].eff_addr_valid is False
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()
-        assert dut.state_lq[0]["possible_load_violation"] is False
+        assert dut.state_lq[0].possible_load_violation is False
 
     def test_snoop_inv_no_match_no_flag(self):
         """snoop_inv on non-overlapping PA does not set the flag."""
@@ -393,7 +394,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.snoop_inv(addr=0x9000)  # different cache block, no overlap
         dut.sim_tick()
-        assert dut.state_lq[0]["possible_load_violation"] is False
+        assert dut.state_lq[0].possible_load_violation is False
 
     def test_snoop_inv_cache_block_aligned_overlap(self):
         """snoop_inv matches any PA within the same cache block (64-byte block).
@@ -406,7 +407,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.snoop_inv(addr=0x1000)  # same 64-byte block
         dut.sim_tick()
-        assert dut.state_lq[0]["possible_load_violation"] is True
+        assert dut.state_lq[0].possible_load_violation is True
 
     # ----- Load-on-load violation scan at dcache_resp (ADR 0016) -----
 
@@ -427,7 +428,7 @@ class TestLoadOnLoadViolation:
         # Snoop marks A
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()
-        assert dut.state_lq[0]["possible_load_violation"] is True
+        assert dut.state_lq[0].possible_load_violation is True
         # Insert younger load B at idx=1
         dut.insert(1, seqnum=2, size=4, sq_head=1, pc=0x4000)
         dut.sim_tick()
@@ -458,7 +459,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # A in-flight, NO snoop
-        assert dut.state_lq[0]["possible_load_violation"] is False
+        assert dut.state_lq[0].possible_load_violation is False
         dut.insert(1, seqnum=2, size=4, sq_head=1, pc=0x4000)
         dut.sim_tick()
         dut.sim_tick()
@@ -482,7 +483,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.snoop_inv(addr=0x1000)  # mark A
         dut.sim_tick()
-        assert dut.state_lq[0]["possible_load_violation"] is True
+        assert dut.state_lq[0].possible_load_violation is True
         dut.insert(1, seqnum=2, size=4, sq_head=1, pc=0x4000)
         dut.sim_tick()
         dut.sim_tick()
@@ -586,7 +587,7 @@ class TestFSMTranslated:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm -> translated
         dut.sim_tick()  # continuation fires
-        assert dut.state_lq[0]["fsm"] == "waiting_resp"
+        assert dut.state_lq[0].fsm == "waiting_resp"
 
     def test_waiting_resp_to_complete_on_dcache_resp(self):
         """fsm='waiting_resp' -> 'complete' on dcache_resp."""
@@ -601,8 +602,8 @@ class TestFSMTranslated:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xBEEF, fault=0)
         )
         dut.sim_tick()  # fsm -> complete
-        assert dut.state_lq[0]["fsm"] == "complete"
-        assert dut.state_lq[0]["data"] == 0xBEEF
+        assert dut.state_lq[0].fsm == "complete"
+        assert dut.state_lq[0].data == 0xBEEF
 
 
 class TestInterfaces:
@@ -645,8 +646,8 @@ class TestStrictlyOrderedLoad:
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()  # up_once_load_translated: strictly_ordered not-at-head → continue
         # LSQ owns re-execution: load stays in translated, PA valid, polls each cycle
-        assert dut.state_lq[1]["eff_addr_valid"] is True
-        assert dut.state_lq[1]["fsm"] == "translated"
+        assert dut.state_lq[1].eff_addr_valid is True
+        assert dut.state_lq[1].fsm == "translated"
 
     def test_strictly_ordered_at_head_proceeds(self):
         """Strictly-ordered load at commit head → proceeds normally."""
@@ -657,8 +658,8 @@ class TestStrictlyOrderedLoad:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # up_process sets translated, up_once_load_translated proceeds
         # At commit head (head=0, local_idx=0) → proceeds to waiting_resp
-        assert dut.state_lq[0]["eff_addr_valid"] is True
-        assert dut.state_lq[0]["fsm"] == "waiting_resp"
+        assert dut.state_lq[0].eff_addr_valid is True
+        assert dut.state_lq[0].fsm == "waiting_resp"
 
     def test_normal_load_not_at_head_proceeds(self):
         """Normal load (not strictly-ordered) not at commit head → proceeds."""
@@ -672,8 +673,8 @@ class TestStrictlyOrderedLoad:
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()
         dut.sim_tick()  # proceeds normally
-        assert dut.state_lq[1]["eff_addr_valid"] is True
-        assert dut.state_lq[1]["fsm"] == "waiting_resp"
+        assert dut.state_lq[1].eff_addr_valid is True
+        assert dut.state_lq[1].fsm == "waiting_resp"
 
     def test_strictly_ordered_polls_internally(self):
         """GAP-4B/ADR 0020: Strictly-ordered load polls internally.
@@ -691,7 +692,7 @@ class TestStrictlyOrderedLoad:
         dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()  # Load stays in translated, polls each cycle
-        assert dut.state_lq[1]["fsm"] == "translated"
+        assert dut.state_lq[1].fsm == "translated"
 
     def test_strictly_ordered_not_at_head_visible_to_snoop(self):
         """GAP-4B/ADR 0020: Strictly-ordered load stays visible in LQ
@@ -709,7 +710,7 @@ class TestStrictlyOrderedLoad:
         dut.snoop_inv(addr=0x2000)
         dut.sim_tick()
         # Load stays visible with PA valid → snoop can match
-        assert dut.state_lq[1]["eff_addr_valid"] is True
+        assert dut.state_lq[1].eff_addr_valid is True
 
     def test_strictly_ordered_not_at_head_visible_to_violation(self):
         """GAP-4B/ADR 0020: Strictly-ordered load stays visible in LQ.
@@ -727,7 +728,7 @@ class TestStrictlyOrderedLoad:
         dut.violation_check(store_pa=0x2000, store_size=4, lq_head=0)
         dut.sim_tick()
         # Load stays visible → violation detection can find it
-        assert dut.state_lq[1]["eff_addr_valid"] is True
+        assert dut.state_lq[1].eff_addr_valid is True
 
 
 class TestADR0019Ports:
@@ -806,10 +807,10 @@ class TestCommitLoads:
         dut.commit_loads(tid=0, youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
         # Entries 0 (seq=1) and 1 (seq=2) should be freed
-        assert dut.state_lq[0]["valid"] is False
-        assert dut.state_lq[1]["valid"] is False
-        assert dut.state_lq[2]["valid"] is True
-        assert dut.state_lq[2]["seqnum"] == 3
+        assert dut.state_lq[0].valid is False
+        assert dut.state_lq[1].valid is False
+        assert dut.state_lq[2].valid is True
+        assert dut.state_lq[2].seqnum == 3
         assert dut.state_lq_count[0] == 1
 
     def test_commit_loads_advances_head(self):
@@ -838,7 +839,7 @@ class TestCommitLoads:
         dut.commit_loads(tid=0, youngest_seqnum=0, retire_pos=0)
         dut.sim_tick()
         assert dut.state_lq_count[0] == 1
-        assert dut.state_lq[0]["valid"] is True
+        assert dut.state_lq[0].valid is True
 
     def test_commit_loads_all_entries(self):
         """commit_loads with youngest_seqnum >= all seqnums empties LQ."""
@@ -872,7 +873,7 @@ class TestCommitLoads:
         assert dut.state_lq_count[0] == 0
         # tid=1 untouched
         assert dut.state_lq_count[1] == 1
-        assert dut.state_lq[dut.cfg_lq_per_thread]["seqnum"] == 10
+        assert dut.state_lq[dut.cfg_lq_per_thread].seqnum == 10
 
 
 class TestSnoopReExec:
@@ -905,8 +906,8 @@ class TestSnoopReExec:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm -> translated -> waiting_resp (in-flight)
-        assert dut.state_lq[0]["eff_addr_valid"] is True
-        assert dut.state_lq[0]["completed"] is False
+        assert dut.state_lq[0].eff_addr_valid is True
+        assert dut.state_lq[0].completed is False
         fired.clear()  # discard the initial D-Cache issue from translated path
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()  # snoop ReExec fires
@@ -914,9 +915,9 @@ class TestSnoopReExec:
         assert fired[0].paddr == 0x1000  # existing phys_addr
         assert fired[0].size == 4
         # seqnum no longer carried in LoadToDCacheReq
-        assert dut.state_lq[0]["possible_load_violation"] is True
-        assert dut.state_lq[0]["completed"] is False
-        assert dut.state_lq[0]["fsm"] == "waiting_resp"
+        assert dut.state_lq[0].possible_load_violation is True
+        assert dut.state_lq[0].completed is False
+        assert dut.state_lq[0].fsm == "waiting_resp"
 
     def test_snoop_reexec_no_dtlb_retrigger(self):
         """snoop_inv re-issues D-Cache with existing PA; DTLB is NOT
@@ -943,8 +944,8 @@ class TestSnoopReExec:
         assert len(fired) == 1
         assert fired[0].paddr == 0x1000  # unchanged phys_addr
         # NO DTLB re-trigger: phys_addr unchanged, eff_addr_valid still True
-        assert dut.state_lq[0]["phys_addr"] == 0x1000
-        assert dut.state_lq[0]["eff_addr_valid"] is True
+        assert dut.state_lq[0].phys_addr == 0x1000
+        assert dut.state_lq[0].eff_addr_valid is True
 
     def test_snoop_reexec_skips_completed_loads(self):
         """snoop_inv does NOT re-issue dcache_load_pa_req for completed loads
@@ -965,7 +966,7 @@ class TestSnoopReExec:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xDEAD, fault=0)
         )
         dut.sim_tick()  # completed
-        assert dut.state_lq[0]["completed"] is True
+        assert dut.state_lq[0].completed is True
         fired.clear()
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()  # snoop ReExec should skip completed
@@ -1026,8 +1027,8 @@ class TestSnoopReExec:
         reissued_idxs = {f.idx for f in fired}
         assert reissued_idxs == {0, 1}
         # Both entries marked
-        assert dut.state_lq[0]["possible_load_violation"] is True
-        assert dut.state_lq[1]["possible_load_violation"] is True
+        assert dut.state_lq[0].possible_load_violation is True
+        assert dut.state_lq[1].possible_load_violation is True
 
     def test_snoop_reexec_clears_ll_sc_reservation_on_is_lr(self):
         """LL/SC: if matching load has is_lr flag, clear reservation via
@@ -1048,7 +1049,7 @@ class TestSnoopReExec:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
         # Mark this load as an LR (load-reserved)
-        dut.state_lq[0]["is_lr"] = True
+        dut.state_lq[0].is_lr = True
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()  # snoop ReExec
         assert len(ll_clears) == 1
@@ -1081,10 +1082,10 @@ class TestPartialForwardingStall:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm=translated → forward_query → partial stall
-        assert dut.state_lq[0]["stalled"] is True
-        assert dut.state_lq[0]["stalling_store_seq"] == 5
-        assert dut.state_lq[0]["eff_addr_valid"] is False
-        assert dut.state_lq[0]["fsm"] == "stalled"
+        assert dut.state_lq[0].stalled is True
+        assert dut.state_lq[0].stalling_store_seq == 5
+        assert dut.state_lq[0].eff_addr_valid is False
+        assert dut.state_lq[0].fsm == "stalled"
         assert len(dcache_fired) == 0  # NO D-Cache request issued
 
     def test_full_forward_does_not_stall(self):
@@ -1096,10 +1097,10 @@ class TestPartialForwardingStall:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
-        assert dut.state_lq[0]["stalled"] is False
-        assert dut.state_lq[0]["completed"] is True
-        assert dut.state_lq[0]["data"] == 0xBEEF
-        assert dut.state_lq[0]["fsm"] == "complete"
+        assert dut.state_lq[0].stalled is False
+        assert dut.state_lq[0].completed is True
+        assert dut.state_lq[0].data == 0xBEEF
+        assert dut.state_lq[0].fsm == "complete"
 
     def test_no_forward_does_not_stall(self):
         """forward_query returns (False, False, ...) → load proceeds to D-Cache."""
@@ -1112,8 +1113,8 @@ class TestPartialForwardingStall:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
-        assert dut.state_lq[0]["stalled"] is False
-        assert dut.state_lq[0]["fsm"] == "waiting_resp"
+        assert dut.state_lq[0].stalled is False
+        assert dut.state_lq[0].fsm == "waiting_resp"
         assert len(dcache_fired) == 1  # D-Cache request issued
 
     def test_store_complete_notify_unstalls_matching_load(self):
@@ -1137,13 +1138,13 @@ class TestPartialForwardingStall:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # stall
-        assert dut.state_lq[0]["stalled"] is True
+        assert dut.state_lq[0].stalled is True
         # Notify: stalling store (seqnum=5) has completed
         dut.store_complete_notify(seqnum=5)
         dut.sim_tick()  # un-stall → translated → re-run Stage B → D-Cache
-        assert dut.state_lq[0]["stalled"] is False
-        assert dut.state_lq[0]["eff_addr_valid"] is True
-        assert dut.state_lq[0]["fsm"] == "waiting_resp"  # proceeded to D-Cache
+        assert dut.state_lq[0].stalled is False
+        assert dut.state_lq[0].eff_addr_valid is True
+        assert dut.state_lq[0].fsm == "waiting_resp"  # proceeded to D-Cache
 
     def test_store_complete_notify_does_not_unstall_non_matching(self):
         """store_complete_notify with non-matching seqnum does NOT un-stall."""
@@ -1157,8 +1158,8 @@ class TestPartialForwardingStall:
         # Notify with WRONG seqnum
         dut.store_complete_notify(seqnum=99)
         dut.sim_tick()
-        assert dut.state_lq[0]["stalled"] is True  # still stalled
-        assert dut.state_lq[0]["eff_addr_valid"] is False
+        assert dut.state_lq[0].stalled is True  # still stalled
+        assert dut.state_lq[0].eff_addr_valid is False
 
     def test_unstalled_load_reruns_stage_b_forward(self):
         """After un-stall, the load re-runs Stage B (forward CAM).
@@ -1180,14 +1181,14 @@ class TestPartialForwardingStall:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # stall (partial)
-        assert dut.state_lq[0]["stalled"] is True
+        assert dut.state_lq[0].stalled is True
         # Notify: stalling store completed → un-stall → re-run Stage B → full hit
         dut.store_complete_notify(seqnum=5)
         dut.sim_tick()
-        assert dut.state_lq[0]["stalled"] is False
-        assert dut.state_lq[0]["completed"] is True
-        assert dut.state_lq[0]["data"] == 0xCAFE
-        assert dut.state_lq[0]["fsm"] == "complete"
+        assert dut.state_lq[0].stalled is False
+        assert dut.state_lq[0].completed is True
+        assert dut.state_lq[0].data == 0xCAFE
+        assert dut.state_lq[0].fsm == "complete"
 
     def test_store_complete_notify_callee_ifc_exists(self):
         """LQCoreCL has a store_complete_notify CalleeIfcCL (Spec §3.6)."""
@@ -1235,8 +1236,8 @@ class TestTLBIStaleRetranslation:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert "has_stale_translation" in dut.state_lq[0]
-        assert dut.state_lq[0]["has_stale_translation"] is False
+        assert hasattr(dut.state_lq[0], "has_stale_translation")
+        assert dut.state_lq[0].has_stale_translation is False
 
     def test_lq_entry_has_vaddr_field(self):
         """LQ entry has vaddr field (prerequisite for C3 re-translation,
@@ -1245,8 +1246,8 @@ class TestTLBIStaleRetranslation:
         dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0xDEAD)
         dut.sim_tick()
         dut.sim_tick()
-        assert "vaddr" in dut.state_lq[0]
-        assert dut.state_lq[0]["vaddr"] == 0xDEAD
+        assert hasattr(dut.state_lq[0], "vaddr")
+        assert dut.state_lq[0].vaddr == 0xDEAD
 
     # ----- tlbi_inv marks in-flight entries stale -----
 
@@ -1260,14 +1261,14 @@ class TestTLBIStaleRetranslation:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight (eff_addr_valid=True, completed=False)
-        assert dut.state_lq[0]["eff_addr_valid"] is True
-        assert dut.state_lq[0]["completed"] is False
+        assert dut.state_lq[0].eff_addr_valid is True
+        assert dut.state_lq[0].completed is False
         dut.tlbi_inv(tid=0)
         dut.sim_tick()  # @update_ff marks stale
         dut.sim_tick()  # state visible after flip
-        assert dut.state_lq[0]["has_stale_translation"] is True
-        assert dut.state_lq[0]["eff_addr_valid"] is False
-        assert dut.state_lq[0]["completed"] is False
+        assert dut.state_lq[0].has_stale_translation is True
+        assert dut.state_lq[0].eff_addr_valid is False
+        assert dut.state_lq[0].completed is False
 
     def test_tlbi_inv_skips_completed_loads(self):
         """tlbi_inv does NOT mark already-completed loads (stale filter:
@@ -1282,11 +1283,11 @@ class TestTLBIStaleRetranslation:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xBEEF, fault=0)
         )
         dut.sim_tick()  # completed
-        assert dut.state_lq[0]["completed"] is True
+        assert dut.state_lq[0].completed is True
         dut.tlbi_inv(tid=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_lq[0]["has_stale_translation"] is False
+        assert dut.state_lq[0].has_stale_translation is False
 
     def test_tlbi_inv_skips_untranslated_loads(self):
         """tlbi_inv does NOT mark loads without eff_addr_valid (no PA yet,
@@ -1295,11 +1296,11 @@ class TestTLBIStaleRetranslation:
         dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_lq[0]["eff_addr_valid"] is False
+        assert dut.state_lq[0].eff_addr_valid is False
         dut.tlbi_inv(tid=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_lq[0]["has_stale_translation"] is False
+        assert dut.state_lq[0].has_stale_translation is False
 
     def test_tlbi_inv_is_per_thread(self):
         """tlbi_inv(tid=0) does NOT mark tid=1 entries stale."""
@@ -1327,8 +1328,8 @@ class TestTLBIStaleRetranslation:
         dut.tlbi_inv(tid=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_lq[0]["has_stale_translation"] is True  # tid=0
-        assert dut.state_lq[4]["has_stale_translation"] is False  # tid=1
+        assert dut.state_lq[0].has_stale_translation is True  # tid=0
+        assert dut.state_lq[4].has_stale_translation is False  # tid=1
 
     # ----- Eager re-translation scan -----
 
@@ -1500,7 +1501,7 @@ class TestTLBIStaleRetranslation:
         dut.tlbi_inv(tid=0)
         dut.sim_tick()
         dut.sim_tick()  # marked stale
-        assert dut.state_lq[0]["has_stale_translation"] is True
+        assert dut.state_lq[0].has_stale_translation is True
         # Simulate re-translation completing (set_phys_addr again) then
         # D-Cache response arriving.
         dut.set_phys_addr(idx=0, phys_addr=0x1500)
@@ -1509,9 +1510,9 @@ class TestTLBIStaleRetranslation:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xCAFE, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["has_stale_translation"] is False
-        assert dut.state_lq[0]["completed"] is True
-        assert dut.state_lq[0]["data"] == 0xCAFE
+        assert dut.state_lq[0].has_stale_translation is False
+        assert dut.state_lq[0].completed is True
+        assert dut.state_lq[0].data == 0xCAFE
 
 
 class TestSplitUnalignedDCacheAccess:
@@ -1543,8 +1544,8 @@ class TestSplitUnalignedDCacheAccess:
         dut.sim_tick()
         dut.sim_tick()
         for f in ("frag0_data", "frag0_fault", "frag0_received"):
-            assert f in dut.state_lq[0]
-        assert dut.state_lq[0]["frag0_received"] is False
+            assert hasattr(dut.state_lq[0], f)
+        assert dut.state_lq[0].frag0_received is False
 
     def test_lq_entry_has_frag1_fields(self):
         """LQ entry has frag1_data, frag1_fault, frag1_received fields
@@ -1554,8 +1555,8 @@ class TestSplitUnalignedDCacheAccess:
         dut.sim_tick()
         dut.sim_tick()
         for f in ("frag1_data", "frag1_fault", "frag1_received"):
-            assert f in dut.state_lq[0]
-        assert dut.state_lq[0]["frag1_received"] is False
+            assert hasattr(dut.state_lq[0], f)
+        assert dut.state_lq[0].frag1_received is False
 
     # ----- Split load issues two D-Cache requests -----
 
@@ -1576,12 +1577,12 @@ class TestSplitUnalignedDCacheAccess:
         dut.sim_tick()
         dut.sim_tick()
         # Manually set up a split entry (parent normally does this)
-        dut.state_lq[0]["split"] = {
-            "frag0_paddr": 0x0FFC,
-            "frag0_size": 4,
-            "frag1_paddr": 0x1000,
-            "frag1_size": 4,
-        }
+        dut.state_lq[0].split = SplitRecord(
+            frag0_paddr= 0x0FFC,
+            frag0_size= 4,
+            frag1_paddr= 0x1000,
+            frag1_size= 4,
+            )
         # P1 class K: translate BOTH split fragments (the child's
         # set_phys_addr now owns the split-frag path; the entry stays
         # idle until both fragments are translated).
@@ -1607,12 +1608,12 @@ class TestSplitUnalignedDCacheAccess:
         dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["split"] = {
-            "frag0_paddr": 0x0FFC,
-            "frag0_size": 4,
-            "frag1_paddr": 0x1000,
-            "frag1_size": 4,
-        }
+        dut.state_lq[0].split = SplitRecord(
+            frag0_paddr= 0x0FFC,
+            frag0_size= 4,
+            frag1_paddr= 0x1000,
+            frag1_size= 4,
+            )
         # P1 class K: translate BOTH split fragments (the child's
         # set_phys_addr now owns the split-frag path; the entry stays
         # idle until both fragments are translated).
@@ -1620,7 +1621,7 @@ class TestSplitUnalignedDCacheAccess:
         dut.sim_tick()  # frag0 translated
         dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
         dut.sim_tick()  # both frags translated -> split path fires
-        assert dut.state_lq[0]["fsm"] == "waiting_split_resp"
+        assert dut.state_lq[0].fsm == "waiting_split_resp"
 
     def test_non_split_load_issues_single_dcache_request(self):
         """A non-split load (split is None) issues ONE dcache_load_pa_req
@@ -1646,12 +1647,12 @@ class TestSplitUnalignedDCacheAccess:
         dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["split"] = {
-            "frag0_paddr": 0x0FFC,
-            "frag0_size": 4,
-            "frag1_paddr": 0x1000,
-            "frag1_size": 4,
-        }
+        dut.state_lq[0].split = SplitRecord(
+            frag0_paddr= 0x0FFC,
+            frag0_size= 4,
+            frag1_paddr= 0x1000,
+            frag1_size= 4,
+            )
         # P1 class K: translate BOTH split fragments (the child's
         # set_phys_addr now owns the split-frag path; the entry stays
         # idle until both fragments are translated).
@@ -1664,9 +1665,9 @@ class TestSplitUnalignedDCacheAccess:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["frag0_received"] is True
-        assert dut.state_lq[0]["frag0_data"] == 0xAABB
-        assert dut.state_lq[0]["completed"] is False  # still waiting frag1
+        assert dut.state_lq[0].frag0_received is True
+        assert dut.state_lq[0].frag0_data == 0xAABB
+        assert dut.state_lq[0].completed is False  # still waiting frag1
 
     def test_frag1_response_stored_separately(self):
         """Frag1 D-Cache response (is_frag1 and not is_sq (ADR 0022)) stores frag1_data/
@@ -1676,12 +1677,12 @@ class TestSplitUnalignedDCacheAccess:
         dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["split"] = {
-            "frag0_paddr": 0x0FFC,
-            "frag0_size": 4,
-            "frag1_paddr": 0x1000,
-            "frag1_size": 4,
-        }
+        dut.state_lq[0].split = SplitRecord(
+            frag0_paddr= 0x0FFC,
+            frag0_size= 4,
+            frag1_paddr= 0x1000,
+            frag1_size= 4,
+            )
         # P1 class K: translate BOTH split fragments (the child's
         # set_phys_addr now owns the split-frag path; the entry stays
         # idle until both fragments are translated).
@@ -1693,9 +1694,9 @@ class TestSplitUnalignedDCacheAccess:
             LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["frag1_received"] is True
-        assert dut.state_lq[0]["frag1_data"] == 0xCCDD
-        assert dut.state_lq[0]["completed"] is False  # still waiting frag0
+        assert dut.state_lq[0].frag1_received is True
+        assert dut.state_lq[0].frag1_data == 0xCCDD
+        assert dut.state_lq[0].completed is False  # still waiting frag0
 
     def test_both_responses_merge_and_complete(self):
         """When BOTH frag0 and frag1 responses arrive, merge:
@@ -1708,12 +1709,12 @@ class TestSplitUnalignedDCacheAccess:
         dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["split"] = {
-            "frag0_paddr": 0x0FFC,
-            "frag0_size": 4,
-            "frag1_paddr": 0x1000,
-            "frag1_size": 4,
-        }
+        dut.state_lq[0].split = SplitRecord(
+            frag0_paddr= 0x0FFC,
+            frag0_size= 4,
+            frag1_paddr= 0x1000,
+            frag1_size= 4,
+            )
         # P1 class K: translate BOTH split fragments (the child's
         # set_phys_addr now owns the split-frag path; the entry stays
         # idle until both fragments are translated).
@@ -1726,16 +1727,16 @@ class TestSplitUnalignedDCacheAccess:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["completed"] is False
+        assert dut.state_lq[0].completed is False
         # Frag1 arrives -> merge
         dut.dcache_resp(
             LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["completed"] is True
+        assert dut.state_lq[0].completed is True
         expected = 0xAABB | (0xCCDD << (4 * 8))  # 0xCCDDAABB
-        assert dut.state_lq[0]["data"] == expected
-        assert dut.state_lq[0]["fsm"] == "complete"
+        assert dut.state_lq[0].data == expected
+        assert dut.state_lq[0].fsm == "complete"
         assert len(resp_calls) == 1
 
     def test_merge_order_independent(self):
@@ -1746,12 +1747,12 @@ class TestSplitUnalignedDCacheAccess:
         dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["split"] = {
-            "frag0_paddr": 0x0FFC,
-            "frag0_size": 4,
-            "frag1_paddr": 0x1000,
-            "frag1_size": 4,
-        }
+        dut.state_lq[0].split = SplitRecord(
+            frag0_paddr= 0x0FFC,
+            frag0_size= 4,
+            frag1_paddr= 0x1000,
+            frag1_size= 4,
+            )
         # P1 class K: translate BOTH split fragments (the child's
         # set_phys_addr now owns the split-frag path; the entry stays
         # idle until both fragments are translated).
@@ -1764,15 +1765,15 @@ class TestSplitUnalignedDCacheAccess:
             LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["completed"] is False
+        assert dut.state_lq[0].completed is False
         # Frag0 arrives -> merge
         dut.dcache_resp(
             LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["completed"] is True
+        assert dut.state_lq[0].completed is True
         expected = 0xAABB | (0xCCDD << (4 * 8))
-        assert dut.state_lq[0]["data"] == expected
+        assert dut.state_lq[0].data == expected
 
     def test_partial_fault_frag0_priority(self):
         """Partial fault: if frag0 faults, merged fault = frag0_fault
@@ -1784,12 +1785,12 @@ class TestSplitUnalignedDCacheAccess:
         dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["split"] = {
-            "frag0_paddr": 0x0FFC,
-            "frag0_size": 4,
-            "frag1_paddr": 0x1000,
-            "frag1_size": 4,
-        }
+        dut.state_lq[0].split = SplitRecord(
+            frag0_paddr= 0x0FFC,
+            frag0_size= 4,
+            frag1_paddr= 0x1000,
+            frag1_size= 4,
+            )
         # P1 class K: translate BOTH split fragments (the child's
         # set_phys_addr now owns the split-frag path; the entry stays
         # idle until both fragments are translated).
@@ -1806,7 +1807,7 @@ class TestSplitUnalignedDCacheAccess:
             LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["completed"] is True
+        assert dut.state_lq[0].completed is True
         # execute_resp(bundle) — frag0 fault has priority
         assert resp_calls[0][0].fault_info.fault_code == 0x10
 
@@ -1820,12 +1821,12 @@ class TestSplitUnalignedDCacheAccess:
         dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["split"] = {
-            "frag0_paddr": 0x0FFC,
-            "frag0_size": 4,
-            "frag1_paddr": 0x1000,
-            "frag1_size": 4,
-        }
+        dut.state_lq[0].split = SplitRecord(
+            frag0_paddr= 0x0FFC,
+            frag0_size= 4,
+            frag1_paddr= 0x1000,
+            frag1_size= 4,
+            )
         # P1 class K: translate BOTH split fragments (the child's
         # set_phys_addr now owns the split-frag path; the entry stays
         # idle until both fragments are translated).
@@ -1841,7 +1842,7 @@ class TestSplitUnalignedDCacheAccess:
             LoadDCacheResp(idx=0, is_frag1=True, data=0, fault=0x20)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["completed"] is True
+        assert dut.state_lq[0].completed is True
         assert resp_calls[0][0].fault_info.fault_code == 0x20
 
     def test_fragment_flags_reset_after_merge(self):
@@ -1853,12 +1854,12 @@ class TestSplitUnalignedDCacheAccess:
         dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["split"] = {
-            "frag0_paddr": 0x0FFC,
-            "frag0_size": 4,
-            "frag1_paddr": 0x1000,
-            "frag1_size": 4,
-        }
+        dut.state_lq[0].split = SplitRecord(
+            frag0_paddr= 0x0FFC,
+            frag0_size= 4,
+            frag1_paddr= 0x1000,
+            frag1_size= 4,
+            )
         # P1 class K: translate BOTH split fragments (the child's
         # set_phys_addr now owns the split-frag path; the entry stays
         # idle until both fragments are translated).
@@ -1874,8 +1875,8 @@ class TestSplitUnalignedDCacheAccess:
             LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[0]["frag0_received"] is False
-        assert dut.state_lq[0]["frag1_received"] is False
+        assert dut.state_lq[0].frag0_received is False
+        assert dut.state_lq[0].frag1_received is False
 
 
 class TestSplitSnoopScan:
@@ -1892,12 +1893,12 @@ class TestSplitSnoopScan:
         dut.insert(0, seqnum=1, size=8, sq_head=0, vaddr=0x0FFC)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["split"] = {
-            "frag0_paddr": frag0_paddr,
-            "frag0_size": 4,
-            "frag1_paddr": frag1_paddr,
-            "frag1_size": 4,
-        }
+        dut.state_lq[0].split = SplitRecord(
+            frag0_paddr= frag0_paddr,
+            frag0_size= 4,
+            frag1_paddr= frag1_paddr,
+            frag1_size= 4,
+            )
         # P1 class K: translate BOTH fragments (the child's set_phys_addr
         # now owns the split-frag path; entry stays idle until both done).
         dut.set_phys_addr(idx=0, phys_addr=frag0_paddr, is_frag1=False)
@@ -1962,9 +1963,9 @@ class TestSplitSnoopScan:
             len(fired) == 2
         ), f"split snoop ReExec must re-issue both fragments, got {len(fired)}"
         # frag_received flags should be reset
-        assert dut.state_lq[0]["frag0_received"] is False
-        assert dut.state_lq[0]["frag1_received"] is False
-        assert dut.state_lq[0]["fsm"] == "waiting_split_resp"
+        assert dut.state_lq[0].frag0_received is False
+        assert dut.state_lq[0].frag1_received is False
+        assert dut.state_lq[0].fsm == "waiting_split_resp"
 
 
 class TestDependentsUpdate:
@@ -1988,8 +1989,8 @@ class TestDependentsUpdate:
     def test_lq_entry_has_pending_producers_field(self):
         """LQ entry has a `pending_producers` integer field (default 0)."""
         dut = make_lq_core()
-        assert "pending_producers" in dut.state_lq[0]
-        assert dut.state_lq[0]["pending_producers"] == 0
+        assert hasattr(dut.state_lq[0], "pending_producers")
+        assert dut.state_lq[0].pending_producers == 0
 
     def test_dependents_update_callee_ifc_exists(self):
         """LQCoreCL exposes `dependents_update` CalleeIfcCL (Spec §1.13)."""
@@ -2006,12 +2007,12 @@ class TestDependentsUpdate:
         dut.sim_tick()
         dut.sim_tick()
         # Pre-set pending_producers to non-default to test clearing on reuse
-        dut.state_lq[0]["pending_producers"] = 3
+        dut.state_lq[0].pending_producers = 3
         # Re-insert at the same slot (simulating reuse after commit_loads)
         dut.insert(0, seqnum=99, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_lq[0]["pending_producers"] == 0
+        assert dut.state_lq[0].pending_producers == 0
 
     def test_load_gated_when_pending_producers_positive(self):
         """When pending_producers > 0, load execution is gated: no
@@ -2026,12 +2027,12 @@ class TestDependentsUpdate:
         dut.sim_tick()
         # Simulate parent setting pending_producers at dispatch (predicted
         # producer store in-flight). The gating will set stalled=True.
-        dut.state_lq[0]["pending_producers"] = 1
+        dut.state_lq[0].pending_producers = 1
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm -> translated
         dut.sim_tick()  # up_once_load_translated: gating -> stalled
-        assert dut.state_lq[0]["fsm"] == "stalled"
-        assert dut.state_lq[0]["stalled"] is True
+        assert dut.state_lq[0].fsm == "stalled"
+        assert dut.state_lq[0].stalled is True
         assert len(fwd_calls) == 0  # NO forward_query issued
         assert len(dcache_fired) == 0  # NO D-Cache request issued
 
@@ -2050,11 +2051,11 @@ class TestDependentsUpdate:
         dut.sim_tick()
         dut.sim_tick()
         # pending_producers stays 0 (no predicted producer)
-        assert dut.state_lq[0]["pending_producers"] == 0
+        assert dut.state_lq[0].pending_producers == 0
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm -> translated
         dut.sim_tick()  # up_once_load_translated: proceeds to D-Cache
-        assert dut.state_lq[0]["fsm"] == "waiting_resp"
+        assert dut.state_lq[0].fsm == "waiting_resp"
         assert len(fwd_calls) == 1
         assert len(dcache_fired) == 1
 
@@ -2065,13 +2066,13 @@ class TestDependentsUpdate:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["pending_producers"] = 2
+        dut.state_lq[0].pending_producers = 2
         # Build a bitvector with bit 0 set (lq_idx=0 is dependent)
         bv = [False] * dut.cfg_lq_size
         bv[0] = True
         dut.dependents_update(sq_idx=5, dependents=bv)
         dut.sim_tick()
-        assert dut.state_lq[0]["pending_producers"] == 1
+        assert dut.state_lq[0].pending_producers == 1
 
     def test_dependents_update_skips_non_matching_lq_idx(self):
         """dependents_update with bit NOT set for an LQ entry does NOT
@@ -2083,15 +2084,15 @@ class TestDependentsUpdate:
         dut.insert(1, seqnum=2, size=4, sq_head=1)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["pending_producers"] = 1
-        dut.state_lq[1]["pending_producers"] = 1
+        dut.state_lq[0].pending_producers = 1
+        dut.state_lq[1].pending_producers = 1
         # Bitvector with only bit 1 set — entry 0 should NOT be decremented
         bv = [False] * dut.cfg_lq_size
         bv[1] = True
         dut.dependents_update(sq_idx=5, dependents=bv)
         dut.sim_tick()
-        assert dut.state_lq[0]["pending_producers"] == 1  # unchanged
-        assert dut.state_lq[1]["pending_producers"] == 0  # decremented
+        assert dut.state_lq[0].pending_producers == 1  # unchanged
+        assert dut.state_lq[1].pending_producers == 0  # decremented
 
     def test_dependents_update_does_not_decrement_below_zero(self):
         """pending_producers is guarded against going negative (defensive:
@@ -2106,7 +2107,7 @@ class TestDependentsUpdate:
         bv[0] = True
         dut.dependents_update(sq_idx=5, dependents=bv)
         dut.sim_tick()
-        assert dut.state_lq[0]["pending_producers"] == 0  # not negative
+        assert dut.state_lq[0].pending_producers == 0  # not negative
 
     def test_dependents_update_unstalls_when_counter_reaches_zero(self):
         """When pending_producers reaches 0 via dependents_update, the load
@@ -2123,25 +2124,25 @@ class TestDependentsUpdate:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["pending_producers"] = 1
+        dut.state_lq[0].pending_producers = 1
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm -> translated
         dut.sim_tick()  # gating -> stalled
-        assert dut.state_lq[0]["fsm"] == "stalled"
-        assert dut.state_lq[0]["stalled"] is True
+        assert dut.state_lq[0].fsm == "stalled"
+        assert dut.state_lq[0].stalled is True
         # Broadcast: producer store executed → un-stall
         bv = [False] * dut.cfg_lq_size
         bv[0] = True
         fwd_calls.clear()
         dut.dependents_update(sq_idx=5, dependents=bv)
         dut.sim_tick()  # un-stall → translated → re-run Stage B/C
-        assert dut.state_lq[0]["pending_producers"] == 0
-        assert dut.state_lq[0]["stalled"] is False
-        assert dut.state_lq[0]["eff_addr_valid"] is True
+        assert dut.state_lq[0].pending_producers == 0
+        assert dut.state_lq[0].stalled is False
+        assert dut.state_lq[0].eff_addr_valid is True
         # Load re-ran Stage B (forward) then Stage C (D-Cache) in same cycle
         assert len(fwd_calls) == 1
         assert len(dcache_fired) == 1
-        assert dut.state_lq[0]["fsm"] == "waiting_resp"
+        assert dut.state_lq[0].fsm == "waiting_resp"
 
     def test_multiple_producers_require_multiple_broadcasts(self):
         """pending_producers=2 requires two dependents_update broadcasts to
@@ -2152,25 +2153,25 @@ class TestDependentsUpdate:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["pending_producers"] = 2
+        dut.state_lq[0].pending_producers = 2
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()  # gating -> stalled
-        assert dut.state_lq[0]["fsm"] == "stalled"
+        assert dut.state_lq[0].fsm == "stalled"
         # First broadcast: decrements to 1, still stalled
         bv = [False] * dut.cfg_lq_size
         bv[0] = True
         dut.dependents_update(sq_idx=1, dependents=bv)
         dut.sim_tick()
-        assert dut.state_lq[0]["pending_producers"] == 1
-        assert dut.state_lq[0]["stalled"] is True  # still stalled
-        assert dut.state_lq[0]["fsm"] == "stalled"
+        assert dut.state_lq[0].pending_producers == 1
+        assert dut.state_lq[0].stalled is True  # still stalled
+        assert dut.state_lq[0].fsm == "stalled"
         # Second broadcast: decrements to 0, un-stalls
         dut.dependents_update(sq_idx=2, dependents=bv)
         dut.sim_tick()
-        assert dut.state_lq[0]["pending_producers"] == 0
-        assert dut.state_lq[0]["stalled"] is False
-        assert dut.state_lq[0]["fsm"] == "waiting_resp"  # proceeded to D-Cache
+        assert dut.state_lq[0].pending_producers == 0
+        assert dut.state_lq[0].stalled is False
+        assert dut.state_lq[0].fsm == "waiting_resp"  # proceeded to D-Cache
 
     def test_dependents_update_passes_sq_idx_and_bitvector(self):
         """dependents_update accepts (sq_idx, dependents_bitvector) — the
@@ -2180,13 +2181,13 @@ class TestDependentsUpdate:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_lq[0]["pending_producers"] = 1
+        dut.state_lq[0].pending_producers = 1
         bv = [False] * 16
         bv[0] = True
         # Should not raise — accepts (sq_idx:int, dependents:list[bool])
         dut.dependents_update(sq_idx=7, dependents=bv)
         dut.sim_tick()
-        assert dut.state_lq[0]["pending_producers"] == 0
+        assert dut.state_lq[0].pending_producers == 0
 
 
 class TestDesignBComputeAgeKey:
@@ -2218,7 +2219,7 @@ class TestDesignBComputeAgeKey:
             LoadDCacheResp(idx=idx, is_frag1=False, data=0xDEAD, fault=0)
         )
         dut.sim_tick()
-        assert dut.state_lq[idx]["completed"] is True
+        assert dut.state_lq[idx].completed is True
 
     def test_oldest_younger_wins_and_older_load_excluded(self):
         """Two loads at different snapshots vs one older store:

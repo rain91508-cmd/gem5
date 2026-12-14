@@ -34,89 +34,113 @@ from pymtl3 import (
     update_once,
 )
 
-from .interfaces.dispatch_iq_ifc import IQDispatchReq
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+from .interfaces.dispatch_iq_ifc import IQDispatchReq, PendingIssueOp
+from .interfaces.inst_snapshot_ifc import InstSnapshot
 from .interfaces.iq_issue_ifc import IQIssueReq
 from .interfaces.types import PhysRegId
 from .params import O3Params as P
+from .rob_cl import SreShadowEntry
+
+
+@dataclass
+class IntIQEntry:
+    """BT2-2: one IQ entry (was the 17-key dict born in
+    _make_entry). producer_seqnums stays a Dict[int, int]
+    FIELD (the priced open-map exception); alloc_no is
+    conditionally assigned at install (the priced
+    conditionally-born field; every read is behind valid)."""
+
+    valid: bool = False
+    inst: Optional[InstSnapshot] = None
+    tid: int = 0
+    src_ready: List[bool] = field(default_factory=list)
+    all_srcs_ready: bool = False
+    is_non_spec: bool = False
+    seqnum: int = 0
+    rob_idx: int = 0
+    consumer_mask: int = 0
+    pending_src_count: int = 0
+    issued: bool = False
+    acked_mask: int = 0
+    last_ack_mask: int = 0
+    producer_mask: int = 0
+    producer_seqnums: Dict[int, int] = field(default_factory=dict)
+    sre_id: int = -1
+    was_squashed: bool = False
+    alloc_no: int = 0
+
+
+@dataclass(frozen=True)
+class IntIQCfg:
+    iq_size: int = 24
+    max_threads: int = P.MaxThreads
+    max_src_regs: int = P.MaxSrcRegs
+    max_dest_regs: int = P.MaxDestRegs
+    num_phys_regs: int = P.NumPhysIntRegs
+    issue_width: int = 1
+    cluster_base: int = 0
+    serialize_branches: bool = False
+    max_pending_inserts: int = P.MaxWidth
+    max_pending_add_consumers: int = P.MaxWidth * P.MaxSrcRegs
+    max_pending_increment_src_counts: int = P.MaxWidth * P.MaxSrcRegs
+    max_pending_fu_real_completes: int = P.IssueWidth
+    max_pending_fu_early_completes: int = P.IssueWidth
+    max_pending_fu_nacks: int = P.IssueWidth
+    max_pending_wakeups: int = P.IssueWidth * 5
+    max_pending_nacks: int = P.IssueWidth * 5
+    max_sb_pending_unset: int = P.MaxWidth * P.MaxDestRegs
 
 
 class IntIQCL(Component):
     """Integer cluster Issue Queue (ADR 0028)."""
 
-    def construct(
-        s,
-        cfg_iq_size=24,
-        cfg_max_threads=P.MaxThreads,
-        cfg_max_src_regs=P.MaxSrcRegs,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_num_phys_regs=P.NumPhysIntRegs,
-        cfg_issue_width=1,
-        cfg_cluster_base=0,  # ADR 0033 §1: global ID = cluster_base + local_index
-        cfg_serialize_branches=False,  # Branch IQ: serialize branch issue
-        # R_FV02/R_FV07/R24: per-cycle MAX bounds for pre-allocated pending
-        # buffers (ADR 0033 §11 Open Question 3 — bounded by dispatch_width ×
-        # max_src_regs for dependency-setup ops; bounded by IssueWidth for
-        # per-cluster completion ops; bounded by 5 × IssueWidth for
-        # cross-cluster broadcast fan-in to one cluster).
-        cfg_max_pending_inserts=P.MaxWidth,  # dispatch width (ADR 0033 §2)
-        cfg_max_pending_add_consumers=P.MaxWidth * P.MaxSrcRegs,
-        # ADR 0033 §11 OQ3: MaxWidth * MaxSrcRegs
-        # ADR 0027: per-source iq_set_dependency calls need MaxWidth * MaxSrcRegs
-        cfg_max_pending_increment_src_counts=P.MaxWidth * P.MaxSrcRegs,
-        cfg_max_pending_fu_real_completes=P.IssueWidth,  # per-cycle completion width
-        cfg_max_pending_fu_early_completes=P.IssueWidth,  # one early-ack per completion
-        cfg_max_pending_fu_nacks=P.IssueWidth,  # one nack per early-acked producer
-        cfg_max_pending_wakeups=P.IssueWidth
-        * 5,  # broadcasts from all 5 clusters
-        cfg_max_pending_nacks=P.IssueWidth
-        * 5,  # nack broadcasts from all 5 clusters
-        cfg_max_sb_pending_unset=P.MaxWidth
-        * P.MaxDestRegs,  # sibling SB pending_unset
-    ):
-        s.cfg_iq_size = cfg_iq_size
-        s.cfg_max_threads = cfg_max_threads
-        s.cfg_max_src_regs = cfg_max_src_regs
-        s.cfg_max_dest_regs = cfg_max_dest_regs
-        s.cfg_num_phys_regs = cfg_num_phys_regs
-        s.cfg_issue_width = cfg_issue_width
-        s.cfg_cluster_base = cfg_cluster_base
-        s.cfg_serialize_branches = cfg_serialize_branches
-        s.cfg_max_pending_inserts = cfg_max_pending_inserts
-        s.cfg_max_pending_add_consumers = cfg_max_pending_add_consumers
+    def construct(s, cfg: IntIQCfg = IntIQCfg()):
+        s.cfg_iq_size = cfg.iq_size
+        s.cfg_max_threads = cfg.max_threads
+        s.cfg_max_src_regs = cfg.max_src_regs
+        s.cfg_max_dest_regs = cfg.max_dest_regs
+        s.cfg_num_phys_regs = cfg.num_phys_regs
+        s.cfg_issue_width = cfg.issue_width
+        s.cfg_cluster_base = cfg.cluster_base
+        s.cfg_serialize_branches = cfg.serialize_branches
+        s.cfg_max_pending_inserts = cfg.max_pending_inserts
+        s.cfg_max_pending_add_consumers = cfg.max_pending_add_consumers
         s.cfg_max_pending_increment_src_counts = (
-            cfg_max_pending_increment_src_counts
+            cfg.max_pending_increment_src_counts
         )
-        s.cfg_max_pending_fu_real_completes = cfg_max_pending_fu_real_completes
+        s.cfg_max_pending_fu_real_completes = cfg.max_pending_fu_real_completes
         s.cfg_max_pending_fu_early_completes = (
-            cfg_max_pending_fu_early_completes
+            cfg.max_pending_fu_early_completes
         )
-        s.cfg_max_pending_fu_nacks = cfg_max_pending_fu_nacks
-        s.cfg_max_pending_wakeups = cfg_max_pending_wakeups
-        s.cfg_max_pending_nacks = cfg_max_pending_nacks
-        s.cfg_max_sb_pending_unset = cfg_max_sb_pending_unset
-
+        s.cfg_max_pending_fu_nacks = cfg.max_pending_fu_nacks
+        s.cfg_max_pending_wakeups = cfg.max_pending_wakeups
+        s.cfg_max_pending_nacks = cfg.max_pending_nacks
+        s.cfg_max_sb_pending_unset = cfg.max_sb_pending_unset
         # -------------------------------------------------------------------
         # Persistent state (INTIQ-1 fix: only @update_ff writes these).
         # R_FV12/R_FV04: const_func helpers for init (no comprehension).
         # -------------------------------------------------------------------
         def _make_entry():
-            return {
-                "valid": False,
-                "inst": None,
-                "tid": 0,
-                "src_ready": [False] * s.cfg_max_src_regs,
-                "all_srcs_ready": False,
-                "is_non_spec": False,  # Non-speculative: wait for commit head
-                "seqnum": 0,  # For scheduleNonSpec CAM lookup
+            return IntIQEntry(
+                valid= False,
+                inst= None,
+                tid= 0,
+                src_ready= [False] * s.cfg_max_src_regs,
+                all_srcs_ready= False,
+                is_non_spec= False,  # Non-speculative: wait for commit head
+                seqnum= 0,  # For scheduleNonSpec CAM lookup
                 # P1 (plan-set 2026-09-05): ROB slot index (identity key for
                 # completion/recovery matching downstream).
-                "rob_idx": 0,
+                rob_idx= 0,
                 # ADR 0033 fields (§3, §4, §9, §12)
-                "consumer_mask": 0,  # 64-bit bit-vector: bit k = consumer global ID k depends on this
-                "pending_src_count": 0,  # Counter: distinct producers this entry depends on
-                "issued": False,  # True once issued to ReadOperand
-                "acked_mask": 0,  # 64-bit: consumers already acked (early-complete)
-                "last_ack_mask": 0,  # 64-bit: snapshot of mask used for most recent ack (NACK mask)
+                consumer_mask= 0,  # 64-bit bit-vector: bit k = consumer global ID k depends on this
+                pending_src_count= 0,  # Counter: distinct producers this entry depends on
+                issued= False,  # True once issued to ReadOperand
+                acked_mask= 0,  # 64-bit: consumers already acked (early-complete)
+                last_ack_mask= 0,  # 64-bit: snapshot of mask used for most recent ack (NACK mask)
                 # Stale-consumer-mask fix: per-consumer producer_mask tracks
                 # which producer gids this consumer actually depends on. When
                 # a producer completes and broadcasts wakeup, the consumer
@@ -124,7 +148,7 @@ class IntIQCL(Component):
                 # This prevents stale wakeups from recycled consumer gids
                 # (ADR 0033 §1 spec gap: consumer gid recycling leaves stale
                 # bits in producers' consumer_masks).
-                "producer_mask": 0,  # 64-bit: bit k = depends on producer gid k
+                producer_mask= 0,  # 64-bit: bit k = depends on producer gid k
                 # Stale-wakeup fix (seqnum-based): per-producer seqnum tracking.
                 # When a producer at gid G completes, the wakeup includes the
                 # producer's seqnum. The consumer checks producer_seqnums[G]
@@ -133,11 +157,11 @@ class IntIQCL(Component):
                 # the gap left by producer_mask alone: a recycled producer slot
                 # has the same gid, so producer_mask check passes, but the
                 # seqnum differs, so the seqnum check correctly rejects it.
-                "producer_seqnums": {},  # {producer_gid: expected_seqnum}
+                producer_seqnums= {},  # {producer_gid: expected_seqnum}
                 # ADR 0034: SRE ID assigned at dispatch time by the IQ parent.
                 # Identifies which speculation epoch this entry belongs to.
                 # -1 means SRE tracking inactive (old boundary mechanism used).
-                "sre_id": -1,
+                sre_id= -1,
                 # ADR 0034 §5 (SRE recycle race fix): sticky flag set when the
                 # live SRE dynamic check first detects this entry as squashed
                 # (SRE state == SQUASHING and seqnum > boundary). Persists
@@ -146,8 +170,8 @@ class IntIQCL(Component):
                 # race between ROB drain (committed_seqnum advances, SRE
                 # recycles) and IQ drain (entry hasn't issued as NOP yet).
                 # Cleared when the entry is deallocated.
-                "was_squashed": False,
-            }
+                was_squashed= False,
+            )
 
         # cl_check: const_func
         def _make_state_entries():
@@ -190,11 +214,12 @@ class IntIQCL(Component):
             if _me <= 0:
                 raise RuntimeError(
                     "P7: SRE shadow lacks position meta "
-                    f"(max_entries={_me}, sre={sre!r}) — the "
+                    f"(max_entries={_me}, sre_state={sre.state}, "
+                    f"sre_boundary={sre.boundary}) — the "
                     "seqnum fallback was removed by directive"
                 )
             _an = sre.alloc_count - (
-                (sre.tail_ptr - entry.get("rob_idx", 0)) % _me
+                (sre.tail_ptr - entry.rob_idx) % _me
             )
             return _an > sre.boundary_pos
 
@@ -205,13 +230,35 @@ class IntIQCL(Component):
         # range bound in @update_ff/@update_once is the cfg_ MAX; the count
         # guards the body so only valid slots are processed.
         # -------------------------------------------------------------------
+        # Run-able R-3 (B.3): the pending buffers' element types
+        # are declared by these annotated factories (the M1
+        # declaration-at-construct idiom) - write-site evidence
+        # alone cannot type the tuple/record elements.
+        # cl_check: const_func
+        def _make_pending_inserts() -> List[
+            Optional[Tuple[int, List[bool], IQDispatchReq]]
+        ]:
+            return [None] * s.cfg_max_pending_inserts
+
+        # cl_check: const_func
+        def _make_pending_issues() -> List[PendingIssueOp]:
+            return []
+
+        # cl_check: const_func
+        def _make_pending_issue_op(idx, inst):
+            return PendingIssueOp(idx=idx, inst=inst)
+
+        # cl_check: const_func
+        def _make_pending_indices() -> List[int]:
+            return []
+
         # list of (idx, IQDispatchReq) tuples (ADR 0033 batched)
-        s.pending_inserts = [None] * s.cfg_max_pending_inserts
+        s.pending_inserts = _make_pending_inserts()
         s.pending_inserts_count = 0
         # P2 (plan-set 2026-09-05): rob_idx to unblock (from Commit); -1 =
         # no pending release. The payload is the released instruction's ROB
         # slot index (the P1 identity key) — the match re-keys from seqnum
-        # to entry["rob_idx"], which is recycle-safe (equality on a live
+        # to entry.rob_idx, which is recycle-safe (equality on a live
         # entry, never compared across an allocation).
         s.pending_non_spec_release = -1
         # ADR 0033 §3: pending add_consumer ops (producer_local_idx, consumer_global_id)
@@ -264,14 +311,12 @@ class IntIQCL(Component):
         # @update_once reads state_*, computes what to issue, buffers here.
         # @update_ff applies the deferred state mutations.
         # -------------------------------------------------------------------
-        s.pending_issues = (
-            []
-        )  # list of issue-op dicts: {"idx": int, "inst": ref}
-        s.pending_free_indices = []  # entry indices to deallocate this cycle
+        s.pending_issues = _make_pending_issues()
+        s.pending_free_indices = _make_pending_indices()  # dealloc indices
         # ADR 0034 §5: pending was_squashed sticky-flag sets (entry indices
         # detected as squashed by the live SRE check in up_process, applied
         # in @update_ff). Survives SRE recycle to IDLE.
-        s.pending_was_squashed = []
+        s.pending_was_squashed = _make_pending_indices()
 
         # -------------------------------------------------------------------
         # CallerIfcCL outputs
@@ -281,6 +326,15 @@ class IntIQCL(Component):
         s.broadcast_wakeup = CallerIfcCL(Type=object)  # (producer_gid, mask)
         # ADR 0033 §12: broadcast nack mask to IQ parent (parent broadcasts to all 5 clusters)
         s.broadcast_nack = CallerIfcCL(Type=object)  # (producer_gid, mask)
+        # Backref replacement (Route B): scoreboard insert-ready
+        # query for the insert-time lost-wakeup recheck, connected
+        # by IEWCL to ScoreboardCL.insert_ready_<cluster>. Called
+        # only from _dispatch_method (update phase) - R_FV08 bars
+        # interface calls in @update_ff, where the recheck used
+        # to read the scoreboard through the _sb_ref
+        # back-reference; the verdicts now ride the pending-insert
+        # record into @update_ff.
+        s.sb_insert_ready = CallerIfcCL(Type=object)  # (flat) -> int
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
@@ -304,7 +358,7 @@ class IntIQCL(Component):
         # in method body — entries are marked valid in @update_ff.
         # -------------------------------------------------------------------
 
-        def _dispatch_method(reqs):
+        def _dispatch_method(reqs: List[IQDispatchReq]):
             # Combinational free-slot scan (ADR 0033 §2).
             # Returns up to len(reqs) distinct local indices.
             # Buffers (idx, req) pairs in pending_inserts for @update_ff.
@@ -321,7 +375,7 @@ class IntIQCL(Component):
                 # Find next free slot (not valid, not in pending_inserts)
                 found = False
                 for i in range(s.cfg_iq_size):
-                    if s.state_entries[i]["valid"]:
+                    if s.state_entries[i].valid:
                         continue
                     # Check not already allocated in this batch (unused
                     # slots are -1, so `i in indices` only matches valid
@@ -332,7 +386,7 @@ class IntIQCL(Component):
                     already_pending = False
                     for pi in range(s.cfg_max_pending_inserts):
                         if pi < s.pending_inserts_count:
-                            pidx, _preq = s.pending_inserts[pi]
+                            pidx, _pbits, _preq = s.pending_inserts[pi]
                             if pidx == i:
                                 already_pending = True
                                 break
@@ -340,7 +394,36 @@ class IntIQCL(Component):
                         continue
                     indices[indices_count] = i
                     indices_count += 1
-                    s.pending_inserts[s.pending_inserts_count] = (i, req)
+                    # Backref replacement (Route B): evaluate
+                    # the lost-wakeup recheck now, at
+                    # dispatch-buffer time (update phase),
+                    # through the sb_insert_ready query; the
+                    # @update_ff apply below consumes the carried
+                    # bits. The per-class flat-index guard is
+                    # preserved verbatim (backref_pricing.md
+                    # S3.5: with the per-class bound the recheck
+                    # stays dead for Float/Vector, as today).
+                    _bits = [False] * s.cfg_max_src_regs
+                    _nps = (
+                        len(req.phys_src_reg) if req.phys_src_reg else 0
+                    )
+                    for _bs in range(s.cfg_max_src_regs):
+                        if _bs >= req.num_src_regs:
+                            break
+                        _rdy = (
+                            bool(req.ready_src_idx[_bs])
+                            if _bs < len(req.ready_src_idx)
+                            else True
+                        )
+                        if _rdy or _bs >= _nps:
+                            continue
+                        _fl = req.phys_src_reg[_bs].flat_index
+                        if 0 <= _fl < s.cfg_num_phys_regs:
+                            if s.sb_insert_ready(_fl):
+                                _bits[_bs] = True
+                    s.pending_inserts[s.pending_inserts_count] = (
+                        i, _bits, req
+                    )
                     s.pending_inserts_count += 1
                     found = True
                     break
@@ -357,7 +440,7 @@ class IntIQCL(Component):
             # pending_inserts (the array) to satisfy R20.
             used = 0
             for i in range(s.cfg_iq_size):
-                if s.state_entries[i]["valid"]:
+                if s.state_entries[i].valid:
                     used += 1
             free = s.cfg_iq_size - used - s.pending_inserts_count
             return free > 0 and s.pending_inserts_count < len(
@@ -383,11 +466,24 @@ class IntIQCL(Component):
         def _free_count():
             used = 0
             for i in range(s.cfg_iq_size):
-                if s.state_entries[i]["valid"]:
+                if s.state_entries[i].valid:
                     used += 1
             return s.cfg_iq_size - used - s.pending_inserts_count
 
-        s._free_count = _free_count
+        def _free_count_rdy():
+            # Permanently asserted - a pure query over committed
+            # state is always answerable (the getReg precedent).
+            return True
+
+        # Backref replacement (Route A): the query is exposed as a
+        # standard method interface; IEWCL connects Dispatch's
+        # iq_free_count_* callers here. Replaces Dispatch reaching
+        # this closure through the object.__setattr__
+        # _iq_parent_ref back-reference.
+        s.free_count = CalleeIfcCL(
+            method=_free_count,
+            rdy=_free_count_rdy,
+        )
 
         # -------------------------------------------------------------------
         # Layer 1: add_consumer CalleeIfcCL (ADR 0033 §3)
@@ -479,9 +575,9 @@ class IntIQCL(Component):
         def _fu_real_complete_method(producer_local_idx):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
-                if entry["valid"]:
+                if entry.valid:
                     # Capture wakeup mask combinationally (ADR 0033 §10)
-                    wakeup_mask = entry["consumer_mask"] & ~entry["acked_mask"]
+                    wakeup_mask = entry.consumer_mask & ~entry.acked_mask
                     # Also include same-cycle add_consumer calls that target
                     # this producer but haven't been committed to state yet.
                     # Race condition: dispatch calls iq_set_dependency
@@ -499,10 +595,10 @@ class IntIQCL(Component):
                             break
                         p_idx, c_g_id = s.pending_add_consumers[aci]
                         if p_idx == producer_local_idx:
-                            wakeup_mask |= (1 << c_g_id) & ~entry["acked_mask"]
+                            wakeup_mask |= (1 << c_g_id) & ~entry.acked_mask
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
-                        producer_seqnum = entry["seqnum"]
+                        producer_seqnum = entry.seqnum
                         s.broadcast_wakeup(
                             producer_gid, producer_seqnum, wakeup_mask
                         )
@@ -570,7 +666,7 @@ class IntIQCL(Component):
         def _fu_early_complete_method(producer_local_idx, producer_seqnum=None):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
-                if entry["valid"]:
+                if entry.valid:
                     # P3 (plan-set 2026-09-05, user decision 2026-09-06): the
                     # seqnum-mismatch suppression branch was PROVEN DEAD and
                     # DELETED.  It observed ZERO mismatches across the full
@@ -581,7 +677,7 @@ class IntIQCL(Component):
                     # entry.  `producer_seqnum` is kept as a diagnostic payload
                     # parameter (unused).
                     # Capture ack mask = current consumer_mask (ADR 0033 §12)
-                    wakeup_mask = entry["consumer_mask"]
+                    wakeup_mask = entry.consumer_mask
                     # Same-cycle add_consumer race fix (see fu_real_complete)
                     # R_FV02: range bound is cfg_ MAX; count guards the body.
                     for aci in range(s.cfg_max_pending_add_consumers):
@@ -592,7 +688,7 @@ class IntIQCL(Component):
                             wakeup_mask |= 1 << c_g_id
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
-                        producer_seqnum = entry["seqnum"]
+                        producer_seqnum = entry.seqnum
                         s.broadcast_wakeup(
                             producer_gid, producer_seqnum, wakeup_mask
                         )
@@ -625,15 +721,15 @@ class IntIQCL(Component):
         def _fu_nack_method(producer_local_idx):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
-                if entry["valid"]:
+                if entry.valid:
                     # ADR 0033 §12: use last_ack_mask snapshot, NOT current consumer_mask
-                    nack_mask = entry["last_ack_mask"]
+                    nack_mask = entry.last_ack_mask
                     # Fire broadcast_nack directly (see _fu_real_complete_method
                     # for explanation of why this is done here instead of in
                     # up_fu_nack @update_once).
                     if nack_mask and s.broadcast_nack.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
-                        producer_seqnum = entry["seqnum"]
+                        producer_seqnum = entry.seqnum
                         s.broadcast_nack(
                             producer_gid, producer_seqnum, nack_mask
                         )
@@ -703,7 +799,8 @@ class IntIQCL(Component):
         # read-only shadow [SreShadowEntry, ...] for one thread. Stored in
         # pending_sre_shadow[tid], read by up_process (same-cycle via M<U).
         # -------------------------------------------------------------------
-        def _set_sre_shadow_method(sre_list, tid):
+        def _set_sre_shadow_method(
+                sre_list: List[Optional[SreShadowEntry]], tid: int):
             if 0 <= tid < s.cfg_max_threads:
                 s.pending_sre_shadow[tid] = sre_list
 
@@ -794,14 +891,14 @@ class IntIQCL(Component):
             for _pp_i in range(s.cfg_iq_size):
                 _pp_entry = s.state_entries[_pp_i]
                 if (
-                    not _pp_entry["valid"]
-                    or _pp_entry["issued"]
-                    or _pp_entry["was_squashed"]
+                    not _pp_entry.valid
+                    or _pp_entry.issued
+                    or _pp_entry.was_squashed
                 ):
                     continue
-                if _pp_entry.get("sre_id", -1) < 0:
+                if _pp_entry.sre_id < 0:
                     continue
-                _pp_tid = _pp_entry["tid"]
+                _pp_tid = _pp_entry.tid
                 _pp_shadow = (
                     s.pending_sre_shadow[_pp_tid]
                     if s.pending_sre_shadow[_pp_tid] is not None
@@ -809,10 +906,10 @@ class IntIQCL(Component):
                 )
                 if (
                     _pp_shadow is not None
-                    and _pp_entry["sre_id"] < len(_pp_shadow)
-                    and _pp_entry["inst"]
+                    and _pp_entry.sre_id < len(_pp_shadow)
+                    and _pp_entry.inst
                 ):
-                    _pp_sre = _pp_shadow[_pp_entry["sre_id"]]
+                    _pp_sre = _pp_shadow[_pp_entry.sre_id]
                     if _sre_wrong_path(_pp_entry, _pp_sre):
                         s.pending_was_squashed += [_pp_i]
             claimed = [False] * s.cfg_iq_size
@@ -822,7 +919,7 @@ class IntIQCL(Component):
                     if claimed[i]:
                         continue
                     entry = s.state_entries[i]
-                    if not entry["valid"] or entry["issued"]:
+                    if not entry.valid or entry.issued:
                         continue
                     # Fix 13: Check squash FIRST. Squashed entries (including
                     # non-spec) must be drained as NOPs. The previous code
@@ -839,18 +936,18 @@ class IntIQCL(Component):
                     # to IDLE. This ensures entries detected as squashed remain
                     # squashed even if the ROB drains (committed_seqnum advances)
                     # and the SRE recycles before the IQ entry issues as a NOP.
-                    entry_sq = entry["was_squashed"]
-                    if not entry_sq and entry.get("sre_id", -1) >= 0:
-                        _stid = entry["tid"]
+                    entry_sq = entry.was_squashed
+                    if not entry_sq and entry.sre_id >= 0:
+                        _stid = entry.tid
                         _sre_shadow = (
                             s.pending_sre_shadow[_stid]
                             if s.pending_sre_shadow[_stid] is not None
                             else s.state_sre_shadow[_stid]
                         )
-                        if _sre_shadow is not None and entry["sre_id"] < len(
+                        if _sre_shadow is not None and entry.sre_id < len(
                             _sre_shadow
                         ):
-                            _sre = _sre_shadow[entry["sre_id"]]
+                            _sre = _sre_shadow[entry.sre_id]
                             if _sre_wrong_path(entry, _sre):
                                 entry_sq = True
                                 # Buffer sticky flag for @update_ff so it
@@ -858,7 +955,7 @@ class IntIQCL(Component):
                                 s.pending_was_squashed += [i]
                     # Skip non-spec entries ONLY if NOT squashed (they need
                     # scheduleNonSpec from Commit to release them).
-                    if not entry_sq and entry["is_non_spec"]:
+                    if not entry_sq and entry.is_non_spec:
                         continue
                     # Trap #5 / ADR 0034 §5 (compliant): ALL entries including
                     # squashed ones must wait for all_srcs_ready before issuing
@@ -869,21 +966,21 @@ class IntIQCL(Component):
                     # iq_cl._iq_set_dependency_method (skips increment_src_count
                     # when the producer is gone, since the scoreboard already
                     # marked the source ready at insert).
-                    if not entry["all_srcs_ready"]:
+                    if not entry.all_srcs_ready:
                         continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):
                         # ADR 0033 §9: exclude issued entries from age ordering
                         if (
                             j != i
-                            and s.state_entries[j]["valid"]
-                            and not s.state_entries[j]["issued"]
+                            and s.state_entries[j].valid
+                            and not s.state_entries[j].issued
                         ):
                             j_entry = s.state_entries[j]
                             # Age ordering uses readiness only — squashed
                             # entries participate only when ready (honoring
                             # dependencies, same as non-squashed).
-                            j_eligible = j_entry["all_srcs_ready"]
+                            j_eligible = j_entry.all_srcs_ready
                             if (
                                 not claimed[j]
                                 and j_eligible
@@ -926,7 +1023,7 @@ class IntIQCL(Component):
                     # entry is recycled). Only then is the older branch's
                     # result known and the mispredict signal en route.
                     if s.cfg_serialize_branches and is_oldest and not entry_sq:
-                        _inst_i = entry["inst"]
+                        _inst_i = entry.inst
                         if (
                             _inst_i
                             and _inst_i.op_class
@@ -936,9 +1033,9 @@ class IntIQCL(Component):
                                 if j == i:
                                     continue
                                 j_entry = s.state_entries[j]
-                                if not j_entry["valid"]:
+                                if not j_entry.valid:
                                     continue
-                                _inst_j = j_entry["inst"]
+                                _inst_j = j_entry.inst
                                 if not (
                                     _inst_j
                                     and _inst_j.op_class
@@ -950,19 +1047,17 @@ class IntIQCL(Component):
                                 # ADR 0034: SRE dynamic check for older branch
                                 # Also check was_squashed sticky flag (persists
                                 # after SRE recycle to IDLE).
-                                j_sq = j_entry["was_squashed"]
-                                if not j_sq and j_entry.get("sre_id", -1) >= 0:
-                                    _jtid = j_entry["tid"]
+                                j_sq = j_entry.was_squashed
+                                if not j_sq and j_entry.sre_id >= 0:
+                                    _jtid = j_entry.tid
                                     _jshadow = (
                                         s.pending_sre_shadow[_jtid]
                                         if s.pending_sre_shadow[_jtid]
                                         is not None
                                         else s.state_sre_shadow[_jtid]
                                     )
-                                    if _jshadow is not None and j_entry[
-                                        "sre_id"
-                                    ] < len(_jshadow):
-                                        _jsre = _jshadow[j_entry["sre_id"]]
+                                    if _jshadow is not None and j_entry.sre_id < len(_jshadow):
+                                        _jsre = _jshadow[j_entry.sre_id]
                                         if _sre_wrong_path(j_entry, _jsre):
                                             j_sq = True
                                 if j_sq:
@@ -986,18 +1081,18 @@ class IntIQCL(Component):
                 # the SRE shadow shows SQUASHING with seqnum > boundary,
                 # the entry is squashed. Also check was_squashed sticky flag
                 # (persists after SRE recycle to IDLE).
-                tid = entry["tid"]
-                squashed = entry["was_squashed"]
-                if not squashed and entry.get("sre_id", -1) >= 0:
+                tid = entry.tid
+                squashed = entry.was_squashed
+                if not squashed and entry.sre_id >= 0:
                     _sre_shadow = (
                         s.pending_sre_shadow[tid]
                         if s.pending_sre_shadow[tid] is not None
                         else s.state_sre_shadow[tid]
                     )
-                    if _sre_shadow is not None and entry["sre_id"] < len(
+                    if _sre_shadow is not None and entry.sre_id < len(
                         _sre_shadow
                     ):
-                        _sre = _sre_shadow[entry["sre_id"]]
+                        _sre = _sre_shadow[entry.sre_id]
                         if _sre_wrong_path(entry, _sre):
                             squashed = True
                 # Issue via CallerIfcCL (combinational — same cycle).
@@ -1006,12 +1101,12 @@ class IntIQCL(Component):
                 # in the NEXT tick's @update_once (1-tick buffered path).
                 s.iq_issue(
                     _make_iq_issue_req(
-                        inst=entry["inst"],
+                        inst=entry.inst,
                         fu_idx=0,  # FU allocation deferred
                         squashed=squashed,
-                        rob_idx=entry.get("rob_idx", 0),
-                        alloc_no=entry.get("alloc_no", 0),
-                        sre_id=entry.get("sre_id", -1),
+                        rob_idx=entry.rob_idx,
+                        alloc_no=entry.alloc_no,
+                        sre_id=entry.sre_id,
                     )
                 )
                 # ADR 0033 §9: Buffer "mark issued" op for @update_ff.
@@ -1019,10 +1114,7 @@ class IntIQCL(Component):
                 # consumer_mask for wakeup broadcast at fu_real_complete.
                 # R24: += instead of .append
                 s.pending_issues += [
-                    {
-                        "idx": best_idx,
-                        "inst": entry["inst"],
-                    }
+                    _make_pending_issue_op(best_idx, entry.inst)
                 ]
 
         s.up_process = up_process
@@ -1099,11 +1191,11 @@ class IntIQCL(Component):
                 # The full-array assignment must appear in the reset branch
                 # so R17's value-match check sees it before any element-wise
                 # subscript write in the else branch.
-                s.pending_inserts = [None] * s.cfg_max_pending_inserts
+                s.pending_inserts = _make_pending_inserts()
                 s.pending_inserts_count = 0
-                s.pending_issues = []
-                s.pending_free_indices = []  # R17
-                s.pending_was_squashed = []  # R17
+                s.pending_issues = _make_pending_issues()
+                s.pending_free_indices = _make_pending_indices()  # R17
+                s.pending_was_squashed = _make_pending_indices()  # R17
                 s.pending_non_spec_release = -1  # P2: -1 = no pending release
                 s.pending_add_consumers = [
                     None
@@ -1151,8 +1243,8 @@ class IntIQCL(Component):
                     if pi >= len(s.pending_issues):
                         break
                     issue_op = s.pending_issues[pi]
-                    idx = issue_op["idx"]
-                    s.state_entries[idx]["issued"] = True
+                    idx = issue_op.idx
+                    s.state_entries[idx].issued = True
                 s.pending_issues.clear()
 
                 # --- 1b. Apply was_squashed sticky flags (ADR 0034 §5) ---
@@ -1162,10 +1254,10 @@ class IntIQCL(Component):
                 for wsi in range(s.cfg_iq_size):
                     if wsi >= len(s.pending_was_squashed):
                         break
-                    s.state_entries[s.pending_was_squashed[wsi]][
-                        "was_squashed"
-                    ] = True
-                s.pending_was_squashed = []
+                    s.state_entries[
+                        s.pending_was_squashed[wsi]
+                    ].was_squashed = True
+                s.pending_was_squashed = _make_pending_indices()
 
                 # --- 2. (REMOVED) Apply wakeups ---
                 # ADR 0033 §15: Legacy dependGraph-based wakeup application
@@ -1173,37 +1265,39 @@ class IntIQCL(Component):
                 # (section 3d below) + pending_src_count decrement.
 
                 # --- 3. Apply dispatch inserts (ADR 0033: idx pre-allocated) ---
-                # pending_inserts is now list of (idx, req) tuples — the slot
+                # pending_inserts is now list of (idx, insert-ready bits, req)
+                # tuples — the slot
                 # was determined combinationally in _dispatch_method.
                 # R_FV02: range bound is cfg_ MAX; count guards the body.
                 for _ins_idx in range(s.cfg_max_pending_inserts):
                     if _ins_idx >= s.pending_inserts_count:
                         break
-                    idx, req = s.pending_inserts[_ins_idx]
+                    idx, _ibits, req = s.pending_inserts[_ins_idx]
                     entry = s.state_entries[idx]
-                    entry["valid"] = True
-                    entry["inst"] = req.inst
-                    entry["tid"] = req.inst.tid if req.inst else 0
-                    entry["seqnum"] = req.inst.seqnum if req.inst else 0
+                    entry.valid = True
+                    entry.inst = req.inst
+                    entry.tid = req.inst.tid if req.inst else 0
+                    entry.seqnum = req.inst.seqnum if req.inst else 0
                     # P1: store the ROB slot index at install.
-                    entry["rob_idx"] = (
+                    entry.rob_idx = (
                         req.inst.rob_idx if req.inst else 0
                     )
                     # P7: store the alloc position at install (range key).
-                    entry["alloc_no"] = (
+                    entry.alloc_no = (
                         req.inst.alloc_no if req.inst else 0
                     )
                     # Non-speculative: set flag, mark all srcs ready
                     # (no real data dependencies), block issue until
                     # scheduleNonSpec from Commit.
-                    entry["is_non_spec"] = req.is_non_speculative
-                    # Lost-wakeup fix: check scoreboard at insert time.
-                    # ready_src_idx from rename may be stale (producer
-                    # completed between rename and dispatch). Query the
-                    # current scoreboard state to catch missed wakeups.
-                    # _sb_ref is set by IEWCL via object.__setattr__.
-                    _sb = getattr(s, "_sb_ref", None)
-                    nps = len(req.phys_src_reg) if req.phys_src_reg else 0
+                    entry.is_non_spec = req.is_non_speculative
+                    # Lost-wakeup fix (backref replacement,
+                    # Route B): rename's ready_src_idx may be
+                    # stale (producer completed between rename and
+                    # dispatch); the recheck verdicts were
+                    # evaluated at dispatch-buffer time in
+                    # _dispatch_method through the sb_insert_ready
+                    # query and arrive here as _ibits - no
+                    # scoreboard access in @update_ff (R_FV08).
                     for s_idx in range(s.cfg_max_src_regs):
                         if s_idx >= req.num_src_regs:
                             break
@@ -1212,70 +1306,37 @@ class IntIQCL(Component):
                             if s_idx < len(req.ready_src_idx)
                             else True
                         )
-                        src_ready = _rsi_val
-                        _flat_dbg = -1
-                        if not src_ready and _sb is not None:
-                            if s_idx < nps:
-                                _flat_dbg = req.phys_src_reg[s_idx].flat_index
-                                if 0 <= _flat_dbg < s.cfg_num_phys_regs:
-                                    _sb_val = _sb.state_reg_scoreboard[
-                                        _flat_dbg
-                                    ]
-                                    if _sb_val:
-                                        unset_pending = False
-                                        # R23: range-based loop over the
-                                        # sibling scoreboard's pre-allocated
-                                        # pending_unset array (sized to
-                                        # MaxWidth × MaxDestRegs in the SB).
-                                        for pu_idx in range(
-                                            s.cfg_max_sb_pending_unset
-                                        ):
-                                            if pu_idx >= len(
-                                                _sb.pending_unset
-                                            ):
-                                                break
-                                            pu = _sb.pending_unset[pu_idx]
-                                            if pu is None:
-                                                continue
-                                            if (
-                                                pu.valid
-                                                and pu.phys_reg.flat_index
-                                                == _flat_dbg
-                                            ):
-                                                unset_pending = True
-                                                break
-                                        if not unset_pending:
-                                            src_ready = True
-                        entry["src_ready"][s_idx] = src_ready
+                        src_ready = _rsi_val or _ibits[s_idx]
+                        entry.src_ready[s_idx] = src_ready
                     # R_FV08: explicit loop instead of all()
                     _all_ready = True
                     for s_idx in range(s.cfg_max_src_regs):
                         if s_idx >= req.num_src_regs:
                             break
-                        if not entry["src_ready"][s_idx]:
+                        if not entry.src_ready[s_idx]:
                             _all_ready = False
                             break
-                    entry["all_srcs_ready"] = _all_ready
+                    entry.all_srcs_ready = _all_ready
                     # ADR 0033: dependGraph registration removed — consumer_mask
                     # is set by Dispatch via add_consumer() after iq_dispatch
                     # returns the local index. ADR 0033 fields re-initialized
                     # at insert time (entry may have been recycled).
-                    entry["consumer_mask"] = 0
-                    entry["producer_mask"] = 0  # stale-consumer-mask fix
-                    entry["pending_src_count"] = (
+                    entry.consumer_mask = 0
+                    entry.producer_mask = 0  # stale-consumer-mask fix
+                    entry.pending_src_count = (
                         0  # set by Dispatch via add_consumer
                     )
-                    entry["issued"] = False
-                    entry["acked_mask"] = 0
-                    entry["last_ack_mask"] = 0
+                    entry.issued = False
+                    entry.acked_mask = 0
+                    entry.last_ack_mask = 0
                     # ADR 0034: Store SRE ID assigned by IQ parent at
                     # dispatch time. -1 means SRE tracking inactive.
-                    entry["sre_id"] = req.sre_id
+                    entry.sre_id = req.sre_id
                     # ADR 0034 §5: Clear was_squashed for new entry.
-                    entry["was_squashed"] = False
+                    entry.was_squashed = False
                     # Update age matrix: new entry is youngest
                     for j in range(s.cfg_iq_size):
-                        if s.state_entries[j]["valid"] and j != idx:
+                        if s.state_entries[j].valid and j != idx:
                             s.state_age_matrix[j][idx] = True
                 s.pending_inserts_count = 0
 
@@ -1289,8 +1350,8 @@ class IntIQCL(Component):
                     p_idx, c_g_id = s.pending_add_consumers[aci]
                     if 0 <= p_idx < s.cfg_iq_size:
                         entry = s.state_entries[p_idx]
-                        if entry["valid"]:
-                            entry["consumer_mask"] |= 1 << c_g_id
+                        if entry.valid:
+                            entry.consumer_mask |= 1 << c_g_id
                 s.pending_add_consumers_count = 0
 
                 # --- 3b'. Apply increment_src_count ops (ADR 0033 §4, §5) ---
@@ -1309,13 +1370,13 @@ class IntIQCL(Component):
                     c_idx, p_gid, p_seq = s.pending_increment_src_counts[ici]
                     if 0 <= c_idx < s.cfg_iq_size:
                         entry = s.state_entries[c_idx]
-                        if entry["valid"]:
-                            if not (entry["producer_mask"] & (1 << p_gid)):
-                                entry["pending_src_count"] += 1
-                                entry["producer_mask"] |= 1 << p_gid
-                                entry["producer_seqnums"][p_gid] = p_seq
-                                if entry["pending_src_count"] > 0:
-                                    entry["all_srcs_ready"] = False
+                        if entry.valid:
+                            if not (entry.producer_mask & (1 << p_gid)):
+                                entry.pending_src_count += 1
+                                entry.producer_mask |= 1 << p_gid
+                                entry.producer_seqnums[p_gid] = p_seq
+                                if entry.pending_src_count > 0:
+                                    entry.all_srcs_ready = False
                 s.pending_increment_src_counts_count = 0
 
 
@@ -1343,28 +1404,28 @@ class IntIQCL(Component):
                             )
                             _seen_fire_this_tick.add(p_idx)
                             entry = s.state_entries[p_idx]
-                            if entry["valid"]:
+                            if entry.valid:
                                 # ADR 0034 §2: entry dealloc no longer
                                 # notifies the IQ parent (counter machinery
                                 # removed). The ROB's committed_seqnum drain
                                 # detection owns SRE recycling.
-                                entry["valid"] = False
-                                entry["inst"] = None
-                                entry["issued"] = (
+                                entry.valid = False
+                                entry.inst = None
+                                entry.issued = (
                                     False  # ADR 0033 §9: clear issued on dealloc
                                 )
-                                entry["consumer_mask"] = 0
-                                entry["producer_mask"] = (
+                                entry.consumer_mask = 0
+                                entry.producer_mask = (
                                     0  # stale-consumer-mask fix
                                 )
-                                entry["was_squashed"] = (
+                                entry.was_squashed = (
                                     False  # ADR 0034 §5: clear sticky flag
                                 )
-                                entry["producer_seqnums"] = (
+                                entry.producer_seqnums = (
                                     {}
                                 )  # seqnum-filtering
-                            entry["acked_mask"] = 0
-                            entry["last_ack_mask"] = 0
+                            entry.acked_mask = 0
+                            entry.last_ack_mask = 0
                             # Clear age_matrix row and col
                             for j in range(s.cfg_iq_size):
                                 s.state_age_matrix[p_idx][j] = False
@@ -1390,7 +1451,7 @@ class IntIQCL(Component):
                     p_gid, p_seq, wakeup_mask = s.pending_wakeups[wi]
                     for i in range(s.cfg_iq_size):
                         entry = s.state_entries[i]
-                        if not entry["valid"]:
+                        if not entry.valid:
                             continue
                         my_global_id = s.cfg_cluster_base + i
                         if wakeup_mask & (1 << my_global_id):
@@ -1399,7 +1460,7 @@ class IntIQCL(Component):
                             # This catches stale consumer-slot recycling
                             # (consumer gid bit left in producer's consumer_mask
                             # after consumer deallocation).
-                            if not (entry["producer_mask"] & (1 << p_gid)):
+                            if not (entry.producer_mask & (1 << p_gid)):
                                 continue
                             # Checking mechanism: if producer_mask check passed
                             # but seqnum doesn't match, the spec's invariant
@@ -1412,19 +1473,19 @@ class IntIQCL(Component):
                             # producer_mask filter above remains the
                             # correctness mechanism; this flag is a diagnostic
                             # surfacing the ADR 0033 §1 spec gap.
-                            expected_seq = entry["producer_seqnums"].get(
+                            expected_seq = entry.producer_seqnums.get(
                                 p_gid, -1
                             )
                             if expected_seq != p_seq:
                                 s.state_seqnum_mismatch_error = True
                                 continue
-                            if entry["pending_src_count"] > 0:
-                                entry["pending_src_count"] -= 1
-                                if entry["pending_src_count"] == 0:
+                            if entry.pending_src_count > 0:
+                                entry.pending_src_count -= 1
+                                if entry.pending_src_count == 0:
                                     # All producers completed — entry is ready
                                     # (only if not already issued)
-                                    if not entry["issued"]:
-                                        entry["all_srcs_ready"] = True
+                                    if not entry.issued:
+                                        entry.all_srcs_ready = True
                 s.pending_wakeups_count = 0
 
                 # --- 3e. Apply fu_early_complete (ADR 0033 §12) ---
@@ -1441,12 +1502,12 @@ class IntIQCL(Component):
                     wakeup_mask, p_idx = s.pending_fu_early_completes[eci]
                     if 0 <= p_idx < s.cfg_iq_size:
                         entry = s.state_entries[p_idx]
-                        if entry["valid"]:
+                        if entry.valid:
                             # Snapshot for future NACK (ADR 0033 §12)
-                            entry["last_ack_mask"] = wakeup_mask
+                            entry.last_ack_mask = wakeup_mask
                             # Mark these consumers as acked (so fu_real_complete
                             # skips them in consumer_mask & ~acked_mask)
-                            entry["acked_mask"] |= wakeup_mask
+                            entry.acked_mask |= wakeup_mask
                 s.pending_fu_early_completes_count = 0
 
                 # --- 3f. Apply fu_nack (ADR 0033 §12) ---
@@ -1465,9 +1526,9 @@ class IntIQCL(Component):
                     _nack_mask, p_idx = s.pending_fu_nacks[nci]
                     if 0 <= p_idx < s.cfg_iq_size:
                         entry = s.state_entries[p_idx]
-                        if entry["valid"]:
+                        if entry.valid:
                             # Clear all acked bits — undo the speculative ack
-                            entry["acked_mask"] = 0
+                            entry.acked_mask = 0
                 s.pending_fu_nacks_count = 0
 
                 # --- 3g. Apply wb_nack increments (ADR 0033 §12) ---
@@ -1484,12 +1545,12 @@ class IntIQCL(Component):
                     p_gid, p_seq, nack_mask = s.pending_nacks[ni]
                     for i in range(s.cfg_iq_size):
                         entry = s.state_entries[i]
-                        if not entry["valid"]:
+                        if not entry.valid:
                             continue
                         my_global_id = s.cfg_cluster_base + i
                         if nack_mask & (1 << my_global_id):
                             # Spec-based filter: skip if not a legitimate dep.
-                            if not (entry["producer_mask"] & (1 << p_gid)):
+                            if not (entry.producer_mask & (1 << p_gid)):
                                 continue
                             # Checking mechanism: R_FV08 — was
                             # `raise AssertionError(...)`; converted to a
@@ -1497,16 +1558,16 @@ class IntIQCL(Component):
                             # producer_mask filter above is the correctness
                             # mechanism; this flag surfaces the ADR 0033 §1
                             # spec gap diagnostic.
-                            expected_seq = entry["producer_seqnums"].get(
+                            expected_seq = entry.producer_seqnums.get(
                                 p_gid, -1
                             )
                             if expected_seq != p_seq:
                                 s.state_seqnum_mismatch_error = True
                                 continue
-                            entry["pending_src_count"] += 1
+                            entry.pending_src_count += 1
                             # Entry is no longer ready — a producer was NACKed
-                            if entry["all_srcs_ready"] and not entry["issued"]:
-                                entry["all_srcs_ready"] = False
+                            if entry.all_srcs_ready and not entry.issued:
+                                entry.all_srcs_ready = False
                 s.pending_nacks_count = 0
 
                 # --- 4. Apply non-spec release (Commit → IQ) ---
@@ -1519,11 +1580,11 @@ class IntIQCL(Component):
                     for i in range(s.cfg_iq_size):
                         entry = s.state_entries[i]
                         if (
-                            entry["valid"]
-                            and entry["is_non_spec"]
-                            and entry["rob_idx"] == target_rob_idx
+                            entry.valid
+                            and entry.is_non_spec
+                            and entry.rob_idx == target_rob_idx
                         ):
-                            entry["is_non_spec"] = False
+                            entry.is_non_spec = False
                             break
                     s.pending_non_spec_release = -1
 

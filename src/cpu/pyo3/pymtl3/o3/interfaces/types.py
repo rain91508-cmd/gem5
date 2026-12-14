@@ -31,6 +31,96 @@ def _uLine(val: int) -> int:
     return int(val) & ((1 << (P.CacheBlkSize * 8)) - 1)
 
 
+class DeclaredInt:
+    """Route M declared-width marker (ruling 2026-12-12).
+
+    ``Int[N]`` in a field annotation states the field's bit
+    width for the Codon translator. At Python runtime the
+    annotation evaluates to this marker and is inert - the
+    Python model's ints are unbounded and its serializers
+    mask via ``_uLine`` exactly as before. The translator's
+    declared-width fold reads the width back out of the
+    annotation, evaluating the width expression in the
+    defining module's namespace, and types the field
+    ``Int[N]`` in the mirror. Plain ``int`` keeps meaning
+    64-bit to the translator; only a field annotated with
+    this marker is wider than one word, and only an
+    annotated field crosses the host ABI in limbs.
+    """
+
+    __slots__ = ("n",)
+
+    def __init__(self, n):
+        self.n = n
+
+
+class Int:
+    """Subscriptable declared-width annotation: ``Int[N]``."""
+
+    def __class_getitem__(cls, n):
+        return DeclaredInt(n)
+
+
+class DeclaredInt:
+    """Route M declared-width marker (ruling 2026-12-12).
+
+    ``Int[N]`` in a field annotation states the field's bit
+    width for the Codon translator. At Python runtime the
+    annotation evaluates to this marker and is inert - the
+    Python model's ints are unbounded and its serializers
+    mask via ``_uLine`` exactly as before. The translator's
+    declared-width fold reads the width back out of the
+    annotation, evaluating the width expression in the
+    defining module's namespace, and types the field
+    ``Int[N]`` in the mirror. Plain ``int`` keeps meaning
+    64-bit to the translator; only a field annotated with
+    this marker is wider than one word, and only an
+    annotated field crosses the host ABI in limbs.
+    """
+
+    __slots__ = ("n",)
+
+    def __init__(self, n):
+        self.n = n
+
+
+class Int:
+    """Subscriptable declared-width annotation: ``Int[N]``."""
+
+    def __class_getitem__(cls, n):
+        return DeclaredInt(n)
+
+
+class DeclaredInt:
+    """Route M declared-width marker (ruling 2026-12-12).
+
+    ``Int[N]`` in a field annotation states the field's bit
+    width for the Codon translator. At Python runtime the
+    annotation evaluates to this marker and is inert - the
+    Python model's ints are unbounded and its serializers
+    mask via ``_uLine`` exactly as before. The translator's
+    declared-width fold reads the width back out of the
+    annotation, evaluating the width expression in the
+    defining module's namespace, and types the field
+    ``Int[N]`` in the mirror. Plain ``int`` keeps meaning
+    64-bit to the translator; only a field annotated with
+    this marker is wider than one word, and only an
+    annotated field crosses the host ABI in limbs.
+    """
+
+    __slots__ = ("n",)
+
+    def __init__(self, n):
+        self.n = n
+
+
+class Int:
+    """Subscriptable declared-width annotation: ``Int[N]``."""
+
+    def __class_getitem__(cls, n):
+        return DeclaredInt(n)
+
+
 def _u48(val: int) -> int:
     return int(val) & ((1 << 48) - 1)
 

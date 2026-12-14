@@ -73,7 +73,8 @@ THIRD = 0x1040  # the third aligned FT window (FT_SIZE = 32)
 
 def build(bound=2, **over):
     """A BPredUnitV2CL with L2 armed at `bound` = `cfg_predict_latency`."""
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
     cfg = dict(
         cfg_cpred_type="gshare",
@@ -87,7 +88,7 @@ def build(bound=2, **over):
         cfg_predict_latency=bound,
     )
     cfg.update(over)
-    dut = BPredUnitV2CL(**cfg)
+    dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (cfg).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -222,7 +223,7 @@ class TestT3aBoundRefusal:
     A refusal was a tolerant path: it let a caller that never consulted §1.8's
     `ready` keep running with the violation buried in a census.  Now the bound has
     ONE predicate (`_ready_now`) and ONE surface: §1.8's `ready` IS
-    `predict_ft.rdy()` (2A.6 fold, R20 waived), and a call that arrives at
+    `predict_ft_accept.rdy()` (BT3-A; the 2A.6 fold's surface, R20 waived),
     the callee past the bound is a protocol violation.  What the pins still
     measure is unchanged and is the part that protects the model: the raise
     happens before any lookup, push, RAS/iPred touch or allocation.
@@ -234,8 +235,8 @@ class TestT3aBoundRefusal:
         before_writes = pending_writes(dut)
         assert accept(dut, WBASE, one_member()).accepted is True
         assert accept(dut, SECOND, one_member()).accepted is True
-        assert dut.predict_ft.rdy() is False
-        with pytest.raises(RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"):
+        assert dut.predict_ft_accept.rdy() is False
+        with pytest.raises(RuntimeError, match="while `predict_ft_accept.rdy\\(\\)` is False"):
             accept(dut, THIRD, one_member())
         assert pending_allocs(dut) == before_alloc, (
             "no lookup, no push, no allocation: the bound test is the FIRST "
@@ -279,12 +280,12 @@ class TestT3aBoundRefusal:
             "still nothing committed — the whole bound lives in the pending view"
         )
         assert dut._pending_inflight_count[0] == 2
-        assert dut.predict_ft.rdy() is False, (
+        assert dut.predict_ft_accept.rdy() is False, (
             "R20: the port's own guard sees the same pending-inclusive view "
-            "`predict_ft.rdy()` is the guard for"
+            "`predict_ft_accept.rdy()` is the guard for"
         )
-        assert dut.predict_ft.rdy() is False
-        with pytest.raises(RuntimeError, match="over-accept|predict_ft.rdy"):
+        assert dut.predict_ft_accept.rdy() is False
+        with pytest.raises(RuntimeError, match="over-accept|predict_ft_accept.rdy"):
             accept(dut, THIRD, one_member())
         # And the ring really cannot be over-filled: promoting this cycle's
         # accepts lands exactly `bound` records, never `bound + 1`.
@@ -298,7 +299,7 @@ class TestT3aBoundRefusal:
             dut = build(bound=bound)
             for i in range(bound):
                 assert accept(dut, WBASE + 0x20 * i, one_member()).accepted
-            assert dut.predict_ft.rdy() is False, (
+            assert dut.predict_ft_accept.rdy() is False, (
                 f"bound {bound}: `ready` still asserts with the ring full"
             )
             with pytest.raises(RuntimeError):

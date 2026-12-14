@@ -8277,3 +8277,1630 @@ socket through V-5) is still owed; the LMUL
 program owns the 122 exceptions, the vlNre pin,
 and multi-dest completion currency. Record:
 v5_record.md. UNCOMMITTED.
+
+## Run-able layer (2026-12-09/10) — generation half LANDED + VERIFIED; NAMED STOP at the R-7 build; UNCOMMITTED
+
+Priced in runable_pricing.md; driver (a) (Python driver
+through the export ABI) ruled by the user 2026-12-09.
+Stages R-1…R-6 landed in order: O3CoreCL 200 problems →
+140 → 80 → 61 → 49 → 9 → **0** (the two dynamic-Python
+mechanisms first — snapshot_from_pyisa via
+@codon_cl_python_only, PRF's dynamic-name getattr →
+indexed container; then the IQ dict records, the B.2
+RenameInstRecord conversion, the declaration-at-construct
+clusters, B.8's S-E dialect bridges with a 217,691-word
+differential at 0 mismatches, B.5's lambda signatures and
+the BAC _squash_bound triple form). §B.7 sequence, stated
+plainly: the pricing's disposition (i) (a construct-local
+wrapper keeping Decode's _decode_inst interface in place)
+was landed mid-flight in R-6; the user then ruled
+(2026-12-09) that s._decode_inst be REMOVED from DecodeCL
+entirely, superseding disposition (i) and, for this one
+interface, the 2026-12-02 leave-as-is ruling; the other
+two 2026-12-02 interfaces are untouched. R-7 enrollment
+landed (BUILD_TIMEOUTS O3CoreCL 1800, FIELDS_ALL
+{O3CoreCL}; census ~290–313 s, no doubling; core engine
+~201k lines) and RenameCL reached BUILD PASS through the
+sub-build chain (translator fixes R-7e…R-7u and the model
+fixes itemized in the record). The core build then stops
+the program — NAMED STOP: (1) plain-class mirrors are
+missing (TageCheckpoint, PredSide, ROBEntry are named in
+the engine, never emitted; first error TageCheckpoint at
+the Gshare StorageManager's write_entry); (2) the
+None-product StorageManager plan is a chimera — Bimodal
+chkpt, Gshare chkpt (payload (bool, int, TageCheckpoint))
+and BPU hist_buf (payload = ANB row dicts) share the one
+('lambda', None) plan key, its _state_data typed
+Tuple[bool, int] against a Tuple[bool, int, TageCheckpoint]
+write_entry, _make_fresh_entry emitting
+`return cfg_entry_factory()` verbatim; §C expected B.5 to
+retire this hole and the build arbitrated otherwise;
+(3) a bounded folded-If init-replay gap (Gshare's guarded
+SM block replays verbatim) is understood and named as the
+follow-on's first item. R-8 (host-callback driver) and
+R-9 (rv64ui-p-add differential) not started — they depend
+on the core build. The R-9 Python golden ran: 2,140
+cycles / PASS under the worker configuration the pricing
+cites, against the pricing's recorded 2,463 — the
+discrepancy must be resolved before the exact-equality
+bar can be applied as written; the bar was not relaxed.
+Verification at the stop: sweep 693 / 24 clean →
+**58 problems / 38 clean roots** (the 58 are the priced
+off-path remainder); battery **3,565 / 0 / 3** flat;
+run_builds 39 clean roots enrolled, **27 BUILD PASS /
+12 BUILD FAIL** (the 12 are newly-clean roots' first
+builds; first-error census in the record; the 25 baseline
+roots all still pass, RenameCL a new pass); standing
+fixtures PASS (41; pairfix/stageffix dirs gone from /tmp,
+sdfix pre-broken against HEAD); demo (79, 5) + FTQ
+differentials PASS. Record: runable_record.md.
+UNCOMMITTED.
+
+## Build tail (BT-1…BT-4) — CLOSED with two named re-prices, 2026-12-09
+
+BT-1 (plain-class mirrors: ROBEntry + TageCheckpoint, the
+Int[400] coercion family, wiring/forward signature seeding,
+the generalized export relief), BT-2 (the ('lambda', None)
+chimera retired by the RAS-pattern conversion: BPChkptEntry
++ ANBRow) and BT-3 (folded-If init classification) landed
+to their bars. BT-4 landed for eight of its twelve roots
+(O3ControlCL, CSRFileCL, DecodeCL, FetchCL,
+PerThreadFetchCL, PhysRegFileCL, BimodalV2CL + the
+O3Control chain) and un-refused five more (BACV2, IEWCL,
+ROBCL, WriteBackCL, BimodalV2CL now generation-clean).
+The core build — and with it R-8/R-9, whose gate it is —
+stops on two design pieces the pricing's STOP discipline
+names for re-pricing: (1) WriteBack's rf_write/fflags_write
+caller-port arrays (helper-built, 2-D, programmatically
+wired, runtime-indexed — outside the M3 array machinery's
+shape), blocking O3CoreCL/IEWCL/WriteBackCL at the field
+declaration; (2) the mixed-type state-entry dict family
+(IQ/LQ/SQ/DTLBProbe entry dicts under List[Dict[str, int]]
+annotations — no dict-record conversion exists in the
+dialect), blocking DTLBProbeCL/LQCoreCL/LSQParentCL/
+SQStoreCL and waiting inside the core behind (1).
+FrontendV2's tail is the third named item: Gshare's
+plan-shared two-query chkpt_reader port, and behind it the
+name-keyed dataclass registry's BTBWindowRecord collision
+(both model-side resolutions reverted on battery evidence).
+Final state: run_builds clean roots 44 (was 39), BUILD PASS
+35, generation-refused 43 problems (was 58, no root worse);
+battery 3,565/0/3 flat; standing fixtures 43/44 (sdfix
+pre-broken); demo (79, 5) + FTQ differentials PASS; the
+BT-1 path_fold fixture PASS. R-8/R-9 not started; the R-9
+golden stands at 2,140 cycles / digest 8554eb44… for the
+future landing. Record: buildtail_record.md. UNCOMMITTED.
+
+## Build tail 2 (2026-12-10, user: "Land the tail as priced, including (M1) — 44/44")
+
+Priced in buildtail2_pricing.md; record:
+buildtail2_record.md. Piece 1 (translator dispatch2
+nested caller arrays) landed by the first agent;
+WriteBackCL builds. Piece 2 landed in full: the
+entry-dict → dataclass conversions (DTLBProbe, LQ, SQ,
+LSQParent incl. PendingExecSlot/VecWalker/SplitRecord,
+IntIQ/MemIQ with producer_seqnums kept a Dict field and
+alloc_no the conditionally-born field), with the
+gray-box test conversions in the LSQ/IQ/IEW/FTQ/Tlbi
+dirs. The BACV2 rider landed (one annotation site;
+the bus is BACBackwardCtrlBus). Piece 3 landed:
+(T1) module-qualified dataclass registry identity
+(dc_key mangling, home-module resolution across fields,
+signatures, bodies, defaults — BTBWindowRecord's two
+layers now emit distinctly), 3(i)(b) the chkpt_reader
+port split (liveness census: no consumer of the L2
+payload path; the latent ghr-int wrong-value path
+closed), (M1) the BTB boundary conversion +
+install-test re-pointing to the bank's storage read
+path. Translator arms landed with the pieces: caller-
+proxy target-signature adoption, the provable-fill
+empty-list arm, seeded-locals declared-return seeding
++ depth fix, IfExp None-guard narrowing, return
+Optional promotion, mechanism F count-guard + loop
+break-guard unpack forms, and the classmethod-helper
+carry (params routing classmethods; model-side wrappers
+at the four call sites). Final arbitration:
+run_builds 44 enrolled / 39 BUILD PASS / 5 BUILD FAIL;
+sweep 43 problems (exact); battery 3,565/0/3 (exact).
+The five fails are named stops in the record: (A)
+predict_ft's two-type return (BACV2, FrontendV2 — an
+unpriced §1.1/§1.8 interface seam; dispositions are a
+port split or gentime specialization, both needing a
+ruling), (B) LSQParentCL's _check_inst sig-record
+divergence, (C) O3CoreCL's root cfg splat/defaults
+(the _control_kwargs bindings), (D) IEWCL's nested
+None-seeded bucket lists in IQCL._dispatch_method.
+R-8/R-9 NOT started — the gate (O3CoreCL BUILD PASS)
+did not open; the R-9 bar stands (suite-default
+config, 2,140 cycles, digest 8554eb44…a24d9).
+UNCOMMITTED.
+
+## Build tail 3 (2026-12-10)
+
+User ruling: "land others as priced" — Stops E + A + B +
+D of buildtail3_pricing.md (Stop C carved out to the
+cfg-hoisting program; Stop A as (a) the port split).
+Every priced mechanism landed and its witness error is
+cleared: (E) the BAC train-buffer narrowing as an
+annotated binding at the producing site (the guard makes
+None unreachable — the priced hard stop did not fire);
+(A) the predict_ft port split — shared derivation
+returning a no-Optional (armed, predict_args,
+provisional_args) triple, two leg wrappers and ports
+(`predict_ft` §1.1 / `predict_ft_accept` §1.8), the rdy
+guard split along the same branch, BAC consuming each
+leg under its own name, tests re-pointed per leg with
+assertions preserved (BACV2 134, BPU 696/2, FrontEnd 21);
+(B) (B-i) declared returns on StoreSet's three closures,
+carried into both sig records, plus the annotated-binding
+narrowing inside _lfst_lookup — (B-ii) not taken
+(StoreSet 22, LSQParent 280, LQCore 131, SQStore 120);
+(D) (D-i) in gen_engine.py: nested seeded evidence in
+_scan_seeded_locals (deep stores type the row, the fill
+counter is recorded; range induction variables type
+INT), the empty-typed-row seed rewrite, the count-bounded
+slice arm with its per-body narrow helper, and a
+companion child-rdy arm (a child callee port's `.rdy()`
+rewrites to the mirror's `_rdy` method). The landing
+does NOT reach 43/44: final arbitration run_builds
+39 PASS / 5 FAIL, sweep exactly 43 (composition
+unchanged), fixtures 46/47 (sdfix pre-broken), demo
+(79, 5) + FTQ differentials PASS. Behind each priced
+stop stood a further latent error of a different family,
+now named stops for pricing: T3-α the TAGE stage-port
+facade (window_result/checkpoint_image are value ports
+the non-TAGE cpred_l2 engines cannot honestly stub;
+BACV2, FrontendV2), T3-β the caller-port proxy harvest
+of defaulted parameters (translate_req arity,
+translate_result kwargs; LSQParentCL), T3-γ the
+polymorphic cluster accessor _get_cluster_iq (IEWCL);
+O3CoreCL still fails in the _control_kwargs region —
+Stop C, the cfg program's. Battery read 3,380/185/3 with
+all 185 failures traced to a foreign uncommitted
+dispatch_cl.py edit (cluster_base UnboundLocalError),
+not this landing. UNCOMMITTED (gem5 af9e961898,
+pymtl3 2d254288).
+- BUILD TAIL 4 (priced buildtail4_pricing.md; record
+  buildtail4_record.md): α-1, β-1, γ-3 all landed.
+  α-1: the five-port TAGE stage-port facade stated on
+  GshareV2CL/BimodalV2CL (command ports no-op rdy True;
+  window_result rdy False returning the stored field born
+  via the M1 annotated-factory idiom; checkpoint_image
+  rdy False returning (0, path_folds(0))), plus four
+  companions (the _vet_l2_members annotated binding, the
+  WindowResult/SlotPrediction BT-1c mirror typing, the
+  BTB agrees-chain boundary restatement with declared
+  records on both defs, the window_at path_mode tail).
+  β-1 (the landing's only translator change): 
+  _emit_caller_proxy states the single resolved target's
+  FULL signature (names+defaults recovered via the BT2-2
+  def-node precedent, defaults via _sig_default;
+  positional forwarding) when the priced shape holds,
+  else the pre-BT4 emission byte-for-byte. Mandatory
+  census over the 57-root roster under PYTHONHASHSEED=0
+  with a validated canonical form (pristine-vs-pristine
+  control identical): 33 roots identical, 13 refused on
+  both sides, 4 roots differ (IEWCL, LSQParentCL,
+  O3ControlCL, O3CoreCL) and every differing chunk is a
+  *_Proxy class — 88 proxies, all verified defaulted-
+  target, in-pattern. Two LSQ companion families landed
+  (two-record entry locals at the identity-tie gate and
+  _retranslate_stale; the set_phys_addr is_frag1 bool
+  seam in SQStoreCL/LQCoreCL). γ-3: _get_cluster_iq
+  split into four typed accessors in iq_cl.py; the
+  pending-tuple probe diverged (Int 2-tuple, Mem
+  3-tuple), so the match-accessor fallback landed
+  (Tuple[bool, int], exact under the verified
+  producer_seqnum invariant); Mem legs return scalars
+  directly (MemIQEntry ≠ IntIQEntry). The landing does
+  NOT reach 43/44: run_builds 39 PASS / 5 FAIL, sweep
+  exactly 43 (composition unchanged), battery
+  3,380/185/3 with all 185 verified first-hand as the
+  foreign dispatch_cl.py edit's cluster_base
+  UnboundLocalError (the conditional bar's accounting),
+  fixtures 46/47 (sdfix pre-broken), demo (79, 5) + FTQ
+  differentials PASS, no test re-pointed. Two new
+  design-size stops named for pricing, NOT improvised:
+  T3-δ the BPU's TAGE-leg call shapes vs the non-TAGE
+  cpred_l2 ports (window_at List[int] image vs int ghr;
+  train_req 4 scalars vs the CPredTrainReqV2 record
+  ADR-0050 D4/D6 deliberately excludes d6_sat from) —
+  BACV2 and FrontendV2 fail first at _issue_tage_accepts;
+  T3-ε caller ports with non-1-level binding chains are
+  dropped from the mirror (LSQParent's fu_nack alias
+  re-export; IEW's non_spec_int grandchild wiring) —
+  LSQParentCL and IEWCL. O3CoreCL still fails in the
+  _control_kwargs region — Stop C, the cfg bundle
+  program's, which is next (B-0…B-5 as priced in
+  cfgbundle_pricing.md; β-1's census is its attribution
+  baseline). UNCOMMITTED (gem5 af9e961898,
+  pymtl3 2d254288).
+- BUILD TAIL 5 (priced buildtail5_pricing.md; record
+  buildtail5_record.md): δ(a) and ε-1 landed. δ(a): the
+  BPU's cpred_l2 TAGE legs split — cpred_l2_window_accept
+  and cpred_l2_train_tage added (both existing names keep
+  their shared forms; shape unification stays rejected
+  per ADR-0050 D4/D6; CPredTrainReqV2's field set
+  untouched). The fan-in probe FALSIFIED the priced
+  primary wiring (two caller ports onto one unannotated
+  callee: one signature wins, the other leg breaks), so
+  both new ports wire unconditionally to per-engine
+  callees — TAGE forwarders into the existing methods,
+  α-1 facades on Gshare/Bimodal (train facade returns
+  False per D5); cpred_l2_train_req's wiring is
+  gentime-branched to a record-shaped TAGE facade.
+  counter_at disposed of as priced (wired, never called;
+  named latent, not split). Two companions inside the
+  reserve: the facade methods' annotated params (the
+  types are the contract), and C-δ1 — the BT3-E annotated
+  binding at _apply_predict_effects' Optional unpack,
+  proven pre-existing against the baseline engine.
+  ε-1 (the landing's only translator change; gen_engine
+  4442bcec… → 0e8649e3…): _classify_augassign admits the
+  (1, ≥3) wiring shape; the seeders count an alias-fired
+  port as used; and — the named refinement — the alias
+  branch harvests caller-port bottoms' signatures onto
+  the owner plan (without it the seeders would emit
+  0-arg materializations against 2-arg calls). The
+  44-engine diff census is CLEAN: 41 engines canonically
+  identical; LSQParentCL, IEWCL, O3CoreCL differ only by
+  the fu_nack and five non_spec_* proxy/placeholder
+  materializations. The landing does NOT reach 43/44:
+  run_builds 39 PASS / 5 FAIL, sweep exactly 43
+  (composition unchanged), battery 3,380/185/3 with all
+  185 verified first-hand as the foreign dispatch_cl.py
+  edit's cluster_base UnboundLocalError, fixtures 46/47
+  (sdfix pre-broken), demo (79, 5) + FTQ differentials
+  PASS, no test re-pointed beyond δ(a)'s additive
+  hasattr extension. Two new design-size stops named for
+  pricing, NOT improvised: T3-ζ — the Scanner's
+  connection rewrite chases exactly one hop, so a caller
+  port connected to another caller port (the BPU's
+  cpred_train_release_head → Gshare's chkpt_release_head
+  → the checkpoint SM's release_head) emits a call on an
+  attribute no mirror carries; proven pre-existing in
+  the baseline engine's text; BACV2 and FrontendV2 fail
+  there, past every δ leg. T3-η — a body reads a child
+  caller-port object in boolean context
+  (if s.sq_store.tlbi_inv:) and proxy classes carry no
+  __bool__; proven pre-existing (the ε census shows the
+  site byte-identical); LSQParentCL fails there, past
+  fu_nack. IEWCL fails inside DispatchCL's plan on the
+  foreign edit's own RenameInstRecord declarations, in
+  the pricing caveat's exact terms. O3CoreCL still fails
+  on the cfg surface — Stop C, the bundle program's,
+  which is next (B-0…B-5 as priced in
+  cfgbundle_pricing.md; ε-1's translator, md5 0e8649e3…,
+  is its attribution baseline). UNCOMMITTED (gem5
+  af9e961898, pymtl3 2d254288).
+- BUILD TAIL 6 (priced buildtail6_pricing.md; record
+  buildtail6_record.md): ζ-1 and η-3 landed; the priced
+  bar 42/44 is REACHED. T3-ζ as ζ-1 (the landing's only
+  translator change; gen_engine 0e8649e3… → e1211480…):
+  _chase_conn iterates the Scanner arms' one-hop
+  connection substitution — each hop resolved in the
+  owning plan's own connections table, visited set +
+  hop cap 8, one-hop emission byte-identical outside
+  the family. The 44-engine diff census is EXACTLY as
+  priced: BACV2, FrontendV2, O3CoreCL differ, each by
+  the one line self.cpred.chkpt_release_head(tid) →
+  self.cpred.chkpt.release_head(tid); IEWCL identical;
+  the six latent IEW chains emit nothing before or
+  after. BACV2 and FrontendV2 BUILD PASS (FrontendV2
+  under run_builds' S-C extern-link rule). T3-η as
+  η-3 (user ruling 2026-12-11, over the priced η-1):
+  the hasattr(s.sq_store, "tlbi_inv") probe at
+  lsq_parent_cl.py:3085 is deleted — constantly True
+  (sole sq_store class; the port declared
+  unconditionally), the forward unconditional; the
+  engine diff against baseline is exactly that site.
+  PARKED, NAMED, NOT FIXED: resolve_introspection's
+  component branch returns "direct" for hasattr (a
+  kind change — an existence probe becomes a value
+  read); the defect stands with NO live site (the
+  census's only component-target introspection site
+  was this one) and is owned by no priced program.
+  Three companions behind η in the one blk function
+  blk_LSQParentCL_up_process, each proven pre-existing
+  by byte-identity in the baseline engine, the reserve
+  again consumed by family rather than by site
+  (tail-4 precedent, ~12 model lines total): C-η1 the
+  insert methods' size/vaddr None sentinels stated as
+  Optional[int] (params + PendingInsert /
+  PendingInsertSQ fields; the drains' is-not-None
+  checks prove the sentinel live; LQCoreCL and
+  SQStoreCL standalone builds pass under the retype);
+  C-η2 the tree's only .get(k, None) loses its
+  explicit default (probe-verified: Dict[int,int].get
+  with a None default does not realize in Codon, the
+  bare get does; Python-identical); C-η3 d_lo's None
+  sentinel becomes its own fallback value paddr
+  (value-identical on every path). LSQParentCL BUILD
+  PASS. Final arbitration: run_builds 42 PASS / 2
+  FAIL — IEWCL on the foreign dispatch_cl.py edit's
+  own added expression (foreign-edit-bound, in the
+  pricing caveat's exact terms; the edit still
+  present, diff stat identical, untouched) and
+  O3CoreCL on the cfg surface (Stop C, bundle-owned,
+  the same splat error text as tail 5). 43/44
+  required the foreign edit's departure, which did
+  not obtain. Sweep exactly 43 (composition
+  unchanged); battery 3,380/185/3 with all 185
+  verified first-hand as the foreign edit's
+  cluster_base UnboundLocalError (Dispatch 39, IEW
+  74, Fetch 1, MMU 1, Testbench 70 — 67 direct + 3
+  via subprocess stderr, as tail 5); fixtures 46/47
+  (sdfix pre-broken); demo (79, 5) + FTQ
+  differentials PASS; no test re-pointed. Next: the
+  bundle program B-0…B-5 on the ζ-1 translator
+  baseline (e1211480…), whose B-5 arbitration is the
+  shared run at 44/44, then R-8 + R-9. UNCOMMITTED
+  (gem5 af9e961898, pymtl3 2d254288).
+- **CFG bundle program LANDED 2026-12-11**
+  (record: cfgbundle_record.md; priced
+  cfgbundle_pricing.md, ≈1,650–2,500 lines, form (i)
+  unpack-at-construct, 38 bundle types). B-0
+  mechanisms (dotted --param cfg.<field>=…, the
+  eng_configure bundle-default arm, bundle-field
+  delivered-value reads, guard-off caller-array
+  registration, init-fold bundle seeding; CFGB-3
+  recursive sequence literalization; CFGB-5 per-field
+  bundle evaluation + per-field init-fold seeding +
+  the ast.fix_missing_locations fix in
+  _eval_in_scope) → B-1 Frontend (15 classes) → B-2
+  O3Control (6) → B-3 IEW (15 + 8 **kwargs shells) →
+  B-4 core (CoreCfg, 23 fields; _control_kwargs splat
+  deleted; cfg_num_arch_int_regs kept as the -1
+  derive-sentinel field on the TB-caller census;
+  arch derivation in the patch-the-INT-entry form) →
+  B-5 guard + full arbitration. cfg_guard.py GREEN
+  (37 bundled classes, 38 sites, 0 failures; 24
+  frozen pre-existing divergences). Per-wave cfgdump
+  arbitration EMPTY at every wave (whole core 64
+  components / 945 fields vs the pre-program
+  baseline). run_builds 44 clean roots, 42 BUILD
+  PASS — IEWCL on the foreign edit's DispatchCL
+  mirror lines, O3CoreCL on the foreign edit plus a
+  standing CSRFileCL fflags_arch_read Callable-typing
+  wall at core depth (wiring identical to baseline;
+  NOT bundle-caused); O3CoreCL generation 0 problems
+  in both the default and the L2-gshare
+  configurations. Sweep 41 (bar ≤43; BPU 3→1, rest =
+  tail 6). Battery exactly 3,380/185/3, all 185
+  verified first-hand as the foreign edit's
+  cluster_base UnboundLocalError (Dispatch 39, IEW
+  74, Fetch 1, MMU 1, Testbench 70). Both cycle
+  goldens (2,140 suite-default; 2,136 L2-gshare) NOT
+  RUN — the Python-model golden driver crashes at
+  dispatch_cl.py:1251 in both configurations;
+  blocked on the foreign edit's departure, reported
+  as such, never as passed or failed. DEFERRED,
+  named: DispatchCL's own cfg migration (DispatchCfg,
+  5 fields) — dispatch_cl.py untouched per the
+  foreign-edit constraint (diff stat unchanged, 208
+  insertions / 257 deletions); IEWCL's Dispatch site
+  still passes flat kwargs, which works because the
+  class is unconverted. Also corrected on the record:
+  the early cfgdump baseline loader was vacuous
+  (shadow never took sys.path precedence); the fixed
+  loader re-verified the wave diffs genuinely EMPTY.
+  UNCOMMITTED (gem5 af9e961898, pymtl3 2d254288).
+  Next: R-8 + R-9; the goldens re-run when the
+  foreign edit departs.
+- BUILD TAIL 7 (priced buildtail7_pricing.md; record
+  buildtail7_record.md): the CSRFileCL core-depth
+  fflags defect landed as M-1 — call the port, not
+  .method(). One model file (csr_file_cl.py), 13
+  lines: s.fflags_arch_read() and
+  s.instret_count_read() at the family's exactly 2
+  sites, plus the body-1 comment restatement (the
+  port call dispatches through the port's method
+  chain to the same callable; the suite's
+  .method.method stub is reached unchanged — CSRFile
+  suite 58 passed, the stub file 56 passed, no test
+  touched). NO translator change (gen_engine stays
+  at the bundle baseline 8b27ff70…; T-1 parked as
+  the named route if a third site appears; M-2
+  rejected on probe, M-3 on semantics, as priced).
+  Arbitration: O3CoreCL generation 0 problems in
+  both configurations; the core engine's multiset
+  diff vs the pre-edit engine is exactly the two
+  call lines (plus the SCHED_UPDATE literal's known
+  permutation — identical 93-element multiset,
+  verified); CSRFileCL standalone BUILD PASS; the
+  O3CoreCL build's error chains reduce to exactly
+  the single foreign chain (the RenameInstRecord
+  list mix realized in blk_DispatchCL_up_commit) —
+  the priced bar, build PASS not claimed.
+  run_builds 44 clean roots, 42 BUILD PASS (IEWCL +
+  O3CoreCL fail on that same foreign chain); sweep
+  exactly 41, composition = the bundle record's;
+  battery exactly 3,380/185/3, all 185 verified
+  first-hand as the foreign edit's cluster_base
+  UnboundLocalError; fixtures 46/47 (sdfix
+  pre-broken; pairfix + stageffix at their standing
+  bars); demo differential PASS (79, 5); FTQ
+  differential PASS. Two arbiter repairs recorded
+  in the record (tools, not tree, not tests): the
+  local run_builds/sweep mirrors' PARAMS carried
+  pre-bundle flat forms — repaired to the bundle
+  program's dotted forms (the in-tree run_builds.py
+  already carried them) and the roster/sweep
+  re-run; and the standing /tmp FTQ driver's flat
+  eng_configure(h, 8, 1) call segfaulted against
+  any post-bundle engine (bundle ABI passes the
+  cfg by pointer — probed) — the driver now passes
+  the FTQCfg struct by reference. O3CoreCL's build
+  blockers are down to the one foreign cause.
+  UNCOMMITTED (gem5 af9e961898, pymtl3 2d254288).
+  Next, unchanged: the DispatchCL cfg migration +
+  completion arbitration (44/44; goldens 2,140 /
+  2,136) on the foreign edit's departure, then
+  R-8 + R-9.
+- COMPLETION PASS (2026-12-11, user: "No one else
+  is modifying it now, you can go ahead and fix the
+  issues"; record completion_record.md): the R-4
+  conversion (Rename→Dispatch payload dict →
+  RenameInstRecord, three files) taken over,
+  completed, not redesigned. STEP 1: the
+  cluster-stamping shadowing fixed (the local
+  renamed to cluster_base_id; the imported
+  cluster_base keeps its bare name) — Dispatch
+  suite 50, battery exactly 3,565/0/3 restored,
+  no failure outside the fix's blast radius.
+  STEP 2: the bundle program's deferred DispatchCL
+  migration landed in form (i) — DispatchCfg
+  (5 fields, inventory verified first-hand), the
+  IEW site restated every-field, the conftest
+  factory converted inside the factory; cfgdump
+  diff EMPTY at IEWCL (39/632) and O3CoreCL
+  (64/945); cfg_guard GREEN at 38 bundled classes
+  (the DispatchCL inventory entry added, both
+  copies). DispatchCL's standing 2 problems
+  dispositioned standing: one site (the
+  getattr(_iq_parent_ref) pair in up_process),
+  unchanged by the migration, blocking nothing
+  (0 problems in parent plans). STEP 3
+  arbitration on the final tree: battery exactly
+  3,565/0/3; sweep exactly 41, composition
+  unchanged; fixtures 46/47 at standing bars;
+  demo (79, 5) + FTQ differentials PASS (one
+  arbiter repair recorded: the standing FTQ
+  driver's flat --param forms regenerated dotted);
+  suite-default golden EXACT — 2,140 cycles,
+  digest 8554eb44…a24d9. Four companions on the
+  R-4 file, all arbitrated above: C-R4-1 the fifo
+  commit narrowing (the RenameInstRecord
+  Optional/non-Optional concat — the chain the
+  program had called "the foreign edit's mirror
+  code"); C-R4-2 the stamped-count int bindings;
+  C-R4-3 the dict-era bool→int ready-flag
+  conversion deleted (both sides List[bool]);
+  C-R4-4 the T3-γ five-class _target_iq selection
+  replaced by per-cluster free-count reads —
+  provenance on the record: that site is
+  byte-identical at HEAD (pre-existing, not R-4),
+  fixed under the hand-over + the ruled γ-3 shape.
+  TWO BARS UNMET, both with named pre-existing
+  causes outside this pass: (1) the L2-gshare
+  golden reads 2,124 against the BT-5-era 2,136 —
+  swap-test-exonerated for this pass, two driver
+  shapes agree, the default config's cycles +
+  digest exact; the −12 sits in the tails 3–6 /
+  bundle interval (the L2 golden was blocked
+  throughout, never an arbiter); the re-measured
+  count 2,124 is recorded per BT-5's doctrine for
+  the parent program's disposition. (2)
+  run_builds 42/44: IEWCL stops at DispatchCL's
+  Phase-B reqs None-seeded list (byte-identical
+  at HEAD; the model-side append form is closed
+  by R24/R_FV02 — a translator-side (D-i)-family
+  item) and O3CoreCL at IQCL's
+  _ifc_set_sre_shadow_fanout core-depth
+  realization (IQCL builds standalone); further
+  links behind them unobservable (one error per
+  compile) — the next build tail, to be priced.
+  R-8/R-9 stay gated on the compiled core
+  building. UNCOMMITTED (gem5 af9e961898, pymtl3
+  2d254288); gen_engine untouched (8b27ff70…).
+
+## Build tail 8 (2026-12-11/12, user: "Land tail 8 as priced")
+
+- TAIL 8 LANDED (record buildtail8_record.md):
+  T8-1 Link 2 as M-1 (the two set_sre_shadow
+  annotations + SreShadowEntry imports — all five
+  IQ leaves emit the full signature in both witness
+  engines) and T8-2 Link 1 as T8-1a (seeded→seeded
+  promotion, the flatpat break-guard fill record,
+  the flat slice-arm branch; census 41 in both,
+  diffs confined to IEWCL/O3CoreCL with exactly the
+  priced line pattern). Behind the two links stood
+  a chain of further latent links, every one
+  pre-existing at HEAD in bodies that had never
+  compiled: consumed as fourteen named companions
+  C-T8-1…C-T8-14, by family rather than by site —
+  the priced reserve was exceeded on the
+  translator side (C-T8-9 the VecValue-alias fold
+  in declared returns, C-T8-14 read-only tuple
+  leaves in the field table), stated plainly on
+  the record. IEWCL BUILD PASS — the first witness
+  root ever to build. O3CoreCL cleared every
+  realization error (the last: the field table's
+  tuple-element setter, C-T8-14); its compile was
+  still in flight at 4 h 26 min (100% CPU, no
+  diagnostics) at record time, past run_builds'
+  1800 s budget — 44/44 NOT certified as measured;
+  the miss is wall-time, not a code error, and the
+  budget was not touched. Battery exactly
+  3,565/0/3; census 41 with diffs confined to the
+  companion subtrees; cfgdump EMPTY (IEWCL 39/632,
+  O3CoreCL 64/945); cfg_guard GREEN at 38;
+  suite-default golden EXACT (2,140 cycles, digest
+  8554eb44…a24d9); L2-gshare re-measured 2,124,
+  reported only (ruling still open); fixtures 41
+  rc=0, sdfix rc=1 standing, pairfix + stageffix
+  MISSING on whss5; demo + FTQ differentials PASS.
+  No test re-pointed. UNCOMMITTED (gem5
+  af9e961898, pymtl3 2d254288); gen_engine
+  c241f61c…. R-8/R-9 stay gated on the compiled
+  core finishing (or a budget re-enrollment).
+
+## Run-able 3 — R-8/R-9 as revised (2026-12-12, user: "Land R-8/R-9 as revised — backdoor + manifest, interface-only compare")
+
+- R-8 LANDED, R-9 STOPPED at a named find
+  (record runable3_record.md). R-8a-0: manifest
+  mode in gen_engine (--backdoor-manifest,
+  unresolvable entry = generation error),
+  tb_access_manifest.json checked in with exactly
+  the one censused entry (iew.csr_file._state_csr,
+  dict, rw r, six keys), tb_access_guard GREEN
+  (1 entry, 66 accesses, 0 failures), tracer
+  checked in. R-8a: backdoor emission for
+  manifest v1 (surface exactly the has/get pair);
+  host-callback mechanism for root caller ports
+  (12 setters; 3 ports skipped with reasons —
+  chkpt_payload_reader vecvalue, mmu_fence str
+  leaf, tlbi_sync_comp untyped); six-key
+  differential PASS in its re-formed shape
+  (presence included); fixture PASS incl. the
+  RE-ENTRANT backdoor read mid-tick (payload-form
+  STOP not triggered); FIELDS_ALL emptied,
+  BUILD_TIMEOUTS[O3CoreCL] DELETED. R-8b: TB
+  factored into bare_metal_services.py (plugs
+  only; delegating blocks keep names/schedule),
+  driver run_compiled_core.py (bindings =
+  wire_handlers exactly; trap CSR source = the
+  backdoor), trace sink in trace_records.py, off
+  by default. Finds consumed in-stage:
+  eng_configure cannot move folded _cfg_*
+  literals (suite cfg = generation-time --param;
+  driver asserts baked initial_pc == ELF entry);
+  the 8-site sink-return family fixed in
+  emit_callable; placeholder kw-forwarding made
+  positional + slot widened (DTLBProbeCL /
+  LQCoreCL / SQStoreCL build again); response
+  delivery reconciled to the tick's update phase
+  (lazy phase at first host interaction +
+  end-of-tick fallback — between-tick delivery
+  is a phase early: icache slot reuse at cycle 2
+  vs Python's 3). R-9 STOP:
+  ICacheToFetchResp.icache_resp_data carries a
+  256-bit line in a plain-int field; Codon int
+  is 64-bit (probed) and ctypes wraps oversized
+  ints into c_int64 (probed), so the compiled
+  core sees only the low 8 bytes of every line
+  and decode hits mach_inst=0 in tick 7 — the
+  compiled trace matches Python's for the first
+  17 records; the Python reference stands at
+  PASS / 2,140 cycles / trace digest
+  02361206…0112 / mem digest b0a65e5b…0495.
+  Both fixes sit outside the mandate — Route M
+  (model-side Int[256] annotation of the resp +
+  buffer fields) or Route T (a translator width
+  mechanism for plain-int fields) — stopped and
+  named for a ruling, not improvised. Arbiters:
+  battery exactly 3,565/0/3; suite-default
+  golden EXACT (2,140, 8554eb44…a24d9);
+  L2-gshare 2,124 reported only; sweep 41, all
+  in 13 other-chat classes (O3CoreCL/IEWCL 0);
+  cfg_guard GREEN at 38; tb_access_guard GREEN;
+  run_builds 0 BUILD FAIL with O3CoreCL BUILD
+  PASS — 44/44 NOT certified: 13 roots
+  GENERATION REFUSED on other chats' in-flight
+  files (the sweep's same 13; TageV2CL's 7 is
+  the parked item), named, not fixed. Demo +
+  FTQ differentials PASS (FTQ under bundle-form
+  params; the R-7 script's flat params are
+  stale). UNCOMMITTED (gem5 af9e961898, pymtl3
+  2d254288); gen_engine 0c23423c….
+
+## Route M corrected — R-9 completion attempt (2026-12-12, user: "Route M, corrected — Int[CacheBlkSize*8], probe 8-word ABI crossing, then land")
+
+- STOPPED at the Stage-1 probe gate; Stages 2/3
+  not attempted; no model file edited (record
+  routem_record.md). Corrected premises
+  re-verified: the line is 512 bits
+  (CacheBlkSize=64, types.py _uLine), 256 is the
+  FtSize window only; the round-trip test stands
+  as arbiter; the PL2 pair deferred untouched,
+  as ruled. The probe (six annotation variants of
+  a resp-shaped dataclass delivered through a
+  root callee — the eng_icache_resp shape) FAILS
+  on every form: `Int[512]` literal / quoted /
+  params-expression annotations classify UNKNOWN
+  in annotation_type (no Int[N] arm; mirror types
+  the field plain int or leaves it UNKNOWN, which
+  itself unexports the port); the one wide fold
+  that exists, the VecValue name fold, is
+  hard-wired to VLEN and its type is OUTSIDE the
+  export grammar — exportable_arg admits no wide
+  leaf and _flatten_arg has no wide arm — so the
+  port silently leaves the export surface (BT-4f
+  warning, 0 problems, no eng_ export). There is
+  no multi-word flattening in the translator at
+  any width; the 8-word crossing does not exist
+  to round-trip. Also observed: an unannotated
+  state carrier narrows a wide store with an
+  explicit int() cast (per-carrier declaration
+  discipline confirmed). Stage-2 dataflow
+  determined for the record: both PerThreadFetch
+  buffers (and both state mirrors) copy the
+  response value WHOLE — the FtSize-window
+  hypothesis is falsified; under any future
+  annotation they take the field's line width.
+  Completing the route needs translator work —
+  a params-derived width fold + the export
+  grammar's wide arm + the driver's wide layout
+  kind — named in the record for a new ruling,
+  not improvised. No arbiter re-run (nothing
+  landed); runable3 §6 measurements stand.
+  UNCOMMITTED (gem5 af9e961898, pymtl3
+  2d254288); gen_engine untouched.
+
+## Declared-width mechanism + Route M; R-9 stopped past the width fix (2026-12-12, user: "Build the declared-width mechanism, then land Route M + R-9")
+
+- Mechanism LANDED (record declaredwidth_record.md):
+  a new translator type kind ("wideint", N),
+  declaration-driven only — plain int keeps meaning
+  64-bit everywhere, no inference, no translator-side
+  width table. The width fold evaluates Int[...]
+  expressions in the defining module's namespace;
+  an unevaluable/non-int width raises
+  DeclaredWidthError (a generation error, never a
+  silent narrow). Export wide arm: ceil(N/64) int64
+  limbs both directions (_flatten_arg split +
+  _project_exports projections), and the export audit
+  now ERRORs on a wide-carrying port in internal_skip
+  (the BT-4f silent-skip form is closed). Boundary
+  arms landed with it: store/BinOp/constructor/
+  plain-call/dispatch2/ifc-fwd coercions, mirror
+  defaults, extraction-return narrowing, the wide
+  seed arm, the AnnAssign routing fix, and the
+  untyped-local BinOp narrowing (Fetch's hw).
+  Fixtures in-tree (dw_fixtures/): positive PASS
+  (8-limb crossing both directions, hw shape),
+  dw_bad1 PASS (unbound name = Python NameError at
+  import; non-int width = DeclaredWidthError),
+  dw_bad2 PASS (unexportable wide leaf = named
+  refusal). Named boundaries: host-callback grammar
+  refuses wide leaves (_HCOutOfGrammar); the field
+  table does not enroll wide leaves (vecvalue
+  precedent); local-variable annotations are not a
+  covered declaration site.
+- Route M LANDED: DeclaredInt/Int marker in
+  o3/interfaces/types.py; icache_resp_data annotated
+  Int[P.CacheBlkSize * 8] (spelling: bare
+  CacheBlkSize is unbound in the defining modules;
+  P. is the tree idiom and the fold evaluates as
+  written — the width still derives from
+  CacheBlkSize); the four PerThreadFetch carriers
+  annotated List[Int[P.CacheBlkSize * 8]] per the
+  proven whole-value dataflow; the driver's layout
+  machinery gained the matching wide kind (width
+  read back from the model's own marker). PL2 pair
+  + PL2 state records stay UNANNOTATED — deferral
+  stands, named in the record.
+- R-9: the width wall is RETIRED and probe-proven
+  (WRRESP/FILL/EXTRACT prints in a probe build: the
+  compiled core writes, stages, and extracts the
+  512-bit line whole; eng_icache_resp carries 8
+  limbs). Correction on the record: the tick-7
+  mach_inst=0 attribution in runable3 §5 was
+  single-cause and wrong — the truncation was real
+  at the ABI, but the abort's proximate cause was
+  C-DW-1, which produces the identical symptom with
+  perfect data. C-DW-1 LANDED: Dispatch's
+  _population_snapshot is python-only by R-4 design
+  and its compiled stub returned None, leaving
+  FUPool a bare snapshot (mach_inst/class/category
+  at defaults); _build_iq_req now falls back to the
+  dialect's sb_snapshot (S-C — the Python helper
+  already runs it first, so the arm is unreachable
+  in Python land; battery arbitrates), and the
+  compiled core executes real instructions (Jal,
+  Addi probe-verified). R-9 then STOPPED past the
+  width fix, per the stop rule: the compiled trace
+  matches Python through cycle 9, diverges at
+  cycle 10 (sequential fetches where Python
+  redirects), and the run aborts with a Codon
+  IndexError after two executed instructions —
+  bracketed upstream of Dispatch's view
+  construction (Rename's processing of seq 10 or
+  seq 9's completion path), exact site not
+  isolated. The §5.3 bar is NOT met; the Python
+  reference was re-run first-hand and stands
+  exactly (PASS, 2,140, trace 02361206…0112, mem
+  b0a65e5b…0495). The remaining defect is not a
+  width defect and not in a file this mechanism
+  touches; it needs its own pricing/ruling.
+- Arbiters: battery exactly 3,565/0/3; Fetch 272
+  + round-trip 3 passed; suite-default golden
+  EXACT (2,140, 8554eb44…a24d9); L2-gshare 2,124
+  reported only; sweep 41 with composition
+  identical to the standing state (O3CoreCL 0);
+  run_builds 0 BUILD FAIL with O3CoreCL BUILD
+  PASS and the same 13 ambient GENERATION REFUSED
+  roots (44/44 not certified, as standing);
+  cfg_guard GREEN at 38; tb_access_guard GREEN;
+  demo + FTQ differentials PASS. UNCOMMITTED
+  (gem5 af9e961898, pymtl3 2d254288).
+
+## Cycle-10 translator fix — arms landed, STOPPED at the _mem_skip shape (2026-12-12, user: "Land the translator fix, then complete R-9")
+- Both cycle-10 arms landed in gen_engine.py,
+  translator-only, zero model changes: (a) the
+  (1 << k) - 1 mask arm, TYPE-GATED as a scope
+  correction to the pricing's §4(a) wording —
+  k == 64 with a sibling not proven wide (the
+  gate is _side_vec_type, the translator's one
+  wide-detector) folds to -1, bit-pattern-
+  faithful only (the fixture asserts bit
+  patterns with high-bit operands);
+  wideint/vecvalue operands are never
+  intercepted (the _int_wrap limb fold owns
+  them); non-wide k > 64 and standalone
+  k >= 64 masks are generation ERRORs. The arm
+  went through two earlier forms (type-blind;
+  a strict gate that over-refused three
+  plain-int sites), both replaced before any
+  root was certified. (b) The Optional-
+  membership arm lowers `in` over literal
+  containers to == / is-None or-chains and
+  refuses the rest via C10Unlowerable (the
+  BL-2 raise channel — the first
+  implementation's diag-write silently did
+  nothing because main's refusal gate runs
+  before emission). Fixtures in-tree
+  (c10_fixtures/): positive PASS (both arms,
+  bit-pattern values, the wide control at
+  generation + engine-text level), bad1 PASS
+  (non-literal container refusal), bad2 PASS
+  (plain-int k = 128 refusal).
+- Census complete: 61 k = 64 mask occurrences
+  on 55 engine lines across 7 roots; the
+  oversized literal benign in plain-int
+  contexts (619 occurrences); runtime-count
+  masks a named residual (163, no live >= 64
+  site); membership candidates classified.
+  Addenda: parent contexts (47 BitAnd-operand
+  k = 64 sites; 3 module-level _MASK64 Assigns;
+  no standalone body site; no k > 64 anywhere)
+  and the sibling census (every sibling an
+  address/PC/PTE/target datum — no wide
+  carrier). Sign-sensitive consumers: exactly
+  mmu_cl.py:636/:664 (masked value >>
+  page_offset_width), MMUCL root only, not on
+  the R-9 path — reported under STOP 4 as a
+  pre-existing representation divergence, not
+  fixed and not endorsed.
+- STOPPED at the pricing's STOP 1: FUPoolCL
+  refuses with exactly one C10 ERROR —
+  bundle.uop_type not in _mem_skip
+  (fu_pool_cl.py:2008), the container a local
+  name bound once to a tuple literal (:1993).
+  The arm cannot lower a name container (the
+  translator tracks local types, not values);
+  the pricing named the shape an ERROR pending
+  a priced shape, and it was NOT widened ad
+  hoc. Final sweep: 44 problems = the standing
+  41 (same 13 ambient classes) + exactly this
+  refusal in FUPoolCL, IEWCL, O3CoreCL. The
+  extension is priced in cycle10_record.md §4
+  (constant-bound name containers via an
+  Inference-side sequential binding tracker,
+  ~60-100 lines + fixture). The R-9 re-bake
+  and the compiled-side arbiters could not
+  run (O3CoreCL refuses); Python-side
+  standings carry over by construction (zero
+  model changes, gen_engine not imported by
+  the Python model).
+- New find, named not fixed: _int_wrap's limb
+  literals >= 2^63 are parsed by Codon as
+  wrapped int64s and sign-extend, corrupting
+  any wide CONSTANT with a high-bit limb
+  (compiled probe f1-f5; Codon's Int[N] ops
+  are sound with sub-2^63 literals). Owned by
+  the declared-width mechanism / the width
+  audit; the census's A2 benign classification
+  is plain-int only. Record:
+  cycle10_record.md §5.
+- UNCOMMITTED (gem5 af9e961898, pymtl3
+  2d254288); record cycle10_record.md.
+
+## C10 extension — the _mem_skip shape landed; R-9 stopped at STOP 3 (2026-12-12, user: "Land the §4 extension, then complete R-9")
+
+- The §4 extension is landed (translator-
+  only, ~300 lines in gen_engine.py
+  against the ~60-100 priced — the
+  overage is the dominance/shadowing
+  discipline, not new shapes): an
+  Inference-side sequential binding
+  tracker admits a container name bound
+  EXACTLY ONCE, by a plain Assign
+  dominating the test in statement-list
+  order, to a Tuple/List/Set literal; the
+  resolution is substituted into the AST
+  (the Emitter deep-copies body
+  statements, so the priced per-Compare
+  record cannot survive to emission —
+  the BT2-2 substitution precedent
+  carries it), and the membership arm's
+  literal path lowers it unchanged (the
+  arm's container check now also admits
+  ast.Set). Rebound, non-literal,
+  non-dominating, and shadowed
+  (loop/with/handler/match/comprehension
+  targets; lambdas never resolve) stay
+  the arm's C10 ERROR. Zero model
+  changes.
+- Fixture-proven: tracker unit 17/17;
+  c10ext_fixtures/ (positive: generation
+  0, == chain at all four sites, build
+  clean, classify() == Python on all 16
+  matrix points; four negatives refuse
+  with the C10 ERROR); the C10 landing's
+  own fixtures re-run green.
+- FUPoolCL, IEWCL, O3CoreCL regenerate
+  at 0 problems; the binding stands in
+  the FUPool engine (_mem_skip = (3, 1,
+  2, 4, 5)) and all four test sites
+  (fu_pool_cl.py:2008/:2041/:2061/:2081)
+  are lowered to the five-element ==
+  or-chain. Sweep: exactly the standing
+  41, the same 13 ambient classes count
+  for count.
+- R-9 re-bake: generation 0, build rc 0,
+  Python reference PASS / 2,140 / trace
+  02361206…0112 / memory b0a65e5b…0495.
+  The compiled run aborts rc -6 with the
+  same Codon IndexError — and STOP 3's
+  discriminator (probe engine: prints at
+  the tick, Commit's squash sites,
+  Fetch's bus receipt, both blocks'
+  entries) renders its verdict: the
+  compiled trace is a byte-identical
+  PREFIX of Python's (23 records, no
+  divergence anywhere before the abort),
+  the cycle-5 decode PT_SQUASH fires on
+  schedule, and the abort lands inside
+  WriteBack's up_process block in the
+  processing after TICK 10, upstream of
+  the squash chain's first observable
+  link (no BC_RAISE / BC_RECV in the
+  run). Not wreckage of a divergence
+  that never occurs: an INDEPENDENT
+  list-index defect, stopped here for
+  its own isolation per STOP 3's
+  consequent. The R-9 bar is NOT met;
+  the bar read waits on that defect's
+  isolation + pricing.
+- The _int_wrap wide-constant find does
+  NOT touch R-9 on this evidence: the
+  512-bit export reassembly is in the
+  engine text, the build is clean, and
+  the compiled icache_resp records carry
+  full line values matching Python's
+  across the whole prefix — runtime
+  limbs are variables; the abort is a
+  list index, a different axis. The
+  find stands as named for the
+  declared-width mechanism / the width
+  audit.
+- Arbiters: battery exactly 3,565/0/3;
+  Fetch suites green (272, round-trip
+  included); suite-default golden 2,140
+  exact; L2-gshare 2,124, reported only
+  (ruling still open); run_builds:
+  clean roots 44, build fails 0 —
+  FUPoolCL, IEWCL, O3CoreCL BUILD PASS;
+  the 13 GENERATION REFUSED roots are
+  the ambient set, not cleared;
+  cfg_guard GREEN at 38; tb_access_guard
+  GREEN (1 entry, 66 accesses); demo +
+  FTQ differentials PASS.
+- UNCOMMITTED (gem5 af9e961898, pymtl3
+  2d254288); record c10ext_record.md.
+  Remainder: isolate + price the
+  WriteBack IndexError, then read the
+  R-9 bar.
+- Post-init arm LANDED (user ruling,
+  2026-12-12): the mirror wires
+  `self.__post_init__()` as the final
+  statement of a synthesized dataclass
+  __init__ (real dataclass, zero-arg
+  __post_init__, no model-written
+  __init__); InitVar / model-written /
+  unattributable shapes are generation
+  ERRORs (PostInitUnlowerable, BL-2
+  channel). +75 translator lines, zero
+  model changes; fixtures PASS
+  (postinit_fixtures/: both model
+  classes in miniature + 2 refusals);
+  C10 + C10EXT fixtures re-run green.
+  All 12 post_init-carrying roots
+  regenerate at 0 problems, defs ==
+  calls in every engine; sweep exactly
+  the standing 41 (same 13 classes).
+- R-9 re-bake: generation 0, build
+  rc 0; the compiled run now traverses
+  the cycle-10 squash chain - trace a
+  byte-identical prefix of Python's
+  for 55 records (was 23) through
+  cycle 21 - then aborts with a Codon
+  IndexError inside cycle 22's
+  processing. STOP 2: a further defect
+  past IEW's emit, stopped for its own
+  isolation; the R-9 bar is NOT met.
+- Arbiters: battery exactly 3,565/0/3;
+  Fetch 272 green; suite-default
+  golden 2,140 exact; L2-gshare 2,124,
+  reported only (ruling still open);
+  run_builds clean roots 44, build
+  fails 0 - O3CoreCL BUILD PASS; the
+  13 GENERATION REFUSED roots are the
+  ambient set, not cleared; cfg_guard
+  GREEN at 38; tb_access_guard GREEN
+  (1 entry, 66 accesses); demo + FTQ
+  differentials PASS.
+- UNCOMMITTED (gem5 af9e961898, pymtl3
+  2d254288); record postinit_record.md.
+  Remainder: isolate + price the
+  cycle-22 IndexError, then read the
+  R-9 bar.
+- Source-order wiring fix LANDED
+  (user ruling, 2026-12-12): loop/
+  getattr-harvested child-array
+  connects are emitted at their
+  source statement's position in
+  the _init_state replay instead of
+  at the array owner's construction
+  site (the cycle-22 prologue
+  defect: IEWCL's 48 rf_write + 8
+  fflags wirings, harvested from
+  loops at iew_cl.py:646/:762,
+  landed at WriteBack's
+  construction, ahead of
+  PhysRegFileCL (:595) and
+  CSRFileCL, and captured the
+  __init__ placeholders). +84
+  translator lines, zero model
+  changes; a consumed binding the
+  replay never emits is a
+  generation ERROR
+  (ArrayWiringUnlanded, BL-2
+  channel); non-consumed bindings
+  keep the construction-site
+  disposition. Fixtures PASS
+  (wiring_fixtures/: both loop
+  shapes + the named-connect
+  contrast; the negative control
+  against the pre-fix translator
+  reproduces the placeholder
+  capture and aborts with the
+  List._idx_check IndexError);
+  C10 + C10EXT + postinit fixtures
+  re-run green.
+- Regeneration: IEWCL and O3CoreCL
+  at 0 problems; the engine-text
+  arbiter reads 56 wiring-order
+  violations before, 0 after
+  (both engines); the _px_ binding
+  multiset is unchanged - only
+  positions moved. Sweep exactly
+  the standing 41 (same 13
+  classes). STOP 4 discharged by
+  the _init_state-scoped diff: the
+  ONLY class whose _init_state
+  text changes is IEWCL, in
+  exactly the two engines that
+  contain it; whole-file diffs in
+  other roots are SCHED_UPDATE
+  schedule permutations
+  (per-process hash order - the
+  sweep sets no
+  PYMTL3_DETERMINISTIC_SCHED),
+  which never touch _init_state.
+- R-9 re-bake: generation 0, build
+  rc 0; the compiled run COMPLETES
+  for the first time - verdict
+  PASS, final memory byte-equal
+  (b0a65e5b...0495) - but at 2,143
+  cycles with trace 5f561403...:
+  a byte-identical prefix of
+  Python's for 5,205 records,
+  then a first divergence at
+  cycle 2133 in the exit sequence
+  (the compiled dcache_va_probe
+  responses run one cycle behind
+  Python's, with one extra flag-0
+  probe_resp for seq 68; +15
+  records, +3 cycles). STOP 2: a
+  new first-divergence point,
+  stopped for its own isolation;
+  the R-9 bar is NOT met.
+- Arbiters: battery exactly
+  3,565/0/3; Fetch 272 green;
+  suite-default golden 2,140
+  exact; L2-gshare 2,124, reported
+  only (ruling still open);
+  run_builds clean roots 44, build
+  fails 0 - IEWCL, O3CoreCL BUILD
+  PASS; the 13 GENERATION REFUSED
+  roots are the ambient set, not
+  cleared; cfg_guard GREEN at 38;
+  tb_access_guard GREEN (1 entry,
+  66 accesses); demo + FTQ
+  differentials PASS.
+- UNCOMMITTED (gem5 af9e961898,
+  pymtl3 2d254288); record
+  wiring_record.md. Remainder:
+  isolate + price the
+  exit-sequence probe divergence
+  at cycle 2133, then read the
+  R-9 bar.
+
+## Split-tick landing (Route T2,
+cycle2133_pricing) — 2026-12-13
+
+- User ruling (chat, 2026-12-13):
+  "Land the split-tick fix, then
+  read the R-9 bar." LANDED as
+  priced; the bar read STOPPED at
+  STOP 2 (below). Record
+  splittick_record.md.
+- Translator (gen_engine.py,
+  +82/−1): beside the standing
+  tick_inst, every root now emits
+  tick_ff_inst (SCHED_FF +
+  SCHED_FLIP loops) and
+  tick_update_inst (SCHED_UPDATE),
+  with @export wrappers
+  eng_tick_ff / eng_tick_update
+  beside the untouched eng_tick.
+  The _split_tick_halves guard
+  raises the new SplitTickShape
+  (BL-2 channel, names the root
+  and the phases found) unless
+  the schedules are exactly
+  {ff, flip, update} — no split
+  exports for a guessed boundary
+  (STOP 1; inert on the roster,
+  refusal unit-exercised in the
+  fixture).
+- Driver (run_compiled_core.py,
+  +42/−48): the cycle loop is
+  eng_tick_ff → run_phase() (the
+  five TB processes, TB order,
+  exactly once per cycle) →
+  eng_tick_update → tick_ff. The
+  R-8b lazy-phase apparatus —
+  phase dict, pre_hook,
+  phase_fallback — is DELETED in
+  full; callbacks carry no
+  pre-hook. STOP 3 accounted:
+  eng_tick's standing consumers
+  (demo TB, FTQ differential)
+  are untouched and re-ran PASS;
+  nothing outside the driver
+  referenced the retired
+  apparatus. Zero model changes.
+- Fixture (splittick_fixtures/,
+  25/25 PASS): generation 0,
+  engine text split at the seam,
+  build clean; a 6-cycle scripted
+  run agrees at cycle boundaries
+  across Python, eng_tick, and
+  the split halves; the seam
+  probes show a delivery at the
+  seam consumed by this cycle's
+  update phase (seen 0 → 701)
+  and the next tick's ff phase
+  (ff_saw 0 → 7), by no earlier
+  consumer. Standing fixtures
+  re-ran green (14/14): C10 ×3,
+  C10EXT ×5, postinit ×3,
+  wiring, R-8a re-entrancy
+  (STOP 4 discharged: the
+  re-entrant backdoor log equals
+  the Python handler log).
+- R-9 bar read — STOP 2, bar NOT
+  met. Re-bake (/tmp/stbake):
+  generation 0 problems, build
+  rc 0. Python reference stands
+  (PASS / 2,140 / 02361206…0112 /
+  b0a65e5b…0495). The compiled
+  run: PASS, memory byte-equal,
+  at 1,223 cycles / 3,280
+  records (trace a85a5d91…).
+  First divergent record #175
+  (cycle 61): Python's icache_req
+  for 0x80000660 (cycle 61, resp
+  62) has no compiled
+  counterpart; the compiled fetch
+  stream continues from
+  0x800000C0 at cycle 63 — an
+  early control-flow divergence
+  in the prologue region, not
+  the cycle-2133 probe window.
+  Cross-isolation: the landed
+  driver + the pricing's shadow
+  t2bake engine meets the bar
+  EXACTLY (2,140 / 02361206…0112
+  / memory byte-equal); the
+  shadow driver + the stbake
+  engine reproduces the identical
+  1,223 failure byte-for-byte.
+  The split mechanism is proven
+  faithful; the divergence lives
+  in the stbake generation,
+  which differs from the
+  wiringbake generation in
+  block-id assignment (131 ids)
+  and in the ff and update
+  block-NAME sequences (permuted,
+  same multisets — the standing
+  hash-order generation noise).
+  The non-inert element is NOT
+  isolated; no driver tuning, no
+  regeneration roulette.
+- Arbiters: sweep exactly the
+  standing 41 (same 13 classes);
+  battery exactly 3,565/0/3;
+  Fetch 272 green; suite-default
+  golden 2,140 exact; L2-gshare
+  2,124, reported only (ruling
+  still open); run_builds clean
+  roots 44, build fails 0 —
+  IEWCL, O3CoreCL BUILD PASS;
+  the 13 GENERATION REFUSED
+  roots are the ambient set;
+  cfg_guard GREEN at 38;
+  tb_access_guard GREEN (1 entry,
+  66 accesses); demo + FTQ
+  differentials PASS.
+- UNCOMMITTED (gem5 af9e961898,
+  pymtl3 2d254288); record
+  splittick_record.md. Remainder:
+  isolate + price the cycle-61
+  engine-generation divergence,
+  then read the R-9 bar.
+- MODEL CONSTRAINT FIX (user ruled
+  (ii) over deterministic
+  generation (i)): STOPPED at the
+  RAW-grounding gate; NO edges
+  written, sweep and re-bake NOT
+  run. The five IQ→RO pairs share
+  one handshake verbatim
+  (ReadOperandBaseCL, no subclass
+  overrides; Float/Branch/Vector
+  IQ inherit IntIQCL.up_process,
+  MemIQCL carries the identical
+  rdy gate). RAW grounding per
+  the model's own comments
+  dictates writer-first —
+  U(ro.up_process) <
+  U(iq.up_process): the
+  _pending_fromiq_clear term in
+  _fromiq_rdy exists "so IQ can
+  issue a new request in the
+  same cycle (preserving 1-tick
+  back-to-back latency)", and
+  the flag is False at every
+  phase start, so the term can
+  only fire under writer-first
+  order. The bisection GOOD
+  relation and this session's
+  reference-schedule dump (IQ
+  up_process at update idx
+  48-52, RO at 74-81, all five
+  pairs reader-first) dictate
+  the exact opposite. Per the
+  user's steering note (edges
+  must follow the method-level
+  RAW dependency; the two
+  directions must agree), the
+  fix stops for a ruling on the
+  _pending_fromiq_clear
+  visibility semantics.
+  UNCOMMITTED (gem5 af9e961898,
+  pymtl3 2d254288; zero tree
+  edits this session); record
+  constraintfix_record.md.
+  Remainder: the §5 ruling, then
+  Part 1 (edges in the ruled
+  direction + perm sweep) and
+  Part 2 (re-bake + R-9 bar) as
+  briefed.
+- RAW-CONSTRAINT TRIAL (user ruled
+  2026-12-13: "add the correct RAW
+  constraints, and try if the test
+  can still pass or not"). The five
+  RAW-correct writer-first edges
+  U(ro_<X>.up_process) <
+  U(iq_<X>.up_process) were added
+  to IEWCL's catalogue (iew_cl.py
+  :1298-1302, TRIAL-labelled) and
+  the test was run. Elaboration
+  accepted all five (no cycle);
+  the elaborated schedule is now
+  writer-first for all five pairs
+  (RO at update idx 72-81, IQ at
+  73-84). rv64ui-p-add, Python,
+  suite-default: verdict PASS,
+  exit 1, final memory BYTE-EQUAL
+  (b0a65e5b...0495) — but the
+  golden numbers MOVED: cycles
+  2,140 -> 1,243, trace digest
+  8554eb44...a24d9 -> c55c3a26...,
+  records 5,228 -> 3,333. First
+  divergence record 175 / cycle
+  61 — the known lost-redirect
+  signature (no icache_req for
+  0x80000660; fetch continues from
+  0x800000C0), recovered later in
+  the run. Battery EXACTLY
+  standing: 3,565/0/3 (IEW 113/0).
+  L2-gshare 2,124 -> 1,284,
+  reported only. R-9 re-bake NOT
+  run (golden moved; bar answered
+  by that). Trial edges LEFT IN
+  the tree, uncommitted, pending
+  the (a)/(b) ruling; pre-trial
+  backup /tmp/iew_cl.py.pretrial
+  on whss5. Record
+  rawtrial_record.md. UNCOMMITTED
+  (gem5 af9e961898, pymtl3
+  2d254288).
+- SQUASH-SAFETY PROOF + WRITER-FIRST
+  ADOPTION + RE-BASE (user rulings
+  2026-12-13: "Prove the excursion is
+  squash-safe first, then adopt
+  writer-first and re-base"; and the
+  RAW SCHEDULING RULE, verbatim: "the
+  data RAW scheduling is the golden
+  rule. If the PyMTL3 scheduling
+  violates this, the missing or
+  incorrect constraint needs to be
+  updated." — the five edges are the
+  RAW-mandated constraints, goldens
+  re-base to the RAW-correct schedule,
+  never the reverse). PROOF CLOSED.
+  The excursion isolated exactly
+  (method-wrapped probe + ROB polls):
+  the branch is seq 40 @0x800000cc;
+  writer-first issues the body at a
+  1-cycle cadence (golden: 2), its
+  ic_squash broadcasts at cycle 61
+  (golden: 90) and resteers fetch to
+  0x800000c0 at 63 — the "lost
+  redirect" is a 29-cycle-earlier
+  landing, not a loss. One true
+  escapee: seq 55 @0x80000108 (alloc
+  47) issues in the squash's own
+  cycle, after the broadcast, unmarked
+  (SRE shadow un-flipped; RO/FUPool
+  marking passes already past), and
+  executes unmarked. Its ROB entry is
+  the net: walk marks is_squashed at
+  cycle 63 (position-domain,
+  state-independent), its WB update is
+  dropped (never even is_executed),
+  reclaimed at 64, consumed by the
+  squashed-head drain — never
+  committed. General argument from the
+  code: identity keys are
+  dispatch-stamped; the ROB walk marks
+  every younger entry regardless of
+  execution state; WB updates apply
+  only to non-squashed entries;
+  commit's normal path (arch map, CSR/
+  trap, store release) never sees a
+  squashed entry; rename walk restores
+  the map over the same range; LSQ /
+  FUPool / resolve classification are
+  position-keyed the same way. No
+  squash defect to name — the redirect
+  handling is correct under the RAW
+  schedule. Evidence: 24-seed
+  PYMTL3_SCHED_PERM_SEED sweep 24/24
+  PASS, memory byte-identical
+  (b0a65e5b...0495), all 1,243 cycles,
+  22 distinct trace digests (real
+  permutations, invariant outcome);
+  battery exactly 3,565/0/3 with all
+  branch-dense suites green.
+- ADOPTED + RE-BASED (uncommitted):
+  TRIAL label replaced by the landed
+  RAW comment in iew_cl.py (edges
+  byte-identical); read_operand_
+  base_cl.py:140 "(a next_ variable)"
+  corrected to the same-phase
+  characterization (one site, nothing
+  else). Goldens re-measured
+  first-hand on the adopted tree:
+  suite-default PASS / 1,243 /
+  trace c55c3a26...0915 / 3,333
+  records / mem b0a65e5b...0495
+  (supersedes 2,140 / 8554eb44...);
+  golden_ref final-state digest
+  33c4ae41... (cycles is a digest
+  input); L2-GSHARE BAR RE-BASED to
+  1,284 — the 2,136 bar and the 2,124
+  standing measurement are SUPERSEDED
+  BY THIS RULING (that open item is
+  closed). Re-based R-9 bar: PASS +
+  1,243 + c55c3a26...0915 +
+  b0a65e5b...0495.
+- R-9 CLOSE — STOPPED at the bar's
+  trace-digest field. Re-bake
+  (/tmp/sqbake, ordinary generation):
+  0 problems, build rc 0; compiled
+  run PASS / 1,243 / 3,333 records /
+  memory byte-equal — trace digest
+  dcb829f9... vs bar c55c3a26...:
+  MISS. First divergence named, not
+  tuned: record 280, cycle 99 — the
+  same two records (icache_req
+  0x80000220, wb_fault 521) in
+  opposite intra-cycle order;
+  per-cycle record multisets
+  identical for EVERY cycle, overall
+  multiset identical. Arbiters at the
+  stop all green: sweep exactly the
+  standing 41 in the same 13 classes;
+  run_builds clean roots 44 / 0 fails
+  / O3CoreCL BUILD PASS; cfg_guard
+  GREEN at 38; tb_access_guard GREEN
+  (1 entry, 66 accesses); demo + FTQ
+  differentials PASS; fixtures 14/14
+  families 0 failures. R-9 NOT
+  closed; remainder is ONE ruling:
+  the bar's trace field — exact-
+  sequence digest vs per-cycle
+  multiset (or generation-order
+  determinism for sink order,
+  disposition (i), not taken).
+  UNCOMMITTED (gem5 af9e961898,
+  pymtl3 2d254288); record
+  squashsafe_record.md.
+- R-9 CLOSED (2026-12-13). The user
+  ruled the bar's trace field:
+  "the within cycle ordering
+  relaxing is OK as long as the
+  final cycle counter is identical.
+  otherwise there're true data
+  dependency scheduling that is not
+  scheduled correctly and mismatch
+  occurs between the two models."
+  Recorded at runable2 S5.3 (as
+  amended) and in
+  r9_close_record.md: trace
+  equality = PER-CYCLE MULTISET
+  equality of records, final cycle
+  count REQUIRED IDENTICAL (a
+  cycle-count mismatch is by
+  definition a true data-dependency
+  scheduling mismatch); the
+  exact-sequence digest is kept as
+  a diagnostic, not a bar field.
+  Implemented in comparison code
+  only: trace_records.py gains
+  multiset_digest +
+  per_cycle_multiset_compare
+  (additive; digest/serialize
+  untouched), run_compiled_core.py
+  _finish also emits
+  trace_multiset_digest. FINAL BAR
+  READ on the existing /tmp/sqbake
+  engine (no re-bake): verdict PASS
+  both sides; cycles 1,243 ==
+  1,243 (the re-based reference);
+  per-cycle multisets equal over
+  1,244 cycles compared, 0
+  mismatched; multiset digest
+  672e18d6...2a6f both sides;
+  records 3,333; memory byte-equal
+  b0a65e5b...0495. Exact-sequence
+  digests (diagnostic): Python
+  c55c3a26...0915, compiled
+  dcb829f9...6711. Arbiters: the
+  two bar-read runs re-measured in
+  this close; battery 3,565/0/3,
+  sweep 41, run_builds, cfg_guard,
+  tb_access_guard, demo + FTQ
+  differentials, 14 fixture
+  families carried from
+  squashsafe_record.md S5 (same
+  tree state; the comparison
+  change is additive and touches
+  nothing they import). THE
+  RUN-ABLE PROGRAM (R-8 + R-9) IS
+  COMPLETE. Still open, none
+  folded in: commit/push rulings
+  for the whole post-(V) stack +
+  the (V) push itself; ELF -p-/-v-
+  suites' first run (own
+  go-ahead); width-audit re-run
+  (go-ahead); deterministic
+  generation (i) (available, not
+  taken); the method-carried RAW
+  class audit (posed, not
+  ordered); parked
+  resolve_introspection,
+  TageV2CL, PL2 pair, MMUCL pair,
+  _int_wrap find. UNCOMMITTED
+  (gem5 af9e961898, pymtl3
+  2d254288); record
+  r9_close_record.md.
+- STATIC MEMBERS (SM) LANDED
+  2026-12-13 (user ruling: "Land
+  Route 1, then Route 2 with the
+  checker arm — zero dynamic
+  sites remain", plus the
+  translator-flagging addition).
+  Route 1: all 29 class-(C)
+  in-body getattr/setattr/hasattr
+  sites rewritten to direct
+  static access (WriteBack 17,
+  FUPool 2, Commit 5, MemIQ 2,
+  back-reference reads 3 via
+  = None declarations in the
+  holders); Arm T landed — the
+  Scanner's resolved-site
+  exemption deleted at both
+  DYNAMIC_CALLS checks, in-body
+  dynamic forms are a generation
+  ERROR (negative fixture
+  dynattr_bad1). The pricing
+  S8.5 stop on the back-reference
+  family was raised on the first
+  sweep and FALSIFIED first-hand:
+  pristine engine + model show
+  the standalone IQ/Dispatch
+  roots were already refused
+  (2 problems each; IQCL 11) —
+  the declaration form strictly
+  improves them (1 each; IQCL 6)
+  and IEWCL/O3CoreCL generate
+  clean in both states; reinstated
+  as the priced S4.3 form.
+  Route 2: all 21 class-(B)
+  construct-time sites to static
+  forms. Fetch's "dead aliases"
+  were load-bearing PyMTL3 child
+  registration (public-name rule
+  in NamedObject.__setattr__):
+  final form is the T2-b loop
+  minus the f-string setattr,
+  one public per_thread
+  assignment carrying the
+  registration, and the four
+  pt_* interface lists as
+  public-named fields. IEW's
+  writeReg wiring is unrolled
+  per class (indexed-list forms
+  do not harvest, BT2-1 (a3)).
+  CSR fflags_read is a hybrid:
+  the named array plus named
+  per-element members (PyMTL3
+  cannot wire a CallerIfcCL to
+  a list element). GShare chkpt
+  exception eliminated via the
+  checker arm: R_VAR placeholder-
+  None waiver in
+  cl_checker/rules/r_var_prefix.py
+  (+ 2 fixtures; suite 55/55),
+  then plain s.chkpt = None with
+  the allow comment. Census
+  guard landed
+  (tools/codon_cl/static_members_guard.py,
+  cfg_guard idiom): GREEN — 45
+  class-(A) python-only sites
+  inside pinned territories,
+  zero unallowlisted in the
+  translated part. Translator
+  flagging arm (user addition):
+  construct-time dynamic forms
+  are WARNING-flagged per site
+  (file, line, form, component)
+  with an end-of-generation
+  DYNAMIC-CONSTRUCT CENSUS on
+  stderr; object.__setattr__ is
+  flagged as its own named
+  category (back-reference
+  injection), allowlisted by
+  target member (_sb_ref /
+  _iq_parent_ref) — flagged and
+  listed, never silent, not
+  counted against the gate.
+  O3CoreCL census at close:
+  0 unallowlisted, exactly the
+  2 allowlisted injections.
+  Ten translator completions
+  beyond the priced arms were
+  forced by named first-hand
+  failures (None-placeholder
+  field drop; alias bottom at a
+  component list + resolution
+  order; direct-read array gate;
+  gate hoist for config-off
+  wiring tops; value-chain
+  element hop for subscripted
+  wiring values; base-merged
+  all_caller_ports view + its
+  three passes and declared-type
+  lookup; callee-element naming
+  classification; element-naming
+  emission skips) — each named
+  with its evidence in the
+  record. End state, in the
+  priced record's terms: ZERO
+  unallowlisted dynamic sites in
+  the translated part; exactly
+  the two named back-reference
+  injections flagged-and-
+  allowlisted; the 45 class-(A)
+  sites remain by design, out
+  of scope, count-pinned by the
+  guard. Arbiters on the final
+  tree: battery 3,565/0/3;
+  goldens unmoved (1,243 /
+  c55c3a26...0915; L2-gshare
+  1,284); sweep 30 problems /
+  13 classes, composition
+  attributed (18 ambient + 12
+  back-reference-family
+  standalone; the 2026-12-13
+  standing 41 does not reproduce
+  on today's tree in either
+  direction); re-bake + compiled
+  differential at the R-9 bar
+  (PASS, 1,243, per-cycle
+  multiset equal, memory
+  byte-equal b0a65e5b...0495);
+  run_builds O3CoreCL BUILD
+  PASS, clean roots 44, 0 build
+  fails (44/44 NOT certified —
+  the 13 refused roots persist,
+  as pre-landing); cfg_guard
+  GREEN at 38; tb_access_guard
+  GREEN; static_members_guard
+  GREEN; demo (79, 5) + FTQ REF
+  GATE differentials PASS; 31
+  fixture drivers across 9
+  families, 0 failed (incl. the
+  3 new dynattr fixtures).
+  UNCOMMITTED (gem5 af9e961898,
+  pymtl3 2d254288); record
+  static_members_record.md.
+
+## Backref replacement — Route A landed; Route B stopped at a pre-existing differential (2026-12-13, user: "Land Route A, then Route B")
+
+Route A (Dispatch _iq_parent_ref → free_count method interface) LANDED: _free_count closures promoted to free_count CalleeIfcCL in IntIQCL (inherited by Float/Branch/Vector) and MemIQCL; five direct CallerIfcCL ports on Dispatch selected by if/elif-over-ports (not an indexed list — the else also covers cluster −1/NoOp); injection and None pre-declaration deleted; Dispatch conftest mocks the five callers unbounded (the capacity block was None-guarded and never ran standalone before). Gate: battery 3,565/0/3; goldens unmoved (1,243 / c55c3a26…0915; L2-gshare 1,284); sweep 29 problems / 12 classes (DispatchCL's standalone refusal cleared, all else at the 30/13 baseline composition); static_members_guard GREEN with exactly 1 allowlisted injection (_sb_ref). The re-bake + compiled differential is RED — pre-existing and proven not Route A: the compiled run matches on verdict/cycles (1,243)/records (3,333)/final memory (byte-equal) but the per-cycle multiset differs at cycles 1239–1242 (fetch tail: compiled icache_req addresses advance sequentially where Python loops), and a bake of the pre-Route-A tree produces byte-identical compiled output (trace 10c337fd…, multiset ce118971…), as do PYTHONHASHSEED 0/7 bakes (deterministic, not a generation draw). The gate passed at R-9 close and per the SM record at SM close; the divergence window is post-SM/pre-backref and touches no Route A file — named finding, not tuned, not re-barred (backref_record.md §4). Route B NOT landed (stop-and-name): its gate requires the same differential, and its IQ insert-path move would be unattributable on a red differential. Route B probe + full edit script staged unapplied (br_probe.py, br_route_b.py) with design decisions recorded (bits-before-req tuple placement per iq_cl.py's req-is-last invariant; insert_ready in the fflags hybrid named-member form; guard verbatim; IQCL harness not-ready mocks; cfg cleanup skipped). Resumption needs the §4 finding resolved or ruled on. UNCOMMITTED (gem5 af9e961898, pymtl3 2d254288); record backref_record.md.
+
+## Fetch-tail differential — isolated as a method-carried RAW (BPred↔BTBBank); Route B remains stopped (2026-12-13, user: "Isolate the fetch-tail differential divergence, then resume Route B")
+
+The backref §4 finding is isolated (record fetchtail_record.md): classification (b), a Python-side scheduling sensitivity of the IQ/RO family. Nothing in the tree changed in the post-SM window — gen_engine.py is md5-identical to the SM-close mirror and the framework is pristine; generation tie-breaking is per-run nondeterministic, and the R-9/SM closes drew writer-first schedules while the backref bakes drew reader-first ones. The compiled engine is faithful: Python under the divergent generation's schedule reproduces the compiled trace byte-for-byte (10c337fd…), and the phase split puts the sensitivity entirely in the UPDATE order. Relocation bisection (both directions) isolates the minimal non-inert element: the relative order of BPredUnitV2CL.up_process and BTBBankV2CL.up_process. The datum is a BTBInstallV2 request in the bank's _pending_installs buffer — written by BPred's update leg through the bank's update_req method, read by the bank's up_process apply pass; the pair is unordered in the constraint graph (reachability empty both ways), so reader-first draws add a full cycle of BTB install latency (polled directly: installs buffered at cycles 1222/1236 sit unapplied overnight under reader-first; none do under writer-first). The cycle-1236 install's late visibility is what the cycles 1239–1242 fetch tail exposes; all architectural results (verdict, 1,243 cycles, byte-equal memory) are identical and the differing fetches are post-final-commit speculation, but the divergence is a genuine RAW scheduled backwards, so under the user's golden rule it is a missing constraint, not a benign draw. FIX (shaped + priced in fetchtail_record.md §6, NOT landed — new ruling): a U<U edge U(BPredUnitV2CL.up_process) < U(BTBBankV2CL.up_process) per bank at BPredUnitV2CL (~5–20 lines), gated on battery/goldens/permutation sweep plus ≥6 independent generation draws all passing the compiled differential. Route B does NOT resume (disposition rule for (b)); its staged work stands, and its gate now additionally requires the differential to be green by construction, not by draw. This is the second proven member of the method-carried RAW class (after IQ/RO) and joins the posed class-audit queue. UNCOMMITTED (gem5 af9e961898, pymtl3 2d254288); records fetchtail_record.md + backref_record.md §7.
+
+## BPred→BTBBank RAW edge landed; Route B landed — back-reference replacement complete (2026-12-14, user: "Land the BPred→BTBBank edge, then resume Route B; the class audit stays queued")
+
+Part 1 — the fetchtail §6 fix LANDED in BPredUnitV2CL's construct: one U<U edge U(BPredUnitV2CL.up_process) < U(BTBBankV2CL.up_process) per bank (L1 over cfg.btb_l1_num_banks; L2 over cfg.btb_l2_num_banks under cfg.l2_enable), with the comment naming the RAW grounding (writer _do_btb_install → bank update_req → _buffer_update appends the BTBInstallV2 to _pending_installs; reader bank up_process drain). Census: BPred's up_process is the only update_req caller. Elaboration reaches every bank writer-first in both configs, no cycle. Gate (baseline re-measured first: 29/12 sweep, baseline bake reproducing the 10c337fd… defect): battery 3,565/0/3; goldens unmoved (1,243 / c55c3a26…0915 / b0a65e5b…0495 / multiset 672e18d6…2a6f; L2-gshare 1,284); BPredUnitV2 696 passed/2 xfailed, BACV2 134, FTQ 159; permutation sweep 24/24 identical memory; sweep 29/12 unchanged; 6/6 independent generation draws PASS, all exact-digest — the differential is green by construction. Part 2 — Route B LANDED. Probe first (after a staging correction: the staged scripts under-counted MemIQCL's pending_inserts unpacks — _dispatch_rdy's scan at :587 plus _free_count's at :615; both fixed and the census re-verified): exactly 1 consulted source fired in the corpus (INT seq=2 s_idx=0), old=1 new=1 agreement, 0 disagreements → lands as priced, no Trap-#3 constraint (coverage thin — 1 fire — with the directed IEW lost-wakeup tests inside the IEW suite under the probe). ScoreboardCL gains the insert_ready query (predicate verbatim, NOT getReg; 5-element array + named members hybrid); Int/Mem IQ evaluate it in _dispatch_method and carry the bits in the widened pending-insert records (bits before req); @update_ff consumes the bits with the call-site guard verbatim (Float/Vector narrowing preserved); the _sb_ref injections and None pre-declarations are deleted; the census-guard allowlist is RETIRED (static_members_guard GREEN with no allowlisted exceptions — any object.__setattr__ in the model is now a plain violation). Three completion fixes inside the priced widening arm, each forced by a named bake error: the _make_pending_inserts factory annotations widened to the new record shapes; the bits element declared List[bool] (not int); MemIQCL's _init_entry closure parameter annotated List[bool] (subscript-only use had defaulted to int). Gate: goldens unmoved; battery 3,565/0/3 (the in-gate run read 3,429/0/2 — the Testbench directory hit the battery's 600 s timeout under severe contention, WriteBack 72.7 s vs 2.0 s baseline in the same run; Testbench re-run isolated: 136 passed/1 xfailed, restoring the total); suites IEW 113 / IQ 132 / Dispatch 50 / Scoreboard 57; permutation sweep 24/24; demo + FTQ differentials PASS; cfg_guard GREEN at 38, tb_access_guard GREEN; 6/6 independent draws PASS, all exact-digest. Generation sweep 29/12 → 19 problems / 7 classes: the five cluster-IQ standalone roots generate clean and IQCL drops 6 → 1; IQCL's remaining problem is an elaboration UpblkCyclicError ring through up_distribute_sre_shadow that the swap test proves pre-exists Route B (pre-Route-B tree: 6 problems, the same cycle family first) — standalone-only, full core unaffected, no fix attempted. Back-reference replacement is COMPLETE: both injections replaced by method interfaces; the translator's pattern-A apparatus retirement stays deferred behind its all-roots census. UNCOMMITTED (gem5 af9e961898, pymtl3 2d254288); record backref_record.md §§8–9.

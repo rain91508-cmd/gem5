@@ -17,10 +17,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 
 def make_bpu_v2(**kwargs):
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
     from pymtl3 import DefaultPassGroup
 
-    dut = BPredUnitV2CL(**kwargs)
+    dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (kwargs).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

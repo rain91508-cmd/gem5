@@ -281,7 +281,7 @@ class TestIntegrationWithLSQ:
         harness.sim_tick()
         harness.sim_tick()  # set_phys_addr -> translated
         assert (
-            lsq.lq_core.state_lq[0]["eff_addr_valid"] is True
+            lsq.lq_core.state_lq[0].eff_addr_valid is True
         ), "load entry should have a valid PA before TLBI"
 
         # 2. Commit an SFENCE.VMA -> controller.tlbi_req(0).

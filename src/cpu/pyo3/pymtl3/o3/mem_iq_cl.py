@@ -46,43 +46,75 @@ from pymtl3 import (
     update_once,
 )
 
-from .interfaces.dispatch_iq_ifc import IQDispatchReq
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+from .interfaces.dispatch_iq_ifc import IQDispatchReq, PendingIssueOp
+from .interfaces.inst_snapshot_ifc import InstSnapshot
 from .interfaces.iq_issue_ifc import (
     IQIssueReq,
     MemUopType,
 )
 from .params import O3Params as P
+from .rob_cl import SreShadowEntry
+
+
+@dataclass
+class MemIQEntry:
+    """BT2-2: one MemIQ entry (was the 21-key dict born in
+    _make_entry). Same discipline as IntIQEntry; adds the
+    memory-op fields (uop_type/lq_idx/sq_idx/paired_idx)."""
+
+    valid: bool = False
+    inst: Optional[InstSnapshot] = None
+    tid: int = 0
+    uop_type: Optional[str] = None
+    src_ready: List[bool] = field(default_factory=list)
+    all_srcs_ready: bool = False
+    is_non_spec: bool = False
+    seqnum: int = 0
+    rob_idx: int = 0
+    lq_idx: int = -1
+    sq_idx: int = -1
+    consumer_mask: int = 0
+    pending_src_count: int = 0
+    issued: bool = False
+    acked_mask: int = 0
+    last_ack_mask: int = 0
+    producer_mask: int = 0
+    producer_seqnums: Dict[int, int] = field(default_factory=dict)
+    paired_idx: int = -1
+    sre_id: int = -1
+    was_squashed: bool = False
+    alloc_no: int = 0
+
+
+@dataclass(frozen=True)
+class MemIQCfg:
+    iq_size: int = 12
+    max_threads: int = P.MaxThreads
+    max_src_regs: int = P.MaxSrcRegs
+    max_dest_regs: int = P.MaxDestRegs
+    num_phys_regs: int = P.NumPhysIntRegs
+    issue_width: int = 1
+    cluster_base: int = 24
+    dispatch_width: int = P.MaxWidth
+    max_sb_pending_unset: int = P.MaxWidth * P.MaxDestRegs
 
 
 class MemIQCL(Component):
     """Memory cluster IQ with STA/STD/LDA decomposition (ADR 0027/0028/0033)."""
 
-    def construct(
-        s,
-        cfg_iq_size=12,
-        cfg_max_threads=P.MaxThreads,
-        cfg_max_src_regs=P.MaxSrcRegs,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_num_phys_regs=P.NumPhysIntRegs,  # Int for addr calc dest
-        cfg_issue_width=1,
-        cfg_cluster_base=24,  # ADR 0033 §1: Mem cluster global ID 24..35
-        # ADR 0033 §2/§5: dispatch batch width (bound for pending_inserts,
-        # indices return, and per-cycle completion/wakeup fanout).
-        cfg_dispatch_width=P.MaxWidth,
-        # Scoreboard pending_unset size (Spec §2.2: MaxWidth × MaxDestRegs).
-        # Used to bound the lost-wakeup bypass scan in _init_entry.
-        cfg_max_sb_pending_unset=P.MaxWidth * P.MaxDestRegs,
-    ):
-        s.cfg_iq_size = cfg_iq_size
-        s.cfg_max_threads = cfg_max_threads
-        s.cfg_max_src_regs = cfg_max_src_regs
-        s.cfg_max_dest_regs = cfg_max_dest_regs
-        s.cfg_num_phys_regs = cfg_num_phys_regs
-        s.cfg_issue_width = cfg_issue_width
-        s.cfg_cluster_base = cfg_cluster_base
-        s.cfg_dispatch_width = cfg_dispatch_width
-        s.cfg_max_sb_pending_unset = cfg_max_sb_pending_unset
-
+    def construct(s, cfg: MemIQCfg = MemIQCfg()):
+        s.cfg_iq_size = cfg.iq_size
+        s.cfg_max_threads = cfg.max_threads
+        s.cfg_max_src_regs = cfg.max_src_regs
+        s.cfg_max_dest_regs = cfg.max_dest_regs
+        s.cfg_num_phys_regs = cfg.num_phys_regs
+        s.cfg_issue_width = cfg.issue_width
+        s.cfg_cluster_base = cfg.cluster_base
+        s.cfg_dispatch_width = cfg.dispatch_width
+        s.cfg_max_sb_pending_unset = cfg.max_sb_pending_unset
         # -------------------------------------------------------------------
         # Derived max capacities for pending buffers (R_FV02/R_FV07/R24).
         # Each pending_* buffer is pre-allocated to a fixed cfg_-derived MAX
@@ -92,10 +124,10 @@ class MemIQCL(Component):
         # count (which is variable).
         # -------------------------------------------------------------------
         # ADR 0033 §2: one pending_inserts tuple per dispatched req in a batch.
-        s.cfg_max_pending_inserts = cfg_dispatch_width
+        s.cfg_max_pending_inserts = cfg.dispatch_width
         # ADR 0033 §3/§5 Open Question 3: dispatch_width × max_src_regs.
-        s.cfg_max_pending_add_consumers = cfg_dispatch_width * cfg_max_src_regs
-        s.cfg_max_pending_increments = cfg_dispatch_width * cfg_max_src_regs
+        s.cfg_max_pending_add_consumers = cfg.dispatch_width * cfg.max_src_regs
+        s.cfg_max_pending_increments = cfg.dispatch_width * cfg.max_src_regs
         # ADR 0033 §9/§10/§12: completions/wakeups per cycle ≤ dispatch_width
         # (generous upper bound; in-flight completions are bounded by the
         # cluster's FU count which is ≤ dispatch_width over time).
@@ -104,42 +136,42 @@ class MemIQCL(Component):
         # whole IQ's worth of squashed LDA-lifecycle entries in one cycle.
         # Bump from cfg_dispatch_width to cfg_iq_size so the pending
         # fu_real_completes buffer cannot overflow on squash fanout.
-        s.cfg_max_pending_completions = max(cfg_dispatch_width, cfg_iq_size)
+        s.cfg_max_pending_completions = max(cfg.dispatch_width, cfg.iq_size)
         # Cross-cluster wakeup/nack broadcasts: sum of all clusters'
         # completion widths. dispatch_width × 2 is a generous upper bound
         # (5 clusters × ~2 completions each ≤ 10 ≤ 16).
-        s.cfg_max_pending_wakeups = cfg_dispatch_width * 2
-        s.cfg_max_pending_nacks = cfg_dispatch_width * 2
+        s.cfg_max_pending_wakeups = cfg.dispatch_width * 2
+        s.cfg_max_pending_nacks = cfg.dispatch_width * 2
 
         # -------------------------------------------------------------------
         # Persistent state (only @update_ff writes these).
         # R_FV12/R_FV04: const_func helpers for init (no comprehension).
         # -------------------------------------------------------------------
         def _make_entry():
-            return {
-                "valid": False,
-                "inst": None,
-                "tid": 0,
-                "uop_type": None,  # 'STA', 'STD', 'LDA', or None
-                "src_ready": [False] * s.cfg_max_src_regs,
-                "all_srcs_ready": False,
-                "is_non_spec": False,
-                "seqnum": 0,
+            return MemIQEntry(
+                valid= False,
+                inst= None,
+                tid= 0,
+                uop_type= None,  # 'STA', 'STD', 'LDA', or None
+                src_ready= [False] * s.cfg_max_src_regs,
+                all_srcs_ready= False,
+                is_non_spec= False,
+                seqnum= 0,
                 # P1 (plan-set 2026-09-05): ROB slot index (identity key for
                 # completion/recovery matching downstream).
-                "rob_idx": 0,
-                "lq_idx": -1,
-                "sq_idx": -1,
+                rob_idx= 0,
+                lq_idx= -1,
+                sq_idx= -1,
                 # ADR 0033 fields (§3, §4, §9, §12)
-                "consumer_mask": 0,  # 64-bit bit-vector
-                "pending_src_count": 0,  # Counter: distinct producers
-                "issued": False,  # True once issued to ReadOperand
-                "acked_mask": 0,  # 64-bit: consumers already acked
-                "last_ack_mask": 0,  # 64-bit: snapshot of most recent ack
+                consumer_mask= 0,  # 64-bit bit-vector
+                pending_src_count= 0,  # Counter: distinct producers
+                issued= False,  # True once issued to ReadOperand
+                acked_mask= 0,  # 64-bit: consumers already acked
+                last_ack_mask= 0,  # 64-bit: snapshot of most recent ack
                 # Stale-consumer-mask fix (see int_iq_cl.py for details)
-                "producer_mask": 0,  # 64-bit: bit k = depends on producer gid k
+                producer_mask= 0,  # 64-bit: bit k = depends on producer gid k
                 # Stale-wakeup fix (seqnum-based, see int_iq_cl.py for details)
-                "producer_seqnums": {},  # {producer_gid: expected_seqnum}
+                producer_seqnums= {},  # {producer_gid: expected_seqnum}
                 # STA/STD pairing (ADR 0020 narrowed + ADR 0033 §4 fix):
                 # For STA entries, paired_idx = paired STD's local_idx.
                 # For STD entries, paired_idx = paired STA's local_idx.
@@ -150,15 +182,15 @@ class MemIQCL(Component):
                 # STA's local_idx for stores). Without this propagation,
                 # STD's pending_src_count stays 0 and all_srcs_ready stays
                 # False forever — store hangs (integration timeout).
-                "paired_idx": -1,
+                paired_idx= -1,
                 # ADR 0034: SRE ID assigned at dispatch time by the IQ parent.
                 # Identifies which speculation epoch this entry belongs to.
                 # -1 means SRE tracking inactive (old boundary mechanism used).
-                "sre_id": -1,
+                sre_id= -1,
                 # ADR 0034 §5 (SRE recycle race fix): sticky flag, see
                 # int_iq_cl.py for full documentation.
-                "was_squashed": False,
-            }
+                was_squashed= False,
+            )
 
         # cl_check: const_func
         def _make_state_entries():
@@ -198,11 +230,12 @@ class MemIQCL(Component):
             if _me <= 0:
                 raise RuntimeError(
                     "P7: SRE shadow lacks position meta "
-                    f"(max_entries={_me}, sre={sre!r}) — the "
+                    f"(max_entries={_me}, sre_state={sre.state}, "
+                    f"sre_boundary={sre.boundary}) — the "
                     "seqnum fallback was removed by directive"
                 )
             _an = sre.alloc_count - (
-                (sre.tail_ptr - entry.get("rob_idx", 0)) % _me
+                (sre.tail_ptr - entry.rob_idx) % _me
             )
             return _an > sre.boundary_pos
 
@@ -210,13 +243,34 @@ class MemIQCL(Component):
         # Layer 1 pending: dispatch insert, squash delta
         # (set by CalleeIfcCL methods, consumed by @update_ff)
         #
-        # pending_inserts: list of (primary_idx, secondary_idx_or_-1, req)
+        # pending_inserts: list of (primary_idx, secondary_idx_or_-1,
+        # insert-ready bits, req)
         #   - For stores: primary=STA idx, secondary=STD idx (2 slots)
         #   - For loads/other: primary=entry idx, secondary=-1 (1 slot)
         #
         # R_FV07/R24: pre-allocated fixed-size arrays + count (no .append).
         # -------------------------------------------------------------------
-        s.pending_inserts = [None] * s.cfg_max_pending_inserts
+        # Run-able R-3 (B.3): element types declared by annotated
+        # factories (the M1 idiom), as in int_iq_cl.py.
+        # cl_check: const_func
+        def _make_pending_inserts() -> List[
+            Optional[Tuple[int, int, List[bool], IQDispatchReq]]
+        ]:
+            return [None] * s.cfg_max_pending_inserts
+
+        # cl_check: const_func
+        def _make_pending_issues() -> List[PendingIssueOp]:
+            return []
+
+        # cl_check: const_func
+        def _make_pending_issue_op(idx, uop_type):
+            return PendingIssueOp(idx=idx, uop_type=uop_type)
+
+        # cl_check: const_func
+        def _make_pending_indices() -> List[int]:
+            return []
+
+        s.pending_inserts = _make_pending_inserts()
         s.pending_inserts_count = 0
         # P2 (plan-set 2026-09-05): rob_idx-carrying slot, -1 = none (the
         # MemIQ release consumer is a stub — non-spec ops don't route here —
@@ -268,9 +322,9 @@ class MemIQCL(Component):
         # NOTE: pending_issues uses s.cfg_iq_size as its range bound (already
         # constant) with a len() guard — no R_FV02/R24 violation. Kept as a
         # dynamic list since += (AugAssign) is not flagged by R24.
-        s.pending_issues = []
+        s.pending_issues = _make_pending_issues()
         # ADR 0034 §5: pending was_squashed sticky-flag sets, see int_iq_cl.py.
-        s.pending_was_squashed = []
+        s.pending_was_squashed = _make_pending_indices()
 
         # -------------------------------------------------------------------
         # CallerIfcCL outputs
@@ -280,6 +334,10 @@ class MemIQCL(Component):
         s.broadcast_wakeup = CallerIfcCL(Type=object)  # (producer_gid, mask)
         # ADR 0033 §12: broadcast nack mask to IQ parent
         s.broadcast_nack = CallerIfcCL(Type=object)  # (producer_gid, mask)
+        # Backref replacement (Route B): scoreboard insert-ready
+        # query for the insert-time lost-wakeup recheck; see
+        # int_iq_cl.py. Called only from _dispatch_method.
+        s.sb_insert_ready = CallerIfcCL(Type=object)  # (flat) -> int
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
@@ -308,30 +366,32 @@ class MemIQCL(Component):
         # forbidden). Assignment s._helper = _helper is skipped by R_VAR
         # because RHS is a Name referring to a func_defs entry.
         # -------------------------------------------------------------------
-        def _init_entry(idx, req, uop_type, seqnum, tid, _sb, nps):
+        def _init_entry(idx, req, uop_type, seqnum, tid, bits: List[bool]):
             """Initialize one IQ entry from dispatch request.
 
             Sets all fields including ADR 0033 fields (initialized to 0/False).
             Called ONLY from @update_ff section 3. Mutates state_*.
             """
             entry = s.state_entries[idx]
-            entry["valid"] = True
-            entry["inst"] = req.inst
-            entry["tid"] = tid
-            entry["uop_type"] = uop_type
-            entry["seqnum"] = seqnum
+            entry.valid = True
+            entry.inst = req.inst
+            entry.tid = tid
+            entry.uop_type = uop_type
+            entry.seqnum = seqnum
             # P1: store the ROB slot index at install.
-            entry["rob_idx"] = (
+            entry.rob_idx = (
                 req.inst.rob_idx if req.inst else 0
             )
             # P7: store the alloc position at install (range-check key).
-            entry["alloc_no"] = (
+            entry.alloc_no = (
                 req.inst.alloc_no if req.inst else 0
             )
-            entry["lq_idx"] = req.lq_idx
-            entry["sq_idx"] = req.sq_idx
-            entry["is_non_spec"] = getattr(req, "is_non_speculative", False)
-            # Initialize src_ready with scoreboard bypass check (lost-wakeup fix)
+            entry.lq_idx = req.lq_idx
+            entry.sq_idx = req.sq_idx
+            entry.is_non_spec = req.is_non_speculative
+            # Initialize src_ready; the lost-wakeup recheck
+            # verdicts arrive in bits (evaluated at dispatch
+            # time through sb_insert_ready - Route B).
             for s_idx in range(s.cfg_max_src_regs):
                 if s_idx >= req.num_src_regs:
                     break
@@ -347,68 +407,45 @@ class MemIQCL(Component):
                 else:
                     _track = True
                 if not _track:
-                    entry["src_ready"][s_idx] = True
+                    entry.src_ready[s_idx] = True
                     continue
                 src_ready = (
                     bool(req.ready_src_idx[s_idx])
                     if s_idx < len(req.ready_src_idx)
                     else True
                 )
-                if not src_ready and _sb is not None:
-                    if s_idx < nps:
-                        flat = req.phys_src_reg[s_idx].flat_index
-                        if 0 <= flat < s.cfg_num_phys_regs:
-                            sb_val = _sb.state_reg_scoreboard[flat]
-                            if sb_val:
-                                unset_pending = False
-                                # R_FV08: range over cfg_ max (not
-                                # `for pu in _sb.pending_unset` which is a
-                                # non-range for loop — forbidden in helpers
-                                # called from @update_ff).
-                                for pu_idx in range(
-                                    s.cfg_max_sb_pending_unset
-                                ):
-                                    if pu_idx >= len(_sb.pending_unset):
-                                        break
-                                    pu = _sb.pending_unset[pu_idx]
-                                    if (
-                                        pu.valid
-                                        and pu.phys_reg.flat_index == flat
-                                    ):
-                                        unset_pending = True
-                                        break
-                                if not unset_pending:
-                                    src_ready = True
-                entry["src_ready"][s_idx] = src_ready
+                if not src_ready and bits[s_idx]:
+                    src_ready = True
+                entry.src_ready[s_idx] = src_ready
             # Compute all_srcs_ready
             _all_ready = True
             for s_idx in range(s.cfg_max_src_regs):
                 if s_idx >= req.num_src_regs:
                     break
-                if not entry["src_ready"][s_idx]:
+                if not entry.src_ready[s_idx]:
                     _all_ready = False
                     break
-            entry["all_srcs_ready"] = (
+            entry.all_srcs_ready = (
                 _all_ready if req.num_src_regs > 0 else True
             )
             # ADR 0033 fields initialized at insert time (entry may have been recycled)
-            entry["consumer_mask"] = 0
-            entry["producer_mask"] = 0  # stale-consumer-mask fix
-            entry["pending_src_count"] = 0  # set by Dispatch via add_consumer
-            entry["issued"] = False
-            entry["acked_mask"] = 0
-            entry["last_ack_mask"] = 0
+            entry.consumer_mask = 0
+            entry.producer_mask = 0  # stale-consumer-mask fix
+            entry.pending_src_count = 0  # set by Dispatch via add_consumer
+            entry.issued = False
+            entry.acked_mask = 0
+            entry.last_ack_mask = 0
             # ADR 0034: Store SRE ID assigned by IQ parent at dispatch time.
             # -1 means SRE tracking inactive.
-            entry["sre_id"] = getattr(req, "sre_id", -1)
-            entry["was_squashed"] = False  # ADR 0034 §5: clear for new entry
+            entry.sre_id = req.sre_id
+            entry.was_squashed = False  # ADR 0034 §5: clear for new entry
             # STA/STD pairing: reset; set by @update_ff section 3 after both
             # STA and STD are initialized for the same store req.
-            entry["paired_idx"] = -1
+            entry.paired_idx = -1
             # Fix B-3: Clear producer_seqnums on slot reuse. Without this,
             # stale producer tracking from the previous occupant persists and
             # can cause false assertion failures in the seqnum-filtering check.
-            entry["producer_seqnums"] = {}
+            entry.producer_seqnums = {}
 
         s._init_entry = _init_entry
 
@@ -418,7 +455,7 @@ class MemIQCL(Component):
             Called ONLY from @update_ff section 3 after entry is initialized.
             """
             for j in range(s.cfg_iq_size):
-                if s.state_entries[j]["valid"] and j != idx:
+                if s.state_entries[j].valid and j != idx:
                     s.state_age_matrix[j][idx] = True
 
         s._update_age_matrix = _update_age_matrix
@@ -434,7 +471,7 @@ class MemIQCL(Component):
         #     Returns the entry index.
         # No state mutation in method body — entries marked valid in @update_ff.
         # -------------------------------------------------------------------
-        def _dispatch_method(reqs):
+        def _dispatch_method(reqs: List[IQDispatchReq]):
             # R24: pre-allocated indices + count (no .append).
             indices = [-1] * s.cfg_dispatch_width
             indices_count = 0
@@ -443,12 +480,37 @@ class MemIQCL(Component):
                 if ri >= len(reqs):
                     break
                 req = reqs[ri]
+                # Backref replacement (Route B): dispatch-time
+                # evaluation of the lost-wakeup recheck through
+                # the sb_insert_ready query; the bits ride the
+                # pending-insert record to @update_ff (R_FV08
+                # bars interface calls there). The STA/STD source
+                # filtering stays in _init_entry; the bits cover
+                # every source. Guard preserved verbatim.
+                _bits = [False] * s.cfg_max_src_regs
+                _nps = (
+                    len(req.phys_src_reg) if req.phys_src_reg else 0
+                )
+                for _bs in range(s.cfg_max_src_regs):
+                    if _bs >= req.num_src_regs:
+                        break
+                    _rdy = (
+                        bool(req.ready_src_idx[_bs])
+                        if _bs < len(req.ready_src_idx)
+                        else True
+                    )
+                    if _rdy or _bs >= _nps:
+                        continue
+                    _fl = req.phys_src_reg[_bs].flat_index
+                    if 0 <= _fl < s.cfg_num_phys_regs:
+                        if s.sb_insert_ready(_fl):
+                            _bits[_bs] = True
                 if req.is_store:
                     # Store: find 2 free slots for STA + STD
                     sta_idx = -1
                     std_idx = -1
                     for i in range(s.cfg_iq_size):
-                        if s.state_entries[i]["valid"]:
+                        if s.state_entries[i].valid:
                             continue
                         if i in indices[:indices_count]:
                             continue
@@ -457,7 +519,7 @@ class MemIQCL(Component):
                         for pi in range(s.cfg_max_pending_inserts):
                             if pi >= s.pending_inserts_count:
                                 break
-                            pidx, sidx, _preq = s.pending_inserts[pi]
+                            pidx, sidx, _pbits, _preq = s.pending_inserts[pi]
                             if pidx == i or sidx == i:
                                 already_pending = True
                                 break
@@ -476,6 +538,7 @@ class MemIQCL(Component):
                     s.pending_inserts[s.pending_inserts_count] = (
                         sta_idx,
                         std_idx,
+                        _bits,
                         req,
                     )
                     s.pending_inserts_count += 1
@@ -483,7 +546,7 @@ class MemIQCL(Component):
                     # Load/other: find 1 free slot
                     found_idx = -1
                     for i in range(s.cfg_iq_size):
-                        if s.state_entries[i]["valid"]:
+                        if s.state_entries[i].valid:
                             continue
                         if i in indices[:indices_count]:
                             continue
@@ -491,7 +554,7 @@ class MemIQCL(Component):
                         for pi in range(s.cfg_max_pending_inserts):
                             if pi >= s.pending_inserts_count:
                                 break
-                            pidx, sidx, _preq = s.pending_inserts[pi]
+                            pidx, sidx, _pbits, _preq = s.pending_inserts[pi]
                             if pidx == i or sidx == i:
                                 already_pending = True
                                 break
@@ -506,6 +569,7 @@ class MemIQCL(Component):
                     s.pending_inserts[s.pending_inserts_count] = (
                         found_idx,
                         -1,
+                        _bits,
                         req,
                     )
                     s.pending_inserts_count += 1
@@ -516,7 +580,7 @@ class MemIQCL(Component):
             # Counts both valid entries AND pending_inserts (not yet committed).
             used = 0
             for i in range(s.cfg_iq_size):
-                if s.state_entries[i]["valid"]:
+                if s.state_entries[i].valid:
                     used += 1
             # Each pending_insert takes 1 (load) or 2 (store) slots —
             # upper-bound by counting 2 per pending_insert (conservative).
@@ -524,7 +588,7 @@ class MemIQCL(Component):
             for pi in range(s.cfg_max_pending_inserts):
                 if pi >= s.pending_inserts_count:
                     break
-                pidx, sidx, _preq = s.pending_inserts[pi]
+                pidx, sidx, _pbits, _preq = s.pending_inserts[pi]
                 pending_slots += 1
                 if sidx >= 0:
                     pending_slots += 1
@@ -546,19 +610,28 @@ class MemIQCL(Component):
         def _free_count():
             used = 0
             for i in range(s.cfg_iq_size):
-                if s.state_entries[i]["valid"]:
+                if s.state_entries[i].valid:
                     used += 1
             pending_slots = 0
             for pi in range(s.cfg_max_pending_inserts):
                 if pi >= s.pending_inserts_count:
                     break
-                pidx, sidx, _preq = s.pending_inserts[pi]
+                pidx, sidx, _pbits, _preq = s.pending_inserts[pi]
                 pending_slots += 1
                 if sidx >= 0:
                     pending_slots += 1
             return s.cfg_iq_size - used - pending_slots
 
-        s._free_count = _free_count
+        def _free_count_rdy():
+            # Permanently asserted - a pure query over committed
+            # state is always answerable (the getReg precedent).
+            return True
+
+        # Backref replacement (Route A): see int_iq_cl.py.
+        s.free_count = CalleeIfcCL(
+            method=_free_count,
+            rdy=_free_count_rdy,
+        )
 
         # -------------------------------------------------------------------
         # Layer 1: add_consumer CalleeIfcCL (ADR 0033 §3)
@@ -660,19 +733,19 @@ class MemIQCL(Component):
         def _fu_real_complete_method(producer_local_idx):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
-                if entry["valid"]:
+                if entry.valid:
                     # Capture wakeup mask combinationally (ADR 0033 §10)
-                    wakeup_mask = entry["consumer_mask"] & ~entry["acked_mask"]
+                    wakeup_mask = entry.consumer_mask & ~entry.acked_mask
                     # Same-cycle add_consumer race fix (see int_iq_cl.py)
                     for aci in range(s.cfg_max_pending_add_consumers):
                         if aci >= s.pending_add_consumers_count:
                             break
                         p_idx, c_g_id = s.pending_add_consumers[aci]
                         if p_idx == producer_local_idx:
-                            wakeup_mask |= (1 << c_g_id) & ~entry["acked_mask"]
+                            wakeup_mask |= (1 << c_g_id) & ~entry.acked_mask
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
-                        producer_seqnum = entry["seqnum"]
+                        producer_seqnum = entry.seqnum
                         s.broadcast_wakeup(
                             producer_gid, producer_seqnum, wakeup_mask
                         )
@@ -743,7 +816,7 @@ class MemIQCL(Component):
         def _fu_early_complete_method(producer_local_idx, producer_seqnum=None):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
-                if entry["valid"]:
+                if entry.valid:
                     # P3 (plan-set 2026-09-05, user decision 2026-09-06): the
                     # seqnum-mismatch suppression branch was PROVEN DEAD and
                     # DELETED (same as int_iq_cl.py).  Sender-side fixes (Q16
@@ -751,7 +824,7 @@ class MemIQCL(Component):
                     # make a fire arrive only for a load whose IQ slot is
                     # still live and owned by it. `producer_seqnum` kept as a
                     # diagnostic payload parameter (unused).
-                    wakeup_mask = entry["consumer_mask"]
+                    wakeup_mask = entry.consumer_mask
                     # Same-cycle add_consumer race fix (see int_iq_cl.py)
                     for aci in range(s.cfg_max_pending_add_consumers):
                         if aci >= s.pending_add_consumers_count:
@@ -761,7 +834,7 @@ class MemIQCL(Component):
                             wakeup_mask |= 1 << c_g_id
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
-                        producer_seqnum = entry["seqnum"]
+                        producer_seqnum = entry.seqnum
                         s.broadcast_wakeup(
                             producer_gid, producer_seqnum, wakeup_mask
                         )
@@ -799,11 +872,11 @@ class MemIQCL(Component):
         def _fu_nack_method(producer_local_idx):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
-                if entry["valid"]:
-                    nack_mask = entry["last_ack_mask"]
+                if entry.valid:
+                    nack_mask = entry.last_ack_mask
                     if nack_mask and s.broadcast_nack.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
-                        producer_seqnum = entry["seqnum"]
+                        producer_seqnum = entry.seqnum
                         s.broadcast_nack(
                             producer_gid, producer_seqnum, nack_mask
                         )
@@ -870,7 +943,8 @@ class MemIQCL(Component):
         # read-only shadow [SreShadowEntry, ...] for one thread. Stored in
         # pending_sre_shadow[tid], read by up_process (same-cycle via M<U).
         # -------------------------------------------------------------------
-        def _set_sre_shadow_method(sre_list, tid):
+        def _set_sre_shadow_method(
+                sre_list: List[Optional[SreShadowEntry]], tid: int):
             if 0 <= tid < s.cfg_max_threads:
                 s.pending_sre_shadow[tid] = sre_list
 
@@ -939,27 +1013,27 @@ class MemIQCL(Component):
                     if claimed[i]:
                         continue
                     entry = s.state_entries[i]
-                    if not entry["valid"] or entry["issued"]:
+                    if not entry.valid or entry.issued:
                         continue
                     # ADR 0034 §5: SRE dynamic check (mirrors int_iq_cl.py).
                     # Check was_squashed sticky flag first, then live SRE.
-                    entry_sq = entry["was_squashed"]
-                    if not entry_sq and entry.get("sre_id", -1) >= 0:
-                        _stid = entry["tid"]
+                    entry_sq = entry.was_squashed
+                    if not entry_sq and entry.sre_id >= 0:
+                        _stid = entry.tid
                         _sre_shadow = (
                             s.pending_sre_shadow[_stid]
                             if s.pending_sre_shadow[_stid] is not None
                             else s.state_sre_shadow[_stid]
                         )
-                        if _sre_shadow is not None and entry["sre_id"] < len(
+                        if _sre_shadow is not None and entry.sre_id < len(
                             _sre_shadow
                         ):
-                            _sre = _sre_shadow[entry["sre_id"]]
+                            _sre = _sre_shadow[entry.sre_id]
                             if _sre_wrong_path(entry, _sre):
                                 entry_sq = True
                                 s.pending_was_squashed += [i]
                     # Skip non-spec entries ONLY if NOT squashed.
-                    if not entry_sq and entry["is_non_spec"]:
+                    if not entry_sq and entry.is_non_spec:
                         continue
                     # Trap #5 / ADR 0034 §5 (compliant): ALL entries including
                     # squashed ones must wait for all_srcs_ready before issuing
@@ -970,20 +1044,20 @@ class MemIQCL(Component):
                     # iq_cl._iq_set_dependency_method (skips increment_src_count
                     # when the producer is gone, since the scoreboard already
                     # marked the source ready at insert). Mirrors int_iq_cl.py.
-                    if not entry["all_srcs_ready"]:
+                    if not entry.all_srcs_ready:
                         continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):
                         if (
                             j != i
-                            and s.state_entries[j]["valid"]
-                            and not s.state_entries[j]["issued"]
+                            and s.state_entries[j].valid
+                            and not s.state_entries[j].issued
                         ):
                             j_entry = s.state_entries[j]
                             # Age ordering uses readiness only — squashed
                             # entries participate only when ready (honoring
                             # dependencies, same as non-squashed).
-                            j_eligible = j_entry["all_srcs_ready"]
+                            j_eligible = j_entry.all_srcs_ready
                             if (
                                 not claimed[j]
                                 and j_eligible
@@ -1006,22 +1080,22 @@ class MemIQCL(Component):
                 # pending_sre_shadow (same-cycle from set_sre_shadow) with
                 # state_sre_shadow fallback. Also check was_squashed sticky
                 # flag (persists after SRE recycle to IDLE).
-                tid = entry["tid"]
-                squashed = entry["was_squashed"]
-                if not squashed and entry.get("sre_id", -1) >= 0:
+                tid = entry.tid
+                squashed = entry.was_squashed
+                if not squashed and entry.sre_id >= 0:
                     _sre_shadow = (
                         s.pending_sre_shadow[tid]
                         if s.pending_sre_shadow[tid] is not None
                         else s.state_sre_shadow[tid]
                     )
-                    if _sre_shadow is not None and entry["sre_id"] < len(
+                    if _sre_shadow is not None and entry.sre_id < len(
                         _sre_shadow
                     ):
-                            _sre = _sre_shadow[entry["sre_id"]]
+                            _sre = _sre_shadow[entry.sre_id]
                             if _sre_wrong_path(entry, _sre):
                                 squashed = True
                 # Map uop_type string to MemUopType enum
-                uop_str = entry.get("uop_type")
+                uop_str = entry.uop_type
                 uop = MemUopType.NONE
                 if uop_str == "STA":
                     uop = MemUopType.STA
@@ -1036,24 +1110,21 @@ class MemIQCL(Component):
                 # Issue via CallerIfcCL (combinational — same cycle)
                 s.iq_issue(
                     _make_iq_issue_req(
-                        inst=entry["inst"],
+                        inst=entry.inst,
                         fu_idx=0,
                         squashed=squashed,
                         uop_type=uop,
-                        lq_idx=entry.get("lq_idx", -1),
-                        sq_idx=entry.get("sq_idx", -1),
-                        rob_idx=entry.get("rob_idx", 0),
-                        alloc_no=entry.get("alloc_no", 0),
-                        sre_id=entry.get("sre_id", -1),
+                        lq_idx=entry.lq_idx,
+                        sq_idx=entry.sq_idx,
+                        rob_idx=entry.rob_idx,
+                        alloc_no=entry.alloc_no,
+                        sre_id=entry.sre_id,
                     )
                 )
                 # Buffer issue op for @update_ff section 1.
                 # STA/STD: dealloc-at-issue; LDA/other: mark issued=True.
                 s.pending_issues += [
-                    {
-                        "idx": best_idx,
-                        "uop_type": uop_str,
-                    }
+                    _make_pending_issue_op(best_idx, uop_str)
                 ]
 
         s.up_process = up_process
@@ -1136,10 +1207,10 @@ class MemIQCL(Component):
             if s.reset:
                 s.state_entries = _make_state_entries()
                 s.state_age_matrix = _make_age_matrix()
-                s.pending_inserts = [None] * s.cfg_max_pending_inserts
+                s.pending_inserts = _make_pending_inserts()
                 s.pending_inserts_count = 0
-                s.pending_issues = []
-                s.pending_was_squashed = []
+                s.pending_issues = _make_pending_issues()
+                s.pending_was_squashed = _make_pending_indices()
                 s.pending_non_spec_release = -1  # P2: -1 = no pending release
                 s.pending_add_consumers = [
                     None
@@ -1184,40 +1255,40 @@ class MemIQCL(Component):
                     if pi >= len(s.pending_issues):
                         break
                     issue_op = s.pending_issues[pi]
-                    idx = issue_op["idx"]
-                    uop_str = issue_op["uop_type"]
+                    idx = issue_op.idx
+                    uop_str = issue_op.uop_type
                     entry = s.state_entries[idx]
                     if uop_str == "STA" or uop_str == "STD":
                         # ADR 0034 §2: STA/STD dealloc no longer notifies the
                         # IQ parent (counter machinery removed). ROB owns SRE
                         # recycling via committed_seqnum drain detection.
                         # STA/STD: dealloc at issue
-                        entry["valid"] = False
-                        entry["inst"] = None
-                        entry["uop_type"] = None
-                        entry["issued"] = False
-                        entry["consumer_mask"] = 0
-                        entry["producer_mask"] = 0  # stale-consumer-mask fix
-                        entry["was_squashed"] = False  # ADR 0034 §5
-                        entry["acked_mask"] = 0
-                        entry["last_ack_mask"] = 0
+                        entry.valid = False
+                        entry.inst = None
+                        entry.uop_type = None
+                        entry.issued = False
+                        entry.consumer_mask = 0
+                        entry.producer_mask = 0  # stale-consumer-mask fix
+                        entry.was_squashed = False  # ADR 0034 §5
+                        entry.acked_mask = 0
+                        entry.last_ack_mask = 0
                         # Clear age_matrix row and col
                         for j in range(s.cfg_iq_size):
                             s.state_age_matrix[idx][j] = False
                             s.state_age_matrix[j][idx] = False
                     else:
                         # LDA / other: mark issued=True (don't dealloc)
-                        entry["issued"] = True
+                        entry.issued = True
                 s.pending_issues.clear()
 
                 # --- 1b. Apply was_squashed sticky flags (ADR 0034 §5) ---
                 for wsi in range(s.cfg_iq_size):
                     if wsi >= len(s.pending_was_squashed):
                         break
-                    s.state_entries[s.pending_was_squashed[wsi]][
-                        "was_squashed"
-                    ] = True
-                s.pending_was_squashed = []
+                    s.state_entries[
+                        s.pending_was_squashed[wsi]
+                    ].was_squashed = True
+                s.pending_was_squashed = _make_pending_indices()
 
                 # --- 2. (REMOVED) Apply wakeups ---
                 # ADR 0033 §15: Legacy dependGraph-based wakeup application
@@ -1225,21 +1296,19 @@ class MemIQCL(Component):
                 # (section 3d below) + pending_src_count decrement.
 
                 # --- 3. Apply dispatch inserts (STA/STD/LDA splitting) ---
-                # pending_inserts: list of (primary_idx, secondary_idx, req)
+                # pending_inserts: list of (primary_idx, secondary_idx,
+                # insert-ready bits, req)
                 #   - Store: primary=STA idx, secondary=STD idx
                 #   - Load/other: primary=entry idx, secondary=-1
                 # R_FV02: range bound is cfg_ max (constant), not count.
                 for _ins_idx in range(s.cfg_max_pending_inserts):
                     if _ins_idx >= s.pending_inserts_count:
                         break
-                    primary_idx, secondary_idx, req = s.pending_inserts[
-                        _ins_idx
-                    ]
+                    primary_idx, secondary_idx, _mbits, req = (
+                        s.pending_inserts[_ins_idx]
+                    )
                     seqnum = req.inst.seqnum if req.inst else 0
                     tid = req.inst.tid if req.inst else 0
-                    _sb = getattr(s, "_sb_ref", None)
-                    nps = len(req.phys_src_reg) if req.phys_src_reg else 0
-
                     if req.is_store:
                         # rv64ua (D1): primary uop type depends on the memory
                         # classification — AMO -> combined AMO uop, SC -> SC uop,
@@ -1252,14 +1321,14 @@ class MemIQCL(Component):
                         else:
                             primary_uop = "STA"
                         s._init_entry(
-                            primary_idx, req, primary_uop, seqnum, tid, _sb, nps
+                            primary_idx, req, primary_uop, seqnum, tid, _mbits
                         )
                         # Update age matrix for STA (before STD is inserted,
                         # so STA becomes younger than existing entries only).
                         s._update_age_matrix(primary_idx)
                         # Insert STD at secondary_idx
                         s._init_entry(
-                            secondary_idx, req, "STD", seqnum, tid, _sb, nps
+                            secondary_idx, req, "STD", seqnum, tid, _mbits
                         )
                         # Update age matrix for STD (STA is already valid;
                         # STA marked older than STD — preserves store ordering).
@@ -1268,22 +1337,18 @@ class MemIQCL(Component):
                         # increment_src_count, wb_wakeup, and wb_nack to
                         # its paired STD (Dispatch only registers STA as the
                         # consumer; STD would otherwise never be woken up).
-                        s.state_entries[primary_idx][
-                            "paired_idx"
-                        ] = secondary_idx
-                        s.state_entries[secondary_idx][
-                            "paired_idx"
-                        ] = primary_idx
+                        s.state_entries[primary_idx].paired_idx = secondary_idx
+                        s.state_entries[secondary_idx].paired_idx = primary_idx
                     elif req.is_load:
                         # Insert LDA at primary_idx
                         s._init_entry(
-                            primary_idx, req, "LDA", seqnum, tid, _sb, nps
+                            primary_idx, req, "LDA", seqnum, tid, _mbits
                         )
                         s._update_age_matrix(primary_idx)
                     else:
                         # Other memory op (uop_type=None) — treat like LDA lifecycle
                         s._init_entry(
-                            primary_idx, req, None, seqnum, tid, _sb, nps
+                            primary_idx, req, None, seqnum, tid, _mbits
                         )
                         s._update_age_matrix(primary_idx)
                 s.pending_inserts_count = 0
@@ -1298,8 +1363,8 @@ class MemIQCL(Component):
                     p_idx, c_g_id = s.pending_add_consumers[aci]
                     if 0 <= p_idx < s.cfg_iq_size:
                         entry = s.state_entries[p_idx]
-                        if entry["valid"]:
-                            entry["consumer_mask"] |= 1 << c_g_id
+                        if entry.valid:
+                            entry.consumer_mask |= 1 << c_g_id
                 s.pending_add_consumers_count = 0
 
                 # --- 3b'. Apply increment_src_count ops (ADR 0033 §4, §5) ---
@@ -1322,13 +1387,13 @@ class MemIQCL(Component):
                     c_idx, p_gid, p_seq = s.pending_increment_src_counts[ici]
                     if 0 <= c_idx < s.cfg_iq_size:
                         entry = s.state_entries[c_idx]
-                        if entry["valid"]:
-                            if not (entry["producer_mask"] & (1 << p_gid)):
-                                entry["pending_src_count"] += 1
-                                entry["producer_mask"] |= 1 << p_gid
-                                entry["producer_seqnums"][p_gid] = p_seq
-                                if entry["pending_src_count"] > 0:
-                                    entry["all_srcs_ready"] = False
+                        if entry.valid:
+                            if not (entry.producer_mask & (1 << p_gid)):
+                                entry.pending_src_count += 1
+                                entry.producer_mask |= 1 << p_gid
+                                entry.producer_seqnums[p_gid] = p_seq
+                                if entry.pending_src_count > 0:
+                                    entry.all_srcs_ready = False
                 s.pending_increment_src_counts_count = 0
 
                 # --- 3c. Apply fu_real_complete deallocs (ADR 0033 §9, §10) ---
@@ -1359,23 +1424,23 @@ class MemIQCL(Component):
                         )
                         _seen_fire_this_tick.add(p_idx)
                         entry = s.state_entries[p_idx]
-                        if entry["valid"]:
+                        if entry.valid:
                             # ADR 0034 §2: LDA dealloc no longer notifies
                             # the IQ parent (counter machinery removed).
                             # ROB owns SRE recycling via committed_seqnum
                             # drain detection.
-                            entry["valid"] = False
-                            entry["inst"] = None
-                            entry["uop_type"] = None
-                            entry["issued"] = False
-                            entry["consumer_mask"] = 0
-                            entry["producer_mask"] = (
+                            entry.valid = False
+                            entry.inst = None
+                            entry.uop_type = None
+                            entry.issued = False
+                            entry.consumer_mask = 0
+                            entry.producer_mask = (
                                 0  # stale-consumer-mask fix
                             )
-                            entry["was_squashed"] = False  # ADR 0034 §5
-                            entry["producer_seqnums"] = {}  # seqnum-filtering
-                            entry["acked_mask"] = 0
-                            entry["last_ack_mask"] = 0
+                            entry.was_squashed = False  # ADR 0034 §5
+                            entry.producer_seqnums = {}  # seqnum-filtering
+                            entry.acked_mask = 0
+                            entry.last_ack_mask = 0
                             for j in range(s.cfg_iq_size):
                                 s.state_age_matrix[p_idx][j] = False
                                 s.state_age_matrix[j][p_idx] = False
@@ -1396,18 +1461,18 @@ class MemIQCL(Component):
                     p_gid, p_seq, wakeup_mask = s.pending_wakeups[wi]
                     for i in range(s.cfg_iq_size):
                         entry = s.state_entries[i]
-                        if not entry["valid"]:
+                        if not entry.valid:
                             continue
                         my_global_id = s.cfg_cluster_base + i
                         if wakeup_mask & (1 << my_global_id):
                             # Spec-based filter: skip if not a legitimate dep.
-                            if not (entry["producer_mask"] & (1 << p_gid)):
+                            if not (entry.producer_mask & (1 << p_gid)):
                                 continue
                             # Checking mechanism: raise on seqnum mismatch.
                             # R_FV08: use `assert` (a statement, not a Call)
                             # instead of `raise AssertionError(...)` which
                             # the checker flags as an unknown function call.
-                            expected_seq = entry["producer_seqnums"].get(
+                            expected_seq = entry.producer_seqnums.get(
                                 p_gid, -1
                             )
                             # P3 (plan-set 2026-09-05, user decision): the
@@ -1419,11 +1484,11 @@ class MemIQCL(Component):
                             if expected_seq != p_seq:
                                 s.state_seqnum_mismatch_error = True
                                 continue
-                            if entry["pending_src_count"] > 0:
-                                entry["pending_src_count"] -= 1
-                                if entry["pending_src_count"] == 0:
-                                    if not entry["issued"]:
-                                        entry["all_srcs_ready"] = True
+                            if entry.pending_src_count > 0:
+                                entry.pending_src_count -= 1
+                                if entry.pending_src_count == 0:
+                                    if not entry.issued:
+                                        entry.all_srcs_ready = True
                             # ADR 0027: STA->STD propagation removed.
                 s.pending_wakeups_count = 0
 
@@ -1438,9 +1503,9 @@ class MemIQCL(Component):
                     wakeup_mask, p_idx = s.pending_fu_early_completes[eci]
                     if 0 <= p_idx < s.cfg_iq_size:
                         entry = s.state_entries[p_idx]
-                        if entry["valid"]:
-                            entry["last_ack_mask"] = wakeup_mask
-                            entry["acked_mask"] |= wakeup_mask
+                        if entry.valid:
+                            entry.last_ack_mask = wakeup_mask
+                            entry.acked_mask |= wakeup_mask
                 s.pending_fu_early_completes_count = 0
 
                 # --- 3f. Apply fu_nack (ADR 0033 §12) ---
@@ -1453,8 +1518,8 @@ class MemIQCL(Component):
                     _nack_mask, p_idx = s.pending_fu_nacks[nci]
                     if 0 <= p_idx < s.cfg_iq_size:
                         entry = s.state_entries[p_idx]
-                        if entry["valid"]:
-                            entry["acked_mask"] = 0
+                        if entry.valid:
+                            entry.acked_mask = 0
                 s.pending_fu_nacks_count = 0
 
                 # --- 3g. Apply wb_nack increments (ADR 0033 §12) ---
@@ -1472,16 +1537,16 @@ class MemIQCL(Component):
                     p_gid, p_seq, nack_mask = s.pending_nacks[ni]
                     for i in range(s.cfg_iq_size):
                         entry = s.state_entries[i]
-                        if not entry["valid"]:
+                        if not entry.valid:
                             continue
                         my_global_id = s.cfg_cluster_base + i
                         if nack_mask & (1 << my_global_id):
                             # Spec-based filter: skip if not a legitimate dep.
-                            if not (entry["producer_mask"] & (1 << p_gid)):
+                            if not (entry.producer_mask & (1 << p_gid)):
                                 continue
                             # Checking mechanism: raise on seqnum mismatch.
                             # R_FV08: use `assert` instead of `raise AssertionError`.
-                            expected_seq = entry["producer_seqnums"].get(
+                            expected_seq = entry.producer_seqnums.get(
                                 p_gid, -1
                             )
                             # P3 (plan-set 2026-09-05, user decision): the
@@ -1491,9 +1556,9 @@ class MemIQCL(Component):
                             if expected_seq != p_seq:
                                 s.state_seqnum_mismatch_error = True
                                 continue
-                            entry["pending_src_count"] += 1
-                            if entry["all_srcs_ready"] and not entry["issued"]:
-                                entry["all_srcs_ready"] = False
+                            entry.pending_src_count += 1
+                            if entry.all_srcs_ready and not entry.issued:
+                                entry.all_srcs_ready = False
                             # ADR 0027: STA->STD nack propagation removed.
                 s.pending_nacks_count = 0
 

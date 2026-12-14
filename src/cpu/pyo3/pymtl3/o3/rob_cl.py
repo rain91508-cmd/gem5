@@ -206,7 +206,7 @@ class ROBEntry:
         self.dest_misc_reg_idx = [0] * P.MaxMiscRegs
         self.dest_misc_reg_val = [0] * P.MaxMiscRegs
         self.dest_fflags_val = 0
-        self.trap_updates = None
+        self.trap_updates: Optional[Dict[int, int]] = None
         self.branch_type = 0
         self.is_uncond = False
 
@@ -216,9 +216,54 @@ def _make_entry():
     return ROBEntry()
 
 
+@dataclass
+class PendingReplayWalk:
+    """One buffered squash-replay walk (spec Section 3.6).
+
+    The rob_squash_walk request buffered for the commit-side consumer,
+    with the walk bookkeeping it reads next cycle.  `done` is the
+    complement of `in_progress` at buffer time; it is carried as its
+    own field because the buffered record's shape is the contract's,
+    not a derivation.
+    """
+
+    req: RenameROBSquashWalkReq = None
+    ptr: int = 0
+    in_progress: bool = False
+    done: bool = True
+    abort: bool = False
+    sq: int = 0
+    ckpt_seqnum: int = 0
+    tail: int = 0
+    sq_pos: int = 0
+
+
+@dataclass
+class PendingFreeWalk:
+    """One buffered squash-free walk (spec Section 3.6)."""
+
+    req: RenameROBSquashWalkReq = None
+    in_progress: bool = False
+    done: bool = True
+    abort: bool = False
+
+
 # ---------------------------------------------------------------------------
 # ROBCL
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ROBCfg:
+    rob_size: int = P.ROBSize
+    max_threads: int = P.MaxThreads
+    insert_width: int = P.InsertWidth
+    commit_width: int = P.commitWidth
+    squash_width: int = P.SquashWidth
+    rob_policy: str = P.robPolicy
+    smt_rob_threshold: int = P.smtROBThreshold
+    num_checkpoints: int = P.MaxCheckpoints
+    num_sres: int = 4
 
 
 class ROBCL(Component):
@@ -232,31 +277,20 @@ class ROBCL(Component):
         by @update_once (up_rob)
     """
 
-    def construct(
-        s,
-        cfg_rob_size=P.ROBSize,
-        cfg_max_threads=P.MaxThreads,
-        cfg_insert_width=P.InsertWidth,
-        cfg_commit_width=P.commitWidth,
-        cfg_squash_width=P.SquashWidth,
-        cfg_rob_policy=P.robPolicy,
-        cfg_smt_rob_threshold=P.smtROBThreshold,
-        cfg_num_checkpoints=P.MaxCheckpoints,
-        cfg_num_sres=4,
-    ):
+    def construct(s, cfg: ROBCfg = ROBCfg()):
 
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
         # ------------------------------------------------------------------
 
-        s._cfg_rob_size = cfg_rob_size
-        s._cfg_max_threads = cfg_max_threads
-        s._cfg_insert_width = cfg_insert_width
-        s._cfg_commit_width = cfg_commit_width
-        s._cfg_squash_width = cfg_squash_width
-        s._cfg_rob_policy = cfg_rob_policy
-        s._cfg_smt_rob_threshold = cfg_smt_rob_threshold
-        s._cfg_num_checkpoints = cfg_num_checkpoints
+        s._cfg_rob_size = cfg.rob_size
+        s._cfg_max_threads = cfg.max_threads
+        s._cfg_insert_width = cfg.insert_width
+        s._cfg_commit_width = cfg.commit_width
+        s._cfg_squash_width = cfg.squash_width
+        s._cfg_rob_policy = cfg.rob_policy
+        s._cfg_smt_rob_threshold = cfg.smt_rob_threshold
+        s._cfg_num_checkpoints = cfg.num_checkpoints
         # ADR 0034 §2: number of SREs per thread maintained in the ROB.
         # ADR 0046 §3 (config-coupling guard): the SRE pool is the sole owner
         # of the insert-side dispatch stall.  That subsumption of the deleted
@@ -270,7 +304,7 @@ class ROBCL(Component):
         # a review obligation on a config knob, not a structural impossibility,
         # and a hard assert would reject configurations that merely need
         # re-validation.
-        s._cfg_num_sres = cfg_num_sres
+        s._cfg_num_sres = cfg.num_sres
         # ADR 0046 §2 (R5 load-bearing comment): the SRE transition commits in
         # up_rob_ff ONE cycle after O3Control fires the NEW walk request, so on
         # the NEW-walk cycle the SRE union covers none of the current squash's
@@ -282,12 +316,12 @@ class ROBCL(Component):
         s._cfg_max_width = P.MaxWidth
         s._cfg_max_threads_param = P.MaxThreads
         # partitionSize = ceil(ROBSize / MaxThreads) (spec Section 2.3)
-        if cfg_max_threads > 0:
+        if cfg.max_threads > 0:
             s._cfg_partition_size = (
-                cfg_rob_size + cfg_max_threads - 1
-            ) // cfg_max_threads
+                cfg.rob_size + cfg.max_threads - 1
+            ) // cfg.max_threads
         else:
-            s._cfg_partition_size = cfg_rob_size
+            s._cfg_partition_size = cfg.rob_size
 
         # ------------------------------------------------------------------
         # const_func helpers (used for construct init and @update_ff reset)
@@ -311,7 +345,7 @@ class ROBCL(Component):
             return result
 
         # cl_check: const_func
-        def _make_entry_list():
+        def _make_entry_list() -> List[ROBEntry]:
             result = [None] * s._cfg_rob_size
             for i in range(s._cfg_rob_size):
                 result[i] = ROBEntry()
@@ -597,14 +631,11 @@ class ROBCL(Component):
         s._make_sre_thread_shadow = _make_sre_thread_shadow
 
         # cl_check: const_func
-        def _make_sre_list():
-            result = [None] * s._cfg_max_threads
-            for t in range(s._cfg_max_threads):
-                row = [None] * s._cfg_num_sres
-                for sid in range(s._cfg_num_sres):
-                    row[sid] = _make_sre()
-                result[t] = row
-            return result
+        def _make_sre_list() -> List[List[Dict[str, int]]]:
+            return [
+                [_make_sre() for sid in range(s._cfg_num_sres)]
+                for t in range(s._cfg_max_threads)
+            ]
 
         s._make_sre_list = _make_sre_list
 
@@ -1098,7 +1129,7 @@ class ROBCL(Component):
         # rob_squash — state mutation, buffered
         # ------------------------------------------------------------------
 
-        def _rob_squash_method(req):
+        def _rob_squash_method(req: ROBSquashReq):
             # cl_check: allow=R32
             resp = ROBSquashResp()
             tid = req.tid
@@ -1130,7 +1161,7 @@ class ROBCL(Component):
         # rob_clear_can_commit — state mutation, buffered
         # ------------------------------------------------------------------
 
-        def _rob_clear_can_commit_method(req):
+        def _rob_clear_can_commit_method(req: ROBClearCanCommitReq):
             # cl_check: allow=R32
             resp = ROBClearCanCommitResp()
             resp.ack = True
@@ -1242,8 +1273,8 @@ class ROBCL(Component):
             resp.rob_squash_walk_abort = False
 
             if tid >= s._cfg_max_threads:
-                s._pending_replay_walk = [req, 0, False, True, False]
-                s._pending_free_walk = [req, False, True, False]
+                s._pending_replay_walk = PendingReplayWalk(req=req)
+                s._pending_free_walk = PendingFreeWalk(req=req)
                 resp.rob_replay_walk_done = True
                 resp.rob_free_walk_done = True
                 return resp
@@ -1287,23 +1318,18 @@ class ROBCL(Component):
                 if s._state_count[tid] == 0:
                     resp.rob_replay_walk_done = True
                     resp.rob_free_walk_done = True
-                    s._pending_replay_walk = [
-                        req,
-                        0,
-                        False,
-                        True,
-                        abort,
-                        SQ,
-                        ckpt_seqnum,
-                        s._state_tail_ptr[tid],
-                        SQ_pos,
-                    ]
-                    s._pending_free_walk = [
-                        req,
-                        False,
-                        True,
-                        abort,
-                    ]
+                    s._pending_replay_walk = PendingReplayWalk(
+                        req=req,
+                        abort=abort,
+                        sq=SQ,
+                        ckpt_seqnum=ckpt_seqnum,
+                        tail=s._state_tail_ptr[tid],
+                        sq_pos=SQ_pos,
+                    )
+                    s._pending_free_walk = PendingFreeWalk(
+                        req=req,
+                        abort=abort,
+                    )
                     return resp
 
                 max_e = s._state_max_entries[tid]
@@ -1341,23 +1367,23 @@ class ROBCL(Component):
 
                 if abort:
                     # Abort cycle: re-initialize pointers, no beats
-                    s._pending_replay_walk = [
-                        req,
-                        replay_ptr,
-                        True,
-                        False,
-                        abort,
-                        SQ,
-                        ckpt_seqnum,
-                        s._state_tail_ptr[tid],
-                        SQ_pos,
-                    ]
-                    s._pending_free_walk = [
-                        req,
-                        True,
-                        False,
-                        abort,
-                    ]
+                    s._pending_replay_walk = PendingReplayWalk(
+                        req=req,
+                        ptr=replay_ptr,
+                        in_progress=True,
+                        done=False,
+                        abort=abort,
+                        sq=SQ,
+                        ckpt_seqnum=ckpt_seqnum,
+                        tail=s._state_tail_ptr[tid],
+                        sq_pos=SQ_pos,
+                    )
+                    s._pending_free_walk = PendingFreeWalk(
+                        req=req,
+                        in_progress=True,
+                        done=False,
+                        abort=abort,
+                    )
                     return resp
 
                 # Produce beats for both phases
@@ -1517,23 +1543,23 @@ class ROBCL(Component):
                 resp.rob_free_walk_done = free_done
 
 
-                s._pending_replay_walk = [
-                    req,
-                    replay_ptr,
-                    not replay_done,
-                    replay_done,
-                    abort,
-                    SQ,
-                    ckpt_seqnum,
-                    s._state_tail_ptr[tid],
-                    SQ_pos,
-                ]
-                s._pending_free_walk = [
-                    req,
-                    not free_done,
-                    free_done,
-                    abort,
-                ]
+                s._pending_replay_walk = PendingReplayWalk(
+                    req=req,
+                    ptr=replay_ptr,
+                    in_progress=not replay_done,
+                    done=replay_done,
+                    abort=abort,
+                    sq=SQ,
+                    ckpt_seqnum=ckpt_seqnum,
+                    tail=s._state_tail_ptr[tid],
+                    sq_pos=SQ_pos,
+                )
+                s._pending_free_walk = PendingFreeWalk(
+                    req=req,
+                    in_progress=not free_done,
+                    done=free_done,
+                    abort=abort,
+                )
                 return resp
 
             elif (
@@ -1680,46 +1706,35 @@ class ROBCL(Component):
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
 
-                s._pending_replay_walk = [
-                    req,
-                    replay_ptr,
-                    not replay_done,
-                    replay_done,
-                    False,
-                    s._state_walk_sq[tid],
-                    s._state_walk_ckpt_seqnum[tid],
-                    s._state_walk_tail[tid],
-                    s._state_walk_sq_pos[tid],
-                ]
-                s._pending_free_walk = [
-                    req,
-                    not free_done,
-                    free_done,
-                    False,
-                ]
+                s._pending_replay_walk = PendingReplayWalk(
+                    req=req,
+                    ptr=replay_ptr,
+                    in_progress=not replay_done,
+                    done=replay_done,
+                    sq=s._state_walk_sq[tid],
+                    ckpt_seqnum=s._state_walk_ckpt_seqnum[tid],
+                    tail=s._state_walk_tail[tid],
+                    sq_pos=s._state_walk_sq_pos[tid],
+                )
+                s._pending_free_walk = PendingFreeWalk(
+                    req=req,
+                    in_progress=not free_done,
+                    done=free_done,
+                )
                 return resp
 
             else:
                 # No active walk and no new request
                 resp.rob_replay_walk_done = True
                 resp.rob_free_walk_done = True
-                s._pending_replay_walk = [
-                    req,
-                    0,
-                    False,
-                    True,
-                    False,
-                    s._state_walk_sq[tid],
-                    s._state_walk_ckpt_seqnum[tid],
-                    s._state_walk_tail[tid],
-                    s._state_walk_sq_pos[tid],
-                ]
-                s._pending_free_walk = [
-                    req,
-                    False,
-                    True,
-                    False,
-                ]
+                s._pending_replay_walk = PendingReplayWalk(
+                    req=req,
+                    sq=s._state_walk_sq[tid],
+                    ckpt_seqnum=s._state_walk_ckpt_seqnum[tid],
+                    tail=s._state_walk_tail[tid],
+                    sq_pos=s._state_walk_sq_pos[tid],
+                )
+                s._pending_free_walk = PendingFreeWalk(req=req)
                 return resp
 
         s.rob_squash_walk = CalleeIfcCL(
@@ -2028,27 +2043,27 @@ class ROBCL(Component):
 
             # 1. Process squash recovery walks (spec Section 3.6, ADR 0005)
             if s._pending_replay_walk is not None:
-                rreq = s._pending_replay_walk[0]
+                rreq = s._pending_replay_walk.req
                 rtid = rreq.rob_squash_walk_thread
                 if rtid < s._cfg_max_threads:
-                    s._state_replay_walk_ptr[rtid] = s._pending_replay_walk[1]
+                    s._state_replay_walk_ptr[rtid] = s._pending_replay_walk.ptr
                     s._state_replay_walk_in_progress[rtid] = (
-                        s._pending_replay_walk[2]
+                        s._pending_replay_walk.in_progress
                     )
                     # Commit saved SQ/ckpt_seqnum/tail from pending entry (index 5/6/7).
-                    s._state_walk_sq[rtid] = s._pending_replay_walk[5]
-                    s._state_walk_ckpt_seqnum[rtid] = s._pending_replay_walk[6]
-                    s._state_walk_tail[rtid] = s._pending_replay_walk[7]
+                    s._state_walk_sq[rtid] = s._pending_replay_walk.sq
+                    s._state_walk_ckpt_seqnum[rtid] = s._pending_replay_walk.ckpt_seqnum
+                    s._state_walk_tail[rtid] = s._pending_replay_walk.tail
                     # P7: the walk's functional SQ position (index 8).
-                    s._state_walk_sq_pos[rtid] = s._pending_replay_walk[8]
+                    s._state_walk_sq_pos[rtid] = s._pending_replay_walk.sq_pos
                 s._pending_replay_walk = None
 
             if s._pending_free_walk is not None:
-                freq = s._pending_free_walk[0]
+                freq = s._pending_free_walk.req
                 ftid = freq.rob_squash_walk_thread
                 if ftid < s._cfg_max_threads:
                     s._state_free_walk_in_progress[ftid] = (
-                        s._pending_free_walk[1]
+                        s._pending_free_walk.in_progress
                     )
                 s._pending_free_walk = None
 
@@ -2089,10 +2104,10 @@ class ROBCL(Component):
             # tail snapshot is merged in so rob_squash writes only one
             # pending var (R20). Guard the unpack: the buffer is None when
             # idle.
+            squash_req = None
+            squash_tail = 0
             if s._pending_squash_req is not None:
                 squash_req, squash_tail = s._pending_squash_req
-            else:
-                squash_req, squash_tail = None, 0
             clear_cc_req = s._pending_clear_can_commit_req
 
             # 2. Process checkpoint metadata (ADR 0005, Spec §1.5, §2.1, §3.6)
@@ -2546,8 +2561,8 @@ class ROBCL(Component):
                                 squash_req is not None
                                 and squash_req.tid == itid
                             ):
-                                s._state_youngest_seqnum[itid] = inst.get(
-                                    "ri_inst_seqnum", inst.get("seqnum", 0)
+                                s._state_youngest_seqnum[itid] = (
+                                    inst.ri_inst_seqnum
                                 )
                             vac += 1
                             inserted_any = True
@@ -2568,16 +2583,18 @@ class ROBCL(Component):
             for i in range(2 * s._cfg_insert_width):
                 if i >= s._pending_sre_count:
                     break
-                (u_tid, u_sid, u_pos, is_alloc) = s._pending_sre_updates[i]
-                if u_tid < s._cfg_max_threads and u_sid < s._cfg_num_sres:
-                    sre = s._state_sre_list[u_tid][u_sid]
-                    if is_alloc:
-                        sre["state"] = 1  # DISPATCHING
-                        sre["youngest_pos"] = u_pos
-                        s._state_dispatching_sre_id[u_tid] = u_sid
-                    else:
-                        if sre["state"] == 1:
+                _upd = s._pending_sre_updates[i]
+                if _upd is not None:
+                    (u_tid, u_sid, u_pos, is_alloc) = _upd
+                    if u_tid < s._cfg_max_threads and u_sid < s._cfg_num_sres:
+                        sre = s._state_sre_list[u_tid][u_sid]
+                        if is_alloc:
+                            sre["state"] = 1  # DISPATCHING
                             sre["youngest_pos"] = u_pos
+                            s._state_dispatching_sre_id[u_tid] = u_sid
+                        else:
+                            if sre["state"] == 1:
+                                sre["youngest_pos"] = u_pos
             s._pending_sre_count = 0
 
             # 7. Process retire (spec Section 3.2)
@@ -2979,64 +2996,54 @@ class ROBCL(Component):
     def _fill_entry_from_inst(
         s, entry, inst, set_can_commit, set_executed, allocated_new
     ):
-        """Fill ROBEntry from instruction dict (spec Section 2.2, ADR 0005).
-
-        Rename sends ri_inst_* prefixed keys (from RenameInst.to_dict()).
-        Test harnesses may use bare keys (seqnum, tid, pc, ...). Try
-        ri_inst_* first, fall back to bare keys.
+        """Fill ROBEntry from a RenameInstRecord (spec Section 2.2,
+        ADR 0005).  R-4: the typed rename payload replaced the dict form;
+        the bare-key spellings were folded onto the ri_inst_* fields by
+        the test builders, and the reg lists carry RegId/PhysRegId
+        objects, so the old isinstance(dict) arms are gone.
         """
-        entry.seqnum = inst.get("ri_inst_seqnum", inst.get("seqnum", 0))
-        entry.tid = inst.get("ri_inst_tid", inst.get("tid", 0))
-        entry.pc = inst.get("ri_inst_pc", inst.get("pc", 0))
+        entry.seqnum = inst.ri_inst_seqnum
+        entry.tid = inst.ri_inst_tid
+        entry.pc = inst.ri_inst_pc
         # I6 (plan-set 2026-09-22, Fix 3): `None`-preserving.  The old `0`
         # fallback stamped an unstamped instruction with the identity of
         # whatever BB row 0 happened to be (the req-4 defect).
-        entry.bb_idx = inst.get("ri_inst_bb_idx", inst.get("bb_idx", None))
-        entry.inst_size = inst.get("ri_inst_size", inst.get("inst_size", 4))
-        entry.num_dests = inst.get(
-            "ri_inst_num_dests", inst.get("num_dests", 0)
+        entry.bb_idx = inst.ri_inst_bb_idx
+        entry.inst_size = (
+            inst.ri_inst_size if inst.ri_inst_size is not None else 4
         )
-        regs = inst.get("ri_inst_flat_dest_reg", inst.get("flat_dest_reg"))
-        if regs is not None:
-            for d in range(s._cfg_max_dest_regs):
-                r = regs[d] if d < len(regs) else None
-                if r is None:
-                    entry.flat_dest_reg[d] = RegId()
-                elif isinstance(r, dict):
-                    entry.flat_dest_reg[d] = RegId.from_dict(r)
-                else:
-                    entry.flat_dest_reg[d] = r
-        regs = inst.get("ri_inst_phys_dest_reg", inst.get("phys_dest_reg"))
+        entry.num_dests = (
+            inst.ri_inst_num_dests
+            if inst.ri_inst_num_dests is not None
+            else 0
+        )
+        regs = inst.ri_inst_flat_dest_reg
+        for d in range(s._cfg_max_dest_regs):
+            r = regs[d] if d < len(regs) else None
+            if r is None:
+                entry.flat_dest_reg[d] = RegId()
+            else:
+                entry.flat_dest_reg[d] = r
+        regs = inst.ri_inst_phys_dest_reg
         if regs is not None:
             for d in range(s._cfg_max_dest_regs):
                 r = regs[d] if d < len(regs) else None
                 if r is None:
                     entry.phys_dest_reg[d] = PhysRegId()
-                elif isinstance(r, dict):
-                    entry.phys_dest_reg[d] = PhysRegId.from_dict(r)
                 else:
                     entry.phys_dest_reg[d] = r
         # ADR 0005: allocated_new passed from Rename (not from inst dict)
         for d in range(s._cfg_max_dest_regs):
             entry.allocated_new[d] = allocated_new[d]
-        entry.is_store = inst.get(
-            "ri_inst_is_store", inst.get("is_store", False)
-        )
+        entry.is_store = inst.ri_inst_is_store
         # Perf-counter classification fields (plan-set 2026-09-02).  Carried
         # from Rename's inst dict; is_lr is derived from the raw machInst when
         # not already present (LR == opcode 0x2f funct5=2).
-        entry.is_load = inst.get("ri_inst_is_load", inst.get("is_load", False))
-        entry.is_atomic = inst.get(
-            "ri_inst_is_atomic", inst.get("is_atomic", False)
-        )
-        entry.is_store_conditional = inst.get(
-            "ri_inst_is_store_conditional",
-            inst.get("is_store_conditional", False),
-        )
-        entry.inst_word = inst.get(
-            "ri_inst_static_opcode", inst.get("static_opcode", 0)
-        )
-        _is_lr = inst.get("ri_inst_is_lr", inst.get("is_lr", None))
+        entry.is_load = inst.ri_inst_is_load
+        entry.is_atomic = inst.ri_inst_is_atomic
+        entry.is_store_conditional = inst.ri_inst_is_store_conditional
+        entry.inst_word = inst.ri_inst_static_opcode
+        _is_lr = inst.ri_inst_is_lr
         if _is_lr is None:
             # Derive LR from the raw word: opcode 0x2f (AMO/LR/SC) funct5=0x2.
             _word = entry.inst_word
@@ -3049,12 +3056,10 @@ class ROBCL(Component):
             else:
                 _is_lr = False
         entry.is_lr = bool(_is_lr)
-        entry.strictly_ordered = inst.get("strictly_ordered", False)
-        entry.serialize_after = inst.get(
-            "ri_inst_serialize_after", inst.get("serialize_after", False)
-        )
-        entry.num_misc_dests = inst.get("num_misc_dests", 0)
-        idx = inst.get("dest_misc_reg_idx")
+        entry.strictly_ordered = inst.strictly_ordered
+        entry.serialize_after = inst.ri_inst_serialize_after
+        entry.num_misc_dests = inst.num_misc_dests
+        idx = inst.dest_misc_reg_idx
         if idx is not None:
             for m in range(s._cfg_max_misc_regs):
                 entry.dest_misc_reg_idx[m] = idx[m]
@@ -3078,24 +3083,17 @@ class ROBCL(Component):
         # (mcause = ri_inst_fault, mtval = ri_inst_fault_addr).  Normal
         # instructions have ri_inst_fault == 0 and WriteBack overwrites
         # entry.fault on execution faults — this path is inert for them.
-        _ri_fault = inst.get("ri_inst_fault", inst.get("fault", 0))
+        _ri_fault = inst.ri_inst_fault
         if _ri_fault:
             entry.fault = FaultInfo(
                 fault_valid=True,
                 fault_code=_ri_fault,
-                fault_addr=inst.get(
-                    "ri_inst_fault_addr", inst.get("fault_addr", 0)
-                )
-                or entry.pc,
+                fault_addr=inst.ri_inst_fault_addr or entry.pc,
                 # Q31(b): the full descriptor tails (mtval2/mtinst) of an
                 # I-side two-stage fault ride the fetch fault path here
                 # (0/0 on single-stage / synthesized faults).
-                fault_addr2=inst.get("ri_inst_fault_addr2", 0),
-                fault_inst=inst.get("ri_inst_fault_inst", 0),
+                fault_addr2=inst.ri_inst_fault_addr2,
+                fault_inst=inst.ri_inst_fault_inst,
             )
-        entry.branch_type = inst.get(
-            "ri_inst_branch_type", inst.get("branch_type", 0)
-        )
-        entry.is_uncond = inst.get(
-            "ri_inst_is_uncond", inst.get("is_uncond", False)
-        )
+        entry.branch_type = inst.ri_inst_branch_type
+        entry.is_uncond = inst.ri_inst_is_uncond

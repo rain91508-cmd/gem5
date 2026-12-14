@@ -80,12 +80,24 @@ from .interfaces.bpu_ipred_ifc import (
     IPredSpecUpdateReq,
     IPredSquashToReq,
 )
-from .storage_manager_cl import StorageManager
+from .storage_manager_cl import StorageManager, StorageManagerCfg
 
 
 def _ckpt_entry():
     """Factory for a default checkpoint entry."""
     return IPredChkptEntry()
+
+
+@dataclass(frozen=True)
+class SimpleIndirectPredictorCfg:
+    num_entries: int = 256
+    assoc: int = 4
+    tag_bits: int = 12
+    ghr_width: int = 20
+    path_hist_width: int = 12
+    inst_shift: int = 2
+    num_threads: int = 1
+    hist_depth: int = 64
 
 
 class SimpleIndirectPredictorCL(Component):
@@ -111,41 +123,31 @@ class SimpleIndirectPredictorCL(Component):
         Depth of the checkpoint SRAM.
     """
 
-    def construct(
-        s,
-        cfg_num_entries=256,
-        cfg_assoc=4,
-        cfg_tag_bits=12,
-        cfg_ghr_width=20,
-        cfg_path_hist_width=12,
-        cfg_inst_shift=2,
-        cfg_num_threads=1,
-        cfg_hist_depth=64,
-    ):
-        s.cfg_num_entries = cfg_num_entries
-        s.cfg_assoc = cfg_assoc
-        s.cfg_tag_bits = cfg_tag_bits
-        s.cfg_ghr_width = cfg_ghr_width
-        s.cfg_path_hist_width = cfg_path_hist_width
-        s.cfg_inst_shift = cfg_inst_shift
-        s.cfg_num_threads = cfg_num_threads
-        s.cfg_hist_depth = cfg_hist_depth
+    def construct(s, cfg: SimpleIndirectPredictorCfg = SimpleIndirectPredictorCfg()):
+        s.cfg_num_entries = cfg.num_entries
+        s.cfg_assoc = cfg.assoc
+        s.cfg_tag_bits = cfg.tag_bits
+        s.cfg_ghr_width = cfg.ghr_width
+        s.cfg_path_hist_width = cfg.path_hist_width
+        s.cfg_inst_shift = cfg.inst_shift
+        s.cfg_num_threads = cfg.num_threads
+        s.cfg_hist_depth = cfg.hist_depth
 
         # Derived parameters
         s.cfg_num_sets = s.cfg_num_entries // s.cfg_assoc
         if s.cfg_num_sets & (s.cfg_num_sets - 1) != 0:
             raise ValueError(
                 f"num_sets ({s.cfg_num_sets}) must be a power of 2 for AND-mask indexing. "
-                f"Adjust num_entries ({cfg_num_entries}) or assoc ({cfg_assoc})."
+                f"Adjust num_entries ({cfg.num_entries}) or assoc ({cfg.assoc})."
             )
         s.cfg_log2_num_sets = (
             (s.cfg_num_sets - 1).bit_length() if s.cfg_num_sets > 1 else 0
         )
 
         s._cfg_index_mask = s.cfg_num_sets - 1
-        s._cfg_tag_mask = (1 << cfg_tag_bits) - 1
-        s._cfg_ghr_mask = (1 << cfg_ghr_width) - 1
-        s._cfg_path_hist_mask = (1 << cfg_path_hist_width) - 1
+        s._cfg_tag_mask = (1 << cfg.tag_bits) - 1
+        s._cfg_ghr_mask = (1 << cfg.ghr_width) - 1
+        s._cfg_path_hist_mask = (1 << cfg.path_hist_width) - 1
         s._cfg_path_mask = s.cfg_num_sets - 1  # mask for path history update
 
         # --- Internal state ---
@@ -181,10 +183,23 @@ class SimpleIndirectPredictorCL(Component):
 
         # Checkpoint SRAM
         s.ckpt_sram = StorageManager(  # cl_check: allow=R30
-            cfg_depth=s.cfg_hist_depth,
-            cfg_num_threads=s.cfg_num_threads,
+            StorageManagerCfg(
+                depth=s.cfg_hist_depth,
+                num_threads=s.cfg_num_threads,
+                support_squash_at_idx=True,
+                max_allocs_per_cycle=8,
+                max_inserts_per_cycle=1,
+                max_squashes_per_cycle=1,
+                max_releases_per_cycle=1,
+                max_pops_per_cycle=1,
+                max_clears_per_cycle=1,
+                max_resets_per_cycle=1,
+                max_write_entries_per_cycle=1,
+                enable_peek_port=False,
+                max_peek_advances=1,
+                pair_tag="",
+            ),
             cfg_entry_factory=_ckpt_entry,
-            cfg_max_allocs_per_cycle=8,
         )
 
         # CallerIfcCL forwarding ports for StorageManager methods (R26)
@@ -308,8 +323,11 @@ class SimpleIndirectPredictorCL(Component):
                 s._pending_commit = req
 
         # --- Interfaces ---
+        def _checkpoint_empty_req(tid: int) -> bool:
+            return s.ckpt_is_empty(tid)
+
         s.checkpoint_empty_req = CalleeIfcCL(
-            method=lambda tid: s.ckpt_is_empty(tid),
+            method=_checkpoint_empty_req,
             rdy=lambda: True,
             Type=None,
         )

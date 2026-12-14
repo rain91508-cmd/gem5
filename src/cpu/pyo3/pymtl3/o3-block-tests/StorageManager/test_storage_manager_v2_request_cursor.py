@@ -30,7 +30,7 @@ def _sm(**kwargs):
     kwargs.setdefault("depth", 8)
     kwargs.setdefault("num_threads", 1)
     kwargs["entry_factory"] = _make_entry
-    kwargs["cfg_enable_peek_port"] = True
+    kwargs["enable_peek_port"] = True
     return make_storage_manager(**kwargs)
 
 

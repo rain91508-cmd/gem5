@@ -1215,7 +1215,7 @@ class TestIsBranchFromFetch:
 
 
 class TestDecodeErrorHandling:
-    """PTF-1: TypeError from pyisa decoder must NOT be silently swallowed.
+    """PTF-1: TypeError from the decode source must NOT be silently swallowed. (B.8: the decode source is now the static-table bridge sb_decode_opclass.)
 
     Hard constraint (project_memory): "Error handling must not silently
     swallow TypeErrors via try/except blocks". The current `except Exception`
@@ -1225,13 +1225,13 @@ class TestDecodeErrorHandling:
     """
 
     def test_typeerror_from_decoder_propagates(self, monkeypatch):
-        """PTF-1 RED: TypeError in decode_opClass must propagate, not be swallowed."""
+        """PTF-1 RED: TypeError in sb_decode_opclass must propagate, not be swallowed."""
         import o3.per_thread_fetch_cl as pt_module
 
         def _raise_typeerror(_machInst):
             raise TypeError("simulated decoder bug — wrong argument type")
 
-        monkeypatch.setattr(pt_module, "decode_opClass", _raise_typeerror)
+        monkeypatch.setattr(pt_module, "sb_decode_opclass", _raise_typeerror)
         pt = make_per_thread_fetch()
         with pytest.raises(TypeError, match="simulated decoder bug"):
             pt.build_inst(pc=0x1000, next_pc=0x1004, machInst=0x1234)
@@ -1248,7 +1248,7 @@ class TestDecodeErrorHandling:
         def _raise_keyerror(_machInst):
             raise KeyError("unknown opcode")
 
-        monkeypatch.setattr(pt_module, "decode_opClass", _raise_keyerror)
+        monkeypatch.setattr(pt_module, "sb_decode_opclass", _raise_keyerror)
         pt = make_per_thread_fetch()
         # Should NOT raise — KeyError is an expected decode failure
         inst = pt.build_inst(pc=0x1000, next_pc=0x1004, machInst=0x1234)

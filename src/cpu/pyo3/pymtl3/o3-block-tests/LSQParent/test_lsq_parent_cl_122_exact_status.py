@@ -194,9 +194,9 @@ class TestHasStoresPublishIsLive:
         # Make one spare entry write-eligible: up_clear's authoritative
         # recompute then yields storesToWB[0] == 1 at the next edge.
         entry = dut.sq_store.state_sq[0]
-        entry["valid"] = True
-        entry["canWB"] = True
-        entry["completed"] = False
+        entry.valid = True
+        entry.canWB = True
+        entry.completed = False
 
         dut.sim_tick()
         assert dut.sq_store.state_storesToWB[0] == 1
@@ -209,7 +209,7 @@ class TestHasStoresPublishIsLive:
 
         # Level down: the child stops reporting, the query follows in the
         # same cycle (a latch would stay True).
-        entry["valid"] = False
+        entry.valid = False
         dut.sim_tick()
         assert dut.sq_store.state_storesToWB[0] == 0
         assert dut.has_stores_to_wb() is False

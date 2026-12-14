@@ -68,8 +68,10 @@ input. Lane split is value & MASK64 / value >> 64 — exact in
 Python land.
 """
 
-from .read_operand_base_cl import ReadOperandBaseCL
+from .read_operand_base_cl import ReadOperandBaseCL, ReadOperandCfg
+from typing import List, Optional, Tuple
 from .interfaces.types import REG_CLASS_INT, REG_CLASS_VEC
+from .interfaces.inst_snapshot_ifc import InstSnapshot
 
 _MASK64 = (1 << 64) - 1
 
@@ -159,10 +161,10 @@ def _pack_layout(inst):
 class ReadOperandVectorCL(ReadOperandBaseCL):
     """Vector cluster ReadOperand (VV operand pack override)."""
 
-    def construct(s, **kwargs):
-        super().construct(**kwargs)
+    def construct(s, cfg: ReadOperandCfg = ReadOperandCfg()):
+        super().construct(cfg=cfg)
 
-        def _pack_operands(inst, operands, num_src):
+        def _pack_operands(inst: Optional[InstSnapshot], operands: List[int], num_src: int) -> Tuple[List[int], int]:
             """Pack a VEC_ALU_VV instruction's sources into the
             dialect's operands_data (see module docstring).
             Any other category — and any VV source shape outside
@@ -186,7 +188,7 @@ class ReadOperandVectorCL(ReadOperandBaseCL):
                 )
                 bq_hit, bq_data = s.bypass_query(
                     mask_reg.flat_index)
-                v0 = bq_data if bq_hit else s.rf_read(mask_reg)
+                v0 = int(bq_data) if bq_hit else s.rf_read(mask_reg)
                 val = operands[0] if num_src > 0 else 0
                 return [
                     val & _MASK64, (val >> 64) & _MASK64,
@@ -205,7 +207,7 @@ class ReadOperandVectorCL(ReadOperandBaseCL):
                 "the v0 phys reg exactly like phys_src_reg"
             )
             bq_hit, bq_data = s.bypass_query(mask_reg.flat_index)
-            v0 = bq_data if bq_hit else s.rf_read(mask_reg)
+            v0 = int(bq_data) if bq_hit else s.rf_read(mask_reg)
             lanes = [0] * 8
             lanes[4] = v0 & _MASK64
             lanes[5] = (v0 >> 64) & _MASK64
@@ -236,7 +238,7 @@ class ReadOperandVectorCL(ReadOperandBaseCL):
                 "phys_dest_reg"
             )
             bq_hit, bq_data = s.bypass_query(old_dest.flat_index)
-            old_vd = bq_data if bq_hit else s.rf_read(old_dest)
+            old_vd = int(bq_data) if bq_hit else s.rf_read(old_dest)
             while n_lanes < 11:
                 lanes = lanes + [0]
                 n_lanes += 1

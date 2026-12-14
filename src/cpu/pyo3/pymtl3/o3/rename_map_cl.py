@@ -50,7 +50,7 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-from .free_list_cl import FreeListCL
+from .free_list_cl import FreeListCL, FreeListCfg
 from .interfaces.commit_renamemap_ifc import (
     CommitRenameMapReq,
     CommitRenameMapResp,
@@ -85,6 +85,8 @@ from .interfaces.types import (
     RegId,
 )
 from .params import O3Params as P
+
+from typing import List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # BulkEntryData -- pre-allocated container for bypass/setEntry bulk payloads.
@@ -142,6 +144,19 @@ class CommitEntryData:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class RenameMapCfg:
+    num_phys_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = (P.NumPhysIntRegs, P.NumPhysFloatRegs, P.NumPhysVecRegs, P.NumPhysVecElemRegs, P.NumPhysVecPredRegs, P.NumPhysMatRegs, P.NumPhysCCRegs, P.NumPhysFFlagsRegs)
+    num_arch_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = tuple(P.arch_regs_per_class())
+    max_threads: int = P.MaxThreads
+    num_checkpoints: int = P.MaxCheckpoints
+    max_width: int = P.MaxWidth
+    max_src_regs: int = P.MaxSrcRegs
+    max_dest_regs: int = P.MaxDestRegs
+    commit_width: int = P.commitWidth
+    rob_max_entries: int = P.ROBSize
+
+
 class RenameMapCL(Component):
     """Rename Map Table -- Cycle-Level component.
 
@@ -177,53 +192,30 @@ class RenameMapCL(Component):
         free_req wired externally by parent)
     """
 
-    def construct(
-        s,
-        cfg_num_phys_regs_per_class=None,
-        cfg_num_arch_regs_per_class=None,
-        cfg_max_threads=P.MaxThreads,
-        cfg_num_checkpoints=P.MaxCheckpoints,
-        cfg_max_width=P.MaxWidth,
-        cfg_max_src_regs=P.MaxSrcRegs,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_commit_width=P.commitWidth,
-        cfg_rob_max_entries=P.ROBSize,
-    ):
+    def construct(s, cfg: RenameMapCfg = RenameMapCfg()):
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
         # ------------------------------------------------------------------
 
-        if cfg_num_phys_regs_per_class is None:
-            cfg_num_phys_regs_per_class = [
-                P.NumPhysIntRegs,  # 0: Int (256)
-                P.NumPhysFloatRegs,  # 1: Float (256)
-                P.NumPhysVecRegs,  # 2: Vec (256)
-                P.NumPhysVecElemRegs,  # 3: VecElem (32)
-                P.NumPhysVecPredRegs,  # 4: VecPred (32)
-                P.NumPhysMatRegs,  # 5: Mat (2)
-                P.NumPhysCCRegs,  # 6: CC (0)
-                P.NumPhysFFlagsRegs,  # 7: FFlags (64, D9)
-            ]
-        s._cfg_num_phys_regs_per_class = list(cfg_num_phys_regs_per_class)
+        s._cfg_num_phys_regs_per_class = list(cfg.num_phys_regs_per_class)
 
-        if cfg_num_arch_regs_per_class is None:
-            # RV64E WS-1: derive from the single top-level source
-            # (params.arch_regs_per_class -> NumArchIntRegs), not literals.
-            cfg_num_arch_regs_per_class = P.arch_regs_per_class()
-        s._cfg_num_arch_regs_per_class = list(cfg_num_arch_regs_per_class)
+        # RV64E WS-1: the default is derived from the single
+        # top-level source (the signature default above calls
+        # params.arch_regs_per_class -> NumArchIntRegs), not literals.
+        s._cfg_num_arch_regs_per_class = list(cfg.num_arch_regs_per_class)
 
-        s._cfg_max_threads = cfg_max_threads
-        s._cfg_num_checkpoints = cfg_num_checkpoints
-        s._cfg_max_width = cfg_max_width
-        s._cfg_max_src_regs = cfg_max_src_regs
-        s._cfg_max_dest_regs = cfg_max_dest_regs
-        s._cfg_commit_width = cfg_commit_width
+        s._cfg_max_threads = cfg.max_threads
+        s._cfg_num_checkpoints = cfg.num_checkpoints
+        s._cfg_max_width = cfg.max_width
+        s._cfg_max_src_regs = cfg.max_src_regs
+        s._cfg_max_dest_regs = cfg.max_dest_regs
+        s._cfg_commit_width = cfg.commit_width
         # P8 (plan-set 2026-09-25, ruling D7): per-thread ROB partition
         # size M — the modulus of the checkpoint tag's age function
         # age(e) = (A - e) mod M and of the extended distance
         # genDelta * M + age.  Supplied by Rename (same P-param formula as
         # the ROB's _make_max_entries).
-        s._cfg_rob_max_entries = cfg_rob_max_entries
+        s._cfg_rob_max_entries = cfg.rob_max_entries
         s._cfg_num_renameable_classes = 8
         s._cfg_squash_width = P.SquashWidth
         s._cfg_max_arch_regs = max(s._cfg_num_arch_regs_per_class)
@@ -247,7 +239,7 @@ class RenameMapCL(Component):
         # ------------------------------------------------------------------
 
         # cl_check: const_func
-        def _make_spec_map():
+        def _make_spec_map() -> List[List[List[Optional[PhysRegId]]]]:
             """Create initial speculative/architectural map.
 
             Spec Section 4.7: on reset, each arch reg (c, a) maps to
@@ -260,9 +252,9 @@ class RenameMapCL(Component):
             Pure helper (no .append, no comprehensions) — safe for
             @update_ff under fv-strict.
             """
-            result = [None] * s._cfg_max_threads
+            result = [[[None]]] * s._cfg_max_threads
             for _t in range(s._cfg_max_threads):
-                thread_map = [None] * s._cfg_num_renameable_classes
+                thread_map = [[None]] * s._cfg_num_renameable_classes
                 flat_offset = 0
                 for c in range(s._cfg_num_renameable_classes):
                     class_map = [None] * s._cfg_max_arch_regs
@@ -279,7 +271,7 @@ class RenameMapCL(Component):
             return result
 
         # cl_check: const_func
-        def _make_ckpt_map():
+        def _make_ckpt_map() -> List[List[List[Optional[PhysRegId]]]]:
             """Create checkpoint storage: all default PhysRegId entries.
 
             Spec Section 3.4: ckpt_map[slot][class][arch_idx] stores
@@ -289,9 +281,9 @@ class RenameMapCL(Component):
             Pure helper (no .append, no comprehensions) — safe for
             @update_ff under fv-strict.
             """
-            result = [None] * s._cfg_num_checkpoints
+            result = [[[None]]] * s._cfg_num_checkpoints
             for _slot in range(s._cfg_num_checkpoints):
-                slot_map = [None] * s._cfg_num_renameable_classes
+                slot_map = [[None]] * s._cfg_num_renameable_classes
                 for c in range(s._cfg_num_renameable_classes):
                     class_map = [None] * s._cfg_max_arch_regs
                     for a in range(s._cfg_max_arch_regs):
@@ -302,7 +294,7 @@ class RenameMapCL(Component):
             return result
 
         # cl_check: const_func
-        def _make_pin_count():
+        def _make_pin_count() -> List[List[List[int]]]:
             """Create pin counter array: all zeros.
 
             Spec Section 4.2: pin counters track pinned writes per
@@ -312,9 +304,9 @@ class RenameMapCL(Component):
             Pure helper (no .append, no comprehensions) — safe for
             @update_ff under fv-strict.
             """
-            result = [None] * s._cfg_max_threads
+            result = [[[0]]] * s._cfg_max_threads
             for _t in range(s._cfg_max_threads):
-                thread_count = [None] * s._cfg_num_renameable_classes
+                thread_count = [[0]] * s._cfg_num_renameable_classes
                 for c in range(s._cfg_num_renameable_classes):
                     thread_count[c] = [0] * s._cfg_max_arch_regs
                 result[_t] = thread_count
@@ -492,10 +484,14 @@ class RenameMapCL(Component):
         # registered or elaborated.
         # cl_check: allow=R30
         s.free_list = FreeListCL(  # cl_check: allow=R30
-            cfg_num_phys_regs_per_class=s._cfg_num_phys_regs_per_class,
-            cfg_max_threads=cfg_max_threads,
-            cfg_alloc_width=N_RENAME,
-            cfg_init_consumed_per_class=s._cfg_num_arch_regs_per_class,
+            cfg=FreeListCfg(
+                num_phys_regs_per_class=(s._cfg_num_phys_regs_per_class[0], s._cfg_num_phys_regs_per_class[1], s._cfg_num_phys_regs_per_class[2], s._cfg_num_phys_regs_per_class[3], s._cfg_num_phys_regs_per_class[4], s._cfg_num_phys_regs_per_class[5], s._cfg_num_phys_regs_per_class[6], s._cfg_num_phys_regs_per_class[7]),
+                max_threads=cfg.max_threads,
+                alloc_width=N_RENAME,
+                init_consumed_per_class=(s._cfg_num_arch_regs_per_class[0], s._cfg_num_arch_regs_per_class[1], s._cfg_num_arch_regs_per_class[2], s._cfg_num_arch_regs_per_class[3], s._cfg_num_arch_regs_per_class[4], s._cfg_num_arch_regs_per_class[5], s._cfg_num_arch_regs_per_class[6], s._cfg_num_arch_regs_per_class[7]),
+                trace_p180=False,
+                debug=False,
+            )
         )
 
         # ------------------------------------------------------------------
@@ -1892,7 +1888,11 @@ class RenameMapCL(Component):
             #     SKIPPED when FreeList has pending frees (FIP), since
             #     those regs are neither in the free list nor in the
             #     spec_map yet, causing false in_flight positives.
-            _has_pending_frees = any(s.free_list._pending_free_valid)
+            _has_pending_frees = False
+            for _pending_free_v in s.free_list._pending_free_valid:
+                if _pending_free_v:
+                    _has_pending_frees = True
+                    break
             if not _has_pending_frees:
                 for _c in range(s._cfg_num_renameable_classes):
                     if s._cfg_num_phys_regs_per_class[_c] == 0:

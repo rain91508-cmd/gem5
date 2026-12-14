@@ -9,7 +9,8 @@ ReadOperandMemCL overrides handoff routing for STA/STD/LDA.
 
 import os
 import sys
-from typing import Optional
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -32,6 +33,7 @@ from .interfaces.fu_complete_ifc import (
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
 from .interfaces.iq_issue_ifc import IQIssueReq
+from .interfaces.inst_snapshot_ifc import InstSnapshot
 from .interfaces.types import (
     REG_CLASS_FFLAGS,
     FaultInfo,
@@ -50,6 +52,13 @@ def _make_direct_fault_info(
         fault_addr2=fault_addr2,
         fault_inst=fault_inst,
     )
+
+
+@dataclass(frozen=True)
+class ReadOperandCfg:
+    max_src_regs: int = P.MaxSrcRegs
+    max_dest_regs: int = P.MaxDestRegs
+    max_threads: int = P.MaxThreads
 
 
 class ReadOperandBaseCL(Component):
@@ -127,20 +136,18 @@ class ReadOperandBaseCL(Component):
     # --- Layer 2-4: @update_once ---
     # Reads committed state_fromiq (set by @update_ff from previous
     # tick's fromIQ() calls). This is a 1-tick buffered path.
-    # CL 5-layer pattern: after processing, sets _pending_fromiq_clear
-    # (a next_ variable). @update_ff consumes the flag to clear
-    # state_fromiq, preserving 1-tick back-to-back latency via the
-    # rdy check that includes _pending_fromiq_clear.
+    # CL 5-layer pattern: after processing, sets _pending_fromiq_clear.
+    # The flag is a SAME-PHASE signal, not a next_ variable: RO's
+    # @update_once sets it and the IQ's _fromiq_rdy reads it in the
+    # same update phase (the RAW-mandated constraint in IEWCL orders
+    # ro_<X>.up_process before iq_<X>.up_process), which is what
+    # preserves 1-tick back-to-back latency; @update_ff then consumes
+    # the flag at the flip to clear state_fromiq.
 
-    def construct(
-        s,
-        cfg_max_src_regs=P.MaxSrcRegs,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_max_threads=P.MaxThreads,
-    ):
-        s.cfg_max_src_regs = cfg_max_src_regs
-        s.cfg_max_dest_regs = cfg_max_dest_regs
-        s.cfg_max_threads = cfg_max_threads
+    def construct(s, cfg: ReadOperandCfg = ReadOperandCfg()):
+        s.cfg_max_src_regs = cfg.max_src_regs
+        s.cfg_max_dest_regs = cfg.max_dest_regs
+        s.cfg_max_threads = cfg.max_threads
 
         # --- State ---
         # 1-tick buffered path: fromIQ() stores into pending_fromiq,
@@ -290,7 +297,7 @@ class ReadOperandBaseCL(Component):
 
         # --- Pack hook (overridden by ReadOperandVectorCL
         # --- and ReadOperandMemCL) ---
-        def _pack_operands(inst, operands, num_src):
+        def _pack_operands(inst: Optional[InstSnapshot], operands: List[int], num_src: int) -> Tuple[List[int], int]:
             """Default: identity — the req carries the source
             values exactly as read. ReadOperandVectorCL overrides
             this to pack a VEC_ALU_VV instruction's sources into
@@ -340,7 +347,7 @@ class ReadOperandBaseCL(Component):
                 src_flat = src_phys_reg.flat_index
                 bq_hit, bq_data = s.bypass_query(src_flat)
                 if bq_hit:
-                    operands[s_idx] = bq_data
+                    operands[s_idx] = int(bq_data)
                 elif src_phys_reg.reg_class == REG_CLASS_FFLAGS:
                     # D9: the fflags class's physical SRAM lives in
                     # CSRFileCL (2R+2W), not PhysRegFileCL. Read the

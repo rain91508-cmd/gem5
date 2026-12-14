@@ -29,9 +29,12 @@ _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
+from dataclasses import dataclass
+from typing import Tuple
+
 from pymtl3 import *
 
-from .commit_cl import CommitCL
+from .commit_cl import CommitCL, CommitCfg
 from .interfaces.backward_ctrl_ifc import (
     BackwardCtrlBus,
     CommitInfo,
@@ -42,12 +45,23 @@ from .interfaces.rename_rob_ifc import (
     RenameROBSquashWalkResp,
 )
 from .params import O3Params as P
-from .rename_cl import RenameCL
-from .rob_cl import ROBCL
+from .rename_cl import RenameCL, RenameCfg
+from .rob_cl import ROBCL, ROBCfg
 
 # ---------------------------------------------------------------------------
 # O3ControlCL
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class O3ControlCfg:
+    max_threads: int = P.MaxThreads
+    rob_size: int = P.ROBSize
+    rename_width: int = P.RenameWidth
+    commit_width: int = P.commitWidth
+    num_phys_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = (P.NumPhysIntRegs, P.NumPhysFloatRegs, P.NumPhysVecRegs, P.NumPhysVecElemRegs, P.NumPhysVecPredRegs, P.NumPhysMatRegs, P.NumPhysCCRegs, P.NumPhysFFlagsRegs)
+    num_arch_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = tuple(P.arch_regs_per_class())
+    initial_pc: int = 0
 
 
 class O3ControlCL(Component):
@@ -63,47 +77,66 @@ class O3ControlCL(Component):
       CallerIfcCL: rename_to_iew, backward_ctrl_out
     """
 
-    def construct(
-        s,
-        cfg_max_threads=P.MaxThreads,
-        cfg_rob_size=P.ROBSize,
-        cfg_rename_width=P.RenameWidth,
-        cfg_commit_width=P.commitWidth,
-        cfg_num_phys_regs_per_class=None,
-        cfg_num_arch_regs_per_class=None,
-        cfg_initial_pc=0,
-    ):
-        s._cfg_max_threads = cfg_max_threads
+    def construct(s, cfg: O3ControlCfg = O3ControlCfg()):
+        s._cfg_max_threads = cfg.max_threads
         s._cfg_squash_width = P.SquashWidth
 
         # ------------------------------------------------------------------
         # Sub-component instantiation
         # ------------------------------------------------------------------
 
-        _rename_kwargs = {
-            "cfg_rename_width": cfg_rename_width,
-            "cfg_max_threads": cfg_max_threads,
-            "cfg_rob_size": cfg_rob_size,
-        }
-        if cfg_num_phys_regs_per_class is not None:
-            _rename_kwargs["cfg_num_phys_regs_per_class"] = (
-                cfg_num_phys_regs_per_class
+        # The register geometry is carried by the bundle
+        # fields (their defaults are Rename's own defaults, so
+        # the values Rename receives are the ones its construct
+        # would have derived itself).
+        s.rename = RenameCL(  # cl_check: allow=R30
+            cfg=RenameCfg(
+                rename_width=cfg.rename_width,
+                max_threads=cfg.max_threads,
+                max_src_regs=P.MaxSrcRegs,
+                max_dest_regs=P.MaxDestRegs,
+                rob_size=cfg.rob_size,
+                iq_size=P.IQSize,
+                lq_size=P.LQSize,
+                sq_size=P.SQSize,
+                squash_width=P.SquashWidth,
+                num_phys_regs_per_class=cfg.num_phys_regs_per_class,
+                num_arch_regs_per_class=cfg.num_arch_regs_per_class,
+                insts_buf_size=16,
+                decode_to_rename_delay=1,
+                decode_width=P.MaxWidth,
+                comb_occupancy_readback=True,
+                num_checkpoints=-1,
+                squash_checkpoint_interval=P.SquashCheckpointInterval,
             )
-        if cfg_num_arch_regs_per_class is not None:
-            _rename_kwargs["cfg_num_arch_regs_per_class"] = (
-                cfg_num_arch_regs_per_class
-            )
-
-        s.rename = RenameCL(**_rename_kwargs)  # cl_check: allow=R30
+        )
         s.commit = CommitCL(  # cl_check: allow=R30
-            cfg_commit_width=cfg_commit_width,
-            cfg_max_threads=cfg_max_threads,
-            cfg_rob_size=cfg_rob_size,
-            cfg_initial_pc=cfg_initial_pc,
+            cfg=CommitCfg(
+                commit_width=cfg.commit_width,
+                max_threads=cfg.max_threads,
+                commit_policy=P.CommitPolicy,
+                trap_latency=P.trapLatency,
+                max_width=P.MaxWidth,
+                max_dest_regs=P.MaxDestRegs,
+                squash_width=P.SquashWidth,
+                rmap_squash_width=P.SquashWidth,
+                rob_size=cfg.rob_size,
+                num_sres=4,
+                initial_pc=cfg.initial_pc,
+            )
         )
         s.rob = ROBCL(  # cl_check: allow=R30
-            cfg_rob_size=cfg_rob_size,
-            cfg_max_threads=cfg_max_threads,
+            cfg=ROBCfg(
+                rob_size=cfg.rob_size,
+                max_threads=cfg.max_threads,
+                insert_width=P.InsertWidth,
+                commit_width=P.commitWidth,
+                squash_width=P.SquashWidth,
+                rob_policy=P.robPolicy,
+                smt_rob_threshold=P.smtROBThreshold,
+                num_checkpoints=P.MaxCheckpoints,
+                num_sres=4,
+            )
         )
 
         # ------------------------------------------------------------------

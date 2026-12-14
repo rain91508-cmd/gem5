@@ -545,9 +545,9 @@ class CommitTestHarness(Component):
     """
 
     def construct(s, **kwargs):
-        from o3.commit_cl import CommitCL
+        from o3.commit_cl import CommitCL, CommitCfg
 
-        s.commit = CommitCL(**kwargs)
+        s.commit = CommitCL(cfg=CommitCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in kwargs.items()}))
         s.rob_mock = MockROB(max_threads=kwargs.get("cfg_max_threads", 1))
         # Design A': Commit's IEW-squash guard reads the SRE shadow through
         # rob_sre_query.  Without this wire the CallerIfcCL is unconnected;

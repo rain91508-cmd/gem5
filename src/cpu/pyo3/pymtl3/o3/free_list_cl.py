@@ -57,9 +57,22 @@ from .interfaces.types import (
 )
 from .params import O3Params as P
 
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
 # ---------------------------------------------------------------------------
 # FreeListCL
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FreeListCfg:
+    num_phys_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = (P.NumPhysIntRegs, P.NumPhysFloatRegs, P.NumPhysVecRegs, P.NumPhysVecElemRegs, P.NumPhysVecPredRegs, P.NumPhysMatRegs, P.NumPhysCCRegs, P.NumPhysFFlagsRegs)
+    max_threads: int = P.MaxThreads
+    alloc_width: int = P.MaxWidth * P.MaxDestRegs
+    init_consumed_per_class: Tuple[int, int, int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0, 0, 0)
+    trace_p180: bool = False
+    debug: bool = False
 
 
 class FreeListCL(Component):
@@ -100,46 +113,23 @@ class FreeListCL(Component):
                      (fire-and-forget)
     """
 
-    def construct(
-        s,
-        cfg_num_phys_regs_per_class=None,
-        cfg_max_threads=P.MaxThreads,
-        cfg_alloc_width=None,
-        cfg_init_consumed_per_class=None,
-        cfg_trace_p180=False,
-        cfg_debug=False,
-    ):
+    def construct(s, cfg: FreeListCfg = FreeListCfg()):
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
         # ------------------------------------------------------------------
 
-        if cfg_num_phys_regs_per_class is None:
-            cfg_num_phys_regs_per_class = [
-                P.NumPhysIntRegs,  # 0: Int (256)
-                P.NumPhysFloatRegs,  # 1: Float (256)
-                P.NumPhysVecRegs,  # 2: Vec (256)
-                P.NumPhysVecElemRegs,  # 3: VecElem (32)
-                P.NumPhysVecPredRegs,  # 4: VecPred (32)
-                P.NumPhysMatRegs,  # 5: Mat (2)
-                P.NumPhysCCRegs,  # 6: CC (0)
-                P.NumPhysFFlagsRegs,  # 7: FFlags (64, D9)
-            ]
-        s._cfg_num_phys_regs_per_class = list(cfg_num_phys_regs_per_class)
-        s._cfg_max_threads = cfg_max_threads
-        if cfg_alloc_width is None:
-            cfg_alloc_width = P.MaxWidth * P.MaxDestRegs
-        s._cfg_alloc_width = cfg_alloc_width
+        s._cfg_num_phys_regs_per_class = list(cfg.num_phys_regs_per_class)
+        s._cfg_max_threads = cfg.max_threads
+        s._cfg_alloc_width = cfg.alloc_width
         s._cfg_num_renameable_classes = 8
         # Per-class consumed count (for initial arch mappings consumed by RenameMap)
-        if cfg_init_consumed_per_class is None:
-            cfg_init_consumed_per_class = [0] * 8
-        s._cfg_init_consumed_per_class = list(cfg_init_consumed_per_class)
+        s._cfg_init_consumed_per_class = list(cfg.init_consumed_per_class)
         # Debug trace gates (construct params, not environment variables):
         # cfg_trace_p180 enables the P180 alloc/free trace prints;
         # cfg_debug enables the watched-index alloc/free trace prints.
         # Both default off, matching the historical env-unset behaviour.
-        s._cfg_trace_p180 = cfg_trace_p180
-        s._cfg_debug = cfg_debug
+        s._cfg_trace_p180 = cfg.trace_p180
+        s._cfg_debug = cfg.debug
         s._cfg_max_phys_regs = max(s._cfg_num_phys_regs_per_class)
 
         N = s._cfg_alloc_width

@@ -32,6 +32,7 @@ from conftest import (
 from o3.interfaces.types import BranchType, TermKind
 from o3.btb_v2_cl import (
     BTBv2CL,
+    BTBv2Cfg,
     BTB_V2_TYPE_CALL,
     BTB_V2_TYPE_COND,
     BTB_V2_TYPE_DIRECT,
@@ -52,13 +53,29 @@ def align_down(pc, size=FT_SIZE):
     return pc - (pc % size)
 
 
-def make_btb(cfg_num_sets=1, cfg_ways=1, cfg_tag_bits=16, cfg_num_threads=1):
-    dut = BTBv2CL(
-        cfg_num_sets=cfg_num_sets,
-        cfg_ways=cfg_ways,
-        cfg_tag_bits=cfg_tag_bits,
-        cfg_num_threads=cfg_num_threads,
+def storage_records(bank, pc):
+    """The window's §3.6 STORAGE records from the bank's own
+    read path. BT2-3 (M1): window_req's resp records are the
+    §1.2 wire form (8 fields); the slot/is_valid assertions
+    read the storage layer that owns them."""
+    wbase = bank._align_down(pc)
+    set_idx = bank._win_index(wbase)
+    tag = bank._win_tag(wbase)
+    way = bank._find_way_state(bank._state_ways, set_idx, tag)
+    if way < 0:
+        return []
+    count = bank._read_way_count(bank._state_records, set_idx, way)
+    offs = bank._read_offsets_of_num(
+        bank._state_records, set_idx, way, count
     )
+    recs = bank._read_slot_records(
+        bank._state_records, set_idx, way, offs, count
+    )
+    return bank._read_trim(recs, count)
+
+
+def make_btb(cfg_num_sets=1, cfg_ways=1, cfg_tag_bits=16, cfg_num_threads=1):
+    dut = BTBv2CL(cfg=BTBv2Cfg(num_sets=cfg_num_sets, ways=cfg_ways, tag_bits=cfg_tag_bits, num_threads=cfg_num_threads))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -144,8 +161,9 @@ class TestBrTypeEncodingIsTheLandedBranchType:
         assert rr.count == 1
         assert rr.records[0].br_type == int(BranchType.Return)
         assert rr.records[0].target == 0, "a Return must consume no target slot"
-        assert rr.records[0].is_valid is False
-        assert rr.records[0].slot == 0
+        srr = storage_records(ret_btb.banks[ret_btb.bank_of(base)], base)
+        assert srr[0].is_valid is False
+        assert srr[0].slot == 0
 
         cond_btb = make_btb()
         install_type(cond_btb, base, BTB_V2_TYPE_COND, target=0xC0DE)
@@ -156,8 +174,9 @@ class TestBrTypeEncodingIsTheLandedBranchType:
         assert cr.count == 1
         assert cr.records[0].br_type == int(BranchType.DirectCond)
         assert cr.records[0].target == 0xC0DE
-        assert cr.records[0].is_valid is True
-        assert cr.records[0].slot > 0
+        scr = storage_records(cond_btb.banks[cond_btb.bank_of(base)], base)
+        assert scr[0].is_valid is True
+        assert scr[0].slot > 0
 
 
 # =====================================================================

@@ -169,7 +169,8 @@ def _dr_snap(inst):
 
 def make_frontend_v2(**kwargs):
     """Construct a composed v2 frontend, applied and reset."""
-    from o3.frontend_cl import FrontendV2
+    from o3.frontend_cl import FrontendV2, FrontendV2Cfg
+
 
     defaults = {
         "cfg_max_threads": 1,
@@ -185,7 +186,7 @@ def make_frontend_v2(**kwargs):
         "cfg_initial_pc": 0x1000,
     }
     defaults.update(kwargs)
-    dut = FrontendV2(**defaults)
+    dut = FrontendV2(cfg=FrontendV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (defaults).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

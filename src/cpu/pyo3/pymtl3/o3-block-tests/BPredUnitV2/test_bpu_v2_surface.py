@@ -25,10 +25,12 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import pytest  # noqa: E402
 
-# The stub's five CalleeIfcCL port names (BAC v2 §1.6 / BPU v2 §1.1-1.4).
+# The stub's CalleeIfcCL port names (BAC v2 §1.6 / BPU v2 §1.1-1.4;
+# BT3-A added the accept leg's port, §1.8).
 BPU_V2_PORT_SURFACE = {
     "btb_window_req",
     "predict_ft",
+    "predict_ft_accept",
     "update_req",
     "squash_req",
     "drain_complete_req",
@@ -37,10 +39,11 @@ BPU_V2_PORT_SURFACE = {
 
 def make_bpu_v2(**kwargs):
     """Construct a BPredUnitV2CL ready for interface calls."""
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
     from pymtl3 import DefaultPassGroup
 
-    dut = BPredUnitV2CL(**kwargs)
+    dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (kwargs).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -74,6 +77,7 @@ def test_bpu_v2_port_request_types_match_the_stub():
     dut = make_bpu_v2()
     assert dut.btb_window_req.Type is BTBWindowReq
     assert dut.predict_ft.Type is BPUPredictFTReq
+    assert dut.predict_ft_accept.Type is BPUPredictFTReq
     assert dut.update_req.Type is BPUUpdateReq
     assert dut.squash_req.Type is BPUSquashReq
 
@@ -91,11 +95,12 @@ def test_bpu_v2_construct_rejects_an_unknown_cpred_type():
     # pymtl3 re-runs `construct` at elaboration, so the gate fires there.
     # (`test_cpred_config_surface.py` is the L0 authority for this gate; this
     # is the surface-level cross-check.)
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
     from pymtl3 import DefaultPassGroup
 
     with pytest.raises(ValueError, match="cfg_cpred_type"):
-        dut = BPredUnitV2CL(cfg_cpred_type="tage")
+        dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(cpred_type="tage"))
         dut.apply(DefaultPassGroup())
 
 

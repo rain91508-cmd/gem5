@@ -24,7 +24,8 @@ State Invariants:
 import os
 import sys
 from enum import IntEnum
-from typing import List, Optional
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Path setup: pymtl3
@@ -75,7 +76,11 @@ from .interfaces.rename_scoreboard_vec_ifc import (
     RenameScoreboardSetReq,
     RenameScoreboardUnsetReq,
 )
-from .interfaces.rename_types import DynInstRename
+from .interfaces.rename_types import (
+    DynInstRename,
+    RenameInstRecord,
+    rename_inst_record_from_dyninst,
+)
 from .interfaces.renamemap_checkpoint_ifc import (
     RenameMapArchRestoreReq,
     RenameMapCheckpointRestoreReq,
@@ -89,7 +94,7 @@ from .interfaces.types import (
     RegId,
 )
 from .params import O3Params as P
-from .rename_map_cl import RenameMapCL
+from .rename_map_cl import RenameMapCL, RenameMapCfg
 
 # ---------------------------------------------------------------------------
 # Rename FSM states (Spec Section 6)
@@ -145,6 +150,27 @@ _status_name = {
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class RenameCfg:
+    rename_width: int = P.RenameWidth
+    max_threads: int = P.MaxThreads
+    max_src_regs: int = P.MaxSrcRegs
+    max_dest_regs: int = P.MaxDestRegs
+    rob_size: int = P.ROBSize
+    iq_size: int = P.IQSize
+    lq_size: int = P.LQSize
+    sq_size: int = P.SQSize
+    squash_width: int = P.SquashWidth
+    num_phys_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = (P.NumPhysIntRegs, P.NumPhysFloatRegs, P.NumPhysVecRegs, P.NumPhysVecElemRegs, P.NumPhysVecPredRegs, P.NumPhysMatRegs, P.NumPhysCCRegs, P.NumPhysFFlagsRegs)
+    num_arch_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = tuple(P.arch_regs_per_class())
+    insts_buf_size: int = 16
+    decode_to_rename_delay: int = 1
+    decode_width: int = P.MaxWidth
+    comb_occupancy_readback: bool = True
+    squash_checkpoint_interval: int = P.SquashCheckpointInterval
+    num_checkpoints: int = -1
+
+
 class RenameCL(Component):
     """Rename stage -- Cycle-Level component.
 
@@ -172,43 +198,23 @@ class RenameCL(Component):
                      cmt_fip_write (writes to Commit FIP buffer)
     """
 
-    def construct(
-        s,
-        cfg_rename_width=P.RenameWidth,
-        cfg_max_threads=P.MaxThreads,
-        cfg_max_src_regs=P.MaxSrcRegs,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_rob_size=P.ROBSize,
-        cfg_iq_size=P.IQSize,
-        cfg_lq_size=P.LQSize,
-        cfg_sq_size=P.SQSize,
-        cfg_squash_width=P.SquashWidth,
-        cfg_num_phys_regs_per_class=None,
-        cfg_num_arch_regs_per_class=None,
-        cfg_skid_buffer_max=None,
-        cfg_insts_buf_size=16,
-        cfg_decode_to_rename_delay=1,
-        cfg_decode_width=P.MaxWidth,
-        cfg_comb_occupancy_readback=True,
-        cfg_squash_checkpoint_interval=P.SquashCheckpointInterval,
-        cfg_num_checkpoints=None,
-    ):
+    def construct(s, cfg: RenameCfg = RenameCfg()):
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
         # ------------------------------------------------------------------
 
-        s._cfg_rename_width = cfg_rename_width
-        s._cfg_max_threads = cfg_max_threads
-        s._cfg_max_src_regs = cfg_max_src_regs
-        s._cfg_max_dest_regs = cfg_max_dest_regs
-        s._cfg_rob_size = cfg_rob_size
-        s._cfg_iq_size = cfg_iq_size
-        s._cfg_lq_size = cfg_lq_size
-        s._cfg_sq_size = cfg_sq_size
-        s._cfg_squash_width = cfg_squash_width
+        s._cfg_rename_width = cfg.rename_width
+        s._cfg_max_threads = cfg.max_threads
+        s._cfg_max_src_regs = cfg.max_src_regs
+        s._cfg_max_dest_regs = cfg.max_dest_regs
+        s._cfg_rob_size = cfg.rob_size
+        s._cfg_iq_size = cfg.iq_size
+        s._cfg_lq_size = cfg.lq_size
+        s._cfg_sq_size = cfg.sq_size
+        s._cfg_squash_width = cfg.squash_width
         s._cfg_max_width = P.MaxWidth
         # ADR 0005: checkpoint mandate parameters (Spec §3.9, §7).
-        s._cfg_squash_checkpoint_interval = cfg_squash_checkpoint_interval
+        s._cfg_squash_checkpoint_interval = cfg.squash_checkpoint_interval
         # P8 (plan-set 2026-09-25, ruling D7): per-thread ROB partition
         # size, computed with the SAME formula as the ROB's
         # _make_max_entries (rob_cl.py) from the shared P params.  Used as
@@ -216,22 +222,26 @@ class RenameCL(Component):
         # age(e) = (A - e) mod M and of the extended distance
         # genDelta * M + age.  Static config — no runtime plumbing needed.
         if P.robPolicy == "Partitioned":
-            _p8_threads = cfg_max_threads if cfg_max_threads > 0 else 1
-            _p8_max_e = cfg_rob_size // _p8_threads
+            _p8_threads = cfg.max_threads if cfg.max_threads > 0 else 1
+            _p8_max_e = cfg.rob_size // _p8_threads
         elif P.robPolicy == "Threshold" and P.smtROBThreshold > 0:
             _p8_max_e = P.smtROBThreshold
         else:  # "Dynamic" and any other policy: full ROB per thread
-            _p8_max_e = cfg_rob_size
-        s._cfg_rob_max_entries = _p8_max_e if _p8_max_e > 0 else cfg_rob_size
+            _p8_max_e = cfg.rob_size
+        s._cfg_rob_max_entries = _p8_max_e if _p8_max_e > 0 else cfg.rob_size
         # The checkpoint count is a function of THIS instance's ROB, not a
         # global: the pool must fit inside the (rob_idx, 2-bit gen) tag
         # window.  A caller that passes an explicit count is asserting a
         # design choice; the production core passes none and gets the max.
-        if cfg_num_checkpoints is None:
-            cfg_num_checkpoints = (
+        _num_checkpoints = (
+            cfg.num_checkpoints
+            if cfg.num_checkpoints >= 0
+            else (
                 P.CheckpointWindowCount * s._cfg_rob_max_entries - 1
-            ) // cfg_squash_checkpoint_interval
-        s._cfg_num_checkpoints = cfg_num_checkpoints
+            )
+            // cfg.squash_checkpoint_interval
+        )
+        s._cfg_num_checkpoints = _num_checkpoints
         # P8 (ruling D7): construction-time capacity check.  The checkpoint
         # tag is (rob_idx, 2-bit window generation), so the tag space spans
         # CheckpointWindowCount (= 4) ROB partitions; if the mandatory save
@@ -242,13 +252,13 @@ class RenameCL(Component):
         # At ROBSize 192 / Interval 16 this is 47 * 16 = 752 < 768;
         # 64 checkpoints (64 * 16 = 1024) must fail here.
         assert (
-            cfg_num_checkpoints * cfg_squash_checkpoint_interval
+            _num_checkpoints * cfg.squash_checkpoint_interval
             < P.CheckpointWindowCount * s._cfg_rob_max_entries
         ), (
             "P8 D7: checkpoint count x interval must stay inside the "
             "(rob_idx, 2-bit gen) tag window: "
-            f"{cfg_num_checkpoints} * {cfg_squash_checkpoint_interval} = "
-            f"{cfg_num_checkpoints * cfg_squash_checkpoint_interval} "
+            f"{_num_checkpoints} * {cfg.squash_checkpoint_interval} = "
+            f"{_num_checkpoints * cfg.squash_checkpoint_interval} "
             f">= {P.CheckpointWindowCount} * {s._cfg_rob_max_entries} = "
             f"{P.CheckpointWindowCount * s._cfg_rob_max_entries}"
         )
@@ -256,42 +266,29 @@ class RenameCL(Component):
         # When true (default), backward bus provides same-cycle occupancy
         # readback with write-bypass; shadow counters unused.
         # When false, Rename maintains shadow counters and cached state.
-        s._cfg_comb_occupancy_readback = cfg_comb_occupancy_readback
+        s._cfg_comb_occupancy_readback = cfg.comb_occupancy_readback
 
-        if cfg_num_phys_regs_per_class is None:
-            cfg_num_phys_regs_per_class = [
-                P.NumPhysIntRegs,
-                P.NumPhysFloatRegs,
-                P.NumPhysVecRegs,
-                P.NumPhysVecElemRegs,
-                P.NumPhysVecPredRegs,
-                P.NumPhysMatRegs,
-                P.NumPhysCCRegs,
-                P.NumPhysFFlagsRegs,
-            ]
-        s._cfg_num_phys_regs_per_class = list(cfg_num_phys_regs_per_class)
+        s._cfg_num_phys_regs_per_class = list(cfg.num_phys_regs_per_class)
 
-        if cfg_num_arch_regs_per_class is None:
-            # RV64E WS-1: derive from the single top-level source
-            # (params.arch_regs_per_class -> NumArchIntRegs), not literals.
-            cfg_num_arch_regs_per_class = P.arch_regs_per_class()
-        s._cfg_num_arch_regs_per_class = list(cfg_num_arch_regs_per_class)
+        # RV64E WS-1: the default is derived from the single
+        # top-level source (the signature default above calls
+        # params.arch_regs_per_class -> NumArchIntRegs), not literals.
+        s._cfg_num_arch_regs_per_class = list(cfg.num_arch_regs_per_class)
 
-        if cfg_skid_buffer_max is None:
-            cfg_skid_buffer_max = (
-                cfg_decode_to_rename_delay + 1
-            ) * cfg_decode_width
-        s._cfg_skid_buffer_max = cfg_skid_buffer_max
-        s._cfg_insts_buf_size = cfg_insts_buf_size
+        _skid_buffer_max = (
+            cfg.decode_to_rename_delay + 1
+        ) * cfg.decode_width
+        s._cfg_skid_buffer_max = _skid_buffer_max
+        s._cfg_insts_buf_size = cfg.insts_buf_size
 
         # ------------------------------------------------------------------
         # const_func helpers for initial array construction
         # ------------------------------------------------------------------
 
         # cl_check: const_func
-        def _make_empty_lists() -> List[List[DynInstRename]]:
+        def _make_empty_lists() -> List[List[DynInstDecodeRename]]:
             """Create a list of empty lists, one per thread."""
-            result = [None] * s._cfg_max_threads
+            result = [[]] * s._cfg_max_threads
             for i in range(s._cfg_max_threads):
                 result[i] = []
             return result
@@ -321,16 +318,20 @@ class RenameCL(Component):
         # registered or elaborated.
         # cl_check: allow=R30
         s.rename_map = RenameMapCL(  # cl_check: allow=R30
-            cfg_num_phys_regs_per_class=s._cfg_num_phys_regs_per_class,
-            cfg_num_arch_regs_per_class=s._cfg_num_arch_regs_per_class,
-            cfg_max_threads=cfg_max_threads,
-            cfg_num_checkpoints=s._cfg_num_checkpoints,
-            cfg_max_width=P.MaxWidth,
-            cfg_max_src_regs=s._cfg_max_src_regs,
-            cfg_max_dest_regs=s._cfg_max_dest_regs,
-            # P8 (ruling D7): the partition size M used by the rob_idx
-            # extended-distance checkpoint tag ranking.
-            cfg_rob_max_entries=s._cfg_rob_max_entries,
+            cfg=RenameMapCfg(
+                num_phys_regs_per_class=(s._cfg_num_phys_regs_per_class[0], s._cfg_num_phys_regs_per_class[1], s._cfg_num_phys_regs_per_class[2], s._cfg_num_phys_regs_per_class[3], s._cfg_num_phys_regs_per_class[4], s._cfg_num_phys_regs_per_class[5], s._cfg_num_phys_regs_per_class[6], s._cfg_num_phys_regs_per_class[7]),
+                num_arch_regs_per_class=(s._cfg_num_arch_regs_per_class[0], s._cfg_num_arch_regs_per_class[1], s._cfg_num_arch_regs_per_class[2], s._cfg_num_arch_regs_per_class[3], s._cfg_num_arch_regs_per_class[4], s._cfg_num_arch_regs_per_class[5], s._cfg_num_arch_regs_per_class[6], s._cfg_num_arch_regs_per_class[7]),
+                max_threads=cfg.max_threads,
+                num_checkpoints=s._cfg_num_checkpoints,
+                max_width=P.MaxWidth,
+                max_src_regs=s._cfg_max_src_regs,
+                max_dest_regs=s._cfg_max_dest_regs,
+                commit_width=P.commitWidth,
+                # P8 (ruling D7): the partition size M used by
+                # the rob_idx extended-distance checkpoint tag
+                # ranking.
+                rob_max_entries=s._cfg_rob_max_entries,
+            )
         )
 
         # ------------------------------------------------------------------
@@ -482,7 +483,11 @@ class RenameCL(Component):
         s._next_free_walk_done = [False] * s._cfg_max_threads
 
         # CallerIfcCL request buffer for rename_to_iew
-        s._next_caller_rename_to_iew_req = None
+        # cl_check: const_func
+        def _make_rename_to_iew_req_slot() -> Optional[RenameToIEWReq]:
+            return None
+
+        s._next_caller_rename_to_iew_req = _make_rename_to_iew_req_slot()
         s._next_caller_rename_to_iew_valid = False
 
         # ------------------------------------------------------------------
@@ -518,7 +523,7 @@ class RenameCL(Component):
         # Receives decoded instructions from Decode.
         # ------------------------------------------------------------------
 
-        def _decode_from_method(req):
+        def _decode_from_method(req: DecodeToRenameReq):
             """Receive DecodeToRenameReq from Decode.
 
             Spec reference: Rename_Block_Spec.md Section 1.1.
@@ -541,7 +546,7 @@ class RenameCL(Component):
         # Receives backward control bus signals.
         # ------------------------------------------------------------------
 
-        def _backward_ctrl_method(req):
+        def _backward_ctrl_method(req: BackwardCtrlBus):
             """Receive BackwardCtrlBus from backward bus.
 
             Spec reference: Rename_Block_Spec.md Section 1.9.
@@ -564,7 +569,7 @@ class RenameCL(Component):
         # Receives ROB squash walk entries (push model from ROB).
         # ------------------------------------------------------------------
 
-        def _rob_squash_walk_method(req):
+        def _rob_squash_walk_method(req: RenameROBSquashWalkResp):
             """Receive ROB squash walk entries from ROB.
 
             Spec reference: Rename_Block_Spec.md Section 1.7.
@@ -587,7 +592,7 @@ class RenameCL(Component):
         # ==================================================================
 
         # Rename -> IEW (Spec Section 1.2)
-        s.rename_to_iew = CallerIfcCL(Type=RenameToIEWReq)
+        s.rename_to_iew = CallerIfcCL(Type=None)
 
         # Rename -> Scoreboard query (Spec Section 1.5)
         s.sb_query = CallerIfcCL(Type=RenameScoreboardQueryResp)
@@ -759,7 +764,7 @@ class RenameCL(Component):
                 return _skid_count(tid)
             return _insts_count(tid)
 
-        def _queue_peek(source, tid, offset=0) -> Optional[DynInstRename]:
+        def _queue_peek(source, tid, offset=0) -> Optional[DynInstDecodeRename]:
             if source == "skid":
                 return _skid_peek(tid, offset)
             return _insts_peek(tid, offset)
@@ -2089,7 +2094,7 @@ class RenameCL(Component):
                     _, ri_inst = collected[inst_idx]
                     rob_insert_req.rob_insert_req_valid[inst_idx] = True
                     rob_insert_req.rob_insert_inst[inst_idx] = (
-                        ri_inst.to_dict()
+                        rename_inst_record_from_dyninst(ri_inst)
                     )
                     rob_insert_req.rob_insert_set_can_commit[inst_idx] = (
                         ri_inst.ri_inst_is_nop
@@ -2191,7 +2196,7 @@ class RenameCL(Component):
                     ] = True
                     s._pre_rename_to_iew_req.ri_insts[
                         to_iew_index + inst_idx
-                    ] = ri_inst.to_dict()
+                    ] = rename_inst_record_from_dyninst(ri_inst)
                 to_iew_index += num_accepted
                 s._pre_rename_to_iew_req.ri_size = to_iew_index
 
@@ -2451,7 +2456,9 @@ class RenameCL(Component):
 
                 # Reset CallerIfcCL buffer
                 s._next_caller_rename_to_iew_valid = False
-                s._next_caller_rename_to_iew_req = None
+                s._next_caller_rename_to_iew_req = (
+                    _make_rename_to_iew_req_slot()
+                )
             else:
                 # Commit next-state to state
                 for tid in range(s._cfg_max_threads):

@@ -30,6 +30,7 @@ from .interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     LSQExecuteRespBundle,
 )
+from .interfaces.compute_result_ifc import VecValue
 from .interfaces.types import (
     REG_CLASS_FFLAGS,
     FaultInfo,
@@ -37,6 +38,21 @@ from .interfaces.types import (
 )
 from .interfaces.wb_rob_ifc import WBToROBUpdate
 from .params import O3Params as P
+
+from dataclasses import dataclass
+from typing import List, Tuple
+
+
+@dataclass(frozen=True)
+class WriteBackCfg:
+    max_width: int = P.MaxWidth
+    max_dest_regs: int = P.MaxDestRegs
+    max_threads: int = P.MaxThreads
+    writeback_width_per_class: Tuple[int, int, int, int, int, int, int, int] = (P.WritebackWidth_Int, P.WritebackWidth_Float, P.WritebackWidth_Vec, P.WritebackWidth_VecElem, P.WritebackWidth_VecPred, P.WritebackWidth_Mat, P.WritebackWidth_CC, P.WritebackWidth_FFlags)
+    write_ports_per_class: Tuple[int, int, int, int, int, int, int, int] = (P.WritePorts_Int, P.WritePorts_Float, P.WritePorts_Vec, P.WritePorts_VecElem, P.WritePorts_VecPred, P.WritePorts_Mat, P.WritePorts_CC, P.WritePorts_FFlags)
+    resolve_drain_width: int = P.IssueWidth_Branch
+    control_width: int = P.WritebackWidth_Control
+    fflags_write_ports: int = P.WritePorts_FFlags
 
 
 class WriteBackCL(Component):
@@ -91,38 +107,21 @@ class WriteBackCL(Component):
         s.pending_issued[tid] += 1
 
 
-    def construct(
-        s,
-        cfg_max_width=P.MaxWidth,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_max_threads=P.MaxThreads,
-        cfg_writeback_width_per_class=None,
-        cfg_write_ports_per_class=None,
-        cfg_resolve_drain_width=P.IssueWidth_Branch,
-        cfg_control_width=P.WritebackWidth_Control,
-    ):
-        s.cfg_max_width = cfg_max_width
-        s.cfg_max_dest_regs = cfg_max_dest_regs
-        s.cfg_max_threads = cfg_max_threads
+    def construct(s, cfg: WriteBackCfg = WriteBackCfg()):
+        s.cfg_max_width = cfg.max_width
+        s.cfg_max_dest_regs = cfg.max_dest_regs
+        s.cfg_max_threads = cfg.max_threads
         # ADR-0057 §1/§3: the global WritebackWidth processing cap is
         # DELETED; Phase 2 spends per-class widths (this list) and the
         # per-thread Control width (cfg_control_width, for no-write /
         # faulting completions).  Phase 1's branch drain spends
         # cfg_resolve_drain_width per thread, independent of both.
-        if cfg_writeback_width_per_class is None:
-            cfg_writeback_width_per_class = list(
-                WriteBackCL._WRITEBACK_WIDTH_PER_CLASS
-            )
         s.cfg_writeback_width_per_class = list(
-            cfg_writeback_width_per_class
+            cfg.writeback_width_per_class
         )
-        s.cfg_resolve_drain_width = cfg_resolve_drain_width
-        s.cfg_control_width = cfg_control_width
-        if cfg_write_ports_per_class is None:
-            cfg_write_ports_per_class = list(
-                WriteBackCL._WRITE_PORTS_PER_CLASS
-            )
-        s.cfg_write_ports_per_class = list(cfg_write_ports_per_class)
+        s.cfg_resolve_drain_width = cfg.resolve_drain_width
+        s.cfg_control_width = cfg.control_width
+        s.cfg_write_ports_per_class = list(cfg.write_ports_per_class)
         s.cfg_flat_index_bases = list(WriteBackCL._FLAT_INDEX_BASES)
         s.cfg_num_reg_classes = WriteBackCL._NUM_REG_CLASSES
         # The three IEW interception channels (mispredict, resolve,
@@ -230,10 +229,19 @@ class WriteBackCL(Component):
         #     order (Phase 1's oldest-first drain).
         #   state_class_cand_count[cls]: occupied slots whose mask names
         #     cls — counts ONLY, for Phase 2's early exit.
-        s.state_cand_list = []
-        s.state_blist = []
-        for _tid in range(s.cfg_max_threads):
-            s.state_blist.append([])
+        # cl_check: const_func
+        def _make_cand_list() -> List[int]:
+            return []
+
+        # cl_check: const_func
+        def _make_blist() -> List[List[int]]:
+            result = []
+            for _tid in range(s.cfg_max_threads):
+                result.append([])
+            return result
+
+        s.state_cand_list = _make_cand_list()
+        s.state_blist = _make_blist()
         s.state_class_cand_count = [0] * s.cfg_num_reg_classes
         # Free-slot stack (ADR-0057 Supersessions: the insert-drop is an
         # explicit, counted point instead of a silent fall-through).
@@ -297,15 +305,29 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         # CallerIfcCL outputs
         # -------------------------------------------------------------------
-        s.rf_write = [
-            [CallerIfcCL() for _ in range(s.cfg_write_ports_per_class[cls])]
-            for cls in range(s.cfg_num_reg_classes)
-        ]
+        # cl_check: const_func
+        def _make_rf_write() -> List[List[CallerIfcCL]]:
+            return [
+                [
+                    CallerIfcCL()
+                    for _ in range(s.cfg_write_ports_per_class[cls])
+                ]
+                for cls in range(s.cfg_num_reg_classes)
+            ]
+
+        s.rf_write = _make_rf_write()
         # D9: fflags physical-register write ports — wired to the CSRFile's
         # fflags_write[w] CalleeIfcCL (the physical fflags SRAM lives in
         # CSRFileCL per D9-1). The fflags class has no PhysRegFile storage,
         # so its dest writes route here instead of rf_write.
-        s.fflags_write = [CallerIfcCL() for _ in range(P.WritePorts_FFlags)]
+        # cl_check: const_func
+        def _make_fflags_write() -> List[CallerIfcCL]:
+            return [
+                CallerIfcCL()
+                for _ in range(cfg.fflags_write_ports)
+            ]
+
+        s.fflags_write = _make_fflags_write()
         # ADR 0033 §10 Primary path: sb_setReg CallerIfcCL REMOVED from
         # WriteBack. FU/LSQ now fires sb_setReg directly at cycle N (the
         # completion cycle). WriteBack's role is narrowed to: rf_write,
@@ -342,7 +364,7 @@ class WriteBackCL(Component):
         # WB-NEW-1: buffers insert op → @update_ff applies to state.
         # -------------------------------------------------------------------
         def _fu_complete_method():
-            def method(bundle):
+            def method(bundle: FUCompleteBundle):
                 s._state_pending_completion_inserts.append(bundle)
                 s.pending_complete[bundle.tid] += 1
 
@@ -361,12 +383,18 @@ class WriteBackCL(Component):
         # 5 ReadOperand instances. The method body ignores the name.
         # -------------------------------------------------------------------
 
-        for cluster in ["int", "float", "branch", "vector", "mem"]:
-            setattr(
-                s,
-                f"ro_inst_issued_{cluster}",
-                CalleeIfcCL(method=s._ro_issued, rdy=lambda: True),
-            )
+        # (Declared statically, not via a setattr loop:
+        # the codon_cl harvest reads static assignments.)
+        s.ro_inst_issued_int = CalleeIfcCL(
+            method=s._ro_issued, rdy=lambda: True)
+        s.ro_inst_issued_float = CalleeIfcCL(
+            method=s._ro_issued, rdy=lambda: True)
+        s.ro_inst_issued_branch = CalleeIfcCL(
+            method=s._ro_issued, rdy=lambda: True)
+        s.ro_inst_issued_vector = CalleeIfcCL(
+            method=s._ro_issued, rdy=lambda: True)
+        s.ro_inst_issued_mem = CalleeIfcCL(
+            method=s._ro_issued, rdy=lambda: True)
 
         # -------------------------------------------------------------------
         # Layer 1: ic_squash CalleeIfcCL
@@ -411,7 +439,7 @@ class WriteBackCL(Component):
                                 "boundary position — the seqnum fallback "
                                 "was removed by directive"
                             )
-                        if getattr(b, "alloc_no", -1) > boundary_pos:
+                        if b.alloc_no > boundary_pos:
                             b.squashed = True
 
             return method
@@ -448,7 +476,7 @@ class WriteBackCL(Component):
         # WB-NEW-1: buffers insert op.
         # -------------------------------------------------------------------
         def _lsq_execute_resp_method():
-            def method(bundle):
+            def method(bundle: LSQExecuteRespBundle):
                 fu_bundle = bundle.to_fu_complete_bundle()
                 s._state_pending_completion_inserts.append(fu_bundle)
                 s.pending_complete[fu_bundle.tid] += 1
@@ -479,7 +507,7 @@ class WriteBackCL(Component):
         # WB-NEW-1: buffers insert op.
         # -------------------------------------------------------------------
         def _direct_complete_method():
-            def method(bundle):
+            def method(bundle: FUCompleteBundle):
                 s._state_pending_completion_inserts.append(bundle)
                 s.pending_complete[bundle.tid] += 1
 
@@ -497,15 +525,17 @@ class WriteBackCL(Component):
         # wrapper method (fresh _direct_complete_method() closure) so the
         # scheduler sees separate callees.  All append to the same
         # _state_pending_completion_inserts / pending_complete.
-        for _cluster in ("int", "float", "branch", "vector", "mem"):
-            setattr(
-                s,
-                f"direct_complete_{_cluster}",
-                CalleeIfcCL(
-                    method=_direct_complete_method(),
-                    rdy=lambda: True,
-                ),
-            )
+        # (Declared statically, as ro_inst_issued_* above.)
+        s.direct_complete_int = CalleeIfcCL(
+            method=_direct_complete_method(), rdy=lambda: True)
+        s.direct_complete_float = CalleeIfcCL(
+            method=_direct_complete_method(), rdy=lambda: True)
+        s.direct_complete_branch = CalleeIfcCL(
+            method=_direct_complete_method(), rdy=lambda: True)
+        s.direct_complete_vector = CalleeIfcCL(
+            method=_direct_complete_method(), rdy=lambda: True)
+        s.direct_complete_mem = CalleeIfcCL(
+            method=_direct_complete_method(), rdy=lambda: True)
 
         # -------------------------------------------------------------------
         # Layer 1: bypass_query CalleeIfcCL (ADR 0033 §10 Primary path)
@@ -531,7 +561,8 @@ class WriteBackCL(Component):
         # via a method call (not a combinational path through the
         # regfile macro).
         # -------------------------------------------------------------------
-        def _bypass_query_method(phys_reg_flat):
+        def _bypass_query_method(
+            phys_reg_flat: int) -> Tuple[bool, VecValue]:
             for slot in range(s.cfg_max_width):
                 bundle = s.next_completion_buf[slot]
                 if not bundle.valid:
@@ -590,15 +621,17 @@ class WriteBackCL(Component):
         # Each ReadOperand cluster queries BEFORE reading PhysRegFile to
         # resolve the 1-cycle value-bypass hazard (sb_setReg at N,
         # rf_write visible at N+2).
-        for _cluster in ("int", "float", "branch", "vector", "mem"):
-            setattr(
-                s,
-                f"bypass_query_{_cluster}",
-                CalleeIfcCL(
-                    method=_bypass_query_method,
-                    rdy=_bypass_query_rdy,
-                ),
-            )
+        # (Declared statically, as ro_inst_issued_* above.)
+        s.bypass_query_int = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy)
+        s.bypass_query_float = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy)
+        s.bypass_query_branch = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy)
+        s.bypass_query_vector = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy)
+        s.bypass_query_mem = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy)
 
         # -------------------------------------------------------------------
         # @update_once: read state_completion_buf, process completions
@@ -708,19 +741,11 @@ class WriteBackCL(Component):
                     # P7: position-domain wrong-path filter.
                     if (
                         s.state_squash_pos[tid]
-                        < getattr(b, "alloc_no", -1)
+                        < b.alloc_no
                         <= s.state_squash_max_pos[tid]
                     ):
                         continue
-                _b_an = getattr(b, "alloc_no", None)
-                # P7: the seqnum pick was REMOVED by directive — a branch
-                # bundle without its alloc position is a hard error.
-                if _b_an is None:
-                    raise RuntimeError(
-                        "P7: WB mispredict prescan branch bundle without an "
-                        f"alloc position (seq={b.seqnum}) — the seqnum "
-                        "fallback was removed by directive"
-                    )
+                _b_an = b.alloc_no
                 if (
                     _oldest_mispredict_pos[tid] is None
                     or _b_an < _oldest_mispredict_pos[tid]
@@ -742,13 +767,7 @@ class WriteBackCL(Component):
                             continue
                         # P7: the seqnum mark was REMOVED by directive — a
                         # bundle without its alloc position is a hard error.
-                        _b_an = getattr(b, "alloc_no", None)
-                        if _b_an is None:
-                            raise RuntimeError(
-                                "P7: WB younger-mark bundle without an "
-                                f"alloc position (seq={b.seqnum}) — the "
-                                "seqnum fallback was removed by directive"
-                            )
+                        _b_an = b.alloc_no
                         if _b_an > _oldest_mispredict_pos[tid]:
                             b.squashed = True
 
@@ -774,7 +793,7 @@ class WriteBackCL(Component):
                 # a position keep placement order among themselves).
                 for _alloc_no, _pos, slot in sorted(
                     (
-                        getattr(s.next_completion_buf[_sl], "alloc_no", -1),
+                        s.next_completion_buf[_sl].alloc_no,
                         _pos,
                         _sl,
                     )
@@ -808,7 +827,7 @@ class WriteBackCL(Component):
                             )
                         if (
                             s.state_squash_pos[tid]
-                            < getattr(bundle, "alloc_no", -1)
+                            < bundle.alloc_no
                             <= s.state_squash_max_pos[tid]
                         ):
                             _sq = True
@@ -840,10 +859,8 @@ class WriteBackCL(Component):
                             bundle.tid,
                             bundle.actual_target,
                             bundle.branch_taken,
-                            bundle.rob_idx
-                            if hasattr(bundle, "rob_idx")
-                            else 0,
-                            getattr(bundle, "sre_id", -1),
+                            bundle.rob_idx,
+                            bundle.sre_id,
                         )
                     s.pending_report_emitted[slot] = True
                     _drained += 1
@@ -885,7 +902,7 @@ class WriteBackCL(Component):
                     # P7: position-domain window.
                     if (
                         s.state_squash_pos[bundle.tid]
-                        < getattr(bundle, "alloc_no", -1)
+                        < bundle.alloc_no
                         <= s.state_squash_max_pos[bundle.tid]
                     ):
                         is_squashed = True
@@ -982,7 +999,7 @@ class WriteBackCL(Component):
                     # fault → ROB shared fault slot), wb_fault/
                     # wb_fault_detect forwarding to Commit, wakeup/
                     # wbOutstanding accounting (processed-slot marking).
-                    _fi_carrier = getattr(bundle, "fault_info", None)
+                    _fi_carrier = bundle.fault_info
                     _is_fault = bundle.fault_detect or (
                         _fi_carrier is not None and _fi_carrier.fault_valid
                     )
@@ -1085,11 +1102,9 @@ class WriteBackCL(Component):
                             bundle.actual_target,
                             bundle.branch_taken,
                             # P1: ROB slot identity for commit recovery.
-                            bundle.rob_idx
-                            if hasattr(bundle, "rob_idx")
-                            else 0,
+                            bundle.rob_idx,
                             # SRE-cancel: epoch id for the commit cancel test.
-                            getattr(bundle, "sre_id", -1),
+                            bundle.sre_id,
                         )
                     # ADR-0048 P2.2: report EVERY resolved branch, correct
                     # included -- training is no longer a mispredict-only event.
@@ -1154,8 +1169,6 @@ class WriteBackCL(Component):
                         # for traces.
                         _rob_update.wb_rob_update_rob_idx[_wb_slot] = (
                             bundle.rob_idx
-                            if hasattr(bundle, "rob_idx")
-                            else 0
                         )
                         _rob_update.wb_rob_update_tid[_wb_slot] = bundle.tid
                         _rob_update.wb_rob_update_set_completed[_wb_slot] = (
@@ -1174,7 +1187,7 @@ class WriteBackCL(Component):
                         # redirect PC for return-from-trap instructions
                         # (mret/sret/mnret). For ecall/ebreak, actual_target
                         # is 0 (redirect uses mtvec instead).
-                        _bundle_fi = getattr(bundle, "fault_info", None)
+                        _bundle_fi = bundle.fault_info
                         # G10-6 (2026-09-30): guard the FUPool fallback
                         # below. Contract: fault_detect with empty/invalid
                         # fault_info means an FU-sourced fault (ALU/CSR).
@@ -1325,10 +1338,8 @@ class WriteBackCL(Component):
                 s.state_bundle_is_branch = [False] * s.cfg_max_width
                 s.state_report_emitted = [False] * s.cfg_max_width
                 s.pending_report_emitted = [False] * s.cfg_max_width
-                s.state_cand_list = []
-                s.state_blist = []
-                for _tid in range(s.cfg_max_threads):
-                    s.state_blist.append([])
+                s.state_cand_list = _make_cand_list()
+                s.state_blist = _make_blist()
                 s.state_class_cand_count = [0] * s.cfg_num_reg_classes
                 s.state_free_slots = []
                 for _sl in range(s.cfg_max_width - 1, -1, -1):
@@ -1412,13 +1423,13 @@ class WriteBackCL(Component):
                             s.state_rob_squash_hold[_btid]
                             and s.state_squash_pos[_btid] is not None
                             and s.state_squash_pos[_btid]
-                            < getattr(bundle, "alloc_no", -1)
+                            < bundle.alloc_no
                             <= s.state_squash_max_pos[_btid]
                         ):
                             bundle.squashed = True
                     else:
                         # P7: position-domain insert mark.
-                        if getattr(bundle, "alloc_no", -1) > (
+                        if bundle.alloc_no > (
                             s.pending_squash_pos[_btid]
                         ):
                             bundle.squashed = True
@@ -1445,7 +1456,7 @@ class WriteBackCL(Component):
                         # and the dest-valid derivation folded in (only
                         # dests below dest_count, the producers'
                         # dest-valid-bit result, contribute).
-                        _fi_c = getattr(bundle, "fault_info", None)
+                        _fi_c = bundle.fault_info
                         _fault_c = bundle.fault_detect or (
                             _fi_c is not None and _fi_c.fault_valid
                         )
@@ -1629,12 +1640,21 @@ class WriteBackCL(Component):
             # same-cycle value-bypass ordering is not load-bearing for
             # direct_complete bundles (NoNeedFU / pre-exec-fault /
             # predicate-false carry no real dest data).
+            # SM static-members: the five direct_complete
+            # ports are enumerated explicitly (was a getattr
+            # loop over dynamic names).
             *(
                 c
-                for _c in ("int", "float", "branch", "vector", "mem")
+                for _port in (
+                    s.direct_complete_int,
+                    s.direct_complete_float,
+                    s.direct_complete_branch,
+                    s.direct_complete_vector,
+                    s.direct_complete_mem,
+                )
                 for c in (
-                    M(getattr(s, f"direct_complete_{_c}")) < U(up_process),
-                    M(getattr(s, f"direct_complete_{_c}").rdy) < U(up_process),
+                    M(_port) < U(up_process),
+                    M(_port.rdy) < U(up_process),
                 )
             ),
         )

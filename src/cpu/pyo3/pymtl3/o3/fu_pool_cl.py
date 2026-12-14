@@ -29,7 +29,8 @@ cl_checker --fv-strict compliance:
 import os
 import sys
 from enum import Enum
-from typing import List
+from dataclasses import dataclass, field
+from typing import List, Tuple
 
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
@@ -345,6 +346,25 @@ def _copy_vec_dest(bundle, extracted, dest_count):
     the channel was i64; the fold deleted the boundary.)"""
     bundle.result_data[0].valid = 0 < dest_count
     bundle.result_data[0].data = extracted.vec_dest_val
+
+
+@dataclass(frozen=True)
+class FUPoolCfg:
+    fu_config_int: List[Tuple[str, List[str], int, bool, int]] = field(
+        default_factory=lambda: P.FU_Int)
+    fu_config_float: List[Tuple[str, List[str], int, bool, int]] = field(
+        default_factory=lambda: P.FU_Float)
+    fu_config_branch: List[Tuple[str, List[str], int, bool, int]] = field(
+        default_factory=lambda: P.FU_Branch)
+    fu_config_vector: List[Tuple[str, List[str], int, bool, int]] = field(
+        default_factory=lambda: P.FU_Vector)
+    fu_config_mem: List[Tuple[str, List[str], int, bool, int]] = field(
+        default_factory=lambda: P.FU_Mem)
+    max_src_regs: int = P.MaxSrcRegs
+    max_dest_regs: int = P.MaxDestRegs
+    max_op_latency: int = P.MaxOpLatency
+    max_threads: int = P.MaxThreads
+    num_arch_int_regs: int = P.NumArchIntRegs
 
 
 class FUPoolCL(Component):
@@ -1235,41 +1255,29 @@ class FUPoolCL(Component):
     def _fu_operand_mem(s, req: FUOperandReq):
         return s._fu_operand_impl(Cluster.MEM, req)
 
-    def construct(
-        s,
-        cfg_fu_config_int=P.FU_Int,
-        cfg_fu_config_float=P.FU_Float,
-        cfg_fu_config_branch=P.FU_Branch,
-        cfg_fu_config_vector=P.FU_Vector,
-        cfg_fu_config_mem=P.FU_Mem,
-        cfg_max_src_regs=P.MaxSrcRegs,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_max_op_latency=P.MaxOpLatency,
-        cfg_max_threads=P.MaxThreads,
-        cfg_num_arch_int_regs=P.NumArchIntRegs,
-    ):
+    def construct(s, cfg: FUPoolCfg = FUPoolCfg()):
         # WS-2: config misa seed for the legalizers below (FUPool
         # applies them at execute, CSRFileCL re-applies at write;
         # both must legalize against the SAME configuration).
         s._cfg_misa_default = misa_seed_for_num_arch_int_regs(
-            cfg_num_arch_int_regs
+            cfg.num_arch_int_regs
         )
         # -------------------------------------------------------------------
         # Configuration (Spec §7). cfg_* prefix — only assigned in construct.
         # -------------------------------------------------------------------
         # Per-cluster FU configs: list of (name, opClasses, opLatency, pipelined, count)
-        s.cfg_fu_config_int = cfg_fu_config_int
-        s.cfg_fu_config_float = cfg_fu_config_float
-        s.cfg_fu_config_branch = cfg_fu_config_branch
-        s.cfg_fu_config_vector = cfg_fu_config_vector
-        s.cfg_fu_config_mem = cfg_fu_config_mem
+        s.cfg_fu_config_int = cfg.fu_config_int
+        s.cfg_fu_config_float = cfg.fu_config_float
+        s.cfg_fu_config_branch = cfg.fu_config_branch
+        s.cfg_fu_config_vector = cfg.fu_config_vector
+        s.cfg_fu_config_mem = cfg.fu_config_mem
 
         # Per-cluster NumFUs
-        s.cfg_num_fus_int = sum(fu[4] for fu in cfg_fu_config_int)
-        s.cfg_num_fus_float = sum(fu[4] for fu in cfg_fu_config_float)
-        s.cfg_num_fus_branch = sum(fu[4] for fu in cfg_fu_config_branch)
-        s.cfg_num_fus_vector = sum(fu[4] for fu in cfg_fu_config_vector)
-        s.cfg_num_fus_mem = sum(fu[4] for fu in cfg_fu_config_mem)
+        s.cfg_num_fus_int = sum(fu[4] for fu in cfg.fu_config_int)
+        s.cfg_num_fus_float = sum(fu[4] for fu in cfg.fu_config_float)
+        s.cfg_num_fus_branch = sum(fu[4] for fu in cfg.fu_config_branch)
+        s.cfg_num_fus_vector = sum(fu[4] for fu in cfg.fu_config_vector)
+        s.cfg_num_fus_mem = sum(fu[4] for fu in cfg.fu_config_mem)
 
         # Max FU count (for array sizing)
         s.cfg_max_num_fus = max(
@@ -1281,10 +1289,10 @@ class FUPoolCL(Component):
             1,
         )
 
-        s.cfg_max_src_regs = cfg_max_src_regs
-        s.cfg_max_dest_regs = cfg_max_dest_regs
-        s.cfg_max_op_latency = cfg_max_op_latency
-        s.cfg_max_threads = cfg_max_threads
+        s.cfg_max_src_regs = cfg.max_src_regs
+        s.cfg_max_dest_regs = cfg.max_dest_regs
+        s.cfg_max_op_latency = cfg.max_op_latency
+        s.cfg_max_threads = cfg.max_threads
 
         # ADR 0033 §9 Q12 + STA/STD dealloc-at-issue fast path buffer bound.
         # Worst case per cycle: ic_squash iterates ALL in-flight bundles
@@ -1306,11 +1314,11 @@ class FUPoolCL(Component):
                     latencies.append(op_lat)
             return latencies
 
-        s.cfg_fu_latency_int = _build_latency_list(cfg_fu_config_int)
-        s.cfg_fu_latency_float = _build_latency_list(cfg_fu_config_float)
-        s.cfg_fu_latency_branch = _build_latency_list(cfg_fu_config_branch)
-        s.cfg_fu_latency_vector = _build_latency_list(cfg_fu_config_vector)
-        s.cfg_fu_latency_mem = _build_latency_list(cfg_fu_config_mem)
+        s.cfg_fu_latency_int = _build_latency_list(cfg.fu_config_int)
+        s.cfg_fu_latency_float = _build_latency_list(cfg.fu_config_float)
+        s.cfg_fu_latency_branch = _build_latency_list(cfg.fu_config_branch)
+        s.cfg_fu_latency_vector = _build_latency_list(cfg.fu_config_vector)
+        s.cfg_fu_latency_mem = _build_latency_list(cfg.fu_config_mem)
 
         # Per-FU supported opClasses (flat list of lists per cluster)
         def _build_opclass_list(fu_config) -> List[List[str]]:
@@ -1321,11 +1329,11 @@ class FUPoolCL(Component):
                     opclasses.append(fu_opclasses)
             return opclasses
 
-        s.cfg_fu_opclasses_int = _build_opclass_list(cfg_fu_config_int)
-        s.cfg_fu_opclasses_float = _build_opclass_list(cfg_fu_config_float)
-        s.cfg_fu_opclasses_branch = _build_opclass_list(cfg_fu_config_branch)
-        s.cfg_fu_opclasses_vector = _build_opclass_list(cfg_fu_config_vector)
-        s.cfg_fu_opclasses_mem = _build_opclass_list(cfg_fu_config_mem)
+        s.cfg_fu_opclasses_int = _build_opclass_list(cfg.fu_config_int)
+        s.cfg_fu_opclasses_float = _build_opclass_list(cfg.fu_config_float)
+        s.cfg_fu_opclasses_branch = _build_opclass_list(cfg.fu_config_branch)
+        s.cfg_fu_opclasses_vector = _build_opclass_list(cfg.fu_config_vector)
+        s.cfg_fu_opclasses_mem = _build_opclass_list(cfg.fu_config_mem)
 
         # Drain state
         s.state_drain_int = 0
@@ -1764,13 +1772,7 @@ class FUPoolCL(Component):
                                 "position — the seqnum fallback was removed "
                                 "by directive"
                             )
-                        _b_an = getattr(b, "alloc_no", None)
-                        if _b_an is None:
-                            raise RuntimeError(
-                                "P7: FUPool in-flight bundle without an "
-                                f"alloc position (seq={b.seqnum}) — the "
-                                "seqnum fallback was removed by directive"
-                            )
+                        _b_an = b.alloc_no
                         if _b_an == boundary_pos:
                             # ADR 0033 §12 Q16: force-early-complete fires
                             # immediately, bypassing normal speculation timing.
@@ -1856,13 +1858,7 @@ class FUPoolCL(Component):
                                     "boundary position — the seqnum "
                                     "fallback was removed by directive"
                                 )
-                            _b_an = getattr(b, "alloc_no", None)
-                            if _b_an is None:
-                                raise RuntimeError(
-                                    "P7: FUPool pipeline bundle without an "
-                                    f"alloc position (seq={b.seqnum}) — the "
-                                    "seqnum fallback was removed by directive"
-                                )
+                            _b_an = b.alloc_no
                             if _b_an == boundary_pos:
                                 # ADR 0033 §12 Q16: force-early-complete fires
                                 # immediately for the matching instruction too.

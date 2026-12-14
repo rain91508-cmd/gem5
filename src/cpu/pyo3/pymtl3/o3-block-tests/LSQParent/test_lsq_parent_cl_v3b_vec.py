@@ -47,7 +47,7 @@ class TestVecLoadWalk:
         assert dut.vec_walkers[0] is not None
         assert dut.vec_lq_owner[lq_idx] == 0
         assert (
-            dut.dtlb_probe.state_in_flight[lq_idx]["vaddr"] == 0x1000
+            dut.dtlb_probe.state_in_flight[lq_idx].vaddr == 0x1000
         )
         dut.translate_result(lq_idx, 0x8000, FaultInfo(), False, 0)
         dut.sim_tick()  # divert to walker + fire DCache elem 0
@@ -81,7 +81,7 @@ class TestVecLoadWalk:
         assert (2, 3) in cap["frc"]
         assert dut.vec_walkers[0] is None
         dut.sim_tick()  # force_complete drains
-        assert dut.lq_core.state_lq[lq_idx]["completed"] is True
+        assert dut.lq_core.state_lq[lq_idx].completed is True
 
     def test_old_vd_seed_preserves_uncovered_elements(self):
         """V-5b: the walker seeds its assembly from the
@@ -225,12 +225,12 @@ class TestVecStoreWalk:
         dut.sim_tick()  # SQStore stages it + walk fires elem 0 xlate
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         assert (
-            dut.dtlb_probe.state_in_flight[sq_tag]["vaddr"] == 0x2000
+            dut.dtlb_probe.state_in_flight[sq_tag].vaddr == 0x2000
         )
         self._drive_walk(dut, sq_idx, sq_tag)
         entry = dut.sq_store.state_sq[sq_idx]
-        assert entry["vec_phase"] == "drain"
-        assert entry["eff_addr_valid"] is True
+        assert entry.vec_phase == "drain"
+        assert entry.eff_addr_valid is True
         dut.commit_stores(tid=0, youngest_seqnum=21)
         # Drain: ack each element as its request appears
         # (the per-thread in-flight cap may serialize them).
@@ -245,7 +245,7 @@ class TestVecStoreWalk:
                         idx=sq_idx, is_frag1=False, fault=0
                     )
                 )
-            if seen == 2 and dut.sq_store.state_sq[sq_idx]["completed"]:
+            if seen == 2 and dut.sq_store.state_sq[sq_idx].completed:
                 break
         assert seen == 2
         assert cap["stores"][0].phys_addr == 0xA000
@@ -256,10 +256,10 @@ class TestVecStoreWalk:
         # The second ack completed the store (store_complete
         # is a Layer-1 method - the flag is set by the ack
         # itself); the batch-pop then frees the entry.
-        assert dut.sq_store.state_sq[sq_idx]["completed"] is True
+        assert dut.sq_store.state_sq[sq_idx].completed is True
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.sq_store.state_sq[sq_idx]["valid"] is False
+        assert dut.sq_store.state_sq[sq_idx].valid is False
 
     def test_store_translation_fault_suppresses_writes(self):
         dut = make_lsq_parent()

@@ -19,8 +19,10 @@ are repacked into the static-ISA dialect's lane layout
 
 from pymtl3 import CallerIfcCL
 
-from .read_operand_base_cl import ReadOperandBaseCL
+from .read_operand_base_cl import ReadOperandBaseCL, ReadOperandCfg
+from typing import List, Optional, Tuple
 from .interfaces.iq_issue_ifc import MemUopType
+from .interfaces.inst_snapshot_ifc import InstSnapshot
 from .interfaces.types import REG_CLASS_INT, REG_CLASS_VEC
 
 _MASK64 = (1 << 64) - 1
@@ -68,8 +70,8 @@ def _lsu_layout(inst):
 class ReadOperandMemCL(ReadOperandBaseCL):
     """Memory cluster ReadOperand with STA/STD/LDA routing override."""
 
-    def construct(s, **kwargs):
-        super().construct(**kwargs)
+    def construct(s, cfg: ReadOperandCfg = ReadOperandCfg()):
+        super().construct(cfg=cfg)
         # LSQ execute_store_data, as a caller port: IEWCL wires it to
         # its own lsq_execute_store_data port (the pass-through to the
         # LSQ).  Unwired (standalone tests) the STD handoff is skipped.
@@ -113,7 +115,7 @@ class ReadOperandMemCL(ReadOperandBaseCL):
 
         s._route_handoff = _route_handoff
 
-        def _pack_operands(inst, operands, num_src):
+        def _pack_operands(inst: Optional[InstSnapshot], operands: List[int], num_src: int) -> Tuple[List[int], int]:
             """Pack a vec-LSU instruction's sources into the
             dialect's 8-lane operands_data (the generated
             arms' convention, static_isa_compute.py):
@@ -192,7 +194,7 @@ class ReadOperandMemCL(ReadOperandBaseCL):
                 )
                 bq_hit, bq_data = s.bypass_query(
                     old_dest.flat_index)
-                old_vd = bq_data if bq_hit else s.rf_read(old_dest)
+                old_vd = int(bq_data) if bq_hit else s.rf_read(old_dest)
                 lanes[6] = old_vd & _MASK64
                 lanes[7] = (old_vd >> 64) & _MASK64
             return lanes, 8

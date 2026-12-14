@@ -115,6 +115,8 @@ CL state-update discipline:
     StorageManager's own @update_ff.
 """
 
+from dataclasses import dataclass
+
 from pymtl3 import *
 
 
@@ -122,6 +124,26 @@ from pymtl3 import *
 # __VAND_FTQM_BEGIN__
 _VFTQ_MAP = {}
 # __VAND_FTQM_END__
+@dataclass(frozen=True)
+class StorageManagerCfg:
+    depth: int = 8
+    num_threads: int = 1
+    support_squash_at_idx: bool = True
+    max_allocs_per_cycle: int = 1
+    max_inserts_per_cycle: int = 1
+    max_squashes_per_cycle: int = 1
+    max_releases_per_cycle: int = 1
+    max_pops_per_cycle: int = 1
+    max_clears_per_cycle: int = 1
+    max_resets_per_cycle: int = 1
+    max_write_entries_per_cycle: int = 1
+    enable_peek_port: bool = False
+    max_peek_advances: int = 1
+# VAND-PAIR-BEGIN
+    pair_tag: str = ""
+# VAND-PAIR-END
+
+
 class StorageManagerCL(Component):
     """Fixed-depth linked-list SRAM manager with per-thread head/tail pointers.
 
@@ -135,29 +157,10 @@ class StorageManagerCL(Component):
 
     INVALID = -1  # Sentinel for empty linked list pointers
 
-    def construct(
-        s,
-        cfg_depth,
-        cfg_num_threads=1,
-        cfg_entry_factory=None,
-        cfg_support_squash_at_idx=True,
-        cfg_max_allocs_per_cycle=1,
-        cfg_max_inserts_per_cycle=1,
-        cfg_max_squashes_per_cycle=1,
-        cfg_max_releases_per_cycle=1,
-        cfg_max_pops_per_cycle=1,
-        cfg_max_clears_per_cycle=1,
-        cfg_max_resets_per_cycle=1,
-        cfg_max_write_entries_per_cycle=1,
-        cfg_enable_peek_port=False,
-        cfg_max_peek_advances=1,
-# VAND-PAIR-BEGIN
-        cfg_pair_tag="",
-# VAND-PAIR-END
-    ):
-        if cfg_depth & (cfg_depth - 1) != 0:
+    def construct(s, cfg: StorageManagerCfg, cfg_entry_factory=None):
+        if cfg.depth & (cfg.depth - 1) != 0:
             raise ValueError(
-                f"StorageManager depth must be a power of 2, got {cfg_depth}"
+                f"StorageManager depth must be a power of 2, got {cfg.depth}"
             )
         if cfg_entry_factory is None:
             # Default payload: a plain int. The payload is opaque to
@@ -169,15 +172,22 @@ class StorageManagerCL(Component):
             # a parent instantiation supplies a real factory.
             # Callers that need structured entries pass their own
             # factory; all in-tree users do.
+            # (Bundle program: this None guard STAYS - the priced
+            # signature-default form changed the payload typing at
+            # generation, so the factory keeps the None default +
+            # rebind as the program's single named factory
+            # exception, cfgbundle_pricing SS3.4.)
             cfg_entry_factory = lambda: 0
-        if not cfg_support_squash_at_idx:
-            cfg_max_inserts_per_cycle = 0
-            cfg_max_squashes_per_cycle = 0
+        _max_inserts_per_cycle = cfg.max_inserts_per_cycle
+        _max_squashes_per_cycle = cfg.max_squashes_per_cycle
+        if not cfg.support_squash_at_idx:
+            _max_inserts_per_cycle = 0
+            _max_squashes_per_cycle = 0
 
-        s._cfg_depth = cfg_depth
-        s._cfg_num_threads = cfg_num_threads
+        s._cfg_depth = cfg.depth
+        s._cfg_num_threads = cfg.num_threads
 # VAND-PAIR-BEGIN
-        _pair_tag = cfg_pair_tag
+        _pair_tag = cfg.pair_tag
         # Pairing is gated by the construct tag alone. (An earlier
         # form also read the PYO3_VAND_PAIR environment variable
         # here; env vars are for temporary debug/prototype use and
@@ -189,12 +199,12 @@ class StorageManagerCL(Component):
         # insert_after + release_head + squash_to + reset + clear), with
         # _pair_cur_n[0] as the write cursor / occupancy count (valid flag).
         _pair_cur_max = (
-            cfg_max_allocs_per_cycle
-            + cfg_max_inserts_per_cycle
-            + cfg_max_releases_per_cycle
-            + cfg_max_squashes_per_cycle
-            + cfg_max_resets_per_cycle
-            + cfg_max_clears_per_cycle
+            cfg.max_allocs_per_cycle
+            + _max_inserts_per_cycle
+            + cfg.max_releases_per_cycle
+            + _max_squashes_per_cycle
+            + cfg.max_resets_per_cycle
+            + cfg.max_clears_per_cycle
         )
         _pair_cur = [None] * _pair_cur_max
         _pair_cur_n = [0]
@@ -211,58 +221,58 @@ class StorageManagerCL(Component):
             """Create a fresh default entry (local helper avoids R32 external call in @update_ff)."""
             return cfg_entry_factory()
 
-        s._cfg_support_squash_at_idx = cfg_support_squash_at_idx
-        s._cfg_max_allocs = cfg_max_allocs_per_cycle
-        s._cfg_max_inserts = cfg_max_inserts_per_cycle
-        s._cfg_max_squashes = cfg_max_squashes_per_cycle
-        s._cfg_max_releases = cfg_max_releases_per_cycle
-        s._cfg_max_pops = cfg_max_pops_per_cycle
-        s._cfg_max_clears = cfg_max_clears_per_cycle
-        s._cfg_max_resets = cfg_max_resets_per_cycle
-        s._cfg_max_write_entries = cfg_max_write_entries_per_cycle
-        s._cfg_enable_peek_port = cfg_enable_peek_port
-        s._cfg_max_peek_advances = cfg_max_peek_advances
+        s._cfg_support_squash_at_idx = cfg.support_squash_at_idx
+        s._cfg_max_allocs = cfg.max_allocs_per_cycle
+        s._cfg_max_inserts = _max_inserts_per_cycle
+        s._cfg_max_squashes = _max_squashes_per_cycle
+        s._cfg_max_releases = cfg.max_releases_per_cycle
+        s._cfg_max_pops = cfg.max_pops_per_cycle
+        s._cfg_max_clears = cfg.max_clears_per_cycle
+        s._cfg_max_resets = cfg.max_resets_per_cycle
+        s._cfg_max_write_entries = cfg.max_write_entries_per_cycle
+        s._cfg_enable_peek_port = cfg.enable_peek_port
+        s._cfg_max_peek_advances = cfg.max_peek_advances
 
         # --- Payload SRAM ---
-        s._state_data = [_make_fresh_entry()] * cfg_depth
+        s._state_data = [_make_fresh_entry()] * cfg.depth
         # --- Link SRAM — log2(depth) bits per entry ---
-        s._state_nxt_ptr = [s.INVALID] * cfg_depth
+        s._state_nxt_ptr = [s.INVALID] * cfg.depth
 
         # --- Per-thread pointers ---
-        s._state_head = [s.INVALID] * cfg_num_threads
-        s._state_tail = [s.INVALID] * cfg_num_threads
+        s._state_head = [s.INVALID] * cfg.num_threads
+        s._state_tail = [s.INVALID] * cfg.num_threads
 
         # --- Count (only meaningful when cfg_support_squash_at_idx=False) ---
-        s._state_count = [0] * cfg_num_threads
+        s._state_count = [0] * cfg.num_threads
 
         # --- Global free list: initially all entries linked 0->1->2->...->N-1 ---
         s._state_free_head = 0
-        for i in range(cfg_depth - 1):
+        for i in range(cfg.depth - 1):
             s._state_nxt_ptr[i] = i + 1
-        s._state_nxt_ptr[cfg_depth - 1] = s.INVALID
+        s._state_nxt_ptr[cfg.depth - 1] = s.INVALID
 
         # --- _next_* shadow state (committed by @update_ff per 5-layer pattern) ---
         # IMPORTANT: _next_* initial values MUST match _state_* to prevent
         # @update_ff from committing stale values if it runs without
         # @update_once having re-initialized _next_* from _state_* first.
-        s._next_nxt_ptr = [0] * cfg_depth
-        for i in range(cfg_depth - 1):
+        s._next_nxt_ptr = [0] * cfg.depth
+        for i in range(cfg.depth - 1):
             s._next_nxt_ptr[i] = i + 1
-        s._next_nxt_ptr[cfg_depth - 1] = s.INVALID
-        s._next_head = [s.INVALID] * cfg_num_threads
-        s._next_tail = [s.INVALID] * cfg_num_threads
-        s._next_count = [0] * cfg_num_threads
+        s._next_nxt_ptr[cfg.depth - 1] = s.INVALID
+        s._next_head = [s.INVALID] * cfg.num_threads
+        s._next_tail = [s.INVALID] * cfg.num_threads
+        s._next_count = [0] * cfg.num_threads
         s._next_free_head = 0
 
         # --- Data update buffer: @update_once records which _state_data[] entries
         #     to update, @update_ff applies them.  Sized for worst case
         #     (reset all threads + allocs + write_entries + releases + pops). ---
         s._cfg_max_next_data_upd = (
-            cfg_depth * cfg_num_threads
-            + cfg_max_write_entries_per_cycle
-            + cfg_max_allocs_per_cycle
-            + cfg_max_releases_per_cycle
-            + cfg_max_pops_per_cycle
+            cfg.depth * cfg.num_threads
+            + cfg.max_write_entries_per_cycle
+            + cfg.max_allocs_per_cycle
+            + cfg.max_releases_per_cycle
+            + cfg.max_pops_per_cycle
         )
         s._next_data_upd_idx = [s.INVALID] * s._cfg_max_next_data_upd
         s._next_data_upd_val = [None] * s._cfg_max_next_data_upd
@@ -270,52 +280,52 @@ class StorageManagerCL(Component):
 
         # --- Pending allocation buffer (fixed-size arrays) ---
         # _pending_pa = pending allocs: parallel arrays indexed by slot [0, cfg_max_allocs_per_cycle)
-        s._pending_pa_tid = [0] * cfg_max_allocs_per_cycle
-        s._pending_pa_idx = [s.INVALID] * cfg_max_allocs_per_cycle
-        s._pending_pa_data = [None] * cfg_max_allocs_per_cycle
+        s._pending_pa_tid = [0] * cfg.max_allocs_per_cycle
+        s._pending_pa_idx = [s.INVALID] * cfg.max_allocs_per_cycle
+        s._pending_pa_data = [None] * cfg.max_allocs_per_cycle
         s._pending_pa_count = 0  # number of valid entries
 
         # --- Pending push_back buffer (FTQ mode) ---
         # _pending_pb = pending push_backs: parallel arrays indexed by slot [0, cfg_max_allocs_per_cycle)
-        s._pending_pb_tid = [0] * cfg_max_allocs_per_cycle
-        s._pending_pb_idx = [s.INVALID] * cfg_max_allocs_per_cycle
-        s._pending_pb_data = [None] * cfg_max_allocs_per_cycle
+        s._pending_pb_tid = [0] * cfg.max_allocs_per_cycle
+        s._pending_pb_idx = [s.INVALID] * cfg.max_allocs_per_cycle
+        s._pending_pb_data = [None] * cfg.max_allocs_per_cycle
         s._pending_pb_count = 0  # number of valid entries
 
         # --- Pending write_entry buffer ---
         # _pending_we = pending write_entry: at most cfg_max_write_entries_per_cycle per cycle
-        s._pending_we_idx = [s.INVALID] * cfg_max_write_entries_per_cycle
-        s._pending_we_data = [None] * cfg_max_write_entries_per_cycle
+        s._pending_we_idx = [s.INVALID] * cfg.max_write_entries_per_cycle
+        s._pending_we_data = [None] * cfg.max_write_entries_per_cycle
         s._pending_we_count = 0
 
         # --- Pending insert-after buffer (fixed-size arrays) ---
         # _pending_pi = pending inserts: parallel arrays indexed by slot [0, cfg_max_inserts_per_cycle)
-        s._pending_pi_tid = [0] * cfg_max_inserts_per_cycle
-        s._pending_pi_anchor = [s.INVALID] * cfg_max_inserts_per_cycle
-        s._pending_pi_idx = [s.INVALID] * cfg_max_inserts_per_cycle
-        s._pending_pi_data = [None] * cfg_max_inserts_per_cycle
+        s._pending_pi_tid = [0] * _max_inserts_per_cycle
+        s._pending_pi_anchor = [s.INVALID] * _max_inserts_per_cycle
+        s._pending_pi_idx = [s.INVALID] * _max_inserts_per_cycle
+        s._pending_pi_data = [None] * _max_inserts_per_cycle
         s._pending_pi_count = 0  # number of valid entries
 
         # --- Pending squash buffer (BPU mode) ---
-        s._pending_ps_tid = [0] * cfg_max_squashes_per_cycle
-        s._pending_ps_anchor = [s.INVALID] * cfg_max_squashes_per_cycle
+        s._pending_ps_tid = [0] * _max_squashes_per_cycle
+        s._pending_ps_anchor = [s.INVALID] * _max_squashes_per_cycle
         s._pending_ps_count = 0
 
         # --- Pending release_head buffer ---
-        s._pending_pr_tid = [0] * cfg_max_releases_per_cycle
+        s._pending_pr_tid = [0] * cfg.max_releases_per_cycle
         s._pending_pr_count = 0
 
         # --- Pending pop_front buffer (FTQ mode) ---
-        s._pending_pp_tid = [0] * cfg_max_pops_per_cycle
+        s._pending_pp_tid = [0] * cfg.max_pops_per_cycle
         s._pending_pp_count = 0
 
         # --- Pending clear buffer (FTQ mode) ---
-        s._pending_pc_tid = [0] * cfg_max_clears_per_cycle
+        s._pending_pc_tid = [0] * cfg.max_clears_per_cycle
         s._pending_pc_count = 0
 
         # --- Pending reset buffer ---
         # None = reset all, otherwise tid
-        s._pending_prst_tid = [None] * cfg_max_resets_per_cycle
+        s._pending_prst_tid = [None] * cfg.max_resets_per_cycle
         s._pending_prst_count = 0
 
         # --- Request-cursor (2nd read) port state (cfg_enable_peek_port) ---
@@ -326,8 +336,8 @@ class StorageManagerCL(Component):
         # the new head (Step 5).  The coupling this replaces -- an internal
         # read-stall that dropped the pop and deasserted rdy -- LOST the pop, which
         # is the deadlock ADR-0052 D6a measured.
-        s._state_peek_head = [s.INVALID] * cfg_num_threads
-        s._next_peek_head = [s.INVALID] * cfg_num_threads
+        s._state_peek_head = [s.INVALID] * cfg.num_threads
+        s._next_peek_head = [s.INVALID] * cfg.num_threads
         # --- ADR-0052 D13: the cursor's THIRD seat state ----------------------
         # `seat == INVALID` has to mean two different things, and they are
         # opposites:
@@ -341,15 +351,15 @@ class StorageManagerCL(Component):
         # `parked` carries the difference; `INVALID && !parked` is NEVER-SEATED.
         # A parked cursor names nothing and is re-seated by the next append that
         # lands past it -- never by reading the head.
-        s._state_peek_parked = [False] * cfg_num_threads
-        s._next_peek_parked = [False] * cfg_num_threads
+        s._state_peek_parked = [False] * cfg.num_threads
+        s._next_peek_parked = [False] * cfg.num_threads
         # Pending peek-advance buffer (fixed-size arrays)
-        s._pending_pp2_tid = [0] * cfg_max_peek_advances
+        s._pending_pp2_tid = [0] * cfg.max_peek_advances
         s._pending_pp2_count = 0
         # Pending peek-reset buffer (per tid; seats the cursor on the current
         # head in the same cycle, independent of the SM's clear/reset 1-cycle
         # commit latency). Idempotent per thread -- see peek_reset_method.
-        s._pending_ppr_tid = [0] * cfg_max_peek_advances
+        s._pending_ppr_tid = [0] * cfg.max_peek_advances
         s._pending_ppr_count = 0
 
         # ------------------------------------------------------------------
@@ -1640,85 +1650,85 @@ class StorageManagerCL(Component):
 # VAND-PAIR-END
             if s.reset:
                 # State variables — whole-array reset matching construct initial values
-                s._state_data = [_make_fresh_entry()] * cfg_depth
-                s._state_nxt_ptr = [s.INVALID] * cfg_depth
-                s._state_head = [s.INVALID] * cfg_num_threads
-                s._state_tail = [s.INVALID] * cfg_num_threads
-                s._state_count = [0] * cfg_num_threads
+                s._state_data = [_make_fresh_entry()] * cfg.depth
+                s._state_nxt_ptr = [s.INVALID] * cfg.depth
+                s._state_head = [s.INVALID] * cfg.num_threads
+                s._state_tail = [s.INVALID] * cfg.num_threads
+                s._state_count = [0] * cfg.num_threads
                 s._state_free_head = 0
                 # Free list initialization (separate from per-element reset)
-                for i in range(cfg_depth - 1):
+                for i in range(cfg.depth - 1):
                     s._state_nxt_ptr[i] = i + 1
-                s._state_nxt_ptr[cfg_depth - 1] = s.INVALID
+                s._state_nxt_ptr[cfg.depth - 1] = s.INVALID
                 if s._cfg_enable_peek_port:
-                    s._state_peek_head = [s.INVALID] * cfg_num_threads
-                    s._state_peek_parked = [False] * cfg_num_threads
+                    s._state_peek_head = [s.INVALID] * cfg.num_threads
+                    s._state_peek_parked = [False] * cfg.num_threads
 
                 # Next-state variables — MUST match _state_* values to prevent
                 # @update_ff from committing stale _next_* if @update_once
                 # hasn't re-initialized them from _state_* yet.
-                s._next_nxt_ptr = [0] * cfg_depth
-                for i in range(cfg_depth - 1):
+                s._next_nxt_ptr = [0] * cfg.depth
+                for i in range(cfg.depth - 1):
                     s._next_nxt_ptr[i] = i + 1
-                s._next_nxt_ptr[cfg_depth - 1] = s.INVALID
-                s._next_head = [s.INVALID] * cfg_num_threads
-                s._next_tail = [s.INVALID] * cfg_num_threads
-                s._next_count = [0] * cfg_num_threads
+                s._next_nxt_ptr[cfg.depth - 1] = s.INVALID
+                s._next_head = [s.INVALID] * cfg.num_threads
+                s._next_tail = [s.INVALID] * cfg.num_threads
+                s._next_count = [0] * cfg.num_threads
                 s._next_free_head = 0
                 s._next_data_upd_idx = [s.INVALID] * s._cfg_max_next_data_upd
                 s._next_data_upd_val = [None] * s._cfg_max_next_data_upd
                 s._next_data_upd_count = 0
                 if s._cfg_enable_peek_port:
-                    s._next_peek_head = [s.INVALID] * cfg_num_threads
+                    s._next_peek_head = [s.INVALID] * cfg.num_threads
                     # ADR-0052 D13 ruling 2's third seat state: a reset un-parks as
                     # well as un-seats, so a park from before the reset cannot name
                     # nothing on a freshly emptied chain.
-                    s._next_peek_parked = [False] * cfg_num_threads
+                    s._next_peek_parked = [False] * cfg.num_threads
                     # R17 fix: reset value must exactly match the construct
                     # initial value (`[0] * cfg_max_peek_advances`).
-                    s._pending_pp2_tid = [0] * cfg_max_peek_advances
+                    s._pending_pp2_tid = [0] * cfg.max_peek_advances
                     s._pending_pp2_count = 0
-                    s._pending_ppr_tid = [0] * cfg_max_peek_advances
+                    s._pending_ppr_tid = [0] * cfg.max_peek_advances
                     s._pending_ppr_count = 0
 
                 # Pending buffers — clear during reset (stale pending ops from before
                 # reset would assert-fail if consumed against freshly reset state)
-                s._pending_pa_tid = [0] * cfg_max_allocs_per_cycle
-                s._pending_pa_idx = [s.INVALID] * cfg_max_allocs_per_cycle
-                s._pending_pa_data = [None] * cfg_max_allocs_per_cycle
+                s._pending_pa_tid = [0] * cfg.max_allocs_per_cycle
+                s._pending_pa_idx = [s.INVALID] * cfg.max_allocs_per_cycle
+                s._pending_pa_data = [None] * cfg.max_allocs_per_cycle
                 s._pending_pa_count = 0
 
-                s._pending_pb_tid = [0] * cfg_max_allocs_per_cycle
-                s._pending_pb_idx = [s.INVALID] * cfg_max_allocs_per_cycle
-                s._pending_pb_data = [None] * cfg_max_allocs_per_cycle
+                s._pending_pb_tid = [0] * cfg.max_allocs_per_cycle
+                s._pending_pb_idx = [s.INVALID] * cfg.max_allocs_per_cycle
+                s._pending_pb_data = [None] * cfg.max_allocs_per_cycle
                 s._pending_pb_count = 0
 
                 s._pending_we_idx = [
                     s.INVALID
-                ] * cfg_max_write_entries_per_cycle
-                s._pending_we_data = [None] * cfg_max_write_entries_per_cycle
+                ] * cfg.max_write_entries_per_cycle
+                s._pending_we_data = [None] * cfg.max_write_entries_per_cycle
                 s._pending_we_count = 0
 
-                s._pending_pi_tid = [0] * cfg_max_inserts_per_cycle
-                s._pending_pi_anchor = [s.INVALID] * cfg_max_inserts_per_cycle
-                s._pending_pi_idx = [s.INVALID] * cfg_max_inserts_per_cycle
-                s._pending_pi_data = [None] * cfg_max_inserts_per_cycle
+                s._pending_pi_tid = [0] * _max_inserts_per_cycle
+                s._pending_pi_anchor = [s.INVALID] * _max_inserts_per_cycle
+                s._pending_pi_idx = [s.INVALID] * _max_inserts_per_cycle
+                s._pending_pi_data = [None] * _max_inserts_per_cycle
                 s._pending_pi_count = 0
 
-                s._pending_ps_tid = [0] * cfg_max_squashes_per_cycle
-                s._pending_ps_anchor = [s.INVALID] * cfg_max_squashes_per_cycle
+                s._pending_ps_tid = [0] * _max_squashes_per_cycle
+                s._pending_ps_anchor = [s.INVALID] * _max_squashes_per_cycle
                 s._pending_ps_count = 0
 
-                s._pending_pr_tid = [0] * cfg_max_releases_per_cycle
+                s._pending_pr_tid = [0] * cfg.max_releases_per_cycle
                 s._pending_pr_count = 0
 
-                s._pending_pp_tid = [0] * cfg_max_pops_per_cycle
+                s._pending_pp_tid = [0] * cfg.max_pops_per_cycle
                 s._pending_pp_count = 0
 
-                s._pending_pc_tid = [0] * cfg_max_clears_per_cycle
+                s._pending_pc_tid = [0] * cfg.max_clears_per_cycle
                 s._pending_pc_count = 0
 
-                s._pending_prst_tid = [None] * cfg_max_resets_per_cycle
+                s._pending_prst_tid = [None] * cfg.max_resets_per_cycle
                 s._pending_prst_count = 0
 
                 # R17: VAND-PAIR diag hand-off cell — reset to its construct

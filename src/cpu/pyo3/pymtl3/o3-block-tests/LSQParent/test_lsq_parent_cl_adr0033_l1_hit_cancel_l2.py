@@ -46,9 +46,9 @@ class TestLSQParentL1HitCancelsL2:
 
         # L2 shift register should be empty (no push on L1 hit)
         for i, slot in enumerate(dut.lq_core.state_l2_spec_shift_reg):
-            assert not slot["valid"], (
+            assert not slot.valid, (
                 f"L1 hit must NOT push to L2 shift register; "
-                f"slot[{i}] is valid with cluster_id={slot['cluster_id']}"
+                f"slot[{i}] is valid with cluster_id={slot.cluster_id}"
             )
 
     def test_l1_miss_pushes_to_l2_shift_register(self):
@@ -78,9 +78,9 @@ class TestLSQParentL1HitCancelsL2:
         found = False
         for i, slot in enumerate(dut.lq_core.state_l2_spec_shift_reg):
             if (
-                slot["valid"]
-                and slot["cluster_id"] == 4
-                and slot["iq_local_id"] == 7
+                slot.valid
+                and slot.cluster_id == 4
+                and slot.iq_local_id == 7
             ):
                 found = True
                 break

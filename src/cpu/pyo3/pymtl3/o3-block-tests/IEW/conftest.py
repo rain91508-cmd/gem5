@@ -67,9 +67,9 @@ def make_iew(**kwargs):
     Returns the IEWCL instance with all sub-components wired internally.
     External CallerIfcCL outputs have no-op .method callables attached.
     """
-    from o3.iew_cl import IEWCL
+    from o3.iew_cl import IEWCL, IEWCfg
 
-    dut = IEWCL(**kwargs)
+    dut = IEWCL(cfg=IEWCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in kwargs.items()}))
     dut.apply(DefaultPassGroup())
 
     # ADR 0045 (PSQ §3.5 amendment): the L1D §1.17 Sbuffer fence-gate term

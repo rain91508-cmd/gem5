@@ -41,7 +41,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import tick
-from o3.btb_bank_v2_cl import BTBBankV2CL
+from o3.btb_bank_v2_cl import BTBBankV2CL, BTBBankV2Cfg
+
 from o3.interfaces.bpu_btb_ifc_v2 import (
     last2byte_key,
     start_from_key,
@@ -76,15 +77,7 @@ def make_btb(
     `cfg_num_sets` rows, so the array's set numbering and the bank's local
     numbering are the same numbers (§3.6's index law with no bank field).
     """
-    dut = BTBBankV2CL(
-        cfg_num_sets=cfg_num_sets,
-        cfg_ways=cfg_ways,
-        cfg_tag_bits=cfg_tag_bits,
-        cfg_ft_size=cfg_ft_size,
-        cfg_num_threads=cfg_num_threads,
-        cfg_num_banks=1,
-        cfg_bank_id=0,
-    )
+    dut = BTBBankV2CL(cfg=BTBBankV2Cfg(num_sets=cfg_num_sets, ways=cfg_ways, tag_bits=cfg_tag_bits, ft_size=cfg_ft_size, num_threads=cfg_num_threads, num_banks=1, bank_id=0))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -178,6 +171,35 @@ def install_many(dut, base, members):
 def read(dut, pc, tid=0):
     """One `window_req` — the aligned window of `pc` (§1.2)."""
     return dut.window_req(BTBWindowReq(start_pc=pc, tid=tid))
+
+
+def storage_read(dut, pc, tid=0):
+    """The window's §3.6 STORAGE records (the slot/is_valid view),
+    read through the bank's own read path — the helper chain
+    `_window_req` runs before it resolves targets and converts
+    to the §1.2 wire form. BT2-3 (M1): resp.records are wire
+    records (8 fields); the slot assertions read the storage
+    layer that owns them, carrying the same values the resp
+    used to expose."""
+    wbase = dut._align_down(pc)
+    set_idx = dut._win_index(wbase)
+    tag = dut._win_tag(wbase)
+    way = dut._find_way_state(dut._state_ways, set_idx, tag)
+    if way < 0:
+        return []
+    count = dut._read_way_count(dut._state_records, set_idx, way)
+    offs = dut._read_offsets_of_num(dut._state_records, set_idx, way, count)
+    recs = dut._read_slot_records(
+        dut._state_records, set_idx, way, offs, count
+    )
+    return dut._read_trim(recs, count)
+
+
+def storage_cell(dut, pc, off):
+    for r in storage_read(dut, pc):
+        if r.offset == off:
+            return r
+    raise AssertionError(f"no storage record at offset {off}")
 
 
 def fill_window(dut, wbase, offsets, target0=0x9000):
@@ -441,7 +463,7 @@ def test_records_of_one_set_read_their_targets_from_the_shared_pool():
         0xA003,
     ]
     # ...and each of them holds a distinct slot in the 16-deep pool.
-    slots = sorted(r.slot for r in resp.records)
+    slots = sorted(r.slot for r in storage_read(btb, base))
     assert len(set(slots)) == 4
     assert all(1 <= sl <= SLOTS for sl in slots)
 
@@ -488,7 +510,9 @@ def test_same_address_slot_consuming_reinstall_reuses_its_slot():
     )
     resp = read(btb, base)
     assert resp.count == SLOTS
-    slot_before = {int(r.offset): int(r.slot) for r in resp.records}
+    slot_before = {
+        int(r.offset): int(r.slot) for r in storage_read(btb, base)
+    }
     assert len(set(slot_before.values())) == SLOTS  # pool is exactly full
     assert btb._free_slot_count(0) == 0
 
@@ -497,7 +521,13 @@ def test_same_address_slot_consuming_reinstall_reuses_its_slot():
     settle(btb)
     after = read(btb, base)
     assert after.count == SLOTS
-    got = {int(r.offset): (int(r.slot), int(r.target)) for r in after.records}
+    sgot = {
+        int(r.offset): int(r.slot) for r in storage_read(btb, base)
+    }
+    got = {
+        int(r.offset): (sgot[int(r.offset)], int(r.target))
+        for r in after.records
+    }
     # The re-installed record keeps ITS slot and carries the new target...
     assert got[5] == (slot_before[5], 0x9999), got[5]
     # ...and no sibling moved slot (nothing was stolen or double-claimed).
@@ -535,7 +565,7 @@ def test_evicting_a_slot_consumer_frees_its_slot():
     rb = read(btb, b)
     assert rb.count == 1
     assert rb.records[0].target == 0xBEEF
-    assert rb.records[0].is_valid is True
+    assert storage_read(btb, b)[0].is_valid is True
     # ...and the evicted window is gone, so its slots are the ones released.
     assert read(btb, a).count == 0
 
@@ -791,7 +821,7 @@ def test_return_and_indirect_records_consume_no_target_slot():
     ra = read(btb, a)
     assert ra.count == SLOTS
     assert all(r.is_indirect for r in ra.records)
-    assert all(r.slot == 0 for r in ra.records)
+    assert all(r.slot == 0 for r in storage_read(btb, a))
     assert all(r.target == 0 for r in ra.records)
 
     install_many(
@@ -802,7 +832,7 @@ def test_return_and_indirect_records_consume_no_target_slot():
     assert sorted(r.target for r in rb.records) == [
         0xB000 + off for off in range(SLOTS)
     ]
-    assert all(r.slot > 0 for r in rb.records)
+    assert all(r.slot > 0 for r in storage_read(btb, b))
 
 
 def test_direct_call_records_consume_a_slot_and_return_call_records_do_not():
@@ -835,10 +865,11 @@ def test_direct_call_records_consume_a_slot_and_return_call_records_do_not():
     resp = read(btb, base)
     assert resp.count == 2
     by_off = {r.offset: r for r in resp.records}
+    sby_off = {r.offset: r for r in storage_read(btb, base)}
     assert by_off[0].target == 0xD000
-    assert by_off[0].is_valid is True and by_off[0].slot > 0
+    assert sby_off[0].is_valid is True and sby_off[0].slot > 0
     assert by_off[1].target == 0
-    assert by_off[1].is_valid is False and by_off[1].slot == 0
+    assert sby_off[1].is_valid is False and sby_off[1].slot == 0
 
 
 # ---------------------------------------------------------------------------
@@ -927,7 +958,7 @@ def test_pool_depth_is_the_documented_null_plus_slots():
     install_many(btb, 0x000, [(0, {"target": 0xDEAD})])
     r = read(btb, 0x000)
     assert (
-        r.records[0].slot >= 1
+        storage_read(btb, 0x000)[0].slot >= 1
     ), "slot 0 is the null slot and is never handed out"
     assert r.records[0].target == 0xDEAD
 
@@ -1110,7 +1141,7 @@ def test_slot_consuming_record_without_a_slot_claim_fails_the_run():
     a = 0x000
     install(btb, a + 2 * 3, target=0xA000)
     settle(btb)
-    assert read(btb, a).records[0].slot >= 1
+    assert storage_read(btb, a)[0].slot >= 1
 
     # Fabricate the ghost: a slot-consuming class holding no slot claim.
     way = _way_of(btb, a)
@@ -1165,7 +1196,10 @@ def test_metadata_only_records_do_not_trip_the_slot_claim_assertion():
     )
     resp = read(btb, a)
     assert resp.count == 3
-    assert all(r.slot == 0 and r.is_valid is False for r in resp.records)
+    assert all(
+        r.slot == 0 and r.is_valid is False
+        for r in storage_read(btb, a)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1200,12 +1234,13 @@ def test_an_identical_reinstall_leaves_the_record_undisturbed():
     )
     settle(btb)
     before = _cell_of(read(btb, base), 5)
+    sbefore = storage_cell(btb, base, 5)
     snapshot = (
         before.offset,
         before.target,
         before.br_type,
-        before.slot,
-        before.is_valid,
+        sbefore.slot,
+        sbefore.is_valid,
     )
 
     install_at_slot(
@@ -1213,12 +1248,13 @@ def test_an_identical_reinstall_leaves_the_record_undisturbed():
     )
     settle(btb)
     after = _cell_of(read(btb, base), 5)
+    safter = storage_cell(btb, base, 5)
     assert (
         after.offset,
         after.target,
         after.br_type,
-        after.slot,
-        after.is_valid,
+        safter.slot,
+        safter.is_valid,
     ) == snapshot, "an agreeing re-install must not disturb the record"
 
 
@@ -1294,7 +1330,7 @@ def test_a_target_repair_keeps_the_slot_it_already_held():
         btb, base, 7, target=0x1111, br_type=int(BranchType.DirectCond)
     )
     settle(btb)
-    old_slot = _cell_of(read(btb, base), 7).slot
+    old_slot = storage_cell(btb, base, 7).slot
     assert old_slot > 0, "precondition: the record holds a pool slot"
 
     # The repair addresses the SAME record, which after ADR-0051 means the same
@@ -1306,7 +1342,7 @@ def test_a_target_repair_keeps_the_slot_it_already_held():
     settle(btb)
     rec = _cell_of(read(btb, base), 7)
     assert (
-        rec.slot == old_slot
+        storage_cell(btb, base, 7).slot == old_slot
     ), "the repair must reuse the slot, not claim one"
     assert rec.target == 0x2222
 

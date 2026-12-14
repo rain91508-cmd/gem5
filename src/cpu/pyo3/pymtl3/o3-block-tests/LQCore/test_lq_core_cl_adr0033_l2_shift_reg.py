@@ -71,21 +71,21 @@ class TestL2SpeculationShiftRegisterADR0033:
 
         # Simulate parent's push to L2 shift register at T_tlb
         push_slot = dut.state_l2_spec_shift_reg[-1]
-        push_slot["valid"] = True
-        push_slot["cluster_id"] = 4
-        push_slot["iq_local_id"] = 7
+        push_slot.valid = True
+        push_slot.cluster_id = 4
+        push_slot.iq_local_id = 7
 
         # Verify push: re-read slot[-1] to confirm persistence
         push_slot_after = dut.state_l2_spec_shift_reg[-1]
         assert (
-            push_slot_after["valid"] is True
+            push_slot_after.valid is True
         ), "L2 shift register push-side slot must be valid after push"
         assert (
-            push_slot_after["cluster_id"] == 4
-        ), f"Pushed cluster_id must be 4; got {push_slot_after['cluster_id']}"
+            push_slot_after.cluster_id == 4
+        ), f"Pushed cluster_id must be 4; got {push_slot_after.cluster_id}"
         assert (
-            push_slot_after["iq_local_id"] == 7
-        ), f"Pushed iq_local_id must be 7; got {push_slot_after['iq_local_id']}"
+            push_slot_after.iq_local_id == 7
+        ), f"Pushed iq_local_id must be 7; got {push_slot_after.iq_local_id}"
 
     def test_l2_shift_register_pop_fires_fu_early_complete(self):
         """After L2_HIT_LAT - ISS_LAT cycles, L2 pop fires fu_early_complete.
@@ -99,9 +99,9 @@ class TestL2SpeculationShiftRegisterADR0033:
 
         # T_tlb: push to slot[-1]
         push_slot = dut.state_l2_spec_shift_reg[-1]
-        push_slot["valid"] = True
-        push_slot["cluster_id"] = 4
-        push_slot["iq_local_id"] = 7
+        push_slot.valid = True
+        push_slot.cluster_id = 4
+        push_slot.iq_local_id = 7
         fired_acks.clear()
 
         # Tick 1: shift, entry at slot[0]; no pop yet
@@ -130,9 +130,9 @@ class TestL2SpeculationShiftRegisterADR0033:
 
         # Push to slot[-1]
         push_slot = dut.state_l2_spec_shift_reg[-1]
-        push_slot["valid"] = True
-        push_slot["cluster_id"] = 4
-        push_slot["iq_local_id"] = 7
+        push_slot.valid = True
+        push_slot.cluster_id = 4
+        push_slot.iq_local_id = 7
 
         # Tick twice to pop
         dut.sim_tick()
@@ -141,7 +141,7 @@ class TestL2SpeculationShiftRegisterADR0033:
 
         # Verify all slots released after pop
         for i, slot in enumerate(dut.state_l2_spec_shift_reg):
-            assert slot["valid"] is False, (
+            assert slot.valid is False, (
                 f"L2 shift register slot[{i}] must be released after pop; "
-                f"got valid={slot['valid']}"
+                f"got valid={slot.valid}"
             )

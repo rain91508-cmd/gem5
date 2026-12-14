@@ -43,21 +43,110 @@ from .interfaces.types import (
 )
 from .params import O3Params as P
 
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+
+@dataclass
+class DTLBProbeResult:
+    """R-5 (B.3): the typed form of a queued translate_result payload
+    (was a free-form dict in pending/state_result_queue)."""
+
+    tag: int = 0
+    paddr: int = 0
+    fault: FaultInfo = field(default_factory=FaultInfo)
+    l1_hit: bool = False
+    l1_data: int = 0
+    epoch: int = 0
+    hint: int = 0
+    stale_epoch: bool = False
+    capture_stale: bool = False
+
+
+@dataclass
+class DTLBProbeEntry:
+    """BT2-2: the typed form of one in-flight DTLB probe entry
+    (was a free-form dict born in _make_in_flight). The five
+    stamp fields are written post-birth (req_era at activation,
+    resp_* when the DTLB response is captured); every read of
+    them in the dict form went through .get(k, default), and
+    the field defaults below are exactly those defaults."""
+
+    active: bool = False
+    vaddr: int = 0
+    tid: int = 0
+    is_load: bool = True
+    l1_probed: bool = False
+    l1_hit: bool = False
+    l1_data: int = 0
+    paddr: int = 0
+    fault: int = 0
+    dtlb_done: bool = False
+    result_sent: bool = False
+    l1_cancelled: bool = False
+    ident: int = 0
+    req_era: int = 0
+    resp_epoch: int = 0
+    resp_hint: int = 0
+    resp_stale_epoch: bool = False
+    resp_capture_stale: bool = False
+
+
+
+@dataclass
+class PendingTranslateReq:
+    """BT2-2: the typed form of a queued translate_req payload
+    (was a free-form dict in pending_translate_reqs). era=None
+    is the untracked legacy/TLBI contract."""
+
+    tag: int = 0
+    vaddr: int = 0
+    tid: int = 0
+    is_load: bool = False
+    force_virt: bool = False
+    ident: int = 0
+    era: Optional[int] = None
+
+
+@dataclass
+class PendingDTLBResp:
+    """BT2-2: the typed form of a queued dtlb_resp payload
+    (was a free-form dict in pending_dtlb_resps)."""
+
+    tag: int = 0
+    paddr: int = 0
+    fault: FaultInfo = field(default_factory=FaultInfo)
+    miss: bool = False
+    epoch: int = 0
+    hint: int = 0
+
+
+@dataclass
+class PendingL1Resp:
+    """BT2-2: the typed form of a queued dcache_va_probe_resp
+    payload (was a free-form dict in pending_l1_resps)."""
+
+    tag: int = 0
+    hit: bool = False
+    data: int = 0
+
+
+@dataclass(frozen=True)
+class DTLBProbeCfg:
+    lq_size: int = P.LQSize
+    sq_size: int = P.SQSize
+    max_threads: int = P.MaxThreads
+    DTLBPorts: int = 1
+
 
 class DTLBProbeCL(Component):
     """DTLB + VIPT L1 probe sub-block (Spec: DTLBProbeCL_SubBlock_Spec.md)."""
 
-    def construct(
-        s,
-        cfg_lq_size=P.LQSize,
-        cfg_sq_size=P.SQSize,
-        cfg_max_threads=P.MaxThreads,
-        cfg_DTLBPorts=1,
-    ):  # GAP-R3-5: DTLB port count
-        s.cfg_lq_size = cfg_lq_size
-        s.cfg_sq_size = cfg_sq_size
-        s.cfg_max_threads = cfg_max_threads
-        s.cfg_DTLBPorts = cfg_DTLBPorts  # GAP-R3-5
+    def construct(s, cfg: DTLBProbeCfg = DTLBProbeCfg()):
+        s.cfg_lq_size = cfg.lq_size
+        s.cfg_sq_size = cfg.sq_size
+        s.cfg_max_threads = cfg.max_threads
+        s.cfg_DTLBPorts = cfg.DTLBPorts  # GAP-R3-5
         # Tag space is global (cfg_lq_size + cfg_sq_size) — already accommodates
         # MaxThreads since LQ/SQ arrays are per-thread partitioned shared arrays
         # (Spec §2.1). Tags encode global indices; tid stored per in-flight entry.
@@ -68,30 +157,13 @@ class DTLBProbeCL(Component):
         # quadrants has max(cfg_lq_size, cfg_sq_size) possible indices.
         # Total tag space = 4 * max(cfg_lq_size, cfg_sq_size) = 128 for
         # default LQSize=SQSize=32.
-        s.cfg_max_tags = 4 * max(cfg_lq_size, cfg_sq_size)
+        s.cfg_max_tags = 4 * max(cfg.lq_size, cfg.sq_size)
 
         # cl_check: const_func
         def _make_in_flight():
             result = [None] * s.cfg_max_tags
             for i in range(s.cfg_max_tags):
-                result[i] = {
-                    "active": False,
-                    "vaddr": 0,
-                    "tid": 0,
-                    "is_load": True,
-                    "l1_probed": False,
-                    "l1_hit": False,
-                    "l1_data": 0,
-                    "paddr": 0,
-                    "fault": 0,
-                    "dtlb_done": False,
-                    "result_sent": False,
-                    "l1_cancelled": False,
-                    # Gap 2: requesting instruction identity (rob_idx,
-                    # no-seqnum rule) — the tie the response's echoed
-                    # tlb_hint is checked against.
-                    "ident": 0,
-                }
+                result[i] = DTLBProbeEntry()
             return result
 
         s.state_in_flight = _make_in_flight()
@@ -149,8 +221,12 @@ class DTLBProbeCL(Component):
         # replaces the single-slot pending_result_*/state_result_* scalars;
         # the ROUND-3 FIX deferral latch (l1_result_ready + drain pass) is
         # gone with the slot contention it worked around.
-        s.pending_result_queue = []
-        s.state_result_queue = []
+        # cl_check: const_func
+        def _make_result_queue() -> List[DTLBProbeResult]:
+            return []
+
+        s.pending_result_queue = _make_result_queue()
+        s.state_result_queue = _make_result_queue()
         # Number of results up_fire_result sent this tick (written by
         # @update_once, consumed by up_clear to slice the queue).
         s.pending_fire_count = 0
@@ -184,18 +260,21 @@ class DTLBProbeCL(Component):
             # historical dequeue-time stamp (the TLBI stale-scan path has
             # no creation record — plan-gap note in _docs_delta).
             def method(
-                tag, vaddr, tid, is_load, force_virt=False, ident=0, era=None
+                tag,
+                vaddr,
+                tid,
+                is_load: bool,
+                force_virt: bool = False,
+                ident=0,
+                era: Optional[int] = None,
             ):
                 s.pending_translate_reqs.append(
-                    {
-                        "tag": tag,
-                        "vaddr": vaddr,
-                        "tid": tid,
-                        "is_load": is_load,
-                        "force_virt": force_virt,
-                        "ident": ident,
-                        "era": era,
-                    }
+                    PendingTranslateReq(
+                        tag=tag, vaddr=vaddr, tid=tid,
+                        is_load=is_load,
+                        force_virt=force_virt, ident=ident,
+                        era=era,
+                    )
                 )
 
             return method
@@ -230,16 +309,13 @@ class DTLBProbeCL(Component):
             # stamp) and tlb_hint token ((cgen+1)<<44 | pagefold<<12 |
             # ident+1) unchanged (MMU §1.2).  Legacy 4-arg callers leave
             # both at 0 ("unstamped" — the discipline checks are skipped).
-            def method(tag, paddr, fault, miss, epoch=0, hint=0):
+            def method(tag, paddr, fault: FaultInfo, miss: bool, epoch=0, hint=0):
                 s.pending_dtlb_resps.append(
-                    {
-                        "tag": tag,
-                        "paddr": paddr,
-                        "fault": as_fault_info(fault),
-                        "miss": miss,
-                        "epoch": epoch,
-                        "hint": hint,
-                    }
+                    PendingDTLBResp(
+                        tag=tag, paddr=paddr,
+                        fault=as_fault_info(fault), miss=miss,
+                        epoch=epoch, hint=hint,
+                    )
                 )
 
             return method
@@ -250,7 +326,9 @@ class DTLBProbeCL(Component):
         def _l1_resp_method():
             def method(resp):
                 s.pending_l1_resps.append(
-                    {"tag": resp.tag, "hit": resp.hit, "data": resp.data}
+                    PendingL1Resp(
+                        tag=resp.tag, hit=resp.hit, data=resp.data
+                    )
                 )
 
             return method
@@ -263,11 +341,11 @@ class DTLBProbeCL(Component):
         # string literals appearing in s.X = ... assignments.
         def _extract_translate_fields(nr):
             return (
-                nr["tag"],
-                nr["vaddr"],
-                nr["tid"],
-                nr["is_load"],
-                nr["force_virt"],
+                nr.tag,
+                nr.vaddr,
+                nr.tid,
+                nr.is_load,
+                nr.force_virt,
             )
 
         # Layer 2-4: @update_once — process pending requests
@@ -313,7 +391,7 @@ class DTLBProbeCL(Component):
             _outstanding_probes = 0
             for _t in range(s.cfg_max_tags):
                 _e = s.state_in_flight[_t]
-                if _e["active"] and _e["l1_probed"] and not _e["result_sent"]:
+                if _e.active and _e.l1_probed and not _e.result_sent:
                     _outstanding_probes += 1
             _served = 0
             for _k in range(_nreq):
@@ -322,21 +400,21 @@ class DTLBProbeCL(Component):
                 _outstanding_probes += 1
                 _served += 1
                 nr = s.pending_translate_reqs[_k]
-                tag = nr["tag"]
+                tag = nr.tag
                 entry = s.next_in_flight[tag]
-                entry["active"] = True
-                entry["vaddr"] = nr["vaddr"]
-                entry["tid"] = nr["tid"]
-                entry["is_load"] = nr["is_load"]
-                entry["l1_probed"] = False
-                entry["l1_hit"] = False
-                entry["dtlb_done"] = False
-                entry["result_sent"] = False
-                entry["l1_cancelled"] = False  # reset for tag reuse (ADR 0015)
+                entry.active = True
+                entry.vaddr = nr.vaddr
+                entry.tid = nr.tid
+                entry.is_load = nr.is_load
+                entry.l1_probed = False
+                entry.l1_hit = False
+                entry.dtlb_done = False
+                entry.result_sent = False
+                entry.l1_cancelled = False  # reset for tag reuse (ADR 0015)
                 # Gap 2: record the requesting instruction identity on the
                 # in-flight entry (the response's echoed tlb_hint is checked
                 # against it).
-                entry["ident"] = nr.get("ident", 0)
+                entry.ident = nr.ident
 
                 # DECISION 1: read the per-request VM context from the
                 # committed CSR state at request-emit time and carry it on
@@ -351,14 +429,14 @@ class DTLBProbeCL(Component):
                     and s.vm_context_read.rdy()
                 ):
                     try:
-                        ctx = s.vm_context_read(nr["tid"])
+                        ctx = s.vm_context_read(nr.tid)
                     except Exception:
                         ctx = _make_vm_context()  # fallback: M-mode bare
                 # Hypervisor (plan-set 2026-08-13): the per-instruction
                 # FORCE_VIRT flag (hlv/hsv) overrides the CSR-derived context
                 # (read_vm_context hardcodes force_virt=False).  The TB
                 # two-stage walker keys on this to use vsatp+hgatp.
-                if nr["force_virt"]:
+                if nr.force_virt:
                     ctx.force_virt = True
                 # Send DTLB request (per-request self-contained context)
                 # Gap 1/Gap 2: the request carries the capture tie —
@@ -372,8 +450,8 @@ class DTLBProbeCL(Component):
                 # response (§1.2).
                 _token = (
                     ((ctx.tcsr_gen + 1) << 44)
-                    | (((nr["vaddr"] >> 12) & 0xFFFFFFFF) << 12)
-                    | (((nr.get("ident", 0) + 1) & 0xFFF))
+                    | (((nr.vaddr >> 12) & 0xFFFFFFFF) << 12)
+                    | (((nr.ident + 1) & 0xFFF))
                 )
                 # Gap 1 single-generation record (plan-set 2026-11-14):
                 # the issue-era is the request's CREATION-time value carried
@@ -382,20 +460,20 @@ class DTLBProbeCL(Component):
                 # broke the (2b) pairing when an ic_squash bump landed in
                 # the queue hold window).  Untracked legacy/TLBI requests
                 # (era=None) keep the historical dequeue-time stamp.
-                _era = nr.get("era", None)
+                _era = nr.era
                 if _era is None:
-                    _era = s.pending_trans_epoch[nr["tid"]]
+                    _era = s.pending_trans_epoch[nr.tid]
                 # Gap 1: the activation's era — a response whose echoed
                 # epoch is strictly older than this belongs to a prior
                 # incarnation's request (the slot was re-issued across a
                 # squash) and must not be adopted against the current
                 # activation.
-                entry["req_era"] = _era
+                entry.req_era = _era
                 s.dtlb_req(
                     tag,
-                    nr["vaddr"],
-                    nr["tid"],
-                    nr["is_load"],
+                    nr.vaddr,
+                    nr.tid,
+                    nr.is_load,
                     ctx.size,
                     ctx.cur_priv,
                     ctx.mprv,
@@ -415,9 +493,9 @@ class DTLBProbeCL(Component):
                 # Send speculative L1 probe
                 s.dcache_va_probe_req(
                     # cl_check: allow=R32 -- message-dataclass constructor
-                    VAProbeReq(tag=tag, vaddr=nr["vaddr"])
+                    VAProbeReq(tag=tag, vaddr=nr.vaddr)
                 )
-                entry["l1_probed"] = True
+                entry.l1_probed = True
             if _served:
                 s.pending_translate_reqs = s.pending_translate_reqs[_served:]
 
@@ -425,9 +503,9 @@ class DTLBProbeCL(Component):
             _nresp = min(s.cfg_DTLBPorts, len(s.pending_dtlb_resps))
             for _k in range(_nresp):
                 resp = s.pending_dtlb_resps[_k]
-                tag = resp["tag"]
+                tag = resp.tag
                 entry = s.next_in_flight[tag]
-                if not entry["active"]:
+                if not entry.active:
                     continue
                 # Gap 1 request-generation filter (plan-set 2026-11-14:
                 # narrowed to STRICTLY-OLDER generations only): a response
@@ -438,10 +516,10 @@ class DTLBProbeCL(Component):
                 # live for the current request's own response (equal/newer
                 # echoes are never dropped here; the stale_epoch stamp
                 # downstream keeps its discard+re-translate pairing).
-                _resp_epoch = resp.get("epoch", 0)
+                _resp_epoch = resp.epoch
                 if (
                     _resp_epoch != 0
-                    and _resp_epoch < entry.get("req_era", 0)
+                    and _resp_epoch < entry.req_era
                 ):
                     continue
                 # Gap 2 identity tie: a response carrying a stamped tlb_hint
@@ -452,13 +530,13 @@ class DTLBProbeCL(Component):
                 # in-flight slot was reused — drop it without touching the
                 # entry (the live occupant's own request is in flight or
                 # already answered).
-                _hint = resp.get("hint", 0)
+                _hint = resp.hint
                 if _hint != 0:
                     _ident_echo = (_hint & 0xFFF) - 1
                     _page_echo = (_hint >> 12) & 0xFFFFFFFF
                     if (
-                        entry.get("ident", 0) != _ident_echo
-                        or ((entry.get("vaddr", 0) >> 12) & 0xFFFFFFFF)
+                        entry.ident != _ident_echo
+                        or ((entry.vaddr >> 12) & 0xFFFFFFFF)
                         != _page_echo
                     ):
                         continue
@@ -468,9 +546,9 @@ class DTLBProbeCL(Component):
                 # capture_stale = the capture's translation-CSR generation
                 # advanced since the request was emitted (a stale-capture
                 # fault must not be architected).
-                _epoch = resp.get("epoch", 0)
+                _epoch = resp.epoch
                 _stale_epoch = (
-                    _epoch != 0 and _epoch != s.pending_trans_epoch[entry["tid"]]
+                    _epoch != 0 and _epoch != s.pending_trans_epoch[entry.tid]
                 )
                 _capture_stale = False
                 if _hint != 0:
@@ -481,26 +559,26 @@ class DTLBProbeCL(Component):
                     ):
                         try:
                             _cur_cgen = s.vm_context_read(
-                                entry["tid"]
+                                entry.tid
                             ).tcsr_gen
                         except Exception:
                             _cur_cgen = 0
                     _capture_stale = ((_hint >> 44) - 1) != _cur_cgen
                 # Stash the stamps for the L1-arm result composition (the
                 # combined result is composed when the probe response lands).
-                entry["resp_epoch"] = _epoch
-                entry["resp_hint"] = _hint
-                entry["resp_stale_epoch"] = _stale_epoch
-                entry["resp_capture_stale"] = _capture_stale
-                entry["paddr"] = resp["paddr"]
+                entry.resp_epoch = _epoch
+                entry.resp_hint = _hint
+                entry.resp_stale_epoch = _stale_epoch
+                entry.resp_capture_stale = _capture_stale
+                entry.paddr = resp.paddr
                 # Keep the in-flight fault as the int mcause (block-test
                 # contract); the full descriptor lives in the response.
-                entry["fault"] = resp["fault"].fault_code
-                if not resp["miss"]:
-                    entry["dtlb_done"] = True
+                entry.fault = resp.fault.fault_code
+                if not resp.miss:
+                    entry.dtlb_done = True
                     # If fault, send result immediately
-                    if resp["fault"].fault_code != 0:
-                        entry["l1_cancelled"] = True
+                    if resp.fault.fault_code != 0:
+                        entry.l1_cancelled = True
                         # Probe-pair completion via the ADR 0059 cancel
                         # leg: a cancelled probe gets NO PA ever (spec
                         # §3.3/§3.4) — send dcache_va_probe_cancel so L1D
@@ -509,26 +587,26 @@ class DTLBProbeCL(Component):
                         # consumed in order and discarded below
                         # (l1_cancelled early-continue); every accepted
                         # VAProbeReq still completes exactly once.
-                        if entry["l1_probed"]:
+                        if entry.l1_probed:
                             s.dcache_va_probe_cancel(
                                 # cl_check: allow=R32 -- message-dataclass constructor
                                 VAProbeCancel(tag=tag)
                             )
                         s.pending_result_queue.append(
-                            {
-                                "tag": tag,
-                                "paddr": 0,
-                                "fault": resp["fault"],
-                                "l1_hit": False,
-                                "l1_data": 0,
-                                "epoch": _epoch,
-                                "hint": _hint,
-                                "stale_epoch": _stale_epoch,
-                                "capture_stale": _capture_stale,
-                            }
+                            DTLBProbeResult(
+                                tag=tag,
+                                paddr=0,
+                                fault=resp.fault,
+                                l1_hit=False,
+                                l1_data=0,
+                                epoch=_epoch,
+                                hint=_hint,
+                                stale_epoch=_stale_epoch,
+                                capture_stale=_capture_stale,
+                            )
                         )
-                        entry["result_sent"] = True
-                    elif entry["l1_cancelled"]:
+                        entry.result_sent = True
+                    elif entry.l1_cancelled:
                         # DTLB miss recovery (spec 3.4): speculative L1
                         # probe was cancelled -- send translate_result
                         # with l1_hit=False immediately (§3.4 step 4; parent
@@ -538,34 +616,34 @@ class DTLBProbeCL(Component):
                         # PA): L1D frees the probe-track entry and
                         # synthesizes the hit=False abort, which is ignored
                         # via l1_cancelled.
-                        if entry["l1_probed"]:
+                        if entry.l1_probed:
                             s.dcache_va_probe_cancel(
                                 # cl_check: allow=R32 -- message-dataclass constructor
                                 VAProbeCancel(tag=tag)
                             )
                         s.pending_result_queue.append(
-                            {
-                                "tag": tag,
-                                "paddr": resp["paddr"],
-                                "fault": _make_fault_info(),
-                                "l1_hit": False,
-                                "l1_data": 0,
-                                "epoch": _epoch,
-                                "hint": _hint,
-                                "stale_epoch": _stale_epoch,
-                                "capture_stale": _capture_stale,
-                            }
+                            DTLBProbeResult(
+                                tag=tag,
+                                paddr=resp.paddr,
+                                fault=_make_fault_info(),
+                                l1_hit=False,
+                                l1_data=0,
+                                epoch=_epoch,
+                                hint=_hint,
+                                stale_epoch=_stale_epoch,
+                                capture_stale=_capture_stale,
+                            )
                         )
-                        entry["result_sent"] = True
+                        entry.result_sent = True
                     else:
                         # Normal DTLB hit: send PA for L1 tag comparison
                         s.dcache_va_probe_pa(
                             # cl_check: allow=R32 -- message-dataclass constructor
-                            VAProbePA(tag=tag, paddr=resp["paddr"])
+                            VAProbePA(tag=tag, paddr=resp.paddr)
                         )
                 else:
                     # DTLB miss: cancel L1 probe (ADR 0015)
-                    entry["l1_cancelled"] = True
+                    entry.l1_cancelled = True
             if _nresp:
                 s.pending_dtlb_resps = s.pending_dtlb_resps[_nresp:]
 
@@ -573,40 +651,36 @@ class DTLBProbeCL(Component):
             _nl1 = min(s.cfg_DTLBPorts, len(s.pending_l1_resps))
             for _k in range(_nl1):
                 resp = s.pending_l1_resps[_k]
-                tag = resp["tag"]
+                tag = resp.tag
                 entry = s.next_in_flight[tag]
-                if not entry["active"]:
+                if not entry.active:
                     continue
-                if entry["l1_cancelled"]:
+                if entry.l1_cancelled:
                     # Speculative probe was cancelled (DTLB miss/fault) --
                     # ignore the late L1 response (ADR 0015, spec 3.4).
                     continue
-                entry["l1_hit"] = resp["hit"]
-                entry["l1_data"] = resp["data"]
+                entry.l1_hit = resp.hit
+                entry.l1_data = resp.data
                 # If DTLB done and result not sent, send result.  Batch 5:
                 # result queue -- no single-slot contention, append directly
                 # (the ROUND-3 FIX deferral latch is gone).
-                if entry["dtlb_done"] and not entry["result_sent"]:
+                if entry.dtlb_done and not entry.result_sent:
                     s.pending_result_queue.append(
-                        {
-                            "tag": tag,
-                            "paddr": entry["paddr"],
+                        DTLBProbeResult(
+                            tag=tag,
+                            paddr=entry.paddr,
                             # in-flight fault is the int mcause; wrap for the
                             # fault-descriptor translate_result contract.
-                            "fault": _fault_info_from_code(entry["fault"]),
-                            "l1_hit": resp["hit"],
-                            "l1_data": resp["data"],
-                            "epoch": entry.get("resp_epoch", 0),
-                            "hint": entry.get("resp_hint", 0),
-                            "stale_epoch": entry.get(
-                                "resp_stale_epoch", False
-                            ),
-                            "capture_stale": entry.get(
-                                "resp_capture_stale", False
-                            ),
-                        }
+                            fault=_fault_info_from_code(entry.fault),
+                            l1_hit=resp.hit,
+                            l1_data=resp.data,
+                            epoch=entry.resp_epoch,
+                            hint=entry.resp_hint,
+                            stale_epoch=entry.resp_stale_epoch,
+                            capture_stale=entry.resp_capture_stale,
+                        )
                     )
-                    entry["result_sent"] = True
+                    entry.result_sent = True
             if _nl1:
                 s.pending_l1_resps = s.pending_l1_resps[_nl1:]
 
@@ -627,20 +701,20 @@ class DTLBProbeCL(Component):
                 # 5-arg shape so the block-test mocks (strict 5-positional
                 # captures) stay green.
                 _stamp_kw = {}
-                if _r.get("epoch", 0):
-                    _stamp_kw["epoch"] = _r["epoch"]
-                if _r.get("hint", 0):
-                    _stamp_kw["hint"] = _r["hint"]
-                if _r.get("stale_epoch", False):
+                if _r.epoch:
+                    _stamp_kw["epoch"] = _r.epoch
+                if _r.hint:
+                    _stamp_kw["hint"] = _r.hint
+                if _r.stale_epoch:
                     _stamp_kw["stale_epoch"] = True
-                if _r.get("capture_stale", False):
+                if _r.capture_stale:
                     _stamp_kw["capture_stale"] = True
                 s.translate_result(
-                    _r["tag"],
-                    _r["paddr"],
-                    _r["fault"],
-                    _r["l1_hit"],
-                    _r["l1_data"],
+                    _r.tag,
+                    _r.paddr,
+                    _r.fault,
+                    _r.l1_hit,
+                    _r.l1_data,
                     **_stamp_kw,
                 )
             s.pending_fire_count = _n
@@ -677,8 +751,8 @@ class DTLBProbeCL(Component):
                 s.pending_translate_reqs = []
                 s.pending_dtlb_resps = []
                 s.pending_l1_resps = []
-                s.pending_result_queue = []
-                s.state_result_queue = []
+                s.pending_result_queue = _make_result_queue()
+                s.state_result_queue = _make_result_queue()
                 s.pending_fire_count = 0
                 # Gap 1: reset the translation-epoch counters (R17: match
                 # construct init — start at 1, 0 = unstamped).
@@ -687,16 +761,16 @@ class DTLBProbeCL(Component):
                 # commit previous tick's next_in_flight (written by up_process)
                 s.state_in_flight = s.next_in_flight
                 for i in range(s.cfg_max_tags):
-                    if s.state_in_flight[i]["result_sent"]:
-                        s.state_in_flight[i]["active"] = False
-                        s.state_in_flight[i]["result_sent"] = False
+                    if s.state_in_flight[i].result_sent:
+                        s.state_in_flight[i].active = False
+                        s.state_in_flight[i].result_sent = False
                 # Commit pending translate_result outputs -> state queue,
                 # carrying over entries up_fire_result has not sent yet.
                 _fired = s.pending_fire_count
                 s.state_result_queue = (
                     s.state_result_queue[_fired:] + s.pending_result_queue
                 )
-                s.pending_result_queue = []
+                s.pending_result_queue = _make_result_queue()
                 s.pending_fire_count = 0
 
         s.up_clear = up_clear

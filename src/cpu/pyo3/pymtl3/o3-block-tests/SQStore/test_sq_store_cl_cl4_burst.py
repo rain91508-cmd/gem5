@@ -27,6 +27,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_sq_store
+from o3.interfaces.lsq_types import SplitRecord
 
 
 class TestCL4BoundedFifoBurst:
@@ -47,18 +48,16 @@ class TestCL4BoundedFifoBurst:
         dut.insert(1, seqnum=2, size=8, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.state_sq[0]["split"] = {
-            "frag0_paddr": 0x2039,
-            "frag0_size": 7,
-            "frag1_paddr": 0x2040,
-            "frag1_size": 1,
-        }
-        dut.state_sq[1]["split"] = {
-            "frag0_paddr": 0x3039,
-            "frag0_size": 7,
-            "frag1_paddr": 0x3040,
-            "frag1_size": 1,
-        }
+        dut.state_sq[0].split = SplitRecord(            frag0_paddr= 0x2039,
+            frag0_size= 7,
+            frag1_paddr= 0x2040,
+            frag1_size= 1,
+        )
+        dut.state_sq[1].split = SplitRecord(            frag0_paddr= 0x3039,
+            frag0_size= 7,
+            frag1_paddr= 0x3040,
+            frag1_size= 1,
+        )
 
         # frag0 of BOTH stores lands in one cycle: pair incomplete for
         # both, so nothing is staged and nothing issues.

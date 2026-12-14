@@ -42,10 +42,40 @@ from pymtl3 import (
     U,
 )
 
-from .frontend_cl import FrontendV2
-from .iew_cl import IEWCL
-from .o3_control_cl import O3ControlCL
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+from .frontend_cl import FrontendV2, FrontendV2Cfg
+from .iew_cl import IEWCL, IEWCfg
+from .o3_control_cl import O3ControlCL, O3ControlCfg
 from .params import O3Params as P
+
+
+@dataclass(frozen=True)
+class CoreCfg:
+    max_threads: int = P.MaxThreads
+    fetch_width: int = P.MaxWidth
+    decode_width: int = P.MaxWidth
+    rename_width: int = P.RenameWidth
+    commit_width: int = P.commitWidth
+    rob_size: int = P.ROBSize
+    dispatch_width: int = P.MaxWidth
+    ftq_entries: int = P.FTQEntries
+    fetch_queue_size: int = P.FetchQueueDepth
+    fetch_buffer_size: int = 16
+    cache_blk_size: int = P.CacheBlkSize
+    preload_buf_size: int = 16
+    decode_rename_buf_size: int = 16
+    num_phys_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = (P.NumPhysIntRegs, P.NumPhysFloatRegs, P.NumPhysVecRegs, P.NumPhysVecElemRegs, P.NumPhysVecPredRegs, P.NumPhysMatRegs, P.NumPhysCCRegs, P.NumPhysFFlagsRegs)
+    num_arch_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = tuple(P.arch_regs_per_class())
+    num_arch_int_regs: int = -1
+    lrsc_reservation_set_size_exp: int = P.LRSCReservationSetSizeExp
+    initial_pc: int = 0
+    l2_enable: bool = False
+    predict_latency: int = 2
+    cpred_l2_type: str = "gshare"
+    l1_shift_depth_override: int = -1
+    l2_shift_depth_override: int = -1
 
 
 class O3CoreCL(Component):
@@ -57,65 +87,20 @@ class O3CoreCL(Component):
     sb_unset/sb_set/sb_query bundle ports.
     """
 
-    def construct(
-        s,
-        cfg_max_threads=P.MaxThreads,
-        cfg_fetch_width=P.MaxWidth,
-        cfg_decode_width=P.MaxWidth,
-        cfg_rename_width=P.RenameWidth,
-        cfg_commit_width=P.commitWidth,
-        cfg_rob_size=P.ROBSize,
-        cfg_dispatch_width=P.MaxWidth,
-        cfg_ftq_entries=P.FTQEntries,
-        cfg_fetch_queue_size=P.FetchQueueDepth,
-        cfg_fetch_buffer_size=16,
-        cfg_cache_blk_size=P.CacheBlkSize,
-        cfg_preload_buf_size=16,
-        cfg_decode_rename_buf_size=16,
-        cfg_num_phys_regs_per_class=None,
-        cfg_num_arch_regs_per_class=None,
-        # RV64E WS-1 (ruling (a)): the integer architectural register
-        # count from the SINGLE top-level source.  None -> P.NumArchIntRegs
-        # (32 default; 16 selects RV64E).  Ignored when an explicit
-        # cfg_num_arch_regs_per_class is given -- in that case the count
-        # is taken from that list's INT entry so rename and decode can
-        # never disagree.
-        cfg_num_arch_int_regs=None,
-        # LR/SC reservation-set granularity exponent (ruling
-        # 2026-11-28).  None -> P.LRSCReservationSetSizeExp (6 = 64B,
-        # the historical behavior); resolved ONCE here and forwarded
-        # to IEWCL -> LSQParentCL -> SQStoreCL.
-        cfg_lrsc_reservation_set_size_exp=None,
-        cfg_initial_pc=0,
-        cfg_l2_enable=False,
-        cfg_predict_latency=2,
-        cfg_cpred_l2_type="gshare",
-        # R12 (plan-set 2026-11-02 P5): forwarded to IEWCL -> LSQParentCL ->
-        # LQCoreCL; -1 keeps the derived L*_HIT_LAT - ISS_LAT wake-chain depth.
-        cfg_l1_shift_depth_override=-1,
-        cfg_l2_shift_depth_override=-1,
-    ):
+    def construct(s, cfg: CoreCfg = CoreCfg()):
         # ------------------------------------------------------------------
         # RV64E WS-1: resolve the effective arch-reg configuration ONCE.
         # The per-class list handed to rename and the int count handed
         # to decode both derive here from the same resolved value.
         # ------------------------------------------------------------------
-        if cfg_num_arch_regs_per_class is not None:
-            _arch_regs_per_class = list(cfg_num_arch_regs_per_class)
-            _num_arch_int_regs = _arch_regs_per_class[0]
+        _arch_regs_per_class = list(cfg.num_arch_regs_per_class)
+        if cfg.num_arch_int_regs >= 0:
+            _num_arch_int_regs = cfg.num_arch_int_regs
+            _arch_regs_per_class[0] = _num_arch_int_regs
         else:
-            _num_arch_int_regs = (
-                P.NumArchIntRegs
-                if cfg_num_arch_int_regs is None
-                else cfg_num_arch_int_regs
-            )
-            _arch_regs_per_class = P.arch_regs_per_class(_num_arch_int_regs)
+            _num_arch_int_regs = _arch_regs_per_class[0]
         s._cfg_num_arch_int_regs = _num_arch_int_regs
-        _lrsc_reservation_set_size_exp = (
-            P.LRSCReservationSetSizeExp
-            if cfg_lrsc_reservation_set_size_exp is None
-            else cfg_lrsc_reservation_set_size_exp
-        )
+        _lrsc_reservation_set_size_exp = cfg.lrsc_reservation_set_size_exp
         # Enforces the ruling's bound (granule <= 64B) at resolution.
         P.lrsc_reservation_granule(_lrsc_reservation_set_size_exp)
         s._cfg_lrsc_reservation_set_size_exp = (
@@ -129,50 +114,67 @@ class O3CoreCL(Component):
 
         # cl_check: allow=R30
         s.frontend = FrontendV2(
-            cfg_max_threads=cfg_max_threads,
-            cfg_fetch_width=cfg_fetch_width,
-            cfg_decode_width=cfg_decode_width,
-            cfg_rename_width=cfg_rename_width,
-            cfg_ftq_entries=cfg_ftq_entries,
-            cfg_fetch_queue_size=cfg_fetch_queue_size,
-            cfg_fetch_buffer_size=cfg_fetch_buffer_size,
-            cfg_cache_blk_size=cfg_cache_blk_size,
-            cfg_preload_buf_size=cfg_preload_buf_size,
-            cfg_decode_rename_buf_size=cfg_decode_rename_buf_size,
-            cfg_initial_pc=cfg_initial_pc,
-            cfg_l2_enable=cfg_l2_enable,
-            cfg_predict_latency=cfg_predict_latency,
-            cfg_cpred_l2_type=cfg_cpred_l2_type,
-            cfg_num_arch_int_regs=_num_arch_int_regs,
+            cfg=FrontendV2Cfg(
+                max_threads=cfg.max_threads,
+                fetch_width=cfg.fetch_width,
+                decode_width=cfg.decode_width,
+                rename_width=cfg.rename_width,
+                ftq_entries=cfg.ftq_entries,
+                fetch_queue_size=cfg.fetch_queue_size,
+                fetch_buffer_size=cfg.fetch_buffer_size,
+                cache_blk_size=cfg.cache_blk_size,
+                preload_buf_size=cfg.preload_buf_size,
+                decode_rename_buf_size=cfg.decode_rename_buf_size,
+                initial_pc=cfg.initial_pc,
+                cpred_type="gshare",
+                l2_enable=cfg.l2_enable,
+                predict_latency=cfg.predict_latency,
+                cpred_l2_type=cfg.cpred_l2_type,
+                num_arch_int_regs=_num_arch_int_regs,
+            )
         )
 
-        _control_kwargs = {
-            "cfg_max_threads": cfg_max_threads,
-            "cfg_rob_size": cfg_rob_size,
-            "cfg_rename_width": cfg_rename_width,
-            "cfg_commit_width": cfg_commit_width,
-            "cfg_initial_pc": cfg_initial_pc,
-        }
-        if cfg_num_phys_regs_per_class is not None:
-            _control_kwargs["cfg_num_phys_regs_per_class"] = (
-                cfg_num_phys_regs_per_class
+        # RV64E WS-1: the production path ALWAYS hands rename
+        # the resolved per-class list (derived above), instead
+        # of relying on RenameCL/RenameMapCL literal defaults.
+        s.control = O3ControlCL(
+            cfg=O3ControlCfg(
+                max_threads=cfg.max_threads,
+                rob_size=cfg.rob_size,
+                rename_width=cfg.rename_width,
+                commit_width=cfg.commit_width,
+                num_phys_regs_per_class=cfg.num_phys_regs_per_class,
+                num_arch_regs_per_class=(
+                    _arch_regs_per_class[0],
+                    _arch_regs_per_class[1],
+                    _arch_regs_per_class[2],
+                    _arch_regs_per_class[3],
+                    _arch_regs_per_class[4],
+                    _arch_regs_per_class[5],
+                    _arch_regs_per_class[6],
+                    _arch_regs_per_class[7],
+                ),
+                initial_pc=cfg.initial_pc,
             )
-        # RV64E WS-1: the production path ALWAYS hands rename the
-        # resolved per-class list (derived above), instead of relying
-        # on RenameCL/RenameMapCL literal defaults.
-        _control_kwargs["cfg_num_arch_regs_per_class"] = _arch_regs_per_class
-        s.control = O3ControlCL(**_control_kwargs)
+        )
 
         # cl_check: allow=R30
         s.iew = IEWCL(
-            cfg_max_threads=cfg_max_threads,
-            cfg_num_arch_int_regs=_num_arch_int_regs,
-            cfg_dispatch_width=cfg_dispatch_width,
-            cfg_l1_shift_depth_override=cfg_l1_shift_depth_override,
-            cfg_l2_shift_depth_override=cfg_l2_shift_depth_override,
-            cfg_lrsc_reservation_set_size_exp=(
-                _lrsc_reservation_set_size_exp
-            ),
+            cfg=IEWCfg(
+                max_threads=cfg.max_threads,
+                dispatch_width=cfg.dispatch_width,
+                iq_size_int=P.IQSize_Int,
+                iq_size_float=P.IQSize_Float,
+                iq_size_branch=P.IQSize_Branch,
+                iq_size_vector=P.IQSize_Vector,
+                iq_size_mem=P.IQSize_Mem,
+                l1_shift_depth_override=cfg.l1_shift_depth_override,
+                l2_shift_depth_override=cfg.l2_shift_depth_override,
+                num_arch_int_regs=_num_arch_int_regs,
+                lrsc_reservation_set_size_exp=(
+                    _lrsc_reservation_set_size_exp
+                ),
+            )
         )
 
         # ADR 0010: ScoreboardCL lives inside IEWCL (peer of PhysRegFile).
@@ -365,8 +367,13 @@ class O3CoreCL(Component):
         # Architectural state queries (ADR 0009: method, not port)
         # ------------------------------------------------------------------
 
-        # get_pc(tid) aliased from O3Control → Commit
-        s.get_pc = s.control.commit.get_pc
+        # get_pc(tid) from O3Control → Commit (R-5: a construct-local
+        # forwarding def — the translator cannot type a cross-component
+        # attribute alias; Commit's own get_pc has this same shape).
+        def _get_pc(tid):
+            return s.control.commit.get_pc(tid)
+
+        s.get_pc = _get_pc
 
         # ------------------------------------------------------------------
         # Forward-progress detector queries (plan-set 2026-09-24 §P2, grill

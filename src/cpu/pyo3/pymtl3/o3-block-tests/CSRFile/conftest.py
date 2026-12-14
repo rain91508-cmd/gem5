@@ -83,11 +83,11 @@ def make_csr_file(**kwargs):
 
     Spec reference: ADR 0011
     """
-    from o3.csr_file_cl import CSRFileCL
+    from o3.csr_file_cl import CSRFileCL, CSRFileCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = CSRFileCL(**defaults)
+    dut = CSRFileCL(cfg=CSRFileCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

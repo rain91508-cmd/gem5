@@ -56,11 +56,11 @@ def reset_pymtl3_test_state():
 
 
 def make_store_set(**kwargs):
-    from o3.store_set_cl import StoreSetCL
+    from o3.store_set_cl import StoreSetCL, StoreSetCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = StoreSetCL(**defaults)
+    dut = StoreSetCL(cfg=StoreSetCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

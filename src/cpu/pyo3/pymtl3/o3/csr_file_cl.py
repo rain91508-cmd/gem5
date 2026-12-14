@@ -16,6 +16,8 @@ import os
 import sys
 from typing import Dict, List, Optional, Tuple
 
+from dataclasses import dataclass, field
+
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
@@ -339,6 +341,18 @@ TRAP_WRITE_KEYS = (
 # R_FV02 forces the loop bound to the literal 14; keep table/bound in sync.
 assert len(TRAP_WRITE_KEYS) == 14
 
+
+@dataclass
+class TrapWriteSlot:
+    """R-5 (B.3): the typed form of the buffered trap_write payload
+    (was a (tid, {csr_num: value}) tuple in _pending_trap_write).
+    values/present are indexed by TRAP_WRITE_KEYS position — the
+    producer filters the caller's dict to exactly those 14 keys."""
+
+    tid: int = 0
+    values: List[int] = field(default_factory=lambda: [0] * 14)
+    present: List[bool] = field(default_factory=lambda: [False] * 14)
+
 # Gap 2 (plan-set 2026-11-11 revision round 2): CSR keys whose writes
 # affect TRANSLATION and therefore bump the translation-CSR generation
 # (_state_tcsr_gen).  mstatus/sstatus (SUM/MXR/MPRV/MPP), satp/vsatp/hgatp
@@ -406,6 +420,15 @@ TINFO_DEFAULT = (
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class CSRFileCfg:
+    max_threads: int = P.MaxThreads
+    num_arch_int_regs: int = P.NumArchIntRegs
+    num_phys_fflags: int = P.NumPhysFFlagsRegs
+    num_fflags_read_ports: int = P.ReadPorts_FFlags
+    num_fflags_write_ports: int = P.WritePorts_FFlags
+
+
 class CSRFileCL(Component):
     """CSR File -- Cycle-Level component.
 
@@ -441,17 +464,23 @@ class CSRFileCL(Component):
         # the committed value: renaming never overwrites a committed reg
         # (the old phys is freed only at commit, when the arch map moves
         # to the new phys), so the mapped read is semantically exact.
-        _fa = getattr(s.fflags_arch_read, "method", None)
+        # Call the port itself, defensively (try/except), as
+        # before: wired in the core it returns the mapped flat
+        # index; unwired (standalone block tests) the placeholder
+        # call raises and the fallback below serves. The port
+        # call dispatches through the port's method chain to the
+        # same underlying callable, so a test stub assigned at
+        # .method.method is reached unchanged. (The previous
+        # getattr/hasattr discrimination is outside the dialect;
+        # an rdy-side guard is NOT equivalent - the stub form
+        # wires no rdy.)
         _flat = None
-        if _fa is not None:
-            _fn = _fa.method if hasattr(_fa, "method") else _fa
-            if _fn is not None:
-                try:
-                    _v = _fn(tid)
-                    if _v is not None:
-                        _flat = _v
-                except Exception:
-                    _flat = None
+        try:
+            _v = s.fflags_arch_read()
+            if _v is not None:
+                _flat = _v
+        except Exception:
+            _flat = None
         if _flat is None:
             # Port unwired (standalone block tests): the reset arch
             # mapping is phys 0 of the fflags class.
@@ -483,40 +512,28 @@ class CSRFileCL(Component):
         # the rebase anchor, so reads return the last written base
         # (0 if never written) -- the pre-CL-5 storage behaviour,
         # harmless in unit scope.
-        _p = getattr(s.instret_count_read, "method", None)
-        _fn = None
-        if _p is not None:
-            _fn = _p.method if hasattr(_p, "method") else _p
-        if _fn is not None:
-            try:
-                _v = _fn(tid)
-                if _v is not None:
-                    return _v
-            except Exception:
-                pass
+        try:
+            _v = s.instret_count_read()
+            if _v is not None:
+                return _v
+        except Exception:
+            pass
         return s._instret_base_count[tid]
 
-    def construct(
-        s,
-        cfg_max_threads=P.MaxThreads,
-        cfg_num_arch_int_regs=P.NumArchIntRegs,
-        cfg_num_phys_fflags=P.NumPhysFFlagsRegs,
-        cfg_num_fflags_read_ports=P.ReadPorts_FFlags,
-        cfg_num_fflags_write_ports=P.WritePorts_FFlags,
-    ):
-        s._cfg_max_threads = cfg_max_threads
+    def construct(s, cfg: CSRFileCfg = CSRFileCfg()):
+        s._cfg_max_threads = cfg.max_threads
         # WS-2: E-ness derives HERE from WS-1's resolved int count --
         # no second E flag anywhere in the model path.  The seed is
         # the fixed point of legalize_misa_storage under this config
         # and the fallback wherever live misa is read before any write.
-        s._cfg_num_arch_int_regs = cfg_num_arch_int_regs
+        s._cfg_num_arch_int_regs = cfg.num_arch_int_regs
         s._cfg_misa_default = misa_seed_for_num_arch_int_regs(
-            cfg_num_arch_int_regs
+            cfg.num_arch_int_regs
         )
         # D9: physical fflags SRAM depth + port counts (pymtl3 params).
-        s._cfg_num_phys_fflags = cfg_num_phys_fflags
-        s._cfg_num_fflags_read_ports = cfg_num_fflags_read_ports
-        s._cfg_num_fflags_write_ports = cfg_num_fflags_write_ports
+        s._cfg_num_phys_fflags = cfg.num_phys_fflags
+        s._cfg_num_fflags_read_ports = cfg.num_fflags_read_ports
+        s._cfg_num_fflags_write_ports = cfg.num_fflags_write_ports
 
         # Per-thread CSR storage (sparse dict)
         # R_FV12: use const_func to create list of empty dicts (dict() is a
@@ -526,10 +543,7 @@ class CSRFileCL(Component):
         # R_FV02: range bound is s._cfg_max_threads (cfg_ variable, accepted).
         # cl_check: const_func
         def _make_csr_storage() -> List[Dict[int, int]]:
-            result = [None] * s._cfg_max_threads
-            for i in range(s._cfg_max_threads):
-                result[i] = {}
-            return result
+            return [{} for i in range(s._cfg_max_threads)]
 
         s._state_csr = _make_csr_storage()
 
@@ -644,17 +658,17 @@ class CSRFileCL(Component):
 
         # cl_check: const_func
         def _make_triggers_state() -> List[List[TriggerData]]:
-            result = [None] * s._cfg_max_threads
-            for tid in range(s._cfg_max_threads):
-                slots = [None] * 4  # TRIGGER_COUNT
-                for slot in range(4):
-                    slots[slot] = TriggerData(
+            return [
+                [
+                    TriggerData(
                         tdata1=(0xF << 60),  # type=15 disabled
                         tdata2=0,
                         tdata3=0,
                     )
-                result[tid] = slots
-            return result
+                    for slot in range(4)  # TRIGGER_COUNT
+                ]
+                for tid in range(s._cfg_max_threads)
+            ]
 
         # cl_check: const_func
         def _make_trigger_data(tdata1, tdata2, tdata3):
@@ -692,7 +706,11 @@ class CSRFileCL(Component):
         # ADR 0040: CSR SFU trap/return pending slot (per-CSR update set).
         # Single-slot — the CSR SFU serializes (one CSR instruction in
         # flight), so at most one trap update is ever in-flight.
-        s._pending_trap_write = None
+        # cl_check: const_func
+        def _make_trap_write_slot() -> Optional[TrapWriteSlot]:
+            return None
+
+        s._pending_trap_write = _make_trap_write_slot()
 
         # F3 (plan-set 2026-11-18 P4, grill Q4): mstatus.FS→Dirty pending
         # application slot — one per-thread slot (a repeat request for a
@@ -1085,10 +1103,13 @@ class CSRFileCL(Component):
         # caller (Commit's fflags retire) is retired with the arch copy.
         # ------------------------------------------------------------------
 
-        def _trap_write_method(tid=0, updates=None):
+        def _trap_write_method(
+            tid: int = 0, updates: Optional[Dict[int, int]] = None
+        ):
             if updates is None:
                 return
-            _clean = {}
+            _clean_values = [0] * 14
+            _clean_present = [False] * 14
             # R23: iterate the fixed TRAP_WRITE_KEYS table (range(N)), not
             # the payload dict.  The "_redirect" string key is not in the
             # table and is skipped by construction (same net effect as the
@@ -1108,8 +1129,11 @@ class CSRFileCL(Component):
                     # derive-at-write), so stored trap state is legal too.
                     _cur = s._state_csr[tid].get(0x300, 0)
                     _val = legalize_mstatus_storage(_cur, _val, s._cfg_misa_default)
-                _clean[_csr_num] = _val
-            s._pending_trap_write = (tid, _clean)
+                _clean_values[_twi] = _val
+                _clean_present[_twi] = True
+            s._pending_trap_write = TrapWriteSlot(
+                tid=tid, values=_clean_values, present=_clean_present
+            )
 
         s.trap_write = CalleeIfcCL(
             method=_trap_write_method,
@@ -1162,7 +1186,7 @@ class CSRFileCL(Component):
         def _read_triggers_method(tid=0) -> List[TriggerData]:
             if tid < 0 or tid >= s._cfg_max_threads:
                 return []
-            snapshot = [None] * 4  # TRIGGER_COUNT
+            snapshot = [_make_trigger_data(0, 0, 0) for _ in range(4)]
             for slot in range(4):
                 trig = s._state_triggers[tid][slot]
                 snapshot[slot] = _make_trigger_data(
@@ -1185,20 +1209,37 @@ class CSRFileCL(Component):
         # SRAM at cycle N+1's @update_ff, visible to cycle N+1 readers).
         # ------------------------------------------------------------------
 
-        # --- fflags_read_<r>: combinational, returns the 8-bit composite ---
+        # --- fflags_read[r]: combinational, returns the 8-bit composite ---
+        # (SM static-members: named interface array, mirroring
+        # fflags_write below - was a setattr loop creating
+        # fflags_read_<r> members.)
 
         def _fflags_read_rdy():
             return True
 
-        for _r in range(s._cfg_num_fflags_read_ports):
-            setattr(
-                s,
-                f"fflags_read_{_r}",
-                CalleeIfcCL(
-                    method=s._fflags_read,
-                    rdy=_fflags_read_rdy,
-                ),
+        s.fflags_read = [
+            CalleeIfcCL(
+                method=s._fflags_read,
+                rdy=_fflags_read_rdy,
             )
+            for _r in range(s._cfg_num_fflags_read_ports)
+        ]
+        # SM: the named per-element members are the SAME
+        # objects (PyMTL3 wires a CallerIfcCL only to a
+        # named CalleeIfcCL - a //= to a list element
+        # silently connects nothing - so IEW's wiring names
+        # these members, while the array above is the
+        # translator's callee-array surface). Plain
+        # assignments of the array's own elements; was a
+        # setattr loop creating the members.
+        if s._cfg_num_fflags_read_ports > 0:
+            s.fflags_read_0 = s.fflags_read[0]
+        if s._cfg_num_fflags_read_ports > 1:
+            s.fflags_read_1 = s.fflags_read[1]
+        if s._cfg_num_fflags_read_ports > 2:
+            s.fflags_read_2 = s.fflags_read[2]
+        if s._cfg_num_fflags_read_ports > 3:
+            s.fflags_read_3 = s.fflags_read[3]
 
         # --- fflags_write[w]: registered (pending → @update_ff) ---
         # Held in a named interface array; element [w] is the port the
@@ -1246,7 +1287,7 @@ class CSRFileCL(Component):
                 s._state_csr = _make_csr_storage()
                 s._pending_write = None
                 # ADR 0040: clear the CSR SFU trap slot on reset.
-                s._pending_trap_write = None
+                s._pending_trap_write = _make_trap_write_slot()
                 # F3: clear the FS-Dirty pending slots (R17: match construct init).
                 s._pending_fp_dirty = [None] * s._cfg_max_threads
                 # D9: reset the physical fflags SRAM (arch index 0 → 0) and
@@ -1333,16 +1374,17 @@ class CSRFileCL(Component):
                     # trap-then-CSR-instruction order is preserved (the
                     # write() slot is the WB retirement path for a CSR
                     # instruction; the trap path owns the arch update).
-                    _ttid, _updates = s._pending_trap_write
+                    _slot = s._pending_trap_write
+                    _ttid = _slot.tid
                     # R23: index-loop over the fixed TRAP_WRITE_KEYS table.
-                    # _updates was filtered to table keys by
+                    # The slot was filtered to table keys by
                     # _trap_write_method, so this covers exactly the
                     # entries the old .items() loop applied.
                     for _twi in range(14):
                         _csr_num = TRAP_WRITE_KEYS[_twi]
-                        if _csr_num in _updates:
+                        if _slot.present[_twi]:
                             s._state_csr[_ttid][_csr_num] = (
-                                _updates[_csr_num]
+                                _slot.values[_twi]
                             )
                             # Gap 2: translation-affecting trap/return
                             # updates (mstatus, privilege) bump the

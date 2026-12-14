@@ -66,11 +66,11 @@ def make_read_operand(**kwargs):
     The new architecture splits this into 5 per-cluster components, each
     extending ReadOperandBaseCL with a single fromIQ and single fu_operand.
     """
-    from o3.read_operand_int_cl import ReadOperandIntCL
+    from o3.read_operand_int_cl import ReadOperandIntCL, ReadOperandCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = ReadOperandIntCL(**defaults)
+    dut = ReadOperandIntCL(cfg=ReadOperandCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).

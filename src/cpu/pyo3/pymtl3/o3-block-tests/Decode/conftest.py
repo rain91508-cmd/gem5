@@ -135,7 +135,8 @@ def make_decode(**kwargs):
         "cfg_rename_width": 8,
     }
     defaults.update(translated)
-    decode = DecodeCL(**defaults)
+    from o3.decode_cl import DecodeCfg
+    decode = DecodeCL(cfg=DecodeCfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in defaults.items()}))
     decode.apply(DefaultPassGroup())
     decode.sim_reset()
     return decode

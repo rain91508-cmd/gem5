@@ -561,6 +561,16 @@ def _extract_c_bnez_imm(machInst):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class DecodeCfg:
+    decode_width: int = P.MaxWidth
+    max_threads: int = P.MaxThreads
+    preload_buf_size: int = 16
+    decode_rename_buf_size: int = 16
+    rename_width: int = P.MaxWidth
+    num_arch_int_regs: int = P.NumArchIntRegs
+
+
 class DecodeCL(Component):
     """Decode stage — decodes fetched instructions for rename.
 
@@ -581,42 +591,29 @@ class DecodeCL(Component):
                      decode_bpu_correction (internal Frontend BPU correction)
     """
 
-    def construct(
-        s,
-        cfg_decode_width=P.MaxWidth,
-        cfg_max_threads=P.MaxThreads,
-        cfg_preload_buf_size=16,
-        cfg_decode_rename_buf_size=16,
-        cfg_rename_width=P.MaxWidth,  # Spec Section 7: rename pipeline width
-        cfg_total_preload_slots=None,
-        cfg_total_dr_slots=None,
-        # RV64E WS-1 (ruling (a)): integer architectural register count,
-        # derived by O3CoreCL from the single top-level source
-        # (params.NumArchIntRegs).  32 = RV64I/G (check inert: no 5-bit
-        # field can name a register >= 32); 16 = RV64E legality.
-        cfg_num_arch_int_regs=P.NumArchIntRegs,
-    ):
-        s._cfg_num_arch_int_regs = cfg_num_arch_int_regs
-        s._cfg_decode_width = cfg_decode_width
-        s._cfg_max_threads = cfg_max_threads
-        s._cfg_preload_buf_size = cfg_preload_buf_size
-        s._cfg_decode_rename_buf_size = cfg_decode_rename_buf_size
-        s._cfg_rename_width = cfg_rename_width
+    def construct(s, cfg: DecodeCfg = DecodeCfg()):
+        s._cfg_num_arch_int_regs = cfg.num_arch_int_regs
+        s._cfg_decode_width = cfg.decode_width
+        s._cfg_max_threads = cfg.max_threads
+        s._cfg_preload_buf_size = cfg.preload_buf_size
+        s._cfg_decode_rename_buf_size = cfg.decode_rename_buf_size
+        s._cfg_rename_width = cfg.rename_width
         # R_FV02: range bounds must be cfg_ variables, not P.* class constants.
         s._cfg_max_src_regs = P.MaxSrcRegs
         s._cfg_max_dest_regs = P.MaxDestRegs
 
-        # Compute total slot counts (dedicated cfg_ params for checker compliance)
-        if cfg_total_preload_slots is None:
-            cfg_total_preload_slots = (
-                cfg_preload_buf_size * cfg_max_threads + 1
-            )
-        if cfg_total_dr_slots is None:
-            cfg_total_dr_slots = (
-                cfg_decode_rename_buf_size * cfg_max_threads + 1
-            )
-        s._cfg_total_preload_slots = cfg_total_preload_slots
-        s._cfg_total_dr_slots = cfg_total_dr_slots
+        # Compute total slot counts (bundle program: derived
+        # locals computed from the bundle fields; the stored
+        # s._cfg_total_* fields carry them to the bodies, as
+        # the resolved params did)
+        _total_preload_slots = (
+            cfg.preload_buf_size * cfg.max_threads + 1
+        )
+        _total_dr_slots = (
+            cfg.decode_rename_buf_size * cfg.max_threads + 1
+        )
+        s._cfg_total_preload_slots = _total_preload_slots
+        s._cfg_total_dr_slots = _total_dr_slots
 
         # cl_check: const_func
         def _make_pb_free_next_list():
@@ -639,8 +636,10 @@ class DecodeCL(Component):
         s._make_pb_free_next_list = _make_pb_free_next_list
         s._make_dr_free_next_list = _make_dr_free_next_list
 
-        # pyisa decoder instance (Spec Section 6)
-        _decoder = RiscvDecoder()
+        # The pyisa decoder instance that used to live here was
+        # consumer-less: the per-field static-table decode (Spec
+        # Section 6) replaced it, and its last interface consumer
+        # was removed with the 2026-12-09 _decode_inst ruling.
 
         # ===================================================================
         # Per-thread registered state (Spec Section 2.3, 2.4)
@@ -694,7 +693,7 @@ class DecodeCL(Component):
 
         # Status name lookup — avoids PyMTL3 AST analysis error on .name
         # when status values are plain ints (IntEnum values).
-        _status_name = {0: "Running", 1: "Idle", 2: "Squashing"}
+        _status_name = ("Running", "Idle", "Squashing")
 
         # ===================================================================
         # Preload Buffer — inline StorageManager (Spec Section 2.1)
@@ -798,7 +797,7 @@ class DecodeCL(Component):
         # Fetch's per-thread queue query, as a caller port wired by
         # frontend_cl.py to Fetch's get_fd_tid_not_empty CalleeIfcCL.
         # Unwired in standalone tests (the drain selection then idles).
-        s.fetch_tid_not_empty = CallerIfcCL()
+        s.fetch_tid_not_empty = CallerIfcCL(Type=bool)
 
         # No BAC get_last_valid_bb_idx hook on v2: its only consumer
         # (the decode-time BTB-miss placeholder) is deleted, and
@@ -809,8 +808,8 @@ class DecodeCL(Component):
         s._pre_squash_req = DecodeSquashToFetchReq()
         s._pre_bpu_req = DecodeBPUCorrectionReq()
         s._pre_decode_to_rename_req = DecodeToRenameReq(
-            dr_valid=[False] * cfg_decode_rename_buf_size,
-            dr_insts=[None] * cfg_decode_rename_buf_size,
+            dr_valid=[False] * cfg.decode_rename_buf_size,
+            dr_insts=[None] * cfg.decode_rename_buf_size,
             dr_size=0,
         )
         s._pre_fetch_to_decode_req = FetchToDecodeReq(
@@ -819,11 +818,7 @@ class DecodeCL(Component):
         )
         _pre_dr_pop_resp = DecodeRenamePopResp(insts=[], count=0)
 
-        # ===================================================================
-        # Decoder wrapper interface (for R26 compliance)
-        # ===================================================================
-        _decode_inst_fn = _decoder.decode_inst
-        s._decode_inst = CalleeIfcCL(method=_decode_inst_fn, rdy=lambda: True)
+        # (No _decode_inst interface: removed outright on the user's 2026-12-09 ruling — nothing ever called or connected it.)
 
         # ===================================================================
         # Helper functions for dataclass construction (R32 compliance)
@@ -853,7 +848,7 @@ class DecodeCL(Component):
         # ===================================================================
 
         # Fetch -> Decode (Spec Section 1.1)
-        def _fetch_from_method(req):
+        def _fetch_from_method(req: FetchToDecodeReq):
             """Receive FetchToDecodeReq from Fetch. Buffer into pending wire.
 
             Spec reference: Decode Block Spec Section 1.1.
@@ -870,7 +865,7 @@ class DecodeCL(Component):
         )
 
         # Backward control bus (Spec Section 1.6)
-        def _backward_ctrl_method(req):
+        def _backward_ctrl_method(req: BackwardCtrlBus):
             """Receive BackwardCtrlBus from backward bus. Buffer into pending wire.
 
             Spec reference: Decode Block Spec Section 1.6.
@@ -893,13 +888,13 @@ class DecodeCL(Component):
         s.decode_to_rename = CallerIfcCL(Type=DecodeToRenameReq)
 
         # Decode -> Fetch: internal Frontend squash (Spec Section 1.4)
-        s.decode_squash_to_fetch = CallerIfcCL(Type=DecodeSquashToFetchReq)
+        s.decode_squash_to_fetch = CallerIfcCL(Type=None)
 
         # Decode -> BAC: internal Frontend BPU correction (Spec Section 1.5)
         s.decode_bpu_correction = CallerIfcCL(Type=DecodeBPUCorrectionReq)
 
         # Decode -> Fetch: drain thread selection (Spec Change 7: pull model)
-        s.decode_drain_sel = CallerIfcCL(Type=FetchToDecodeReq)
+        s.decode_drain_sel = CallerIfcCL(Type=None)
 
         # ===================================================================
         # CalleeIfcCL — DR buffer pop interface for Rename
@@ -970,7 +965,7 @@ class DecodeCL(Component):
             """
             # Effective capacity = committed + pending pushes for this thread
             pending_pushes_for_tid = 0
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if (
                     s._pending_pb_push_buf_valid[i]
                     and s._pending_pb_push_buf_tid[i] == tid
@@ -982,7 +977,7 @@ class DecodeCL(Component):
             ):
                 return False
             # Find free slot in pending push buffer
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if not s._pending_pb_push_buf_valid[i]:
                     s._pending_pb_push_buf_tid[i] = tid
                     s._pending_pb_push_buf_inst[i] = inst
@@ -1001,7 +996,7 @@ class DecodeCL(Component):
             committed_count = s._state_pb_count[tid]
             # Count pending pushes for this thread
             pending_pushes = 0
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if (
                     s._pending_pb_push_buf_valid[i]
                     and s._pending_pb_push_buf_tid[i] == tid
@@ -1028,7 +1023,7 @@ class DecodeCL(Component):
                 # Item is from pending pushes this cycle
                 pending_idx = pending_pops - committed_count
                 idx = 0
-                for i in range(cfg_decode_width):
+                for i in range(cfg.decode_width):
                     if (
                         s._pending_pb_push_buf_valid[i]
                         and s._pending_pb_push_buf_tid[i] == tid
@@ -1050,7 +1045,7 @@ class DecodeCL(Component):
 
         def _pb_not_empty(tid):
             # Include pending pushes
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if (
                     s._pending_pb_push_buf_valid[i]
                     and s._pending_pb_push_buf_tid[i] == tid
@@ -1061,7 +1056,7 @@ class DecodeCL(Component):
         def _pb_not_full(tid):
             # Include pending pushes
             pending_pushes_for_tid = 0
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if (
                     s._pending_pb_push_buf_valid[i]
                     and s._pending_pb_push_buf_tid[i] == tid
@@ -1074,7 +1069,7 @@ class DecodeCL(Component):
 
         def _pb_size(tid):
             pending_pushes_for_tid = 0
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if (
                     s._pending_pb_push_buf_valid[i]
                     and s._pending_pb_push_buf_tid[i] == tid
@@ -1115,7 +1110,7 @@ class DecodeCL(Component):
             Returns True if capacity available.
             """
             pending_pushes_for_tid = 0
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if (
                     s._pending_dr_push_buf_valid[i]
                     and s._pending_dr_push_buf_tid[i] == tid
@@ -1126,7 +1121,7 @@ class DecodeCL(Component):
                 >= s._cfg_decode_rename_buf_size
             ):
                 return False
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if not s._pending_dr_push_buf_valid[i]:
                     s._pending_dr_push_buf_tid[i] = tid
                     s._pending_dr_push_buf_inst[i] = inst
@@ -1144,7 +1139,7 @@ class DecodeCL(Component):
             pending_pops = s._pending_dr_pop_count[tid]
             committed_count = s._state_dr_count[tid]
             pending_pushes = 0
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if (
                     s._pending_dr_push_buf_valid[i]
                     and s._pending_dr_push_buf_tid[i] == tid
@@ -1167,7 +1162,7 @@ class DecodeCL(Component):
             else:
                 pending_idx = pending_pops - committed_count
                 idx = 0
-                for i in range(cfg_decode_width):
+                for i in range(cfg.decode_width):
                     if (
                         s._pending_dr_push_buf_valid[i]
                         and s._pending_dr_push_buf_tid[i] == tid
@@ -1187,7 +1182,7 @@ class DecodeCL(Component):
             s._pending_dr_flush_valid[tid] = True
 
         def _dr_not_empty(tid):
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if (
                     s._pending_dr_push_buf_valid[i]
                     and s._pending_dr_push_buf_tid[i] == tid
@@ -1197,7 +1192,7 @@ class DecodeCL(Component):
 
         def _dr_not_full(tid):
             pending_pushes_for_tid = 0
-            for i in range(cfg_decode_width):
+            for i in range(cfg.decode_width):
                 if (
                     s._pending_dr_push_buf_valid[i]
                     and s._pending_dr_push_buf_tid[i] == tid
@@ -2197,13 +2192,13 @@ class DecodeCL(Component):
                     # no fault.) MRET/SRET (fd_inst_is_return) are excluded:
                     # they are control-flow (redirect PC to mepc/sepc) —
                     # dropping them means a trap handler can never return.
-                    _nop_opc = P.get_opclass_str_for_int(inst.fd_inst_op_class)
+                    _nop_opc = inst.fd_inst_op_class
                     is_true_nop = (
                         _nop_opc
                         in (
-                            P.OpClass_IntAlu,
-                            P.OpClass_IntMult,
-                            P.OpClass_IntDiv,
+                            _OPCLASS_MAP["IntAluOp"],
+                            _OPCLASS_MAP["IntMultOp"],
+                            _OPCLASS_MAP["IntDivOp"],
                         )
                         and inst.fd_inst_num_dests == 0
                         and inst.fd_inst_fault == 0
@@ -2724,7 +2719,7 @@ class DecodeCL(Component):
                 for i in range(s._cfg_decode_width):
                     if s._pending_dr_push_buf_valid[i]:
                         tid = s._pending_dr_push_buf_tid[i]
-                        inst = s._pending_dr_push_buf_inst[i]
+                        dr_inst = s._pending_dr_push_buf_inst[i]
                         if (
                             s._state_dr_count[tid]
                             < s._cfg_decode_rename_buf_size
@@ -2737,7 +2732,7 @@ class DecodeCL(Component):
                                 s._state_dr_free_next[idx] = 0
                                 if s._state_dr_free_head == 0:
                                     s._state_dr_free_tail = 0
-                                s._state_dr_data[idx] = inst
+                                s._state_dr_data[idx] = dr_inst
                                 s._state_dr_valid[idx] = True
                                 s._state_dr_next[idx] = 0
                                 if s._state_dr_count[tid] > 0:

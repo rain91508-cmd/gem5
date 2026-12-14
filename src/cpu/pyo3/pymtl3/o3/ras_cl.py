@@ -55,12 +55,22 @@ from .interfaces.bpu_ras_ifc import (
     RASPushResp,
     RASSquashToReq,
 )
-from .storage_manager_cl import StorageManager
+from .storage_manager_cl import StorageManager, StorageManagerCfg
 
 
 def _ckpt_entry():
     """Factory for a default checkpoint entry."""
     return RASChkptEntry()
+
+
+@dataclass(frozen=True)
+class RASCfg:
+    depth: int = 32
+    checkpoint_with_addr: bool = True
+    num_threads: int = 1
+    hist_depth: int = 64
+    max_squash_per_cycle: int = 1
+    max_stack_writes_per_cycle: int = 4
 
 
 class RASCL(Component):
@@ -78,82 +88,85 @@ class RASCL(Component):
         Depth of the checkpoint StorageManager (linked-list SRAM).
     """
 
-    def construct(
-        s,
-        cfg_depth,
-        cfg_checkpoint_with_addr=True,
-        cfg_num_threads=1,
-        cfg_hist_depth=64,
-        cfg_max_squash_per_cycle=1,
-        cfg_max_stack_writes_per_cycle=4,
-        cfg_max_commits_per_cycle=None,
-    ):
-        s.cfg_checkpoint_with_addr = cfg_checkpoint_with_addr
-        s._cfg_depth = cfg_depth
-        s._cfg_num_threads = cfg_num_threads
-        s._cfg_max_stack_writes = cfg_max_stack_writes_per_cycle
-        s._cfg_max_squash = cfg_max_squash_per_cycle
+    def construct(s, cfg: RASCfg = RASCfg()):
+        s.cfg_checkpoint_with_addr = cfg.checkpoint_with_addr
+        s._cfg_depth = cfg.depth
+        s._cfg_num_threads = cfg.num_threads
+        s._cfg_max_stack_writes = cfg.max_stack_writes_per_cycle
+        s._cfg_max_squash = cfg.max_squash_per_cycle
 
-        if cfg_depth & (cfg_depth - 1) != 0:
+        if cfg.depth & (cfg.depth - 1) != 0:
             raise ValueError(
-                f"RAS depth must be a power of 2, got {cfg_depth}"
+                f"RAS depth must be a power of 2, got {cfg.depth}"
             )
 
-        if cfg_max_commits_per_cycle is None:
-            cfg_max_commits_per_cycle = cfg_hist_depth + 4
-        s._cfg_max_commits = cfg_max_commits_per_cycle
+        _max_commits_per_cycle = cfg.hist_depth + 4
+        s._cfg_max_commits = _max_commits_per_cycle
 
         # Per-thread RAS stack (committed state — only written in @update_ff)
-        s._state_stack = [[0] * cfg_depth] * cfg_num_threads
+        s._state_stack = [[0] * cfg.depth] * cfg.num_threads
 
         # Registered state (only written in @update_ff)
-        s._state_reg_tos = [0] * cfg_num_threads
-        s._state_reg_used = [0] * cfg_num_threads
+        s._state_reg_tos = [0] * cfg.num_threads
+        s._state_reg_used = [0] * cfg.num_threads
 
         # Next-state wires for tos/used — written by @update_once,
         # committed to _state_reg_* in @update_ff.  Read by callee methods
         # for same-cycle visibility.
-        s._next_tos = [0] * cfg_num_threads
-        s._next_used = [0] * cfg_num_threads
+        s._next_tos = [0] * cfg.num_threads
+        s._next_used = [0] * cfg.num_threads
 
         # Next-state copies for stack (written by @update_once, committed by @update_ff)
-        s._next_stack = [[0] * cfg_depth] * cfg_num_threads
+        s._next_stack = [[0] * cfg.depth] * cfg.num_threads
 
         # Checkpoint SRAM (unified StorageManager)
         s.ckpt_sram = StorageManager(  # cl_check: allow=R30
-            cfg_depth=cfg_hist_depth,
-            cfg_num_threads=cfg_num_threads,
+            StorageManagerCfg(
+                depth=cfg.hist_depth,
+                num_threads=cfg.num_threads,
+                support_squash_at_idx=True,
+                max_allocs_per_cycle=8,
+                max_inserts_per_cycle=1,
+                max_squashes_per_cycle=1,
+                max_releases_per_cycle=1,
+                max_pops_per_cycle=1,
+                max_clears_per_cycle=1,
+                max_resets_per_cycle=1,
+                max_write_entries_per_cycle=1,
+                enable_peek_port=False,
+                max_peek_advances=1,
+                pair_tag="",
+            ),
             cfg_entry_factory=_ckpt_entry,
-            cfg_max_allocs_per_cycle=8,
         )
 
         # Buffered stack writes — written by _do_push, processed in @update_once
-        s._pending_pw_tid = [0] * cfg_max_stack_writes_per_cycle
-        s._pending_pw_idx = [0] * cfg_max_stack_writes_per_cycle
-        s._pending_pw_val = [0] * cfg_max_stack_writes_per_cycle
+        s._pending_pw_tid = [0] * cfg.max_stack_writes_per_cycle
+        s._pending_pw_idx = [0] * cfg.max_stack_writes_per_cycle
+        s._pending_pw_val = [0] * cfg.max_stack_writes_per_cycle
         s._pending_pw_count = 0
 
         # Pending squash_to buffer — written by _squash_to_req_method, processed in @update_once
-        s._pending_ps_type = [0] * cfg_max_squash_per_cycle
-        s._pending_ps_req = [None] * cfg_max_squash_per_cycle
+        s._pending_ps_type = [0] * cfg.max_squash_per_cycle
+        s._pending_ps_req = [None] * cfg.max_squash_per_cycle
         s._pending_ps_count = 0
-        s._pending_saved_tos = [0] * cfg_max_squash_per_cycle
-        s._pending_saved_used = [0] * cfg_max_squash_per_cycle
+        s._pending_saved_tos = [0] * cfg.max_squash_per_cycle
+        s._pending_saved_used = [0] * cfg.max_squash_per_cycle
 
         # Pending commit buffer — written by _commit_req_method, processed in @update_once
-        s._pending_pc_type = [0] * cfg_max_commits_per_cycle
-        s._pending_pc_req = [None] * cfg_max_commits_per_cycle
+        s._pending_pc_type = [0] * _max_commits_per_cycle
+        s._pending_pc_req = [None] * _max_commits_per_cycle
         s._pending_pc_count = 0
 
         # Pending push buffer — written by _do_push (R14a: exactly one writer)
-        s._pending_push_tid = [0] * cfg_max_stack_writes_per_cycle
-        s._pending_push_new_tos = [0] * cfg_max_stack_writes_per_cycle
-        s._pending_push_new_used = [0] * cfg_max_stack_writes_per_cycle
+        s._pending_push_tid = [0] * cfg.max_stack_writes_per_cycle
+        s._pending_push_new_tos = [0] * cfg.max_stack_writes_per_cycle
+        s._pending_push_new_used = [0] * cfg.max_stack_writes_per_cycle
         s._pending_push_count = 0
 
         # Pending pop buffer — written by _do_pop (R14a: exactly one writer)
-        s._pending_pop_tid = [0] * cfg_max_stack_writes_per_cycle
-        s._pending_pop_new_tos = [0] * cfg_max_stack_writes_per_cycle
+        s._pending_pop_tid = [0] * cfg.max_stack_writes_per_cycle
+        s._pending_pop_new_tos = [0] * cfg.max_stack_writes_per_cycle
         s._pending_pop_count = 0
 
         # ------------------------------------------------------------------
@@ -283,7 +296,7 @@ class RASCL(Component):
                     cur_used = s._pending_push_new_used[i]
 
             # Pre-compute new tos/used
-            new_tos = (cur_tos + 1) % cfg_depth
+            new_tos = (cur_tos + 1) % cfg.depth
             new_used = cur_used + 1
 
             # Save PRE-push state in checkpoint via CallerIfcCL port (R26-safe)
@@ -331,7 +344,7 @@ class RASCL(Component):
                 if i >= s._pending_push_count:
                     break
                 if s._pending_push_tid[i] == tid:
-                    cur_tos = (cur_tos + 1) % cfg_depth
+                    cur_tos = (cur_tos + 1) % cfg.depth
                     cur_used += 1
 
             # Adjust for any pending pops already buffered this cycle
@@ -346,7 +359,7 @@ class RASCL(Component):
                 return _make_pop_resp(0, True, 0)
 
             # The address at the current TOS-1 is what we're about to pop
-            pop_idx = (cur_tos - 1) % cfg_depth
+            pop_idx = (cur_tos - 1) % cfg.depth
             saved_addr = _read_stack(tid, pop_idx)
 
             # Save PRE-pop state in checkpoint via CallerIfcCL port (R26-safe)
@@ -357,7 +370,7 @@ class RASCL(Component):
                 used=cur_used,
                 pushed=False,
                 poped=True,
-                saved_tos_addr=saved_addr if cfg_checkpoint_with_addr else 0,
+                saved_tos_addr=saved_addr if cfg.checkpoint_with_addr else 0,
             )
             bb_idx = s.ckpt_alloc(tid, ckpt_data)
 
@@ -468,8 +481,11 @@ class RASCL(Component):
             pass
 
         # --- Interface ports ---
+        def _checkpoint_empty_req(tid: int) -> bool:
+            return s.ckpt_is_empty(tid)
+
         s.checkpoint_empty_req = CalleeIfcCL(
-            method=lambda tid: s.ckpt_is_empty(tid),
+            method=_checkpoint_empty_req,
             rdy=lambda: True,
             Type=None,
         )
@@ -580,26 +596,26 @@ class RASCL(Component):
             Layer 5: no interface calls, no complex logic.
             """
             if s.reset:
-                s._state_reg_tos = [0] * cfg_num_threads
-                s._state_reg_used = [0] * cfg_num_threads
-                s._next_tos = [0] * cfg_num_threads
-                s._next_used = [0] * cfg_num_threads
-                s._state_stack = [[0] * cfg_depth] * cfg_num_threads
-                s._next_stack = [[0] * cfg_depth] * cfg_num_threads
-                s._pending_pw_tid = [0] * cfg_max_stack_writes_per_cycle
-                s._pending_pw_idx = [0] * cfg_max_stack_writes_per_cycle
-                s._pending_pw_val = [0] * cfg_max_stack_writes_per_cycle
-                s._pending_ps_type = [0] * cfg_max_squash_per_cycle
-                s._pending_ps_req = [None] * cfg_max_squash_per_cycle
-                s._pending_saved_tos = [0] * cfg_max_squash_per_cycle
-                s._pending_saved_used = [0] * cfg_max_squash_per_cycle
-                s._pending_pc_type = [0] * cfg_max_commits_per_cycle
-                s._pending_pc_req = [None] * cfg_max_commits_per_cycle
-                s._pending_push_tid = [0] * cfg_max_stack_writes_per_cycle
-                s._pending_push_new_tos = [0] * cfg_max_stack_writes_per_cycle
-                s._pending_push_new_used = [0] * cfg_max_stack_writes_per_cycle
-                s._pending_pop_tid = [0] * cfg_max_stack_writes_per_cycle
-                s._pending_pop_new_tos = [0] * cfg_max_stack_writes_per_cycle
+                s._state_reg_tos = [0] * cfg.num_threads
+                s._state_reg_used = [0] * cfg.num_threads
+                s._next_tos = [0] * cfg.num_threads
+                s._next_used = [0] * cfg.num_threads
+                s._state_stack = [[0] * cfg.depth] * cfg.num_threads
+                s._next_stack = [[0] * cfg.depth] * cfg.num_threads
+                s._pending_pw_tid = [0] * cfg.max_stack_writes_per_cycle
+                s._pending_pw_idx = [0] * cfg.max_stack_writes_per_cycle
+                s._pending_pw_val = [0] * cfg.max_stack_writes_per_cycle
+                s._pending_ps_type = [0] * cfg.max_squash_per_cycle
+                s._pending_ps_req = [None] * cfg.max_squash_per_cycle
+                s._pending_saved_tos = [0] * cfg.max_squash_per_cycle
+                s._pending_saved_used = [0] * cfg.max_squash_per_cycle
+                s._pending_pc_type = [0] * _max_commits_per_cycle
+                s._pending_pc_req = [None] * _max_commits_per_cycle
+                s._pending_push_tid = [0] * cfg.max_stack_writes_per_cycle
+                s._pending_push_new_tos = [0] * cfg.max_stack_writes_per_cycle
+                s._pending_push_new_used = [0] * cfg.max_stack_writes_per_cycle
+                s._pending_pop_tid = [0] * cfg.max_stack_writes_per_cycle
+                s._pending_pop_new_tos = [0] * cfg.max_stack_writes_per_cycle
                 s._pending_pw_count = 0
                 s._pending_push_count = 0
                 s._pending_pop_count = 0

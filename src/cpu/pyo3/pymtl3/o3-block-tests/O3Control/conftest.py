@@ -107,7 +107,7 @@ def make_o3_control(**kwargs):
     Accepts short parameter names and translates to cfg_ prefixed names.
     Default config uses small sizes for faster testing.
     """
-    from o3.o3_control_cl import O3ControlCL
+    from o3.o3_control_cl import O3ControlCL, O3ControlCfg
 
     param_map = {
         "max_threads": "cfg_max_threads",
@@ -130,7 +130,7 @@ def make_o3_control(**kwargs):
         "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0, 1],
     }
     defaults.update(translated)
-    dut = O3ControlCL(**defaults)
+    dut = O3ControlCL(cfg=O3ControlCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -184,9 +184,9 @@ class O3ControlWithMocks(Component):
     """
 
     def construct(s, **kwargs):
-        from o3.o3_control_cl import O3ControlCL
+        from o3.o3_control_cl import O3ControlCL, O3ControlCfg
 
-        s.dut = O3ControlCL(**kwargs)
+        s.dut = O3ControlCL(cfg=O3ControlCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in kwargs.items()}))
 
         s.rename_to_iew_mock = MockCapture()
         s.backward_ctrl_out_mock = MockCapture()
@@ -218,7 +218,7 @@ def make_o3_control_with_mocks(**kwargs):
       - .backward_ctrl_out_mock: MockCapture
       - .cpu_trap_mock: MockCapture
     """
-    from o3.o3_control_cl import O3ControlCL
+    from o3.o3_control_cl import O3ControlCL, O3ControlCfg
 
     param_map = {
         "max_threads": "cfg_max_threads",

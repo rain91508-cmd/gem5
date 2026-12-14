@@ -265,13 +265,14 @@ def make_bac_v2(
     `frontend_cl.py:385`), which is what makes the finalize skid readable exactly
     one cycle after an accept — the latency every T2 pin below quotes.
     """
-    from o3.bac_v2_cl import BACV2
+    from o3.bac_v2_cl import BACV2, BACV2Cfg
+
 
     if bpu is None:
         bpu = StubBPU()
     if ftq is None:
         ftq = StubFTQ()
-    dut = BACV2(**kwargs)
+    dut = BACV2(cfg=BACV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (kwargs).items()}))
 
     # --- construct: real children built, F-72.1 attach runs --------------
     dut.elaborate()
@@ -329,6 +330,7 @@ def make_bac_v2(
     #     the child's own callee method stays untouched on its side of the
     #     net — only BAC's caller-side copy is replaced). ------------------
     orig_predict = dut.predict_ft.method.method
+    orig_predict_accept = dut.predict_ft_accept.method.method
 
     def _script_predict(req):
         bpu.predict_calls.append(req)
@@ -339,8 +341,17 @@ def make_bac_v2(
         bpu.predict_calls.append(req)
         return orig_predict(req)
 
+    def _record_predict_accept(req):
+        # BT3-A: the armed egress twin — record AND forward to the
+        # real BPU's accept leg (`predict_ft_accept`).
+        bpu.predict_calls.append(req)
+        return orig_predict_accept(req)
+
     dut.predict_ft.method.method = (
         _record_predict if real_predict else _script_predict
+    )
+    dut.predict_ft_accept.method.method = (
+        _record_predict_accept if real_predict else _script_predict
     )
 
     orig_window = dut.btb_window_req.method.method

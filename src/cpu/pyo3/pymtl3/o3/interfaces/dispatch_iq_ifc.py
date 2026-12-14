@@ -91,3 +91,19 @@ class IQDispatchReq:
             is_sc=d.get("is_sc", False),
             is_non_speculative=d.get("is_non_speculative", False),
         )
+
+
+@dataclass
+class PendingIssueOp:
+    """One buffered IQ issue op (@update_once -> @update_ff).
+
+    Run-able R-3 (B.3): replaces the per-cluster pending_issues
+    dict rows - {"idx", "inst"} in the Int family, {"idx",
+    "uop_type"} in MemIQ - with one typed record. Each cluster
+    fills only its own arm (inst for the Int family, uop_type
+    for MemIQ) and reads only that arm.
+    """
+
+    idx: int = 0
+    inst: Optional[InstSnapshot] = None
+    uop_type: Optional[str] = None

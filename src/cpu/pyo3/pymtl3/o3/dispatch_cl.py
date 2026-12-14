@@ -33,7 +33,7 @@ _pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "pyisa", "out")
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
 
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from pymtl3 import (
     CalleeIfcCL,
@@ -54,16 +54,113 @@ from pymtl3 import (
 # which relies on _pymtl3_dir being on sys.path (added above).
 from riscv.decoder import Decoder as _RiscvDecoder
 
+from pyisa.riscv.riscv_isa import RiscvISA
+
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.dispatch_iq_ifc import IQDispatchReq
 from .interfaces.rename_iew_ifc import RenameToIEWReq
+from .interfaces.rename_types import RenameInstRecord
 from .decode_cl import _extract_cbo_type, _extract_is_signed, _extract_mem_size
 from .interfaces.inst_snapshot_ifc import InstSnapshot, snapshot_from_pyisa
 from .interfaces.static_isa_dialect import sb_snapshot
 from .interfaces.types import PhysRegId
+from dataclasses import dataclass
+
 from .params import O3Params as P
+from .params import (
+    cluster_base,
+    get_cluster_for_opclass,
+    get_opclass_str_for_int,
+)
 
 _decoder_singleton = _RiscvDecoder()
+
+
+def codon_cl_python_only(arg=None):
+    """Marker for the codon_cl translator (see gen_engine):
+    a def carrying this decorator exists only in Python
+    land - the translator never walks its body and emits a
+    stub in its place. The bare form's stub returns the
+    return type's zero value; the string form
+    (@codon_cl_python_only("message")) makes the stub
+    raise AssertionError with that message instead - a
+    loud, named boundary rather than a silent zero."""
+    if callable(arg):
+        return arg
+
+    def wrap(fn):
+        return fn
+
+    return wrap
+
+
+# R-4 (B.2): the live-inst population helpers are python-only.
+# The record's `inst` field is dropped from the compiled mirror;
+# compiled flows never carry a live pyisa object, so the stubs
+# return None and _build_iq_req's manual population runs.
+@codon_cl_python_only
+def _early_snap_of(inst_rec) -> Optional[InstSnapshot]:
+    if inst_rec.inst is None:
+        return None
+    return snapshot_from_pyisa(inst_rec.inst)
+
+@codon_cl_python_only
+def _population_snapshot(
+    inst_rec, mach_inst, early_snap
+) -> Optional[InstSnapshot]:
+    real_inst = inst_rec.inst
+    inst = None
+    if real_inst is None:
+        # Re-decode the machInst word to recover a real pyisa
+        # Instruction object with `category` (class attribute):
+        # snapshot_from_pyisa reads the flat fields FUPool's
+        # operand sourcing keys on. Rename carries a
+        # RenameInstRecord, which drops any real object reference,
+        # so the only way to recover the decoded fields downstream
+        # is to re-decode from the carried machInst word.
+        # (NO-HANDLE, 2026-12-06: downstream never receives the
+        # object itself — executability is the static backend's
+        # coverage, asserted at FUPool, not a property of this
+        # re-decode.)
+        #
+        # Plan-set Problem 3 (mi-illegal, 2026-08-13 revision): the
+        # `mach_inst != 0` conjunct is DROPPED. There is no bubble
+        # representation at dispatch — up_process step 1 already
+        # filters on ri_valid[i], so every record reaching here is
+        # a valid instruction. A genuine all-zeros fetch (bad2's
+        # first 16-bit half of `.word 0`, machInst==0) is a REAL
+        # reserved encoding, not a benign mock: re-decoding it to
+        # C_addi4spn (reserved) lets compute() fault at the correct
+        # mepc (0x800001a4), which the bridge's compute_or_fault
+        # entry returns to FUPool as a fault-flags result (S-D:
+        # fault as result).
+        #
+        # D3: no try/except — if the decoder raises, it indicates
+        # a real bug (corrupted machInst or decoder gap) and must
+        # propagate rather than be silently swallowed.
+        # F2 seam: population from the static backend, for classes
+        # it also computes statically. Anything else re-decodes
+        # through pyisa for its flat fields.
+        # S-C: population goes through the dialect wrapper
+        # (interfaces/static_isa_dialect), the compiled engine's
+        # form of this seam.
+        # NO-HANDLE (2026-12-06): no snapshot carries a pyisa
+        # back-reference; a pyisa-populated snapshot of an
+        # uncovered class raises AssertionError when FUPool
+        # executes it.
+        inst = sb_snapshot(mach_inst)
+        if inst is None:
+            real_inst = _decoder_singleton.decode_inst(mach_inst)
+    if real_inst is not None:
+        # F1: materialize the static inst snapshot at the
+        # funnel; downstream (IQ / ReadOperand / FUPool)
+        # reads the snapshot, never the pyisa object.
+        inst = (
+            early_snap
+            if real_inst is inst_rec.inst
+            else snapshot_from_pyisa(real_inst)
+        )
+    return inst
 
 
 # FSM states
@@ -74,28 +171,29 @@ _decoder_singleton = _RiscvDecoder()
 # (single source of truth, shared with iq_cl.py). No local copy here.
 
 
+@dataclass(frozen=True)
+class DispatchCfg:
+    max_threads: int = P.MaxThreads
+    rename_width: int = P.MaxWidth
+    dispatch_width: int = P.MaxWidth
+    max_src_regs: int = P.MaxSrcRegs
+    max_dest_regs: int = P.MaxDestRegs
+
+
 class DispatchCL(Component):
     """IEW Dispatch — receives from Rename, routes to IQ+LSQ."""
 
-    def construct(
-        s,
-        cfg_max_threads=P.MaxThreads,
-        cfg_rename_width=P.MaxWidth,
-        cfg_dispatch_width=P.MaxWidth,
-        cfg_max_src_regs=P.MaxSrcRegs,
-        cfg_max_dest_regs=P.MaxDestRegs,
-    ):
-        s.cfg_max_threads = cfg_max_threads
-        s.cfg_rename_width = cfg_rename_width
-        s.cfg_dispatch_width = cfg_dispatch_width
-        s.cfg_max_src_regs = cfg_max_src_regs
-        s.cfg_max_dest_regs = cfg_max_dest_regs
+    def construct(s, cfg: DispatchCfg = DispatchCfg()):
+        s.cfg_max_threads = cfg.max_threads
+        s.cfg_rename_width = cfg.rename_width
+        s.cfg_dispatch_width = cfg.dispatch_width
+        s.cfg_max_src_regs = cfg.max_src_regs
+        s.cfg_max_dest_regs = cfg.max_dest_regs
         # FIFO capacity must be >= 2 * rename_width so the dispatch can
         # always accept a full rename batch (up to cfg_rename_width
         # instructions for any single thread) even when the FIFO already
         # holds cfg_rename_width entries from the previous batch.
-        s.cfg_dispatch_fifo_capacity = 2 * cfg_rename_width
-
+        s.cfg_dispatch_fifo_capacity = 2 * cfg.rename_width
         # -------------------------------------------------------------------
         # Persistent state — @update_ff commits pops, filters, FSM.
         # Rename->FIFO push is immediate (@update_once) for same-cycle
@@ -104,7 +202,7 @@ class DispatchCL(Component):
         # -------------------------------------------------------------------
         # R_FV12: const_func helpers for init (no comprehension in construct)
         # cl_check: const_func
-        def _make_state_fifos():
+        def _make_state_fifos() -> List[List[RenameInstRecord]]:
             result = [None] * s.cfg_max_threads
             for i in range(s.cfg_max_threads):
                 result[i] = []
@@ -165,15 +263,11 @@ class DispatchCL(Component):
                     "(pending_drain_pos is None) — the seqnum fallback was "
                     "removed by directive"
                 )
-            # P7 (F4): fail loud on a missing position instead of failing
-            # open with a default of 0 — rename always stamps it.
-            _an = entry.get("ri_inst_alloc_no", None)
-            if _an is None:
-                raise RuntimeError(
-                    "P7: dispatch drain saw a FIFO entry without "
-                    "ri_inst_alloc_no — rename must stamp the alloc position"
-                )
-            return _an <= _dp
+            # P7 (F4): the old dict form failed loud on a missing
+            # position; R-4's RenameInstRecord always carries the stamp
+            # (Rename fills it at the ROB-insert ack), so the check has
+            # no record form.
+            return entry.ri_inst_alloc_no <= _dp
         s.pending_fsm_next = [None] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
@@ -198,6 +292,19 @@ class DispatchCL(Component):
         s.sb_set_producer = CallerIfcCL(Type=object)
         s.sb_get_producer = CallerIfcCL(Type=object)
         s.iq_set_dependency = CallerIfcCL(Type=object)
+        # Backref replacement (Route A): per-cluster IQ free-count
+        # queries, connected by IEWCL to each cluster IQ's
+        # free_count CalleeIfcCL. Replaces the object.__setattr__
+        # _iq_parent_ref back-reference, through which up_process
+        # reached iq.<cluster>_iq._free_count() directly. Five
+        # direct callers, NOT an indexed list: the selection else
+        # also covers the NoOp default, which must read the Int
+        # count (an index of -1 would silently select Mem).
+        s.iq_free_count_int = CallerIfcCL(Type=object)
+        s.iq_free_count_float = CallerIfcCL(Type=object)
+        s.iq_free_count_branch = CallerIfcCL(Type=object)
+        s.iq_free_count_vector = CallerIfcCL(Type=object)
+        s.iq_free_count_mem = CallerIfcCL(Type=object)
 
         # ADR 0033 §7: intra-dispatch-batch shadow map.
         # Per-batch dict {phys_reg_flat: producer_global_id}. Populated as
@@ -221,15 +328,21 @@ class DispatchCL(Component):
         # @update_once fills these; @update_ff commits pending → state_fifos.
         # -------------------------------------------------------------------
         # Pending rename entry push buffer (max cfg_rename_width per bundle)
-        s.pending_rename_entries = [None] * s.cfg_rename_width
+        # cl_check: const_func
+        def _make_pending_rename_entries() -> List[Optional[RenameInstRecord]]:
+            return [None] * s.cfg_rename_width
+
+        s.pending_rename_entries = _make_pending_rename_entries()
         s.pending_rename_entries_tid = [0] * s.cfg_rename_width
         s.pending_rename_entries_count = 0
         # Pending next_rr_tid (R15 fix)
         s.next_rr_tid = 0
         # Pre-allocated per-thread dispatch view array
-        s.next_dispatch_view = [None] * (
-            s.cfg_max_threads * s.cfg_rename_width
-        )
+        # cl_check: const_func
+        def _make_dispatch_view() -> List[Optional[RenameInstRecord]]:
+            return [None] * (s.cfg_max_threads * s.cfg_rename_width)
+
+        s.next_dispatch_view = _make_dispatch_view()
         s.next_dispatch_view_counts = [0] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
@@ -289,76 +402,32 @@ class DispatchCL(Component):
         # LSQ_Block_Spec.md §1.3 removal note.
 
         # R32: local helper (defined in construct, not module-level)
-        def _build_iq_req(inst_dict):
-            """Build IQDispatchReq from rename_to_iew dict.
-
-            Reads both Rename's native keys (ri_inst_*) and test-harness
-            keys (seqnum, tid, op_class, IsLoad, IsStore) for backward
-            compatibility with gray-box tests that inject inst_dicts
-            directly.
-            """
-            # --- Retrieve inst object early (needed for num_srcs fallback) ---
-            _early_inst = inst_dict.get("inst")
-            _early_snap = (
-                snapshot_from_pyisa(_early_inst)
-                if _early_inst is not None
-                else None
-            )
+        def _build_iq_req(inst_rec):
+            """Build IQDispatchReq from a RenameInstRecord (R-4: the
+            typed rename payload; the harness spellings were folded onto
+            the ri_inst_* fields by the test builders)."""
+            # --- Population snapshot of the live inst, if one was
+            # injected (needed for the num_srcs fallback) ---
+            _early_snap = _early_snap_of(inst_rec)
 
             # --- Physical register sources ---
             phys_src = []
-            src_key = (
-                "ri_inst_phys_src_reg"
-                if "ri_inst_phys_src_reg" in inst_dict
-                else "phys_src_reg"
-            )
-            if src_key in inst_dict:
-                phys_src = [
-                    (
-                        PhysRegId.from_dict(r)
-                        if "reg_class" in r
-                        else PhysRegId()
-                    )
-                    for r in inst_dict[src_key]
-                ]
+            if inst_rec.ri_inst_phys_src_reg is not None:
+                phys_src = list(inst_rec.ri_inst_phys_src_reg)
             # --- Physical register destinations ---
             phys_dest = []
-            dest_key = (
-                "ri_inst_phys_dest_reg"
-                if "ri_inst_phys_dest_reg" in inst_dict
-                else "phys_dest_reg"
-            )
-            if dest_key in inst_dict:
-                phys_dest = [
-                    (
-                        PhysRegId.from_dict(r)
-                        if "reg_class" in r
-                        else PhysRegId()
-                    )
-                    for r in inst_dict[dest_key]
-                ]
+            if inst_rec.ri_inst_phys_dest_reg is not None:
+                phys_dest = list(inst_rec.ri_inst_phys_dest_reg)
             # --- Physical register old destinations (V-5b) ---
             phys_old_dest = []
-            if "ri_inst_phys_old_dest_reg" in inst_dict:
-                phys_old_dest = [
-                    (
-                        PhysRegId.from_dict(r)
-                        if "reg_class" in r
-                        else PhysRegId()
-                    )
-                    for r in inst_dict[
-                        "ri_inst_phys_old_dest_reg"]
-                ]
+            if inst_rec.ri_inst_phys_old_dest_reg is not None:
+                phys_old_dest = list(inst_rec.ri_inst_phys_old_dest_reg)
             # --- Source ready flags ---
-            ready_key = (
-                "ri_inst_src_ready"
-                if "ri_inst_src_ready" in inst_dict
-                else "readySrcIdx"
-            )
-            ready_src = inst_dict.get(ready_key, [True] * s.cfg_max_src_regs)
-            # Bool-to-int conversion: Rename emits booleans, downstream
-            # expects ints (0/1) for bitwise operations.
-            ready_src = [1 if v else 0 for v in ready_src]
+            # C-R4-3: the record carries List[bool] and IQDispatchReq's
+            # ready_src_idx field is List[bool]; the dict-era bool-to-int
+            # conversion is deleted (its consumers read the flags as
+            # truth values in both lands).
+            ready_src = list(inst_rec.ri_inst_src_ready)
 
             # --- Number of source/dest registers ---
             # Real Rename emits ri_inst_num_srcs/ri_inst_num_dests and pads
@@ -370,16 +439,22 @@ class DispatchCL(Component):
             #   2. Else if pyisa inst object is available → use its numSrcRegs
             #      (authoritative for ops like JAL with 0 srcs)
             #   3. Else fall back to ready_src length
-            if "ri_inst_num_srcs" in inst_dict:
-                num_srcs = inst_dict["ri_inst_num_srcs"]
+            if inst_rec.ri_inst_num_srcs is not None:
+                # C-R4-2: the stamped count is an int under this guard
+                # (the record field is Optional[int], None = unstamped);
+                # the annotated binding states the derived local's type.
+                _num_srcs_stamped: int = inst_rec.ri_inst_num_srcs
+                num_srcs = _num_srcs_stamped
             elif phys_src:
                 num_srcs = len(phys_src)
             elif _early_snap is not None:
                 num_srcs = _early_snap.num_src_regs
             else:
                 num_srcs = len(ready_src)
-            if "ri_inst_num_dests" in inst_dict:
-                num_dests = inst_dict["ri_inst_num_dests"]
+            if inst_rec.ri_inst_num_dests is not None:
+                # C-R4-2: same stamped-count binding as num_srcs above.
+                _num_dests_stamped: int = inst_rec.ri_inst_num_dests
+                num_dests = _num_dests_stamped
             elif phys_dest:
                 num_dests = len(phys_dest)
             elif _early_snap is not None:
@@ -394,136 +469,86 @@ class DispatchCL(Component):
             ready_src = ready_src[:num_srcs]
 
             # --- Sequence number & thread ID ---
-            seqnum = inst_dict.get(
-                "ri_inst_seqnum", inst_dict.get("seqnum", 0)
-            )
-            tid = inst_dict.get("ri_inst_tid", inst_dict.get("tid", 0))
+            seqnum = inst_rec.ri_inst_seqnum
+            tid = inst_rec.ri_inst_tid
 
             # --- opClass: convert int (Rename) to string for IQ routing ---
             # Priority: ri_inst_op_class (int, from real Rename) → op_class
             # (string, from test harness) → default No_OpClass
-            if "ri_inst_op_class" in inst_dict:
-                op_class_int = inst_dict["ri_inst_op_class"]
-                op_class_str = P.get_opclass_str_for_int(op_class_int)
-            elif "op_class" in inst_dict:
-                op_class_str = inst_dict["op_class"]
+            if inst_rec.ri_inst_op_class is not None:
+                resolved_op_class = get_opclass_str_for_int(
+                    inst_rec.ri_inst_op_class
+                )
+            elif inst_rec.op_class_str is not None:
+                resolved_op_class = inst_rec.op_class_str
             else:
-                op_class_str = P.OpClass_NoOp
+                resolved_op_class = P.OpClass_NoOp
 
             # --- Load/store flags ---
-            is_load = inst_dict.get(
-                "ri_inst_is_load", inst_dict.get("IsLoad", False)
-            )
-            is_store = inst_dict.get(
-                "ri_inst_is_store", inst_dict.get("IsStore", False)
-            )
+            is_load = inst_rec.ri_inst_is_load
+            is_store = inst_rec.ri_inst_is_store
 
             # --- Non-speculative flag ---
-            is_non_spec = inst_dict.get(
-                "ri_inst_is_non_speculative",
-                inst_dict.get("IsNonSpeculative", False),
-            )
+            is_non_spec = inst_rec.ri_inst_is_non_speculative
 
             # --- ADR 0034 §4: SRE ID (from ROB insert via Rename bundle) ---
             # Identifies which speculation epoch this instruction belongs to.
             # Stored in the IQ entry and used for the dynamic issue-time
             # squash check against the SRE shadow. Defaults to 0 (a valid
             # SRE id; the shadow's IDLE state means no squash).
-            sre_id = inst_dict.get("ri_inst_sre_id", 0)
+            sre_id = inst_rec.ri_inst_sre_id
 
             # --- P1 (plan-set 2026-09-05): ROB slot index (from ROB insert
             # via Rename bundle). Stamped on the inst so IQ entries, issue
             # bundles and FU/LSQ completion bundles carry rob_idx as the ROB
             # identity key for WB/commit matching.
-            rob_idx = inst_dict.get("ri_inst_rob_idx", 0)
+            rob_idx = inst_rec.ri_inst_rob_idx
             # P7: the entry's alloc position (mirrors rob_idx threading).
-            alloc_no = inst_dict.get("ri_inst_alloc_no", 0)
+            alloc_no = inst_rec.ri_inst_alloc_no
 
             # --- Machine instruction word (for re-decoding) ---
             # Priority: ri_inst_static_opcode (real Rename) →
             # dr_inst_static_opcode (test harness using Decode format) →
             # static_opcode (bare test harness).
-            mach_inst = inst_dict.get(
-                "ri_inst_static_opcode",
-                inst_dict.get(
-                    "dr_inst_static_opcode",
-                    inst_dict.get("static_opcode", 0),
-                ),
-            )
+            mach_inst = inst_rec.ri_inst_static_opcode
 
             # --- Memory size ---
             # Decode from mach_inst if not explicitly provided.
             # RISC-V funct3 field determines access size for load/store ops.
 
-            mem_size = inst_dict.get("mem_size", 0)
+            mem_size = inst_rec.mem_size
             if mem_size == 0 and mach_inst != 0:
                 mem_size = _extract_mem_size(mach_inst)
 
             # --- PC ---
-            pc = inst_dict.get("ri_inst_pc", inst_dict.get("pc", 0))
-            inst_size = inst_dict.get("ri_inst_size", inst_dict.get("size", 4))
+            pc = inst_rec.ri_inst_pc
+            inst_size = (
+                inst_rec.ri_inst_size
+                if inst_rec.ri_inst_size is not None
+                else 4
+            )
             npc = pc + inst_size
             # Predicted target from BPU (propagated via FTQ → fetch →
             # decode → rename as ri_inst_pred_pc). Used by FUPool to
             # detect branch mispredict (actual_target != pred_target).
             # Defaults to npc (PC+4) when not propagated.
-            pred_target = inst_dict.get("ri_inst_pred_pc", npc)
+            pred_target = (
+                inst_rec.ri_inst_pred_pc
+                if inst_rec.ri_inst_pred_pc is not None
+                else npc
+            )
 
-            real_inst = inst_dict.get("inst")
-            inst = None
-            if real_inst is None:
-                # Re-decode the machInst word to recover a real pyisa
-                # Instruction object with `category` (class attribute):
-                # snapshot_from_pyisa reads the flat fields FUPool's
-                # operand sourcing keys on. Rename serializes
-                # DynInstRename via to_dict(), which drops any real
-                # object reference, so the only way to recover the
-                # decoded fields downstream is to re-decode from the
-                # carried machInst word. (NO-HANDLE, 2026-12-06:
-                # downstream never receives the object itself —
-                # executability is the static backend's coverage,
-                # asserted at FUPool, not a property of this
-                # re-decode.)
-                #
-                # Plan-set Problem 3 (mi-illegal, 2026-08-13 revision): the
-                # `mach_inst != 0` conjunct is DROPPED. There is no bubble
-                # representation at dispatch — up_process step 1 already
-                # filters on ri_valid[i], so every inst_dict reaching here is
-                # a valid instruction. A genuine all-zeros fetch (bad2's first
-                # 16-bit half of `.word 0`, machInst==0) is a REAL reserved
-                # encoding, not a benign mock: re-decoding it to C_addi4spn
-                # (reserved) lets compute() fault at the
-                # correct mepc (0x800001a4), which the bridge's
-                # compute_or_fault entry returns to FUPool as a
-                # fault-flags result (S-D: fault as result).
-                #
-                # D3: no try/except — if the decoder raises, it indicates
-                # a real bug (corrupted machInst or decoder gap) and must
-                # propagate rather than be silently swallowed.
-                # F2 seam: population from the static
-                # backend, for classes it also computes
-                # statically.  Anything else re-decodes
-                # through pyisa for its flat fields.
-                # S-C: population goes through the dialect
-                # wrapper (interfaces/static_isa_dialect),
-                # the compiled engine's form of this seam.
-                # NO-HANDLE (2026-12-06): no snapshot carries
-                # a pyisa back-reference; a pyisa-populated
-                # snapshot of an uncovered class raises
-                # AssertionError when FUPool executes it.
+            inst = _population_snapshot(inst_rec, mach_inst, _early_snap)
+            if inst is None:
+                # Compiled land (C-DW-1): the python-only
+                # population stub returns None by R-4 design;
+                # the static arm is the compiled engine's
+                # form of the same seam (S-C) and populates
+                # the snapshot the manual population below
+                # then stamps. In Python land the helper
+                # already ran this arm first, so the fallback
+                # is unreachable there.
                 inst = sb_snapshot(mach_inst)
-                if inst is None:
-                    real_inst = _decoder_singleton.decode_inst(mach_inst)
-
-            if real_inst is not None:
-                # F1: materialize the static inst snapshot at the
-                # funnel; downstream (IQ / ReadOperand / FUPool)
-                # reads the snapshot, never the pyisa object.
-                inst = (
-                    _early_snap
-                    if real_inst is _early_inst
-                    else snapshot_from_pyisa(real_inst)
-                )
             if inst is not None:
                 # A dict that carries no mach word (0) must not
                 # clobber the word population recovered from
@@ -536,7 +561,7 @@ class DispatchCL(Component):
                 inst.rob_idx = rob_idx
                 # P7: alloc position stamped alongside (range-check key).
                 inst.alloc_no = alloc_no
-                inst.op_class = op_class_str
+                inst.op_class = resolved_op_class
                 inst.phys_src_reg = phys_src
                 inst.phys_dest_reg = phys_dest
                 if phys_old_dest:
@@ -561,7 +586,7 @@ class DispatchCL(Component):
                     tid=tid,
                     rob_idx=rob_idx,
                     alloc_no=alloc_no,
-                    op_class=op_class_str,
+                    op_class=resolved_op_class,
                     phys_src_reg=phys_src,
                     phys_dest_reg=phys_dest,
                     num_src_regs=num_srcs,
@@ -581,9 +606,7 @@ class DispatchCL(Component):
             # rob_cl.py:2028-2037) and Commit would trap the wrong cause.
             # Normal instructions carry ri_inst_fault == 0, so this is inert
             # for them; the mi-illegal `.word 0` (ri_inst_fault=0) is untouched.
-            _ri_fault = inst_dict.get(
-                "ri_inst_fault", inst_dict.get("fault", 0)
-            )
+            _ri_fault = inst_rec.ri_inst_fault
             if _ri_fault:
                 inst.fault = _ri_fault
                 # Step-4 (mtval): carry the detector-stamped tval tail
@@ -595,11 +618,9 @@ class DispatchCL(Component):
                 # writes verbatim) -- the encoding for cause 2, the
                 # faulting VA for fetch faults (which is NOT inst.pc in
                 # the window-straddle case, P13).
-                inst.fault_addr = inst_dict.get(
-                    "ri_inst_fault_addr", inst_dict.get("fault_addr", 0)
-                )
-                inst.fault_addr2 = inst_dict.get("ri_inst_fault_addr2", 0)
-                inst.fault_inst = inst_dict.get("ri_inst_fault_inst", 0)
+                inst.fault_addr = inst_rec.ri_inst_fault_addr
+                inst.fault_addr2 = inst_rec.ri_inst_fault_addr2
+                inst.fault_inst = inst_rec.ri_inst_fault_inst
 
             return IQDispatchReq(
                 inst=inst,
@@ -611,15 +632,8 @@ class DispatchCL(Component):
                 is_load=is_load,
                 is_store=is_store,
                 # rv64ua: memory classification for the MemIQ entry-type split.
-                is_atomic=inst.is_atomic
-                or inst_dict.get(
-                    "ri_inst_is_atomic", inst_dict.get("IsAtomic", False)
-                ),
-                is_sc=inst.is_sc
-                or inst_dict.get(
-                    "ri_inst_is_store_conditional",
-                    inst_dict.get("IsSC", False),
-                ),
+                is_atomic=inst.is_atomic or inst_rec.ri_inst_is_atomic,
+                is_sc=inst.is_sc or inst_rec.ri_inst_is_store_conditional,
                 is_non_speculative=is_non_spec,
                 sre_id=sre_id,
             )
@@ -678,12 +692,12 @@ class DispatchCL(Component):
                         break
                     if not req.ri_valid[i]:
                         continue
-                    inst_dict = req.ri_insts[i]
-                    if inst_dict is None:
+                    inst_rec = req.ri_insts[i]
+                    if inst_rec is None:
                         continue
-                    tid = inst_dict.get("tid", 0)
+                    tid = inst_rec.ri_inst_tid
                     idx = s.pending_rename_entries_count
-                    s.pending_rename_entries[idx] = inst_dict
+                    s.pending_rename_entries[idx] = inst_rec
                     s.pending_rename_entries_tid[idx] = tid
                     s.pending_rename_entries_count += 1
                 s.pending_rename_req = None
@@ -767,7 +781,7 @@ class DispatchCL(Component):
             # Phase A: collect dispatchable instructions into batch.
             # R24/R_FV04 fix: pre-allocate batch to cfg_dispatch_width
             # (constant max) + count, instead of dynamic .append / ListComp.
-            # Each batch entry: (tid, inst_dict, iq_req, cluster_id)
+            # Each batch entry: (tid, inst_rec, iq_req, cluster_id)
             batch = [None] * s.cfg_dispatch_width
             batch_count = 0
 
@@ -795,15 +809,11 @@ class DispatchCL(Component):
                     if dispatched_count >= s.cfg_dispatch_width:
                         break
 
-                    head_inst = s.next_dispatch_view[base + view_idx]
-                    if head_inst is None:
+                    head_rec = s.next_dispatch_view[base + view_idx]
+                    if head_rec is None:
                         break
-                    is_load = head_inst.get(
-                        "ri_inst_is_load", head_inst.get("IsLoad", False)
-                    )
-                    is_store = head_inst.get(
-                        "ri_inst_is_store", head_inst.get("IsStore", False)
-                    )
+                    is_load = head_rec.ri_inst_is_load
+                    is_store = head_rec.ri_inst_is_store
 
                     # ADR 0041: build iq_req EARLY so the barrier-anchor
                     # classification (fence op_class / aq bit — the aq bit
@@ -811,13 +821,16 @@ class DispatchCL(Component):
                     # for the LSQ-port rdy checks below.  _build_iq_req is a
                     # pure constructor (no pipeline side effects); the LSQ
                     # inserts later still run only after all checks pass.
-                    iq_req = _build_iq_req(head_inst)
+                    iq_req = _build_iq_req(head_rec)
                     _inst_early = iq_req.inst
                     _op_class_early = (
                         _inst_early.op_class
                         if _inst_early is not None
-                        and hasattr(_inst_early, "op_class")
-                        else head_inst.get("op_class", "IntAluOp")
+                        else (
+                            head_rec.op_class_str
+                            if head_rec.op_class_str is not None
+                            else "IntAluOp"
+                        )
                     )
                     # ADR 0041: the FENCE family (fence / fence.i — both
                     # op_class strings start with "SYSTEM_FENCE") allocates
@@ -878,27 +891,18 @@ class DispatchCL(Component):
                     _is_store = is_store
                     _is_atomic = bool(
                         _inst.is_atomic
-                    ) or head_inst.get(
-                        "ri_inst_is_atomic",
-                        head_inst.get("IsAtomic", False),
-                    )
+                    ) or head_rec.ri_inst_is_atomic
                     _is_sc = bool(
                         _inst.is_sc
-                    ) or head_inst.get(
-                        "ri_inst_is_store_conditional",
-                        head_inst.get("IsSC", False),
-                    )
+                    ) or head_rec.ri_inst_is_store_conditional
                     _is_lr = bool(
                         _inst.is_lr
-                    ) or head_inst.get("IsLR", False)
+                    ) or bool(head_rec.ri_inst_is_lr)
                     # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for
                     # hlv/hsv — carried from Decode through Rename; forwarded
                     # to the LQ/SQ entry so the DTLB request selects the TB
                     # two-stage walker.
-                    _force_virt = head_inst.get(
-                        "ri_inst_force_virt",
-                        head_inst.get("dr_inst_force_virt", False),
-                    )
+                    _force_virt = head_rec.ri_inst_force_virt
                     _is_acquire = bool(_inst.is_acquire)
                     _is_release = bool(_inst.is_release)
                     # rv64ua: derive the AMO op from the mnemonic (construct-local
@@ -912,27 +916,21 @@ class DispatchCL(Component):
                     sq_idx = (
                         -1
                     )  # rv64ua: paired SQ (allocated in the store block)
-                    head_seqnum = head_inst.get(
-                        "ri_inst_seqnum", head_inst.get("seqnum", 0)
-                    )
+                    head_seqnum = head_rec.ri_inst_seqnum
                     # P1: ROB slot index for the LSQ entry (identity key so
                     # load/store completion bundles carry rob_idx back to WB).
                     head_rob_idx = (
                         iq_req.inst.rob_idx
                         if iq_req.inst is not None
-                        and hasattr(iq_req.inst, "rob_idx")
-                        else head_inst.get("ri_inst_rob_idx", 0)
+                        else head_rec.ri_inst_rob_idx
                     )
                     # P7: alloc position for the LSQ entry (range checks).
                     head_alloc_no = (
                         iq_req.inst.alloc_no
                         if iq_req.inst is not None
-                        and hasattr(iq_req.inst, "alloc_no")
-                        else head_inst.get("ri_inst_alloc_no", 0)
+                        else head_rec.ri_inst_alloc_no
                     )
-                    head_pc = head_inst.get(
-                        "ri_inst_pc", head_inst.get("pc", 0)
-                    )
+                    head_pc = head_rec.ri_inst_pc
                     # ADR 0033 §1: route to cluster via op_class → cluster_id
                     # Determine cluster_id EARLY (before LSQ insert) so we
                     # can check per-cluster IQ rdy before committing side
@@ -944,8 +942,11 @@ class DispatchCL(Component):
                     _op_class = (
                         iq_req.inst.op_class
                         if iq_req.inst is not None
-                        and hasattr(iq_req.inst, "op_class")
-                        else head_inst.get("op_class", "IntAluOp")
+                        else (
+                            head_rec.op_class_str
+                            if head_rec.op_class_str is not None
+                            else "IntAluOp"
+                        )
                     )
                     # ADR 0040: SYSTEM_PRIV (SRET/MRET/MNRET) decodes with
                     # opClass "IntAluOp" (isa_header.py) but must route to
@@ -958,7 +959,7 @@ class DispatchCL(Component):
                         == "SYSTEM_PRIV"
                     ):
                         _op_class = P.OpClass_SYSTEM_PRIV_ROUTE
-                    cluster_id = P.get_cluster_for_opclass(_op_class)
+                    cluster_id = get_cluster_for_opclass(_op_class)
                     # Normalize cluster_id for capacity tracking: No_OpClass
                     # (cluster_id=-1) routes to int_iq just like IntAluOp
                     # (cluster_id=Cluster_Int). Without normalization,
@@ -981,48 +982,43 @@ class DispatchCL(Component):
                     # iq_dispatch to return -1 and lose the inst (popped
                     # from FIFO + LSQ-inserted but never reaching IQ).
                     # MemIQ stores cost 2 slots (STA+STD); all others cost 1.
-                    _iq_parent = getattr(s, "_iq_parent_ref", None)
-                    if _iq_parent is not None:
-                        if _cap_cluster_id == P.Cluster_Float:
-                            _target_iq = _iq_parent.float_iq
-                        elif _cap_cluster_id == P.Cluster_Branch:
-                            _target_iq = _iq_parent.branch_iq
-                        elif _cap_cluster_id == P.Cluster_Vector:
-                            _target_iq = _iq_parent.vector_iq
-                        elif _cap_cluster_id == P.Cluster_Mem:
-                            _target_iq = _iq_parent.mem_iq
-                        else:  # P.Cluster_Int or -1 (NoOp default)
-                            _target_iq = _iq_parent.int_iq
-                        # Slot cost for this inst in the target cluster
-                        _slot_cost = (
-                            2
-                            if (_cap_cluster_id == P.Cluster_Mem and is_store)
-                            else 1
-                        )
-                        _already_in_batch = batch_cluster_slots.get(
-                            _cap_cluster_id, 0
-                        )
-                        _free = _target_iq._free_count() - _already_in_batch
-                        if _free < _slot_cost:
-                            # Target cluster full — don't pop, don't LSQ
-                            # insert. Block this thread's dispatch.
-                            if cur_fsm == FSM_RUNNING:
-                                s.pending_fsm_next[tid] = FSM_BLOCKED
-                            break
-                        # Reserve the slots in the batch tracker so the
-                        # next inst targeting this same cluster sees the
-                        # updated count.
-                        batch_cluster_slots[_cap_cluster_id] = (
-                            _already_in_batch + _slot_cost
-                        )
+                    if _cap_cluster_id == P.Cluster_Float:
+                        _target_free_count = s.iq_free_count_float()
+                    elif _cap_cluster_id == P.Cluster_Branch:
+                        _target_free_count = s.iq_free_count_branch()
+                    elif _cap_cluster_id == P.Cluster_Vector:
+                        _target_free_count = s.iq_free_count_vector()
+                    elif _cap_cluster_id == P.Cluster_Mem:
+                        _target_free_count = s.iq_free_count_mem()
+                    else:  # P.Cluster_Int or -1 (NoOp default)
+                        _target_free_count = s.iq_free_count_int()
+                    # Slot cost for this inst in the target cluster
+                    _slot_cost = (
+                        2
+                        if (_cap_cluster_id == P.Cluster_Mem and is_store)
+                        else 1
+                    )
+                    _already_in_batch = batch_cluster_slots.get(
+                        _cap_cluster_id, 0
+                    )
+                    _free = _target_free_count - _already_in_batch
+                    if _free < _slot_cost:
+                        # Target cluster full - don't pop, don't LSQ
+                        # insert. Block this thread's dispatch.
+                        if cur_fsm == FSM_RUNNING:
+                            s.pending_fsm_next[tid] = FSM_BLOCKED
+                        break
+                    # Reserve the slots in the batch tracker so the
+                    # next inst targeting this same cluster sees the
+                    # updated count.
+                    batch_cluster_slots[_cap_cluster_id] = (
+                        _already_in_batch + _slot_cost
+                    )
                     # Decode mem_size from mach_inst if not explicitly provided
-                    head_mem_size = head_inst.get("mem_size", 0)
+                    head_mem_size = head_rec.mem_size
                     head_is_signed = False
                     if head_mem_size == 0:
-                        _mi = head_inst.get(
-                            "ri_inst_static_opcode",
-                            head_inst.get("dr_inst_static_opcode", 0),
-                        )
+                        _mi = head_rec.ri_inst_static_opcode
                         if _mi != 0:
 
                             # R32 waiver: _extract_mem_size is a pure decoder
@@ -1053,8 +1049,6 @@ class DispatchCL(Component):
                     )
                     if _malformed_mem_size:
                         if _inst is not None and _inst.fault in (None, 0):
-                            from pyisa.riscv.riscv_isa import RiscvISA
-
                             _inst.fault = (
                                 RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
                             )
@@ -1069,18 +1063,11 @@ class DispatchCL(Component):
                             # inst.pc.  Inside the same guard: a fetch fault
                             # already stamped on the inst owns the record
                             # AND its tval.
-                            _inst.fault_addr = head_inst.get(
-                                "ri_inst_static_opcode",
-                                head_inst.get(
-                                    "dr_inst_static_opcode",
-                                    head_inst.get("static_opcode", 0),
-                                ),
+                            _inst.fault_addr = (
+                                head_rec.ri_inst_static_opcode
                             )
                     if _is_load and head_mem_size > 0:
-                        _mi = head_inst.get(
-                            "ri_inst_static_opcode",
-                            head_inst.get("dr_inst_static_opcode", 0),
-                        )
+                        _mi = head_rec.ri_inst_static_opcode
                         if _mi != 0:
 
                             # R32 waiver: _extract_is_signed is a pure decoder
@@ -1099,10 +1086,7 @@ class DispatchCL(Component):
                         # cbo_type/address to the cache interface — the TB
                         # emulates the per-op cache behavior.
                         _cbo_type = 0
-                        _cbo_mi = head_inst.get(
-                            "ri_inst_static_opcode",
-                            head_inst.get("dr_inst_static_opcode", 0),
-                        )
+                        _cbo_mi = head_rec.ri_inst_static_opcode
                         if _cbo_mi != 0:
 
                             # R32 waiver: _extract_cbo_type is a pure decoder
@@ -1244,7 +1228,7 @@ class DispatchCL(Component):
                         iq_req.lq_idx = lq_idx
 
                     # R24 fix: pre-allocated fixed-size batch + count.
-                    batch[batch_count] = (tid, head_inst, iq_req, cluster_id)
+                    batch[batch_count] = (tid, head_rec, iq_req, cluster_id)
                     batch_count += 1
 
                     s.pending_fifo_pops[tid] += 1
@@ -1276,7 +1260,10 @@ class DispatchCL(Component):
                 for bi in range(s.cfg_dispatch_width):
                     if bi >= batch_count:
                         break
-                    tid, inst_dict, iq_req, cluster_id = batch[bi]
+                    tid = batch[bi][0]
+                    inst_rec = batch[bi][1]
+                    iq_req = batch[bi][2]
+                    cluster_id = batch[bi][3]
                     local_idx = (
                         local_indices[bi] if bi < len(local_indices) else -1
                     )
@@ -1295,8 +1282,8 @@ class DispatchCL(Component):
                     effective_cluster_id = (
                         cluster_id if cluster_id >= 0 else P.Cluster_Int
                     )
-                    cluster_base = P.cluster_base(effective_cluster_id)
-                    my_global_id = cluster_base + local_idx
+                    cluster_base_id = cluster_base(effective_cluster_id)
+                    my_global_id = cluster_base_id + local_idx
                     # ADR 0033 §9, §10: stamp inst with iq_local_id + cluster_id
                     # for fu_real_complete routing at Layer 4b/4c/4d.
                     if iq_req.inst is not None:
@@ -1374,7 +1361,7 @@ class DispatchCL(Component):
                                 # and sb_val=0, computes all_srcs_ready=False
                                 # with pending_src_count=0 — a deadlock
                                 # since no wakeup will ever set it True.
-                                iq_req.ready_src_idx[s_idx] = 1
+                                iq_req.ready_src_idx[s_idx] = True
                                 continue
                             if producer_gid not in distinct_producers:
                                 # R24 fix: pre-allocated fixed-size + count.
@@ -1443,12 +1430,10 @@ class DispatchCL(Component):
                 s.pending_fsm_next = [None] * s.cfg_max_threads
                 s.state_rr_tid = 0
                 s.pending_rename_entries_count = 0
-                s.pending_rename_entries = [None] * s.cfg_rename_width
+                s.pending_rename_entries = _make_pending_rename_entries()
                 s.pending_rename_entries_tid = [0] * s.cfg_rename_width
                 s.next_rr_tid = 0
-                s.next_dispatch_view = [None] * (
-                    s.cfg_max_threads * s.cfg_rename_width
-                )
+                s.next_dispatch_view = _make_dispatch_view()
                 s.next_dispatch_view_counts = [0] * s.cfg_max_threads
                 s.state_was_blocked = [False] * s.cfg_max_threads
                 s.next_intra_batch_shadow = _make_intra_batch_shadow()
@@ -1469,7 +1454,15 @@ class DispatchCL(Component):
                     if pi >= s.pending_rename_entries_count:
                         break
                     tid = s.pending_rename_entries_tid[pi]
-                    s.state_fifos[tid] += [s.pending_rename_entries[pi]]
+                    # C-R4-1: slots below pending_rename_entries_count
+                    # are non-None by the push loop's construction (it
+                    # skips None records); the annotated binding states
+                    # the record type at the fifo commit so the +=
+                    # concatenation is record-typed on both sides.
+                    _commit_entry: RenameInstRecord = (
+                        s.pending_rename_entries[pi]
+                    )
+                    s.state_fifos[tid] += [_commit_entry]
                 s.pending_rename_entries_count = 0
 
                 for tid in range(s.cfg_max_threads):

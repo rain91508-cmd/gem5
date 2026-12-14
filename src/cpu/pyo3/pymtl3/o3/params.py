@@ -936,3 +936,24 @@ class O3Params:
     # width; it keeps its pre-ADR value, restated as a formula over the
     # FP issue width (min(IssueWidth_Float, NumFUs_Float) = 2).
     ReadPorts_FFlags = min(IssueWidth_Float, NumFUs_Float)
+
+
+# ---------------------------------------------------------------------------
+# BT2-2: module-level forms of the three routing classmethods.
+# The compiled tree's dialect carries module-level functions
+# (the mh_ helper machinery) but not classmethod calls on a
+# constants class, so Dispatch/IQ call these; they delegate to
+# the classmethods above, which remain the single definition.
+# ---------------------------------------------------------------------------
+
+
+def get_cluster_for_opclass(op_class):
+    return O3Params.get_cluster_for_opclass(op_class)
+
+
+def get_opclass_str_for_int(op_class_int):
+    return O3Params.get_opclass_str_for_int(op_class_int)
+
+
+def cluster_base(cluster_id):
+    return O3Params.cluster_base(cluster_id)

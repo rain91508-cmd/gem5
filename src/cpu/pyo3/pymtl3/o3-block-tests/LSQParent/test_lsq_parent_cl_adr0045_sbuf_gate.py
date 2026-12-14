@@ -67,9 +67,9 @@ class TestSbufTermJoinsAggregation:
 
         # SQ not empty (122 fixture: one write-eligible entry), sbuf empty.
         entry = dut.sq_store.state_sq[0]
-        entry["valid"] = True
-        entry["canWB"] = True
-        entry["completed"] = False
+        entry.valid = True
+        entry.canWB = True
+        entry.completed = False
         dut.sim_tick()
         assert dut.sq_store.state_storesToWB[0] == 1
         assert bus_seen[-1].bc_iew_has_stores_to_wb == [True] * nt
@@ -80,7 +80,7 @@ class TestSbufTermJoinsAggregation:
         assert bus_seen[-1].bc_iew_has_stores_to_wb == [True] * nt
 
         # SQ clears but the Sbuffer term keeps the gate asserted.
-        entry["valid"] = False
+        entry.valid = False
         dut.sim_tick()
         assert dut.sq_store.state_storesToWB[0] == 0
         assert bus_seen[-1].bc_iew_has_stores_to_wb == [True] * nt

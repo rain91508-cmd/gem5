@@ -173,7 +173,7 @@ class TestBatchedDispatch:
         assert isinstance(indices, list)
         assert len(indices) == 1
         dut.sim_tick()
-        assert dut.int_iq.state_entries[indices[0]]["valid"] is True
+        assert dut.int_iq.state_entries[indices[0]].valid is True
 
     def test_batched_dispatch_routes_float_op_to_float_iq(self):
         """FLOAT_ALU op routes to float_iq."""
@@ -185,7 +185,7 @@ class TestBatchedDispatch:
 
         assert len(indices) == 1
         dut.sim_tick()
-        assert dut.float_iq.state_entries[indices[0]]["valid"] is True
+        assert dut.float_iq.state_entries[indices[0]].valid is True
 
     def test_batched_dispatch_routes_branch_op_to_branch_iq(self):
         """COND_BRANCH op routes to branch_iq."""
@@ -197,7 +197,7 @@ class TestBatchedDispatch:
 
         assert len(indices) == 1
         dut.sim_tick()
-        assert dut.branch_iq.state_entries[indices[0]]["valid"] is True
+        assert dut.branch_iq.state_entries[indices[0]].valid is True
 
     def test_batched_dispatch_routes_vector_op_to_vector_iq(self):
         """VECTOR_ALU op routes to vector_iq."""
@@ -207,7 +207,7 @@ class TestBatchedDispatch:
 
         assert len(indices) == 1
         dut.sim_tick()
-        assert dut.vector_iq.state_entries[indices[0]]["valid"] is True
+        assert dut.vector_iq.state_entries[indices[0]].valid is True
 
     def test_batched_dispatch_routes_mem_load_to_mem_iq(self):
         """MEM_READ op routes to mem_iq."""
@@ -222,7 +222,7 @@ class TestBatchedDispatch:
 
         assert len(indices) == 1
         dut.sim_tick()
-        assert dut.mem_iq.state_entries[indices[0]]["valid"] is True
+        assert dut.mem_iq.state_entries[indices[0]].valid is True
 
     def test_batched_dispatch_mixed_ops_returns_indices_per_cluster(self):
         """Mixed batch of int + float reqs returns 2 indices, one in each cluster."""
@@ -237,8 +237,8 @@ class TestBatchedDispatch:
 
         assert len(indices) == 2
         dut.sim_tick()
-        assert dut.int_iq.state_entries[indices[0]]["valid"] is True
-        assert dut.float_iq.state_entries[indices[1]]["valid"] is True
+        assert dut.int_iq.state_entries[indices[0]].valid is True
+        assert dut.float_iq.state_entries[indices[1]].valid is True
 
     def test_batched_dispatch_multiple_int_reqs_one_cluster_call(self):
         """Two int reqs in same batch both go to int_iq; returns 2 distinct indices."""
@@ -252,8 +252,8 @@ class TestBatchedDispatch:
         assert len(indices) == 2
         assert indices[0] != indices[1]
         dut.sim_tick()
-        assert dut.int_iq.state_entries[indices[0]]["valid"] is True
-        assert dut.int_iq.state_entries[indices[1]]["valid"] is True
+        assert dut.int_iq.state_entries[indices[0]].valid is True
+        assert dut.int_iq.state_entries[indices[1]].valid is True
 
     def test_batched_dispatch_empty_list_returns_empty(self):
         """Empty batch returns empty list."""
@@ -286,7 +286,7 @@ class TestFuRealCompleteRouting:
         dut.fu_real_complete(P.Cluster_Int, 0)
         dut.sim_tick()
         # Producer entry should be deallocated
-        assert dut.int_iq.state_entries[0]["valid"] is False
+        assert dut.int_iq.state_entries[0].valid is False
 
     def test_fu_real_complete_routes_to_float_cluster(self):
         """fu_real_complete(Cluster_Float, 0) calls float_iq.fu_real_complete(0)."""
@@ -298,7 +298,7 @@ class TestFuRealCompleteRouting:
         dut.sim_tick()
         dut.fu_real_complete(P.Cluster_Float, 0)
         dut.sim_tick()
-        assert dut.float_iq.state_entries[0]["valid"] is False
+        assert dut.float_iq.state_entries[0].valid is False
 
     def test_fu_real_complete_routes_to_mem_cluster(self):
         """fu_real_complete(Cluster_Mem, 0) calls mem_iq.fu_real_complete(0)."""
@@ -314,7 +314,7 @@ class TestFuRealCompleteRouting:
         dut.sim_tick()
         dut.fu_real_complete(P.Cluster_Mem, 0)
         dut.sim_tick()
-        assert dut.mem_iq.state_entries[0]["valid"] is False
+        assert dut.mem_iq.state_entries[0].valid is False
 
     def test_fu_real_complete_routes_to_branch_cluster(self):
         """fu_real_complete(Cluster_Branch, 0) calls branch_iq.fu_real_complete(0)."""
@@ -326,7 +326,7 @@ class TestFuRealCompleteRouting:
         dut.sim_tick()
         dut.fu_real_complete(P.Cluster_Branch, 0)
         dut.sim_tick()
-        assert dut.branch_iq.state_entries[0]["valid"] is False
+        assert dut.branch_iq.state_entries[0].valid is False
 
     def test_fu_real_complete_routes_to_vector_cluster(self):
         """fu_real_complete(Cluster_Vector, 0) calls vector_iq.fu_real_complete(0)."""
@@ -338,7 +338,7 @@ class TestFuRealCompleteRouting:
         dut.sim_tick()
         dut.fu_real_complete(P.Cluster_Vector, 0)
         dut.sim_tick()
-        assert dut.vector_iq.state_entries[0]["valid"] is False
+        assert dut.vector_iq.state_entries[0].valid is False
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +363,7 @@ class TestFuEarlyCompleteNackRouting:
         dut.fu_early_complete(P.Cluster_Int, 0)
         dut.sim_tick()
         # acked_mask should have bit 5 set
-        assert dut.int_iq.state_entries[0]["acked_mask"] == (1 << 5)
+        assert dut.int_iq.state_entries[0].acked_mask == (1 << 5)
 
     def test_fu_nack_routes_to_int_cluster(self):
         """fu_nack(Cluster_Int, 0) clears acked_mask on int_iq entry 0."""
@@ -378,11 +378,11 @@ class TestFuEarlyCompleteNackRouting:
         # Early-complete first (sets acked_mask + last_ack_mask)
         dut.fu_early_complete(P.Cluster_Int, 0)
         dut.sim_tick()
-        assert dut.int_iq.state_entries[0]["acked_mask"] == (1 << 5)
+        assert dut.int_iq.state_entries[0].acked_mask == (1 << 5)
         # Then nack (clears acked_mask)
         dut.fu_nack(P.Cluster_Int, 0)
         dut.sim_tick()
-        assert dut.int_iq.state_entries[0]["acked_mask"] == 0
+        assert dut.int_iq.state_entries[0].acked_mask == 0
 
     def test_fu_early_complete_routes_to_mem_cluster(self):
         """fu_early_complete(Cluster_Mem, 0) sets acked_mask on mem_iq entry 0."""
@@ -400,7 +400,7 @@ class TestFuEarlyCompleteNackRouting:
         dut.sim_tick()
         dut.fu_early_complete(P.Cluster_Mem, 0)
         dut.sim_tick()
-        assert dut.mem_iq.state_entries[0]["acked_mask"] == (1 << 7)
+        assert dut.mem_iq.state_entries[0].acked_mask == (1 << 7)
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +441,7 @@ class TestIqSetDependency:
         # Producer is at int_iq local idx 5; global id = 0 + 5 = 5
         dut.iq_set_dependency(producer_global_id=5, consumer_global_id=30)
         dut.sim_tick()
-        assert dut.int_iq.state_entries[5]["consumer_mask"] == (1 << 30)
+        assert dut.int_iq.state_entries[5].consumer_mask == (1 << 30)
 
     def test_iq_set_dependency_routes_to_mem_cluster(self):
         """producer_global_id=30 (Mem, local=6) + consumer_global_id=10 →
@@ -470,7 +470,7 @@ class TestIqSetDependency:
         # Producer at mem_iq local idx 6; global id = 24 + 6 = 30
         dut.iq_set_dependency(producer_global_id=30, consumer_global_id=10)
         dut.sim_tick()
-        assert dut.mem_iq.state_entries[6]["consumer_mask"] == (1 << 10)
+        assert dut.mem_iq.state_entries[6].consumer_mask == (1 << 10)
 
     def test_iq_set_dependency_routes_to_float_cluster(self):
         """producer_global_id=50 (Float, local=6) + consumer_global_id=0 →
@@ -493,7 +493,7 @@ class TestIqSetDependency:
         dut.sim_tick()
         dut.iq_set_dependency(producer_global_id=50, consumer_global_id=0)
         dut.sim_tick()
-        assert dut.float_iq.state_entries[6]["consumer_mask"] == (1 << 0)
+        assert dut.float_iq.state_entries[6].consumer_mask == (1 << 0)
 
 
 # ---------------------------------------------------------------------------
@@ -534,7 +534,7 @@ class TestBroadcastWakeupFanout:
         dut.iq_set_dependency(producer_global_id=0, consumer_global_id=24)
         dut.sim_tick()
         # Verify consumer_mask set on int_iq producer
-        assert dut.int_iq.state_entries[0]["consumer_mask"] == (1 << 24)
+        assert dut.int_iq.state_entries[0].consumer_mask == (1 << 24)
         # Verify consumer's pending_src_count = 1 (will be set at dispatch
         # time by Dispatch; we manually set it for this test since Dispatch
         # is not in the loop)
@@ -542,7 +542,7 @@ class TestBroadcastWakeupFanout:
         # src_ready[i]=False — but the IQ only counts UNREADY sources that
         # have producers in the scoreboard. For this test, we manually set
         # pending_src_count=1 to simulate Dispatch having computed it.
-        dut.mem_iq.state_entries[0]["pending_src_count"] = 1
+        dut.mem_iq.state_entries[0].pending_src_count = 1
         # Fire fu_real_complete on producer (int_iq, local 0)
         dut.fu_real_complete(P.Cluster_Int, 0)
         # Tick to allow broadcast_wakeup → wb_wakeup fanout
@@ -557,9 +557,9 @@ class TestBroadcastWakeupFanout:
         # mem_iq's @update_ff (next tick) decrements pending_src_count.
         # So we need an extra tick to see the decrement.
         dut.sim_tick()
-        assert dut.mem_iq.state_entries[0]["pending_src_count"] == 0
+        assert dut.mem_iq.state_entries[0].pending_src_count == 0
         # Producer entry should be deallocated
-        assert dut.int_iq.state_entries[0]["valid"] is False
+        assert dut.int_iq.state_entries[0].valid is False
 
     def test_broadcast_wakeup_fanout_calls_all_5_clusters(self):
         """Verify that broadcast_wakeup fans out to all 5 clusters' wb_wakeup
@@ -596,7 +596,7 @@ class TestBroadcastWakeupFanout:
         dut.iq_dispatch([p_req])
         dut.sim_tick()
         # Manually set consumer_mask to a known value (bit 30 set)
-        dut.int_iq.state_entries[0]["consumer_mask"] = 1 << 30
+        dut.int_iq.state_entries[0].consumer_mask = 1 << 30
         # Fire fu_real_complete
         dut.fu_real_complete(P.Cluster_Int, 0)
         dut.sim_tick()
@@ -651,8 +651,8 @@ class TestBroadcastNackFanout:
         dut.iq_dispatch([p_req])
         dut.sim_tick()
         # Manually set consumer_mask and last_ack_mask
-        dut.int_iq.state_entries[0]["consumer_mask"] = 1 << 30
-        dut.int_iq.state_entries[0]["last_ack_mask"] = 1 << 30
+        dut.int_iq.state_entries[0].consumer_mask = 1 << 30
+        dut.int_iq.state_entries[0].last_ack_mask = 1 << 30
         # Early-complete first (snapshot last_ack_mask, set acked_mask)
         dut.fu_early_complete(P.Cluster_Int, 0)
         dut.sim_tick()

@@ -40,7 +40,7 @@ to_dict/from_dict is provided.
 """
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 from ..params import O3Params as P
 from .types import PhysRegId
@@ -182,7 +182,26 @@ class InstSnapshot:
     sepc: int = 0
 
 
-def snapshot_from_pyisa(inst, mach_inst=0):
+def codon_cl_python_only(arg=None):
+    """Marker for the codon_cl translator (see gen_engine):
+    a def carrying this decorator exists only in Python
+    land - the translator never walks its body and emits a
+    stub in its place. The bare form's stub returns the
+    return type's zero value; the string form
+    (@codon_cl_python_only("message")) makes the stub
+    raise AssertionError with that message instead - a
+    loud, named boundary rather than a silent zero."""
+    if callable(arg):
+        return arg
+
+    def wrap(fn):
+        return fn
+
+    return wrap
+
+
+@codon_cl_python_only
+def snapshot_from_pyisa(inst, mach_inst=0) -> Optional[InstSnapshot]:
     """Populate an InstSnapshot from a decoded pyisa Instruction.
 
     This is the one sanctioned place that reads the pyisa object

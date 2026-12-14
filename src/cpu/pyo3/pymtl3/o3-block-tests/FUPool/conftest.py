@@ -94,11 +94,11 @@ def make_fupool(**kwargs):
 
     Spec reference: FUPool_Block_Spec.md §1, §7.
     """
-    from o3.fu_pool_cl import FUPoolCL
+    from o3.fu_pool_cl import FUPoolCL, FUPoolCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = FUPoolCL(**defaults)
+    dut = FUPoolCL(cfg=FUPoolCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
 

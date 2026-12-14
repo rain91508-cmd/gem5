@@ -58,7 +58,7 @@ def make_read_operand_mem(**kwargs):
 
     Captures lsq_execute_store_data and fu_operand calls for testing.
     """
-    from o3.read_operand_mem_cl import ReadOperandMemCL
+    from o3.read_operand_mem_cl import ReadOperandMemCL, ReadOperandCfg
 
     # Default LSQ capture: the execute_store_data port's method
     lsq_calls = []
@@ -77,7 +77,7 @@ def make_read_operand_mem(**kwargs):
     lsq_handler = defaults.pop(
         "cfg_lsq_execute_store_data", _default_lsq_execute_store_data
     )
-    dut = ReadOperandMemCL(**defaults)
+    dut = ReadOperandMemCL(cfg=ReadOperandCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     # Mock CallerIfcCL outputs

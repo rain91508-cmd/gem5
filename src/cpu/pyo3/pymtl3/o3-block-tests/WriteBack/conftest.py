@@ -49,7 +49,7 @@ def reset_pymtl3_test_state():
 
 
 def make_write_back(**kwargs):
-    from o3.write_back_cl import WriteBackCL
+    from o3.write_back_cl import WriteBackCL, WriteBackCfg
 
     # The IEW interception channels are caller ports on the DUT; the
     # fixture keeps accepting them as handler callables and wires
@@ -64,7 +64,7 @@ def make_write_back(**kwargs):
     }
     defaults = {}
     defaults.update(kwargs)
-    dut = WriteBackCL(**defaults)
+    dut = WriteBackCL(cfg=WriteBackCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).

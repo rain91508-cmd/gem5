@@ -584,7 +584,7 @@ class LSQExecuteRespBundle:
         is_sc=False,
         cluster_id=0,
         iq_local_id=0,
-        fault_info=None,
+        fault_info: Optional[FaultInfo] = None,
         rob_idx=0,
         alloc_no=0,
         dest_valid=True,

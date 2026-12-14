@@ -48,7 +48,7 @@ import os
 import sys
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Optional
+from typing import List, Optional
 
 from pymtl3 import *
 
@@ -62,15 +62,16 @@ if _pyisa_dir not in sys.path:
 
 from pyisa.riscv.riscv_isa import RiscvISA
 from pyisa.riscv.runtime import BranchFlags
-from riscv.decoder import Decoder as RiscvDecoder
-from riscv.decoder import (
-    decode_branch_flag,
-    decode_numDestRegs,
-    decode_numSrcRegs,
-    decode_opClass,
+from .interfaces.static_isa_dialect import (
+    sb_decode_branch_flags,
+    sb_decode_num_dest_regs,
+    sb_decode_num_src_regs,
+    sb_decode_opclass,
 )
 
 from .interfaces.bpu_btb_ifc_v2 import key_from_bytes
+from .interfaces.fetch_icache_ifc import ICacheToFetchResp
+from .interfaces.types import Int
 from .interfaces.ftq_ctrl_ifc import TermKind
 from .interfaces.fetch_decode_ifc import (
     DynInstFetchDecode,
@@ -299,6 +300,18 @@ class FetchTargetStamp:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class PerThreadFetchCfg:
+    tid: int = 0
+    fetch_width: int = P.MaxWidth
+    fetch_queue_size: int = P.FetchQueueDepth
+    fetch_buffer_size: int = 16
+    cache_blk_size: int = P.CacheBlkSize
+    inst_size: int = P.InstSizeBytes
+    max_outstanding: int = P.FetchPdbEntries
+    initial_pc: int = 0
+
+
 class PerThreadFetchCL(Component):
     """Per-thread fetch state machine for the O3 CPU Fetch stage.
 
@@ -328,21 +341,11 @@ class PerThreadFetchCL(Component):
         (no dynamic list growth) for CL -> RTL readiness.
     """
 
-    def construct(
-        s,
-        cfg_tid,
-        cfg_fetch_width=P.MaxWidth,
-        cfg_fetch_queue_size=P.FetchQueueDepth,
-        cfg_fetch_buffer_size=16,
-        cfg_cache_blk_size=P.CacheBlkSize,
-        cfg_inst_size=P.InstSizeBytes,
-        cfg_max_outstanding=P.FetchPdbEntries,
-        cfg_initial_pc=0,
-    ):
-        s._cfg_tid = cfg_tid
-        s._cfg_fetch_width = cfg_fetch_width
-        s._cfg_fetch_queue_size = cfg_fetch_queue_size
-        s._cfg_cache_blk_size = cfg_cache_blk_size
+    def construct(s, cfg: PerThreadFetchCfg = PerThreadFetchCfg()):
+        s._cfg_tid = cfg.tid
+        s._cfg_fetch_width = cfg.fetch_width
+        s._cfg_fetch_queue_size = cfg.fetch_queue_size
+        s._cfg_cache_blk_size = cfg.cache_blk_size
         # ADR-0052 D1/D7: the unit Fetch fetches, buffers and indexes by is the
         # FETCH WINDOW, not the cache line. `cfg_cache_blk_size` survives only as the
         # raise below (a window must fit in a line, because the cache will not hand
@@ -358,18 +361,18 @@ class PerThreadFetchCL(Component):
         # line-straddle merge, is what spans that boundary now. Below one window the
         # equivalence fails and a fetch target could claim bytes across two lines,
         # which is why this is a raise and not a comment.
-        if cfg_cache_blk_size < FT_SIZE_BYTES:
+        if cfg.cache_blk_size < FT_SIZE_BYTES:
             raise ValueError(
-                f"PerThreadFetchCL: cfg_cache_blk_size={cfg_cache_blk_size} < one "
+                f"PerThreadFetchCL: cfg_cache_blk_size={cfg.cache_blk_size} < one "
                 f"fetch window ({FT_SIZE_BYTES}B). At that line size a 32-bit "
                 "instruction can cross a line inside a single FT, so the fetch "
                 "merge path is required and the FTQ peek must go back to "
                 "covering the FT's last claimed byte (ADR-0051, ADR-0018 §2)."
             )
-        s._cfg_inst_size = cfg_inst_size
-        s._cfg_num_insts = cfg_fetch_buffer_size // cfg_inst_size
-        s._cfg_max_outstanding = cfg_max_outstanding
-        s._cfg_initial_pc = cfg_initial_pc
+        s._cfg_inst_size = cfg.inst_size
+        s._cfg_num_insts = cfg.fetch_buffer_size // cfg.inst_size
+        s._cfg_max_outstanding = cfg.max_outstanding
+        s._cfg_initial_pc = cfg.initial_pc
         # ADR-0052 D16: the assembly state is a POINTER into the two assemble stages,
         # counted in GRANULES of the window (an FT's endpoints are 2-byte granules, BAC
         # v2 §0.2(1)). `_pending_ptr` runs 0 .. 2*granules-1, with the low half naming
@@ -379,13 +382,10 @@ class PerThreadFetchCL(Component):
         s._cfg_granule_bytes = 2
         s._cfg_window_granules = s._cfg_fetch_window // 2
 
-        if cfg_fetch_queue_size & (cfg_fetch_queue_size - 1) != 0:
+        if cfg.fetch_queue_size & (cfg.fetch_queue_size - 1) != 0:
             raise ValueError(
-                f"cfg_fetch_queue_size must be a power of 2, got {cfg_fetch_queue_size}"
+                f"cfg_fetch_queue_size must be a power of 2, got {cfg.fetch_queue_size}"
             )
-
-        # pyisa decoder instance for pre-decode
-        s._cfg_decoder = RiscvDecoder()
 
         # I-cache linked buffer: fixed-size arrays (index 0 = INVALID)
         # R_FV11/R_FV12: dimensions must be cfg_ params or integer literals;
@@ -396,10 +396,10 @@ class PerThreadFetchCL(Component):
         # the free-list chain construction directly in the construct body
         # (R_FV02 checks only update blocks and local_methods, not the
         # construct body itself).
-        s._cfg_num_icache_buf_slots = cfg_max_outstanding + 1
-        s._cfg_num_icache_entries = cfg_max_outstanding
+        s._cfg_num_icache_buf_slots = cfg.max_outstanding + 1
+        s._cfg_num_icache_entries = cfg.max_outstanding
         s._pending_next_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
-        s._pending_next_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
+        s._pending_next_icache_buf_data: List[Int[P.CacheBlkSize * 8]] = [0] * s._cfg_num_icache_buf_slots
         s._pending_next_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
         s._pending_next_icache_buf_fault_addr = [
             0
@@ -421,7 +421,21 @@ class PerThreadFetchCL(Component):
         # ADR-0052 D9: the fetch target this entry was REQUESTED FOR, stamped at
         # allocation.  Immutable objects, never mutated in place; the array holds
         # references and is shallow-copied at commit.
-        s._pending_next_icache_buf_ft = [None] * s._cfg_num_icache_buf_slots
+        # cl_check: const_func
+        def _make_icache_buf_ft() -> List[Optional[FetchTargetStamp]]:
+            return [None] * s._cfg_num_icache_buf_slots
+
+        # cl_check: const_func
+        def _make_fetch_buf_ft() -> List[Optional[FetchTargetStamp]]:
+            return [None, None]
+
+        # cl_check: const_func
+        def _make_fetch_queue_entries() -> List[
+            Optional[DynInstFetchDecode]
+        ]:
+            return [None] * s._cfg_fetch_queue_size
+
+        s._pending_next_icache_buf_ft = _make_icache_buf_ft()
         s._pending_next_icache_buf_head = 0  # head index (0 = empty)
         s._pending_next_icache_buf_tail = 0  # tail index (0 = empty)
         s._pending_next_icache_buf_count = 0  # number of entries
@@ -441,7 +455,7 @@ class PerThreadFetchCL(Component):
         # persistence anchor for the _pending_next_* working copy above.
         # Separate list objects (no aliasing with _pending_next_*).
         s._state_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
-        s._state_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
+        s._state_icache_buf_data: List[Int[P.CacheBlkSize * 8]] = [0] * s._cfg_num_icache_buf_slots
         s._state_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
         s._state_icache_buf_fault_addr = [0] * s._cfg_num_icache_buf_slots
         # Q31(b): full descriptor tails of a line's translation fault.
@@ -454,7 +468,7 @@ class PerThreadFetchCL(Component):
         s._state_icache_buf_txn_id = [
             0
         ] * s._cfg_num_icache_buf_slots  # txn_id stored at each entry
-        s._state_icache_buf_ft = [None] * s._cfg_num_icache_buf_slots
+        s._state_icache_buf_ft = _make_icache_buf_ft()
         s._state_icache_buf_head = 0  # head index (0 = empty)
         s._state_icache_buf_tail = 0  # tail index (0 = empty)
         s._state_icache_buf_count = 0  # number of entries
@@ -498,10 +512,10 @@ class PerThreadFetchCL(Component):
         # were requested FOR, written by the stage's only writer when the
         # prefetch-buffer entry is taken into it. It travels with the bytes, so a
         # stage can say which target it holds without consulting any cursor.
-        s._state_fetch_buf = [0, 0]
+        s._state_fetch_buf: List[Int[P.CacheBlkSize * 8]] = [0, 0]
         s._state_fetch_buf_pc = [0, 0]
         s._state_fetch_buf_valid = [False, False]
-        s._state_fetch_buf_ft = [None, None]
+        s._state_fetch_buf_ft = _make_fetch_buf_ft()
         s._state_delayed_commit = False
         s._state_interrupt_pending = False
         s._state_trap_pending = False
@@ -538,10 +552,10 @@ class PerThreadFetchCL(Component):
         # writes, R17). R_FV12: a plain literal, never a call.
         s._pending_ptr = -1
         s._pending_assembly_sealed = False
-        s._pending_fetch_buf = [0, 0]
+        s._pending_fetch_buf: List[Int[P.CacheBlkSize * 8]] = [0, 0]
         s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_valid = [False, False]
-        s._pending_fetch_buf_ft = [None, None]
+        s._pending_fetch_buf_ft = _make_fetch_buf_ft()
         # ADR-0052 D14 rule 1: A SLOT'S STORED STATE IS ONLY E OR V, and `V` is
         # `_pending_fetch_buf_valid`.  `C` is NOT a third state: it is this flag,
         # the combinational fact "the assembly finished with this valid slot's
@@ -629,13 +643,13 @@ class PerThreadFetchCL(Component):
         # PC-valued assignments it existed to protect: the walk now mutates the pointer in
         # place, so there is no post-loop commit that could clobber a deliberate jump.
         # Fetch queue current-cycle state
-        s._state_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
+        s._state_fetch_queue_entries = _make_fetch_queue_entries()
         s._state_fetch_queue_valid = [False] * s._cfg_fetch_queue_size
         s._state_fetch_queue_head = 0
         s._state_fetch_queue_tail = 0
         s._state_fetch_queue_count = 0
         # Fetch queue next-cycle state
-        s._pending_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
+        s._pending_fetch_queue_entries = _make_fetch_queue_entries()
         s._pending_fetch_queue_valid = [False] * s._cfg_fetch_queue_size
         s._pending_fetch_queue_head = 0
         s._pending_fetch_queue_tail = 0
@@ -683,7 +697,7 @@ class PerThreadFetchCL(Component):
                 s._state_fetch_buf = [0, 0]
                 s._state_fetch_buf_pc = [0, 0]
                 s._state_fetch_buf_valid = [False, False]
-                s._state_fetch_buf_ft = [None, None]
+                s._state_fetch_buf_ft = _make_fetch_buf_ft()
                 s._state_perf_pair_pop_releases = 0
                 s._pending_perf_pdb_allocs = 0
                 s._pending_perf_ab_fills = 0
@@ -719,7 +733,7 @@ class PerThreadFetchCL(Component):
                 s._state_fault_pending_data_inst = 0
                 # Reset fetch queue ring buffer. R17: match construct init
                 # (whole-array assignment with [val] * cfg_N).
-                s._state_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
+                s._state_fetch_queue_entries = _make_fetch_queue_entries()
                 s._state_fetch_queue_valid = [False] * s._cfg_fetch_queue_size
                 s._state_fetch_queue_head = 0
                 s._state_fetch_queue_tail = 0
@@ -732,7 +746,7 @@ class PerThreadFetchCL(Component):
                 s._pending_fetch_buf = [0, 0]
                 s._pending_fetch_buf_pc = [0, 0]
                 s._pending_fetch_buf_valid = [False, False]
-                s._pending_fetch_buf_ft = [None, None]
+                s._pending_fetch_buf_ft = _make_fetch_buf_ft()
                 # ADR-0052 D14 rule 1: `C` is per-cycle, not stored; the reset (and
                 # the clear at the top of every tick) is the only thing that can put
                 # it low, and no slot has a stored "consumed" state to reset.
@@ -759,9 +773,7 @@ class PerThreadFetchCL(Component):
                 s._pending_fault_pending_data_addr2 = 0
                 s._pending_fault_pending_data_inst = 0
                 # R17: match construct init (whole-array assignment).
-                s._pending_fetch_queue_entries = [
-                    None
-                ] * s._cfg_fetch_queue_size
+                s._pending_fetch_queue_entries = _make_fetch_queue_entries()
                 s._pending_fetch_queue_valid = [
                     False
                 ] * s._cfg_fetch_queue_size
@@ -799,9 +811,7 @@ class PerThreadFetchCL(Component):
                 s._pending_next_icache_buf_txn_id = [
                     0
                 ] * s._cfg_num_icache_buf_slots
-                s._pending_next_icache_buf_ft = [
-                    None
-                ] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_ft = _make_icache_buf_ft()
                 s._pending_next_icache_buf_head = 0
                 s._pending_next_icache_buf_tail = 0
                 s._pending_next_icache_buf_count = 0
@@ -834,7 +844,7 @@ class PerThreadFetchCL(Component):
                 s._state_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
                 s._state_icache_buf_next = [0] * s._cfg_num_icache_buf_slots
                 s._state_icache_buf_txn_id = [0] * s._cfg_num_icache_buf_slots
-                s._state_icache_buf_ft = [None] * s._cfg_num_icache_buf_slots
+                s._state_icache_buf_ft = _make_icache_buf_ft()
                 s._state_icache_buf_head = 0
                 s._state_icache_buf_tail = 0
                 s._state_icache_buf_count = 0
@@ -1009,15 +1019,21 @@ class PerThreadFetchCL(Component):
         # ===================================================================
 
         # tick_ifc: merges _check_signals_and_update + tick + _pipeline_icache_accesses
+        def _tick_ifc_method(tick_req: PerThreadFetchTickReq):
+            return s._tick_dispatch(tick_req)
+
         s.tick_ifc = CalleeIfcCL(
-            method=lambda tick_req: s._tick_dispatch(tick_req),
+            method=_tick_ifc_method,
             rdy=lambda: True,
             Type=PerThreadFetchTickResp,
         )
 
         # squash_ifc: do_squash() via CalleeIfcCL
+        def _squash_ifc_method(squash_req: PerThreadFetchSquashReq):
+            return s._squash_dispatch(squash_req)
+
         s.squash_ifc = CalleeIfcCL(
-            method=lambda squash_req: s._squash_dispatch(squash_req),
+            method=_squash_ifc_method,
             rdy=lambda: True,
             Type=None,
         )
@@ -1032,7 +1048,7 @@ class PerThreadFetchCL(Component):
         # drain_ifc: drain_fetch_queue() via CalleeIfcCL
         s.drain_ifc = CalleeIfcCL(
             method=lambda n: s._drain_dispatch(n),
-            rdy=lambda: s._state_pending_fetch_queue_count > 0,
+            rdy=lambda: s._state_fetch_queue_count > 0,
             Type=None,
         )
 
@@ -1477,7 +1493,33 @@ class PerThreadFetchCL(Component):
                 ),
                 fault_addr2=s._pending_fault_pending_data_addr2,
                 fault_inst_val=s._pending_fault_pending_data_inst,
-                **s._stage_ftq_kwargs(_AB0),
+                stamp_is_branch=(
+                    False
+                    if s._pending_fetch_buf_ft[_AB0] is None
+                    else s._pending_fetch_buf_ft[_AB0].is_branch
+                ),
+                stamp_term_kind=int(TermKind.NO_TERMINAL),
+                stamp_term_slot=-1,
+                stamp_pred_target=(
+                    0
+                    if s._pending_fetch_buf_ft[_AB0] is None
+                    else s._pending_fetch_buf_ft[_AB0].pred_target
+                ),
+                stamp_bb_idx=(
+                    None
+                    if s._pending_fetch_buf_ft[_AB0] is None
+                    else s._pending_fetch_buf_ft[_AB0].bb_idx
+                ),
+                stamp_window_base=(
+                    0
+                    if s._pending_fetch_buf_ft[_AB0] is None
+                    else s._pending_fetch_buf_ft[_AB0].window_base
+                ),
+                stamp_slots_valid=(
+                    0
+                    if s._pending_fetch_buf_ft[_AB0] is None
+                    else s._pending_fetch_buf_ft[_AB0].slots_valid
+                ),
             )
             if s._pending_fetch_buf_valid[_AB0]:
                 s._mark_stage_used(_AB0)
@@ -1578,9 +1620,7 @@ class PerThreadFetchCL(Component):
             # The fault DynInst flows through the existing fd_inst_fault path
             # (fd_inst_fault != 0 prevents True-NOP elimination). tick_req.
             # pt_misa_c is fed by FetchCL from the CSRFile (default 1 = C set).
-            if (current_pc & 0x3) == 0x2 and getattr(
-                tick_req, "pt_misa_c", 1
-            ) == 0:
+            if (current_pc & 0x3) == 0x2 and tick_req.pt_misa_c == 0:
                 s.build_inst(
                     pc=current_pc,
                     next_pc=current_pc + 4,
@@ -1941,43 +1981,6 @@ class PerThreadFetchCL(Component):
         s._pending_stamp_term_slot = ft.term_slot
 
 
-    def _stage_ftq_kwargs(s, stage):
-        """A stage's stamp as `build_inst`'s fetch-target arguments.
-
-        Used by the sites that must attribute an instruction to a stage WITHOUT
-        settling the walk first -- the deferred-fault path, which runs before
-        `_ensure_ab0` because a synchronous fault outranks an asynchronous
-        interrupt and the order is older than this comment.
-        """
-        ft = s._pending_fetch_buf_ft[stage]
-        if ft is None:
-            return {
-                "stamp_is_branch": False,
-                "stamp_term_kind": int(TermKind.NO_TERMINAL),
-                "stamp_term_slot": -1,
-                "stamp_pred_target": 0,
-                "stamp_bb_idx": None,
-                "stamp_window_base": 0,
-                "stamp_slots_valid": 0,
-            }
-        # ADR-0052 D16: the deferred-fault DynInst carries NO terminal-ness.  Before
-        # this step it could not have any either: `ftq_end_pc` was never passed here,
-        # so `is_exit` was False and `pred_taken` therefore False whatever
-        # `branch_taken` said.  A fault is a trap, not a redirect, and the
-        # {pred_taken, pred_pc} pair it must not invent is the pair the
-        # prediction-record law forbids -- stating that with an inert kind/slot is the
-        # same law, no longer an accident of a missing argument.
-        return {
-            "stamp_is_branch": ft.is_branch,
-            "stamp_term_kind": int(TermKind.NO_TERMINAL),
-            "stamp_term_slot": -1,
-            "stamp_pred_target": ft.pred_target,
-            "stamp_bb_idx": ft.bb_idx,
-            "stamp_window_base": ft.window_base,
-            "stamp_slots_valid": ft.slots_valid,
-        }
-
-
     def _service_stages(s):
         """ADR-0052 D14 rule 3: the two-slot assembly protocol, ONCE per cycle.
 
@@ -2113,7 +2116,7 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_fault_addr2[stage] = 0
         s._pending_fetch_buf_fault_inst[stage] = 0
 
-    def _process_cache_completion(s, icache_resp):
+    def _process_cache_completion(s, icache_resp: ICacheToFetchResp):
         """Process I-cache response.
 
         Spec reference: Section 2.2 Cache Line Fetch.
@@ -2130,13 +2133,10 @@ class PerThreadFetchCL(Component):
             icache_resp: ICacheToFetchResp with cache line data.
         """
         # Stale check: txn_id must match an outstanding request
-        # (Section 2.2 step 4)
-        if hasattr(icache_resp, "icache_resp_txn_id"):
-            txn_id = icache_resp.icache_resp_txn_id
-        elif hasattr(icache_resp, "icache_resp_req_id"):
-            txn_id = icache_resp.icache_resp_req_id
-        else:
-            txn_id = None
+        # (Section 2.2 step 4). The resp is an ICacheToFetchResp
+        # on every live path — the field is declared there (the
+        # old hasattr req_id fallback shape has no producer).
+        txn_id = icache_resp.icache_resp_txn_id
 
         idx = s._icache_buf_find_by_txn_id(txn_id)
         if idx == 0:
@@ -2154,21 +2154,13 @@ class PerThreadFetchCL(Component):
 
         # Check for translation fault from I-cache
         # Spec reference: Section 2.3 Fault Handling (now via I-cache)
-        resp_fault = 0
-        if hasattr(icache_resp, "icache_resp_fault"):
-            resp_fault = icache_resp.icache_resp_fault
+        resp_fault = icache_resp.icache_resp_fault
         # DECISION 1 (F3): faulting VA for mcause 12 (mtval no longer 0).
-        _fault_addr = 0
-        if hasattr(icache_resp, "icache_resp_fault_addr"):
-            _fault_addr = icache_resp.icache_resp_fault_addr or 0
+        _fault_addr = icache_resp.icache_resp_fault_addr or 0
         # Q31(b): the full descriptor tails (mtval2/mtinst) ride the fetch
         # fault path to the redirect/trap chain (0/0 on older responses).
-        _fault_addr2 = 0
-        if hasattr(icache_resp, "icache_resp_fault_addr2"):
-            _fault_addr2 = icache_resp.icache_resp_fault_addr2 or 0
-        _fault_inst_val = 0
-        if hasattr(icache_resp, "icache_resp_fault_inst"):
-            _fault_inst_val = icache_resp.icache_resp_fault_inst or 0
+        _fault_addr2 = icache_resp.icache_resp_fault_addr2 or 0
+        _fault_inst_val = icache_resp.icache_resp_fault_inst or 0
         if _fault_addr == 0:
             # ADR0018 / Spike parity (Spike translates each insn parcel): the
             # faulting address is the REQUESTED line's VA (e.g. the straddle
@@ -2195,13 +2187,10 @@ class PerThreadFetchCL(Component):
             s._icache_buf_write_response(idx, 0, resp_fault)
             return
 
-        # No fault --- normal cache line data
-        resp_data = None
-        if (
-            hasattr(icache_resp, "icache_resp_data")
-            and icache_resp.icache_resp_data is not None
-        ):
-            resp_data = icache_resp.icache_resp_data
+        # No fault --- normal cache line data (the field is an
+        # int on the resp type; _icache_buf_write_response maps
+        # a None data to 0, and the declared field never is).
+        resp_data = icache_resp.icache_resp_data
 
         # Write response to linked buffer
         recorded = s._icache_buf_write_response(idx, resp_data, resp_fault)
@@ -2442,17 +2431,17 @@ class PerThreadFetchCL(Component):
                 # Per-field decoders: opClass (Spec Section 2.5), register counts
                 # These share the decode tree but avoid creating a full instruction object.
                 # In hardware, each per-field decoder extracts only the specific bits needed.
-                op_class_str = decode_opClass(machInst)
+                op_class_str = sb_decode_opclass(machInst)
                 op_class = _OPCLASS_MAP.get(op_class_str, 0)
-                num_srcs = decode_numSrcRegs(machInst)
-                num_dests = decode_numDestRegs(machInst)
+                num_srcs = sb_decode_num_src_regs(machInst)
+                num_dests = sb_decode_num_dest_regs(machInst)
                 is_nop = op_class_str == "No_OpClass"
                 can_issue = num_srcs == 0
 
                 # Per-field: branch flags via decode_branch_flag (Phase 2b)
                 # Returns all 7 branch flags in one decode-tree traversal,
                 # avoiding full instruction object construction.
-                flags = decode_branch_flag(machInst)
+                flags = sb_decode_branch_flags(machInst)
                 is_branch = (
                     flags.isBranch
                     or flags.isCondControl

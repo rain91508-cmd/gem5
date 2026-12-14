@@ -6,6 +6,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
@@ -84,7 +85,7 @@ class WBToROBUpdate:
     # WriteBack copies bundle.trap_updates here; the ROB stores it on the
     # entry (Mechanism 1) / the shared per-thread fault slot (Mechanism 2);
     # Commit applies it at the head via csr_file.trap_write. None = none.
-    wb_rob_update_trap_updates: List[dict] = field(
+    wb_rob_update_trap_updates: List[Optional[dict]] = field(
         default_factory=lambda: [None] * P.MaxWidth
     )
     wb_rob_update_size: int = 0
