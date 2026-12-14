@@ -1045,11 +1045,22 @@ class RenameMapCL(Component):
                     "capacity (whole-batch-accepted violated)"
                 )
                 # Local per-call forward map (intra-call forwarding):
-                # (tid, reg_class, arch_idx) -> newest committed phys
+                # (reg_class, arch_idx) -> newest committed phys
                 # among entries 0..i-1 of THIS call (is_commit=True
                 # entries only — the same semantics the deleted
-                # cross-call pending walk-back implemented).
-                fwd = {}
+                # cross-call pending walk-back implemented). tid is
+                # constant within the call. F8: fixed arrays
+                # (values + present) replace the dict form; the
+                # read default is the current arch map entry.
+                _fwd_max_a = 0
+                for _fc in range(s._cfg_num_renameable_classes):
+                    if s._cfg_num_arch_regs_per_class[_fc] > _fwd_max_a:
+                        _fwd_max_a = s._cfg_num_arch_regs_per_class[_fc]
+                _fwd_vals = [None] * s._cfg_num_renameable_classes
+                _fwd_present = [None] * s._cfg_num_renameable_classes
+                for _fc in range(s._cfg_num_renameable_classes):
+                    _fwd_vals[_fc] = [_make_phys_reg_id()] * _fwd_max_a
+                    _fwd_present[_fc] = [False] * _fwd_max_a
                 _processed = 0
                 for i in range(count):
                     arch_reg = req.cmt_map_arch_reg[i]
@@ -1063,8 +1074,10 @@ class RenameMapCL(Component):
                         # update is applied (Spec Section 2.2, 3.2),
                         # overridden by the newest earlier same-batch
                         # entry for this (tid, arch_reg) if any.
-                        old_phys_reg = fwd.get(
-                            (tid, c, a), s._state_arch_map[tid][c][a]
+                        old_phys_reg = (
+                            _fwd_vals[c][a]
+                            if _fwd_present[c][a]
+                            else s._state_arch_map[tid][c][a]
                         )
                         resp.cmt_map_old_phys_reg[i] = old_phys_reg
                         # Fixed-size buffer: write the payload fields at
@@ -1089,7 +1102,8 @@ class RenameMapCL(Component):
                         )
                         s._pending_commit_count = _idx + 1
                         if req.cmt_map_is_commit[i]:
-                            fwd[(tid, c, a)] = req.cmt_map_phys_reg[i]
+                            _fwd_vals[c][a] = req.cmt_map_phys_reg[i]
+                            _fwd_present[c][a] = True
                         _processed += 1
                 if _processed > 0:
                     resp.cmt_map_set_ack = True

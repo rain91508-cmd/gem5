@@ -501,12 +501,42 @@ def _run_compiled(engine_dir, elf, max_cycles, trace_out):
     sv.deliver = deliver
     sv.rdy = rdy
     # The trap handler's CSR source is the manifest backdoor.
+    # Dict elimination F1 (Route D): _state_csr is now a list of
+    # CSRState records, so the backdoor is the record-leaf ADDRESS
+    # form (one eng_addr_* export per leaf in the manifest entry).
+    # csr_source(tid, key) reproduces the dict key form's
+    # (present, value) pair for the trap handler's six regulated
+    # keys: the value is read through the key's leaf address, and
+    # presence is the key's slot bit in the present_lo/present_hi
+    # leaves (slot indices per csr_file_cl.CSR_STORAGE_KEYS).  An
+    # unregulated key raises KeyError — extending the set is by
+    # reviewed manifest entry, never by driver default.
     bd = meta["backdoor"][0]
-    has_fn = _bind_export(eng, bd["symbols"]["has"], 3, W)
-    get_fn = _bind_export(eng, bd["symbols"]["get"], 3, W)
+    _bd_addr = {
+        leaf: _bind_export(eng, sym, 2, W)
+        for leaf, sym in bd["symbols"].items()
+    }
+
+    def _bd_leaf(tid, leaf):
+        return ctypes.c_int64.from_address(
+            _bd_addr[leaf](h, tid)).value
+
+    _CSR_SOURCE_KEYS = {
+        0x80000001: ("prv", 89),  # MISCREG_PRV_KEY
+        0x302: ("medeleg", 3),
+        0x105: ("stvec", 18),
+        0x142: ("scause", 22),
+        0x305: ("mtvec", 6),
+        0x342: ("mcause", 13),
+    }
 
     def csr_source(tid, key):
-        return (has_fn(h, tid, key) != 0, get_fn(h, tid, key))
+        leaf, slot = _CSR_SOURCE_KEYS[key]
+        if slot < 64:
+            present = (_bd_leaf(tid, "present_lo") >> slot) & 1
+        else:
+            present = (_bd_leaf(tid, "present_hi") >> (slot - 64)) & 1
+        return (present == 1, _bd_leaf(tid, leaf))
 
     sv.csr_source = csr_source
     if trace_out:

@@ -45,7 +45,7 @@ from pymtl3 import (
     update_once,
 )
 
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from dataclasses import dataclass, field
 
@@ -831,6 +831,7 @@ class LSQParentCL(Component):
             def method(sq_idx, vaddr, tid, rob_idx):
                 tag = (1 << (s.cfg_tag_n + 1)) | sq_idx
                 s.trans_req_era[tag] = s.state_trans_epoch[tid]
+                s.trans_req_era_present[tag] = True
                 s.parent_translate_req(
                     tag,
                     vaddr,
@@ -1027,8 +1028,15 @@ class LSQParentCL(Component):
         # DTLBProbe result FIFO.  ADR 0033 §12 Q15: l1_hit=False triggers
         # fu_nack to undo the speculative fu_early_complete.
         # cl_check: const_func
-        def _make_tag_int_map() -> Dict[int, int]:
-            return {}
+        def _make_tag_int_map() -> List[int]:
+            # Dict elimination F5: fixed array over the composed tag
+            # space 2^(cfg_tag_n + 2); absence is carried by the
+            # paired *_present arrays (the dict's None-on-.get).
+            return [0] * (1 << (s.cfg_tag_n + 2))
+
+        # cl_check: const_func
+        def _make_tag_present_map() -> List[bool]:
+            return [False] * (1 << (s.cfg_tag_n + 2))
 
         s.pending_translate_results = []
         # Gap 2 (revision round 2): per-tag record of the last discarded
@@ -1036,6 +1044,7 @@ class LSQParentCL(Component):
         # tlb_hint) — the fault re-validation loop's progress key.  Written
         # by up_process's translate_result gate; reset in up_clear.
         s.pending_fault_retry = _make_tag_int_map()
+        s.pending_fault_retry_present = _make_tag_present_map()
         # Gap 1 (revision round 2): per-thread era mirror (bumped in
         # lockstep with the DTLBProbe counter at ic_squash) and the per-tag
         # issue-era record.  A response is dropped when its echoed epoch
@@ -1044,6 +1053,7 @@ class LSQParentCL(Component):
         # (rob_idx aliases across a squash; the era does not).
         s.state_trans_epoch = [1] * s.cfg_max_threads
         s.trans_req_era = _make_tag_int_map()
+        s.trans_req_era_present = _make_tag_present_map()
 
         # --- Layer 1: execute_load CalleeIfcCL (ADR 0024 D1 refined) ---
         # Refined signature: takes lq_idx (dispatch-allocated by insert_load)
@@ -1474,16 +1484,28 @@ class LSQParentCL(Component):
             # injections leave them at their defaults (0/False = unstamped,
             # discipline checks skipped).
             def method(
-                tag,
-                paddr,
-                fault,
-                l1_hit,
-                l1_data,
-                epoch=0,
-                hint=0,
-                stale_epoch=False,
-                capture_stale=False,
+                tag: int,
+                paddr: int,
+                fault: FaultInfo,
+                l1_hit: bool,
+                l1_data: int,
+                epoch: int = 0,
+                hint: int = 0,
+                stale_epoch: bool = False,
+                capture_stale: bool = False,
             ):
+                # The parameters carry their contract types as
+                # declarations: with DTLBProbe's kwargs-splat
+                # call retired (dict elimination F8), the
+                # translator types unannotated parameters from
+                # the call sites and inferred fault: int (the
+                # in-flight entry's bare code is the only int in
+                # the chain) and l1_hit: int - both build-fatal
+                # against the DECISION 1 FaultInfo contract and
+                # the DTLBProbeResult field types.  The declared
+                # annotations are the contract, per the
+                # declared-width principle (type truth lives in
+                # the model).
                 s.pending_translate_results.append(
                     DTLBProbeResult(
                         tag=tag,
@@ -1639,6 +1661,7 @@ class LSQParentCL(Component):
             # tag — record its era so late responses of the discarded
             # request drop at the (2b) tie.
             s.trans_req_era[tag] = s.state_trans_epoch[_tid]
+            s.trans_req_era_present[tag] = True
             # Gap 1 single-generation record: the record value rides the
             # request payload (era kwarg) — DTLBProbe stamps it into the
             # MMU request unchanged (never re-read at issue).
@@ -2146,6 +2169,7 @@ class LSQParentCL(Component):
                     # Gap 1: per-tag issue-era record (request-generation
                     # tie for the stale-epoch discard).
                     s.trans_req_era[tag] = s.state_trans_epoch[tid]
+                    s.trans_req_era_present[tag] = True
                     if is_split:
                         frag0_size = P.CacheBlkSize - line_offset
                         frag1_size = size - frag0_size
@@ -2181,6 +2205,7 @@ class LSQParentCL(Component):
                             )
                             frag1_tag = (1 << s.cfg_tag_n) | tag
                             s.trans_req_era[frag1_tag] = s.state_trans_epoch[tid]
+                            s.trans_req_era_present[frag1_tag] = True
                             s.parent_translate_req(
                                 frag1_tag,
                                 frag1_vaddr,
@@ -2201,6 +2226,7 @@ class LSQParentCL(Component):
                             )
                             frag1_tag = (1 << s.cfg_tag_n) | tag
                             s.trans_req_era[frag1_tag] = s.state_trans_epoch[tid]
+                            s.trans_req_era_present[frag1_tag] = True
                             s.parent_translate_req(
                                 frag1_tag,
                                 frag1_vaddr,
@@ -2392,6 +2418,9 @@ class LSQParentCL(Component):
                         s.trans_req_era[
                             (1 << (s.cfg_tag_n + 1)) | tag
                         ] = s.state_trans_epoch[tid]
+                        s.trans_req_era_present[
+                            (1 << (s.cfg_tag_n + 1)) | tag
+                        ] = True
                         if is_split:
                             frag0_size = P.CacheBlkSize - line_offset
                             frag1_size = size - frag0_size
@@ -2434,6 +2463,7 @@ class LSQParentCL(Component):
                                 )
                             frag1_tag = sq_tag | (1 << s.cfg_tag_n)
                             s.trans_req_era[frag1_tag] = s.state_trans_epoch[tid]
+                            s.trans_req_era_present[frag1_tag] = True
                             if force_virt:
                                 s.parent_translate_req(
                                     frag1_tag,
@@ -2577,11 +2607,10 @@ class LSQParentCL(Component):
                 # the stale_epoch gate below keeps its discard+re-translate
                 # pairing for bumped generations.
                 _res_epoch = _res.epoch
-                _exp_epoch = s.trans_req_era.get(tag)
                 if (
                     _res_epoch != 0
-                    and _exp_epoch is not None
-                    and _res_epoch < _exp_epoch
+                    and s.trans_req_era_present[tag]
+                    and _res_epoch < s.trans_req_era[tag]
                 ):
                     continue
                 # (3) Stale-capture fault gate (Gap 2 #2): a fault raised
@@ -2610,8 +2639,12 @@ class LSQParentCL(Component):
                 if not _retrans and fault.fault_code != 0 and _hint != 0:
                     # The raw hint uniquely identifies the capture
                     # incarnation (cgen/page/ident composite).
-                    if s.pending_fault_retry.get(tag) != _hint:
+                    if (
+                        not s.pending_fault_retry_present[tag]
+                        or s.pending_fault_retry[tag] != _hint
+                    ):
                         s.pending_fault_retry[tag] = _hint
+                        s.pending_fault_retry_present[tag] = True
                         _retrans = True
                 if _retrans:
                     _retranslate_stale(tag, actual_idx, is_frag1, is_sq)
@@ -3000,6 +3033,7 @@ class LSQParentCL(Component):
                     s.trans_req_era[_tag] = s.state_trans_epoch[
                         walker.tid
                     ]
+                    s.trans_req_era_present[_tag] = True
                     s.parent_translate_req(
                         _tag,
                         _va,
@@ -3479,8 +3513,10 @@ class LSQParentCL(Component):
                 s.pending_sq_alloc_next = 0
                 s.pending_translate_results = []
                 s.pending_fault_retry = _make_tag_int_map()
+                s.pending_fault_retry_present = _make_tag_present_map()
                 s.state_trans_epoch = [1] * s.cfg_max_threads
                 s.trans_req_era = _make_tag_int_map()
+                s.trans_req_era_present = _make_tag_present_map()
                 s.pending_squash = False
                 s.pending_squash_num = 0
                 s.pending_squash_tid = 0

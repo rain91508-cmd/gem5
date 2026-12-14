@@ -29,7 +29,7 @@ from typing import (
 
 from .compute_result_ifc import VecValue
 from .iq_issue_ifc import MemUopType
-from .types import FaultInfo
+from .types import FaultInfo, TrapUpdateSet
 
 
 @dataclass
@@ -242,15 +242,17 @@ class FUCompleteBundle:
     # because it is a COMPUTE result, unlike WBInfo's dispatch-time metadata.
     fp_flags: int = 0
     # ADR 0040 §4 (FINAL DESIGN, user-grilled 2026-08-21): the per-CSR
-    # trap/return update dict {csr_num: value, ...} computed by the FUPool
+    # trap/return update set computed by the FUPool
     # at EXECUTE time (mirroring pyisa do_mret/do_sret/do_ecall) but NEVER
     # applied there. Carried FUPool → WB → ROB, and applied by Commit at
-    # the ROB head via csr_file.trap_write(tid, dict) — Mechanism 1 (SFU
+    # the ROB head via csr_file.trap_write(tid, updates) — Mechanism 1 (SFU
     # commit update: priv/mstatus for mret/sret/mnret; mcause/mepc for
     # ecall/wfi) and Mechanism 2 (fault-taken update: mcause/mepc/mtval/
     # priv for ANY faulted instruction, incl. a wrong-path c.unimp whose
     # fault is only taken if it survives to the head). None = no update.
-    trap_updates: Optional[Dict[int, int]] = None
+    # F2: the fixed-shape TrapUpdateSet record (values/present indexed
+    # by TRAP_WRITE_KEYS position) replaces the dict form.
+    trap_updates: Optional[TrapUpdateSet] = None
     # V-3b: the vec-LSU list payload (categories
     # VEC_LSU_UNIT_STRIDE_LOAD / _STORE), stashed by FUPool
     # from the raw ComputeResult at compute-latch time - the
@@ -308,7 +310,9 @@ class FUCompleteBundle:
             "sc_bypass": bool(self.sc_bypass),
             "fault_info": self.fault_info.to_dict(),
             "trap_updates": (
-                dict(self.trap_updates) if self.trap_updates else None
+                self.trap_updates.to_dict()
+                if self.trap_updates is not None
+                else None
             ),
             "vec_eff_addrs": list(self.vec_eff_addrs),
             "vec_store_data": list(self.vec_store_data),
@@ -362,7 +366,9 @@ class FUCompleteBundle:
             sc_bypass=bool(d.get("sc_bypass", False)),
             fault_info=FaultInfo.from_dict(d.get("fault_info", {})),
             trap_updates=(
-                dict(d["trap_updates"]) if d.get("trap_updates") else None
+                TrapUpdateSet.from_dict(d["trap_updates"])
+                if d.get("trap_updates")
+                else None
             ),
             vec_eff_addrs=list(d.get("vec_eff_addrs", [])),
             vec_store_data=list(d.get("vec_store_data", [])),

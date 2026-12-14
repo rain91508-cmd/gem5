@@ -1,9 +1,9 @@
 """V-2.6b ROB tests: the head-info vsetvl pair.
 
 The ROB flattening extracts robhi_trap_vl / robhi_trap_vtype
-from the head entry's trap_updates dict (membership tests):
-a benign vsetvl's own-entry dict carries them to the head;
-an entry without the dict (and the fault-slot branch) leaves
+from the head entry's trap_updates record (present-bit tests):
+a benign vsetvl's own-entry record carries them to the head;
+an entry without the record (and the fault-slot branch) leaves
 both None.
 """
 
@@ -13,6 +13,8 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import make_insert_req, make_inst, make_rob, make_wb_update, rob_read_head
+from o3.csr_file_cl import TRAP_IDX_VL, TRAP_IDX_VTYPE
+from o3.interfaces.types import TrapUpdateSet
 
 
 class TestV26HeadVsetvlPair:
@@ -24,7 +26,12 @@ class TestV26HeadVsetvlPair:
         wb_req = make_wb_update(
             [True], [1], set_completed=[True], rob_idx_list=[0]
         )
-        wb_req.wb_rob_update_trap_updates[0] = {0xC20: 7, 0xC21: 0xD1}
+        _tu = TrapUpdateSet()
+        _tu.values[TRAP_IDX_VL] = 7
+        _tu.present[TRAP_IDX_VL] = True
+        _tu.values[TRAP_IDX_VTYPE] = 0xD1
+        _tu.present[TRAP_IDX_VTYPE] = True
+        wb_req.wb_rob_update_trap_updates[0] = _tu
         rob.rob_wb_update(wb_req)
         rob.sim_tick()
         resp = rob_read_head(rob, tid=0)

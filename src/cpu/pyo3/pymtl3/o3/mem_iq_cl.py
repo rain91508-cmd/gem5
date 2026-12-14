@@ -47,7 +47,7 @@ from pymtl3 import (
 )
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from .interfaces.dispatch_iq_ifc import IQDispatchReq, PendingIssueOp
 from .interfaces.inst_snapshot_ifc import InstSnapshot
@@ -82,7 +82,7 @@ class MemIQEntry:
     acked_mask: int = 0
     last_ack_mask: int = 0
     producer_mask: int = 0
-    producer_seqnums: Dict[int, int] = field(default_factory=dict)
+    producer_seqnums: List[int] = field(default_factory=list)
     paired_idx: int = -1
     sre_id: int = -1
     was_squashed: bool = False
@@ -171,7 +171,7 @@ class MemIQCL(Component):
                 # Stale-consumer-mask fix (see int_iq_cl.py for details)
                 producer_mask= 0,  # 64-bit: bit k = depends on producer gid k
                 # Stale-wakeup fix (seqnum-based, see int_iq_cl.py for details)
-                producer_seqnums= {},  # {producer_gid: expected_seqnum}
+                producer_seqnums= [-1] * 64,  # [producer_gid] -> expected_seqnum; -1 = none (F3)
                 # STA/STD pairing (ADR 0020 narrowed + ADR 0033 §4 fix):
                 # For STA entries, paired_idx = paired STD's local_idx.
                 # For STD entries, paired_idx = paired STA's local_idx.
@@ -445,7 +445,7 @@ class MemIQCL(Component):
             # Fix B-3: Clear producer_seqnums on slot reuse. Without this,
             # stale producer tracking from the previous occupant persists and
             # can cause false assertion failures in the seqnum-filtering check.
-            entry.producer_seqnums = {}
+            entry.producer_seqnums = [-1] * 64
 
         s._init_entry = _init_entry
 
@@ -1438,7 +1438,7 @@ class MemIQCL(Component):
                                 0  # stale-consumer-mask fix
                             )
                             entry.was_squashed = False  # ADR 0034 §5
-                            entry.producer_seqnums = {}  # seqnum-filtering
+                            entry.producer_seqnums = [-1] * 64  # seqnum-filtering
                             entry.acked_mask = 0
                             entry.last_ack_mask = 0
                             for j in range(s.cfg_iq_size):
@@ -1472,9 +1472,7 @@ class MemIQCL(Component):
                             # R_FV08: use `assert` (a statement, not a Call)
                             # instead of `raise AssertionError(...)` which
                             # the checker flags as an unknown function call.
-                            expected_seq = entry.producer_seqnums.get(
-                                p_gid, -1
-                            )
+                            expected_seq = entry.producer_seqnums[p_gid]
                             # P3 (plan-set 2026-09-05, user decision): the
                             # seqnum-mismatch assert is demoted to a state
                             # flag + skip (R_FV08; mirrors int_iq). The
@@ -1546,9 +1544,7 @@ class MemIQCL(Component):
                                 continue
                             # Checking mechanism: raise on seqnum mismatch.
                             # R_FV08: use `assert` instead of `raise AssertionError`.
-                            expected_seq = entry.producer_seqnums.get(
-                                p_gid, -1
-                            )
+                            expected_seq = entry.producer_seqnums[p_gid]
                             # P3 (plan-set 2026-09-05, user decision): the
                             # seqnum-mismatch assert is demoted to a state
                             # flag + skip (R_FV08; mirrors int_iq; mirrors

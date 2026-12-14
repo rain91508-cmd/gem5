@@ -256,6 +256,39 @@ class FaultInfo:
 
 
 @dataclass
+class TrapUpdateSet:
+    """Dict elimination F2: the fixed-shape per-CSR trap/return
+    update carrier (was ``Optional[Dict[int, int]]`` on the
+    FUPool → WB → ROB → Commit → CSRFile chain).
+
+    ``values``/``present`` are indexed by TRAP_WRITE_KEYS table
+    position (the table lives in csr_file_cl.py; the consumer's
+    TrapWriteSlot carries the identical form). ``present[i]``
+    False is the dict's missing key; ``None`` (Optional) is the
+    no-update sentinel. Every producer emits only table keys —
+    the key space is the closed 14-entry table by construction.
+    Copies must copy the two lists (copy-not-alias is
+    load-bearing: the completion buffer entry may be reused).
+    """
+
+    values: List[int] = field(default_factory=lambda: [0] * 14)
+    present: List[bool] = field(default_factory=lambda: [False] * 14)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "values": [_u64(v) for v in self.values],
+            "present": [bool(p) for p in self.present],
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "TrapUpdateSet":
+        return cls(
+            values=[int(v) for v in d.get("values", [0] * 14)],
+            present=[bool(p) for p in d.get("present", [False] * 14)],
+        )
+
+
+@dataclass
 class VMContext:
     """Per-request self-contained translation context (plan-set DECISION 1).
 

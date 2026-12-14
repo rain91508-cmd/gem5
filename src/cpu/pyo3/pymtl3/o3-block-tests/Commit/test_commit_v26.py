@@ -88,7 +88,7 @@ class _HoldTrapWrite(Component):
 
         def _method(tid=0, updates=None):
             s.captured_updates.append(
-                (tid, dict(updates) if updates else {})
+                (tid, _cf.project_trap_updates(updates))
             )
 
         def _rdy():

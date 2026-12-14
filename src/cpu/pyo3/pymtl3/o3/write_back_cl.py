@@ -35,6 +35,7 @@ from .interfaces.types import (
     REG_CLASS_FFLAGS,
     FaultInfo,
     PhysRegId,
+    TrapUpdateSet,
 )
 from .interfaces.wb_rob_ifc import WBToROBUpdate
 from .params import O3Params as P
@@ -955,7 +956,15 @@ class WriteBackCL(Component):
                     # Commit consumes the current message.
                     _defer = True
                 _mask = s.state_bundle_class_mask[slot]
-                _port_of = {}
+                # Dict elimination (Route E arm catch — a transient
+                # local the pricing census missed: it is an EMPTY
+                # dict literal, invisible to the Dict[.]/non-empty
+                # scans): the class->port map as an indexed list
+                # over range(cfg_num_reg_classes), -1 = absent
+                # (port_alloc values are >= 0).  Filled per slot
+                # from the slot's mask before any read, so the
+                # >= 0 test is the `in` test exactly.
+                _port_of = [-1] * s.cfg_num_reg_classes
                 if not _defer:
                     if _mask == 0:
                         if (
@@ -1028,7 +1037,7 @@ class WriteBackCL(Component):
                         # is one the classification did not count
                         # (cls == -1, outside the renameable ranges) and
                         # is skipped as before.
-                        if not _is_fault and cls >= 0 and cls in _port_of:
+                        if not _is_fault and cls >= 0 and _port_of[cls] >= 0:
                             w = _port_of[cls]
                             if cls == REG_CLASS_FFLAGS:
                                 s.fflags_write[w](
@@ -1280,8 +1289,11 @@ class WriteBackCL(Component):
                     # (the old `_bfi2` builder is deleted). Copied (not
                     # aliased) — the completion buffer entry may be reused.
                     _trap_d = (
-                        dict(bundle.trap_updates)
-                        if bundle.trap_updates
+                        TrapUpdateSet(
+                            values=list(bundle.trap_updates.values),
+                            present=list(bundle.trap_updates.present),
+                        )
+                        if bundle.trap_updates is not None
                         else None
                     )
                     _rob_update.wb_rob_update_trap_updates[_wb_slot] = _trap_d

@@ -127,7 +127,23 @@ from typing import (
     Tuple,
 )
 
-from o3.csr_file_cl import MISCREG_PRV_KEY
+from o3.csr_file_cl import (
+    MISCREG_PRV_KEY,
+    TRAP_WRITE_KEYS,
+    TrapWriteSlot,
+    csr_state_lookup,
+    csr_state_to_dict,
+)
+
+
+def _committed_prv(csr_file, tid):
+    """The committed privilege (the dict form's
+    _state_csr[tid].get(MISCREG_PRV_KEY, 3)): the prv field when the
+    key is present, else the M-mode default 3."""
+    present, value = csr_state_lookup(
+        csr_file._state_csr[tid], MISCREG_PRV_KEY
+    )
+    return value if present else 3
 from o3.interfaces.commit_rob_ifc import ROBReadHeadReq
 
 # Reg-class constants (interfaces/types.py:38) — same numbering the
@@ -498,7 +514,7 @@ def capture_head(tb, tid: int = 0) -> Optional[CLHeadSnapshot]:
     # StepRecord.priv == last_inst_priv, the privilege it EXECUTED in).
     try:
         priv_pre: Optional[int] = int(
-            tb.core.iew.csr_file._state_csr[tid].get(MISCREG_PRV_KEY, 3)
+            _committed_prv(tb.core.iew.csr_file, tid)
         )
     except (AttributeError, KeyError, IndexError, TypeError):
         priv_pre = None
@@ -573,7 +589,7 @@ def _snapshot_rob_entry(tb, entry, tid: int) -> CLHeadSnapshot:
             has_fflags = True
     try:
         priv_pre: Optional[int] = int(
-            tb.core.iew.csr_file._state_csr[tid].get(MISCREG_PRV_KEY, 3)
+            _committed_prv(tb.core.iew.csr_file, tid)
         )
     except (AttributeError, KeyError, IndexError, TypeError):
         priv_pre = None
@@ -601,7 +617,13 @@ def _snapshot_rob_entry(tb, entry, tid: int) -> CLHeadSnapshot:
         fault_addr2=int(fault.fault_addr2) & U64,
         fault_inst=int(fault.fault_inst) & U64,
         trap_updates=(
-            dict(entry.trap_updates) if entry.trap_updates else None
+            {
+                TRAP_WRITE_KEYS[_i]: entry.trap_updates.values[_i]
+                for _i in range(14)
+                if entry.trap_updates.present[_i]
+            }
+            if entry.trap_updates is not None
+            else None
         ),
         dest_fflags_val=int(entry.dest_fflags_val) & 0xFF,
         has_fflags_dest=has_fflags,
@@ -798,7 +820,7 @@ def read_committed_write_set(
     priv = (
         head_entry.priv
         if head_entry.priv is not None
-        else int(csr._state_csr[tid].get(MISCREG_PRV_KEY, 3))
+        else int(_committed_prv(csr, tid))
     )
 
     # D8 semantics on this model: fault_valid AND fault_code>0 is an
@@ -886,9 +908,11 @@ def read_committed_csrs(tb, tid: int = 0) -> Dict[int, int]:
     ``read_committed_csrs`` compares RAW ``_state_csr`` storage (M11) for
     every NON-FP CSR, so each such CSR the harness compares must be
     STORAGE-RESIDENT in the CSR file — e.g. the mstatus WARL legalization
-    (SD/VS/MPP) must be applied at WRITE time into ``_state_csr[0x300]``,
+    (SD/VS/MPP) must be applied at WRITE time into the mstatus field,
     not only in the read-side ``_derive_status_view``, or the compare sees
-    the unlegalized word.
+    the unlegalized word.  (Dict elimination F1: the storage is the
+    CSRState record; ``csr_state_to_dict`` projects it to exactly the
+    {csr_num: value} dict the dict form held — present keys only.)
 
     FP-CSRVIEWS (P12, post-ADR-0050): fflags(0x001)/frm(0x002)/fcsr(0x003)
     are three views of ONE logical FP status register
@@ -899,9 +923,9 @@ def read_committed_csrs(tb, tid: int = 0) -> Dict[int, int]:
     (``csr_file.read(tid, num)``), which overwrites those three keys here;
     the raw dict is never consulted for the FP views.
     """
-    d = dict(tb.core.iew.csr_file._state_csr[tid])
+    d = csr_state_to_dict(tb.core.iew.csr_file._state_csr[tid])
     # P12 (M11 mapped-read routing): the FP views 0x001/0x002/0x003 come
-    # from the ADR-0050 mapped read — NEVER the raw _state_csr dict (whose
+    # from the ADR-0050 mapped read — NEVER the raw _state_csr storage (whose
     # key 0x002 is the legacy MISCREG_STATUS seed).
     _rd = tb.core.iew.csr_file.read.method
     d[0x001] = int(_rd(tid, 0x001)) & 0x1F
@@ -1313,11 +1337,27 @@ class CosimClReadout:
         )
 
     def _record_trap(self, source, tid, updates, pending, owner=None):
+        # Dict elimination (Route B): the trap carrier is a
+        # TrapUpdateSet record, not a dict; project it to the
+        # readout's own event dict shape via TRAP_WRITE_KEYS
+        # (the same projection _snapshot_rob_entry uses).
+        def _proj(rec):
+            if rec is None:
+                return None
+            return {
+                TRAP_WRITE_KEYS[_i]: rec.values[_i]
+                for _i in range(14)
+                if rec.present[_i]
+            }
+
         clean = None
-        if isinstance(pending, tuple) and len(pending) == 2:
-            clean = pending[1]
-        if clean is None and isinstance(updates, dict):
+        if isinstance(pending, TrapWriteSlot):
+            # The buffered slot is the legalized (cleaned) form;
+            # it carries the same values/present shape.
+            clean = pending
+        if clean is None:
             clean = updates
+        clean = _proj(clean)
         self._index_csr_event(
             CLCsrEvent(
                 seq=self._csr_seq,
@@ -1331,7 +1371,7 @@ class CosimClReadout:
                 updates=(
                     dict(clean)
                     if clean
-                    else (dict(updates) if updates else None)
+                    else _proj(updates)
                 ),
                 owner_seqnum=owner,
             ),

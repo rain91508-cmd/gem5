@@ -1515,7 +1515,13 @@ class IEWCL(Component):
                 # is a COPY (the same BranchResolve object rides both
                 # the lane and the squash payload); the lane copy is
                 # still sent — Commit suppresses it when the slot wins.
-                _lane_resolves = {}
+                # F8: pair-list form of the per-call rob_idx ->
+                # BranchResolve map (bounded by the branch issue
+                # width; the scan keeps the LAST match, the dict's
+                # overwrite semantics).
+                _lane_resolve_keys = [0] * P.IssueWidth_Branch
+                _lane_resolve_vals = [None] * P.IssueWidth_Branch
+                _lane_resolve_count = 0
                 for _lane in range(P.IssueWidth_Branch):
                     _rv = s.slot_resolve[tid][_lane]
                     if _rv is not None:
@@ -1529,7 +1535,9 @@ class IEWCL(Component):
                             bc_resolve_mispredict=_r_mispred,
                         )
                         req.ic_resolve[tid][_lane] = _built
-                        _lane_resolves[_r_rob_idx] = _built
+                        _lane_resolve_keys[_lane_resolve_count] = _r_rob_idx
+                        _lane_resolve_vals[_lane_resolve_count] = _built
+                        _lane_resolve_count += 1
                         s.slot_resolve[tid][_lane] = None
                 _bs = s.slot_squash_branch[tid]
                 if _bs is not None:
@@ -1546,7 +1554,10 @@ class IEWCL(Component):
                     # the squashing branch's own training.  No matching
                     # lane → no companion (a faulting mispredict emits
                     # a corrective with no resolve; never synthesize).
-                    _companion = _lane_resolves.get(_rob_idx)
+                    _companion = None
+                    for _li in range(_lane_resolve_count):
+                        if _lane_resolve_keys[_li] == _rob_idx:
+                            _companion = _lane_resolve_vals[_li]
                     if (
                         _companion is not None
                         and not _companion.bc_resolve_mispredict

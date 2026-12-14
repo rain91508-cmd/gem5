@@ -35,7 +35,7 @@ from pymtl3 import (
 )
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from .interfaces.dispatch_iq_ifc import IQDispatchReq, PendingIssueOp
 from .interfaces.inst_snapshot_ifc import InstSnapshot
@@ -48,8 +48,10 @@ from .rob_cl import SreShadowEntry
 @dataclass
 class IntIQEntry:
     """BT2-2: one IQ entry (was the 17-key dict born in
-    _make_entry). producer_seqnums stays a Dict[int, int]
-    FIELD (the priced open-map exception); alloc_no is
+    _make_entry). producer_seqnums is a fixed 64-wide
+    List[int] over the ADR 0033 global producer-gid space
+    (dict elimination F3: -1 = no recorded seqnum, the
+    dict's absence value); alloc_no is
     conditionally assigned at install (the priced
     conditionally-born field; every read is behind valid)."""
 
@@ -67,7 +69,7 @@ class IntIQEntry:
     acked_mask: int = 0
     last_ack_mask: int = 0
     producer_mask: int = 0
-    producer_seqnums: Dict[int, int] = field(default_factory=dict)
+    producer_seqnums: List[int] = field(default_factory=list)
     sre_id: int = -1
     was_squashed: bool = False
     alloc_no: int = 0
@@ -157,7 +159,7 @@ class IntIQCL(Component):
                 # the gap left by producer_mask alone: a recycled producer slot
                 # has the same gid, so producer_mask check passes, but the
                 # seqnum differs, so the seqnum check correctly rejects it.
-                producer_seqnums= {},  # {producer_gid: expected_seqnum}
+                producer_seqnums= [-1] * 64,  # [producer_gid] -> expected_seqnum; -1 = none
                 # ADR 0034: SRE ID assigned at dispatch time by the IQ parent.
                 # Identifies which speculation epoch this entry belongs to.
                 # -1 means SRE tracking inactive (old boundary mechanism used).
@@ -1422,7 +1424,7 @@ class IntIQCL(Component):
                                     False  # ADR 0034 §5: clear sticky flag
                                 )
                                 entry.producer_seqnums = (
-                                    {}
+                                    [-1] * 64
                                 )  # seqnum-filtering
                             entry.acked_mask = 0
                             entry.last_ack_mask = 0
@@ -1473,9 +1475,7 @@ class IntIQCL(Component):
                             # producer_mask filter above remains the
                             # correctness mechanism; this flag is a diagnostic
                             # surfacing the ADR 0033 §1 spec gap.
-                            expected_seq = entry.producer_seqnums.get(
-                                p_gid, -1
-                            )
+                            expected_seq = entry.producer_seqnums[p_gid]
                             if expected_seq != p_seq:
                                 s.state_seqnum_mismatch_error = True
                                 continue
@@ -1558,9 +1558,7 @@ class IntIQCL(Component):
                             # producer_mask filter above is the correctness
                             # mechanism; this flag surfaces the ADR 0033 §1
                             # spec gap diagnostic.
-                            expected_seq = entry.producer_seqnums.get(
-                                p_gid, -1
-                            )
+                            expected_seq = entry.producer_seqnums[p_gid]
                             if expected_seq != p_seq:
                                 s.state_seqnum_mismatch_error = True
                                 continue

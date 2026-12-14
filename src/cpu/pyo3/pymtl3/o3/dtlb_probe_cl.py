@@ -699,24 +699,35 @@ class DTLBProbeCL(Component):
                 # Gap 1/Gap 2 stamps ride the call as kwargs ONLY when the
                 # response is stamped — legacy/unstamped results keep the
                 # 5-arg shape so the block-test mocks (strict 5-positional
-                # captures) stay green.
-                _stamp_kw = {}
-                if _r.epoch:
-                    _stamp_kw["epoch"] = _r.epoch
-                if _r.hint:
-                    _stamp_kw["hint"] = _r.hint
-                if _r.stale_epoch:
-                    _stamp_kw["stale_epoch"] = True
-                if _r.capture_stale:
-                    _stamp_kw["capture_stale"] = True
-                s.translate_result(
-                    _r.tag,
-                    _r.paddr,
-                    _r.fault,
-                    _r.l1_hit,
-                    _r.l1_data,
-                    **_stamp_kw,
-                )
+                # captures) stay green. F8: the kwargs-splat dict is
+                # replaced by a fixed-arity stamped call (the callee's
+                # stamp parameters all default to the unstamped values,
+                # so passing them explicitly is value-identical).
+                if (
+                    _r.epoch
+                    or _r.hint
+                    or _r.stale_epoch
+                    or _r.capture_stale
+                ):
+                    s.translate_result(
+                        _r.tag,
+                        _r.paddr,
+                        _r.fault,
+                        _r.l1_hit,
+                        _r.l1_data,
+                        epoch=_r.epoch,
+                        hint=_r.hint,
+                        stale_epoch=_r.stale_epoch,
+                        capture_stale=_r.capture_stale,
+                    )
+                else:
+                    s.translate_result(
+                        _r.tag,
+                        _r.paddr,
+                        _r.fault,
+                        _r.l1_hit,
+                        _r.l1_data,
+                    )
             s.pending_fire_count = _n
 
         s.up_fire_result = up_fire_result

@@ -63,9 +63,16 @@ from .interfaces.types import (
     FaultInfo,
     PhysRegId,
     RegId,
+    TrapUpdateSet,
 )
 from .interfaces.wb_rob_ifc import WBToROBUpdate
-from .csr_file_cl import MISCREG_PRV_KEY
+from .csr_file_cl import (
+    MISCREG_PRV_KEY,
+    TRAP_IDX_MSTATUS,
+    TRAP_IDX_PRV,
+    TRAP_IDX_VL,
+    TRAP_IDX_VTYPE,
+)
 from .params import O3Params as P
 
 # ---------------------------------------------------------------------------
@@ -77,15 +84,29 @@ from .params import O3Params as P
 class FaultSlot:
     """The shared per-thread fault slot (oldest non-squashed fault).
 
-    ``trap_updates`` stays a plain dict: it is the sparse CSR update map
-    (the fixed TRAP_WRITE_KEYS plus a dynamically added "_redirect"
-    key), not a fixed-shape record.
+    ``trap_updates`` is the fixed-shape TrapUpdateSet record (F2):
+    values/present indexed by TRAP_WRITE_KEYS position. The
+    "_redirect" entry-PC metadata does NOT ride it — B16 moved the
+    redirect out of the carrier (it travels as the builder's pair
+    return / robhi_trap_redirect side channel).
     """
 
     seqnum: int = 0
     rob_idx: int = 0
     fault: FaultInfo = field(default_factory=FaultInfo)
-    trap_updates: Optional[Dict] = None
+    trap_updates: Optional[TrapUpdateSet] = None
+
+
+@dataclass
+class SreRecord:
+    """Dict elimination F7: one per-(thread, SRE) record (was a
+    3-key Dict[str, int] born in _make_sre). Positions are
+    captured allocation-order ranks (youngest_pos = the epoch's
+    last insert, boundary_pos = the squash boundary)."""
+
+    state: int = 0
+    youngest_pos: int = 0
+    boundary_pos: int = 0
 
 
 @dataclass
@@ -206,7 +227,7 @@ class ROBEntry:
         self.dest_misc_reg_idx = [0] * P.MaxMiscRegs
         self.dest_misc_reg_val = [0] * P.MaxMiscRegs
         self.dest_fflags_val = 0
-        self.trap_updates: Optional[Dict[int, int]] = None
+        self.trap_updates: Optional[TrapUpdateSet] = None
         self.branch_type = 0
         self.is_uncond = False
 
@@ -455,7 +476,7 @@ class ROBCL(Component):
         # (the next-oldest non-squashed fault survives and re-populates the
         # slot when its WB update lands). One FaultSlot per thread:
         #   FaultSlot(seqnum: int, rob_idx: int, fault: FaultInfo,
-        #             trap_updates: dict|None)
+        #             trap_updates: TrapUpdateSet|None)
         # seqnum == 0 with fault_valid False = empty slot.
         # R_FV12: the initializer must be a constant expression — element-wise
         # factory (no ListComp), shared by construct init and the @update_ff
@@ -556,9 +577,9 @@ class ROBCL(Component):
             for sid in range(s._cfg_num_sres):
                 sre = s._state_sre_list[tid][sid]
                 if (
-                    sre["state"] == 2
-                    and alloc_no > sre["boundary_pos"]
-                    and alloc_no <= sre["youngest_pos"]
+                    sre.state == 2
+                    and alloc_no > sre.boundary_pos
+                    and alloc_no <= sre.youngest_pos
                 ):
                     return True
             return False
@@ -599,11 +620,8 @@ class ROBCL(Component):
             # P7: SRE positions are captured allocation-order ranks
             # (youngest_pos = the epoch's last insert, boundary_pos = the
             # squash boundary).  The dead `oldest` field is deleted.
-            return {
-                "state": 0,
-                "youngest_pos": 0,
-                "boundary_pos": 0,
-            }
+            # F7: the fixed-shape SreRecord replaces the 3-key dict.
+            return SreRecord(state=0, youngest_pos=0, boundary_pos=0)
 
         s._make_sre = _make_sre
 
@@ -631,7 +649,7 @@ class ROBCL(Component):
         s._make_sre_thread_shadow = _make_sre_thread_shadow
 
         # cl_check: const_func
-        def _make_sre_list() -> List[List[Dict[str, int]]]:
+        def _make_sre_list() -> List[List[SreRecord]]:
             return [
                 [_make_sre() for sid in range(s._cfg_num_sres)]
                 for t in range(s._cfg_max_threads)
@@ -817,7 +835,7 @@ class ROBCL(Component):
                     if sre_id < 0:
                         # No DISPATCHING SRE — allocate an IDLE one.
                         for sid in range(s._cfg_num_sres):
-                            if s._state_sre_list[tid][sid]["state"] == 0:
+                            if s._state_sre_list[tid][sid].state == 0:
                                 sre_id = sid
                                 work_disp_sre[tid] = sid
                                 s._pending_sre_updates[
@@ -1791,20 +1809,20 @@ class ROBCL(Component):
                 _me_t = s._state_max_entries[t]
                 for sid in range(s._cfg_num_sres):
                     sre = s._state_sre_list[t][sid]
-                    if sre["state"] == 2 and _me_t > 0:
+                    if sre.state == 2 and _me_t > 0:
                         assert (
-                            s._state_alloc_count[t] - sre["youngest_pos"]
+                            s._state_alloc_count[t] - sre.youngest_pos
                             < 2 * _me_t
                         ), (
                             "P7 (F2): SQUASHING SRE youngest_pos lags the "
                             "alloc counter by >= 2 windows (half the "
                             "4-window modulus) — the wrap-aware order would "
                             "invert once the generation wraps: "
-                            f"t={t} sid={sid} y={sre['youngest_pos']} "
+                            f"t={t} sid={sid} y={sre.youngest_pos} "
                             f"ac={s._state_alloc_count[t]} me={_me_t}"
                         )
                     row[sid] = s._make_sre_query_entry(
-                        sre["state"], sre["boundary_pos"]
+                        sre.state, sre.boundary_pos
                     )
                 shadow[t] = s._make_sre_thread_shadow(
                     row,
@@ -1886,9 +1904,9 @@ class ROBCL(Component):
                 for sid in range(s._cfg_num_sres):
                     src = s._state_sre_list[tid][sid]
                     dst = s._next_sre_list[tid][sid]
-                    dst["state"] = src["state"]
-                    dst["youngest_pos"] = src["youngest_pos"]
-                    dst["boundary_pos"] = src["boundary_pos"]
+                    dst.state = src.state
+                    dst.youngest_pos = src.youngest_pos
+                    dst.boundary_pos = src.boundary_pos
                 s._next_dispatching_sre_id[tid] = s._state_dispatching_sre_id[
                     tid
                 ]
@@ -2278,19 +2296,19 @@ class ROBCL(Component):
                     sre_list = s._state_sre_list[stid]
                     for sid in range(s._cfg_num_sres):
                         sre = sre_list[sid]
-                        if sre["state"] == 1:  # DISPATCHING
-                            if sre["youngest_pos"] >= boundary_pos:
-                                sre["state"] = 2  # SQUASHING
-                                sre["boundary_pos"] = boundary_pos
-                        elif sre["state"] == 2:  # SQUASHING
-                            if boundary_pos < sre["boundary_pos"]:
-                                sre["boundary_pos"] = boundary_pos
+                        if sre.state == 1:  # DISPATCHING
+                            if sre.youngest_pos >= boundary_pos:
+                                sre.state = 2  # SQUASHING
+                                sre.boundary_pos = boundary_pos
+                        elif sre.state == 2:  # SQUASHING
+                            if boundary_pos < sre.boundary_pos:
+                                sre.boundary_pos = boundary_pos
                     # Clear dispatching_sre_id if the DISPATCHING SRE
                     # transitioned to SQUASHING.
                     disp = s._state_dispatching_sre_id[stid]
                     if (
                         disp >= 0
-                        and s._state_sre_list[stid][disp]["state"] == 2
+                        and s._state_sre_list[stid][disp].state == 2
                     ):
                         s._state_dispatching_sre_id[stid] = -1
 
@@ -2445,7 +2463,12 @@ class ROBCL(Component):
                                             else None
                                         )
                                         entry.trap_updates = (
-                                            dict(_tupd) if _tupd else None
+                                            TrapUpdateSet(
+                                                values=list(_tupd.values),
+                                                present=list(_tupd.present),
+                                            )
+                                            if _tupd is not None
+                                            else None
                                         )
                                         _fi = wb.wb_rob_update_fault[i]
                                         if _fi.fault_valid:
@@ -2482,8 +2505,15 @@ class ROBCL(Component):
                                                     )
                                                 )
                                                 _slot.trap_updates = (
-                                                    dict(_tupd)
-                                                    if _tupd
+                                                    TrapUpdateSet(
+                                                        values=list(
+                                                            _tupd.values
+                                                        ),
+                                                        present=list(
+                                                            _tupd.present
+                                                        ),
+                                                    )
+                                                    if _tupd is not None
                                                     else None
                                                 )
                                         for misc_i in range(
@@ -2589,12 +2619,12 @@ class ROBCL(Component):
                     if u_tid < s._cfg_max_threads and u_sid < s._cfg_num_sres:
                         sre = s._state_sre_list[u_tid][u_sid]
                         if is_alloc:
-                            sre["state"] = 1  # DISPATCHING
-                            sre["youngest_pos"] = u_pos
+                            sre.state = 1  # DISPATCHING
+                            sre.youngest_pos = u_pos
                             s._state_dispatching_sre_id[u_tid] = u_sid
                         else:
-                            if sre["state"] == 1:
-                                sre["youngest_pos"] = u_pos
+                            if sre.state == 1:
+                                sre.youngest_pos = u_pos
             s._pending_sre_count = 0
 
             # 7. Process retire (spec Section 3.2)
@@ -2695,14 +2725,14 @@ class ROBCL(Component):
             for tid in range(s._cfg_max_threads):
                 for sid in range(s._cfg_num_sres):
                     sre = s._state_sre_list[tid][sid]
-                    if sre["state"] == 2:
+                    if sre.state == 2:
                         if (
                             s._state_last_retired_alloc_no[tid]
-                            >= sre["youngest_pos"]
+                            >= sre.youngest_pos
                         ):
-                            sre["state"] = 0  # IDLE
-                            sre["youngest_pos"] = 0
-                            sre["boundary_pos"] = 0
+                            sre.state = 0  # IDLE
+                            sre.youngest_pos = 0
+                            sre.boundary_pos = 0
 
             # 8. Process clear can_commit (spec Section 3.4)
             if clear_cc_req is not None:
@@ -2922,57 +2952,57 @@ class ROBCL(Component):
         if _slot.fault.fault_valid and _slot.rob_idx == entry.rob_idx:
             head_inst.robhi_fault = _slot.fault
             head_inst.robhi_trap_prv = (
-                _slot.trap_updates[MISCREG_PRV_KEY]
+                _slot.trap_updates.values[TRAP_IDX_PRV]
                 if _slot.trap_updates is not None
-                and MISCREG_PRV_KEY in _slot.trap_updates
+                and _slot.trap_updates.present[TRAP_IDX_PRV]
                 else None
             )
             head_inst.robhi_trap_mstatus = (
-                _slot.trap_updates[0x300]
+                _slot.trap_updates.values[TRAP_IDX_MSTATUS]
                 if _slot.trap_updates is not None
-                and 0x300 in _slot.trap_updates
+                and _slot.trap_updates.present[TRAP_IDX_MSTATUS]
                 else None
             )
             # V-2.6: the vsetvl pair -- membership tests (a
             # fault slot's exception dict never carries the
             # keys, so both stay None there).
             head_inst.robhi_trap_vl = (
-                _slot.trap_updates[0xC20]
+                _slot.trap_updates.values[TRAP_IDX_VL]
                 if _slot.trap_updates is not None
-                and 0xC20 in _slot.trap_updates
+                and _slot.trap_updates.present[TRAP_IDX_VL]
                 else None
             )
             head_inst.robhi_trap_vtype = (
-                _slot.trap_updates[0xC21]
+                _slot.trap_updates.values[TRAP_IDX_VTYPE]
                 if _slot.trap_updates is not None
-                and 0xC21 in _slot.trap_updates
+                and _slot.trap_updates.present[TRAP_IDX_VTYPE]
                 else None
             )
         else:
             head_inst.robhi_trap_prv = (
-                entry.trap_updates[MISCREG_PRV_KEY]
+                entry.trap_updates.values[TRAP_IDX_PRV]
                 if entry.trap_updates is not None
-                and MISCREG_PRV_KEY in entry.trap_updates
+                and entry.trap_updates.present[TRAP_IDX_PRV]
                 else None
             )
             head_inst.robhi_trap_mstatus = (
-                entry.trap_updates[0x300]
+                entry.trap_updates.values[TRAP_IDX_MSTATUS]
                 if entry.trap_updates is not None
-                and 0x300 in entry.trap_updates
+                and entry.trap_updates.present[TRAP_IDX_MSTATUS]
                 else None
             )
             # V-2.6: the vsetvl pair (own-entry branch -- the
             # benign vsetvl's dict lands here).
             head_inst.robhi_trap_vl = (
-                entry.trap_updates[0xC20]
+                entry.trap_updates.values[TRAP_IDX_VL]
                 if entry.trap_updates is not None
-                and 0xC20 in entry.trap_updates
+                and entry.trap_updates.present[TRAP_IDX_VL]
                 else None
             )
             head_inst.robhi_trap_vtype = (
-                entry.trap_updates[0xC21]
+                entry.trap_updates.values[TRAP_IDX_VTYPE]
                 if entry.trap_updates is not None
-                and 0xC21 in entry.trap_updates
+                and entry.trap_updates.present[TRAP_IDX_VTYPE]
                 else None
             )
         head_inst.robhi_is_store = entry.is_store

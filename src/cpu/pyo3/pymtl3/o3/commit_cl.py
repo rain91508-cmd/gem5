@@ -27,7 +27,23 @@ if _pymtl3_dir not in sys.path:
 from pyisa.riscv.riscv_isa import RiscvISA
 from pymtl3 import *
 
-from .csr_file_cl import MISCREG_PRV_KEY
+from .csr_file_cl import (
+    MISCREG_PRV_KEY,
+    TRAP_IDX_HTINST,
+    TRAP_IDX_HTVAL,
+    TRAP_IDX_MCAUSE,
+    TRAP_IDX_MEPC,
+    TRAP_IDX_MSTATUS,
+    TRAP_IDX_MTINST,
+    TRAP_IDX_MTVAL,
+    TRAP_IDX_MTVAL2,
+    TRAP_IDX_PRV,
+    TRAP_IDX_SCAUSE,
+    TRAP_IDX_SEPC,
+    TRAP_IDX_STVAL,
+    TRAP_IDX_VL,
+    TRAP_IDX_VTYPE,
+)
 from .interfaces.backward_ctrl_ifc import (
     BackwardCtrlBus,
     BcMispredictInst,
@@ -70,6 +86,7 @@ from .interfaces.types import (
     RegId,
     REG_CLASS_FFLAGS,
     REG_CLASS_FLOAT,
+    TrapUpdateSet,
 )
 from .params import O3Params as P
 from .interfaces.types import BranchType as _BT
@@ -403,7 +420,7 @@ class CommitCL(Component):
         # in-flight fold latch.  The batch walk fires the fp_dirty
         # CallerIfcCL in the SAME tick an FP-state-writing instruction
         # retires (dest reg_class REG_CLASS_FLOAT/REG_CLASS_FFLAGS) and sets
-        # this one-cycle marker; while it is set, _build_head_trap_dict folds
+        # this one-cycle marker; while it is set, _build_head_trap_updates folds
         # FS=Dirty into its 0x300 entry (same-tick invariant — the CSRFile's
         # pending FP-dirty application may not be visible to the head-time
         # mstatus read yet, and the trap dict must never clobber it).
@@ -2498,7 +2515,7 @@ class CommitCL(Component):
                             # Plan-set 2026-08-25 (core-owned interrupt,
                             # G-A/G-C): reuse the §3.6 head-time trap path.
                             # The per-CSR trap-state dict is generated at the
-                            # ROB head via _build_head_trap_dict (bit-63 cause
+                            # ROB head via _build_head_trap_updates (bit-63 cause
                             # masking, mideleg delegation, M-mode vectored
                             # mtvec redirect) and applied via trap_write.
                             # The pair's redirect IS the interrupt entry PC
@@ -2529,13 +2546,13 @@ class CommitCL(Component):
                             s._next_no_squash_from_tc[selected_tid] = True
                             _int_fault = s._state_interrupt[selected_tid]
                             _int_updates, _int_redirect_pc = (
-                                _build_head_trap_dict(
+                                _build_head_trap_updates(
                                     selected_tid,
                                     _int_fault,
                                     head.robhi_pc,
                                 )
                             )
-                            if _int_updates:
+                            if _int_updates is not None:
                                 if (
                                     s.trap_write.rdy.method is not None
                                     and s.trap_write.rdy()
@@ -2603,7 +2620,7 @@ class CommitCL(Component):
                         # decode/issue-discovered fault recorded on the ROB
                         # entry (like other faults); at the head it follows
                         # the §3.6 head-time mechanism — build the per-CSR
-                        # dict via _build_head_trap_dict (the MCE sentinel
+                        # dict via _build_head_trap_updates (the MCE sentinel
                         # 0xFF maps to mcause 0x13 = CAUSE_HARDWARE_ERROR_
                         # FAULT), apply via trap_write, redirect via the
                         # pair's redirect (mtvec). No cpu_trap, no TB
@@ -2639,13 +2656,13 @@ class CommitCL(Component):
                                 )
                                 s._next_no_squash_from_tc[selected_tid] = True
                                 _mce_updates, _mce_redirect = (
-                                    _build_head_trap_dict(
+                                    _build_head_trap_updates(
                                         selected_tid,
                                         mce_fault,
                                         head.robhi_pc,
                                     )
                                 )
-                                if _mce_updates:
+                                if _mce_updates is not None:
                                     if (
                                         s.trap_write.rdy.method is not None
                                         and s.trap_write.rdy()
@@ -2816,33 +2833,50 @@ class CommitCL(Component):
                                 # FUPool-computed return dict (Mechanism 1)
                                 # carried in robhi_trap_updates.
                                 _head_fc = head.robhi_fault.fault_code
+                                # Dict elimination (Route B build fix):
+                                # the local is declared Optional - it
+                                # is bound from the builder's
+                                # Optional-carrying pair, from a bare
+                                # TrapUpdateSet (_ret_tu below), and
+                                # from None; without the declaration
+                                # the translator types it from the
+                                # bare assignment and the builder's
+                                # pair no longer matches.
+                                _head_trap_updates: Optional[
+                                    TrapUpdateSet
+                                ] = None
                                 _dict_redirect = None
                                 if _head_fc != 0:
                                     # Exception/fault: generate at head.
                                     (
                                         _head_trap_updates,
                                         _dict_redirect,
-                                    ) = _build_head_trap_dict(
+                                    ) = _build_head_trap_updates(
                                         selected_tid,
                                         head.robhi_fault,
                                         head.robhi_pc,
                                     )
                                 else:
-                                    # Return-from-trap: FUPool-computed dict
-                                    # (Mechanism 1) applied unchanged.
-                                    _head_trap_updates = (
-                                        {
-                                            MISCREG_PRV_KEY: int(
-                                                head.robhi_trap_prv
-                                            ),
-                                            0x300: int(
-                                                head.robhi_trap_mstatus
-                                            ),
-                                        }
-                                        if head.robhi_trap_prv is not None
-                                        else None
-                                    )
-                                if _head_trap_updates:
+                                    # Return-from-trap: FUPool-computed set
+                                    # (Mechanism 1) applied unchanged —
+                                    # rebuilt from the head-info scalars
+                                    # (PRV + mstatus slots).
+                                    if head.robhi_trap_prv is not None:
+                                        _ret_tu = TrapUpdateSet()
+                                        _ret_tu.values[TRAP_IDX_PRV] = int(
+                                            head.robhi_trap_prv
+                                        )
+                                        _ret_tu.present[TRAP_IDX_PRV] = True
+                                        _ret_tu.values[
+                                            TRAP_IDX_MSTATUS
+                                        ] = int(head.robhi_trap_mstatus)
+                                        _ret_tu.present[
+                                            TRAP_IDX_MSTATUS
+                                        ] = True
+                                        _head_trap_updates = _ret_tu
+                                    else:
+                                        _head_trap_updates = None
+                                if _head_trap_updates is not None:
                                     # The generator builds mepc@0x341 for
                                     # exceptions; the return dict has no mepc
                                     # (returns read mepc/sepc, never write
@@ -2989,11 +3023,14 @@ class CommitCL(Component):
                             # this batch carries one; fired via
                             # trap_write at batch end (below).
                             # Carried as a flag + two plain-int
-                            # locals: an Optional-element tuple
-                            # makes the compiled engine's
-                            # trap_write dict infer Optional
-                            # values, which the callee's
-                            # Dict[int, int] rejects.
+                            # locals, assembled into the
+                            # TrapUpdateSet record at the fire
+                            # site. (The historical note stood
+                            # here: an Optional-element tuple made
+                            # the old dict payload infer Optional
+                            # values the callee rejected — the
+                            # record form retires that constraint
+                            # with the dict kind, F2.)
                             _batch_vl_update = False
                             _batch_vl_val = 0
                             _batch_vtype_val = 0
@@ -3340,7 +3377,7 @@ class CommitCL(Component):
                                 # this tick; a deferred fire would land in
                                 # the NEXT instruction's record).  The
                                 # one-cycle _fp_dirty_req latch lets
-                                # _build_head_trap_dict fold FS=Dirty into
+                                # _build_head_trap_updates fold FS=Dirty into
                                 # a same-window head-time trap dict (the
                                 # CSRFile's RMW application is still one
                                 # edge away).  Only RETIRED batches fire —
@@ -3373,12 +3410,18 @@ class CommitCL(Component):
                                         s.trap_write.rdy.method is not None
                                         and s.trap_write.rdy()
                                     ):
+                                        _vl_tu = TrapUpdateSet()
+                                        _vl_tu.values[TRAP_IDX_VL] = (
+                                            _batch_vl_val
+                                        )
+                                        _vl_tu.present[TRAP_IDX_VL] = True
+                                        _vl_tu.values[TRAP_IDX_VTYPE] = (
+                                            _batch_vtype_val
+                                        )
+                                        _vl_tu.present[TRAP_IDX_VTYPE] = True
                                         s.trap_write(
                                             selected_tid,
-                                            {
-                                                0xC20: _batch_vl_val,
-                                                0xC21: _batch_vtype_val,
-                                            },
+                                            _vl_tu,
                                         )
 
                                 # ADR 0050 (D9 revision): the D9-1 architectural
@@ -3827,10 +3870,14 @@ class CommitCL(Component):
                 fault_addr=0,
             )
 
-        def _build_head_trap_dict(
+        def _build_head_trap_updates(
             tid, fault_info, fault_pc
-        ) -> Tuple[Dict[int, int], Optional[int]]:
-            """Build the per-CSR exception-update dict at the ROB head.
+        ) -> Tuple[Optional[TrapUpdateSet], Optional[int]]:
+            """Build the per-CSR exception-update set at the ROB head.
+
+            F2: the payload is the fixed-shape TrapUpdateSet record
+            (values/present indexed by TRAP_WRITE_KEYS position);
+            (None, None) is the fault_code==0 no-update value.
 
             Mirrors the FUPool exception dict (fu_pool_cl.py:1042-1141):
               - Enter-M dict: mcause@0x342, mepc@0x341 (= fault_pc),
@@ -3863,20 +3910,28 @@ class CommitCL(Component):
                 entry-PC computation).
             The misaligned-fetch sentinel (FAULT_TYPE_MISALIGNED_FETCH =
             0x100) maps to real mcause 0 (same as the FUPool branch).
-            Returns ({}, None) for fault_code==0 (return-from-trap
-            — the FUPool computed return dict rides robhi_trap_updates
-            unchanged; the empty dict is the no-updates value every
-            call site already tests with plain truthiness).
+            Returns (None, None) for fault_code==0 (return-from-trap
+            — the FUPool computed return set rides the ROB head-info
+            scalars unchanged; None is the no-updates value every
+            call site tests with `is not None`).
             Otherwise returns the pair (updates, redirect): the
-            per-CSR update dict (int keys only) and the entry-PC
-            redirect, which travels separately from the dict
+            per-CSR update record and the entry-PC
+            redirect, which travels separately from the record
             (B16: it used to ride the dict under the '_redirect'
-            string key, but a compiled dict is homogeneous in its
-            key type).
+            string key).
             """
             _fc = fault_info.fault_code
             if _fc == 0:
-                return ({}, None)
+                # Dict elimination (Route B build fix): both
+                # returns carry the pair through Optional-typed
+                # locals - a Codon dataclass is a value type, so
+                # Tuple[Optional[TrapUpdateSet], ...] and
+                # Tuple[TrapUpdateSet, ...] are distinct,
+                # non-unifiable types (the dict form's None was
+                # the dict type's own null and unified freely).
+                _no_updates: Optional[TrapUpdateSet] = None
+                _no_redirect: Optional[int] = None
+                return (_no_updates, _no_redirect)
             _is_int = bool(_fc & RiscvISA.FAULT_TYPE_INTERRUPT)
             _cause = _fc & ~RiscvISA.FAULT_TYPE_INTERRUPT if _is_int else _fc
             _cur_prv = _csr_read_value(tid, MISCREG_PRV_KEY, RiscvISA.PRV_M)
@@ -3895,44 +3950,56 @@ class CommitCL(Component):
             _mpie = (_mst >> 3) & 0x1
             _new_mst = (_new_mst & ~(1 << 7)) | (_mpie << 7)
             _new_mst &= ~(1 << 3)  # MIE = 0
-            _updates = {
-                0x342: _mcause & 0xFFFFFFFFFFFFFFFF,  # mcause
-                0x341: fault_pc & 0xFFFFFFFFFFFFFFFF,  # mepc
-                MISCREG_PRV_KEY: RiscvISA.PRV_M,
-                0x300: _new_mst,
-            }
+            _updates = TrapUpdateSet()
+            _updates.values[TRAP_IDX_MCAUSE] = (
+                _mcause & 0xFFFFFFFFFFFFFFFF
+            )  # mcause
+            _updates.present[TRAP_IDX_MCAUSE] = True
+            _updates.values[TRAP_IDX_MEPC] = (
+                fault_pc & 0xFFFFFFFFFFFFFFFF
+            )  # mepc
+            _updates.present[TRAP_IDX_MEPC] = True
+            _updates.values[TRAP_IDX_PRV] = RiscvISA.PRV_M
+            _updates.present[TRAP_IDX_PRV] = True
+            _updates.values[TRAP_IDX_MSTATUS] = _new_mst
+            _updates.present[TRAP_IDX_MSTATUS] = True
             _redirect = None
             # Interrupts delegate via mideleg; exceptions via medeleg.
             _del_csr = 0x303 if _is_int else 0x302
             _deleg = _csr_read_value(tid, _del_csr, 0)
             if _cur_prv != RiscvISA.PRV_M and (_deleg >> _cause) & 1:
                 # Delegated S-mode trap (mirror fu_pool_cl.py:1089-1128).
-                _updates[0x142] = _mcause  # scause
-                _updates[0x141] = (
+                _updates.values[TRAP_IDX_SCAUSE] = _mcause  # scause
+                _updates.present[TRAP_IDX_SCAUSE] = True
+                _updates.values[TRAP_IDX_SEPC] = (
                     fault_pc & 0xFFFFFFFFFFFFFFFF
                 )  # sepc = fault PC
+                _updates.present[TRAP_IDX_SEPC] = True
                 # F1 (grill Q2): stval/htval/htinst written UNCONDITIONALLY
                 # (Spike take_trap parity — the old `!= 0` / `not _is_int`
                 # gates are deleted; interrupts write 0).
-                _updates[0x143] = (
+                _updates.values[TRAP_IDX_STVAL] = (
                     fault_info.fault_addr & 0xFFFFFFFFFFFFFFFF
                 )  # stval
-                _updates[0x643] = (
+                _updates.present[TRAP_IDX_STVAL] = True
+                _updates.values[TRAP_IDX_HTVAL] = (
                     fault_info.fault_addr2 & 0xFFFFFFFFFFFFFFFF
                 )  # htval
-                _updates[0x64A] = (
+                _updates.present[TRAP_IDX_HTVAL] = True
+                _updates.values[TRAP_IDX_HTINST] = (
                     fault_info.fault_inst & 0xFFFFFFFFFFFFFFFF
                 )  # htinst
+                _updates.present[TRAP_IDX_HTINST] = True
                 # P7-M3 (grill Q2, 2026-11-20): the delegation branch
                 # REPLACES, not extends — Spike take_trap's HS branch writes
                 # NEITHER mcause NOR mepc on a delegated trap (scause/sepc/
-                # stval/htval/htinst only), so the base-dict entries are
+                # stval/htval/htinst only), so the base-set slots are
                 # overridden here (the old leak of mcause@0x342/mepc@0x341
                 # into the delegated dict failed the M11 CSR-write check;
                 # ADR 0040 §4 disjoint branch table).
-                del _updates[0x342]  # mcause (enter-M only)
-                del _updates[0x341]  # mepc (enter-M only)
-                _updates[MISCREG_PRV_KEY] = RiscvISA.PRV_S
+                _updates.present[TRAP_IDX_MCAUSE] = False  # enter-M only
+                _updates.present[TRAP_IDX_MEPC] = False  # enter-M only
+                _updates.values[TRAP_IDX_PRV] = RiscvISA.PRV_S
                 # P23 (plan-set 2026-11-24): a delegated (S-mode) trap entry
                 # touches ONLY SPP/SPIE/SIE — MPP/MPIE/MIE keep their pre-trap
                 # committed values (RISC-V priv §3.1.6.1; Spike take_trap's
@@ -3946,7 +4013,7 @@ class CommitCL(Component):
                 _spie = (_mst >> 1) & 0x1  # old SIE
                 _del_mst = (_del_mst & ~(1 << 5)) | (_spie << 5)
                 _del_mst &= ~(1 << 1)  # SIE = 0
-                _updates[0x300] = _del_mst
+                _updates.values[TRAP_IDX_MSTATUS] = _del_mst
                 # Redirect to stvec (mode-aware vectored).
                 _svec = _csr_read_value(tid, 0x105, 0x80000004)
                 if _svec & 0x3 == 1:
@@ -3960,15 +4027,18 @@ class CommitCL(Component):
                 # (Spike take_trap parity — the old `!= 0` / `not _is_int` /
                 # fc 0x14-0x17 gates are deleted; non-two-stage entries carry
                 # fault_addr2/fault_inst = 0 and write 0, as Spike does).
-                _updates[0x343] = (
+                _updates.values[TRAP_IDX_MTVAL] = (
                     fault_info.fault_addr & 0xFFFFFFFFFFFFFFFF
                 )  # mtval
-                _updates[0x34B] = (
+                _updates.present[TRAP_IDX_MTVAL] = True
+                _updates.values[TRAP_IDX_MTVAL2] = (
                     fault_info.fault_addr2 & 0xFFFFFFFFFFFFFFFF
                 )  # mtval2
-                _updates[0x34A] = (
+                _updates.present[TRAP_IDX_MTVAL2] = True
+                _updates.values[TRAP_IDX_MTINST] = (
                     fault_info.fault_inst & 0xFFFFFFFFFFFFFFFF
                 )  # mtinst
+                _updates.present[TRAP_IDX_MTINST] = True
                 # Plan-set 2026-08-25 G-C: M-mode traps now carry `_redirect`
                 # = mode-aware vectored mtvec, computed core-side from the
                 # committed mtvec CSR. The TB cpu_trap no longer owns the
@@ -3995,10 +4065,15 @@ class CommitCL(Component):
             # fault arms all share this builder, so every trap entry is
             # covered (a trap entry must never UNDO a committed FS=Dirty).
             if s._state_fp_dirty_req[tid]:
-                _updates[0x300] = (
-                    _updates.get(0x300, 0) | 0x6000
+                # The mstatus slot is always present here (set in
+                # the base set, overwritten on the delegation
+                # branch) — the dict's .get(0x300, 0) never took
+                # its default on this path.
+                _updates.values[TRAP_IDX_MSTATUS] = (
+                    _updates.values[TRAP_IDX_MSTATUS] | 0x6000
                 ) & 0xFFFFFFFFFFFFFFFF
-            return (_updates, _redirect)
+            _out_updates: Optional[TrapUpdateSet] = _updates
+            return (_out_updates, _redirect)
 
         # ==================================================================
         # Layer 5: @update_ff — commit next → state / reset

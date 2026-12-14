@@ -19,7 +19,7 @@ _pymtl3_dir = os.path.dirname(__file__)
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
-from o3.csr_file_cl import MISCREG_PRV_KEY
+from o3.csr_file_cl import MISCREG_PRV_KEY, csr_state_lookup
 import dataclasses
 
 from o3.o3_core_cl import CoreCfg, O3CoreCL
@@ -233,8 +233,12 @@ class O3CoreBareMetalTbCL(Component):
             return True
 
         def _sv_csr_source(tid, key):
-            d = s.core.iew.csr_file._state_csr[tid]
-            return (key in d, d.get(key, 0))
+            # Form B (dict elimination F1): the field-form lookup
+            # reproduces the dict form's (key in d, d.get(key, 0))
+            # pair exactly, presence included (csr_state_lookup).
+            return csr_state_lookup(
+                s.core.iew.csr_file._state_csr[tid], key
+            )
 
         s._sv.deliver = _sv_deliver
         s._sv.rdy = _sv_rdy

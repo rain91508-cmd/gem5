@@ -669,27 +669,33 @@ class O3Params:
     @classmethod
     def get_opclass_str_for_int(cls, op_class_int):
         """Map an opClass integer (from Decode) to its gem5 string name."""
-        _MAP = {
-            0: cls.OpClass_NoOp,
-            1: cls.OpClass_IntAlu,
-            2: cls.OpClass_IntMult,
-            3: cls.OpClass_IntDiv,
-            4: cls.OpClass_FloatAdd,
-            5: cls.OpClass_FloatCmp,
-            6: cls.OpClass_FloatCvt,
-            7: cls.OpClass_FloatMult,
-            8: cls.OpClass_FloatDiv,
-            9: cls.OpClass_FloatSqrt,
-            10: cls.OpClass_FloatMemRead,
-            11: cls.OpClass_FloatMemWrite,
-            12: cls.OpClass_MemRead,
-            13: cls.OpClass_MemWrite,
-            14: cls.OpClass_CondBranch,  # ADR 0031
-            15: cls.OpClass_DirectBranch,  # ADR 0031
-            16: cls.OpClass_IprAccess,  # ECALL/EBREAK/CSRRW/WFI
-            18: cls.OpClass_SimdAdd,
-        }
-        return _MAP.get(op_class_int, cls.OpClass_NoOp)
+        # Dict elimination F10: the hand-written int-keyed map is an
+        # indexed list (index 17 was absent from the map and read
+        # the .get default, NoOp — it carries NoOp here).
+        _MAP = [
+            cls.OpClass_NoOp,  # 0
+            cls.OpClass_IntAlu,  # 1
+            cls.OpClass_IntMult,  # 2
+            cls.OpClass_IntDiv,  # 3
+            cls.OpClass_FloatAdd,  # 4
+            cls.OpClass_FloatCmp,  # 5
+            cls.OpClass_FloatCvt,  # 6
+            cls.OpClass_FloatMult,  # 7
+            cls.OpClass_FloatDiv,  # 8
+            cls.OpClass_FloatSqrt,  # 9
+            cls.OpClass_FloatMemRead,  # 10
+            cls.OpClass_FloatMemWrite,  # 11
+            cls.OpClass_MemRead,  # 12
+            cls.OpClass_MemWrite,  # 13
+            cls.OpClass_CondBranch,  # 14 ADR 0031
+            cls.OpClass_DirectBranch,  # 15 ADR 0031
+            cls.OpClass_IprAccess,  # 16 ECALL/EBREAK/CSRRW/WFI
+            cls.OpClass_NoOp,  # 17 (absent from the map: the default)
+            cls.OpClass_SimdAdd,  # 18
+        ]
+        if 0 <= op_class_int and op_class_int < len(_MAP):
+            return _MAP[op_class_int]
+        return cls.OpClass_NoOp
 
     @classmethod
     def get_cluster_for_opclass_int(cls, op_class_int):

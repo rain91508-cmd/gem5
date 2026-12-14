@@ -351,6 +351,11 @@ def _extract_mem_size(machInst):
     return 0
 
 
+# Dict elimination F10: the CBO funct12 map as an indexed list
+# (indices 0-4; funct12 3 and everything above 4 map to 0/NONE).
+_CBO_TYPE_BY_FUNCT12 = [1, 2, 3, 0, 4]  # INVAL/CLEAN/FLUSH/-/ZERO
+
+
 def _extract_cbo_type(machInst):
     """Extract the CBO operation type from a RISC-V instruction encoding.
 
@@ -368,8 +373,10 @@ def _extract_cbo_type(machInst):
         return 0  # compressed (RVC) — no CBO encoding
     if (machInst & 0x7F) == 0x0F and ((machInst >> 12) & 0x7) == 0x2:
         funct12 = (machInst >> 20) & 0xFFF
-        _cbo_map = {0: 1, 1: 2, 2: 3, 4: 4}  # INVAL/CLEAN/FLUSH/ZERO
-        return _cbo_map.get(funct12, 0)
+        # Dict elimination F10: the hand-written int-keyed map is an
+        # indexed list (funct12 0/1/2/4 -> INVAL/CLEAN/FLUSH/ZERO,
+        # every other funct12 -> 0, the map's .get default).
+        return _CBO_TYPE_BY_FUNCT12[funct12] if funct12 < 5 else 0
     return 0
 
 

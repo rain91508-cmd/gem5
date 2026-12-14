@@ -132,15 +132,16 @@ _MEM_WRITE_OPS = {11, 13}  # FloatMemWriteOp, MemWriteOp
 _COND_BRANCH_OPS = {14}  # ConditionalBranchOp
 _INDIRECT_BRANCH_OPS = {15}  # IndirectBranchOp
 
-# Status name lookup for trace
-_status_name = {
-    0: "Idle",
-    1: "Running",
-    2: "Blocked",
-    3: "Unblocking",
-    4: "SerializeStall",
-    5: "Squashing",
-}
+# Status name lookup for trace (dict elimination F10: the
+# hand-written int-keyed map is an indexed list, keys 0-5).
+_status_name = [
+    "Idle",
+    "Running",
+    "Blocked",
+    "Unblocking",
+    "SerializeStall",
+    "Squashing",
+]
 
 
 

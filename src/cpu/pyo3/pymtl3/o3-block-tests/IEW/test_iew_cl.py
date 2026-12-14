@@ -18,7 +18,11 @@ from conftest import (
     make_iew,
     mock_sre_squash,
 )
-from o3.csr_file_cl import MISCREG_PRV_KEY
+from o3.csr_file_cl import (
+    MISCREG_PRV_KEY,
+    csr_state_read,
+    csr_state_write,
+)
 from o3.interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     FUDestResult,
@@ -2138,7 +2142,11 @@ class TestE2EFloatCluster:
         # (F3-safe); nothing is asserted about FS.
         from pyisa.riscv.fp import FPUStatus
 
-        dut.csr_file._state_csr[0][0x300] |= FPUStatus.INITIAL << 13
+        csr_state_write(
+            dut.csr_file._state_csr[0], 0x300,
+            csr_state_read(dut.csr_file._state_csr[0], 0x300)
+            | (FPUStatus.INITIAL << 13),
+        )
 
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         phys_src = [
@@ -2762,7 +2770,11 @@ class TestInterSubBlockInterfaces:
         # FS=INITIAL (F3-safe); nothing asserted about FS.
         from pyisa.riscv.fp import FPUStatus
 
-        dut.csr_file._state_csr[0][0x300] |= FPUStatus.INITIAL << 13
+        csr_state_write(
+            dut.csr_file._state_csr[0], 0x300,
+            csr_state_read(dut.csr_file._state_csr[0], 0x300)
+            | (FPUStatus.INITIAL << 13),
+        )
 
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         phys_src = [
@@ -3569,7 +3581,9 @@ class TestE2EPureSRETFault:
         # Pre-set CSR priv_mode to U-mode (0) so ReadOperand reads it
         # as the current privilege level. MISCREG_PRV is stored at
         # MISCREG_PRV_KEY (0x80000001), not CSR key 1 (fflags).
-        dut.csr_file._state_csr[0][MISCREG_PRV_KEY] = 0  # PRV = U-mode
+        csr_state_write(
+            dut.csr_file._state_csr[0], MISCREG_PRV_KEY, 0
+        )  # PRV = U-mode
 
         # Spy on wb_fault (already mocked to no-op by conftest)
         fault_calls = []
@@ -4191,7 +4205,9 @@ class TestE2EPureWbFaultFullSignals:
         dut = make_iew()
 
         # Pre-set CSR priv_mode to U-mode (0) for FAULT_ILLEGAL_SRET
-        dut.csr_file._state_csr[0][MISCREG_PRV_KEY] = 0  # PRV = U-mode
+        csr_state_write(
+            dut.csr_file._state_csr[0], MISCREG_PRV_KEY, 0
+        )  # PRV = U-mode
 
         fault_calls = []
         _orig_fault = dut.wb_fault.method

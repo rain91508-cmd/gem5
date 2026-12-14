@@ -121,8 +121,11 @@ _PAGE_4K = 0
 _PAGE_2M = 1
 _PAGE_1G = 2
 
-_SIZE_SHIFT = {_PAGE_4K: 12, _PAGE_2M: 21, _PAGE_1G: 30}
-_SIZE_LEVEL = {_PAGE_4K: 0, _PAGE_2M: 1, _PAGE_1G: 2}
+# Dict elimination F10: the hand-written int-keyed module maps are
+# indexed lists (keys are the _PAGE_* encodings 0/1/2, read by
+# subscript at every site).
+_SIZE_SHIFT = [12, 21, 30]
+_SIZE_LEVEL = [0, 1, 2]
 
 
 def _access_fault_code(req):
@@ -782,7 +785,9 @@ class MMUCL(Component):
         s._cfg_mmutc_size = cfg_mmutc_size
         s._cfg_l2_sets = cfg_l2_sets
         s._cfg_l2_ways = cfg_l2_ways
-        s._cfg_l2_assoc_levels = {2: 1, 4: 2, 8: 3}[cfg_l2_ways]
+        # Dict elimination F10: the inline {2:1, 4:2, 8:3} lookup is
+        # log2 on the asserted domain above (ways in (2, 4, 8)).
+        s._cfg_l2_assoc_levels = cfg_l2_ways.bit_length() - 1
 
         # ------------------------------------------------------------------
         # Constant factories (R32: construct-local; @update_ff may call them)
@@ -1426,7 +1431,9 @@ class MMUCL(Component):
         def _classify(pbmt: int) -> int:
             # LSQv2 Block §5: PMA(00)→CACHEABLE, NC(01)→1, IO(10)→2.
             # (PBMT=11 never reaches classify: the parser faults it, B9b.)
-            return {0: 0, 1: 1, 2: 2}.get(pbmt, 0)
+            # Dict elimination F10: the inline map is the identity on
+            # 0-2 with default 0 — the bounds-checked form of it.
+            return pbmt if 0 <= pbmt and pbmt <= 2 else 0
 
         def _d_eff_priv(req):
             """§3.2 MPRV regime (D-side only): M∧(MPRV∧MPP≠M) → act as MPP."""

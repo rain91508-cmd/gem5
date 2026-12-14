@@ -33,7 +33,7 @@ _pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "pyisa", "out")
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
 
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from pymtl3 import (
     CalleeIfcCL,
@@ -213,8 +213,14 @@ class DispatchCL(Component):
             return [FSM_RUNNING] * s.cfg_max_threads
 
         # cl_check: const_func
-        def _make_intra_batch_shadow() -> Optional[Dict[int, int]]:
-            return None
+        def _make_intra_batch_shadow() -> List[int]:
+            # Dict elimination F6: values over the flat phys-reg
+            # space; membership lives in the paired epoch array.
+            return [0] * P.NumPhysRegs
+
+        # cl_check: const_func
+        def _make_intra_batch_shadow_epoch() -> List[int]:
+            return [0] * P.NumPhysRegs
 
         s.state_fifos = _make_state_fifos()
         s.state_fsm = _make_state_fsm()
@@ -307,13 +313,19 @@ class DispatchCL(Component):
         s.iq_free_count_mem = CallerIfcCL(Type=object)
 
         # ADR 0033 §7: intra-dispatch-batch shadow map.
-        # Per-batch dict {phys_reg_flat: producer_global_id}. Populated as
-        # each producer's dest regs are processed (after iq_dispatch returns
-        # local indices). When resolving a not-ready source, the shadow is
-        # consulted FIRST (same-cycle producer wins over stale Scoreboard
-        # value). Cleared at the start of each up_process invocation.
-        # None at construct; created fresh as {} in up_process per batch.
+        # Per-batch map {phys_reg_flat: producer_global_id}, in F6
+        # array form: values in next_intra_batch_shadow, membership
+        # in next_intra_batch_shadow_epoch (stamp == the scalar
+        # intra_batch_shadow_epoch means "written this batch").
+        # Populated as each producer's dest regs are processed
+        # (after iq_dispatch returns local indices). When resolving
+        # a not-ready source, the shadow is consulted FIRST
+        # (same-cycle producer wins over stale Scoreboard value).
+        # Cleared at the start of each up_process invocation by
+        # advancing the batch epoch (no per-batch clear loop).
         s.next_intra_batch_shadow = _make_intra_batch_shadow()
+        s.next_intra_batch_shadow_epoch = _make_intra_batch_shadow_epoch()
+        s.intra_batch_shadow_epoch = 1
 
         # Round-robin start tid (DISPATCH-1: renamed to state_rr_tid).
         s.state_rr_tid = 0
@@ -762,7 +774,8 @@ class DispatchCL(Component):
             #     sb_get_producer), dedup, call iq_set_dependency per distinct
             #     producer
             #   - call sb_set_producer for each dest reg, record in shadow
-            s.next_intra_batch_shadow = {}  # ADR 0033 §7: cleared per batch
+            # ADR 0033 §7: cleared per batch (epoch advance, F6).
+            s.intra_batch_shadow_epoch += 1
 
             # Per-cluster slot accounting for the current batch. The per-cluster
             # IQ's _dispatch_rdy() returns a permissive True/False that does NOT
@@ -774,7 +787,10 @@ class DispatchCL(Component):
             # FIFO + LSQ-inserted but never reaching IQ).
             # Key: cluster_id -> total slots consumed by the current batch.
             # MemIQ stores cost 2 slots (STA+STD); all other insts cost 1.
-            batch_cluster_slots = {}
+            # F6: fixed 6-entry local indexed by cluster_id + 1
+            # (keys -1..4; -1 is normalized to Cluster_Int below,
+            # the +1 keeps the priced key range verbatim).
+            batch_cluster_slots = [0] * 6
 
             dispatched_count = 0
             start_tid = s.state_rr_tid
@@ -998,9 +1014,9 @@ class DispatchCL(Component):
                         if (_cap_cluster_id == P.Cluster_Mem and is_store)
                         else 1
                     )
-                    _already_in_batch = batch_cluster_slots.get(
-                        _cap_cluster_id, 0
-                    )
+                    _already_in_batch = batch_cluster_slots[
+                        _cap_cluster_id + 1
+                    ]
                     _free = _target_free_count - _already_in_batch
                     if _free < _slot_cost:
                         # Target cluster full - don't pop, don't LSQ
@@ -1011,7 +1027,7 @@ class DispatchCL(Component):
                     # Reserve the slots in the batch tracker so the
                     # next inst targeting this same cluster sees the
                     # updated count.
-                    batch_cluster_slots[_cap_cluster_id] = (
+                    batch_cluster_slots[_cap_cluster_id + 1] = (
                         _already_in_batch + _slot_cost
                     )
                     # Decode mem_size from mach_inst if not explicitly provided
@@ -1332,7 +1348,10 @@ class DispatchCL(Component):
                         # When ready=False, producer_id is meaningful
                         # (0..63, all valid; no sentinel collision with
                         # global_id=0 — Int cluster slot 0 is base+0=0).
-                        if src_flat in s.next_intra_batch_shadow:
+                        if (
+                            s.next_intra_batch_shadow_epoch[src_flat]
+                            == s.intra_batch_shadow_epoch
+                        ):
                             producer_gid = s.next_intra_batch_shadow[src_flat]
                             # Dedup via membership scan over the valid prefix
                             # (producer_gid is a non-None int, so the None
@@ -1402,6 +1421,9 @@ class DispatchCL(Component):
                         dest_flat = iq_req.phys_dest_reg[d_idx].flat_index
                         s.sb_set_producer(dest_flat, my_global_id)
                         s.next_intra_batch_shadow[dest_flat] = my_global_id
+                        s.next_intra_batch_shadow_epoch[dest_flat] = (
+                            s.intra_batch_shadow_epoch
+                        )
 
             s.next_rr_tid = (
                 start_tid + 1
@@ -1437,6 +1459,10 @@ class DispatchCL(Component):
                 s.next_dispatch_view_counts = [0] * s.cfg_max_threads
                 s.state_was_blocked = [False] * s.cfg_max_threads
                 s.next_intra_batch_shadow = _make_intra_batch_shadow()
+                s.next_intra_batch_shadow_epoch = (
+                    _make_intra_batch_shadow_epoch()
+                )
+                s.intra_batch_shadow_epoch = 1
             else:
                 # ---- 0. Snapshot state_was_blocked BEFORE push/pop (W4) ----
                 # Captures last cycle's FIFO fullness so next cycle's

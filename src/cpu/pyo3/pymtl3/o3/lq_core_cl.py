@@ -572,8 +572,10 @@ class LQCoreCL(Component):
             return FaultInfo()
 
         # cl_check: const_func
-        def _make_insert_delta() -> Dict[int, int]:
-            return {}
+        def _make_insert_delta() -> List[int]:
+            # Dict elimination F4: per-tid delta array (absence == 0
+            # was the dict semantics; keys are tids < cfg_max_threads).
+            return [0] * s.cfg_max_threads
 
         # Pending requests (Layer 1)
         # ANALYZER-DIAG: cycle counter (LRSC_DEBUG apparatus; the env-gated
@@ -1913,7 +1915,7 @@ class LQCoreCL(Component):
                 # 1-cycle lag (see that block's comment).
                 entry.older_stores_scanned = False
                 s.pending_insert_delta[tid] = (
-                    s.pending_insert_delta.get(tid, 0) + 1
+                    s.pending_insert_delta[tid] + 1
                 )
             s.pending_insert_queue = []
 
@@ -3392,7 +3394,10 @@ class LQCoreCL(Component):
                 # Batch3-fix: multi-slot insert commit — apply the
                 # per-tid tail/count deltas accumulated by the drain
                 # loop (one delta unit per accepted insert).
-                for _t, _d in s.pending_insert_delta.items():
+                for _t in range(s.cfg_max_threads):
+                    _d = s.pending_insert_delta[_t]
+                    if _d == 0:
+                        continue
                     s.state_lq_tail[_t] = (
                         s.state_lq_tail[_t] + _d
                     ) % s.cfg_lq_per_thread

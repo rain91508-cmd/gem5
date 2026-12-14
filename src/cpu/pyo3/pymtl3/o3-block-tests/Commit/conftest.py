@@ -417,16 +417,32 @@ class MockNonSpecReady(Component):
         return "MockNonSpecReady"
 
 
+def project_trap_updates(updates):
+    """F2: project a TrapUpdateSet record to the plain
+    {csr_num: value} dict the assertions are written against
+    (present slots only). None (no update) projects to {}."""
+    if updates is None:
+        return {}
+    from o3.csr_file_cl import TRAP_WRITE_KEYS
+
+    return {
+        TRAP_WRITE_KEYS[i]: updates.values[i]
+        for i in range(14)
+        if updates.present[i]
+    }
+
+
 class MockTrapWrite(Component):
-    """Mock callee that captures the per-CSR trap-update dict applied via
+    """Mock callee that captures the per-CSR trap-update set applied via
     csr_file.trap_write (ADR 0040 head-time mechanism, plan-set 2026-08-25).
+    Captures are projected to plain dicts (project_trap_updates).
     """
 
     def construct(s):
         s.captured_updates = []
 
         def _trap_write_method(tid=0, updates=None):
-            s.captured_updates.append((tid, dict(updates) if updates else {}))
+            s.captured_updates.append((tid, project_trap_updates(updates)))
 
         def _trap_write_rdy():
             return True

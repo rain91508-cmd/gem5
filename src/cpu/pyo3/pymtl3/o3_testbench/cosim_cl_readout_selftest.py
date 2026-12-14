@@ -62,6 +62,8 @@ RISCV_TESTS_DIR = os.path.abspath(
     os.path.join(PYMTL3_DIR, "..", "riscv-tests", "isa")
 )
 
+from o3.csr_file_cl import csr_state_lookup  # noqa: E402
+
 from o3_testbench.cosim_cl_readout import (  # noqa: E402
     MISCREG_PRV_KEY,
     CosimClReadout,
@@ -135,9 +137,10 @@ def run(elf_path, max_cycles, install_readout, print_records=0, proof=None):
         # R3 input: the privilege as committed BEFORE the tick.
         head_priv_pre = None
         if head is not None:
-            head_priv_pre = int(
-                dut.core.iew.csr_file._state_csr[0].get(MISCREG_PRV_KEY, -1)
+            _prv_present, _prv_value = csr_state_lookup(
+                dut.core.iew.csr_file._state_csr[0], MISCREG_PRV_KEY
             )
+            head_priv_pre = int(_prv_value) if _prv_present else -1
         dut.sim_tick()
         cmt = int(commit._state_last_committed_seqnum[0])
         if cmt != prev_cmt and head is not None:

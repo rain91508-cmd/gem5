@@ -112,6 +112,10 @@ from .csr_file_cl import (
     legalize_mstatus_storage,
     misa_seed_for_num_arch_int_regs,
     MISCREG_PRV_KEY,
+    TRAP_IDX_MSTATUS,
+    TRAP_IDX_PRV,
+    TRAP_IDX_VL,
+    TRAP_IDX_VTYPE,
     TRIGGER_TYPE_MCONTROL,
     TRIGGER_TYPE_MCONTROL6,
 )
@@ -128,6 +132,7 @@ from .interfaces.fu_complete_ifc import (
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
 from .interfaces.iq_issue_ifc import MemUopType
+from .interfaces.types import TrapUpdateSet
 from .interfaces.static_isa_dialect import (
     sb_compute_or_fault,
     sb_validate_csr_access,
@@ -728,10 +733,12 @@ class FUPoolCL(Component):
                         _new_mst = legalize_mstatus_storage(
                             _mst, _new_mst, s._cfg_misa_default
                         )
-                        bundle.trap_updates = {
-                            MISCREG_PRV_KEY: _new_prv,
-                            0x300: _new_mst,
-                        }
+                        _tu = TrapUpdateSet()
+                        _tu.values[TRAP_IDX_PRV] = _new_prv
+                        _tu.present[TRAP_IDX_PRV] = True
+                        _tu.values[TRAP_IDX_MSTATUS] = _new_mst
+                        _tu.present[TRAP_IDX_MSTATUS] = True
+                        bundle.trap_updates = _tu
                     else:
                         # MRET (3) / MNRET (7): mirror pyisa do_mret
                         # lines 1691-1700. The model has NO Smrnmi
@@ -752,17 +759,19 @@ class FUPoolCL(Component):
                         _new_mst = legalize_mstatus_storage(
                             _mst, _new_mst, s._cfg_misa_default
                         )
-                        bundle.trap_updates = {
-                            MISCREG_PRV_KEY: _mpp,
-                            0x300: _new_mst,
-                        }
+                        _tu = TrapUpdateSet()
+                        _tu.values[TRAP_IDX_PRV] = _mpp
+                        _tu.present[TRAP_IDX_PRV] = True
+                        _tu.values[TRAP_IDX_MSTATUS] = _new_mst
+                        _tu.present[TRAP_IDX_MSTATUS] = True
+                        bundle.trap_updates = _tu
                 else:
                     # --- Exception / fault ---
                     # Plan-set 2026-08-24 (head-time trap generator):
                     # the per-CSR exception/fault update dict is NO
                     # LONGER computed here at Execute time. It moved
                     # to Commit's head-time generator
-                    # (commit_cl._build_head_trap_dict), which builds
+                    # (commit_cl._build_head_trap_updates), which builds
                     # the dict at the ROB-head fault-taken point from
                     # the recorded FaultInfo + fault PC + committed
                     # CSR state (via the Commit→CSRFile csr_read
@@ -793,10 +802,12 @@ class FUPoolCL(Component):
             # trap/return instruction, so this never collides
             # with the Mechanism-1 dict above.)
             if category == "SYSTEM_VSETVL" and not extracted.fault_detect:
-                bundle.trap_updates = {
-                    0xC20: extracted.new_vl,
-                    0xC21: extracted.new_vtype,
-                }
+                _tu = TrapUpdateSet()
+                _tu.values[TRAP_IDX_VL] = extracted.new_vl
+                _tu.present[TRAP_IDX_VL] = True
+                _tu.values[TRAP_IDX_VTYPE] = extracted.new_vtype
+                _tu.present[TRAP_IDX_VTYPE] = True
+                bundle.trap_updates = _tu
             # M4 (plan-set 2026-09-02 Problem B, RESIDUAL #3 round-4,
             # grill-authorized 2026-09-04): PC-representation
             # invariant — normalize the resolved branch redirect

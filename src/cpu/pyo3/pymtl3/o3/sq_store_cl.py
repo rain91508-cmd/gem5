@@ -660,8 +660,10 @@ class SQStoreCL(Component):
         s.pending_squash_entries = []  # list of SQ indices to invalidate
 
         # cl_check: const_func
-        def _make_insert_delta() -> Dict[int, int]:
-            return {}
+        def _make_insert_delta() -> List[int]:
+            # Dict elimination F4: per-tid delta array (absence == 0
+            # was the dict semantics; keys are tids < cfg_max_threads).
+            return [0] * s.cfg_max_threads
 
         # Pending requests (Layer 1)
         # Batch3-fix: multi-slot insert queue + per-tid tail/count delta
@@ -1610,7 +1612,7 @@ class SQStoreCL(Component):
             # gets its own monotone sq_alloc (state_sq_alloc_count
             # commits in @update_ff — same rationale as the parent's
             # idx shift).
-            _ins_alloc_off = {}
+            _ins_alloc_off = [0] * s.cfg_max_threads
             for _ins in s.pending_insert_queue:
                 tid = _ins.tid
                 idx = _ins.sq_idx  # ADR 0024 D1: use passed-in idx
@@ -1626,9 +1628,9 @@ class SQStoreCL(Component):
                 # age key (`load.sq_snap > store_alloc`).
                 entry.sq_alloc = (
                     s.state_sq_alloc_count[tid]
-                    + _ins_alloc_off.get(tid, 0)
+                    + _ins_alloc_off[tid]
                 )
-                _ins_alloc_off[tid] = _ins_alloc_off.get(tid, 0) + 1
+                _ins_alloc_off[tid] = _ins_alloc_off[tid] + 1
                 entry.phys_addr = 0
                 # ADR 0024 D1: size/vaddr are EXECUTE-time fields owned by
                 # execute_store (written directly to the entry by parent's
@@ -1735,7 +1737,7 @@ class SQStoreCL(Component):
                     _ins.predicted_producer_sq_idx
                 )
                 s.pending_insert_delta[tid] = (
-                    s.pending_insert_delta.get(tid, 0) + 1
+                    s.pending_insert_delta[tid] + 1
                 )
             s.pending_insert_queue = []
 
@@ -3849,7 +3851,10 @@ class SQStoreCL(Component):
                 # tail/count/alloc deltas (one delta unit per accepted
                 # insert; tail and the monotone counter advance in
                 # lockstep).
-                for _t, _d in s.pending_insert_delta.items():
+                for _t in range(s.cfg_max_threads):
+                    _d = s.pending_insert_delta[_t]
+                    if _d == 0:
+                        continue
                     s.state_store_tail[_t] = (
                         s.state_store_tail[_t] + _d
                     ) % s.cfg_sq_per_thread

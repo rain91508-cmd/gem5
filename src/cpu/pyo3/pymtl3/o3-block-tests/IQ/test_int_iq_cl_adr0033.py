@@ -294,7 +294,7 @@ class TestWbWakeup:
         consumer_idx = indices[0]
         dut.state_entries[consumer_idx].pending_src_count = 2
         dut.state_entries[consumer_idx].producer_mask = 1 << 0
-        dut.state_entries[consumer_idx].producer_seqnums = {0: 1}
+        dut.state_entries[consumer_idx].producer_seqnums = [1] + [-1] * 63  # F3 array form of {0: 1}
 
         # Wakeup bit 0 (consumer's global ID) — one producer completes
         dut.wb_wakeup(0, 1, 1 << 0)
@@ -312,7 +312,7 @@ class TestWbWakeup:
         dut.state_entries[consumer_idx].pending_src_count = 1
         dut.state_entries[consumer_idx].all_srcs_ready = False
         dut.state_entries[consumer_idx].producer_mask = 1 << 0
-        dut.state_entries[consumer_idx].producer_seqnums = {0: 1}
+        dut.state_entries[consumer_idx].producer_seqnums = [1] + [-1] * 63  # F3 array form of {0: 1}
 
         dut.wb_wakeup(0, 1, 1 << 0)
         dut.sim_tick()
@@ -332,7 +332,7 @@ class TestWbWakeup:
         c0_idx, c1_idx = indices[0], indices[1]
         dut.state_entries[c0_idx].pending_src_count = 2
         dut.state_entries[c0_idx].producer_mask = 1 << 0
-        dut.state_entries[c0_idx].producer_seqnums = {0: 1}
+        dut.state_entries[c0_idx].producer_seqnums = [1] + [-1] * 63  # F3 array form of {0: 1}
         dut.state_entries[c1_idx].pending_src_count = 2
 
         # Wakeup only consumer 0
@@ -748,7 +748,7 @@ class TestWbNack:
         consumer_idx = indices[0]
         dut.state_entries[consumer_idx].pending_src_count = 1
         dut.state_entries[consumer_idx].producer_mask = 1 << 0
-        dut.state_entries[consumer_idx].producer_seqnums = {0: 1}
+        dut.state_entries[consumer_idx].producer_seqnums = [1] + [-1] * 63  # F3 array form of {0: 1}
 
         dut.wb_nack(0, 1, 1 << 0)
         dut.sim_tick()
@@ -765,7 +765,7 @@ class TestWbNack:
         c0_idx, c1_idx = indices[0], indices[1]
         dut.state_entries[c0_idx].pending_src_count = 1
         dut.state_entries[c0_idx].producer_mask = 1 << 0
-        dut.state_entries[c0_idx].producer_seqnums = {0: 1}
+        dut.state_entries[c0_idx].producer_seqnums = [1] + [-1] * 63  # F3 array form of {0: 1}
         dut.state_entries[c1_idx].pending_src_count = 1
 
         dut.wb_nack(0, 1, 1 << 0)  # only consumer 0
