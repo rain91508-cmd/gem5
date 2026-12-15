@@ -52,14 +52,16 @@ def _seed_provider(b, key, counter, image_p=0):
 
 
 def _payload_at(b, ckpt_idx):
-    """The stored `(valid, ghr, map)`; the map is the TAGE checkpoint."""
+    """The stored entry's (ghr, map); the map is the TAGE checkpoint."""
     entry = b.cpred.chkpt_get_by_index(ckpt_idx)
-    assert entry is not None and entry[0], "the row's checkpoint is not live"
-    assert len(entry) == 3, (
-        "the TAGE finalize must append its map to the (valid, ghr) entry; "
-        f"got {entry!r}"
+    assert entry is not None and entry.valid, (
+        "the row's checkpoint is not live"
     )
-    return entry[1], entry[2]
+    assert entry.ckpt is not None, (
+        "the TAGE finalize must complete the (valid, ghr) entry with "
+        f"its map; got {entry!r}"
+    )
+    return entry.ghr, entry.ckpt
 
 
 def test_the_finalize_writes_the_pre_window_path_and_the_terminal_map():
@@ -78,7 +80,7 @@ def test_the_finalize_writes_the_pre_window_path_and_the_terminal_map():
     settle(b, extra=2)
 
     row = b.hist_get_by_index(b._state_cur_bb_idx[0])
-    ghr, ckpt = _payload_at(b, row["ckpt_idx"])
+    ghr, ckpt = _payload_at(b, row.ckpt_idx)
     assert ghr == 0
     assert ckpt.ghr == 0, "the payload carries the accept-time H0 (I1)"
     assert ckpt.p == 0, "the first window's pre-image is the initial front"
@@ -93,7 +95,7 @@ def test_the_finalize_writes_the_pre_window_path_and_the_terminal_map():
         "the stage-3 saturation sample in the row's direction must ride the map"
     )
     # The map must survive the gshare-compatible reader.
-    assert b.cpred_chkpt_ghr(0, row["ckpt_idx"]) == 0
+    assert b.cpred_chkpt_ghr(0, row.ckpt_idx) == 0
 
 
 def test_a_resolve_trains_the_tage_at_the_rows_checkpoint_image():
@@ -116,7 +118,7 @@ def test_a_resolve_trains_the_tage_at_the_rows_checkpoint_image():
     ).valid
     settle(b, extra=2)
     row = b.hist_get_by_index(b._state_cur_bb_idx[0])
-    assert row is not None and row["ckpt_idx"] >= 0
+    assert row is not None and row.ckpt_idx >= 0
 
     resolve_only(
         b,
@@ -159,7 +161,7 @@ def test_a_refused_tage_train_is_held_and_reoffered():
     ).valid
     settle(b, extra=2)
     row = b.hist_get_by_index(b._state_cur_bb_idx[0])
-    payload = _payload_at(b, row["ckpt_idx"])[1]
+    payload = _payload_at(b, row.ckpt_idx)[1]
     assert payload.provider.table == table
 
     bank = idx % TAGE_BANKS
@@ -171,7 +173,7 @@ def test_a_refused_tage_train_is_held_and_reoffered():
         )
     # Direct adapter call (between ticks): the bank is still full, so the TAGE
     # refuses and the event must be parked, not counted as a lost write.
-    b.train_both_tables(KEY_TERMINAL, False, row["ckpt_idx"], False)
+    b.train_both_tables(KEY_TERMINAL, False, row.ckpt_idx, False)
     assert b._next_pending_tage_train[0] is not None, (
         "a refused TAGE train was dropped instead of held"
     )
@@ -318,7 +320,7 @@ def test_a_later_row_stores_the_front_advanced_by_the_earlier_row():
     settle(b, extra=2)
 
     row = b.hist_get_by_index(b._state_cur_bb_idx[0])
-    _ghr, ckpt = _payload_at(b, row["ckpt_idx"])
+    _ghr, ckpt = _payload_at(b, row.ckpt_idx)
     assert ckpt.p == advanced, (
         "the second window's checkpoint P is not the front the first finalize "
         "advanced to"

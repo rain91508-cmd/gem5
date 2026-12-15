@@ -76,22 +76,13 @@ def make_level_top(bound=2):
     shape: one call per tid per cycle, re-driven in both directions, carrying the
     level the caller observed (`ftq_is_full` there, `s.level` here).
     """
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
     from pymtl3 import Component, DefaultPassGroup, update_once
 
     class FtqLevelTop(Component):
         def construct(s):
-            s.bpu = BPredUnitV2CL(
-                cfg_cpred_type="gshare",
-                cfg_hist_depth=16,
-                cfg_ghr_width=8,
-                cfg_num_counters=256,
-                cfg_inst_shift=2,
-                cfg_num_threads=1,
-                cfg_ras_depth=8,
-                cfg_l2_enable=True,
-                cfg_predict_latency=bound,
-            )
+            s.bpu = BPredUnitV2CL(cfg=BPredUnitV2Cfg(cpred_type="gshare", hist_depth=16, ghr_width=8, num_counters=256, inst_shift=2, num_threads=1, ras_depth=8, l2_enable=True, predict_latency=bound))
             # The caller's own view of its FTQ, re-driven every cycle below.  A
             # plain attribute: it is written between ticks by the test, which is
             # what `s.ftq_is_full(tid)` is for BAC — a read, not model state.
@@ -108,7 +99,8 @@ def make_level_top(bound=2):
 
 
 def accept_window(dut, window_base):
-    """One `predict_ft` accept, as BAC's generation leg issues it (§1.1).
+    """One `predict_ft_accept` accept, as BAC's generation leg issues
+    it armed (§1.8; BT3-A).
 
     A single not-taken conditional at slot 0: `count == 1` makes it a
     member-bearing window (§3.1 step 6 arms ANB), so it is a normal finalize and
@@ -124,7 +116,7 @@ def accept_window(dut, window_base):
         target=0x9000,
         br_type=int(BranchType.DirectCond),
     )
-    return dut.bpu.predict_ft(
+    return dut.bpu.predict_ft_accept(
         BPUPredictFTReq(
             valid=True,
             tid=0,

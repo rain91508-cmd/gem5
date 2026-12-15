@@ -66,11 +66,11 @@ def make_read_operand(**kwargs):
     The new architecture splits this into 5 per-cluster components, each
     extending ReadOperandBaseCL with a single fromIQ and single fu_operand.
     """
-    from o3.read_operand_int_cl import ReadOperandIntCL
+    from o3.read_operand_int_cl import ReadOperandIntCL, ReadOperandCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = ReadOperandIntCL(**defaults)
+    dut = ReadOperandIntCL(cfg=ReadOperandCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).
@@ -95,13 +95,23 @@ def make_read_operand(**kwargs):
     return dut
 
 
-class MockPhysRegId:
-    """Mock PhysRegId for testing rf_read invocations."""
+from o3.interfaces.types import PhysRegId as _PhysRegId
+
+
+class MockPhysRegId(_PhysRegId):
+    """PhysRegId for testing rf_read invocations.
+
+    The real dataclass, not a duck-typed stand-in: the model reads
+    .reg_class directly (the getattr() normalization removed the
+    default that used to mask this mock's missing field). The
+    legacy class_value kwarg maps onto reg_class.
+    """
 
     def __init__(self, flat_index=0, class_value=0, index=0):
-        self.flat_index = flat_index
+        super().__init__(
+            reg_class=class_value, index=index, flat_index=flat_index
+        )
         self.class_value = class_value
-        self.index = index
 
 
 class MockInstruction:

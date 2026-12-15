@@ -40,7 +40,8 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from o3.gshare_v2_cl import GshareV2CL  # noqa: E402
+from o3.gshare_v2_cl import GshareV2CL, GshareV2Cfg
+  # noqa: E402
 from o3.interfaces.bpu_cpred_ifc_v2 import (  # noqa: E402
     SLOT_FOLD_MASK,
     CPredBatchLookupReq,
@@ -64,13 +65,7 @@ def v2_index(dut, key, ghr):
 
 
 def make(ghr_width=8, num_counters=16, inst_shift=2, hist_depth=16):
-    dut = GshareV2CL(
-        cfg_ghr_width=ghr_width,
-        cfg_num_counters=num_counters,
-        cfg_inst_shift=inst_shift,
-        cfg_num_threads=1,
-        cfg_hist_depth=hist_depth,
-    )
+    dut = GshareV2CL(cfg=GshareV2Cfg(ghr_width=ghr_width, num_counters=num_counters, inst_shift=inst_shift, num_threads=1, hist_depth=hist_depth))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -173,9 +168,10 @@ def test_bimodal_samples_saturation_by_the_same_rule():
     counters; a private reading in either file would mean the filter's meaning
     depends on which predictor is configured, which is not a thing the spec says.
     """
-    from o3.bimodal_v2_cl import BimodalV2CL
+    from o3.bimodal_v2_cl import BimodalV2CL, BimodalV2Cfg
 
-    b = BimodalV2CL(cfg_num_entries=16, cfg_hist_depth=16)
+
+    b = BimodalV2CL(cfg=BimodalV2Cfg(num_entries=16, hist_depth=16))
     b.apply(DefaultPassGroup())
     b.sim_reset()
     keys = [0x100, 0x104]
@@ -248,11 +244,11 @@ class TestRowCarriesTheSnapshot:
         saturate(bpu)
         resp = one_member_bb(bpu, WBASE, 0x9000, rec_offset=SLOT)
         row = bpu.hist_get_by_index(resp.bb_idx)
-        assert (int(row["ft_bitmap"]) >> SLOT) & 1, "member not where it was put"
-        assert (int(row["sat_bitmap"]) >> SLOT) & 1 == 1, (
+        assert (int(row.ft_bitmap) >> SLOT) & 1, "member not where it was put"
+        assert (int(row.sat_bitmap) >> SLOT) & 1 == 1, (
             "the saturation snapshot is not keyed by absolute window slot"
         )
-        assert (int(row["sat_bitmap"]) & 1) == 0, (
+        assert (int(row.sat_bitmap) & 1) == 0, (
             "bit 0 set means the mask is keyed by batch position"
         )
 
@@ -301,7 +297,7 @@ class TestRowCarriesTheSnapshot:
         key, h0 = saturate(bpu)
         resp = one_member_bb(bpu, WBASE, 0x9000, rec_offset=SLOT)
         row = bpu.hist_get_by_index(resp.bb_idx)
-        assert (int(row["sat_bitmap"]) >> SLOT) & 1, "precondition: bit set"
+        assert (int(row.sat_bitmap) >> SLOT) & 1, "precondition: bit set"
         perf0 = bpu.get_perf()
         # Resolved NOT taken against a strong-taken counter: that is a mispredict.
         resolve_only(
@@ -332,8 +328,8 @@ class TestRowCarriesTheSnapshot:
         resp = one_member_bb(bpu, WBASE, 0x9000, rec_offset=SLOT)
         row = bpu.hist_get_by_index(resp.bb_idx)
         # Make slot 0 look saturated to any reader that indexes blindly.
-        bpu.hist_get_by_index(resp.bb_idx)  # re-read: rows are dicts
-        row["sat_bitmap"] = int(row["sat_bitmap"]) | 0b01
+        bpu.hist_get_by_index(resp.bb_idx)  # re-read the row
+        row.sat_bitmap = int(row.sat_bitmap) | 0b01
         before = bpu.get_perf()["cpred_train_filtered"]
         outside = WBASE + 64  # a different window: align_down(pc,32) != ft_wbase
         key_out = last2byte_key(outside, 1)

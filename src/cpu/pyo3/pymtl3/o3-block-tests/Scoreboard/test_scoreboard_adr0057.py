@@ -22,7 +22,7 @@ class TestTP5ScoreboardBurst:
         # up_commit drain consumes the entries on the next tick, which
         # is the mechanism working, not a loss.)
         for i in range(peak):
-            dut.wb_set_req(PhysRegId(flat_index=10 + i))
+            dut.wb_set_req(10 + i)
         base = dut.cfg_wb_seg_base[0]
         seg = dut.pending_wb_set[base : base + peak]
         assert all(slot.valid for slot in seg), (
@@ -33,16 +33,16 @@ class TestTP5ScoreboardBurst:
         dut = make_scoreboard()
         peak = dut.cfg_wb_peak_per_class[0]
         for i in range(peak):
-            dut.wb_set_req(PhysRegId(flat_index=10 + i))
+            dut.wb_set_req(10 + i)
         with pytest.raises(AssertionError, match="production peak"):
-            dut.wb_set_req(PhysRegId(flat_index=10 + peak))
+            dut.wb_set_req(10 + peak)
 
     def test_int_burst_does_not_touch_float_partition(self):
         dut = make_scoreboard()
         peak = dut.cfg_wb_peak_per_class[0]
         for i in range(peak):
-            dut.wb_set_req(PhysRegId(flat_index=10 + i))
+            dut.wb_set_req(10 + i)
         # A Float request still places in its own partition.
-        dut.wb_set_req(PhysRegId(flat_index=266))
+        dut.wb_set_req(266)
         fbase = dut.cfg_wb_seg_base[1]
         assert dut.pending_wb_set[fbase].valid

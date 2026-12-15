@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from conftest import (
     make_add_instruction,
     make_add_operands,
+    make_add_pyisa_instruction,
     make_csr_instruction,
     make_fcvt_h_w_instruction,
     make_float_add_instruction,
@@ -336,9 +337,9 @@ class TestPyisaIntegration:
 
     def test_real_add_instruction_compute(self):
         """Test that real pyisa ADD instruction compute() works."""
-        inst = make_add_instruction(rs1_val=100, rs2_val=200)
+        inst, _enc = make_add_pyisa_instruction()
         operands = make_add_operands(src_val_0=100, src_val_1=200)
-        result = inst.pyisa_inst.compute(operands)
+        result = inst.compute(operands)
         # ADD x10, x10, x11 → 100 + 200 = 300
         assert result.result_0 == 300
 
@@ -351,9 +352,9 @@ class TestPyisaIntegration:
         """Spec §3.2: end-to-end compute + extract_results for ADD."""
         from pyisa.riscv.phase_executor import extract_results
 
-        inst = make_add_instruction(rs1_val=100, rs2_val=200)
+        inst, _enc = make_add_pyisa_instruction()
         operands = make_add_operands(src_val_0=100, src_val_1=200)
-        result = inst.pyisa_inst.compute(operands)
+        result = inst.compute(operands)
         extracted = extract_results(inst.category, result)
         assert extracted.dest_vals[0] == 300
         assert extracted.fault_detect is False
@@ -423,7 +424,7 @@ class TestPyisaIntegration:
         assert dut.pending_compute_float[fu_idx].valid is True
         assert (
             dut.pending_compute_float[fu_idx].fault_detect is False
-        ), "FPU_RR not handled by _build_operands"
+        ), "FPU_RR compute faulted"
         assert dut.pending_compute_float[fu_idx].fault_type == 0
 
 
@@ -487,15 +488,34 @@ class TestFaultTvalStampingF1:
 
     def _run_unknown(self, mach_inst):
         """Drive the decoder-unknown sentinel through fu_operand and return
-        the completed bundle's fault fields."""
+        the completed bundle's fault fields.
+
+        The sentinel carries the UNKNOWN class stamp (inst_snapshot_ifc
+        UNKNOWN_CLASS / UNKNOWN_CATEGORY) - the values the snapshot
+        factory stamps when the decoder produces no instruction.
+        Decode failure is a class in the taxonomy, not an absence:
+        the seam serves it by contract (the illegal-fault result),
+        and FUPool's F1 choke point stamps the tval asserted below.
+        (The mach_inst words are tval payloads; their own decode
+        identity is not the subject here.)
+        """
         from o3.interfaces.fu_operand_ifc import FUOperandReq
-        from o3.interfaces.inst_snapshot_ifc import InstSnapshot
+        from o3.interfaces.inst_snapshot_ifc import (
+            UNKNOWN_CATEGORY,
+            UNKNOWN_CLASS,
+            InstSnapshot,
+        )
         from o3.params import O3Params as P
 
         dut = make_fupool()
         resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
-        inst = InstSnapshot(mnemonic="unknown", mach_inst=mach_inst)
+        inst = InstSnapshot(
+            mnemonic="unknown",
+            pyisa_class=UNKNOWN_CLASS,
+            category=UNKNOWN_CATEGORY,
+            mach_inst=mach_inst,
+        )
         req = FUOperandReq(
             valid=True,
             inst=inst,
@@ -869,3 +889,55 @@ class TestZfhHBox16:
         assert (
             _nan_box_fp_operand(0x123456789ABCDEF0, 64) == 0x123456789ABCDEF0
         )
+        # Signed delivery (CI fix batch, 2026-12-15): a properly
+        # boxed value can arrive as a sign-extended NEGATIVE Python
+        # int (the seam delivers register values signed).  The box
+        # check masks to the 64-bit register value first, so the
+        # signed form of a good box passes its low bits exactly
+        # like the positive form -- before the fix, val >> k was -1
+        # for every negative val and each of these canonicalized
+        # (rv64ud-p-move test 43: fmv of 0xffffffff12345678).
+        assert _nan_box_fp_operand(0xFFFFFFFF12345678 - (1 << 64), 32) == (
+            0x12345678
+        )
+        assert _nan_box_fp_operand(0xFFFFFFFF40800000 - (1 << 64), 32) == (
+            0x40800000
+        )
+        assert _nan_box_fp_operand(0xFFFFFFFFFFFF4000 - (1 << 64), 16) == (
+            0x4000
+        )
+        assert _nan_box_fp_operand(0xFFFFFFFFFFFFBC66 - (1 << 64), 16) == (
+            0xBC66
+        )
+        # A signed, IMPROPERLY boxed value still canonicalizes.
+        assert _nan_box_fp_operand(0xFFFFFFFE12345678 - (1 << 64), 32) == (
+            0x7FC00000
+        )
+        assert _nan_box_fp_operand(0xFFFFFFFFFFFE4000 - (1 << 64), 16) == (
+            0x7E00
+        )
+
+    def test_sb_nan_box_signed_representation_parity(self):
+        """The seam's _sb_nan_box (generated port of
+        _nan_box_fp_operand in static_isa_compute.py) follows the
+        same signed-delivery rule as the model original: mask
+        before comparing, at both widths."""
+        from o3.fu_pool_cl import _nan_box_fp_operand
+        from o3.interfaces.static_isa_compute import _sb_nan_box
+
+        cases = [
+            (0xFFFFFFFF12345678 - (1 << 64), 32),
+            (0xFFFFFFFF40800000 - (1 << 64), 32),
+            (0xFFFFFFFE12345678 - (1 << 64), 32),
+            (0xFFFFFFFF40800000, 32),
+            (0x0000000040800000, 32),
+            (0xFFFFFFFFFFFF4000 - (1 << 64), 16),
+            (0xFFFFFFFFFFFE4000 - (1 << 64), 16),
+            (0xFFFFFFFFFFFFBC66, 16),
+            (0x0000000000004000, 16),
+            (0x123456789ABCDEF0, 64),
+        ]
+        for val, width in cases:
+            assert _sb_nan_box(val, width) == _nan_box_fp_operand(val, width)
+        # The failing CI case, pinned literally.
+        assert _sb_nan_box(0xFFFFFFFF12345678 - (1 << 64), 32) == 0x12345678

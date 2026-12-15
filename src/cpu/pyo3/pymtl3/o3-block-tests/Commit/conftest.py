@@ -417,16 +417,32 @@ class MockNonSpecReady(Component):
         return "MockNonSpecReady"
 
 
+def project_trap_updates(updates):
+    """F2: project a TrapUpdateSet record to the plain
+    {csr_num: value} dict the assertions are written against
+    (present slots only). None (no update) projects to {}."""
+    if updates is None:
+        return {}
+    from o3.csr_file_cl import TRAP_WRITE_KEYS
+
+    return {
+        TRAP_WRITE_KEYS[i]: updates.values[i]
+        for i in range(14)
+        if updates.present[i]
+    }
+
+
 class MockTrapWrite(Component):
-    """Mock callee that captures the per-CSR trap-update dict applied via
+    """Mock callee that captures the per-CSR trap-update set applied via
     csr_file.trap_write (ADR 0040 head-time mechanism, plan-set 2026-08-25).
+    Captures are projected to plain dicts (project_trap_updates).
     """
 
     def construct(s):
         s.captured_updates = []
 
         def _trap_write_method(tid=0, updates=None):
-            s.captured_updates.append((tid, dict(updates) if updates else {}))
+            s.captured_updates.append((tid, project_trap_updates(updates)))
 
         def _trap_write_rdy():
             return True
@@ -504,12 +520,14 @@ class MockSREQuery(Component):
     """
 
     def construct(s, max_threads=1, num_sres=4):
+        from o3.rob_cl import SreQueryEntry, SreThreadShadow
+
         s._max_threads = max_threads
         s._num_sres = num_sres
-        # Per-thread list of per-SRE {state, boundary_pos}.
+        # Per-thread list of per-SRE SreQueryEntry.
         s.sres_shadow = [
             [
-                {"state": 1, "boundary_pos": 0, "boundary": 0}
+                SreQueryEntry(state=1, boundary_pos=0, boundary=0)
                 for _ in range(num_sres)
             ]
             for _ in range(max_threads)
@@ -517,12 +535,12 @@ class MockSREQuery(Component):
 
         def _rob_sre_query_method():
             return [
-                {
-                    "sres": list(s.sres_shadow[t]),
-                    "alloc_count": 0,
-                    "tail_ptr": 0,
-                    "max_entries": 0,
-                }
+                SreThreadShadow(
+                    sres=list(s.sres_shadow[t]),
+                    alloc_count=0,
+                    tail_ptr=0,
+                    max_entries=0,
+                )
                 for t in range(s._max_threads)
             ]
 
@@ -543,9 +561,9 @@ class CommitTestHarness(Component):
     """
 
     def construct(s, **kwargs):
-        from o3.commit_cl import CommitCL
+        from o3.commit_cl import CommitCL, CommitCfg
 
-        s.commit = CommitCL(**kwargs)
+        s.commit = CommitCL(cfg=CommitCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in kwargs.items()}))
         s.rob_mock = MockROB(max_threads=kwargs.get("cfg_max_threads", 1))
         # Design A': Commit's IEW-squash guard reads the SRE shadow through
         # rob_sre_query.  Without this wire the CallerIfcCL is unconnected;

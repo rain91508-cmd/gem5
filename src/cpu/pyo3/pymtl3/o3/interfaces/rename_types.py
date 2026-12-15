@@ -45,7 +45,9 @@ class DynInstRename:
     # Machine instruction word (32-bit RISC-V encoding, or 16-bit compressed
     # in the low bits). Carried from Decode's dr_inst_static_opcode so that
     # IEW (Dispatch) can re-decode the real pyisa Instruction object with
-    # category/compute() — required by FUPool._build_operands. Without this,
+    # category/compute() — required to populate the InstSnapshot at the
+    # Dispatch funnel (FUPool._build_operands was deleted in V-2.5b).
+    # Without this,
     # the only inst reference available to Dispatch is a SimpleNamespace
     # lacking `category`, which breaks FU execution.
     ri_inst_static_opcode: int = 0
@@ -68,6 +70,11 @@ class DynInstRename:
     ri_inst_phys_dest_reg: List[PhysRegId] = field(
         default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
     )  # New physical dest register IDs
+    ri_inst_phys_old_dest_reg: List[PhysRegId] = field(
+        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
+    )  # Previous physical dest register IDs (the pre-rename
+    # mapping each dest replaced; filled by Rename from the
+    # rename response's prev phys regs, V-5b)
 
     # --- Op class / classification ---
     ri_inst_op_class: int = 0  # Operation class
@@ -146,6 +153,9 @@ class DynInstRename:
             "ri_inst_src_ready": [bool(v) for v in self.ri_inst_src_ready],
             "ri_inst_phys_dest_reg": [
                 r.to_dict() for r in self.ri_inst_phys_dest_reg
+            ],
+            "ri_inst_phys_old_dest_reg": [
+                r.to_dict() for r in self.ri_inst_phys_old_dest_reg
             ],
             # BUGFIX: mask must match OpClassWidth=5 (IprAccessOp=16 is 5 bits).
             # & 0xF truncated IprAccessOp (16) → 0 (No_OpClass), causing
@@ -231,6 +241,13 @@ class DynInstRename:
                     [PhysRegId().to_dict()] * P.MaxDestRegs,
                 )
             ],
+            ri_inst_phys_old_dest_reg=[
+                PhysRegId.from_dict(r)
+                for r in d.get(
+                    "ri_inst_phys_old_dest_reg",
+                    [PhysRegId().to_dict()] * P.MaxDestRegs,
+                )
+            ],
             ri_inst_op_class=d.get("ri_inst_op_class", 0),
             ri_inst_is_nop=d.get("ri_inst_is_nop", False),
             ri_inst_is_load=d.get("ri_inst_is_load", False),
@@ -270,3 +287,280 @@ class DynInstRename:
             ri_inst_branch_type=d.get("ri_inst_branch_type", 0),
             ri_inst_is_uncond=d.get("ri_inst_is_uncond", False),
         )
+
+
+def rename_inst_record_from_dyninst(d):
+        """Boundary copy from Rename's working DynInstRename (the producer
+        conversion: the two payload stores in rename_cl)."""
+        return RenameInstRecord(
+            ri_inst_seqnum=d.ri_inst_seqnum,
+            ri_inst_tid=d.ri_inst_tid,
+            ri_inst_pc=d.ri_inst_pc,
+            ri_inst_bb_idx=d.ri_inst_bb_idx,
+            ri_inst_num_srcs=d.ri_inst_num_srcs,
+            ri_inst_num_dests=d.ri_inst_num_dests,
+            ri_inst_static_opcode=d.ri_inst_static_opcode,
+            ri_inst_flat_src_reg=list(d.ri_inst_flat_src_reg),
+            ri_inst_flat_dest_reg=list(d.ri_inst_flat_dest_reg),
+            ri_inst_phys_src_reg=list(d.ri_inst_phys_src_reg),
+            ri_inst_src_ready=list(d.ri_inst_src_ready),
+            ri_inst_phys_dest_reg=list(d.ri_inst_phys_dest_reg),
+            ri_inst_phys_old_dest_reg=list(d.ri_inst_phys_old_dest_reg),
+            ri_inst_op_class=d.ri_inst_op_class,
+            ri_inst_is_nop=d.ri_inst_is_nop,
+            ri_inst_is_load=d.ri_inst_is_load,
+            ri_inst_is_store=d.ri_inst_is_store,
+            ri_inst_is_atomic=d.ri_inst_is_atomic,
+            ri_inst_force_virt=d.ri_inst_force_virt,
+            ri_inst_serialize_before=d.ri_inst_serialize_before,
+            ri_inst_serialize_after=d.ri_inst_serialize_after,
+            ri_inst_serialize_before_temporary=(
+                d.ri_inst_serialize_before_temporary
+            ),
+            ri_inst_serialize_handled=d.ri_inst_serialize_handled,
+            ri_inst_is_non_speculative=d.ri_inst_is_non_speculative,
+            ri_inst_is_barrier=d.ri_inst_is_barrier,
+            ri_inst_is_store_conditional=d.ri_inst_is_store_conditional,
+            ri_inst_branch_confidence_high=d.ri_inst_branch_confidence_high,
+            ri_inst_is_squashed=d.ri_inst_is_squashed,
+            ri_inst_has_misc_dest=d.ri_inst_has_misc_dest,
+            ri_inst_can_issue=d.ri_inst_can_issue,
+            ri_inst_pred_pc=d.ri_inst_pred_pc,
+            ri_inst_size=d.ri_inst_size,
+            ri_inst_fault=d.ri_inst_fault,
+            ri_inst_fault_addr=d.ri_inst_fault_addr,
+            ri_inst_fault_addr2=d.ri_inst_fault_addr2,
+            ri_inst_fault_inst=d.ri_inst_fault_inst,
+            ri_inst_sre_id=d.ri_inst_sre_id,
+            ri_inst_rob_idx=d.ri_inst_rob_idx,
+            ri_inst_alloc_no=d.ri_inst_alloc_no,
+            ri_inst_branch_type=d.ri_inst_branch_type,
+            ri_inst_is_uncond=d.ri_inst_is_uncond,
+        )
+
+
+
+
+@dataclass
+class RenameInstRecord:
+    """Run-able layer R-4 (pricing B.2): the typed form of the rename ->
+    dispatch/ROB instruction payload.
+
+    Replaces the free-form dict Rename used to serialize DynInstRename into
+    (``ri_inst.to_dict()``) for the RenameToIEWReq.ri_insts and
+    RenameROBInsertReq.rob_insert_inst channels.  The key census (dispatch_cl
+    + rob_cl + the injecting block tests) is closed — every key a consumer
+    reads is a field here:
+
+    * The DynInstRename fields keep their names/types, EXCEPT the
+      presence-sensitive ones, typed Optional with None = absent (the dict
+      form's ``in`` / ``.get``-default discrimination): num_srcs, num_dests,
+      op_class, the three phys-reg lists, size, pred_pc (None = the
+      npc default at Dispatch), and is_lr (ROB derives LR
+      from the instruction word when it is None).
+    * ``ri_inst_src_ready`` defaults to the harness missing-key default
+      ([True] * MaxSrcRegs); Rename always assigns the real value.
+    * The harness spellings (bare seqnum/tid/pc, IsLoad/IsStore, readySrcIdx,
+      dr_inst_static_opcode, ...) are folded onto the ri_inst_* fields by the
+      test builders; the record carries the two harness-only values that are
+      not DynInstRename fields as ``op_class_str`` (the category string) and
+      ``mem_size`` (0 = derive from the instruction word).
+    * ``inst`` is the live pyisa object a gray-box test may inject.  It is
+      python-only: the compiled mirror drops the field, and the only readers
+      (Dispatch's population helpers) are @codon_cl_python_only, so compiled
+      flows — which never carry a live object — read None from the stub.
+    * dest_misc_reg_idx / num_misc_dests / strictly_ordered / allocated_new
+      are read by ROB's insert path (allocated_new rides the req's own
+      slots in the real flow; the field exists for the ROB test fixtures'
+      symmetry, mirroring the old dict key).
+    """
+
+    ri_inst_seqnum: int = 0
+    ri_inst_tid: int = 0
+    ri_inst_pc: int = 0
+    ri_inst_bb_idx: Optional[int] = None
+    ri_inst_num_srcs: Optional[int] = None
+    ri_inst_num_dests: Optional[int] = None
+    ri_inst_static_opcode: int = 0
+    ri_inst_flat_src_reg: List[RegId] = field(
+        default_factory=lambda: [RegId() for _ in range(P.MaxSrcRegs)]
+    )
+    ri_inst_flat_dest_reg: List[RegId] = field(
+        default_factory=lambda: [RegId() for _ in range(P.MaxDestRegs)]
+    )
+    ri_inst_phys_src_reg: Optional[List[PhysRegId]] = None
+    ri_inst_src_ready: List[bool] = field(
+        default_factory=lambda: [True] * P.MaxSrcRegs
+    )
+    ri_inst_phys_dest_reg: Optional[List[PhysRegId]] = None
+    ri_inst_phys_old_dest_reg: Optional[List[PhysRegId]] = None
+    ri_inst_op_class: Optional[int] = None
+    ri_inst_is_nop: bool = False
+    ri_inst_is_load: bool = False
+    ri_inst_is_store: bool = False
+    ri_inst_is_atomic: bool = False
+    ri_inst_force_virt: bool = False
+    ri_inst_serialize_before: bool = False
+    ri_inst_serialize_after: bool = False
+    ri_inst_serialize_before_temporary: bool = False
+    ri_inst_serialize_handled: bool = False
+    ri_inst_is_non_speculative: bool = False
+    ri_inst_is_barrier: bool = False
+    ri_inst_is_store_conditional: bool = False
+    ri_inst_branch_confidence_high: bool = False
+    ri_inst_is_squashed: bool = False
+    ri_inst_has_misc_dest: bool = False
+    ri_inst_can_issue: bool = False
+    ri_inst_pred_pc: Optional[int] = None
+    ri_inst_size: Optional[int] = None
+    ri_inst_fault: int = 0
+    ri_inst_fault_addr: int = 0
+    ri_inst_fault_addr2: int = 0
+    ri_inst_fault_inst: int = 0
+    ri_inst_sre_id: int = 0
+    ri_inst_rob_idx: int = 0
+    ri_inst_alloc_no: int = 0
+    ri_inst_branch_type: int = 0
+    ri_inst_is_uncond: bool = False
+    # Harness / ROB-only carriers (see the class docstring).
+    inst: Any = field(default=None, metadata={"codon_cl_python_only": True})
+    op_class_str: Optional[str] = None
+    mem_size: int = 0
+    ri_inst_is_lr: Optional[bool] = None
+    dest_misc_reg_idx: Optional[List[int]] = None
+    num_misc_dests: int = 0
+    strictly_ordered: bool = False
+    allocated_new: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxDestRegs
+    )
+
+    def to_dict(self):
+        d = rename_record_to_dyninst(self).to_dict()
+        if self.op_class_str is not None:
+            d["op_class"] = self.op_class_str
+        if self.mem_size:
+            d["mem_size"] = self.mem_size
+        if self.ri_inst_is_lr is not None:
+            d["ri_inst_is_lr"] = self.ri_inst_is_lr
+        if self.dest_misc_reg_idx is not None:
+            d["dest_misc_reg_idx"] = list(self.dest_misc_reg_idx)
+        d["num_misc_dests"] = self.num_misc_dests
+        d["strictly_ordered"] = self.strictly_ordered
+        d["allocated_new"] = list(self.allocated_new)
+        return d
+
+    @classmethod
+    def from_dict(cls, d):
+        rec = rename_inst_record_from_dyninst(DynInstRename.from_dict(d))
+        # Presence: a key absent from the dict form stays absent.
+        if "ri_inst_num_srcs" not in d:
+            rec.ri_inst_num_srcs = None
+        if "ri_inst_num_dests" not in d:
+            rec.ri_inst_num_dests = None
+        if "ri_inst_op_class" not in d:
+            rec.ri_inst_op_class = None
+        if "ri_inst_phys_src_reg" not in d:
+            rec.ri_inst_phys_src_reg = None
+        if "ri_inst_phys_dest_reg" not in d:
+            rec.ri_inst_phys_dest_reg = None
+        if "ri_inst_phys_old_dest_reg" not in d:
+            rec.ri_inst_phys_old_dest_reg = None
+        if "ri_inst_size" not in d:
+            rec.ri_inst_size = None
+        if "ri_inst_pred_pc" not in d:
+            rec.ri_inst_pred_pc = None
+        if "ri_inst_is_lr" in d:
+            rec.ri_inst_is_lr = d["ri_inst_is_lr"]
+        elif "is_lr" in d:
+            rec.ri_inst_is_lr = d["is_lr"]
+        rec.op_class_str = d.get("op_class")
+        rec.mem_size = d.get("mem_size", 0)
+        if "dest_misc_reg_idx" in d:
+            rec.dest_misc_reg_idx = list(d["dest_misc_reg_idx"])
+        rec.num_misc_dests = d.get("num_misc_dests", 0)
+        rec.strictly_ordered = d.get("strictly_ordered", False)
+        if "allocated_new" in d:
+            rec.allocated_new = list(d["allocated_new"])
+        return rec
+
+
+def rename_record_to_dyninst(rec):
+        """The DynInstRename view (presence fields collapse to their
+        DynInstRename defaults when absent)."""
+        return DynInstRename(
+            ri_inst_seqnum=rec.ri_inst_seqnum,
+            ri_inst_tid=rec.ri_inst_tid,
+            ri_inst_pc=rec.ri_inst_pc,
+            ri_inst_bb_idx=rec.ri_inst_bb_idx,
+            ri_inst_num_srcs=(
+                rec.ri_inst_num_srcs
+                if rec.ri_inst_num_srcs is not None
+                else 0
+            ),
+            ri_inst_num_dests=(
+                rec.ri_inst_num_dests
+                if rec.ri_inst_num_dests is not None
+                else 0
+            ),
+            ri_inst_static_opcode=rec.ri_inst_static_opcode,
+            ri_inst_flat_src_reg=list(rec.ri_inst_flat_src_reg),
+            ri_inst_flat_dest_reg=list(rec.ri_inst_flat_dest_reg),
+            ri_inst_phys_src_reg=(
+                list(rec.ri_inst_phys_src_reg)
+                if rec.ri_inst_phys_src_reg is not None
+                else [PhysRegId() for _ in range(P.MaxSrcRegs)]
+            ),
+            ri_inst_src_ready=list(rec.ri_inst_src_ready),
+            ri_inst_phys_dest_reg=(
+                list(rec.ri_inst_phys_dest_reg)
+                if rec.ri_inst_phys_dest_reg is not None
+                else [PhysRegId() for _ in range(P.MaxDestRegs)]
+            ),
+            ri_inst_phys_old_dest_reg=(
+                list(rec.ri_inst_phys_old_dest_reg)
+                if rec.ri_inst_phys_old_dest_reg is not None
+                else [PhysRegId() for _ in range(P.MaxDestRegs)]
+            ),
+            ri_inst_op_class=(
+                rec.ri_inst_op_class
+                if rec.ri_inst_op_class is not None
+                else 0
+            ),
+            ri_inst_is_nop=rec.ri_inst_is_nop,
+            ri_inst_is_load=rec.ri_inst_is_load,
+            ri_inst_is_store=rec.ri_inst_is_store,
+            ri_inst_is_atomic=rec.ri_inst_is_atomic,
+            ri_inst_force_virt=rec.ri_inst_force_virt,
+            ri_inst_serialize_before=rec.ri_inst_serialize_before,
+            ri_inst_serialize_after=rec.ri_inst_serialize_after,
+            ri_inst_serialize_before_temporary=(
+                rec.ri_inst_serialize_before_temporary
+            ),
+            ri_inst_serialize_handled=rec.ri_inst_serialize_handled,
+            ri_inst_is_non_speculative=rec.ri_inst_is_non_speculative,
+            ri_inst_is_barrier=rec.ri_inst_is_barrier,
+            ri_inst_is_store_conditional=rec.ri_inst_is_store_conditional,
+            ri_inst_branch_confidence_high=rec.ri_inst_branch_confidence_high,
+            ri_inst_is_squashed=rec.ri_inst_is_squashed,
+            ri_inst_has_misc_dest=rec.ri_inst_has_misc_dest,
+            ri_inst_can_issue=rec.ri_inst_can_issue,
+            ri_inst_pred_pc=(
+                rec.ri_inst_pred_pc
+                if rec.ri_inst_pred_pc is not None
+                else 0
+            ),
+            ri_inst_size=(
+                rec.ri_inst_size if rec.ri_inst_size is not None else 0
+            ),
+            ri_inst_fault=rec.ri_inst_fault,
+            ri_inst_fault_addr=rec.ri_inst_fault_addr,
+            ri_inst_fault_addr2=rec.ri_inst_fault_addr2,
+            ri_inst_fault_inst=rec.ri_inst_fault_inst,
+            ri_inst_sre_id=rec.ri_inst_sre_id,
+            ri_inst_rob_idx=rec.ri_inst_rob_idx,
+            ri_inst_alloc_no=rec.ri_inst_alloc_no,
+            ri_inst_branch_type=rec.ri_inst_branch_type,
+            ri_inst_is_uncond=rec.ri_inst_is_uncond,
+        )
+
+

@@ -640,7 +640,7 @@ class TestQ24TagScopeIntersectionSweep:
             self.REGION + 0x4000, 0, 1,
             vmid=5, combined=True,
         )
-        assert len(plan["overlaps"]) == 1, (
+        assert len(plan) == 1, (
             "Q24(a): a combined fill must evict the co-matchable "
             "single-stage entry"
         )
@@ -656,7 +656,7 @@ class TestQ24TagScopeIntersectionSweep:
             h.dut._state_dtlb, h.dut._cfg_dtlb_size,
             self.REGION + 0x4000, 0, 1,
         )
-        assert len(plan["overlaps"]) == 1, (
+        assert len(plan) == 1, (
             "Q24(a): a single-stage fill must evict the co-matchable "
             "combined entry"
         )
@@ -674,7 +674,7 @@ class TestQ24TagScopeIntersectionSweep:
             self.REGION + 0x4000, 0, 1,
             vmid=5, combined=True,
         )
-        assert len(plan["overlaps"]) == 0, (
+        assert len(plan) == 0, (
             "Q24(a): a combined entry's VMID intersects only its own"
         )
 
@@ -690,7 +690,7 @@ class TestQ24TagScopeIntersectionSweep:
             self.REGION + 0x4000, 0, 1,
             vmid=5, combined=True,
         )
-        assert len(plan["overlaps"]) == 0, (
+        assert len(plan) == 0, (
             "Q24(a): VMID 0 does not make a combined entry single-stage"
         )
         # ... but it DOES intersect a single-stage fill (whose VMID 0
@@ -699,7 +699,7 @@ class TestQ24TagScopeIntersectionSweep:
             h2.dut._state_dtlb, h2.dut._cfg_dtlb_size,
             self.REGION + 0x4000, 0, 1,
         )
-        assert len(plan2["overlaps"]) == 1, (
+        assert len(plan2) == 1, (
             "Q24(a): a single-stage fill is co-matchable with a combined "
             "VMID-0 entry"
         )
@@ -713,7 +713,7 @@ class TestQ24TagScopeIntersectionSweep:
             self.REGION + 0x4000, 0, 2,
             vmid=5, combined=True,
         )
-        assert len(plan["overlaps"]) == 1, (
+        assert len(plan) == 1, (
             "Q24(a): global intersects every ASID"
         )
 

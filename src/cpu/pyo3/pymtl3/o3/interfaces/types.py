@@ -31,6 +31,96 @@ def _uLine(val: int) -> int:
     return int(val) & ((1 << (P.CacheBlkSize * 8)) - 1)
 
 
+class DeclaredInt:
+    """Route M declared-width marker (ruling 2026-12-12).
+
+    ``Int[N]`` in a field annotation states the field's bit
+    width for the Codon translator. At Python runtime the
+    annotation evaluates to this marker and is inert - the
+    Python model's ints are unbounded and its serializers
+    mask via ``_uLine`` exactly as before. The translator's
+    declared-width fold reads the width back out of the
+    annotation, evaluating the width expression in the
+    defining module's namespace, and types the field
+    ``Int[N]`` in the mirror. Plain ``int`` keeps meaning
+    64-bit to the translator; only a field annotated with
+    this marker is wider than one word, and only an
+    annotated field crosses the host ABI in limbs.
+    """
+
+    __slots__ = ("n",)
+
+    def __init__(self, n):
+        self.n = n
+
+
+class Int:
+    """Subscriptable declared-width annotation: ``Int[N]``."""
+
+    def __class_getitem__(cls, n):
+        return DeclaredInt(n)
+
+
+class DeclaredInt:
+    """Route M declared-width marker (ruling 2026-12-12).
+
+    ``Int[N]`` in a field annotation states the field's bit
+    width for the Codon translator. At Python runtime the
+    annotation evaluates to this marker and is inert - the
+    Python model's ints are unbounded and its serializers
+    mask via ``_uLine`` exactly as before. The translator's
+    declared-width fold reads the width back out of the
+    annotation, evaluating the width expression in the
+    defining module's namespace, and types the field
+    ``Int[N]`` in the mirror. Plain ``int`` keeps meaning
+    64-bit to the translator; only a field annotated with
+    this marker is wider than one word, and only an
+    annotated field crosses the host ABI in limbs.
+    """
+
+    __slots__ = ("n",)
+
+    def __init__(self, n):
+        self.n = n
+
+
+class Int:
+    """Subscriptable declared-width annotation: ``Int[N]``."""
+
+    def __class_getitem__(cls, n):
+        return DeclaredInt(n)
+
+
+class DeclaredInt:
+    """Route M declared-width marker (ruling 2026-12-12).
+
+    ``Int[N]`` in a field annotation states the field's bit
+    width for the Codon translator. At Python runtime the
+    annotation evaluates to this marker and is inert - the
+    Python model's ints are unbounded and its serializers
+    mask via ``_uLine`` exactly as before. The translator's
+    declared-width fold reads the width back out of the
+    annotation, evaluating the width expression in the
+    defining module's namespace, and types the field
+    ``Int[N]`` in the mirror. Plain ``int`` keeps meaning
+    64-bit to the translator; only a field annotated with
+    this marker is wider than one word, and only an
+    annotated field crosses the host ABI in limbs.
+    """
+
+    __slots__ = ("n",)
+
+    def __init__(self, n):
+        self.n = n
+
+
+class Int:
+    """Subscriptable declared-width annotation: ``Int[N]``."""
+
+    def __class_getitem__(cls, n):
+        return DeclaredInt(n)
+
+
 def _u48(val: int) -> int:
     return int(val) & ((1 << 48) - 1)
 
@@ -166,6 +256,39 @@ class FaultInfo:
 
 
 @dataclass
+class TrapUpdateSet:
+    """Dict elimination F2: the fixed-shape per-CSR trap/return
+    update carrier (was ``Optional[Dict[int, int]]`` on the
+    FUPool → WB → ROB → Commit → CSRFile chain).
+
+    ``values``/``present`` are indexed by TRAP_WRITE_KEYS table
+    position (the table lives in csr_file_cl.py; the consumer's
+    TrapWriteSlot carries the identical form). ``present[i]``
+    False is the dict's missing key; ``None`` (Optional) is the
+    no-update sentinel. Every producer emits only table keys —
+    the key space is the closed 14-entry table by construction.
+    Copies must copy the two lists (copy-not-alias is
+    load-bearing: the completion buffer entry may be reused).
+    """
+
+    values: List[int] = field(default_factory=lambda: [0] * 14)
+    present: List[bool] = field(default_factory=lambda: [False] * 14)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "values": [_u64(v) for v in self.values],
+            "present": [bool(p) for p in self.present],
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "TrapUpdateSet":
+        return cls(
+            values=[int(v) for v in d.get("values", [0] * 14)],
+            present=[bool(p) for p in d.get("present", [False] * 14)],
+        )
+
+
+@dataclass
 class VMContext:
     """Per-request self-contained translation context (plan-set DECISION 1).
 
@@ -208,11 +331,13 @@ class VMContext:
     tcsr_gen: int = 0
 
 
-def fault_code_of(f) -> int:
-    """Return the mcause fault code from an int (legacy) or FaultInfo."""
-    if isinstance(f, FaultInfo):
-        return f.fault_code
-    return int(f) if f else 0
+def fault_code_of(f: "FaultInfo") -> int:
+    """Return the mcause fault code from a FaultInfo descriptor.
+
+    Producers send FaultInfo only (ADR 0025 / DECISION 1 producer
+    normalization, 2026-12-03); the legacy bare-int arm is removed.
+    """
+    return f.fault_code
 
 
 # ---------------------------------------------------------------------------
@@ -260,9 +385,12 @@ class BranchType(IntEnum):
     IndirectUncond = 7
 
 
-def as_fault_info(f) -> "FaultInfo":
-    """Normalize an int (legacy bare fault code) or FaultInfo to a FaultInfo."""
-    if isinstance(f, FaultInfo):
-        return f
-    code = int(f) if f else 0
-    return FaultInfo(fault_valid=(code != 0), fault_code=code)
+def as_fault_info(f: "FaultInfo") -> "FaultInfo":
+    """Return a FaultInfo descriptor unchanged.
+
+    This was the chain's normalization point for legacy bare int codes;
+    producers now send FaultInfo only (ADR 0025 / DECISION 1 producer
+    normalization, 2026-12-03), so the helper is the identity, kept so
+    existing call sites keep their shape.
+    """
+    return f

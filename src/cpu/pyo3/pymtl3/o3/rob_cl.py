@@ -23,6 +23,8 @@ sim_tick by up_rob_ff.
 
 import os
 import sys
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -48,6 +50,8 @@ from .interfaces.commit_rob_ifc import (
     ROBSquashReq,
     ROBSquashResp,
     ROBToCommitResp,
+    SreQueryEntry,
+    SreThreadShadow,
 )
 from .interfaces.rename_rob_ifc import (
     RenameROBInsertReq,
@@ -59,9 +63,64 @@ from .interfaces.types import (
     FaultInfo,
     PhysRegId,
     RegId,
+    TrapUpdateSet,
 )
 from .interfaces.wb_rob_ifc import WBToROBUpdate
+from .csr_file_cl import (
+    MISCREG_PRV_KEY,
+    TRAP_IDX_MSTATUS,
+    TRAP_IDX_PRV,
+    TRAP_IDX_VL,
+    TRAP_IDX_VTYPE,
+)
 from .params import O3Params as P
+
+# ---------------------------------------------------------------------------
+# FaultSlot -- ADR 0040 §4 Mechanism-2 per-thread fault slot payload
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FaultSlot:
+    """The shared per-thread fault slot (oldest non-squashed fault).
+
+    ``trap_updates`` is the fixed-shape TrapUpdateSet record (F2):
+    values/present indexed by TRAP_WRITE_KEYS position. The
+    "_redirect" entry-PC metadata does NOT ride it — B16 moved the
+    redirect out of the carrier (it travels as the builder's pair
+    return / robhi_trap_redirect side channel).
+    """
+
+    seqnum: int = 0
+    rob_idx: int = 0
+    fault: FaultInfo = field(default_factory=FaultInfo)
+    trap_updates: Optional[TrapUpdateSet] = None
+
+
+@dataclass
+class SreRecord:
+    """Dict elimination F7: one per-(thread, SRE) record (was a
+    3-key Dict[str, int] born in _make_sre). Positions are
+    captured allocation-order ranks (youngest_pos = the epoch's
+    last insert, boundary_pos = the squash boundary)."""
+
+    state: int = 0
+    youngest_pos: int = 0
+    boundary_pos: int = 0
+
+
+@dataclass
+class SreShadowEntry:
+    """One cluster shadow entry, built by the IQ distributor from a
+    SreQueryEntry with the per-thread position meta repeated in."""
+
+    state: int = 0
+    boundary: int = 0
+    boundary_pos: int = 0
+    alloc_count: int = 0
+    tail_ptr: int = 0
+    max_entries: int = 0
+
 
 # ---------------------------------------------------------------------------
 # ROBEntry -- internal entry format (spec Section 2.2)
@@ -168,7 +227,7 @@ class ROBEntry:
         self.dest_misc_reg_idx = [0] * P.MaxMiscRegs
         self.dest_misc_reg_val = [0] * P.MaxMiscRegs
         self.dest_fflags_val = 0
-        self.trap_updates = None
+        self.trap_updates: Optional[TrapUpdateSet] = None
         self.branch_type = 0
         self.is_uncond = False
 
@@ -178,9 +237,54 @@ def _make_entry():
     return ROBEntry()
 
 
+@dataclass
+class PendingReplayWalk:
+    """One buffered squash-replay walk (spec Section 3.6).
+
+    The rob_squash_walk request buffered for the commit-side consumer,
+    with the walk bookkeeping it reads next cycle.  `done` is the
+    complement of `in_progress` at buffer time; it is carried as its
+    own field because the buffered record's shape is the contract's,
+    not a derivation.
+    """
+
+    req: RenameROBSquashWalkReq = None
+    ptr: int = 0
+    in_progress: bool = False
+    done: bool = True
+    abort: bool = False
+    sq: int = 0
+    ckpt_seqnum: int = 0
+    tail: int = 0
+    sq_pos: int = 0
+
+
+@dataclass
+class PendingFreeWalk:
+    """One buffered squash-free walk (spec Section 3.6)."""
+
+    req: RenameROBSquashWalkReq = None
+    in_progress: bool = False
+    done: bool = True
+    abort: bool = False
+
+
 # ---------------------------------------------------------------------------
 # ROBCL
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ROBCfg:
+    rob_size: int = P.ROBSize
+    max_threads: int = P.MaxThreads
+    insert_width: int = P.InsertWidth
+    commit_width: int = P.commitWidth
+    squash_width: int = P.SquashWidth
+    rob_policy: str = P.robPolicy
+    smt_rob_threshold: int = P.smtROBThreshold
+    num_checkpoints: int = P.MaxCheckpoints
+    num_sres: int = 4
 
 
 class ROBCL(Component):
@@ -194,31 +298,20 @@ class ROBCL(Component):
         by @update_once (up_rob)
     """
 
-    def construct(
-        s,
-        cfg_rob_size=P.ROBSize,
-        cfg_max_threads=P.MaxThreads,
-        cfg_insert_width=P.InsertWidth,
-        cfg_commit_width=P.commitWidth,
-        cfg_squash_width=P.SquashWidth,
-        cfg_rob_policy=P.robPolicy,
-        cfg_smt_rob_threshold=P.smtROBThreshold,
-        cfg_num_checkpoints=P.MaxCheckpoints,
-        cfg_num_sres=4,
-    ):
+    def construct(s, cfg: ROBCfg = ROBCfg()):
 
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
         # ------------------------------------------------------------------
 
-        s._cfg_rob_size = cfg_rob_size
-        s._cfg_max_threads = cfg_max_threads
-        s._cfg_insert_width = cfg_insert_width
-        s._cfg_commit_width = cfg_commit_width
-        s._cfg_squash_width = cfg_squash_width
-        s._cfg_rob_policy = cfg_rob_policy
-        s._cfg_smt_rob_threshold = cfg_smt_rob_threshold
-        s._cfg_num_checkpoints = cfg_num_checkpoints
+        s._cfg_rob_size = cfg.rob_size
+        s._cfg_max_threads = cfg.max_threads
+        s._cfg_insert_width = cfg.insert_width
+        s._cfg_commit_width = cfg.commit_width
+        s._cfg_squash_width = cfg.squash_width
+        s._cfg_rob_policy = cfg.rob_policy
+        s._cfg_smt_rob_threshold = cfg.smt_rob_threshold
+        s._cfg_num_checkpoints = cfg.num_checkpoints
         # ADR 0034 §2: number of SREs per thread maintained in the ROB.
         # ADR 0046 §3 (config-coupling guard): the SRE pool is the sole owner
         # of the insert-side dispatch stall.  That subsumption of the deleted
@@ -232,7 +325,7 @@ class ROBCL(Component):
         # a review obligation on a config knob, not a structural impossibility,
         # and a hard assert would reject configurations that merely need
         # re-validation.
-        s._cfg_num_sres = cfg_num_sres
+        s._cfg_num_sres = cfg.num_sres
         # ADR 0046 §2 (R5 load-bearing comment): the SRE transition commits in
         # up_rob_ff ONE cycle after O3Control fires the NEW walk request, so on
         # the NEW-walk cycle the SRE union covers none of the current squash's
@@ -244,12 +337,12 @@ class ROBCL(Component):
         s._cfg_max_width = P.MaxWidth
         s._cfg_max_threads_param = P.MaxThreads
         # partitionSize = ceil(ROBSize / MaxThreads) (spec Section 2.3)
-        if cfg_max_threads > 0:
+        if cfg.max_threads > 0:
             s._cfg_partition_size = (
-                cfg_rob_size + cfg_max_threads - 1
-            ) // cfg_max_threads
+                cfg.rob_size + cfg.max_threads - 1
+            ) // cfg.max_threads
         else:
-            s._cfg_partition_size = cfg_rob_size
+            s._cfg_partition_size = cfg.rob_size
 
         # ------------------------------------------------------------------
         # const_func helpers (used for construct init and @update_ff reset)
@@ -273,7 +366,7 @@ class ROBCL(Component):
             return result
 
         # cl_check: const_func
-        def _make_entry_list():
+        def _make_entry_list() -> List[ROBEntry]:
             result = [None] * s._cfg_rob_size
             for i in range(s._cfg_rob_size):
                 result[i] = ROBEntry()
@@ -322,36 +415,32 @@ class ROBCL(Component):
         # the mispredict restore reads the selected slot's position back.
         s._state_ckpt_alloc_no_slots = [0] * P.MaxCheckpoints
         s._state_rob_status = [0] * s._cfg_max_threads
-        # ANALYZER-DIAG (env-gated, DF_TRACE_P175): free-walk beat cycle
-        # counters.  Diagnostic-only scaffolding kept per P6; written in both
-        # the walk callee method and up_rob_ff, so P6 cannot pick a single
-        # prefix — waived as diag (P4b).  Both are reset in the @update_ff
-        # reset branch (R17).
-        # diag-only counters (env-gated DF_TRACE_P175); no single write context
+        # ANALYZER-DIAG: free-walk beat cycle counters (DF_TRACE_P175
+        # apparatus; env gates removed 2026-12-04 — retained diag state,
+        # written nowhere outside init/reset).  Both are reset in the
+        # @update_ff reset branch (R17).
+        # diag-only counters; no single write context
         s._df_cycle = 0  # cl_check: allow=R_VAR
         s._df_simcycle = 0  # cl_check: allow=R_VAR
-        # ANALYZER-DIAG (env-gated, TRACE_D2R): latched range-insert trace
-        # payload, written in up_rob_ff and printed by up_once_diag_range_trace
-        # (P6: the print moved to a legal @update_once context; state_ prefix
-        # matches the @update_ff write context).  The `valid` pulse is an
-        # update_ff -> update_once wire, so it uses the next_ prefix (its
-        # single writer is the @update_once consumer that clears it).
+        # ANALYZER-DIAG: latched range-insert trace payload (TRACE_D2R
+        # apparatus; env gates removed 2026-12-04 — retained diag state,
+        # written nowhere outside init/reset).
         s._state_diag_range_bound = 0
         s._state_diag_range_cnt = 0
         s._state_diag_range_tailptr = 0
         s._state_diag_range_squash_tail = 0
         s._state_diag_range_tail_seq = 0
         s._state_diag_range_occ = 0
-        # cl_check: allow=R_VAR diag-only pulse (env-gated TRACE_D2R); set by @update_ff, cleared by its @update_once consumer
+        # cl_check: allow=R_VAR diag-only pulse (retained diag state)
         s._next_diag_range_valid = False
-        # ANALYZER-DIAG (env-gated, DF_TRACE_P175): latched P175 stamp trace
-        # payload, written in up_rob_ff and printed by up_once_diag_stamp_trace.
+        # ANALYZER-DIAG: latched P175 stamp trace payload (DF_TRACE_P175
+        # apparatus; env gates removed 2026-12-04 — retained diag state).
         s._state_diag_stamp_cyc = 0
         s._state_diag_stamp_seq = 0
         s._state_diag_stamp_was_sq = False
         s._state_diag_stamp_cur_sq = 0
         s._state_diag_stamp_done_sq = False
-        # cl_check: allow=R_VAR diag-only pulse (env-gated DF_TRACE_P175); set by @update_ff, cleared by its @update_once consumer
+        # cl_check: allow=R_VAR diag-only pulse (retained diag state)
         s._next_diag_stamp_valid = False
         s._state_done_squashing = [True] * s._cfg_max_threads
         s._state_squashed_seqnum = [0] * s._cfg_max_threads
@@ -385,21 +474,16 @@ class ROBCL(Component):
         # entry's info (seqnum + fault + trap_updates). A younger fault
         # never overwrites the oldest; a squashed faulted entry is skipped
         # (the next-oldest non-squashed fault survives and re-populates the
-        # slot when its WB update lands). dict per thread:
-        #   {"seqnum": int, "rob_idx": int, "fault": FaultInfo,
-        #    "trap_updates": dict|None}
+        # slot when its WB update lands). One FaultSlot per thread:
+        #   FaultSlot(seqnum: int, rob_idx: int, fault: FaultInfo,
+        #             trap_updates: TrapUpdateSet|None)
         # seqnum == 0 with fault_valid False = empty slot.
         # R_FV12: the initializer must be a constant expression — element-wise
         # factory (no ListComp), shared by construct init and the @update_ff
         # reset so R17's exact-match check compares the same call.
         # cl_check: const_func
-        def _make_fault_slot():
-            return {
-                "seqnum": 0,
-                "rob_idx": 0,
-                "fault": FaultInfo(),
-                "trap_updates": None,
-            }
+        def _make_fault_slot() -> FaultSlot:
+            return FaultSlot()
 
         # cl_check: const_func
         def _make_fault_info():
@@ -424,7 +508,7 @@ class ROBCL(Component):
             )
 
         # cl_check: const_func
-        def _make_fault_slot_list():
+        def _make_fault_slot_list() -> List[FaultSlot]:
             result = [None] * s._cfg_max_threads
             for t in range(s._cfg_max_threads):
                 result[t] = _make_fault_slot()
@@ -493,9 +577,9 @@ class ROBCL(Component):
             for sid in range(s._cfg_num_sres):
                 sre = s._state_sre_list[tid][sid]
                 if (
-                    sre["state"] == 2
-                    and alloc_no > sre["boundary_pos"]
-                    and alloc_no <= sre["youngest_pos"]
+                    sre.state == 2
+                    and alloc_no > sre.boundary_pos
+                    and alloc_no <= sre.youngest_pos
                 ):
                     return True
             return False
@@ -536,23 +620,40 @@ class ROBCL(Component):
             # P7: SRE positions are captured allocation-order ranks
             # (youngest_pos = the epoch's last insert, boundary_pos = the
             # squash boundary).  The dead `oldest` field is deleted.
-            return {
-                "state": 0,
-                "youngest_pos": 0,
-                "boundary_pos": 0,
-            }
+            # F7: the fixed-shape SreRecord replaces the 3-key dict.
+            return SreRecord(state=0, youngest_pos=0, boundary_pos=0)
 
         s._make_sre = _make_sre
 
         # cl_check: const_func
-        def _make_sre_list():
-            result = [None] * s._cfg_max_threads
-            for t in range(s._cfg_max_threads):
-                row = [None] * s._cfg_num_sres
-                for sid in range(s._cfg_num_sres):
-                    row[sid] = _make_sre()
-                result[t] = row
-            return result
+        def _make_sre_query_entry(state, boundary_pos):
+            return SreQueryEntry(
+                state=state,
+                boundary=boundary_pos,
+                boundary_pos=boundary_pos,
+            )
+
+        s._make_sre_query_entry = _make_sre_query_entry
+
+        # cl_check: const_func
+        def _make_sre_thread_shadow(
+            sres, alloc_count, tail_ptr, max_entries
+        ) -> SreThreadShadow:
+            return SreThreadShadow(
+                sres=sres,
+                alloc_count=alloc_count,
+                tail_ptr=tail_ptr,
+                max_entries=max_entries,
+            )
+
+        s._make_sre_thread_shadow = _make_sre_thread_shadow
+
+        # cl_check: const_func
+        def _make_sre_list() -> List[List[SreRecord]]:
+            return [
+                [_make_sre() for sid in range(s._cfg_num_sres)]
+                for t in range(s._cfg_max_threads)
+            ]
 
         s._make_sre_list = _make_sre_list
 
@@ -734,7 +835,7 @@ class ROBCL(Component):
                     if sre_id < 0:
                         # No DISPATCHING SRE — allocate an IDLE one.
                         for sid in range(s._cfg_num_sres):
-                            if s._state_sre_list[tid][sid]["state"] == 0:
+                            if s._state_sre_list[tid][sid].state == 0:
                                 sre_id = sid
                                 work_disp_sre[tid] = sid
                                 s._pending_sre_updates[
@@ -791,6 +892,16 @@ class ROBCL(Component):
             and s._pending_sre_count + s._cfg_insert_width
             <= len(s._pending_sre_updates),
             Type=RenameROBInsertResp,
+        )
+
+        def _get_inflight_count(tid):
+            """Settled per-thread in-flight count -- the BPU
+            forward-progress detector's ROB-empty conjunct, read
+            through its query port."""
+            return s._state_count[tid]
+
+        s.get_inflight_count = CalleeIfcCL(
+            method=_get_inflight_count, rdy=lambda: True, Type=None
         )
 
         # ------------------------------------------------------------------
@@ -1036,7 +1147,7 @@ class ROBCL(Component):
         # rob_squash — state mutation, buffered
         # ------------------------------------------------------------------
 
-        def _rob_squash_method(req):
+        def _rob_squash_method(req: ROBSquashReq):
             # cl_check: allow=R32
             resp = ROBSquashResp()
             tid = req.tid
@@ -1068,7 +1179,7 @@ class ROBCL(Component):
         # rob_clear_can_commit — state mutation, buffered
         # ------------------------------------------------------------------
 
-        def _rob_clear_can_commit_method(req):
+        def _rob_clear_can_commit_method(req: ROBClearCanCommitReq):
             # cl_check: allow=R32
             resp = ROBClearCanCommitResp()
             resp.ack = True
@@ -1180,8 +1291,8 @@ class ROBCL(Component):
             resp.rob_squash_walk_abort = False
 
             if tid >= s._cfg_max_threads:
-                s._pending_replay_walk = [req, 0, False, True, False]
-                s._pending_free_walk = [req, False, True, False]
+                s._pending_replay_walk = PendingReplayWalk(req=req)
+                s._pending_free_walk = PendingFreeWalk(req=req)
                 resp.rob_replay_walk_done = True
                 resp.rob_free_walk_done = True
                 return resp
@@ -1212,13 +1323,6 @@ class ROBCL(Component):
                 # continue walks read from _state_walk_sq (committed from
                 # the pending entry by up_rob_ff).
 
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[WALK_NEW] tid={tid} SQ={SQ} ckpt={ckpt_seqnum} "
-                        f"head={s._state_head_ptr[tid]} tail={s._state_tail_ptr[tid]} "
-                        f"count={s._state_count[tid]} walk_tail={s._state_walk_tail[tid]}",
-                        flush=True,
-                    )
 
                 # New walk request
                 if (
@@ -1232,23 +1336,18 @@ class ROBCL(Component):
                 if s._state_count[tid] == 0:
                     resp.rob_replay_walk_done = True
                     resp.rob_free_walk_done = True
-                    s._pending_replay_walk = [
-                        req,
-                        0,
-                        False,
-                        True,
-                        abort,
-                        SQ,
-                        ckpt_seqnum,
-                        s._state_tail_ptr[tid],
-                        SQ_pos,
-                    ]
-                    s._pending_free_walk = [
-                        req,
-                        False,
-                        True,
-                        abort,
-                    ]
+                    s._pending_replay_walk = PendingReplayWalk(
+                        req=req,
+                        abort=abort,
+                        sq=SQ,
+                        ckpt_seqnum=ckpt_seqnum,
+                        tail=s._state_tail_ptr[tid],
+                        sq_pos=SQ_pos,
+                    )
+                    s._pending_free_walk = PendingFreeWalk(
+                        req=req,
+                        abort=abort,
+                    )
                     return resp
 
                 max_e = s._state_max_entries[tid]
@@ -1286,23 +1385,23 @@ class ROBCL(Component):
 
                 if abort:
                     # Abort cycle: re-initialize pointers, no beats
-                    s._pending_replay_walk = [
-                        req,
-                        replay_ptr,
-                        True,
-                        False,
-                        abort,
-                        SQ,
-                        ckpt_seqnum,
-                        s._state_tail_ptr[tid],
-                        SQ_pos,
-                    ]
-                    s._pending_free_walk = [
-                        req,
-                        True,
-                        False,
-                        abort,
-                    ]
+                    s._pending_replay_walk = PendingReplayWalk(
+                        req=req,
+                        ptr=replay_ptr,
+                        in_progress=True,
+                        done=False,
+                        abort=abort,
+                        sq=SQ,
+                        ckpt_seqnum=ckpt_seqnum,
+                        tail=s._state_tail_ptr[tid],
+                        sq_pos=SQ_pos,
+                    )
+                    s._pending_free_walk = PendingFreeWalk(
+                        req=req,
+                        in_progress=True,
+                        done=False,
+                        abort=abort,
+                    )
                     return resp
 
                 # Produce beats for both phases
@@ -1442,34 +1541,6 @@ class ROBCL(Component):
                                 resp.rob_squash_walk_new_phys_reg[beat_idx][
                                     d
                                 ] = _pe.phys_dest_reg[d]
-                            # ANALYZER-DIAG (env-gated): log Phase-3 free beats
-                            # for the double-free victim phys reg.
-                            if os.environ.get("DF_TRACE_P175"):
-                                s._df_cycle = (
-                                    s._df_cycle + 1
-                                )  # cl_check: allow=R19 diag-only (DF_TRACE_P175), also written in up_rob_ff
-                                s._df_simcycle = (
-                                    s._df_simcycle + 1
-                                )  # cl_check: allow=R19 diag-only (DF_TRACE_P175), also written in up_rob_ff
-                                for _d in range(s._cfg_max_dest_regs):
-                                    if _d >= _pe.num_dests:
-                                        break
-                                    if (
-                                        _pe.phys_dest_reg[_d].flat_index
-                                        == 175
-                                    ):
-                                        print(
-                                            f"[ROB_FWALK] cyc={s._df_simcycle} P175 beat sn={_pe.seqnum} "
-                                            f"is_sq={_pe.is_squashed} "
-                                            f"SQ={SQ} "
-                                            f"head={s._state_head_ptr[tid]} "
-                                            f"rob_status={s._state_rob_status[tid]} "
-                                            f"done_sq={s._state_done_squashing[tid]} "
-                                            f"fw_inprog={s._state_free_walk_in_progress[tid]} "
-                                            f"abort={resp.rob_squash_walk_abort} "
-                                            f"new_req={req.rob_squash_walk_req}",
-                                            flush=True,
-                                        )
                             # Mark reclaimed (free-once across ranges) via the
                             # pending buffer — up_rob_ff applies it to the
                             # entry (R19: callee methods write pending_* only).
@@ -1489,31 +1560,24 @@ class ROBCL(Component):
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
 
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[WALK_NEW_END] tid={tid} replay_done={replay_done} "
-                        f"free_done={free_done} beat_idx={beat_idx} "
-                        f"replay_ptr={replay_ptr} free_rescan=1",
-                        flush=True,
-                    )
 
-                s._pending_replay_walk = [
-                    req,
-                    replay_ptr,
-                    not replay_done,
-                    replay_done,
-                    abort,
-                    SQ,
-                    ckpt_seqnum,
-                    s._state_tail_ptr[tid],
-                    SQ_pos,
-                ]
-                s._pending_free_walk = [
-                    req,
-                    not free_done,
-                    free_done,
-                    abort,
-                ]
+                s._pending_replay_walk = PendingReplayWalk(
+                    req=req,
+                    ptr=replay_ptr,
+                    in_progress=not replay_done,
+                    done=replay_done,
+                    abort=abort,
+                    sq=SQ,
+                    ckpt_seqnum=ckpt_seqnum,
+                    tail=s._state_tail_ptr[tid],
+                    sq_pos=SQ_pos,
+                )
+                s._pending_free_walk = PendingFreeWalk(
+                    req=req,
+                    in_progress=not free_done,
+                    done=free_done,
+                    abort=abort,
+                )
                 return resp
 
             elif (
@@ -1532,15 +1596,6 @@ class ROBCL(Component):
                 replay_done = not s._state_replay_walk_in_progress[tid]
                 free_done = not s._state_free_walk_in_progress[tid]
 
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[WALK_CONT] tid={tid} SQ={SQ} ckpt={ckpt_seqnum} "
-                        f"head={s._state_head_ptr[tid]} tail={s._state_tail_ptr[tid]} "
-                        f"replay_ptr={replay_ptr} free_rescan=1 "
-                        f"replay_done={replay_done} free_done={free_done} "
-                        f"fip_stall={req.cmt_fip_full}",
-                        flush=True,
-                    )
 
                 # cmt_fip_full stalls Phase 3 only (ADR 0002)
                 fip_stall = req.cmt_fip_full
@@ -1669,46 +1724,35 @@ class ROBCL(Component):
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
 
-                s._pending_replay_walk = [
-                    req,
-                    replay_ptr,
-                    not replay_done,
-                    replay_done,
-                    False,
-                    s._state_walk_sq[tid],
-                    s._state_walk_ckpt_seqnum[tid],
-                    s._state_walk_tail[tid],
-                    s._state_walk_sq_pos[tid],
-                ]
-                s._pending_free_walk = [
-                    req,
-                    not free_done,
-                    free_done,
-                    False,
-                ]
+                s._pending_replay_walk = PendingReplayWalk(
+                    req=req,
+                    ptr=replay_ptr,
+                    in_progress=not replay_done,
+                    done=replay_done,
+                    sq=s._state_walk_sq[tid],
+                    ckpt_seqnum=s._state_walk_ckpt_seqnum[tid],
+                    tail=s._state_walk_tail[tid],
+                    sq_pos=s._state_walk_sq_pos[tid],
+                )
+                s._pending_free_walk = PendingFreeWalk(
+                    req=req,
+                    in_progress=not free_done,
+                    done=free_done,
+                )
                 return resp
 
             else:
                 # No active walk and no new request
                 resp.rob_replay_walk_done = True
                 resp.rob_free_walk_done = True
-                s._pending_replay_walk = [
-                    req,
-                    0,
-                    False,
-                    True,
-                    False,
-                    s._state_walk_sq[tid],
-                    s._state_walk_ckpt_seqnum[tid],
-                    s._state_walk_tail[tid],
-                    s._state_walk_sq_pos[tid],
-                ]
-                s._pending_free_walk = [
-                    req,
-                    False,
-                    True,
-                    False,
-                ]
+                s._pending_replay_walk = PendingReplayWalk(
+                    req=req,
+                    sq=s._state_walk_sq[tid],
+                    ckpt_seqnum=s._state_walk_ckpt_seqnum[tid],
+                    tail=s._state_walk_tail[tid],
+                    sq_pos=s._state_walk_sq_pos[tid],
+                )
+                s._pending_free_walk = PendingFreeWalk(req=req)
                 return resp
 
         s.rob_squash_walk = CalleeIfcCL(
@@ -1733,10 +1777,10 @@ class ROBCL(Component):
         # ADR 0034 §2/§6: rob_sre_query — combinational read of the SRE
         # list. Always ready (no gating). The IQ parent calls this each
         # cycle to refresh its shadow for the issue-time squash check.
-        # Returns a list-of-list (per-thread, per-SRE) of
-        # {state, boundary} dicts (deep copy, read-only).
+        # Returns a list of SreThreadShadow (per-thread, per-SRE
+        # SreQueryEntry rows; freshly built, read-only).
         # ------------------------------------------------------------------
-        def _rob_sre_query_method():
+        def _rob_sre_query_method() -> List[SreThreadShadow]:
             """P7: the shadow now carries the position-domain state the
             issue-time squash checks need — per-thread alloc counters plus
             per-SRE {state, boundary_pos} (the `boundary` key mirrors
@@ -1765,29 +1809,27 @@ class ROBCL(Component):
                 _me_t = s._state_max_entries[t]
                 for sid in range(s._cfg_num_sres):
                     sre = s._state_sre_list[t][sid]
-                    if sre["state"] == 2 and _me_t > 0:
+                    if sre.state == 2 and _me_t > 0:
                         assert (
-                            s._state_alloc_count[t] - sre["youngest_pos"]
+                            s._state_alloc_count[t] - sre.youngest_pos
                             < 2 * _me_t
                         ), (
                             "P7 (F2): SQUASHING SRE youngest_pos lags the "
                             "alloc counter by >= 2 windows (half the "
                             "4-window modulus) — the wrap-aware order would "
                             "invert once the generation wraps: "
-                            f"t={t} sid={sid} y={sre['youngest_pos']} "
+                            f"t={t} sid={sid} y={sre.youngest_pos} "
                             f"ac={s._state_alloc_count[t]} me={_me_t}"
                         )
-                    row[sid] = {
-                        "state": sre["state"],
-                        "boundary": sre["boundary_pos"],
-                        "boundary_pos": sre["boundary_pos"],
-                    }
-                shadow[t] = {
-                    "sres": row,
-                    "alloc_count": s._state_alloc_count[t],
-                    "tail_ptr": s._state_tail_ptr[t],
-                    "max_entries": _me_t,
-                }
+                    row[sid] = s._make_sre_query_entry(
+                        sre.state, sre.boundary_pos
+                    )
+                shadow[t] = s._make_sre_thread_shadow(
+                    row,
+                    s._state_alloc_count[t],
+                    s._state_tail_ptr[t],
+                    _me_t,
+                )
             return shadow
 
         s.rob_sre_query = CalleeIfcCL(
@@ -1862,9 +1904,9 @@ class ROBCL(Component):
                 for sid in range(s._cfg_num_sres):
                     src = s._state_sre_list[tid][sid]
                     dst = s._next_sre_list[tid][sid]
-                    dst["state"] = src["state"]
-                    dst["youngest_pos"] = src["youngest_pos"]
-                    dst["boundary_pos"] = src["boundary_pos"]
+                    dst.state = src.state
+                    dst.youngest_pos = src.youngest_pos
+                    dst.boundary_pos = src.boundary_pos
                 s._next_dispatching_sre_id[tid] = s._state_dispatching_sre_id[
                     tid
                 ]
@@ -1872,45 +1914,16 @@ class ROBCL(Component):
 
         s.up_rob = up_rob
 
-        # ------------------------------------------------------------------
-        # ANALYZER-DIAG (env-gated, TRACE_D2R): range-insert trace dump.
-        # MOVED out of up_rob_ff (@update_ff may not call print — R_FV08) to a
-        # legal @update_once context, the fv-sq up_once_diag_sq_dump precedent.
-        # up_rob_ff runs before @update_once in the CL schedule, so this
-        # observes the payload it latched this cycle; the emitted text is
-        # unchanged.
-        # ------------------------------------------------------------------
 
         @update_once
         def up_once_diag_range_trace():
-            if os.environ.get("TRACE_D2R"):
-                if s._next_diag_range_valid:
-                    print(
-                        f"[ROB_RANGE] cyc_sq bound={s._state_diag_range_bound} "
-                        f"count={s._state_diag_range_cnt} "
-                        f"tail_ptr={s._state_diag_range_tailptr} "
-                        f"squash_tail={s._state_diag_range_squash_tail} "
-                        f"tail_seq={s._state_diag_range_tail_seq} "
-                        f"occ={s._state_diag_range_occ}",
-                        flush=True,
-                    )
-                    s._next_diag_range_valid = False
+            pass  # env-gated diagnostic body removed (env-debug removal, 2026-12-04)
 
         s.up_once_diag_range_trace = up_once_diag_range_trace
 
         @update_once
         def up_once_diag_stamp_trace():
-            if os.environ.get("DF_TRACE_P175"):
-                if s._next_diag_stamp_valid:
-                    print(
-                        f"[ROB_STAMP] cyc={s._state_diag_stamp_cyc} "
-                        f"P175 stamp sn={s._state_diag_stamp_seq} "
-                        f"was_sq={s._state_diag_stamp_was_sq} "
-                        f"cur_sq={s._state_diag_stamp_cur_sq} "
-                        f"done_sq={s._state_diag_stamp_done_sq}",
-                        flush=True,
-                    )
-                    s._next_diag_stamp_valid = False
+            pass  # env-gated diagnostic body removed (env-debug removal, 2026-12-04)
 
         s.up_once_diag_stamp_trace = up_once_diag_stamp_trace
 
@@ -2021,7 +2034,7 @@ class ROBCL(Component):
                 # initial value too.
                 s._pending_reclaim_entries = [None] * (2 * s._cfg_squash_width)
                 s._pending_reclaim_count = 0
-                # ANALYZER-DIAG (env-gated, DF_TRACE_P175) cycle counters (R17).
+                # ANALYZER-DIAG cycle counters (R17).
                 s._df_cycle = 0
                 s._df_simcycle = 0
                 # ANALYZER-DIAG (TRACE_D2R / DF_TRACE_P175) latched trace slots
@@ -2048,27 +2061,27 @@ class ROBCL(Component):
 
             # 1. Process squash recovery walks (spec Section 3.6, ADR 0005)
             if s._pending_replay_walk is not None:
-                rreq = s._pending_replay_walk[0]
+                rreq = s._pending_replay_walk.req
                 rtid = rreq.rob_squash_walk_thread
                 if rtid < s._cfg_max_threads:
-                    s._state_replay_walk_ptr[rtid] = s._pending_replay_walk[1]
+                    s._state_replay_walk_ptr[rtid] = s._pending_replay_walk.ptr
                     s._state_replay_walk_in_progress[rtid] = (
-                        s._pending_replay_walk[2]
+                        s._pending_replay_walk.in_progress
                     )
                     # Commit saved SQ/ckpt_seqnum/tail from pending entry (index 5/6/7).
-                    s._state_walk_sq[rtid] = s._pending_replay_walk[5]
-                    s._state_walk_ckpt_seqnum[rtid] = s._pending_replay_walk[6]
-                    s._state_walk_tail[rtid] = s._pending_replay_walk[7]
+                    s._state_walk_sq[rtid] = s._pending_replay_walk.sq
+                    s._state_walk_ckpt_seqnum[rtid] = s._pending_replay_walk.ckpt_seqnum
+                    s._state_walk_tail[rtid] = s._pending_replay_walk.tail
                     # P7: the walk's functional SQ position (index 8).
-                    s._state_walk_sq_pos[rtid] = s._pending_replay_walk[8]
+                    s._state_walk_sq_pos[rtid] = s._pending_replay_walk.sq_pos
                 s._pending_replay_walk = None
 
             if s._pending_free_walk is not None:
-                freq = s._pending_free_walk[0]
+                freq = s._pending_free_walk.req
                 ftid = freq.rob_squash_walk_thread
                 if ftid < s._cfg_max_threads:
                     s._state_free_walk_in_progress[ftid] = (
-                        s._pending_free_walk[1]
+                        s._pending_free_walk.in_progress
                     )
                 s._pending_free_walk = None
 
@@ -2109,10 +2122,10 @@ class ROBCL(Component):
             # tail snapshot is merged in so rob_squash writes only one
             # pending var (R20). Guard the unpack: the buffer is None when
             # idle.
+            squash_req = None
+            squash_tail = 0
             if s._pending_squash_req is not None:
                 squash_req, squash_tail = s._pending_squash_req
-            else:
-                squash_req, squash_tail = None, 0
             clear_cc_req = s._pending_clear_can_commit_req
 
             # 2. Process checkpoint metadata (ADR 0005, Spec §1.5, §2.1, §3.6)
@@ -2270,40 +2283,6 @@ class ROBCL(Component):
                         # complete walk's membership is now the SRE union
                         # (_in_sre_union, spec §3.6.2) over the SRE state
                         # frozen by the transition below.
-                        # ANALYZER-DIAG (env-gated, TRACE_D2R): the range-insert
-                        # trace MOVED out of up_rob_ff (R_FV08: @update_ff may
-                        # not call print) to the legal @update_once block
-                        # up_once_diag_range_trace below — the fv-sq
-                        # up_once_diag_sq_dump precedent.  The values are
-                        # latched into _state_diag_range_* here so the emitted
-                        # text is unchanged (@update_ff runs before
-                        # @update_once, so the dump observes the same state).
-                        if os.environ.get("TRACE_D2R"):
-                            _tm_dbg = s._state_max_entries[stid]
-                            _ty_dbg = squash_tail
-                            if _tm_dbg > 0:
-                                _ty_dbg = (squash_tail - 1) % _tm_dbg
-                            s._next_diag_range_valid = True
-                            s._state_diag_range_bound = squash_req.seqnum
-                            s._state_diag_range_cnt = s._state_count[stid]
-                            s._state_diag_range_tailptr = s._state_tail_ptr[
-                                stid
-                            ]
-                            s._state_diag_range_squash_tail = squash_tail
-                            s._state_diag_range_tail_seq = (
-                                s._state_rob_entries[
-                                    s._phys_index(stid, _ty_dbg)
-                                ].seqnum
-                            )
-                            # ADR 0046: the ledger occupancy counter is gone;
-                            # report the pre-transition SRE occupancy instead
-                            # (same quantity the deleted gate would have
-                            # specialised on).
-                            _occ_dbg = 0
-                            for _sd in range(s._cfg_num_sres):
-                                if s._state_sre_list[stid][_sd]["state"] == 2:
-                                    _occ_dbg += 1
-                            s._state_diag_range_occ = _occ_dbg
                     # ADR 0034 §2: apply squash to SREs for this thread.
                     # Inlined from the module-level _apply_squash_to_sres
                     # (R_FV08: @update_ff may only call builtins or pure
@@ -2317,19 +2296,19 @@ class ROBCL(Component):
                     sre_list = s._state_sre_list[stid]
                     for sid in range(s._cfg_num_sres):
                         sre = sre_list[sid]
-                        if sre["state"] == 1:  # DISPATCHING
-                            if sre["youngest_pos"] >= boundary_pos:
-                                sre["state"] = 2  # SQUASHING
-                                sre["boundary_pos"] = boundary_pos
-                        elif sre["state"] == 2:  # SQUASHING
-                            if boundary_pos < sre["boundary_pos"]:
-                                sre["boundary_pos"] = boundary_pos
+                        if sre.state == 1:  # DISPATCHING
+                            if sre.youngest_pos >= boundary_pos:
+                                sre.state = 2  # SQUASHING
+                                sre.boundary_pos = boundary_pos
+                        elif sre.state == 2:  # SQUASHING
+                            if boundary_pos < sre.boundary_pos:
+                                sre.boundary_pos = boundary_pos
                     # Clear dispatching_sre_id if the DISPATCHING SRE
                     # transitioned to SQUASHING.
                     disp = s._state_dispatching_sre_id[stid]
                     if (
                         disp >= 0
-                        and s._state_sre_list[stid][disp]["state"] == 2
+                        and s._state_sre_list[stid][disp].state == 2
                     ):
                         s._state_dispatching_sre_id[stid] = -1
 
@@ -2377,29 +2356,6 @@ class ROBCL(Component):
                         # owns free-once; a bare index stamp would be unsound
                         # across slot reuse.
                         _was_already_squashed = entry.is_squashed
-                        # ANALYZER-DIAG (env-gated, DF_TRACE_P175): the P175
-                        # stamp trace MOVED out of up_rob_ff (R_FV08) to the
-                        # legal @update_once block up_once_diag_stamp_trace —
-                        # the fv-sq up_once_diag_sq_dump precedent.  The values
-                        # are latched here so the emitted text is unchanged.
-                        if os.environ.get("DF_TRACE_P175"):
-                            s._df_simcycle = s._df_simcycle + 1
-                            for _d in range(s._cfg_max_dest_regs):
-                                if _d >= entry.num_dests:
-                                    break
-                                if entry.phys_dest_reg[_d].flat_index == 175:
-                                    s._next_diag_stamp_valid = True
-                                    s._state_diag_stamp_cyc = s._df_simcycle
-                                    s._state_diag_stamp_seq = entry.seqnum
-                                    s._state_diag_stamp_was_sq = (
-                                        _was_already_squashed
-                                    )
-                                    s._state_diag_stamp_cur_sq = (
-                                        s._state_squashed_seqnum[tid]
-                                    )
-                                    s._state_diag_stamp_done_sq = (
-                                        s._state_done_squashing[tid]
-                                    )
                         entry.is_squashed = True
                         # ADR 0040 §4 (FINAL DESIGN 2026-08-21) — Mechanism 2:
                         # a squashed faulted entry releases the shared
@@ -2409,11 +2365,11 @@ class ROBCL(Component):
                         # sees no fault (its dict never applies — wrong path).
                         _slot = s._state_fault_info[tid]
                         # P1: release match keyed on rob_idx (slot identity).
-                        if _slot["rob_idx"] == entry.rob_idx:
-                            _slot["seqnum"] = 0
-                            _slot["rob_idx"] = 0
-                            _slot["fault"] = _make_fault_info()
-                            _slot["trap_updates"] = None
+                        if _slot.rob_idx == entry.rob_idx:
+                            _slot.seqnum = 0
+                            _slot.rob_idx = 0
+                            _slot.fault = _make_fault_info()
+                            _slot.trap_updates = None
                         # ADR 0034 §2: mark squashed entries can_commit=True
                         # so they retire normally (advancing head). The SRE
                         # recycles to IDLE when committed_seqnum passes
@@ -2507,15 +2463,20 @@ class ROBCL(Component):
                                             else None
                                         )
                                         entry.trap_updates = (
-                                            dict(_tupd) if _tupd else None
+                                            TrapUpdateSet(
+                                                values=list(_tupd.values),
+                                                present=list(_tupd.present),
+                                            )
+                                            if _tupd is not None
+                                            else None
                                         )
                                         _fi = wb.wb_rob_update_fault[i]
                                         if _fi.fault_valid:
                                             _slot = s._state_fault_info[
                                                 entry.tid
                                             ]
-                                            _slot_seq = _slot["seqnum"]
-                                            _slot_fault = _slot["fault"]
+                                            _slot_seq = _slot.seqnum
+                                            _slot_fault = _slot.fault
                                             # Update iff slot empty OR this
                                             # entry is strictly older. The
                                             # entry is NOT squashed here (the
@@ -2531,11 +2492,11 @@ class ROBCL(Component):
                                                 or wb.wb_rob_update_seqnum[i]
                                                 < _slot_seq
                                             ):
-                                                _slot["seqnum"] = (
+                                                _slot.seqnum = (
                                                     wb.wb_rob_update_seqnum[i]
                                                 )
-                                                _slot["rob_idx"] = target_idx
-                                                _slot["fault"] = (
+                                                _slot.rob_idx = target_idx
+                                                _slot.fault = (
                                                     _make_fault_info_valid(
                                                         _fi.fault_code,
                                                         _fi.fault_addr,
@@ -2543,9 +2504,16 @@ class ROBCL(Component):
                                                         _fi.fault_inst,
                                                     )
                                                 )
-                                                _slot["trap_updates"] = (
-                                                    dict(_tupd)
-                                                    if _tupd
+                                                _slot.trap_updates = (
+                                                    TrapUpdateSet(
+                                                        values=list(
+                                                            _tupd.values
+                                                        ),
+                                                        present=list(
+                                                            _tupd.present
+                                                        ),
+                                                    )
+                                                    if _tupd is not None
                                                     else None
                                                 )
                                         for misc_i in range(
@@ -2623,8 +2591,8 @@ class ROBCL(Component):
                                 squash_req is not None
                                 and squash_req.tid == itid
                             ):
-                                s._state_youngest_seqnum[itid] = inst.get(
-                                    "ri_inst_seqnum", inst.get("seqnum", 0)
+                                s._state_youngest_seqnum[itid] = (
+                                    inst.ri_inst_seqnum
                                 )
                             vac += 1
                             inserted_any = True
@@ -2645,16 +2613,18 @@ class ROBCL(Component):
             for i in range(2 * s._cfg_insert_width):
                 if i >= s._pending_sre_count:
                     break
-                (u_tid, u_sid, u_pos, is_alloc) = s._pending_sre_updates[i]
-                if u_tid < s._cfg_max_threads and u_sid < s._cfg_num_sres:
-                    sre = s._state_sre_list[u_tid][u_sid]
-                    if is_alloc:
-                        sre["state"] = 1  # DISPATCHING
-                        sre["youngest_pos"] = u_pos
-                        s._state_dispatching_sre_id[u_tid] = u_sid
-                    else:
-                        if sre["state"] == 1:
-                            sre["youngest_pos"] = u_pos
+                _upd = s._pending_sre_updates[i]
+                if _upd is not None:
+                    (u_tid, u_sid, u_pos, is_alloc) = _upd
+                    if u_tid < s._cfg_max_threads and u_sid < s._cfg_num_sres:
+                        sre = s._state_sre_list[u_tid][u_sid]
+                        if is_alloc:
+                            sre.state = 1  # DISPATCHING
+                            sre.youngest_pos = u_pos
+                            s._state_dispatching_sre_id[u_tid] = u_sid
+                        else:
+                            if sre.state == 1:
+                                sre.youngest_pos = u_pos
             s._pending_sre_count = 0
 
             # 7. Process retire (spec Section 3.2)
@@ -2712,11 +2682,11 @@ class ROBCL(Component):
                         # retired head.
                         _slot = s._state_fault_info[rtid]
                         # P1: release match keyed on rob_idx (slot identity).
-                        if _slot["rob_idx"] == entry.rob_idx:
-                            _slot["seqnum"] = 0
-                            _slot["rob_idx"] = 0
-                            _slot["fault"] = _make_fault_info()
-                            _slot["trap_updates"] = None
+                        if _slot.rob_idx == entry.rob_idx:
+                            _slot.seqnum = 0
+                            _slot.rob_idx = 0
+                            _slot.fault = _make_fault_info()
+                            _slot.trap_updates = None
                         if max_e > 0:
                             rhead = (rhead + 1) % max_e
                         rcount -= 1
@@ -2755,14 +2725,14 @@ class ROBCL(Component):
             for tid in range(s._cfg_max_threads):
                 for sid in range(s._cfg_num_sres):
                     sre = s._state_sre_list[tid][sid]
-                    if sre["state"] == 2:
+                    if sre.state == 2:
                         if (
                             s._state_last_retired_alloc_no[tid]
-                            >= sre["youngest_pos"]
+                            >= sre.youngest_pos
                         ):
-                            sre["state"] = 0  # IDLE
-                            sre["youngest_pos"] = 0
-                            sre["boundary_pos"] = 0
+                            sre.state = 0  # IDLE
+                            sre.youngest_pos = 0
+                            sre.boundary_pos = 0
 
             # 8. Process clear can_commit (spec Section 3.4)
             if clear_cc_req is not None:
@@ -2979,11 +2949,62 @@ class ROBCL(Component):
         # instruction and must not be taken yet.
         _slot = s._state_fault_info[entry.tid]
         # P1: head-vs-slot match keyed on rob_idx (slot identity).
-        if _slot["fault"].fault_valid and _slot["rob_idx"] == entry.rob_idx:
-            head_inst.robhi_fault = _slot["fault"]
-            head_inst.robhi_trap_updates = _slot["trap_updates"]
+        if _slot.fault.fault_valid and _slot.rob_idx == entry.rob_idx:
+            head_inst.robhi_fault = _slot.fault
+            head_inst.robhi_trap_prv = (
+                _slot.trap_updates.values[TRAP_IDX_PRV]
+                if _slot.trap_updates is not None
+                and _slot.trap_updates.present[TRAP_IDX_PRV]
+                else None
+            )
+            head_inst.robhi_trap_mstatus = (
+                _slot.trap_updates.values[TRAP_IDX_MSTATUS]
+                if _slot.trap_updates is not None
+                and _slot.trap_updates.present[TRAP_IDX_MSTATUS]
+                else None
+            )
+            # V-2.6: the vsetvl pair -- membership tests (a
+            # fault slot's exception dict never carries the
+            # keys, so both stay None there).
+            head_inst.robhi_trap_vl = (
+                _slot.trap_updates.values[TRAP_IDX_VL]
+                if _slot.trap_updates is not None
+                and _slot.trap_updates.present[TRAP_IDX_VL]
+                else None
+            )
+            head_inst.robhi_trap_vtype = (
+                _slot.trap_updates.values[TRAP_IDX_VTYPE]
+                if _slot.trap_updates is not None
+                and _slot.trap_updates.present[TRAP_IDX_VTYPE]
+                else None
+            )
         else:
-            head_inst.robhi_trap_updates = entry.trap_updates
+            head_inst.robhi_trap_prv = (
+                entry.trap_updates.values[TRAP_IDX_PRV]
+                if entry.trap_updates is not None
+                and entry.trap_updates.present[TRAP_IDX_PRV]
+                else None
+            )
+            head_inst.robhi_trap_mstatus = (
+                entry.trap_updates.values[TRAP_IDX_MSTATUS]
+                if entry.trap_updates is not None
+                and entry.trap_updates.present[TRAP_IDX_MSTATUS]
+                else None
+            )
+            # V-2.6: the vsetvl pair (own-entry branch -- the
+            # benign vsetvl's dict lands here).
+            head_inst.robhi_trap_vl = (
+                entry.trap_updates.values[TRAP_IDX_VL]
+                if entry.trap_updates is not None
+                and entry.trap_updates.present[TRAP_IDX_VL]
+                else None
+            )
+            head_inst.robhi_trap_vtype = (
+                entry.trap_updates.values[TRAP_IDX_VTYPE]
+                if entry.trap_updates is not None
+                and entry.trap_updates.present[TRAP_IDX_VTYPE]
+                else None
+            )
         head_inst.robhi_is_store = entry.is_store
         # Perf-counter classification fields (plan-set 2026-09-02).
         head_inst.robhi_is_load = entry.is_load
@@ -3005,64 +3026,54 @@ class ROBCL(Component):
     def _fill_entry_from_inst(
         s, entry, inst, set_can_commit, set_executed, allocated_new
     ):
-        """Fill ROBEntry from instruction dict (spec Section 2.2, ADR 0005).
-
-        Rename sends ri_inst_* prefixed keys (from RenameInst.to_dict()).
-        Test harnesses may use bare keys (seqnum, tid, pc, ...). Try
-        ri_inst_* first, fall back to bare keys.
+        """Fill ROBEntry from a RenameInstRecord (spec Section 2.2,
+        ADR 0005).  R-4: the typed rename payload replaced the dict form;
+        the bare-key spellings were folded onto the ri_inst_* fields by
+        the test builders, and the reg lists carry RegId/PhysRegId
+        objects, so the old isinstance(dict) arms are gone.
         """
-        entry.seqnum = inst.get("ri_inst_seqnum", inst.get("seqnum", 0))
-        entry.tid = inst.get("ri_inst_tid", inst.get("tid", 0))
-        entry.pc = inst.get("ri_inst_pc", inst.get("pc", 0))
+        entry.seqnum = inst.ri_inst_seqnum
+        entry.tid = inst.ri_inst_tid
+        entry.pc = inst.ri_inst_pc
         # I6 (plan-set 2026-09-22, Fix 3): `None`-preserving.  The old `0`
         # fallback stamped an unstamped instruction with the identity of
         # whatever BB row 0 happened to be (the req-4 defect).
-        entry.bb_idx = inst.get("ri_inst_bb_idx", inst.get("bb_idx", None))
-        entry.inst_size = inst.get("ri_inst_size", inst.get("inst_size", 4))
-        entry.num_dests = inst.get(
-            "ri_inst_num_dests", inst.get("num_dests", 0)
+        entry.bb_idx = inst.ri_inst_bb_idx
+        entry.inst_size = (
+            inst.ri_inst_size if inst.ri_inst_size is not None else 4
         )
-        regs = inst.get("ri_inst_flat_dest_reg", inst.get("flat_dest_reg"))
-        if regs is not None:
-            for d in range(s._cfg_max_dest_regs):
-                r = regs[d] if d < len(regs) else None
-                if r is None:
-                    entry.flat_dest_reg[d] = RegId()
-                elif isinstance(r, dict):
-                    entry.flat_dest_reg[d] = RegId.from_dict(r)
-                else:
-                    entry.flat_dest_reg[d] = r
-        regs = inst.get("ri_inst_phys_dest_reg", inst.get("phys_dest_reg"))
+        entry.num_dests = (
+            inst.ri_inst_num_dests
+            if inst.ri_inst_num_dests is not None
+            else 0
+        )
+        regs = inst.ri_inst_flat_dest_reg
+        for d in range(s._cfg_max_dest_regs):
+            r = regs[d] if d < len(regs) else None
+            if r is None:
+                entry.flat_dest_reg[d] = RegId()
+            else:
+                entry.flat_dest_reg[d] = r
+        regs = inst.ri_inst_phys_dest_reg
         if regs is not None:
             for d in range(s._cfg_max_dest_regs):
                 r = regs[d] if d < len(regs) else None
                 if r is None:
                     entry.phys_dest_reg[d] = PhysRegId()
-                elif isinstance(r, dict):
-                    entry.phys_dest_reg[d] = PhysRegId.from_dict(r)
                 else:
                     entry.phys_dest_reg[d] = r
         # ADR 0005: allocated_new passed from Rename (not from inst dict)
         for d in range(s._cfg_max_dest_regs):
             entry.allocated_new[d] = allocated_new[d]
-        entry.is_store = inst.get(
-            "ri_inst_is_store", inst.get("is_store", False)
-        )
+        entry.is_store = inst.ri_inst_is_store
         # Perf-counter classification fields (plan-set 2026-09-02).  Carried
         # from Rename's inst dict; is_lr is derived from the raw machInst when
         # not already present (LR == opcode 0x2f funct5=2).
-        entry.is_load = inst.get("ri_inst_is_load", inst.get("is_load", False))
-        entry.is_atomic = inst.get(
-            "ri_inst_is_atomic", inst.get("is_atomic", False)
-        )
-        entry.is_store_conditional = inst.get(
-            "ri_inst_is_store_conditional",
-            inst.get("is_store_conditional", False),
-        )
-        entry.inst_word = inst.get(
-            "ri_inst_static_opcode", inst.get("static_opcode", 0)
-        )
-        _is_lr = inst.get("ri_inst_is_lr", inst.get("is_lr", None))
+        entry.is_load = inst.ri_inst_is_load
+        entry.is_atomic = inst.ri_inst_is_atomic
+        entry.is_store_conditional = inst.ri_inst_is_store_conditional
+        entry.inst_word = inst.ri_inst_static_opcode
+        _is_lr = inst.ri_inst_is_lr
         if _is_lr is None:
             # Derive LR from the raw word: opcode 0x2f (AMO/LR/SC) funct5=0x2.
             _word = entry.inst_word
@@ -3075,12 +3086,10 @@ class ROBCL(Component):
             else:
                 _is_lr = False
         entry.is_lr = bool(_is_lr)
-        entry.strictly_ordered = inst.get("strictly_ordered", False)
-        entry.serialize_after = inst.get(
-            "ri_inst_serialize_after", inst.get("serialize_after", False)
-        )
-        entry.num_misc_dests = inst.get("num_misc_dests", 0)
-        idx = inst.get("dest_misc_reg_idx")
+        entry.strictly_ordered = inst.strictly_ordered
+        entry.serialize_after = inst.ri_inst_serialize_after
+        entry.num_misc_dests = inst.num_misc_dests
+        idx = inst.dest_misc_reg_idx
         if idx is not None:
             for m in range(s._cfg_max_misc_regs):
                 entry.dest_misc_reg_idx[m] = idx[m]
@@ -3104,24 +3113,17 @@ class ROBCL(Component):
         # (mcause = ri_inst_fault, mtval = ri_inst_fault_addr).  Normal
         # instructions have ri_inst_fault == 0 and WriteBack overwrites
         # entry.fault on execution faults — this path is inert for them.
-        _ri_fault = inst.get("ri_inst_fault", inst.get("fault", 0))
+        _ri_fault = inst.ri_inst_fault
         if _ri_fault:
             entry.fault = FaultInfo(
                 fault_valid=True,
                 fault_code=_ri_fault,
-                fault_addr=inst.get(
-                    "ri_inst_fault_addr", inst.get("fault_addr", 0)
-                )
-                or entry.pc,
+                fault_addr=inst.ri_inst_fault_addr or entry.pc,
                 # Q31(b): the full descriptor tails (mtval2/mtinst) of an
                 # I-side two-stage fault ride the fetch fault path here
                 # (0/0 on single-stage / synthesized faults).
-                fault_addr2=inst.get("ri_inst_fault_addr2", 0),
-                fault_inst=inst.get("ri_inst_fault_inst", 0),
+                fault_addr2=inst.ri_inst_fault_addr2,
+                fault_inst=inst.ri_inst_fault_inst,
             )
-        entry.branch_type = inst.get(
-            "ri_inst_branch_type", inst.get("branch_type", 0)
-        )
-        entry.is_uncond = inst.get(
-            "ri_inst_is_uncond", inst.get("is_uncond", False)
-        )
+        entry.branch_type = inst.ri_inst_branch_type
+        entry.is_uncond = inst.ri_inst_is_uncond

@@ -20,15 +20,14 @@ ADR 0044 field notes:
     (ADR §20 G-41); echoed on LoadDCacheResp.  v1 tie-off: = idx.
   - `data` on load REQUESTS is unpopulated (F4-20: a read carries no write
     data); the D-Cache populates `data` on LoadDCacheResp.
-  - `bank_map` (List[int]): per-beat-byte bank-address key set —
-    `bank_map[i]` is the byte offset within the 64 B line of beat byte i.
-    Empty list = scalar degenerate (contiguous) case: byte i sits at
-    phys_addr + i.  v1 tie-off: always empty (scalar traffic).
+  - `bank_map`: REMOVED 2026-12-07 (user ruling) — LSQv2 §3.1 census
+    field (ADR 0044) for bank-conflict-split cflow beats, removed for
+    now because the LSQ v2 producers are unimplemented; re-add it (with
+    count/flag governance — see bankmap_pricing.md) when LSQ v2 lands.
 """
 
 from dataclasses import (
     dataclass,
-    field,
 )
 from enum import Enum
 from typing import (
@@ -86,7 +85,6 @@ class LoadToDCacheReq:
     paddr: int = 0
     size: int = 4
     data: int = 0  # UNPOPULATED on requests (F4-20); D-Cache fills resp data
-    bank_map: List[int] = field(default_factory=list)  # [] = scalar contiguous
     idx: int = 0  # LQ entry index
     is_frag1: bool = False  # True for second fragment of a split load
     memory_type: int = 0  # MemoryType enum value (0=CACHEABLE, 1=NC, 2=IO)
@@ -97,7 +95,6 @@ class LoadToDCacheReq:
             "paddr": _u64(self.paddr),
             "size": self.size,
             "data": _u64(self.data),
-            "bank_map": list(self.bank_map),
             "idx": self.idx,
             "is_frag1": bool(self.is_frag1),
             "memory_type": self.memory_type,
@@ -110,7 +107,6 @@ class LoadToDCacheReq:
             paddr=d.get("paddr", 0),
             size=d.get("size", 4),
             data=d.get("data", 0),
-            bank_map=list(d.get("bank_map", [])),
             idx=d.get("idx", 0),
             is_frag1=d.get("is_frag1", False),
             memory_type=d.get("memory_type", 0),
@@ -128,7 +124,6 @@ class StoreToDCacheReq:
     phys_addr: int = 0
     size: int = 4
     data: int = 0
-    bank_map: List[int] = field(default_factory=list)  # [] = scalar contiguous
     cbo_type: int = (
         0  # CboType enum value (0=NONE, 1=INVAL, 2=CLEAN, 3=FLUSH, 4=ZERO)
     )
@@ -142,7 +137,6 @@ class StoreToDCacheReq:
             "phys_addr": _u64(self.phys_addr),
             "size": self.size,
             "data": _u64(self.data),
-            "bank_map": list(self.bank_map),
             "cbo_type": self.cbo_type,
             "idx": self.idx,
             "is_frag1": bool(self.is_frag1),
@@ -156,7 +150,6 @@ class StoreToDCacheReq:
             phys_addr=d.get("phys_addr", 0),
             size=d.get("size", 4),
             data=d.get("data", 0),
-            bank_map=list(d.get("bank_map", [])),
             cbo_type=d.get("cbo_type", 0),
             idx=d.get("idx", 0),
             is_frag1=d.get("is_frag1", False),

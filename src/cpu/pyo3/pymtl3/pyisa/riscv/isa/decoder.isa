@@ -587,7 +587,16 @@ decode QUADRANT default Unknown::unknown() {
                     0x08: decode NF {
                         format VlWholeOp {
                             0x0: vl1re8_v({{
-                                pass
+                                # Vector whole-register load (1 register(s), 8-bit elements)
+                                vd = VD(self.machInst)
+                                rs1 = RS1(self.machInst)
+                                base_addr = xc.get_int_reg(rs1)
+                                eew = 8
+                                eewb = 1
+                                for i in range(16):
+                                    addr = base_addr + i * eewb
+                                    elem_val = xc.read_memory(addr, eewb)
+                                    xc.write_vec_element(vd, i, eew, elem_val)
                             }}, inst_flags=SimdWholeRegisterLoadOp);
                             0x1: vl2re8_v({{
                                 pass
@@ -601,7 +610,15 @@ decode QUADRANT default Unknown::unknown() {
                         }
                     }
                     0x0b: VlmOp::vlm_v({{
-                        pass
+                        # Vector mask load (byte-granular, ceil(vl/8) bytes)
+                        vd = VD(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        base_addr = xc.get_int_reg(rs1)
+                        nbytes = (vl + 7) // 8
+                        for i in range(nbytes):
+                            elem_val = xc.read_memory(base_addr + i, 1)
+                            xc.write_vec_element(vd, i, 8, elem_val)
                     }}, inst_flags=SimdUnitStrideMaskLoadOp);
                     0x10: decode NF {
                         0x00: VleOp::vle8ff_v({{
@@ -2188,18 +2205,52 @@ decode QUADRANT default Unknown::unknown() {
                         }
                     }
                     0x0b: VsmOp::vsm_v({{
-                        pass
+                        # Vector mask store (byte-granular, ceil(vl/8) bytes)
+                        vs3 = VS3(self.machInst)
+                        rs1 = RS1(self.machInst)
+                        vl = xc.get_vl()
+                        base_addr = xc.get_int_reg(rs1)
+                        nbytes = (vl + 7) // 8
+                        for i in range(nbytes):
+                            elem_val = xc.read_vec_element(vs3, i, 8)
+                            xc.write_memory(base_addr + i, 1, elem_val)
                     }}, inst_flags=SimdUnitStrideMaskStoreOp);
                 }
                 0x1: VsIndexOp::vsuxei8_v({{
-                    pass
+                    # Vector indexed unordered store (8-bit indices)
+                    vs3 = VS3(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 8
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_vec_element(vs3, i, sew)
+                        xc.write_memory(addr, eewb, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_ub[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedStoreOp);
                 0x2: decode NF {
                     format VsStrideOp {
                         0x0: vsse8_v({{
-                            pass
+                            # Vector strided store (8-bit elements)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vs3 = VS3(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 8
+                            eewb = 1
+                            for i in range(vl):
+                                addr = base_addr + i * stride
+                                elem_val = xc.read_vec_element(vs3, i, eew)
+                                xc.write_memory(addr, eewb, elem_val)
                         }}, inst_flags=SimdStridedStoreOp);
                         0x1: vssseg2e8_v({{
                             pass
@@ -2225,7 +2276,21 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x3: VsIndexOp::vsoxei8_v({{
-                    pass
+                    # Vector indexed ordered store (8-bit indices)
+                    vs3 = VS3(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 8
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_vec_element(vs3, i, sew)
+                        xc.write_memory(addr, eewb, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_ub[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedStoreOp);
@@ -2272,14 +2337,40 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x1: VsIndexOp::vsuxei16_v({{
-                    pass
+                    # Vector indexed unordered store (16-bit indices)
+                    vs3 = VS3(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 16
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_vec_element(vs3, i, sew)
+                        xc.write_memory(addr, eewb, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_uh[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedStoreOp);
                 0x2: decode NF {
                     format VsStrideOp {
                         0x0: vsse16_v({{
-                            pass
+                            # Vector strided store (16-bit elements)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vs3 = VS3(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 16
+                            eewb = 2
+                            for i in range(vl):
+                                addr = base_addr + i * stride
+                                elem_val = xc.read_vec_element(vs3, i, eew)
+                                xc.write_memory(addr, eewb, elem_val)
                         }}, inst_flags=SimdStridedStoreOp);
                         0x1: vssseg2e16_v({{
                             pass
@@ -2305,7 +2396,21 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x3: VsIndexOp::vsoxei16_v({{
-                    pass
+                    # Vector indexed ordered store (16-bit indices)
+                    vs3 = VS3(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 16
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_vec_element(vs3, i, sew)
+                        xc.write_memory(addr, eewb, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_uh[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedStoreOp);
@@ -2352,14 +2457,40 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x1: VsIndexOp::vsuxei32_v({{
-                    pass
+                    # Vector indexed unordered store (32-bit indices)
+                    vs3 = VS3(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 32
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_vec_element(vs3, i, sew)
+                        xc.write_memory(addr, eewb, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_uw[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedStoreOp);
                 0x2: decode NF {
                     format VsStrideOp {
                         0x0: vsse32_v({{
-                            pass
+                            # Vector strided store (32-bit elements)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vs3 = VS3(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 32
+                            eewb = 4
+                            for i in range(vl):
+                                addr = base_addr + i * stride
+                                elem_val = xc.read_vec_element(vs3, i, eew)
+                                xc.write_memory(addr, eewb, elem_val)
                         }}, inst_flags=SimdStridedStoreOp);
                         0x1: vssseg2e32_v({{
                             pass
@@ -2385,7 +2516,21 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x3: VsIndexOp::vsoxei32_v({{
-                    pass
+                    # Vector indexed ordered store (32-bit indices)
+                    vs3 = VS3(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 32
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_vec_element(vs3, i, sew)
+                        xc.write_memory(addr, eewb, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_uw[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedStoreOp);
@@ -2432,14 +2577,40 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x1: VsIndexOp::vsuxei64_v({{
-                    pass
+                    # Vector indexed unordered store (64-bit indices)
+                    vs3 = VS3(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 64
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_vec_element(vs3, i, sew)
+                        xc.write_memory(addr, eewb, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_ud[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedStoreOp);
                 0x2: decode NF {
                     format VsStrideOp {
                         0x0: vsse64_v({{
-                            pass
+                            # Vector strided store (64-bit elements)
+                            rs1 = RS1(self.machInst)
+                            rs2 = RS2(self.machInst)
+                            vs3 = VS3(self.machInst)
+                            vl = xc.get_vl()
+                            base_addr = xc.get_int_reg(rs1)
+                            stride = xc.get_int_reg(rs2)
+                            eew = 64
+                            eewb = 8
+                            for i in range(vl):
+                                addr = base_addr + i * stride
+                                elem_val = xc.read_vec_element(vs3, i, eew)
+                                xc.write_memory(addr, eewb, elem_val)
                         }}, inst_flags=SimdStridedStoreOp);
                         0x1: vssseg2e64_v({{
                             pass
@@ -2465,7 +2636,21 @@ decode QUADRANT default Unknown::unknown() {
                     }
                 }
                 0x3: VsIndexOp::vsoxei64_v({{
-                    pass
+                    # Vector indexed ordered store (64-bit indices)
+                    vs3 = VS3(self.machInst)
+                    vs2 = VS2(self.machInst)
+                    rs1 = RS1(self.machInst)
+                    vl = xc.get_vl()
+                    vtype = xc.get_vtype()
+                    sew = get_sew_from_vtype(vtype)
+                    base_addr = xc.get_int_reg(rs1)
+                    eew = 64
+                    eewb = sew // 8
+                    for i in range(vl):
+                        idx = xc.read_vec_element(vs2, i, eew)
+                        addr = base_addr + idx
+                        elem_val = xc.read_vec_element(vs3, i, sew)
+                        xc.write_memory(addr, eewb, elem_val)
                 }}, {{
                     EA = Rs1 + Vs2_ud[vs2ElemIdx]
                 }}, inst_flags=SimdIndexedStoreOp);
@@ -7236,30 +7421,48 @@ decode QUADRANT default Unknown::unknown() {
                         }}, OPIVI, SimdMiscOp);
                         0x1: vmv2r_v({{
                             # Vector move 2 registers
+                            # Form A (V-2.0): the phased contract
+                            # carries a single VecBits dest (no
+                            # LMUL>1), so this body copies the low
+                            # register only; the vd+1 group tail
+                            # is unimplemented until the LMUL
+                            # uop-splitting plan lands.
                             vd = VD(self.machInst)
                             vs2 = VS2(self.machInst)
                             vlen = 128
-                            elems = (vlen * 2) // 8
+                            elems = vlen // 8
                             for i in range(elems):
                                 val = xc.read_vec_element(vs2, i, 8)
                                 xc.write_vec_element(vd, i, 8, val)
                         }}, OPIVI, SimdMiscOp);
                         0x3: vmv4r_v({{
                             # Vector move 4 registers
+                            # Form A (V-2.0): the phased contract
+                            # carries a single VecBits dest (no
+                            # LMUL>1), so this body copies the low
+                            # register only; the vd+1..vd+3 group tail
+                            # is unimplemented until the LMUL
+                            # uop-splitting plan lands.
                             vd = VD(self.machInst)
                             vs2 = VS2(self.machInst)
                             vlen = 128
-                            elems = (vlen * 4) // 8
+                            elems = vlen // 8
                             for i in range(elems):
                                 val = xc.read_vec_element(vs2, i, 8)
                                 xc.write_vec_element(vd, i, 8, val)
                         }}, OPIVI, SimdMiscOp);
                         0x7: vmv8r_v({{
                             # Vector move 8 registers
+                            # Form A (V-2.0): the phased contract
+                            # carries a single VecBits dest (no
+                            # LMUL>1), so this body copies the low
+                            # register only; the vd+1..vd+7 group tail
+                            # is unimplemented until the LMUL
+                            # uop-splitting plan lands.
                             vd = VD(self.machInst)
                             vs2 = VS2(self.machInst)
                             vlen = 128
-                            elems = (vlen * 8) // 8
+                            elems = vlen // 8
                             for i in range(elems):
                                 val = xc.read_vec_element(vs2, i, 8)
                                 xc.write_vec_element(vd, i, 8, val)

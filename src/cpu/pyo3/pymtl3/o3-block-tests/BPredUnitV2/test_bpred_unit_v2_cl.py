@@ -19,7 +19,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 #: BPU v2 §1.1/A-3 `pred_target = 0` sentinel for a terminal-less FT.
-from o3.bpred_unit_v2_cl import NO_PRED_TARGET  # noqa: E402
+from o3.bpred_unit_v2_cl import ANBRow, NO_PRED_TARGET  # noqa: E402
 from o3.interfaces.bpu_btb_ifc_v2 import (  # noqa: E402
     BTBWindowRecord,
     last2byte_key,
@@ -64,18 +64,10 @@ def make_bpu_v2(
     ipred=False,
 ):
     """Build a BPredUnitV2CL DUT ready for interface calls."""
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
 
-    dut = BPredUnitV2CL(
-        cfg_cpred_type=cpred_type,
-        cfg_hist_depth=hist_depth,
-        cfg_ghr_width=ghr_width,
-        cfg_num_counters=num_counters,
-        cfg_inst_shift=inst_shift,
-        cfg_num_threads=N_TID,
-        cfg_ras_depth=ras_depth,
-        cfg_ipred_enabled=ipred,
-    )
+
+    dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(cpred_type=cpred_type, hist_depth=hist_depth, ghr_width=ghr_width, num_counters=num_counters, inst_shift=inst_shift, num_threads=N_TID, ras_depth=ras_depth, ipred_enabled=ipred))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -121,8 +113,16 @@ def ft_req(start_pc, records, tid=0):
 
 
 def predict(dut, start_pc, records, tid=0):
-    """One `predict_ft` call, exactly as BAC issues it (§1.1)."""
-    return dut.predict_ft(ft_req(start_pc, records, tid))
+    """One predict call, exactly as BAC issues it (§1.1/§1.8).
+
+    BT3-A: BAC calls the leg its own configuration selects, and so
+    does this helper -- `predict_ft_accept` armed (§1.8),
+    `predict_ft` dark (§1.1).
+    """
+    req = ft_req(start_pc, records, tid)
+    if dut._cfg_l2_enable:
+        return dut.predict_ft_accept(req)
+    return dut.predict_ft(req)
 
 
 def install(array, pc, target, br_type=BranchType.DirectCond, inst_size=1):
@@ -228,7 +228,14 @@ def predict_armed(dut, start_pc, records, tid=0):
     arm_records(dut, records, wbase, tid=tid)
     for _ in range(2):
         dut.sim_tick()
-    return dut.predict_ft(ft_req(start_pc, records, tid))
+    # BT3-A: the issue follows the dut's configuration, as BAC's
+    # call does -- this helper is also the dark comparison's driver
+    # (test_bpu_v8a_k_hist drives it on a dark dut), so the leg is
+    # selected per dut, not per helper.
+    req = ft_req(start_pc, records, tid)
+    if dut._cfg_l2_enable:
+        return dut.predict_ft_accept(req)
+    return dut.predict_ft(req)
 
 
 def row_of(dut, bb_idx):
@@ -239,19 +246,19 @@ def row_of(dut, bb_idx):
 def bitmap_of(dut, bb_idx):
     row = row_of(dut, bb_idx)
     assert row is not None, f"no row at bb_idx={bb_idx}"
-    return row["ft_bitmap"]
+    return row.ft_bitmap
 
 
 def wbase_of(dut, bb_idx):
     row = row_of(dut, bb_idx)
     assert row is not None, f"no row at bb_idx={bb_idx}"
-    return row["ft_wbase"]
+    return row.ft_wbase
 
 
 def ckpt_ghr_of(dut, bb_idx):
     row = row_of(dut, bb_idx)
     assert row is not None, f"no row at bb_idx={bb_idx}"
-    return dut.cpred_chkpt_ghr(0, row["ckpt_idx"])
+    return dut.cpred_chkpt_ghr(0, row.ckpt_idx)
 
 
 def ckpt_count(dut):
@@ -743,14 +750,14 @@ class TestL3WriteEntryOrdering:
         # Same cycle, before the tick: the row is readable and complete.
         row = row_of(b, resp.bb_idx)
         assert row is not None
-        assert row["valid"] is True
-        assert row["ft_bitmap"] == (1 << 2) | (1 << 8)
-        assert row["ckpt_idx"] >= 0
-        assert row["ft_wbase"] == 0x1000
+        assert row.valid is True
+        assert row.ft_bitmap == (1 << 2) | (1 << 8)
+        assert row.ckpt_idx >= 0
+        assert row.ft_wbase == 0x1000
         b.sim_tick()
         row2 = row_of(b, resp.bb_idx)
-        assert row2["ft_bitmap"] == (1 << 2) | (1 << 8)
-        assert row2["ckpt_idx"] == row["ckpt_idx"]
+        assert row2.ft_bitmap == (1 << 2) | (1 << 8)
+        assert row2.ckpt_idx == row.ckpt_idx
 
     def test_the_rows_checkpoint_is_the_one_the_entry_allocated(self):
         """§3.1 entry: the row's `ckpt_idx` names the checkpoint allocated at
@@ -761,7 +768,7 @@ class TestL3WriteEntryOrdering:
         resp = predict(b, 0x1000, [mk_rec(0)])
         b.sim_tick()
         row = row_of(b, resp.bb_idx)
-        assert dut_ckpt_ghr(b, row["ckpt_idx"]) == 0b11001
+        assert dut_ckpt_ghr(b, row.ckpt_idx) == 0b11001
 
 
 def dut_ckpt_ghr(dut, ckpt_idx):
@@ -987,8 +994,8 @@ class TestL4Release:
         r1 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])
         b.sim_tick()
         row = row_of(b, r0.bb_idx)
-        assert row["rasCkIdx"] == -1, "no call/return terminal => no RAS ckpt"
-        assert row["indCkIdx"] == -1, "no indirect terminal => no iPred ckpt"
+        assert row.rasCkIdx == -1, "no call/return terminal => no RAS ckpt"
+        assert row.indCkIdx == -1, "no indirect terminal => no iPred ckpt"
         commit(b, r1.bb_idx)
         b.sim_tick()
         b.sim_tick()
@@ -1527,7 +1534,7 @@ class TestL4CatchupRelease:
         from o3.bpred_unit_v2_cl import FORWARD_PROGRESS_STALL_LIMIT
 
         b = make_bpu_v2(hist_depth=4)
-        b.attach_forward_progress_views(_StubRob(0), _StubBac(False))
+        _wire_fp_views(b, _StubRob(0), _StubBac(False))
         self.alloc(b, 4)
         assert rows(b) == 4, "harness premise: the arena is saturated"
 
@@ -1560,21 +1567,21 @@ class TestL4CatchupRelease:
 
         # ROB non-empty.
         b = make_bpu_v2(hist_depth=4)
-        b.attach_forward_progress_views(_StubRob(7), _StubBac(False))
+        _wire_fp_views(b, _StubRob(7), _StubBac(False))
         self.alloc(b, 4)
         self.drive_refused(b, FORWARD_PROGRESS_STALL_LIMIT + 4)
         assert rows(b) == 4, "a ROB-full stall was misread as a deadlock"
 
         # A squash is outstanding.
         b2 = make_bpu_v2(hist_depth=4)
-        b2.attach_forward_progress_views(_StubRob(0), _StubBac(True))
+        _wire_fp_views(b2, _StubRob(0), _StubBac(True))
         self.alloc(b2, 4)
         self.drive_refused(b2, FORWARD_PROGRESS_STALL_LIMIT + 4)
         assert rows(b2) == 4, "an outstanding squash was misread as a deadlock"
 
         # Arena not saturated (no refusal is possible either).
         b3 = make_bpu_v2(hist_depth=4)
-        b3.attach_forward_progress_views(_StubRob(0), _StubBac(False))
+        _wire_fp_views(b3, _StubRob(0), _StubBac(False))
         self.alloc(b3, 2)
         for _ in range(FORWARD_PROGRESS_STALL_LIMIT + 4):
             b3.sim_tick()
@@ -1600,12 +1607,32 @@ class _StubRob:
     def __init__(self, count):
         self._state_count = [count]
 
+    def get_inflight_count(self, tid):
+        return self._state_count[tid]
+
 
 class _StubBac:
     """Minimal settled-view stand-in for BAC (`_state_pending_squash[tid]`)."""
 
     def __init__(self, pending):
         self._state_pending_squash = [None if not pending else object()]
+
+    def get_pending_squash(self, tid):
+        return self._state_pending_squash[tid]
+
+
+def _wire_fp_views(b, rob, bac):
+    """Wire the forward-progress detector's query ports to stub views."""
+    b.rob_inflight_query.method = rob.get_inflight_count
+    b.rob_inflight_query.rdy.method = lambda: True
+    b.bac_squash_query.method = bac.get_pending_squash
+    b.bac_squash_query.rdy.method = lambda: True
+
+
+def _wire_sq_ftq(b, ftq):
+    """Wire the squash-pair evaluator's query port to a real FTQ."""
+    b.sq_flush_query.method = ftq.get_sq_flush.method
+    b.sq_flush_query.rdy.method = lambda: True
 
 
 class TestL4Accounting:
@@ -1832,7 +1859,7 @@ class TestL5Kcnt:
         ]
         b = make_bpu_v2()
         for bmap, ft_off, expect in cases:
-            row = {"ft_wbase": 0x1000, "ft_bitmap": bmap}
+            row = ANBRow(ft_wbase=0x1000, ft_bitmap=bmap)
             assert (
                 b.kcnt_of(row, start_from_key(0x1000 + 2 * ft_off, 1), 1)
                 == expect
@@ -1848,7 +1875,7 @@ class TestL5Kcnt:
             for taken in (0, 1):
                 # A bitmap with k leading members below Z's slot.
                 bmap = (1 << k) - 1
-                row = {"ft_wbase": 0x1000, "ft_bitmap": bmap}
+                row = ANBRow(ft_wbase=0x1000, ft_bitmap=bmap)
                 got = b.gprime_of(row, h0, k, taken)
                 want = ((h0 << (k + 1)) | taken) & ((1 << 20) - 1)
                 assert (
@@ -1860,7 +1887,7 @@ class TestL5Kcnt:
         branch's BB has no members in its window, so its pushed bits live in
         another row."""
         b = make_bpu_v2()
-        row = {"ft_wbase": 0x1000, "ft_bitmap": 0xFFFF}
+        row = ANBRow(ft_wbase=0x1000, ft_bitmap=0xFFFF)
         # Same window: the popcount applies.
         assert b.kcnt_of(row, start_from_key(0x1000 + 2 * 3, 1), 1) == 3
         # A DIFFERENT window: the guard forces 0, not 0xFFFF's popcount.
@@ -1882,8 +1909,8 @@ class TestL5Kcnt:
         b.sim_tick()
         b.sim_tick()
         row = row_of(b, r_n.bb_idx)
-        assert row["ft_bitmap"] == 0b10101
-        assert row["ckpt_idx"] >= 0
+        assert row.ft_bitmap == 0b10101
+        assert row.ckpt_idx >= 0
 
         # Z = the member at slot 2.  ONE member (slot 0) is below it, so
         # k_cnt = 1 and the spec formula gives g' = (H0 << 2) | taken.
@@ -2111,7 +2138,7 @@ class TestOneOwnerBothPoolsSameAnchor:
     def _three_rows(b):
         """Anchor row r0 plus two younger rows; 3 rows / 3 ckpts live."""
         r_n = predict(b, 0x1000, [mk_rec(0)])
-        anchor_ckpt = row_of(b, r_n.bb_idx)["ckpt_idx"]
+        anchor_ckpt = row_of(b, r_n.bb_idx).ckpt_idx
         b.sim_tick()
         predict(b, 0x2000, [mk_rec(0)])
         b.sim_tick()
@@ -2249,7 +2276,7 @@ class TestOneOwnerBothPoolsSameAnchor:
             ckpt_count(b) == 3
         ), "a tail anchor must free ZERO ckpts (same anchor, same nothing)"
         assert [req.ckpt_idx for (req,) in cpred_seen] == [
-            row_of(b, tail)["ckpt_idx"]
+            row_of(b, tail).ckpt_idx
         ], "the port is still issued (it truncates strictly-younger only)"
 
 
@@ -2681,16 +2708,16 @@ class TestI4ReleaseAccountingAssert:
         # real release would.
         row = b.hist_get_by_index(r0.bb_idx)
         assert (
-            row["ckpt_idx"] is not None and row["ckpt_idx"] >= 0
+            row.ckpt_idx is not None and row.ckpt_idx >= 0
         ), f"harness premise: the row has a checkpoint ({row['ckpt_idx']})"
         assert (
-            b.cpred_chkpt_ghr(0, row["ckpt_idx"]) is not None
+            b.cpred_chkpt_ghr(0, row.ckpt_idx) is not None
         ), "harness premise: the checkpoint image is live before the release"
         b.cpred.chkpt_release_head(0)
         b.sim_tick()
         b.sim_tick()
         assert (
-            b.cpred_chkpt_ghr(0, row["ckpt_idx"]) is None
+            b.cpred_chkpt_ghr(0, row.ckpt_idx) is None
         ), "harness premise: the checkpoint image is gone"
         squash(
             b,
@@ -2893,9 +2920,10 @@ class TestSquashOrphanGate:
     @staticmethod
     def _mk_ftq():
         """A real FTQCL the BPU can read its flush records from."""
-        from o3.ftq_cl import FTQCL
+        from o3.ftq_cl import FTQCL, FTQCfg
 
-        ftq = FTQCL(cfg_ftq_entries=16, cfg_max_threads=1)
+
+        ftq = FTQCL(cfg=FTQCfg(ftq_entries=16, max_threads=1))
         ftq.apply(DefaultPassGroup())
         ftq.sim_reset()
         return ftq
@@ -2955,7 +2983,7 @@ class TestSquashOrphanGate:
 
         b = make_bpu_v2(hist_depth=2)
         ftq = self._mk_ftq()
-        b.attach_sq_pair_ftq(ftq)
+        _wire_sq_ftq(b, ftq)
         r0 = predict(b, 0x1000, [mk_rec(0, target=0x2000)])
         self._tick(b, ftq)
         r1 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])
@@ -2987,7 +3015,7 @@ class TestSquashOrphanGate:
         rows, live 14/32) and MUST pass."""
         b = make_bpu_v2(hist_depth=4)
         ftq = self._mk_ftq()
-        b.attach_sq_pair_ftq(ftq)
+        _wire_sq_ftq(b, ftq)
         rows_ = []
         for i in range(4):
             rows_.append(
@@ -3026,7 +3054,7 @@ class TestSquashOrphanGate:
         broken, r2 or r3 lands in pending)."""
         b = make_bpu_v2(hist_depth=4)
         ftq = self._mk_ftq()
-        b.attach_sq_pair_ftq(ftq)
+        _wire_sq_ftq(b, ftq)
         rows_ = []
         for i in range(4):
             rows_.append(
@@ -3065,7 +3093,7 @@ class TestSquashOrphanGate:
         the clear-path is pinned independently of the saturation clause)."""
         b = make_bpu_v2(hist_depth=2)
         ftq = self._mk_ftq()
-        b.attach_sq_pair_ftq(ftq)
+        _wire_sq_ftq(b, ftq)
         r0 = predict(b, 0x1000, [mk_rec(0, target=0x2000)])
         self._tick(b, ftq)
         r1 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])

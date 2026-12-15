@@ -14,6 +14,9 @@ Mirrors gem5 C++ O3's RiscvISA::miscRegFile design:
 
 import os
 import sys
+from typing import List, Optional, Tuple
+
+from dataclasses import dataclass, field
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -28,8 +31,15 @@ from pymtl3 import (
     update_ff,
 )
 
-from .interfaces.types import VMContext
+from .interfaces.inst_snapshot_ifc import TriggerData
+from .interfaces.types import TrapUpdateSet, VMContext
 from .params import O3Params as P
+
+# TriggerData (one hardware trigger slot, tdata1/tdata2/tdata3) is
+# defined in interfaces/inst_snapshot_ifc.py with the snapshot it
+# rides on (S-A, 2026-12-05); it is carried here as _state_triggers
+# storage and returned by the read_triggers snapshot method.
+
 
 # ---------------------------------------------------------------------------
 # CSR number constants (subset of RISC-V CSR address space)
@@ -325,9 +335,605 @@ TRAP_WRITE_KEYS = (
     0x643,  # htval (delegated hypervisor)
     0x64A,  # htinst (delegated hypervisor)
     MISCREG_PRV_KEY,  # priv_mode (gem5 MISCREG key)
+    0xC20,  # vl (V-2.6: the vsetvl writeback pair)
+    0xC21,  # vtype (V-2.6)
 )
-# R_FV02 forces the loop bound to the literal 12; keep table/bound in sync.
-assert len(TRAP_WRITE_KEYS) == 12
+# R_FV02 forces the loop bound to the literal 14; keep table/bound in sync.
+assert len(TRAP_WRITE_KEYS) == 14
+
+# Slot indices into TrapUpdateSet / TrapWriteSlot (TRAP_WRITE_KEYS
+# positions), named for the producer/consumer sites (dict
+# elimination F2 — the carrier is the fixed-shape record, keyed
+# access is by slot index, never by CSR number).
+TRAP_IDX_MSTATUS = 0  # 0x300
+TRAP_IDX_MEPC = 1  # 0x341
+TRAP_IDX_MCAUSE = 2  # 0x342
+TRAP_IDX_MTVAL = 3  # 0x343
+TRAP_IDX_MTINST = 4  # 0x34A
+TRAP_IDX_MTVAL2 = 5  # 0x34B
+TRAP_IDX_SEPC = 6  # 0x141
+TRAP_IDX_SCAUSE = 7  # 0x142
+TRAP_IDX_STVAL = 8  # 0x143
+TRAP_IDX_HTVAL = 9  # 0x643
+TRAP_IDX_HTINST = 10  # 0x64A
+TRAP_IDX_PRV = 11  # MISCREG_PRV_KEY
+TRAP_IDX_VL = 12  # 0xC20
+TRAP_IDX_VTYPE = 13  # 0xC21
+
+
+@dataclass
+class TrapWriteSlot:
+    """R-5 (B.3): the typed form of the buffered trap_write payload
+    (was a (tid, {csr_num: value}) tuple in _pending_trap_write).
+    values/present are indexed by TRAP_WRITE_KEYS position — the
+    producer filters the caller's dict to exactly those 14 keys."""
+
+    tid: int = 0
+    values: List[int] = field(default_factory=lambda: [0] * 14)
+    present: List[bool] = field(default_factory=lambda: [False] * 14)
+
+
+# ---------------------------------------------------------------------------
+# Dict elimination F1 (Route D): CSR storage, Form B EXPANDED.
+#
+# _state_csr was List[Dict[int, int]]; it is now List[CSRState] — one
+# field per storage slot, per the whss5-verified field census
+# (csr_formb_fieldcensus.md section 7): 40 scalar fields + the
+# mhpmevent[29] and pmpaddr[16] arrays + the 3 vector CSRs + marchid +
+# the 5 renamed/synthetic MISCREG keys (fields BESIDE the decode switch
+# — they never arrive via a CSR instruction's csr_num) = 51 fields,
+# 94 storage slots.  The two present_* words are the dict form's key
+# presence, carried as a bitmask over CSR_STORAGE_KEYS positions:
+# presence is observable (the TB backdoor's has() and the cosim raw
+# compare distinguish "never written" from "written 0"), so it is part
+# of the storage contract, not an implementation detail.
+#
+# Access is ONLY through csr_state_read / csr_state_write below: the
+# decode switch covers every storage-backed number in _CSR_INFO (all
+# 166 entries are accounted for in csr_decode_guard.py); a number with
+# no slot reads 0 and its write is dropped (no storage) — Spike's
+# csrmap-miss at the storage layer.  The guest-visible trap for an
+# unimplemented number lives one layer up, in FUPool's legality table,
+# exactly as before (the dict form's absorb-and-readback at these bare
+# ports was guest-unreachable).  The two pre-existing Spike divergences
+# are PRESERVED: mhpmevent3-31 writes read back (Spike masks them to 0
+# without Sscofpmf) and the odd pmpcfg words 0x3A1/0x3A3 store/read
+# back (Spike registers only the even words on RV64).
+# ---------------------------------------------------------------------------
+
+# The 94 storage keys in decode order; a key's position is its
+# presence-bit index (present_lo covers 0-63, present_hi 64-93).
+CSR_STORAGE_KEYS = (
+    0x003,  # 0: fcsr composite (FP fold target)
+    0x300,  # 1: mstatus
+    0x301,  # 2: misa
+    0x302,  # 3: medeleg
+    0x303,  # 4: mideleg
+    0x304,  # 5: mie
+    0x305,  # 6: mtvec
+    0x306,  # 7: mcounteren
+    0x30A,  # 8: menvcfg
+    0x310,  # 9: mstatush
+    0x320,  # 10: mcountinhibit
+    0x340,  # 11: mscratch
+    0x341,  # 12: mepc
+    0x342,  # 13: mcause
+    0x343,  # 14: mtval
+    0x344,  # 15: mip
+    0x34A,  # 16: mtinst
+    0x34B,  # 17: mtval2
+    0x105,  # 18: stvec
+    0x106,  # 19: scounteren
+    0x140,  # 20: sscratch
+    0x141,  # 21: sepc
+    0x142,  # 22: scause
+    0x143,  # 23: stval
+    0x180,  # 24: satp
+    0x200,  # 25: vsstatus
+    0x205,  # 26: vstvec
+    0x241,  # 27: vsepc
+    0x242,  # 28: vscause
+    0x243,  # 29: vstval
+    0x280,  # 30: vsatp
+    0x600,  # 31: hstatus
+    0x60A,  # 32: henvcfg
+    0x643,  # 33: htval
+    0x64A,  # 34: htinst
+    0x680,  # 35: hgatp
+    0x3A0,  # 36: pmpcfg0
+    0x3A1,  # 37: pmpcfg1 (odd word: model stores it; Spike divergence)
+    0x3A2,  # 38: pmpcfg2
+    0x3A3,  # 39: pmpcfg3 (odd word: model stores it; Spike divergence)
+) + tuple(range(0x323, 0x340)) + tuple(range(0x3B0, 0x3C0)) + (
+    # 40-68: mhpmevent3-31 (0x323-0x33F) -> mhpmevent[key - 0x323]
+    # 69-84: pmpaddr0-15 (0x3B0-0x3BF) -> pmpaddr[key - 0x3B0]
+    0xC20,  # 85: vl
+    0xC21,  # 86: vtype
+    0xC22,  # 87: vlenb
+    0xF12,  # 88: marchid
+    MISCREG_PRV_KEY,  # 89: prv (synthetic)
+    2,  # 90: MISCREG_STATUS (synthetic)
+    4,  # 91: MISCREG_SEPC (synthetic)
+    5,  # 92: MISCREG_MCAUSE (synthetic)
+    16,  # 93: MISCREG_MTVEC (synthetic)
+)
+assert len(CSR_STORAGE_KEYS) == 94
+
+
+@dataclass
+class CSRState:
+    """One thread's committed CSR storage (Form B expanded).
+
+    Field set per csr_formb_fieldcensus.md section 7 (51 value fields);
+    present_lo/present_hi carry the former dict's key presence over
+    CSR_STORAGE_KEYS (see the block comment above)."""
+
+    fcsr: int = 0
+    mstatus: int = 0
+    misa: int = 0
+    medeleg: int = 0
+    mideleg: int = 0
+    mie: int = 0
+    mtvec: int = 0
+    mcounteren: int = 0
+    menvcfg: int = 0
+    mstatush: int = 0
+    mcountinhibit: int = 0
+    mscratch: int = 0
+    mepc: int = 0
+    mcause: int = 0
+    mtval: int = 0
+    mip: int = 0
+    mtinst: int = 0
+    mtval2: int = 0
+    stvec: int = 0
+    scounteren: int = 0
+    sscratch: int = 0
+    sepc: int = 0
+    scause: int = 0
+    stval: int = 0
+    satp: int = 0
+    vsstatus: int = 0
+    vstvec: int = 0
+    vsepc: int = 0
+    vscause: int = 0
+    vstval: int = 0
+    vsatp: int = 0
+    hstatus: int = 0
+    henvcfg: int = 0
+    htval: int = 0
+    htinst: int = 0
+    hgatp: int = 0
+    pmpcfg0: int = 0
+    pmpcfg1: int = 0
+    pmpcfg2: int = 0
+    pmpcfg3: int = 0
+    mhpmevent: List[int] = field(default_factory=lambda: [0] * 29)
+    pmpaddr: List[int] = field(default_factory=lambda: [0] * 16)
+    vl: int = 0
+    vtype: int = 0
+    vlenb: int = 0
+    marchid: int = 0
+    prv: int = 0
+    miscreg_status: int = 0
+    miscreg_sepc: int = 0
+    miscreg_mcause: int = 0
+    miscreg_mtvec: int = 0
+    present_lo: int = 0
+    present_hi: int = 0
+
+
+def _csr_mark_present(state, slot):
+    if slot < 64:
+        state.present_lo = state.present_lo | (1 << slot)
+    else:
+        state.present_hi = state.present_hi | (1 << (slot - 64))
+
+
+def csr_slot_index(csr_num):
+    """CSR_STORAGE_KEYS position of csr_num's slot, or -1 when the
+    number has no storage slot (view/fold/computed/trigger/unimplemented
+    — see csr_decode_guard.py for the full accounting)."""
+    if csr_num == 0x003:
+        return 0
+    elif csr_num == 0x300:
+        return 1
+    elif csr_num == 0x301:
+        return 2
+    elif csr_num == 0x302:
+        return 3
+    elif csr_num == 0x303:
+        return 4
+    elif csr_num == 0x304:
+        return 5
+    elif csr_num == 0x305:
+        return 6
+    elif csr_num == 0x306:
+        return 7
+    elif csr_num == 0x30A:
+        return 8
+    elif csr_num == 0x310:
+        return 9
+    elif csr_num == 0x320:
+        return 10
+    elif csr_num == 0x340:
+        return 11
+    elif csr_num == 0x341:
+        return 12
+    elif csr_num == 0x342:
+        return 13
+    elif csr_num == 0x343:
+        return 14
+    elif csr_num == 0x344:
+        return 15
+    elif csr_num == 0x34A:
+        return 16
+    elif csr_num == 0x34B:
+        return 17
+    elif csr_num == 0x105:
+        return 18
+    elif csr_num == 0x106:
+        return 19
+    elif csr_num == 0x140:
+        return 20
+    elif csr_num == 0x141:
+        return 21
+    elif csr_num == 0x142:
+        return 22
+    elif csr_num == 0x143:
+        return 23
+    elif csr_num == 0x180:
+        return 24
+    elif csr_num == 0x200:
+        return 25
+    elif csr_num == 0x205:
+        return 26
+    elif csr_num == 0x241:
+        return 27
+    elif csr_num == 0x242:
+        return 28
+    elif csr_num == 0x243:
+        return 29
+    elif csr_num == 0x280:
+        return 30
+    elif csr_num == 0x600:
+        return 31
+    elif csr_num == 0x60A:
+        return 32
+    elif csr_num == 0x643:
+        return 33
+    elif csr_num == 0x64A:
+        return 34
+    elif csr_num == 0x680:
+        return 35
+    elif csr_num == 0x3A0:
+        return 36
+    elif csr_num == 0x3A1:
+        return 37
+    elif csr_num == 0x3A2:
+        return 38
+    elif csr_num == 0x3A3:
+        return 39
+    elif 0x323 <= csr_num <= 0x33F:
+        return 40 + (csr_num - 0x323)
+    elif 0x3B0 <= csr_num <= 0x3BF:
+        return 69 + (csr_num - 0x3B0)
+    elif csr_num == 0xC20:
+        return 85
+    elif csr_num == 0xC21:
+        return 86
+    elif csr_num == 0xC22:
+        return 87
+    elif csr_num == 0xF12:
+        return 88
+    elif csr_num == MISCREG_PRV_KEY:
+        return 89
+    elif csr_num == 2:
+        return 90
+    elif csr_num == 4:
+        return 91
+    elif csr_num == 5:
+        return 92
+    elif csr_num == 16:
+        return 93
+    return -1
+
+
+def csr_state_read(state, csr_num):
+    """The storage read (the dict form's .get(csr_num, 0)): the field
+    for a storage-backed number, 0 for any number without a slot."""
+    if csr_num == 0x003:
+        return state.fcsr
+    elif csr_num == 0x300:
+        return state.mstatus
+    elif csr_num == 0x301:
+        return state.misa
+    elif csr_num == 0x302:
+        return state.medeleg
+    elif csr_num == 0x303:
+        return state.mideleg
+    elif csr_num == 0x304:
+        return state.mie
+    elif csr_num == 0x305:
+        return state.mtvec
+    elif csr_num == 0x306:
+        return state.mcounteren
+    elif csr_num == 0x30A:
+        return state.menvcfg
+    elif csr_num == 0x310:
+        return state.mstatush
+    elif csr_num == 0x320:
+        return state.mcountinhibit
+    elif csr_num == 0x340:
+        return state.mscratch
+    elif csr_num == 0x341:
+        return state.mepc
+    elif csr_num == 0x342:
+        return state.mcause
+    elif csr_num == 0x343:
+        return state.mtval
+    elif csr_num == 0x344:
+        return state.mip
+    elif csr_num == 0x34A:
+        return state.mtinst
+    elif csr_num == 0x34B:
+        return state.mtval2
+    elif csr_num == 0x105:
+        return state.stvec
+    elif csr_num == 0x106:
+        return state.scounteren
+    elif csr_num == 0x140:
+        return state.sscratch
+    elif csr_num == 0x141:
+        return state.sepc
+    elif csr_num == 0x142:
+        return state.scause
+    elif csr_num == 0x143:
+        return state.stval
+    elif csr_num == 0x180:
+        return state.satp
+    elif csr_num == 0x200:
+        return state.vsstatus
+    elif csr_num == 0x205:
+        return state.vstvec
+    elif csr_num == 0x241:
+        return state.vsepc
+    elif csr_num == 0x242:
+        return state.vscause
+    elif csr_num == 0x243:
+        return state.vstval
+    elif csr_num == 0x280:
+        return state.vsatp
+    elif csr_num == 0x600:
+        return state.hstatus
+    elif csr_num == 0x60A:
+        return state.henvcfg
+    elif csr_num == 0x643:
+        return state.htval
+    elif csr_num == 0x64A:
+        return state.htinst
+    elif csr_num == 0x680:
+        return state.hgatp
+    elif csr_num == 0x3A0:
+        return state.pmpcfg0
+    elif csr_num == 0x3A1:
+        return state.pmpcfg1
+    elif csr_num == 0x3A2:
+        return state.pmpcfg2
+    elif csr_num == 0x3A3:
+        return state.pmpcfg3
+    elif 0x323 <= csr_num <= 0x33F:
+        return state.mhpmevent[csr_num - 0x323]
+    elif 0x3B0 <= csr_num <= 0x3BF:
+        return state.pmpaddr[csr_num - 0x3B0]
+    elif csr_num == 0xC20:
+        return state.vl
+    elif csr_num == 0xC21:
+        return state.vtype
+    elif csr_num == 0xC22:
+        return state.vlenb
+    elif csr_num == 0xF12:
+        return state.marchid
+    elif csr_num == MISCREG_PRV_KEY:
+        return state.prv
+    elif csr_num == 2:
+        return state.miscreg_status
+    elif csr_num == 4:
+        return state.miscreg_sepc
+    elif csr_num == 5:
+        return state.miscreg_mcause
+    elif csr_num == 16:
+        return state.miscreg_mtvec
+    return 0
+
+
+def csr_state_write(state, csr_num, value):
+    """The storage write (the dict form's _state_csr[tid][csr_num] =
+    value): the field store + presence bit for a storage-backed
+    number; a number without a slot is dropped (no storage — the
+    storage layer's csrmap-miss; see the block comment above)."""
+    if csr_num == 0x003:
+        state.fcsr = value
+        _csr_mark_present(state, 0)
+    elif csr_num == 0x300:
+        state.mstatus = value
+        _csr_mark_present(state, 1)
+    elif csr_num == 0x301:
+        state.misa = value
+        _csr_mark_present(state, 2)
+    elif csr_num == 0x302:
+        state.medeleg = value
+        _csr_mark_present(state, 3)
+    elif csr_num == 0x303:
+        state.mideleg = value
+        _csr_mark_present(state, 4)
+    elif csr_num == 0x304:
+        state.mie = value
+        _csr_mark_present(state, 5)
+    elif csr_num == 0x305:
+        state.mtvec = value
+        _csr_mark_present(state, 6)
+    elif csr_num == 0x306:
+        state.mcounteren = value
+        _csr_mark_present(state, 7)
+    elif csr_num == 0x30A:
+        state.menvcfg = value
+        _csr_mark_present(state, 8)
+    elif csr_num == 0x310:
+        state.mstatush = value
+        _csr_mark_present(state, 9)
+    elif csr_num == 0x320:
+        state.mcountinhibit = value
+        _csr_mark_present(state, 10)
+    elif csr_num == 0x340:
+        state.mscratch = value
+        _csr_mark_present(state, 11)
+    elif csr_num == 0x341:
+        state.mepc = value
+        _csr_mark_present(state, 12)
+    elif csr_num == 0x342:
+        state.mcause = value
+        _csr_mark_present(state, 13)
+    elif csr_num == 0x343:
+        state.mtval = value
+        _csr_mark_present(state, 14)
+    elif csr_num == 0x344:
+        state.mip = value
+        _csr_mark_present(state, 15)
+    elif csr_num == 0x34A:
+        state.mtinst = value
+        _csr_mark_present(state, 16)
+    elif csr_num == 0x34B:
+        state.mtval2 = value
+        _csr_mark_present(state, 17)
+    elif csr_num == 0x105:
+        state.stvec = value
+        _csr_mark_present(state, 18)
+    elif csr_num == 0x106:
+        state.scounteren = value
+        _csr_mark_present(state, 19)
+    elif csr_num == 0x140:
+        state.sscratch = value
+        _csr_mark_present(state, 20)
+    elif csr_num == 0x141:
+        state.sepc = value
+        _csr_mark_present(state, 21)
+    elif csr_num == 0x142:
+        state.scause = value
+        _csr_mark_present(state, 22)
+    elif csr_num == 0x143:
+        state.stval = value
+        _csr_mark_present(state, 23)
+    elif csr_num == 0x180:
+        state.satp = value
+        _csr_mark_present(state, 24)
+    elif csr_num == 0x200:
+        state.vsstatus = value
+        _csr_mark_present(state, 25)
+    elif csr_num == 0x205:
+        state.vstvec = value
+        _csr_mark_present(state, 26)
+    elif csr_num == 0x241:
+        state.vsepc = value
+        _csr_mark_present(state, 27)
+    elif csr_num == 0x242:
+        state.vscause = value
+        _csr_mark_present(state, 28)
+    elif csr_num == 0x243:
+        state.vstval = value
+        _csr_mark_present(state, 29)
+    elif csr_num == 0x280:
+        state.vsatp = value
+        _csr_mark_present(state, 30)
+    elif csr_num == 0x600:
+        state.hstatus = value
+        _csr_mark_present(state, 31)
+    elif csr_num == 0x60A:
+        state.henvcfg = value
+        _csr_mark_present(state, 32)
+    elif csr_num == 0x643:
+        state.htval = value
+        _csr_mark_present(state, 33)
+    elif csr_num == 0x64A:
+        state.htinst = value
+        _csr_mark_present(state, 34)
+    elif csr_num == 0x680:
+        state.hgatp = value
+        _csr_mark_present(state, 35)
+    elif csr_num == 0x3A0:
+        state.pmpcfg0 = value
+        _csr_mark_present(state, 36)
+    elif csr_num == 0x3A1:
+        state.pmpcfg1 = value
+        _csr_mark_present(state, 37)
+    elif csr_num == 0x3A2:
+        state.pmpcfg2 = value
+        _csr_mark_present(state, 38)
+    elif csr_num == 0x3A3:
+        state.pmpcfg3 = value
+        _csr_mark_present(state, 39)
+    elif 0x323 <= csr_num <= 0x33F:
+        state.mhpmevent[csr_num - 0x323] = value
+        _csr_mark_present(state, 40 + (csr_num - 0x323))
+    elif 0x3B0 <= csr_num <= 0x3BF:
+        state.pmpaddr[csr_num - 0x3B0] = value
+        _csr_mark_present(state, 69 + (csr_num - 0x3B0))
+    elif csr_num == 0xC20:
+        state.vl = value
+        _csr_mark_present(state, 85)
+    elif csr_num == 0xC21:
+        state.vtype = value
+        _csr_mark_present(state, 86)
+    elif csr_num == 0xC22:
+        state.vlenb = value
+        _csr_mark_present(state, 87)
+    elif csr_num == 0xF12:
+        state.marchid = value
+        _csr_mark_present(state, 88)
+    elif csr_num == MISCREG_PRV_KEY:
+        state.prv = value
+        _csr_mark_present(state, 89)
+    elif csr_num == 2:
+        state.miscreg_status = value
+        _csr_mark_present(state, 90)
+    elif csr_num == 4:
+        state.miscreg_sepc = value
+        _csr_mark_present(state, 91)
+    elif csr_num == 5:
+        state.miscreg_mcause = value
+        _csr_mark_present(state, 92)
+    elif csr_num == 16:
+        state.miscreg_mtvec = value
+        _csr_mark_present(state, 93)
+
+
+def csr_state_lookup(state, csr_num):
+    """Python-side (TB / cosim readout): the dict form's
+    (csr_num in d, d.get(csr_num, 0)) pair, presence included."""
+    slot = csr_slot_index(csr_num)
+    if slot < 0:
+        return (False, 0)
+    if slot < 64:
+        present = (state.present_lo >> slot) & 1
+    else:
+        present = (state.present_hi >> (slot - 64)) & 1
+    return (present == 1, csr_state_read(state, csr_num))
+
+
+def csr_state_to_dict(state):
+    """Python-side (cosim readout): the former raw dict exactly —
+    {key: value} over the present slots only, so the M11 raw-storage
+    compare sees the identical key set the dict form produced."""
+    d = {}
+    for slot in range(94):
+        key = CSR_STORAGE_KEYS[slot]
+        if slot < 64:
+            present = (state.present_lo >> slot) & 1
+        else:
+            present = (state.present_hi >> (slot - 64)) & 1
+        if present == 1:
+            d[key] = csr_state_read(state, key)
+    return d
 
 # Gap 2 (plan-set 2026-11-11 revision round 2): CSR keys whose writes
 # affect TRANSLATION and therefore bump the translation-CSR generation
@@ -396,6 +1002,15 @@ TINFO_DEFAULT = (
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class CSRFileCfg:
+    max_threads: int = P.MaxThreads
+    num_arch_int_regs: int = P.NumArchIntRegs
+    num_phys_fflags: int = P.NumPhysFFlagsRegs
+    num_fflags_read_ports: int = P.ReadPorts_FFlags
+    num_fflags_write_ports: int = P.WritePorts_FFlags
+
+
 class CSRFileCL(Component):
     """CSR File -- Cycle-Level component.
 
@@ -403,8 +1018,9 @@ class CSRFileCL(Component):
     ADR 0050 (D9 revision) mapped fflags access.
 
     State invariants:
-      - _state_csr[tid] is a dict of {csr_num: value}, written only by
-        @update_ff (up_csr_write)
+      - _state_csr[tid] is a CSRState (Form B expanded field storage,
+        dict elimination F1), written only by @update_ff (up_csr_write)
+        through csr_state_write
       - _pending_write is written by CalleeIfcCL write method, consumed/
         cleared by @update_ff (single slot, per ADR 0011)
       - D9 (revised by ADR 0050, 2026-09-28): _state_fflags[phys_idx] —
@@ -431,17 +1047,23 @@ class CSRFileCL(Component):
         # the committed value: renaming never overwrites a committed reg
         # (the old phys is freed only at commit, when the arch map moves
         # to the new phys), so the mapped read is semantically exact.
-        _fa = getattr(s.fflags_arch_read, "method", None)
+        # Call the port itself, defensively (try/except), as
+        # before: wired in the core it returns the mapped flat
+        # index; unwired (standalone block tests) the placeholder
+        # call raises and the fallback below serves. The port
+        # call dispatches through the port's method chain to the
+        # same underlying callable, so a test stub assigned at
+        # .method.method is reached unchanged. (The previous
+        # getattr/hasattr discrimination is outside the dialect;
+        # an rdy-side guard is NOT equivalent - the stub form
+        # wires no rdy.)
         _flat = None
-        if _fa is not None:
-            _fn = _fa.method if hasattr(_fa, "method") else _fa
-            if _fn is not None:
-                try:
-                    _v = _fn(tid)
-                    if _v is not None:
-                        _flat = _v
-                except Exception:
-                    _flat = None
+        try:
+            _v = s.fflags_arch_read()
+            if _v is not None:
+                _flat = _v
+        except Exception:
+            _flat = None
         if _flat is None:
             # Port unwired (standalone block tests): the reset arch
             # mapping is phys 0 of the fflags class.
@@ -473,53 +1095,37 @@ class CSRFileCL(Component):
         # the rebase anchor, so reads return the last written base
         # (0 if never written) -- the pre-CL-5 storage behaviour,
         # harmless in unit scope.
-        _p = getattr(s.instret_count_read, "method", None)
-        _fn = None
-        if _p is not None:
-            _fn = _p.method if hasattr(_p, "method") else _p
-        if _fn is not None:
-            try:
-                _v = _fn(tid)
-                if _v is not None:
-                    return _v
-            except Exception:
-                pass
+        try:
+            _v = s.instret_count_read()
+            if _v is not None:
+                return _v
+        except Exception:
+            pass
         return s._instret_base_count[tid]
 
-    def construct(
-        s,
-        cfg_max_threads=P.MaxThreads,
-        cfg_num_arch_int_regs=P.NumArchIntRegs,
-        cfg_num_phys_fflags=P.NumPhysFFlagsRegs,
-        cfg_num_fflags_read_ports=P.ReadPorts_FFlags,
-        cfg_num_fflags_write_ports=P.WritePorts_FFlags,
-    ):
-        s._cfg_max_threads = cfg_max_threads
+    def construct(s, cfg: CSRFileCfg = CSRFileCfg()):
+        s._cfg_max_threads = cfg.max_threads
         # WS-2: E-ness derives HERE from WS-1's resolved int count --
         # no second E flag anywhere in the model path.  The seed is
         # the fixed point of legalize_misa_storage under this config
         # and the fallback wherever live misa is read before any write.
-        s._cfg_num_arch_int_regs = cfg_num_arch_int_regs
+        s._cfg_num_arch_int_regs = cfg.num_arch_int_regs
         s._cfg_misa_default = misa_seed_for_num_arch_int_regs(
-            cfg_num_arch_int_regs
+            cfg.num_arch_int_regs
         )
         # D9: physical fflags SRAM depth + port counts (pymtl3 params).
-        s._cfg_num_phys_fflags = cfg_num_phys_fflags
-        s._cfg_num_fflags_read_ports = cfg_num_fflags_read_ports
-        s._cfg_num_fflags_write_ports = cfg_num_fflags_write_ports
+        s._cfg_num_phys_fflags = cfg.num_phys_fflags
+        s._cfg_num_fflags_read_ports = cfg.num_fflags_read_ports
+        s._cfg_num_fflags_write_ports = cfg.num_fflags_write_ports
 
-        # Per-thread CSR storage (sparse dict)
-        # R_FV12: use const_func to create list of empty dicts (dict() is a
-        # function call, not a constant expression). The const_func is pure
-        # (no s.* writes, no ifc calls, no comprehensions, has return).
-        # R_FV08: explicit loop (not list comp) to avoid "dynamic alloc" flag.
+        # Per-thread CSR storage (Form B expanded: one CSRState
+        # record per thread — see the module-level CSRState block).
+        # R_FV12: use const_func to create the list. The const_func is pure
+        # (no s.* writes, no ifc calls, has return).
         # R_FV02: range bound is s._cfg_max_threads (cfg_ variable, accepted).
         # cl_check: const_func
-        def _make_csr_storage():
-            result = [None] * s._cfg_max_threads
-            for i in range(s._cfg_max_threads):
-                result[i] = {}
-            return result
+        def _make_csr_storage() -> List[CSRState]:
+            return [CSRState() for i in range(s._cfg_max_threads)]
 
         s._state_csr = _make_csr_storage()
 
@@ -569,7 +1175,7 @@ class CSRFileCL(Component):
 
         # Trigger module state (plan-set Problem 1, GRILL DECISION 1).
         # Per-thread: _state_tselect[tid] = selected slot index (0..3);
-        # _state_triggers[tid][slot] = {"tdata1", "tdata2", "tdata3"}.
+        # _state_triggers[tid][slot] = TriggerData(tdata1, tdata2, tdata3).
         # tdata1 is the WARL-legalized value (type=15 disabled on reset).
         # Only @update_ff (up_csr_write) mutates this — CSR writes are
         # buffered in _pending_write and applied here, so reads
@@ -633,18 +1239,24 @@ class CSRFileCL(Component):
             return [0] * s._cfg_max_threads
 
         # cl_check: const_func
-        def _make_triggers_state():
-            result = [None] * s._cfg_max_threads
-            for tid in range(s._cfg_max_threads):
-                slots = [None] * 4  # TRIGGER_COUNT
-                for slot in range(4):
-                    slots[slot] = {
-                        "tdata1": (0xF << 60),  # type=15 disabled
-                        "tdata2": 0,
-                        "tdata3": 0,
-                    }
-                result[tid] = slots
-            return result
+        def _make_triggers_state() -> List[List[TriggerData]]:
+            return [
+                [
+                    TriggerData(
+                        tdata1=(0xF << 60),  # type=15 disabled
+                        tdata2=0,
+                        tdata3=0,
+                    )
+                    for slot in range(4)  # TRIGGER_COUNT
+                ]
+                for tid in range(s._cfg_max_threads)
+            ]
+
+        # cl_check: const_func
+        def _make_trigger_data(tdata1, tdata2, tdata3):
+            return TriggerData(
+                tdata1=tdata1, tdata2=tdata2, tdata3=tdata3
+            )
 
         s._make_triggers_state = _make_triggers_state
         s._state_tselect = _make_tselect_state()
@@ -652,9 +1264,9 @@ class CSRFileCL(Component):
 
         # D9: pending fflags SRAM write slots (2 write ports, registered).
         # Each slot is (phys_idx, value) or None. Written by CalleeIfcCL
-        # fflags_write_<w>, consumed/cleared by @update_ff (up_fflags_write).
+        # fflags_write[w], consumed/cleared by @update_ff (up_fflags_write).
         # cl_check: const_func
-        def _make_fflags_pending():
+        def _make_fflags_pending() -> List[Optional[Tuple[int, int]]]:
             result = [None] * s._cfg_num_fflags_write_ports
             return result
 
@@ -676,7 +1288,11 @@ class CSRFileCL(Component):
         # ADR 0040: CSR SFU trap/return pending slot (per-CSR update set).
         # Single-slot — the CSR SFU serializes (one CSR instruction in
         # flight), so at most one trap update is ever in-flight.
-        s._pending_trap_write = None
+        # cl_check: const_func
+        def _make_trap_write_slot() -> Optional[TrapWriteSlot]:
+            return None
+
+        s._pending_trap_write = _make_trap_write_slot()
 
         # F3 (plan-set 2026-11-18 P4, grill Q4): mstatus.FS→Dirty pending
         # application slot — one per-thread slot (a repeat request for a
@@ -747,11 +1363,11 @@ class CSRFileCL(Component):
             if csr_num == TRIGGER_TSELECT:
                 return s._state_tselect[tid]
             if csr_num == TRIGGER_TDATA1:
-                return s._state_triggers[tid][s._state_tselect[tid]]["tdata1"]
+                return s._state_triggers[tid][s._state_tselect[tid]].tdata1
             if csr_num == TRIGGER_TDATA2:
-                return s._state_triggers[tid][s._state_tselect[tid]]["tdata2"]
+                return s._state_triggers[tid][s._state_tselect[tid]].tdata2
             if csr_num == TRIGGER_TDATA3:
-                return s._state_triggers[tid][s._state_tselect[tid]]["tdata3"]
+                return s._state_triggers[tid][s._state_tselect[tid]].tdata3
             if csr_num == TRIGGER_TINFO:
                 return TINFO_DEFAULT
             # CL-5: the base counters are computed, never stored (the
@@ -777,10 +1393,10 @@ class CSRFileCL(Component):
                         - s._instret_base_count[tid]
                     )
                 ) & 0xFFFFFFFFFFFFFFFF
-            _val = s._state_csr[tid].get(csr_num, 0)
+            _val = csr_state_read(s._state_csr[tid], csr_num)
             # sstatus (0x100) is the S-mode view of mstatus (0x300) —
-            # RISC-V privileged spec §4.1.1. No 0x100 key exists (writes
-            # fold into mstatus; never create a 0x100 key), so derive the
+            # RISC-V privileged spec §4.1.1. No 0x100 slot exists (writes
+            # fold into mstatus), so derive the
             # RV64 sstatus fields (SD|UXL|MXR|SUM|XS|FS|SPP|SPIE|SIE)
             # from mstatus on the fly. Without this, `csrr a0, sstatus`
             # reads absent key -> 0 instead of UXL=2 (rv64si-p-csr test_18).
@@ -788,7 +1404,8 @@ class CSRFileCL(Component):
                 # Gap 2 #3: XS hard-wired 0 / SD derived (Spike adjust_sd) —
                 # applied to the S-mode view after the field mask.
                 return _derive_status_view(
-                    s._state_csr[tid].get(0x300, 0) & 0x80000003000DE122
+                    csr_state_read(s._state_csr[tid], 0x300)
+                    & 0x80000003000DE122
                 )
             # G-E (plan-set 2026-08-25): sip (0x144) is the S-mode view of
             # mip (0x344) — reads reflect the folded view (S-mode writable
@@ -803,17 +1420,17 @@ class CSRFileCL(Component):
             # projection gains the gate (mi-p-illegal @c111 csr144).
             if csr_num == 0x144:
                 return (
-                    s._state_csr[tid].get(0x344, 0)
+                    csr_state_read(s._state_csr[tid], 0x344)
                     & 0x222
-                    & s._state_csr[tid].get(0x303, 0)
+                    & csr_state_read(s._state_csr[tid], 0x303)
                 )
             # G-E: sie (0x104) is the S-mode view of mie (0x304) — reads
             # reflect the folded view (0x222 subset), mideleg-gated (P21).
             if csr_num == 0x104:
                 return (
-                    s._state_csr[tid].get(0x304, 0)
+                    csr_state_read(s._state_csr[tid], 0x304)
                     & 0x222
-                    & s._state_csr[tid].get(0x303, 0)
+                    & csr_state_read(s._state_csr[tid], 0x303)
                 )
             # Gap 2 #3: mstatus carries the same XS/SD derivation as the
             # sstatus view (Spike: XS hard-wired 0, SD derived from FS).
@@ -854,23 +1471,26 @@ class CSRFileCL(Component):
         # decode_cl's _make_* helpers).
         def _build_vm_context(_state, _mstatus, _tcsr_gen=0):
             return VMContext(
-                cur_priv=_state.get(MISCREG_PRV_KEY, 3),
+                # Form B: the dict form's .get(MISCREG_PRV_KEY, 3)
+                # default is the reset seed's value — the field carries
+                # it from the seed on (see up_csr_write's reset arm).
+                cur_priv=_state.prv,
                 mprv=bool((_mstatus >> 17) & 0x1),
                 mpp=(_mstatus >> 11) & 0x3,
                 sum=bool((_mstatus >> 18) & 0x1),
                 mxr=bool((_mstatus >> 19) & 0x1),
-                v=bool((_state.get(0x600, 0) >> 0) & 0x1),  # hstatus.V
+                v=bool((_state.hstatus >> 0) & 0x1),  # hstatus.V
                 force_virt=False,
-                satp=_state.get(0x180, 0),
-                vsatp=_state.get(0x280, 0),
-                hgatp=_state.get(0x680, 0),
+                satp=_state.satp,
+                vsatp=_state.vsatp,
+                hgatp=_state.hgatp,
                 # Svadu HADE: riscv-tests env/encoding.h + Spike define
                 # MENVCFG_HADE/HENVCFG_HADE as 0x2000000000000000 = bit 61
                 # (the plan-set's "bit 60" was a spec-version artifact).  The
                 # svadu tests set exactly this bit; the two-stage walker gates
                 # the implicit PTE A/D writeback on it.
-                hade_m=bool((_state.get(0x30A, 0) >> 61) & 0x1),  # menvcfg
-                hade_h=bool((_state.get(0x60A, 0) >> 61) & 0x1),  # henvcfg
+                hade_m=bool((_state.menvcfg >> 61) & 0x1),  # menvcfg
+                hade_h=bool((_state.henvcfg >> 61) & 0x1),  # henvcfg
                 size=0,
                 # Gap 2: the capture's translation-CSR generation (the tie
                 # used by the stale-capture fault gate downstream).
@@ -879,7 +1499,7 @@ class CSRFileCL(Component):
 
         def _read_vm_context_method(tid=0):
             _state = s._state_csr[tid]
-            _mstatus = _state.get(0x300, 0)
+            _mstatus = _state.mstatus
             return _build_vm_context(
                 _state, _mstatus, s._state_tcsr_gen[tid]
             )
@@ -902,11 +1522,11 @@ class CSRFileCL(Component):
             # frm/fcsr all share one aliased 8-bit status. Non-FP CSRs pass
             # through unchanged.
             if csr_num == FP_FFLAGS:
-                cur = s._state_csr[tid].get(FP_FCSR, 0)
+                cur = csr_state_read(s._state_csr[tid], FP_FCSR)
                 value = (cur & ~0x1F) | (value & 0x1F)
                 csr_num = FP_FCSR
             elif csr_num == FP_FRM:
-                cur = s._state_csr[tid].get(FP_FCSR, 0)
+                cur = csr_state_read(s._state_csr[tid], FP_FCSR)
                 value = (cur & ~0xE0) | ((value & 0x7) << 5)
                 csr_num = FP_FCSR
             elif csr_num == FP_FCSR:
@@ -920,7 +1540,7 @@ class CSRFileCL(Component):
                 # then apply the same UXL/SXL WARL preservation as the
                 # mstatus write below so a `csrw sstatus, x0` cannot wipe
                 # UXL/SXL.
-                cur = s._state_csr[tid].get(0x300, 0)
+                cur = csr_state_read(s._state_csr[tid], 0x300)
                 value = (cur & ~0x3000C6122) | (value & 0x3000C6122)
                 # P1 (plan-set 2026-11-17, grill G2): same storage-resident
                 # legalization as the 0x300 branch — the sstatus fold lands
@@ -937,7 +1557,7 @@ class CSRFileCL(Component):
                 # subset of mip. No 0x144 key is ever created (same idiom as
                 # the 0x100 sstatus fold). P17: the fold is the shared
                 # legalize_mip_storage shape (write mask 0x222).
-                cur = s._state_csr[tid].get(0x344, 0)
+                cur = csr_state_read(s._state_csr[tid], 0x344)
                 value = legalize_mip_storage(cur, value)
                 csr_num = 0x344
             elif csr_num == 0x104:
@@ -946,7 +1566,7 @@ class CSRFileCL(Component):
                 # SIP_SSIP` in S-mode enables the SSIP interrupt in the
                 # core's eligibility computation. SIE write mask 0x222
                 # (SSIP/STIP/SEIP, the S-mode writable subset of MIE).
-                cur = s._state_csr[tid].get(0x304, 0)
+                cur = csr_state_read(s._state_csr[tid], 0x304)
                 value = (cur & ~0x222) | (value & 0x222)
                 csr_num = 0x304
             elif csr_num == 0x300:
@@ -962,12 +1582,12 @@ class CSRFileCL(Component):
                 # derived at read time (Spike adjust_sd), XS is hard-wired
                 # 0 (Spike: not writable without custom extensions).  Mask
                 # them out of every write.
-                cur = s._state_csr[tid].get(0x300, 0)
+                cur = csr_state_read(s._state_csr[tid], 0x300)
                 # P1 (plan-set 2026-11-17, grill G2): legalization is
                 # STORAGE-RESIDENT — the full Spike mstatus_csr_t analog
                 # (UXL/SXL preserve + SD/XS clear + VS raze + MPP
                 # legalize_privilege + SD derive-at-write) applied to the
-                # value that lands in raw _state_csr[0x300].
+                # value that lands in the mstatus field.
                 value = legalize_mstatus_storage(cur, value, s._cfg_misa_default)
             elif csr_num == 0x301:
                 # P16 (plan-set 2026-11-24): misa WARL — the shared
@@ -976,8 +1596,12 @@ class CSRFileCL(Component):
                 # C-clear whole-write-ignore needs the writing instruction's
                 # npc and is resolved by the FUPool guard before WB lands
                 # here (idempotent re-application).
+                # Form B: the dict form's .get(0x301, _cfg_misa_default)
+                # default is the reset seed's value — the misa field
+                # carries it from the seed on, so the plain field read
+                # is the same value in every post-reset state.
                 value = legalize_misa_storage(
-                    s._state_csr[tid].get(0x301, s._cfg_misa_default),
+                    csr_state_read(s._state_csr[tid], 0x301),
                     value,
                     max_isa=s._cfg_misa_default,
                 )
@@ -985,7 +1609,7 @@ class CSRFileCL(Component):
                 # P16: medeleg WARL — the delegable mask with bit 0 gated
                 # on the LIVE committed misa.C (legalize_medeleg_storage).
                 value = legalize_medeleg_storage(
-                    value, s._state_csr[tid].get(0x301, s._cfg_misa_default)
+                    value, csr_state_read(s._state_csr[tid], 0x301)
                 )
             elif csr_num == 0x344:
                 # P17: mip WARL — Spike mip_csr_t write mask 0x222
@@ -993,7 +1617,7 @@ class CSRFileCL(Component):
                 # preserved from committed storage. The committed/logged
                 # value is the resulting value (legalize_mip_storage).
                 value = legalize_mip_storage(
-                    s._state_csr[tid].get(0x344, 0), value
+                    csr_state_read(s._state_csr[tid], 0x344), value
                 )
             elif 0x3B0 <= csr_num <= 0x3BF:
                 # P16: pmpaddr0-15 WARL — Spike pmpaddr_csr_t::
@@ -1003,16 +1627,21 @@ class CSRFileCL(Component):
                 # read from committed storage here (mseccfg is not a
                 # model-writable CSR — RLB stays 0 unless seeded).
                 _pidx = csr_num - 0x3B0
-                _pcur = s._state_csr[tid].get(csr_num, 0)
-                _pcfg_word = s._state_csr[tid].get(
-                    0x3A0 + 2 * (_pidx >> 3), 0
+                _pcur = csr_state_read(s._state_csr[tid], csr_num)
+                _pcfg_word = csr_state_read(
+                    s._state_csr[tid], 0x3A0 + 2 * (_pidx >> 3)
                 )
                 _pentry_cfg = (_pcfg_word >> (8 * (_pidx & 0x7))) & 0xFF
-                _pnext_word = s._state_csr[tid].get(
-                    0x3A0 + 2 * ((_pidx + 1) >> 3), 0
+                _pnext_word = csr_state_read(
+                    s._state_csr[tid], 0x3A0 + 2 * ((_pidx + 1) >> 3)
                 )
                 _pnext_cfg = (_pnext_word >> (8 * ((_pidx + 1) & 0x7))) & 0xFF
-                _prlb = (s._state_csr[tid].get(0x747, 0) & MSECCFG_RLB) != 0
+                # mseccfg (0x747) has no storage slot (not in _CSR_INFO,
+                # never seeded): csr_state_read returns 0, so RLB stays
+                # 0 — the dict form's .get(0x747, 0) exactly.
+                _prlb = (
+                    csr_state_read(s._state_csr[tid], 0x747) & MSECCFG_RLB
+                ) != 0
                 value = legalize_pmpaddr_storage(
                     _pcur,
                     value,
@@ -1055,7 +1684,7 @@ class CSRFileCL(Component):
         # dedicated CSR SFU's multi-CSR trap/return update.
         #
         # One CalleeIfcCL call carries the FULL per-CSR update set as a
-        # structured payload: (tid, {csr_num: value, ...}) — each dict entry
+        # structured payload: (tid, TrapUpdateSet) — each present slot
         # is an INDEPENDENTLY-ENABLED per-CSR write (the ADR's per-CSR
         # wen/wdata semantics in CL form). The payload is buffered into a
         # bounded single-slot pending array (_pending_trap_write) and ALL
@@ -1069,19 +1698,23 @@ class CSRFileCL(Component):
         # caller (Commit's fflags retire) is retired with the arch copy.
         # ------------------------------------------------------------------
 
-        def _trap_write_method(tid=0, updates=None):
+        def _trap_write_method(
+            tid: int = 0, updates: Optional[TrapUpdateSet] = None
+        ):
             if updates is None:
                 return
-            _clean = {}
-            # R23: iterate the fixed TRAP_WRITE_KEYS table (range(N)), not
-            # the payload dict.  The "_redirect" string key is not in the
-            # table and is skipped by construction (same net effect as the
-            # old isinstance filter).
-            for _twi in range(12):
+            _clean_values = [0] * 14
+            _clean_present = [False] * 14
+            # R23/F2: iterate the fixed TRAP_WRITE_KEYS table
+            # (range(N)); the carrier is the fixed-shape record —
+            # present[_twi] is the key-membership test.  The
+            # "_redirect" metadata is not a table key and never
+            # rides the carrier (B16: it travels separately).
+            for _twi in range(14):
                 _csr_num = TRAP_WRITE_KEYS[_twi]
-                if _csr_num not in updates:
+                if not updates.present[_twi]:
                     continue
-                _val = updates[_csr_num] & 0xFFFFFFFFFFFFFFFF
+                _val = updates.values[_twi] & 0xFFFFFFFFFFFFFFFF
                 if _csr_num == 0x300:
                     # mstatus: P1 (plan-set 2026-11-17, grill G3) — the
                     # trap/return APPLICATION path (Commit trap_write; the
@@ -1090,10 +1723,13 @@ class CSRFileCL(Component):
                     # as the _write_method 0x300 case (UXL/SXL preserve +
                     # SD/XS clear + VS raze + MPP legalize + SD
                     # derive-at-write), so stored trap state is legal too.
-                    _cur = s._state_csr[tid].get(0x300, 0)
+                    _cur = csr_state_read(s._state_csr[tid], 0x300)
                     _val = legalize_mstatus_storage(_cur, _val, s._cfg_misa_default)
-                _clean[_csr_num] = _val
-            s._pending_trap_write = (tid, _clean)
+                _clean_values[_twi] = _val
+                _clean_present[_twi] = True
+            s._pending_trap_write = TrapWriteSlot(
+                tid=tid, values=_clean_values, present=_clean_present
+            )
 
         s.trap_write = CalleeIfcCL(
             method=_trap_write_method,
@@ -1124,7 +1760,7 @@ class CSRFileCL(Component):
         def _fp_dirty_method(tid=0):
             if tid < 0 or tid >= s._cfg_max_threads:
                 return
-            _cur = s._state_csr[tid].get(0x300, 0)
+            _cur = csr_state_read(s._state_csr[tid], 0x300)
             _val = legalize_mstatus_storage(_cur, _cur | 0x6000, s._cfg_misa_default)
             s._pending_fp_dirty[tid] = (tid, 0x300, _val)
 
@@ -1134,7 +1770,7 @@ class CSRFileCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # CalleeIfcCL: read_triggers(tid) -> list of slot dicts
+        # CalleeIfcCL: read_triggers(tid) -> list of TriggerData
         # Combinational — returns the FULL committed trigger snapshot
         # (tdata1/tdata2/tdata3 per slot) so the FUPool can match MCONTROL
         # triggers at execute time (plan-set Problem 1). ReadOperandCL
@@ -1143,17 +1779,15 @@ class CSRFileCL(Component):
         # against the instruction PC / LSU effective address.
         # ------------------------------------------------------------------
 
-        def _read_triggers_method(tid=0):
+        def _read_triggers_method(tid=0) -> List[TriggerData]:
             if tid < 0 or tid >= s._cfg_max_threads:
                 return []
-            snapshot = [None] * 4  # TRIGGER_COUNT
+            snapshot = [_make_trigger_data(0, 0, 0) for _ in range(4)]
             for slot in range(4):
                 trig = s._state_triggers[tid][slot]
-                snapshot[slot] = {
-                    "tdata1": trig["tdata1"],
-                    "tdata2": trig["tdata2"],
-                    "tdata3": trig["tdata3"],
-                }
+                snapshot[slot] = _make_trigger_data(
+                    trig.tdata1, trig.tdata2, trig.tdata3
+                )
             return snapshot
 
         s.read_triggers = CalleeIfcCL(
@@ -1171,24 +1805,43 @@ class CSRFileCL(Component):
         # SRAM at cycle N+1's @update_ff, visible to cycle N+1 readers).
         # ------------------------------------------------------------------
 
-        # --- fflags_read_<r>: combinational, returns the 8-bit composite ---
+        # --- fflags_read[r]: combinational, returns the 8-bit composite ---
+        # (SM static-members: named interface array, mirroring
+        # fflags_write below - was a setattr loop creating
+        # fflags_read_<r> members.)
 
         def _fflags_read_rdy():
             return True
 
-        for _r in range(s._cfg_num_fflags_read_ports):
-            setattr(
-                s,
-                f"fflags_read_{_r}",
-                CalleeIfcCL(
-                    method=s._fflags_read,
-                    rdy=_fflags_read_rdy,
-                ),
+        s.fflags_read = [
+            CalleeIfcCL(
+                method=s._fflags_read,
+                rdy=_fflags_read_rdy,
             )
+            for _r in range(s._cfg_num_fflags_read_ports)
+        ]
+        # SM: the named per-element members are the SAME
+        # objects (PyMTL3 wires a CallerIfcCL only to a
+        # named CalleeIfcCL - a //= to a list element
+        # silently connects nothing - so IEW's wiring names
+        # these members, while the array above is the
+        # translator's callee-array surface). Plain
+        # assignments of the array's own elements; was a
+        # setattr loop creating the members.
+        if s._cfg_num_fflags_read_ports > 0:
+            s.fflags_read_0 = s.fflags_read[0]
+        if s._cfg_num_fflags_read_ports > 1:
+            s.fflags_read_1 = s.fflags_read[1]
+        if s._cfg_num_fflags_read_ports > 2:
+            s.fflags_read_2 = s.fflags_read[2]
+        if s._cfg_num_fflags_read_ports > 3:
+            s.fflags_read_3 = s.fflags_read[3]
 
-        # --- fflags_write_<w>: registered (pending → @update_ff) ---
-        # Each port maps to a fixed pending slot (w ↔ slot w), mirroring
-        # PhysRegFileCL's writeReg_<cls>_<w> fixed mapping.
+        # --- fflags_write[w]: registered (pending → @update_ff) ---
+        # Held in a named interface array; element [w] is the port the
+        # pre-array form installed as fflags_write_<w>. Each port maps
+        # to a fixed pending slot (w ↔ slot w), mirroring
+        # PhysRegFileCL's writeReg_<cls> arrays' fixed mapping.
         def _make_fflags_write_method(port_idx):
             def method(flat_index, value):
                 phys_idx = flat_index - P.FlatIndexBase_FFlags
@@ -1207,15 +1860,17 @@ class CSRFileCL(Component):
 
             return rdy
 
-        for _w in range(s._cfg_num_fflags_write_ports):
-            setattr(
-                s,
-                f"fflags_write_{_w}",
-                CalleeIfcCL(
-                    method=_make_fflags_write_method(_w),
-                    rdy=_make_fflags_write_rdy(_w),
-                ),
+        # Every element carries rdy=_make_fflags_write_rdy(_w);
+        # the checker's interface-array extraction recognizes only
+        # a plain-name/lambda rdy= and cannot see the factory call.
+        # cl_check: allow=R27
+        s.fflags_write = [
+            CalleeIfcCL(
+                method=_make_fflags_write_method(_w),
+                rdy=_make_fflags_write_rdy(_w),
             )
+            for _w in range(s._cfg_num_fflags_write_ports)
+        ]
 
         # ------------------------------------------------------------------
         # @update_ff: commit the pending write, handle reset
@@ -1228,7 +1883,7 @@ class CSRFileCL(Component):
                 s._state_csr = _make_csr_storage()
                 s._pending_write = None
                 # ADR 0040: clear the CSR SFU trap slot on reset.
-                s._pending_trap_write = None
+                s._pending_trap_write = _make_trap_write_slot()
                 # F3: clear the FS-Dirty pending slots (R17: match construct init).
                 s._pending_fp_dirty = [None] * s._cfg_max_threads
                 # D9: reset the physical fflags SRAM (arch index 0 → 0) and
@@ -1250,38 +1905,56 @@ class CSRFileCL(Component):
                 s._instret_base = [0] * s._cfg_max_threads
                 s._instret_base_count = [0] * s._cfg_max_threads
                 for tid in range(s._cfg_max_threads):
-                    s._state_csr[tid] = {
-                        0x301: s._cfg_misa_default,  # misa (WS-2 config seed)
-                        # MISCREG indices (used by ReadOperandBaseCL):
-                        # MISCREG_PRV is stored at MISCREG_PRV_KEY, NOT key 1
-                        # (key 1 = fflags 0x001, owned by the FP CSRs below).
-                        MISCREG_PRV_KEY: 3,  # MISCREG_PRV = M-mode
-                        2: 0x0000,  # MISCREG_STATUS: MPP=U (G1)
-                        # Note: key 3 (MISCREG_MEPC) is intentionally absent —
-                        # key 0x003 is now owned by the FP CSR composite
-                        # (fcsr/fflags/frm, initialized to 0). mepc is read
-                        # and written via its standard CSR number 0x341.
-                        4: 0,  # MISCREG_SEPC
-                        5: 0,  # MISCREG_MCAUSE
-                        16: 0,  # MISCREG_MTVEC
-                        # Standard RISC-V CSR numbers (used by CSR
-                        # instructions via wb_csr_write):
-                        # G1 (plan-set 2026-11-17): MPP reset M->U — the new
-                        # seed is the old 0xA00001800 with ONLY the MPP field
-                        # bits (12:11) cleared; every other bit unchanged.
-                        0x300: 0xA00000000,  # mstatus: UXL=2,SXL=2,MPP=U
-                        0x341: 0,  # mepc
-                        0x342: 0,  # mcause
-                        0x305: 0,  # mtvec
-                        # P24 (plan-set 2026-11-24): ID-register seeds —
-                        # Spike's reset values (csr_init.cc:342-345,
-                        # const_csr_t): marchid=5.  mvendorid(0xF11)/
-                        # mimpid(0xF13)/mhartid(0xF14) reset to 0 in Spike
-                        # and already read absent-key 0 here, so marchid is
-                        # the only seed (mi-p-mcsr @c86 x10 readback row).
-                        # Reset-seed only — no write-path change.
-                        0xF12: 5,  # marchid (Spike gold)
-                    }
+                    # Form B: the reset seed — the dict form assigned a
+                    # per-thread seed dict here; the field form writes
+                    # the same keys through csr_state_write (value +
+                    # presence bit), so the seeded key set is identical.
+                    _seed = s._state_csr[tid]
+                    csr_state_write(_seed, 0x301, s._cfg_misa_default)
+                    # misa (WS-2 config seed)
+                    # MISCREG indices (used by ReadOperandBaseCL):
+                    # MISCREG_PRV is stored at MISCREG_PRV_KEY, NOT key 1
+                    # (key 1 = fflags 0x001, owned by the FP CSRs below).
+                    csr_state_write(_seed, MISCREG_PRV_KEY, 3)
+                    # MISCREG_PRV = M-mode
+                    csr_state_write(_seed, 2, 0x0000)
+                    # MISCREG_STATUS: MPP=U (G1)
+                    # Note: key 3 (MISCREG_MEPC) is intentionally absent —
+                    # key 0x003 is now owned by the FP CSR composite
+                    # (fcsr/fflags/frm, initialized to 0). mepc is read
+                    # and written via its standard CSR number 0x341.
+                    csr_state_write(_seed, 4, 0)  # MISCREG_SEPC
+                    csr_state_write(_seed, 5, 0)  # MISCREG_MCAUSE
+                    csr_state_write(_seed, 16, 0)  # MISCREG_MTVEC
+                    # Standard RISC-V CSR numbers (used by CSR
+                    # instructions via wb_csr_write):
+                    # G1 (plan-set 2026-11-17): MPP reset M->U — the new
+                    # seed is the old 0xA00001800 with ONLY the MPP field
+                    # bits (12:11) cleared; every other bit unchanged.
+                    csr_state_write(_seed, 0x300, 0xA00000000)
+                    # mstatus: UXL=2,SXL=2,MPP=U
+                    csr_state_write(_seed, 0x341, 0)  # mepc
+                    csr_state_write(_seed, 0x342, 0)  # mcause
+                    csr_state_write(_seed, 0x305, 0)  # mtvec
+                    # P24 (plan-set 2026-11-24): ID-register seeds —
+                    # Spike's reset values (csr_init.cc:342-345,
+                    # const_csr_t): marchid=5.  mvendorid(0xF11)/
+                    # mimpid(0xF13)/mhartid(0xF14) reset to 0 in Spike
+                    # and already read 0 here (no storage slot), so
+                    # marchid is the only seed (mi-p-mcsr @c86 x10
+                    # readback row).  Reset-seed only — no write-path
+                    # change.
+                    csr_state_write(_seed, 0xF12, 5)  # marchid (Spike gold)
+                    # V-2.6: vlenb -- seed-only (NOT in
+                    # TRAP_WRITE_KEYS; no trap path may write
+                    # it). Read-only-ness is enforced one
+                    # layer up by FUPool's validate step (the
+                    # tinfo division); CSRFile.write itself
+                    # stays guard-less. vl/vtype (0xC20/0xC21)
+                    # get NO seeds: their fields read
+                    # 0, which is their reset value.
+                    csr_state_write(_seed, 0xC22, P.VecDataWidth // 8)
+                    # vlenb
             else:
                 # CL-5: this component's own cycle tick -- one per
                 # @update_ff (the cycle/time source for the base
@@ -1306,16 +1979,19 @@ class CSRFileCL(Component):
                     # trap-then-CSR-instruction order is preserved (the
                     # write() slot is the WB retirement path for a CSR
                     # instruction; the trap path owns the arch update).
-                    _ttid, _updates = s._pending_trap_write
+                    _slot = s._pending_trap_write
+                    _ttid = _slot.tid
                     # R23: index-loop over the fixed TRAP_WRITE_KEYS table.
-                    # _updates was filtered to table keys by
+                    # The slot was filtered to table keys by
                     # _trap_write_method, so this covers exactly the
                     # entries the old .items() loop applied.
-                    for _twi in range(12):
+                    for _twi in range(14):
                         _csr_num = TRAP_WRITE_KEYS[_twi]
-                        if _csr_num in _updates:
-                            s._state_csr[_ttid][_csr_num] = (
-                                _updates[_csr_num]
+                        if _slot.present[_twi]:
+                            csr_state_write(
+                                s._state_csr[_ttid],
+                                _csr_num,
+                                _slot.values[_twi],
                             )
                             # Gap 2: translation-affecting trap/return
                             # updates (mstatus, privilege) bump the
@@ -1339,11 +2015,11 @@ class CSRFileCL(Component):
                         # tdata2/tdata3 are masked at the write method.
                         _slot = s._state_tselect[tid]
                         if csr_num == TRIGGER_TDATA1:
-                            s._state_triggers[tid][_slot]["tdata1"] = value
+                            s._state_triggers[tid][_slot].tdata1 = value
                         elif csr_num == TRIGGER_TDATA2:
-                            s._state_triggers[tid][_slot]["tdata2"] = value
+                            s._state_triggers[tid][_slot].tdata2 = value
                         else:
-                            s._state_triggers[tid][_slot]["tdata3"] = value
+                            s._state_triggers[tid][_slot].tdata3 = value
                     elif csr_num == CSR_MCYCLE or csr_num == CSR_CYCLE:
                         # CL-5: a counter write rebases the composed
                         # value instead of landing in storage; the
@@ -1364,7 +2040,7 @@ class CSRFileCL(Component):
                             s._committed_inst_count(tid) + 1
                         )
                     else:
-                        s._state_csr[tid][csr_num] = value
+                        csr_state_write(s._state_csr[tid], csr_num, value)
                         # Gap 2: translation-affecting CSR writes bump the
                         # translation-CSR generation at the landing edge
                         # (the write is architecturally visible from here).
@@ -1385,18 +2061,18 @@ class CSRFileCL(Component):
                 # superset-safe translation-CSR generation increment.
                 for tid in range(s._cfg_max_threads):
                     if s._pending_fp_dirty[tid] is not None:
-                        # Local name (not a literal subscript) for the dict
-                        # key — pymtl3's AST read/write extractor encodes a
-                        # literal index concretely and would materialize it
-                        # against the EMPTY construct-time dicts (KeyError);
-                        # the s._state_csr[tid][var] form matches the
-                        # _pending_write arm above.
-                        _fpd_mst = 0x300
-                        _cur = s._state_csr[tid].get(_fpd_mst, 0)
-                        s._state_csr[tid][_fpd_mst] = (
+                        # Form B: the dict form needed a local-name key
+                        # here (pymtl3's AST extractor materialized a
+                        # literal subscript against the empty construct
+                        # dicts); the field form has no subscript, so
+                        # the plain helper calls carry it.
+                        _cur = csr_state_read(s._state_csr[tid], 0x300)
+                        csr_state_write(
+                            s._state_csr[tid],
+                            0x300,
                             legalize_mstatus_storage(
                                 _cur, _cur | 0x6000, s._cfg_misa_default
-                            )
+                            ),
                         )
                         s._state_tcsr_gen[tid] = s._state_tcsr_gen[tid] + 1
                         s._pending_fp_dirty[tid] = None

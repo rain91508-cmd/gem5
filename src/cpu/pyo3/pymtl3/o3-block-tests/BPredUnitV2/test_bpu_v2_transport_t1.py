@@ -49,7 +49,8 @@ SECOND = 0x1020  # the next aligned FT window (FT_SIZE = 32)
 
 def build(**over):
     """A BPredUnitV2CL on the block-test geometry; L2 ON unless overridden."""
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
     cfg = dict(
         cfg_cpred_type="gshare",
@@ -62,7 +63,7 @@ def build(**over):
         cfg_l2_enable=True,
     )
     cfg.update(over)
-    dut = BPredUnitV2CL(**cfg)
+    dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (cfg).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -78,7 +79,13 @@ def accept(dut, start_pc, records, tid=0):
     an L2 that holds no record for a window L1 nominates a terminal in is a shape
     disagreement, and a disagreement now kills the window. Use `accept_armed`.
     """
-    return dut.predict_ft(ft_req(start_pc, records, tid))
+    # BT3-A: the leg the dut's configuration selects, as BAC
+    # calls it -- `predict_ft_accept` armed, `predict_ft` dark
+    # (the l2-off pin below drives this helper on a dark dut).
+    req = ft_req(start_pc, records, tid)
+    if dut._cfg_l2_enable:
+        return dut.predict_ft_accept(req)
+    return dut.predict_ft(req)
 
 
 def accept_armed(dut, start_pc, records, tid=0):
@@ -268,16 +275,16 @@ class TestT1AcceptAllocatesNothing:
         w = accepted_window(dut)
         assert w is not None
         assert (
-            w["terminal_idx"],
-            w["end_pc"],
-            w["pred_target"],
+            w.terminal_idx,
+            w.end_pc,
+            w.pred_target,
         ) == (resp.terminal_idx, resp.end_pc, resp.pred_target), (
             "one triple, not two: the record and the response cannot disagree "
             "because the response reads the record's own fields"
         )
-        assert w["count"] == 1
-        assert w["window_base"] == WBASE
-        assert w["in_flight_id"] == 0, (
+        assert w.count == 1
+        assert w.window_base == WBASE
+        assert w.in_flight_id == 0, (
             "§1.8's identity law: `in_flight_id` is the BPU-local skid-slot "
             "index — here the tid slot — and never a seqnum"
         )
@@ -302,7 +309,7 @@ class TestT1FinalizeAllocatesOnce:
         assert rec is not None and rec.valid
         assert rec.bb_idx >= 0, "the row index appears for the first time here"
         row = dut.hist_get_by_index(rec.bb_idx)
-        assert row["ckpt_idx"] != NO_CKPT, "§3.9's stamp of `ckpt_idx`"
+        assert row.ckpt_idx != NO_CKPT, "§3.9's stamp of `ckpt_idx`"
         assert ring_empty(dut), "DROP: the window left flight"
         assert perf["provisional_alloc"] == 0
 
@@ -312,7 +319,7 @@ class TestT1FinalizeAllocatesOnce:
         assert (
             resp.terminal_idx == 1
         ), "the always-taken member is the terminal"
-        carried = dict(accepted_window(dut))
+        carried = dataclasses.replace(accepted_window(dut))
         settle(dut)
         rec = dut.finalized_record(0)
         assert (
@@ -320,9 +327,9 @@ class TestT1FinalizeAllocatesOnce:
             rec.end_pc,
             rec.pred_target,
         ) == (
-            carried["terminal_idx"],
-            carried["end_pc"],
-            carried["pred_target"],
+            carried.terminal_idx,
+            carried.end_pc,
+            carried.pred_target,
         ), (
             "finalize RE-DERIVES nothing: §3.9's emit line forwards the "
             "record's provisional triple unchanged. B2b did not weaken this — "
@@ -371,7 +378,7 @@ class TestT1FinalizeAllocatesOnce:
         assert rec.window_base == WBASE and rec.start_pc == WBASE
         # §3.1's step-6 write landed on the row finalize created, fully merged.
         row = dut.hist_get_by_index(rec.bb_idx)
-        assert row["ft_wbase"] == WBASE and row["ft_bitmap"] == rec.slots_valid
+        assert row.ft_wbase == WBASE and row.ft_bitmap == rec.slots_valid
 
 
 class TestT1BoundAndOrder:
@@ -382,7 +389,7 @@ class TestT1BoundAndOrder:
 
         2A.6 consolidation: this pin used to assert a REFUSAL.  Over-accepting is
         no longer something that can be politely declined — §1.8's `ready` IS
-        `predict_ft.rdy()`, which says no before the call, so arriving at the
+        `predict_ft_accept.rdy()`, which says no before the call, so arriving
         callee at the bound is a protocol violation and R15 makes that a raise.
         Everything this pin checked about SIDE EFFECTS survives, which is the half
         that mattered: the raise is the first thing the callee does, so the
@@ -391,23 +398,23 @@ class TestT1BoundAndOrder:
         """
         dut = build(cfg_predict_latency=1)
         assert dut._cfg_inflight_bound == 1
-        assert dut.predict_ft.rdy() is True
+        assert dut.predict_ft_accept.rdy() is True
         first = accept(dut, WBASE, one_member())
         assert first.accepted is True
-        assert dut.predict_ft.rdy() is False, (
+        assert dut.predict_ft_accept.rdy() is False, (
             "R20: with the transport armed the buffered request IS the "
             "in-flight record, so the port's own guard reflects the bound"
         )
-        assert dut.predict_ft.rdy() is False, (
+        assert dut.predict_ft_accept.rdy() is False, (
             "and §1.8's per-thread level is the SAME predicate — `rdy()` is its "
             "any-tid reduction, so the two cannot disagree about a cycle"
         )
         before_alloc = pending_allocs(dut)
         with pytest.raises(
-            RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"
+            RuntimeError, match="while `predict_ft_accept.rdy\\(\\)` is False"
         ):
             accept(dut, SECOND, one_member())
-        assert accepted_window(dut)["window_base"] == WBASE, (
+        assert accepted_window(dut).window_base == WBASE, (
             "the outstanding record was NOT overwritten — at this bound the "
             "ring has exactly one slot, so the violating call left it exactly as "
             "it found it (the multi-slot case is pinned by "

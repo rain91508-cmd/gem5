@@ -10,9 +10,17 @@ helpers live in `interfaces/bpu_cpred_ifc_v2.py` so gshare, bimodal and TAGE
 cannot disagree about them.
 """
 
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
 from pymtl3 import *
 
-from .interfaces.bpu_cpred_ifc_v2 import bank_field, counter_step, slot_fold_for
+from .interfaces.bpu_cpred_ifc_v2 import (
+    CPredTrainReqV2,
+    bank_field,
+    counter_step,
+    slot_fold_for,
+)
 
 #: §1.6.2a §1: the geometry.
 TAGE_NUM_TABLES = 8
@@ -332,12 +340,17 @@ class SlotPrediction:
     __slots__ = ("value", "provider", "alternate", "sat", "base_pred", "base_index")
 
     def __init__(self, value, provider, alternate, sat, base_pred, base_index):
-        self.value = value
-        self.provider = provider
-        self.alternate = alternate
-        self.sat = sat
-        self.base_pred = base_pred
-        self.base_index = base_index
+        # BT4 (companion to T3-alpha): the field types are stated
+        # here, at the class's home.  A tree whose cpred_l2 resolves
+        # to a non-TAGE engine contains no construction site for
+        # this record, so nothing there can type it from evidence;
+        # the annotations are the class's contract in every tree.
+        self.value: int = value
+        self.provider: PredSide = provider
+        self.alternate: PredSide = alternate
+        self.sat: bool = sat
+        self.base_pred: int = base_pred
+        self.base_index: int = base_index
 
     def __repr__(self):
         return (
@@ -714,6 +727,26 @@ def checkpoint_terminal(ckpt, slot):
     )
 
 
+@dataclass
+class BPChkptEntry:
+    """One cPred checkpoint-store entry (the §1.6.2 chkpt SM payload).
+
+    The (valid, ghr, ckpt) record both cPred engines store: the
+    alloc writes (valid, ghr); the finalize completes the entry
+    with the TAGE terminal/path map in `ckpt`, which therefore
+    stays None on an entry only the alloc has written.
+    """
+
+    valid: bool = False
+    ghr: int = 0
+    ckpt: Optional[TageCheckpoint] = None
+
+
+def _bp_ckpt_entry():
+    """Factory for a default checkpoint entry."""
+    return BPChkptEntry()
+
+
 def corrective_path(ckpt, leading_keys, z_key):
     """Restore P and re-apply the row's leading members + Z in program order."""
     p = ckpt.p
@@ -785,15 +818,22 @@ class WindowResult:
     __slots__ = ("in_flight_id", "slots", "h_i")
 
     def __init__(self, in_flight_id, slots, h_i=None):
-        self.in_flight_id = in_flight_id
-        self.slots = slots
-        self.h_i = h_i
+        # BT4 (companion to T3-alpha): field types stated at the
+        # home, as on SlotPrediction above.  The one construction
+        # site always passes a real H_i image; the None default is
+        # never exercised, and the sentinel form below keeps the
+        # stated type true for it (the zero path's folds).
+        self.in_flight_id: int = in_flight_id
+        self.slots: List[SlotPrediction] = slots
+        self.h_i: Tuple[int, int, int, int, int, int, int, int] = (
+            h_i if h_i is not None else (0, 0, 0, 0, 0, 0, 0, 0)
+        )
 
     def __repr__(self):
         return f"WindowResult(id={self.in_flight_id}, slots={len(self.slots)})"
 
 
-def _make_window_request(keys, count, h_i):
+def _make_window_request(keys, count, h_i) -> WindowRequest:
     if not 0 <= count <= TAGE_WINDOW_SLOTS:
         raise ValueError(f"TAGE window count {count} out of range")
     if len(h_i) != TAGE_NUM_TABLES:
@@ -837,6 +877,14 @@ def _read_request(tables, req):
     return tuple(reads)
 
 
+@dataclass(frozen=True)
+class TageV2Cfg:
+    num_tables: int = TAGE_NUM_TABLES
+    table_size: int = TAGE_TAGGED_TABLES
+    banks: int = TAGE_BANKS
+    train_buf_depth: int = TAGE_TRAIN_BUF_DEPTH
+
+
 class TageV2CL(Component):
     """L2 TAGE_v2 with the four-stage request/result pipeline (phase 2B).
 
@@ -847,35 +895,29 @@ class TageV2CL(Component):
     """
 
     def _read_ckpt_payload(s, idx):
-        """The L1-owned map at `idx` (construct-injected reader, tid implicit)."""
-        if s._cfg_chkpt_reader is None:
+        """The L1-owned map at `idx` (read through the port, tid implicit)."""
+        if s.chkpt_reader.rdy.method is None:
             return None
-        return s._cfg_chkpt_reader(0, idx)
+        return s.chkpt_reader(0, idx)
 
-    def construct(
-        s,
-        cfg_num_tables=TAGE_NUM_TABLES,
-        cfg_table_size=TAGE_TAGGED_TABLES,
-        cfg_banks=TAGE_BANKS,
-        cfg_train_buf_depth=TAGE_TRAIN_BUF_DEPTH,
-        cfg_chkpt_reader=None,
-    ):
-        if cfg_num_tables != TAGE_NUM_TABLES:
+    def construct(s, cfg: TageV2Cfg = TageV2Cfg()):
+        if cfg.num_tables != TAGE_NUM_TABLES:
             raise ValueError(
                 f"TageV2CL: {TAGE_NUM_TABLES} tagged tables are required by "
-                f"the history ladder, got {cfg_num_tables}"
+                f"the history ladder, got {cfg.num_tables}"
             )
-        s._cfg_num_tables = cfg_num_tables
-        s._cfg_table_size = cfg_table_size
-        s._cfg_banks = cfg_banks
-        s._cfg_train_buf_depth = cfg_train_buf_depth
-        # The L1 store owns the checkpoint list; this is the reader the train
-        # and the squash restore use (`(tid, idx) -> map or None`).
-        s._cfg_chkpt_reader = cfg_chkpt_reader
-        s._cfg_arrays = cfg_num_tables + 1
+        s._cfg_num_tables = cfg.num_tables
+        s._cfg_table_size = cfg.table_size
+        s._cfg_banks = cfg.banks
+        s._cfg_train_buf_depth = cfg.train_buf_depth
+        # The L1 store owns the checkpoint list; the train and the
+        # squash restore read it through this caller port
+        # (`(tid, idx) -> map or None`), wired by the BPU.
+        s.chkpt_reader = CallerIfcCL()  # @export
+        s._cfg_arrays = cfg.num_tables + 1
         s._cfg_window_slots = TAGE_WINDOW_SLOTS
         s._tables = TageTables(
-            cfg_num_tables, cfg_table_size, cfg_banks, cfg_train_buf_depth
+            cfg.num_tables, cfg.table_size, cfg.banks, cfg.train_buf_depth
         )
 
         s._state_stage1_req = None
@@ -983,7 +1025,7 @@ class TageV2CL(Component):
                 s._cfg_train_buf_depth,
             )
 
-        def _make_request(keys, count, h_i):
+        def _make_request(keys, count, h_i) -> WindowRequest:
             return _make_window_request(keys, count, h_i)
 
         def _read_stage(req):
@@ -992,7 +1034,7 @@ class TageV2CL(Component):
         def _select_reads(reads):
             return select_window_reads(reads)
 
-        def _make_result(in_flight_id, slots, h_i):
+        def _make_result(in_flight_id, slots, h_i) -> WindowResult:
             return WindowResult(in_flight_id, slots, h_i)
 
         def _plan_train(
@@ -1061,6 +1103,20 @@ class TageV2CL(Component):
                 )
             else:
                 _buffer_window_request(keys, count, image, None)
+
+        def _window_accept_method(keys: List[int], count: int,
+                                  member_keys: List[int],
+                                  path_mode: bool = False):
+            # BT5 (T3-delta, cpred_l2 port split): the BPU's accept
+            # read rides its own port -- its third argument is the
+            # request's member-key list, a different kind of thing
+            # from the vetting read's int H0, and one caller port
+            # cannot carry both shapes to one callee signature.  The
+            # accept is the path-mode entry to this same window
+            # pipeline, so the method forwards into
+            # `_window_at_method` unchanged.
+            return _window_at_method(keys, count, member_keys,
+                                     path_mode)
 
         def _finalize_path_rdy():
             return not s._pending_finalize_valid
@@ -1148,12 +1204,39 @@ class TageV2CL(Component):
             s._pending_train_valid = True
             return True
 
+        def _train_tage_method(key: int, taken: bool, ckpt_idx: int,
+                               d6_sat: bool = False) -> bool:
+            # BT5 (T3-delta, cpred_l2 port split): the BPU's TAGE-leg
+            # training write rides its own port -- four scalars with
+            # ADR-0050 D5's bool refusal -- where the record form
+            # (spec 1.6.2) rides `train_req` on the non-TAGE engines.
+            # This port is that leg's entry to the same train slot,
+            # so the method forwards into `_train_req_method`
+            # unchanged.
+            return _train_req_method(key, taken, ckpt_idx, d6_sat)
+
+        def _train_req_record_method(req: CPredTrainReqV2):
+            # BT5 (T3-delta) facade: the record form of the training
+            # write is the non-TAGE engines' leg.  In a TAGE tree the
+            # BPU's record leg is the not-taken branch of
+            # `_train_both_tables` and never fires; the port exists
+            # so the BPU's record port has a stated home in every
+            # tree, and it refuses (rdy False) rather than accept a
+            # write this engine cannot take in that form.  The
+            # record's field set is ADR-0050 D4/D6-frozen and is
+            # stated here, not extended.
+            pass
+
         def _counter_at_method(key, h_i):
             return _select_value(key, h_i).value
 
         # cl_check: allow=R20  (rdy checks the pending slot and stage availability)
         s.window_at = CalleeIfcCL(
             Type=None, method=_window_at_method, rdy=_window_at_rdy
+        )
+        # cl_check: allow=R20  (the accept shares the window slot and its rdy)
+        s.window_accept = CalleeIfcCL(
+            Type=None, method=_window_accept_method, rdy=_window_at_rdy
         )
         # cl_check: allow=R20  (one pending finalize-path command slot)
         s.finalize_path = CalleeIfcCL(
@@ -1183,6 +1266,15 @@ class TageV2CL(Component):
         # cl_check: allow=R20  (the rdy is the single pending-train slot)
         s.train_req = CalleeIfcCL(
             Type=None, method=_train_req_method, rdy=_train_req_rdy
+        )
+        # cl_check: allow=R20  (the TAGE leg shares the train slot and its rdy)
+        s.train_tage = CalleeIfcCL(
+            Type=None, method=_train_tage_method, rdy=_train_req_rdy
+        )
+        # cl_check: allow=R20  (a facade: never ready, never called in this tree)
+        s.train_req_record = CalleeIfcCL(
+            Type=CPredTrainReqV2, method=_train_req_record_method,
+            rdy=lambda: False
         )
         s.counter_at = CalleeIfcCL(
             Type=None, method=_counter_at_method, rdy=lambda: True
@@ -1376,6 +1468,8 @@ class TageV2CL(Component):
 
         s.add_constraints(
             M(s.window_at) < U(up_process),
+            M(s.window_accept) < U(up_process),
             M(s.window_result) < U(up_process),
             M(s.train_req) < U(up_process),
+            M(s.train_tage) < U(up_process),
         )

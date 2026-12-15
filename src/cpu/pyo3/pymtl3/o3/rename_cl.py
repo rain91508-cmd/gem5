@@ -24,6 +24,8 @@ State Invariants:
 import os
 import sys
 from enum import IntEnum
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Path setup: pymtl3
@@ -74,7 +76,11 @@ from .interfaces.rename_scoreboard_vec_ifc import (
     RenameScoreboardSetReq,
     RenameScoreboardUnsetReq,
 )
-from .interfaces.rename_types import DynInstRename
+from .interfaces.rename_types import (
+    DynInstRename,
+    RenameInstRecord,
+    rename_inst_record_from_dyninst,
+)
 from .interfaces.renamemap_checkpoint_ifc import (
     RenameMapArchRestoreReq,
     RenameMapCheckpointRestoreReq,
@@ -88,7 +94,7 @@ from .interfaces.types import (
     RegId,
 )
 from .params import O3Params as P
-from .rename_map_cl import RenameMapCL
+from .rename_map_cl import RenameMapCL, RenameMapCfg
 
 # ---------------------------------------------------------------------------
 # Rename FSM states (Spec Section 6)
@@ -126,30 +132,44 @@ _MEM_WRITE_OPS = {11, 13}  # FloatMemWriteOp, MemWriteOp
 _COND_BRANCH_OPS = {14}  # ConditionalBranchOp
 _INDIRECT_BRANCH_OPS = {15}  # IndirectBranchOp
 
-# Status name lookup for trace
-_status_name = {
-    0: "Idle",
-    1: "Running",
-    2: "Blocked",
-    3: "Unblocking",
-    4: "SerializeStall",
-    5: "Squashing",
-}
+# Status name lookup for trace (dict elimination F10: the
+# hand-written int-keyed map is an indexed list, keys 0-5).
+_status_name = [
+    "Idle",
+    "Running",
+    "Blocked",
+    "Unblocking",
+    "SerializeStall",
+    "Squashing",
+]
 
 
-# ---------------------------------------------------------------------------
-# Debug-only helpers (BGE_DEBUG).
-#
-# Pure functions of their arguments only — no component (`s`) access.  The
-# guarded call sites in @update_once / CalleeIfcCL methods are waived with
-# `# cl_check: allow=R32`.  Keeping the debug bodies at module scope keeps
-# the update blocks and methods FV-pure (R_FV02/R_FV04).
-# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
 # RenameCL
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RenameCfg:
+    rename_width: int = P.RenameWidth
+    max_threads: int = P.MaxThreads
+    max_src_regs: int = P.MaxSrcRegs
+    max_dest_regs: int = P.MaxDestRegs
+    rob_size: int = P.ROBSize
+    iq_size: int = P.IQSize
+    lq_size: int = P.LQSize
+    sq_size: int = P.SQSize
+    squash_width: int = P.SquashWidth
+    num_phys_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = (P.NumPhysIntRegs, P.NumPhysFloatRegs, P.NumPhysVecRegs, P.NumPhysVecElemRegs, P.NumPhysVecPredRegs, P.NumPhysMatRegs, P.NumPhysCCRegs, P.NumPhysFFlagsRegs)
+    num_arch_regs_per_class: Tuple[int, int, int, int, int, int, int, int] = tuple(P.arch_regs_per_class())
+    insts_buf_size: int = 16
+    decode_to_rename_delay: int = 1
+    decode_width: int = P.MaxWidth
+    comb_occupancy_readback: bool = True
+    squash_checkpoint_interval: int = P.SquashCheckpointInterval
+    num_checkpoints: int = -1
 
 
 class RenameCL(Component):
@@ -179,43 +199,23 @@ class RenameCL(Component):
                      cmt_fip_write (writes to Commit FIP buffer)
     """
 
-    def construct(
-        s,
-        cfg_rename_width=P.RenameWidth,
-        cfg_max_threads=P.MaxThreads,
-        cfg_max_src_regs=P.MaxSrcRegs,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_rob_size=P.ROBSize,
-        cfg_iq_size=P.IQSize,
-        cfg_lq_size=P.LQSize,
-        cfg_sq_size=P.SQSize,
-        cfg_squash_width=P.SquashWidth,
-        cfg_num_phys_regs_per_class=None,
-        cfg_num_arch_regs_per_class=None,
-        cfg_skid_buffer_max=None,
-        cfg_insts_buf_size=16,
-        cfg_decode_to_rename_delay=1,
-        cfg_decode_width=P.MaxWidth,
-        cfg_comb_occupancy_readback=True,
-        cfg_squash_checkpoint_interval=P.SquashCheckpointInterval,
-        cfg_num_checkpoints=None,
-    ):
+    def construct(s, cfg: RenameCfg = RenameCfg()):
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
         # ------------------------------------------------------------------
 
-        s._cfg_rename_width = cfg_rename_width
-        s._cfg_max_threads = cfg_max_threads
-        s._cfg_max_src_regs = cfg_max_src_regs
-        s._cfg_max_dest_regs = cfg_max_dest_regs
-        s._cfg_rob_size = cfg_rob_size
-        s._cfg_iq_size = cfg_iq_size
-        s._cfg_lq_size = cfg_lq_size
-        s._cfg_sq_size = cfg_sq_size
-        s._cfg_squash_width = cfg_squash_width
+        s._cfg_rename_width = cfg.rename_width
+        s._cfg_max_threads = cfg.max_threads
+        s._cfg_max_src_regs = cfg.max_src_regs
+        s._cfg_max_dest_regs = cfg.max_dest_regs
+        s._cfg_rob_size = cfg.rob_size
+        s._cfg_iq_size = cfg.iq_size
+        s._cfg_lq_size = cfg.lq_size
+        s._cfg_sq_size = cfg.sq_size
+        s._cfg_squash_width = cfg.squash_width
         s._cfg_max_width = P.MaxWidth
         # ADR 0005: checkpoint mandate parameters (Spec §3.9, §7).
-        s._cfg_squash_checkpoint_interval = cfg_squash_checkpoint_interval
+        s._cfg_squash_checkpoint_interval = cfg.squash_checkpoint_interval
         # P8 (plan-set 2026-09-25, ruling D7): per-thread ROB partition
         # size, computed with the SAME formula as the ROB's
         # _make_max_entries (rob_cl.py) from the shared P params.  Used as
@@ -223,22 +223,26 @@ class RenameCL(Component):
         # age(e) = (A - e) mod M and of the extended distance
         # genDelta * M + age.  Static config — no runtime plumbing needed.
         if P.robPolicy == "Partitioned":
-            _p8_threads = cfg_max_threads if cfg_max_threads > 0 else 1
-            _p8_max_e = cfg_rob_size // _p8_threads
+            _p8_threads = cfg.max_threads if cfg.max_threads > 0 else 1
+            _p8_max_e = cfg.rob_size // _p8_threads
         elif P.robPolicy == "Threshold" and P.smtROBThreshold > 0:
             _p8_max_e = P.smtROBThreshold
         else:  # "Dynamic" and any other policy: full ROB per thread
-            _p8_max_e = cfg_rob_size
-        s._cfg_rob_max_entries = _p8_max_e if _p8_max_e > 0 else cfg_rob_size
+            _p8_max_e = cfg.rob_size
+        s._cfg_rob_max_entries = _p8_max_e if _p8_max_e > 0 else cfg.rob_size
         # The checkpoint count is a function of THIS instance's ROB, not a
         # global: the pool must fit inside the (rob_idx, 2-bit gen) tag
         # window.  A caller that passes an explicit count is asserting a
         # design choice; the production core passes none and gets the max.
-        if cfg_num_checkpoints is None:
-            cfg_num_checkpoints = (
+        _num_checkpoints = (
+            cfg.num_checkpoints
+            if cfg.num_checkpoints >= 0
+            else (
                 P.CheckpointWindowCount * s._cfg_rob_max_entries - 1
-            ) // cfg_squash_checkpoint_interval
-        s._cfg_num_checkpoints = cfg_num_checkpoints
+            )
+            // cfg.squash_checkpoint_interval
+        )
+        s._cfg_num_checkpoints = _num_checkpoints
         # P8 (ruling D7): construction-time capacity check.  The checkpoint
         # tag is (rob_idx, 2-bit window generation), so the tag space spans
         # CheckpointWindowCount (= 4) ROB partitions; if the mandatory save
@@ -249,13 +253,13 @@ class RenameCL(Component):
         # At ROBSize 192 / Interval 16 this is 47 * 16 = 752 < 768;
         # 64 checkpoints (64 * 16 = 1024) must fail here.
         assert (
-            cfg_num_checkpoints * cfg_squash_checkpoint_interval
+            _num_checkpoints * cfg.squash_checkpoint_interval
             < P.CheckpointWindowCount * s._cfg_rob_max_entries
         ), (
             "P8 D7: checkpoint count x interval must stay inside the "
             "(rob_idx, 2-bit gen) tag window: "
-            f"{cfg_num_checkpoints} * {cfg_squash_checkpoint_interval} = "
-            f"{cfg_num_checkpoints * cfg_squash_checkpoint_interval} "
+            f"{_num_checkpoints} * {cfg.squash_checkpoint_interval} = "
+            f"{_num_checkpoints * cfg.squash_checkpoint_interval} "
             f">= {P.CheckpointWindowCount} * {s._cfg_rob_max_entries} = "
             f"{P.CheckpointWindowCount * s._cfg_rob_max_entries}"
         )
@@ -263,42 +267,29 @@ class RenameCL(Component):
         # When true (default), backward bus provides same-cycle occupancy
         # readback with write-bypass; shadow counters unused.
         # When false, Rename maintains shadow counters and cached state.
-        s._cfg_comb_occupancy_readback = cfg_comb_occupancy_readback
+        s._cfg_comb_occupancy_readback = cfg.comb_occupancy_readback
 
-        if cfg_num_phys_regs_per_class is None:
-            cfg_num_phys_regs_per_class = [
-                P.NumPhysIntRegs,
-                P.NumPhysFloatRegs,
-                P.NumPhysVecRegs,
-                P.NumPhysVecElemRegs,
-                P.NumPhysVecPredRegs,
-                P.NumPhysMatRegs,
-                P.NumPhysCCRegs,
-                P.NumPhysFFlagsRegs,
-            ]
-        s._cfg_num_phys_regs_per_class = list(cfg_num_phys_regs_per_class)
+        s._cfg_num_phys_regs_per_class = list(cfg.num_phys_regs_per_class)
 
-        if cfg_num_arch_regs_per_class is None:
-            # RV64E WS-1: derive from the single top-level source
-            # (params.arch_regs_per_class -> NumArchIntRegs), not literals.
-            cfg_num_arch_regs_per_class = P.arch_regs_per_class()
-        s._cfg_num_arch_regs_per_class = list(cfg_num_arch_regs_per_class)
+        # RV64E WS-1: the default is derived from the single
+        # top-level source (the signature default above calls
+        # params.arch_regs_per_class -> NumArchIntRegs), not literals.
+        s._cfg_num_arch_regs_per_class = list(cfg.num_arch_regs_per_class)
 
-        if cfg_skid_buffer_max is None:
-            cfg_skid_buffer_max = (
-                cfg_decode_to_rename_delay + 1
-            ) * cfg_decode_width
-        s._cfg_skid_buffer_max = cfg_skid_buffer_max
-        s._cfg_insts_buf_size = cfg_insts_buf_size
+        _skid_buffer_max = (
+            cfg.decode_to_rename_delay + 1
+        ) * cfg.decode_width
+        s._cfg_skid_buffer_max = _skid_buffer_max
+        s._cfg_insts_buf_size = cfg.insts_buf_size
 
         # ------------------------------------------------------------------
         # const_func helpers for initial array construction
         # ------------------------------------------------------------------
 
         # cl_check: const_func
-        def _make_empty_lists():
+        def _make_empty_lists() -> List[List[DynInstDecodeRename]]:
             """Create a list of empty lists, one per thread."""
-            result = [None] * s._cfg_max_threads
+            result = [[]] * s._cfg_max_threads
             for i in range(s._cfg_max_threads):
                 result[i] = []
             return result
@@ -328,16 +319,20 @@ class RenameCL(Component):
         # registered or elaborated.
         # cl_check: allow=R30
         s.rename_map = RenameMapCL(  # cl_check: allow=R30
-            cfg_num_phys_regs_per_class=s._cfg_num_phys_regs_per_class,
-            cfg_num_arch_regs_per_class=s._cfg_num_arch_regs_per_class,
-            cfg_max_threads=cfg_max_threads,
-            cfg_num_checkpoints=s._cfg_num_checkpoints,
-            cfg_max_width=P.MaxWidth,
-            cfg_max_src_regs=s._cfg_max_src_regs,
-            cfg_max_dest_regs=s._cfg_max_dest_regs,
-            # P8 (ruling D7): the partition size M used by the rob_idx
-            # extended-distance checkpoint tag ranking.
-            cfg_rob_max_entries=s._cfg_rob_max_entries,
+            cfg=RenameMapCfg(
+                num_phys_regs_per_class=(s._cfg_num_phys_regs_per_class[0], s._cfg_num_phys_regs_per_class[1], s._cfg_num_phys_regs_per_class[2], s._cfg_num_phys_regs_per_class[3], s._cfg_num_phys_regs_per_class[4], s._cfg_num_phys_regs_per_class[5], s._cfg_num_phys_regs_per_class[6], s._cfg_num_phys_regs_per_class[7]),
+                num_arch_regs_per_class=(s._cfg_num_arch_regs_per_class[0], s._cfg_num_arch_regs_per_class[1], s._cfg_num_arch_regs_per_class[2], s._cfg_num_arch_regs_per_class[3], s._cfg_num_arch_regs_per_class[4], s._cfg_num_arch_regs_per_class[5], s._cfg_num_arch_regs_per_class[6], s._cfg_num_arch_regs_per_class[7]),
+                max_threads=cfg.max_threads,
+                num_checkpoints=s._cfg_num_checkpoints,
+                max_width=P.MaxWidth,
+                max_src_regs=s._cfg_max_src_regs,
+                max_dest_regs=s._cfg_max_dest_regs,
+                commit_width=P.commitWidth,
+                # P8 (ruling D7): the partition size M used by
+                # the rob_idx extended-distance checkpoint tag
+                # ranking.
+                rob_max_entries=s._cfg_rob_max_entries,
+            )
         )
 
         # ------------------------------------------------------------------
@@ -489,7 +484,11 @@ class RenameCL(Component):
         s._next_free_walk_done = [False] * s._cfg_max_threads
 
         # CallerIfcCL request buffer for rename_to_iew
-        s._next_caller_rename_to_iew_req = None
+        # cl_check: const_func
+        def _make_rename_to_iew_req_slot() -> Optional[RenameToIEWReq]:
+            return None
+
+        s._next_caller_rename_to_iew_req = _make_rename_to_iew_req_slot()
         s._next_caller_rename_to_iew_valid = False
 
         # ------------------------------------------------------------------
@@ -525,7 +524,7 @@ class RenameCL(Component):
         # Receives decoded instructions from Decode.
         # ------------------------------------------------------------------
 
-        def _decode_from_method(req):
+        def _decode_from_method(req: DecodeToRenameReq):
             """Receive DecodeToRenameReq from Decode.
 
             Spec reference: Rename_Block_Spec.md Section 1.1.
@@ -548,7 +547,7 @@ class RenameCL(Component):
         # Receives backward control bus signals.
         # ------------------------------------------------------------------
 
-        def _backward_ctrl_method(req):
+        def _backward_ctrl_method(req: BackwardCtrlBus):
             """Receive BackwardCtrlBus from backward bus.
 
             Spec reference: Rename_Block_Spec.md Section 1.9.
@@ -571,7 +570,7 @@ class RenameCL(Component):
         # Receives ROB squash walk entries (push model from ROB).
         # ------------------------------------------------------------------
 
-        def _rob_squash_walk_method(req):
+        def _rob_squash_walk_method(req: RenameROBSquashWalkResp):
             """Receive ROB squash walk entries from ROB.
 
             Spec reference: Rename_Block_Spec.md Section 1.7.
@@ -594,7 +593,7 @@ class RenameCL(Component):
         # ==================================================================
 
         # Rename -> IEW (Spec Section 1.2)
-        s.rename_to_iew = CallerIfcCL(Type=RenameToIEWReq)
+        s.rename_to_iew = CallerIfcCL(Type=None)
 
         # Rename -> Scoreboard query (Spec Section 1.5)
         s.sb_query = CallerIfcCL(Type=RenameScoreboardQueryResp)
@@ -766,7 +765,7 @@ class RenameCL(Component):
                 return _skid_count(tid)
             return _insts_count(tid)
 
-        def _queue_peek(source, tid, offset=0):
+        def _queue_peek(source, tid, offset=0) -> Optional[DynInstDecodeRename]:
             if source == "skid":
                 return _skid_peek(tid, offset)
             return _insts_peek(tid, offset)
@@ -963,37 +962,6 @@ class RenameCL(Component):
                         cmt_fip_req.cmt_fip_write_valid[i] = True
                         cmt_fip_req.cmt_fip_write_phys_reg[i] = new_phys
                         has_fip_write = True
-                        if new_phys.flat_index == 180 and os.environ.get(
-                            "SB_TRACE_P180"
-                        ):
-                            print(
-                                f"[FIP_PUSH] P180 pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}",
-                                flush=True,
-                            )
-                        if new_phys.flat_index == 175 and os.environ.get(
-                            "DF_TRACE_P175"
-                        ):
-                            print(
-                                f"[FIP_PUSH] P175 pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}",
-                                flush=True,
-                            )
-                        if os.environ.get(
-                            "BGE_DEBUG"
-                        ) and new_phys.flat_index in (
-                            208,
-                            209,
-                            206,
-                            63,
-                            80,
-                            240,
-                            234,
-                            236,
-                            214,
-                        ):
-                            print(
-                                f"[FIP_PUSH] P{new_phys.flat_index} pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}",
-                                flush=True,
-                            )
                         # Spec §1.1: setRegSquash ONLY for misc (non-renameable)
                         # regs. For renameable regs, sb_unset at reallocation
                         # handles readiness (spec: "setRegSquash is redundant
@@ -1019,17 +987,6 @@ class RenameCL(Component):
             # (Spec Section 1.8, ADR 0002). Phase 3 is FIP-limited;
             # Phase 2 is NOT FIP-limited (ADR 0005). Only call when
             # there are valid Phase 3 entries (allocated_new=True).
-            if os.environ.get("TRACE_D2R") and has_fip_write:
-                _fip_sns = [
-                    walk.rob_squash_walk_seqnum[si]
-                    for si in range(s._cfg_squash_width)
-                    if walk.rob_squash_walk_valid[si]
-                ]
-                print(
-                    f"[REN_FIP] squash_sq={squash_seqnum} "
-                    f"phase3_sns={_fip_sns} has_fip={has_fip_write}",
-                    flush=True,
-                )
             fip_full = False
             if (
                 has_fip_write
@@ -1164,9 +1121,7 @@ class RenameCL(Component):
                             held_inst = s._state_serialize_inst[tid]
                             _survives = False
                             if held_inst is not None:
-                                _hp = getattr(
-                                    held_inst, "ri_inst_alloc_no", None
-                                )
+                                _hp = held_inst.ri_inst_alloc_no
                                 if _hp is None:
                                     raise RuntimeError(
                                         "P7: serialize-held instruction has "
@@ -1226,11 +1181,6 @@ class RenameCL(Component):
                             # squash_sq are squashed; survivors (seqnum <=
                             # squash_sq) are the committed instructions whose
                             # mappings are now in arch_map.
-                            if os.environ.get("BGE_DEBUG"):
-                                print(
-                                    f"[TRAP_SQUASH] squash_sq={squash_sq} tid={tid}",
-                                    flush=True,
-                                )
                             s._next_ckpt_seqnum[tid] = squash_sq
                             s._next_restore_pending[tid] = True
                             # Rename holds no checkpoint-tag mirror: the
@@ -1459,15 +1409,6 @@ class RenameCL(Component):
                             # trap path).
                             s._next_ckpt_save_pending[tid] = False
                             s._pending_ckpt_forced[tid] = True
-                            if os.environ.get("BGE_DEBUG"):
-                                print(
-                                    f"[P8_RESTORE] sq={squash_sq} "
-                                    f"A={_p8_A} gen={_p8_gen} "
-                                    f"instr={_p8_instr} prev={int(_p8_prev)} "
-                                    f"slot={found_slot} "
-                                    f"(single-source CAM, tag only)",
-                                    flush=True,
-                                )
                             # ADR 0005: Notify ROB to update its
                             # ckpt_seqnum/ckpt_slot_index metadata
                             # (spec §1.5).  Guarded so standalone Rename
@@ -1531,39 +1472,6 @@ class RenameCL(Component):
             s._pending_decode_valid = False
 
             if decode_req is not None:
-                if os.environ.get("TRACE_D2R"):
-                    # R_FV04: list comprehensions replaced by fixed-size
-                    # pre-allocation + element writes (P3 advice). Loop bound
-                    # is the constant dispatch width; _si >= dr_size makes
-                    # trailing iterations no-ops (dr_size <= decode width).
-                    _dr_sns = [0] * s._cfg_rename_width
-                    _dr_n = 0
-                    for _si in range(s._cfg_rename_width):
-                        if _si >= decode_req.dr_size:
-                            break
-                        if _si >= len(decode_req.dr_insts):
-                            break
-                        _di = decode_req.dr_insts[_si]
-                        if _di is not None:
-                            _dr_sns[_dr_n] = getattr(
-                                _di, "dr_inst_seqnum", -1
-                            )
-                            _dr_n += 1
-                    if bc is not None:
-                        _bc_sq = [False] * s._cfg_max_threads
-                        for _t in range(s._cfg_max_threads):
-                            _bc_sq[_t] = bool(bc.bc_rename_squash[_t])
-                    else:
-                        _bc_sq = "nobc"
-                    _st = [0] * s._cfg_max_threads
-                    for _t in range(s._cfg_max_threads):
-                        _st[_t] = int(s._state_rename_status[_t])
-                    print(
-                        f"[REN_DECREQ] sns={_dr_sns[:_dr_n]} "
-                        f"bc_squash={_bc_sq} "
-                        f"status={_st}",
-                        flush=True,
-                    )
                 for i in range(s._cfg_rename_width):
                     if i >= decode_req.dr_size:
                         break
@@ -1749,40 +1657,6 @@ class RenameCL(Component):
 
                 # --- Rename loop (Spec Section 3.2) ---
 
-                if (
-                    os.environ.get("TRACE_D2R")
-                    and tid == 0
-                    and status
-                    in (
-                        RenameStatus.Unblocking,
-                        RenameStatus.Running,
-                        RenameStatus.Idle,
-                    )
-                ):
-                    # R24/R_FV02: fixed-size pre-allocation + indexed writes
-                    # + count flag (P3 advice). Bound is the constant 12 (the
-                    # original min() cap); _live guards trailing iterations.
-                    _inst_sns = [0] * 12
-                    _inst_n = 0
-                    _live = _insts_count(tid)
-                    if _live > 12:
-                        _live = 12
-                    for _qi in range(12):
-                        if _qi >= _live:
-                            break
-                        _ii = _queue_peek("insts", tid, _qi)
-                        if _ii is not None:
-                            _inst_sns[_inst_n] = getattr(
-                                _ii, "dr_inst_seqnum", -1
-                            )
-                            _inst_n += 1
-                    print(
-                        f"[REN_LOOP] status={int(status)} source={source} "
-                        f"insts={_insts_count(tid)} skid={_skid_count(tid)} "
-                        f"insts_sns={_inst_sns[:_inst_n]} "
-                        f"free_rob={free_rob[tid]} free_iq={free_iq[tid]}",
-                        flush=True,
-                    )
 
                 # M0: dispatch rdy pre-check. If dispatch (rename_to_iew)
                 # cannot accept the batch, skip the entire rename logic —
@@ -1798,15 +1672,6 @@ class RenameCL(Component):
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
-                    if (
-                        os.environ.get("BGE_DEBUG")
-                        and status == RenameStatus.Unblocking
-                        and tid == 0
-                    ):
-                        print(
-                            f"[REN_UB_STALL] M0 rename_to_iew not rdy",
-                            flush=True,
-                        )
                     continue
 
                 # M1: rmap_bypass_stall pre-loop check (Spec §3.2, §1.3).
@@ -1821,15 +1686,6 @@ class RenameCL(Component):
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
-                    if (
-                        os.environ.get("BGE_DEBUG")
-                        and status == RenameStatus.Unblocking
-                        and tid == 0
-                    ):
-                        print(
-                            f"[REN_UB_STALL] M1 rename_map_bundle not rdy",
-                            flush=True,
-                        )
                     continue
 
                 # ADR 0005: Checkpoint save pending stall (Spec §3.9).
@@ -1847,15 +1703,6 @@ class RenameCL(Component):
                 if queue_count == 0:
                     if status == RenameStatus.Running:
                         s._next_rename_status[tid] = RenameStatus.Idle
-                    if (
-                        os.environ.get("BGE_DEBUG")
-                        and status == RenameStatus.Unblocking
-                        and tid == 0
-                    ):
-                        print(
-                            f"[REN_UB_STALL] queue_count=0 source={source} insts={_insts_count(tid)} skid={_skid_count(tid)}",
-                            flush=True,
-                        )
                     continue
 
                 # ROB / IQ capacity check (Spec Section 3.2)
@@ -1865,15 +1712,6 @@ class RenameCL(Component):
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
-                    if (
-                        os.environ.get("BGE_DEBUG")
-                        and status == RenameStatus.Unblocking
-                        and tid == 0
-                    ):
-                        print(
-                            f"[REN_UB_STALL] min_free<=0 free_rob={free_rob[tid]} free_iq={free_iq[tid]} source={source}",
-                            flush=True,
-                        )
                     continue
 
                 # Collect instructions to rename (Spec Section 3.2)
@@ -1895,21 +1733,6 @@ class RenameCL(Component):
                     ri_inst = _convert_to_rename_inst(inst)
 
                     # Per-instruction LQ/SQ check (Spec Section 3.2)
-                    if (
-                        os.environ.get("TRACE_D2R")
-                        and tid == 0
-                        and (
-                            (ri_inst.ri_inst_is_load and free_lq[tid] <= 0)
-                            or (ri_inst.ri_inst_is_store and free_sq[tid] <= 0)
-                        )
-                    ):
-                        print(
-                            f"[REN_LSQ_BREAK] sn={ri_inst.ri_inst_seqnum} "
-                            f"load={ri_inst.ri_inst_is_load} store={ri_inst.ri_inst_is_store} "
-                            f"free_lq={free_lq[tid]} free_sq={free_sq[tid]} "
-                            f"status={int(status)} source={source}",
-                            flush=True,
-                        )
                     if ri_inst.ri_inst_is_load and free_lq[tid] <= 0:
                         break
                     if ri_inst.ri_inst_is_store and free_sq[tid] <= 0:
@@ -1957,13 +1780,6 @@ class RenameCL(Component):
                             # mispredict, the CAM lookup would find a stale
                             # checkpoint with wrong reg mappings.
                             ckpt_save_pending_stall = True
-                            if os.environ.get("TRACE_D2R") and tid == 0:
-                                print(
-                                    f"[REN_CKPT_STALL] sn={ri_inst.ri_inst_seqnum} "
-                                    f"ckpt_save_pending={s._state_ckpt_save_pending[tid]} "
-                                    f"needs_ckpt={needs_ckpt} op={op_class}",
-                                    flush=True,
-                                )
                             break
                         # Only trigger once per cycle. Collect the trigger
                         # instruction in the SAME cycle as the checkpoint_save
@@ -2111,24 +1927,6 @@ class RenameCL(Component):
 
                 if not all_valid:
                     # FreeList empty for some class (Spec Section 3.2)
-                    if os.environ.get("TRACE_D2R") and tid == 0:
-                        # R24/R_FV02: pre-allocated fixed-size array + index
-                        # writes + count (P3 advice). The collected batch is
-                        # bounded by the constant rename width; _bv_i guard
-                        # keeps trailing iterations no-ops.
-                        _bad_sns = [0] * s._cfg_rename_width
-                        _bad_n = 0
-                        for _bv_i in range(s._cfg_rename_width):
-                            if _bv_i >= num_renamed:
-                                break
-                            _bv_ri = collected[_bv_i][1]
-                            _bad_sns[_bad_n] = _bv_ri.ri_inst_seqnum
-                            _bad_n += 1
-                        print(
-                            f"[REN_FREELIST_EMPTY] sns={_bad_sns[:_bad_n]} "
-                            f"free_rob={free_rob[tid]} free_iq={free_iq[tid]}",
-                            flush=True,
-                        )
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
@@ -2238,6 +2036,14 @@ class RenameCL(Component):
                             ri_inst.ri_inst_phys_dest_reg[d_idx] = (
                                 rename_resp.rename_new_phys_reg[slot]
                             )
+                            # V-5b: the pre-rename mapping rides
+                            # along - the operand packs read the
+                            # old vd value through it.
+                            ri_inst.ri_inst_phys_old_dest_reg[
+                                d_idx
+                            ] = rename_resp.rename_prev_phys_reg[
+                                slot
+                            ]
                 # --------------------------------------------------
                 # Pre-check: rename_to_iew rdy (must succeed before
                 # we commit to ROB insert).  If dispatch is not ready,
@@ -2289,7 +2095,7 @@ class RenameCL(Component):
                     _, ri_inst = collected[inst_idx]
                     rob_insert_req.rob_insert_req_valid[inst_idx] = True
                     rob_insert_req.rob_insert_inst[inst_idx] = (
-                        ri_inst.to_dict()
+                        rename_inst_record_from_dyninst(ri_inst)
                     )
                     rob_insert_req.rob_insert_set_can_commit[inst_idx] = (
                         ri_inst.ri_inst_is_nop
@@ -2391,7 +2197,7 @@ class RenameCL(Component):
                     ] = True
                     s._pre_rename_to_iew_req.ri_insts[
                         to_iew_index + inst_idx
-                    ] = ri_inst.to_dict()
+                    ] = rename_inst_record_from_dyninst(ri_inst)
                 to_iew_index += num_accepted
                 s._pre_rename_to_iew_req.ri_size = to_iew_index
 
@@ -2469,15 +2275,6 @@ class RenameCL(Component):
                         s._next_ckpt_next_free_local = (
                             save_slot + 1
                         ) % s._cfg_num_checkpoints
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[CKPT_SAVE] slot={save_slot} seqnum={ckpt_trigger_seqnum} "
-                                f"rob_idx={_p8_trig_rob} gen={_p8_gen_save} "
-                                f"trigger_offset={ckpt_trigger_offset} "
-                                f"ic={s._state_interval_counter[tid]} "
-                                f"forced={s._state_ckpt_forced[tid]}",
-                                flush=True,
-                            )
                         # The tag is stored only by RenameMap (single
                         # source); Rename keeps no mirror.
                         # ADR 0005: Notify ROB to update its
@@ -2660,7 +2457,9 @@ class RenameCL(Component):
 
                 # Reset CallerIfcCL buffer
                 s._next_caller_rename_to_iew_valid = False
-                s._next_caller_rename_to_iew_req = None
+                s._next_caller_rename_to_iew_req = (
+                    _make_rename_to_iew_req_slot()
+                )
             else:
                 # Commit next-state to state
                 for tid in range(s._cfg_max_threads):

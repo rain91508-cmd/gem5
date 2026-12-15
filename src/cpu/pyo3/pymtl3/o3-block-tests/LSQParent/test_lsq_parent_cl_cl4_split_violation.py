@@ -28,6 +28,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lsq_parent
+from o3.interfaces.types import FaultInfo
 
 
 class TestCL4SplitStoreFrag0Violation:
@@ -56,7 +57,7 @@ class TestCL4SplitStoreFrag0Violation:
         dut.sim_tick()  # insert commits
         dut.execute_load(lq_idx, vaddr=LOAD_PA, tid=0)
         dut.sim_tick()  # process execute -> DTLB req
-        dut.translate_result(lq_idx, LOAD_PA, 0, False, 0)
+        dut.translate_result(lq_idx, LOAD_PA, FaultInfo(), False, 0)
         dut.sim_tick()  # parent: translate -> pending set_phys_addr on LQ
         dut.sim_tick()  # LQ: set_phys_addr -> eff_addr_valid, translated
 
@@ -66,27 +67,27 @@ class TestCL4SplitStoreFrag0Violation:
         dut.sim_tick()  # process execute -> two DTLB reqs
         dut.sim_tick()
         entry = dut.sq_store.state_sq[sq_idx]
-        assert entry["split"] is not None, "store should be split"
-        assert entry["split"]["frag0_size"] == 7
-        assert entry["split"]["frag1_size"] == 1
+        assert entry.split is not None, "store should be split"
+        assert entry.split.frag0_size == 7
+        assert entry.split.frag1_size == 1
 
         # frag0 translation lands first.
         sq_frag0_tag = 1 << (dut.cfg_tag_n + 1)
-        dut.translate_result(sq_frag0_tag, STORE_PA, 0, False, 0)
+        dut.translate_result(sq_frag0_tag, STORE_PA, FaultInfo(), False, 0)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.sq_store.state_sq[sq_idx]["split"]["frag0_valid"] is True
-        assert dut.sq_store.state_sq[sq_idx]["eff_addr_valid"] is False
+        assert dut.sq_store.state_sq[sq_idx].split.frag0_valid is True
+        assert dut.sq_store.state_sq[sq_idx].eff_addr_valid is False
 
         # frag1 translation lands: both fragment scans are staged.  With
         # serialized pushes the frag0 scan issues on the first cycle and
         # frag1's on the next; the LQ processes each in turn.
         sq_frag1_tag = (1 << (dut.cfg_tag_n + 1)) | (1 << dut.cfg_tag_n)
-        dut.translate_result(sq_frag1_tag, STORE_PA + 7, 0, False, 0)
+        dut.translate_result(sq_frag1_tag, STORE_PA + 7, FaultInfo(), False, 0)
         for _ in range(8):
             dut.sim_tick()
 
-        assert dut.sq_store.state_sq[sq_idx]["eff_addr_valid"] is True
+        assert dut.sq_store.state_sq[sq_idx].eff_addr_valid is True
         assert len(viol_calls) > 0, (
             "violation_signal must fire: the frag0 scan is the only one "
             "covering the younger load, and it must not be lost "

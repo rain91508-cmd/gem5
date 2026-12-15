@@ -44,11 +44,11 @@ def reset_pymtl3_test_state():
 
 
 def make_lsq_parent(**kwargs):
-    from o3.lsq_parent_cl import LSQParentCL
+    from o3.lsq_parent_cl import LSQParentCL, LSQParentCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = LSQParentCL(**defaults)
+    dut = LSQParentCL(cfg=LSQParentCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     # W4: bc_contribution fires every cycle - mock before sim_reset.
     dut.bc_contribution.method = lambda *a, **kw: None
@@ -122,7 +122,7 @@ def fabricate_unscanned_older_store(dut, idx):
     store's un-scanned presence exactly as the real SQ state would, so the
     age-key path under test is actually exercised.
     """
-    dut.lq_core.state_lq[idx]["older_stores_scanned"] = False
+    dut.lq_core.state_lq[idx].older_stores_scanned = False
 
 
 def load_sq_hold(dut, lq_idx, tid=0):
@@ -141,7 +141,7 @@ def load_sq_hold(dut, lq_idx, tid=0):
     """
     le = dut.lq_core.state_lq[lq_idx]
     oldest = dut.lq_core.state_sq_oldest_unscanned[tid]
-    return oldest >= 0 and oldest < le.get("sq_snap", 0)
+    return oldest >= 0 and oldest < le.sq_snap
 
 
 def _p7_identity_positions(dut):

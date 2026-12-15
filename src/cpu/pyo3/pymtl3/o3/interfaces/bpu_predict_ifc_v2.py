@@ -40,8 +40,10 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
+from ..params import O3Params as P
 from .bpu_btb_ifc_v2 import BTBWindowRecord
 from .types import (
     _u8,
@@ -70,7 +72,11 @@ class BPUPredictFTReq:
     start_pc: int = 0  # FT start (may be unaligned)
     window_base: int = 0  # align_down(start_pc, FT_SIZE)
     count: int = 0  # members 0..cap; count=0 = branch-less FT
-    records: List[BTBWindowRecord] = field(default_factory=list)
+    records: List[Optional[BTBWindowRecord]] = field(
+        default_factory=lambda: [
+            BTBWindowRecord() for _ in range(P.FtSizeSlots)
+        ]
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {

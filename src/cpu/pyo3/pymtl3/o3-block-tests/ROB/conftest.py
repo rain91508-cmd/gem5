@@ -107,7 +107,7 @@ def make_rob(**kwargs):
     Accepts short parameter names and translates to cfg_ prefixed names.
     Default config uses small ROB size for faster testing.
     """
-    from o3.rob_cl import ROBCL
+    from o3.rob_cl import ROBCL, ROBCfg
 
     param_map = {
         "rob_size": "cfg_rob_size",
@@ -131,7 +131,7 @@ def make_rob(**kwargs):
         "cfg_rob_policy": "Dynamic",
     }
     defaults.update(translated)
-    rob = ROBCL(**defaults)
+    rob = ROBCL(cfg=ROBCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     rob.apply(DefaultPassGroup())
     rob.sim_reset()
     return rob
@@ -194,8 +194,8 @@ def make_insert_req(
         if inst_list is not None:
             for i in range(min(len(inst_list), N)):
                 inst = inst_list[i]
-                if inst is not None and "allocated_new" in inst:
-                    src = inst["allocated_new"]
+                if inst is not None:
+                    src = inst.allocated_new
                     for d in range(P.MaxDestRegs):
                         req.rob_insert_allocated_new[i][d] = bool(src[d])
 
@@ -215,37 +215,38 @@ def make_inst(
     num_misc_dests=0,
     dest_misc_reg_idx=None,
 ):
-    """Create an instruction dict for insertion into the ROB.
-
-    Returns a dict with the fields needed by ROBEntry (spec Section 2.2).
+    """Create a RenameInstRecord for insertion into the ROB (R-4: the
+    typed form of the old inst dict; fields needed by ROBEntry, spec
+    Section 2.2).
 
     ADR 0005: ``allocated_new`` replaces ``prev_phys_reg``. The
     ``allocated_new`` flag is passed via ``RenameROBInsertReq`` (not the
-    inst dict) at insert time; it is included here only for documentation
+    record) at insert time; it is carried here only for documentation
     symmetry and is consumed by tests that build ``make_insert_req`` with
     explicit ``allocated_new`` slots.
     """
+    from o3.interfaces.rename_types import RenameInstRecord
     from o3.interfaces.types import (
         PhysRegId,
         RegId,
     )
     from o3.params import O3Params as P
 
-    return {
-        "seqnum": seqnum,
-        "tid": tid,
-        "pc": pc,
-        "num_dests": num_dests,
-        "flat_dest_reg": flat_dest_reg
+    return RenameInstRecord(
+        ri_inst_seqnum=seqnum,
+        ri_inst_tid=tid,
+        ri_inst_pc=pc,
+        ri_inst_num_dests=num_dests,
+        ri_inst_flat_dest_reg=flat_dest_reg
         or [RegId() for _ in range(P.MaxDestRegs)],
-        "phys_dest_reg": phys_dest_reg
+        ri_inst_phys_dest_reg=phys_dest_reg
         or [PhysRegId() for _ in range(P.MaxDestRegs)],
-        "allocated_new": allocated_new or [False] * P.MaxDestRegs,
-        "is_store": is_store,
-        "serialize_after": serialize_after,
-        "num_misc_dests": num_misc_dests,
-        "dest_misc_reg_idx": dest_misc_reg_idx or [0] * P.MaxMiscRegs,
-    }
+        allocated_new=allocated_new or [False] * P.MaxDestRegs,
+        ri_inst_is_store=is_store,
+        ri_inst_serialize_after=serialize_after,
+        num_misc_dests=num_misc_dests,
+        dest_misc_reg_idx=dest_misc_reg_idx or [0] * P.MaxMiscRegs,
+    )
 
 
 # ---------------------------------------------------------------------------

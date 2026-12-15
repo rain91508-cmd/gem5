@@ -96,7 +96,8 @@ REASONS = ("triple_compared", "retry_shape", "retry_target", "retry_total")
 
 def build(**over):
     """A transport-armed BPU at the T6/T7 block-test geometry."""
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
     cfg = dict(
         cfg_cpred_type="gshare",
@@ -113,7 +114,7 @@ def build(**over):
         cfg_cpred_l2_num_banks=L2_BANKS,
     )
     cfg.update(over)
-    dut = BPredUnitV2CL(**cfg)
+    dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (cfg).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

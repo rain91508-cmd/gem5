@@ -84,9 +84,10 @@ class FlushHarness(Component):
     """
 
     def construct(s, **bpu_kwargs):
-        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
 
-        s.bpu = BPredUnitV2CL(cfg_num_threads=1, **bpu_kwargs)
+
+        s.bpu = BPredUnitV2CL(cfg=BPredUnitV2Cfg(num_threads=1, **{k[4:] if k.startswith("cfg_") else k: v for k, v in (bpu_kwargs).items()}))
         s.fire = False
         s.drove = 0
 

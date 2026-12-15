@@ -4,18 +4,17 @@ import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_dispatch
 from o3.interfaces.rename_iew_ifc import RenameToIEWReq
+from o3.interfaces.rename_types import RenameInstRecord
 from o3.dispatch_cl import FSM_BLOCKED, FSM_RUNNING
 
 
 def _make_rename_req(insts, thread_id=0):
-    """Build RenameToIEWReq with inst dicts."""
+    """Build RenameToIEWReq with RenameInstRecords (R-4)."""
     req = RenameToIEWReq()
     req.ri_size = len(insts)
     for i, d in enumerate(insts):
         req.ri_valid[i] = True
-        d2 = dict(d)
-        d2.setdefault("tid", thread_id)
-        req.ri_insts[i] = d2
+        req.ri_insts[i] = d
     return req
 
 
@@ -23,27 +22,31 @@ def _make_inst_dict(seqnum=42, tid=0, op_class='INT_ALU_RR',
                     phys_src=None, phys_dest=None, ready_idx=None,
                     is_load=False, is_store=False, alloc_no=None,
                     static_opcode=0):
-    d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
+    # R-4: the record form of the old harness dict — the bare spellings
+    # (seqnum/tid/op_class/IsLoad/phys_src_reg/readySrcIdx) fold onto the
+    # ri_inst_* fields; the phys lists carry the RegId objects directly.
+    d = RenameInstRecord(
+        ri_inst_seqnum=seqnum,
+        ri_inst_tid=tid,
+        op_class_str=op_class,
+        ri_inst_is_load=is_load,
+        ri_inst_is_store=is_store,
+        ri_inst_pc=0x1000,
+        ri_inst_src_ready=ready_idx or [True, True],
+    )
     # P7: rename stamps the instruction's allocation position (the squash
     # range key).  Fixture convention: identity mapping position ≡ seqnum.
-    d["ri_inst_alloc_no"] = seqnum if alloc_no is None else alloc_no
+    d.ri_inst_alloc_no = seqnum if alloc_no is None else alloc_no
     if phys_src:
-        d["phys_src_reg"] = [r.to_dict() for r in phys_src]
+        d.ri_inst_phys_src_reg = list(phys_src)
     if phys_dest:
-        d["phys_dest_reg"] = [r.to_dict() for r in phys_dest]
-    d["readySrcIdx"] = ready_idx or [True, True]
-    d["IsLoad"] = is_load
-    d["IsStore"] = is_store
-    d["pc"] = 0x1000
+        d.ri_inst_phys_dest_reg = list(phys_dest)
     # Real pipeline loads/stores always carry the machInst (ri_inst_static_
     # opcode); dispatch derives mem_size from it and gates malformed sizes
     # (value-range gate, plan-set 2026-11-11 P5).  Memory fixtures must
     # provide a legal-size encoding so the mock mirrors the real pipeline.
-    # dr_inst_static_opcode = the test-harness Decode-format key consulted
-    # by up_process's mem_size derivation (bare "static_opcode" is only
-    # read by _build_iq_req's re-decode fallback).
     if static_opcode:
-        d["dr_inst_static_opcode"] = static_opcode
+        d.ri_inst_static_opcode = static_opcode
     return d
 
 

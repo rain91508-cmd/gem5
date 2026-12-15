@@ -38,15 +38,10 @@ def make_gshare_v2(
     hist_depth=16,
 ):
     """Build a GshareV2CL DUT ready for interface calls."""
-    from o3.gshare_v2_cl import GshareV2CL
+    from o3.gshare_v2_cl import GshareV2CL, GshareV2Cfg
 
-    dut = GshareV2CL(
-        cfg_ghr_width=ghr_width,
-        cfg_num_counters=num_counters,
-        cfg_inst_shift=inst_shift,
-        cfg_num_threads=num_threads,
-        cfg_hist_depth=hist_depth,
-    )
+
+    dut = GshareV2CL(cfg=GshareV2Cfg(ghr_width=ghr_width, num_counters=num_counters, inst_shift=inst_shift, num_threads=num_threads, hist_depth=hist_depth))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

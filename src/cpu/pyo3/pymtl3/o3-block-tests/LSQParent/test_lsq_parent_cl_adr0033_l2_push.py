@@ -18,6 +18,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lsq_parent
+from o3.interfaces.types import FaultInfo
 from o3.params import O3Params as P
 
 
@@ -51,7 +52,7 @@ class TestLSQParentTranslateResultPushesL2:
         # the push is applied in the child's @update_ff, so the entry reaches
         # the register one cycle after the request.
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         dut.sim_tick()  # T_tlb: push_l2_spec buffered (no register write yet)
         dut.sim_tick()  # T_tlb+1: @update_ff applies push; shift to slot[0]
@@ -60,9 +61,9 @@ class TestLSQParentTranslateResultPushesL2:
         found = False
         for i, slot in enumerate(dut.lq_core.state_l2_spec_shift_reg):
             if (
-                slot["valid"]
-                and slot["cluster_id"] == 4
-                and slot["iq_local_id"] == 7
+                slot.valid
+                and slot.cluster_id == 4
+                and slot.iq_local_id == 7
             ):
                 found = True
                 break
@@ -86,15 +87,15 @@ class TestLSQParentTranslateResultPushesL2:
         dut.sim_tick()
         # Fault path: translate_result with fault=1 (non-zero)
         dut.translate_result(
-            tag=lq_idx, paddr=0x0, fault=42, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0x0, fault=FaultInfo(fault_valid=True, fault_code=42), l1_hit=False, l1_data=0
         )
         dut.sim_tick()
 
         # L2 shift register should be empty (no push for fault path)
         for i, slot in enumerate(dut.lq_core.state_l2_spec_shift_reg):
-            assert not slot["valid"], (
+            assert not slot.valid, (
                 f"Translation fault must NOT push to L2 shift register; "
-                f"slot[{i}] is valid with cluster_id={slot['cluster_id']}"
+                f"slot[{i}] is valid with cluster_id={slot.cluster_id}"
             )
 
 
@@ -120,7 +121,7 @@ class TestLSQParentL2ShiftRegisterPopFires:
         dut.sim_tick()  # T_issue: push L1, trigger DTLB
         # T_tlb: translate_result arrives
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         fired_acks.clear()
 

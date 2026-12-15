@@ -541,6 +541,19 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
             "R26",
         ],
     ),
+    # --- SM checker arm: placeholder-None waiver ---
+    "good_rvar_placeholder_none.py": (
+        ["R14"],  # waiver honored: no R_VAR. R14 cascade:
+        # the minimal fixture's placeholder member has no
+        # @update_ff writes through it (the real gshare
+        # chkpt does), so R14 classifies it as state.
+        ["R05", "R14a", "R14b", "R15", "R16", "R17", "R18", "R19", "R20", "R21", "R22", "R23", "R24", "R26", "R27", "R28", "R30", "R31", "R32", "R33", "R34", "R37", "R_FV01", "R_FV02", "R_FV03", "R_FV04", "R_FV05", "R_FV06", "R_FV07", "R_FV08", "R_FV09", "R_FV10", "R_FV11", "R_FV12", "R_VAR", "R29"],
+    ),
+    "bad_rvar_placeholder_none_noallow.py": (
+        ["R_VAR", "R14"],  # same shape, no waiver comment:
+        # R_VAR fires (R14 cascade as above)
+        ["R05", "R14a", "R14b", "R15", "R16", "R17", "R18", "R19", "R20", "R21", "R22", "R23", "R24", "R26", "R27", "R28", "R30", "R31", "R32", "R33", "R34", "R37", "R_FV01", "R_FV02", "R_FV03", "R_FV04", "R_FV05", "R_FV06", "R_FV07", "R_FV08", "R_FV09", "R_FV10", "R_FV11", "R_FV12"],
+    ),
     # --- Good: proper next_ usage (update_once writer, update_ff commit) ---
     "good_rvar_next_proper.py": (
         [],

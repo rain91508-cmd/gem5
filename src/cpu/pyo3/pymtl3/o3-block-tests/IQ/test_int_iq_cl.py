@@ -23,4 +23,4 @@ class TestReset:
     def test_after_reset_no_entries(self):
         dut = make_int_iq()
         for i in range(dut.cfg_iq_size):
-            assert dut.state_entries[i]["valid"] is False
+            assert dut.state_entries[i].valid is False

@@ -58,6 +58,8 @@ from dataclasses import (
     field,
 )
 
+from typing import Optional
+
 from pymtl3 import *
 
 from .interfaces.bpu_btb_ifc_v2 import (
@@ -65,9 +67,11 @@ from .interfaces.bpu_btb_ifc_v2 import (
     BTBWindowReq,
     BTBWindowResp,
 )
+from .interfaces.bpu_btb_ifc_v2 import (
+    BTBWindowRecord as WireBTBWindowRecord,
+)
 from .interfaces.types import BranchType
 from .params import O3Params as P
-import os as _os_pe
 
 # ---------------------------------------------------------------------------
 # Window geometry (spec §7): slots = FT_SIZE / minInstSize, with minInstSize = 2
@@ -143,6 +147,18 @@ class BTBInstallV2:
     is_uncond: bool = False
 
 
+@dataclass(frozen=True)
+class BTBBankV2Cfg:
+    num_sets: int = 16
+    ways: int = 4
+    tag_bits: int = 16
+    ft_size: int = 32
+    num_threads: int = 1
+    num_banks: int = 1
+    bank_id: int = 0
+    pool_evict_debug: bool = False
+
+
 class BTBBankV2CL(Component):
     """Window-organized BTB (v2).
 
@@ -163,52 +179,44 @@ class BTBBankV2CL(Component):
         _state_lru    [set][i]                            # MRU -> LRU per set
     """
 
-    def construct(
-        s,
-        cfg_num_sets=16,
-        cfg_ways=4,
-        cfg_tag_bits=16,
-        cfg_ft_size=32,
-        cfg_num_threads=1,
-        cfg_num_banks=1,
-        cfg_bank_id=0,
-    ):
-        s._cfg_num_sets_global = cfg_num_sets
-        s._cfg_ways = cfg_ways
-        s._cfg_tag_bits = cfg_tag_bits
-        s._cfg_ft_size = cfg_ft_size
-        s._cfg_num_threads = cfg_num_threads
+    def construct(s, cfg: BTBBankV2Cfg = BTBBankV2Cfg()):
+        s._cfg_pool_evict_debug = cfg.pool_evict_debug
+        s._cfg_num_sets_global = cfg.num_sets
+        s._cfg_ways = cfg.ways
+        s._cfg_tag_bits = cfg.tag_bits
+        s._cfg_ft_size = cfg.ft_size
+        s._cfg_num_threads = cfg.num_threads
         # ADR-0050 D1: the bank boundary is the SET INDEX, so a bank owns whole
         # sets.  It cannot be finer: the target pool, the per-set LRU row and the
         # slot claims are all set-local, and a sub-set bank would put two banks
         # inside one pool and re-couple exactly what banking exists to separate.
         assert (
-            cfg_num_banks > 0 and (cfg_num_banks & (cfg_num_banks - 1)) == 0
-        ), f"BTBBankV2CL: cfg_num_banks={cfg_num_banks} must be a power of 2"
-        assert cfg_num_banks <= cfg_num_sets, (
-            f"BTBBankV2CL: cfg_num_banks={cfg_num_banks} exceeds cfg_num_sets="
-            f"{cfg_num_sets}; every bank must own at least one whole set"
+            cfg.num_banks > 0 and (cfg.num_banks & (cfg.num_banks - 1)) == 0
+        ), f"BTBBankV2CL: cfg_num_banks={cfg.num_banks} must be a power of 2"
+        assert cfg.num_banks <= cfg.num_sets, (
+            f"BTBBankV2CL: cfg_num_banks={cfg.num_banks} exceeds cfg_num_sets="
+            f"{cfg.num_sets}; every bank must own at least one whole set"
         )
-        s._cfg_num_banks = cfg_num_banks
+        s._cfg_num_banks = cfg.num_banks
         # A bank owns a CONTIGUOUS-IN-LOCAL-INDEX subset of the array's sets:
         # `global_set = win % cfg_num_sets`, `bank = global_set & (num_banks-1)`,
         # and this instance stores it at `local = global_set >> log2(num_banks)`.
         # The whole bank split is this index translation plus the ownership assert
         # in `_win_index` — every other line in this file addresses sets locally
         # and does not know a global index exists.
-        assert cfg_num_sets % cfg_num_banks == 0, (
-            f"BTBBankV2CL: cfg_num_sets={cfg_num_sets} not divisible by "
-            f"cfg_num_banks={cfg_num_banks}; a bank owns whole sets, so the "
+        assert cfg.num_sets % cfg.num_banks == 0, (
+            f"BTBBankV2CL: cfg_num_sets={cfg.num_sets} not divisible by "
+            f"cfg_num_banks={cfg.num_banks}; a bank owns whole sets, so the "
             "partition must be exact"
         )
-        s._cfg_bank_id = cfg_bank_id
-        s._cfg_bank_sets = cfg_num_sets // cfg_num_banks
-        assert cfg_bank_id < cfg_num_banks, (
-            f"BTBBankV2CL: cfg_bank_id={cfg_bank_id} outside num_banks="
-            f"{cfg_num_banks}"
+        s._cfg_bank_id = cfg.bank_id
+        s._cfg_bank_sets = cfg.num_sets // cfg.num_banks
+        assert cfg.bank_id < cfg.num_banks, (
+            f"BTBBankV2CL: cfg_bank_id={cfg.bank_id} outside num_banks="
+            f"{cfg.num_banks}"
         )
         s._cfg_bank_shift = 0
-        t = cfg_num_banks
+        t = cfg.num_banks
         for _i in range(32):
             if t > 1:
                 s._cfg_bank_shift = s._cfg_bank_shift + 1
@@ -221,13 +229,13 @@ class BTBBankV2CL(Component):
         # FT_SIZE must define a whole number of 2B slots (spec §7: slots = 16
         # at the default FT_SIZE=32, minInstSize=2).
         assert (
-            cfg_ft_size > 0 and cfg_ft_size % BTB_V2_MIN_INST_SIZE == 0
-        ), f"BTBBankV2CL: cfg_ft_size={cfg_ft_size} must be a positive multiple of 2"
+            cfg.ft_size > 0 and cfg.ft_size % BTB_V2_MIN_INST_SIZE == 0
+        ), f"BTBBankV2CL: cfg_ft_size={cfg.ft_size} must be a positive multiple of 2"
 
         # Slots per window = FT_SIZE / minInstSize.  The per-set shared slot
         # pool is exactly that deep (§3.6/A-4), so it must be a power of two
         # for a record's slot reference to be an index.
-        s._cfg_slots = cfg_ft_size // BTB_V2_MIN_INST_SIZE
+        s._cfg_slots = cfg.ft_size // BTB_V2_MIN_INST_SIZE
         assert s._cfg_slots > 0 and (s._cfg_slots & (s._cfg_slots - 1)) == 0, (
             f"BTBBankV2CL: slots per window = cfg_ft_size/minInstSize = "
             f"{s._cfg_slots} must be a power of 2"
@@ -252,20 +260,20 @@ class BTBBankV2CL(Component):
 
         # num_sets MUST be a power of 2 (spec §3.6 indexing uses % / log2).
         assert (
-            cfg_num_sets > 0 and (cfg_num_sets & (cfg_num_sets - 1)) == 0
-        ), f"BTBBankV2CL: cfg_num_sets={cfg_num_sets} is not a power of 2"
+            cfg.num_sets > 0 and (cfg.num_sets & (cfg.num_sets - 1)) == 0
+        ), f"BTBBankV2CL: cfg_num_sets={cfg.num_sets} is not a power of 2"
 
         # Window-number shift (spec §3.6 `win = pc >> log2(FT_SIZE)`) and
         # set-index shift (spec §3.6 `index = win % num_sets`), derived by
         # explicit division so both are plain compile-time constants.
         s._cfg_ft_shift = 0
-        t = cfg_ft_size
+        t = cfg.ft_size
         for _i in range(32):
             if t > 1:
                 s._cfg_ft_shift = s._cfg_ft_shift + 1
                 t = t // 2
         s._cfg_set_shift = 0
-        t = cfg_num_sets
+        t = cfg.num_sets
         for _i in range(32):
             if t > 1:
                 s._cfg_set_shift = s._cfg_set_shift + 1
@@ -273,8 +281,8 @@ class BTBBankV2CL(Component):
 
         # Pool depth in slots, including the null slot at index 0.
         s._cfg_pool = s._cfg_slots + 1
-        s._cfg_tag_mask = (1 << cfg_tag_bits) - 1
-        s._cfg_bank_mask = cfg_num_banks - 1
+        s._cfg_tag_mask = (1 << cfg.tag_bits) - 1
+        s._cfg_bank_mask = cfg.num_banks - 1
 
         # ------------------------------------------------------------------
         # Constant factories and pure helpers (construct-local, so they are
@@ -295,7 +303,7 @@ class BTBBankV2CL(Component):
 
         # cl_check: const_func
         def _make_lru_row():
-            return list(range(cfg_ways))
+            return list(range(cfg.ways))
 
         # cl_check: const_func
         def _make_record(
@@ -328,9 +336,32 @@ class BTBBankV2CL(Component):
 
         # cl_check: const_func
         def _make_window_resp(window_base, records, count):
-            """A window read response (spec §1.2 `resp`)."""
+            """A window read response (spec §1.2 `resp`).
+
+            BT2-3 (M1): the records cross the port in the
+            §1.2 WIRE form (8 fields); the bank's §3.6
+            storage records stay inside the bank. The
+            conversion is a field copy - the read path has
+            already resolved each record's `target` from
+            its pool slot before this point (see
+            _window_req / _committed_window).
+            """
+            wire = []
+            for r in records:
+                wire.append(
+                    WireBTBWindowRecord(
+                        valid=r.valid,
+                        offset=r.offset,
+                        target=r.target,
+                        br_type=r.br_type,
+                        is_call=r.is_call,
+                        is_return=r.is_return,
+                        is_indirect=r.is_indirect,
+                        is_uncond=r.is_uncond,
+                    )
+                )
             return BTBWindowResp(
-                window_base=window_base, records=records, count=count
+                window_base=window_base, records=wire, count=count
             )
 
         # cl_check: const_func
@@ -374,7 +405,14 @@ class BTBBankV2CL(Component):
         # ------------------------------------------------------------------
         # Layer 1 — pending_* (written only by the CalleeIfcCL methods below).
         # ------------------------------------------------------------------
-        s._pending_read = None  # BTBWindowReq — this cycle's window read
+        # cl_check: const_func
+        def _make_pending_read() -> Optional[BTBWindowReq]:
+            """This cycle's window-read slot: empty (None) until
+            a window_req lands its request. The annotation
+            declares the payload type the None seed cannot."""
+            return None
+
+        s._pending_read = _make_pending_read()
         # ADR-0050 D1, and the finding that makes this step more than a rename:
         # this was ONE array-wide triple gating `window_req.rdy()`, so reads were
         # serialized across the whole array no matter how many banks existed --
@@ -416,7 +454,7 @@ class BTBBankV2CL(Component):
         # cl_check: const_func
         def _align_down(pc):
             """align_down(pc, FT_SIZE) — the window base (spec §1.2 resp)."""
-            return pc - (pc % cfg_ft_size)
+            return pc - (pc % cfg.ft_size)
 
         def _check_slot_claim(set_idx, rec):
             """SHOULD-NEVER-FIRE assertion (plan-set 2026-09-24 §RESOLVED
@@ -698,7 +736,7 @@ class BTBBankV2CL(Component):
                 for set_idx in range(s._cfg_bank_sets):
                     s._state_lru[set_idx] = _make_lru_row()
                     s._next_lru[set_idx] = _make_lru_row()
-                s._pending_read = None
+                s._pending_read = _make_pending_read()
                 s._pending_mru = False
                 s._pending_mru_set = 0
                 s._pending_mru_way = 0
@@ -1128,7 +1166,14 @@ class BTBBankV2CL(Component):
                     )
             return _make_window_resp(wbase, s._read_trim(recs, count), count)
 
-        def _agrees_committed(inst):
+        # BT4 (companion to T3-alpha): the parameter's record is
+        # declared on the def.  In a composed tree the harvest's
+        # shape union for this chain is over-broad (it admits an
+        # unrelated fill record that lacks the fields the predicate
+        # reads), and an undeclared parameter takes the union's
+        # first claim; the declaration states the one record the
+        # array's boundary restatement actually delivers.
+        def _agrees_committed(inst: BTBInstallV2):
             """Does the COMMITTED cell at `inst.key` already say exactly `inst`?
 
             2A.4' T5 point 3: this is the update-if-disagreeing admission rule the
@@ -1289,7 +1334,7 @@ class BTBBankV2CL(Component):
                 if victim == keep_way:
                     continue
 
-                if _os_pe.environ.get("BTB_POOL_EVICT_DEBUG"):
+                if s._cfg_pool_evict_debug:
                     # R24: no dynamic allocation even inside a diagnostic — the
                     # list is pre-allocated to the way's cell count and indexed.
                     lost = [""] * s._cfg_slots

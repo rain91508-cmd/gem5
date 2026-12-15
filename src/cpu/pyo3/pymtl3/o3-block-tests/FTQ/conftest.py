@@ -63,7 +63,7 @@ else:
 import pytest
 from pymtl3 import DefaultPassGroup
 
-from o3.ftq_cl import FTQCL
+from o3.ftq_cl import FTQCL, FTQCfg
 # Import interface types needed by factory helpers
 from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
 from o3.interfaces.ftq_pop_head_ifc import PopHeadReq
@@ -82,7 +82,7 @@ def make_ftq(**kwargs):
     if "ftq_entries" in kwargs:
         kwargs["cfg_ftq_entries"] = kwargs.pop("ftq_entries")
     defaults.update(kwargs)
-    ftq = FTQCL(**defaults)
+    ftq = FTQCL(cfg=FTQCfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in defaults.items()}))
     ftq.apply(DefaultPassGroup())
     ftq.sim_reset()
     return ftq

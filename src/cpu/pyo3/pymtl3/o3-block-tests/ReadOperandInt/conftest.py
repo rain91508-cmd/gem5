@@ -49,9 +49,9 @@ def reset_pymtl3_test_state():
 
 
 def make_read_operand_int(**kwargs):
-    from o3.read_operand_int_cl import ReadOperandIntCL
+    from o3.read_operand_int_cl import ReadOperandIntCL, ReadOperandCfg
 
-    dut = ReadOperandIntCL(**kwargs)
+    dut = ReadOperandIntCL(cfg=ReadOperandCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in kwargs.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     # Mock CallerIfcCL outputs

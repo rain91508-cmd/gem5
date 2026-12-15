@@ -325,17 +325,28 @@ def _read_jump_jal(inst, xc):
 
 
 def _read_jump_jalr(inst, xc):
+    from pyisa.riscv.riscv_isa import RiscvISA
+
+    # Cm_jalt shares this category and has no source
+    # register (numSrcRegs == 0): its src_val_0 is 0.
+    src_val_0 = 0
+    if inst.numSrcRegs > 0:
+        src_val_0 = xc.get_int_reg(inst.get_src_reg_idx(0))
     return JumpJalrOperands(
-        src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
+        src_val_0=src_val_0,
         npc_val=xc.get_npc(),
         imm=inst.imm,
+        jvt=xc.read_misc_reg(RiscvISA.MISCREG_JVT),
     )
 
 
 def _read_jump_cj(inst, xc):
+    from pyisa.riscv.riscv_isa import RiscvISA
+
     return JumpCJOperands(
         pc_val=xc.get_pc(),
         imm=inst.imm,
+        jvt=xc.read_misc_reg(RiscvISA.MISCREG_JVT),
     )
 
 
@@ -388,16 +399,18 @@ def _read_system_fence_i(inst, xc):
 
 def _read_system_vsetvl(inst, xc):
     from pyisa.riscv.riscv_isa import RiscvISA
+    from pyisa.riscv.runtime import bits
 
     vl_val = xc.read_misc_reg(RiscvISA.MISCREG_VL)
     vtype_val = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+    # The generated classes declare numSrcRegs=0/srcRegSpecs=[]
+    # (operands implicit), so get_src_reg_idx() has no spec to
+    # index; the source registers are the machInst RS1/RS2 fields
+    # (Vsetvl reads both, Vsetvli src_val_0 only, Vsetivli
+    # neither -- its AVL is the uimm in its compute body).
     return SystemVsetvlOperands(
-        src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
-        src_val_1=(
-            xc.get_int_reg(inst.get_src_reg_idx(1))
-            if inst.numSrcRegs > 1
-            else 0
-        ),
+        src_val_0=xc.get_int_reg(bits(inst.machInst, 19, 15)),
+        src_val_1=xc.get_int_reg(bits(inst.machInst, 24, 20)),
         vtype_val=vtype_val,
         csr_vl=vl_val,
     )
@@ -421,22 +434,23 @@ def _read_zcmp_stack(inst, xc):
 
 
 def _read_zcmp_mv(inst, xc):
-    """Phase A: read source registers for ZCMP register move ops."""
-    from pyisa.riscv.runtime import bits
+    """Phase A: read source registers for ZCMP register move ops.
 
-    # Cm.mvsa01: a0->s0, a1->s1 (source = a0=x10, a1=x11)
-    # Cm.mva01s: s0->a0, s1->a1 (source = s0=x8, s1=x9)
-    # Determine from instruction mnemonic
-    mnemonic = inst.mnemonic.lower() if hasattr(inst, "mnemonic") else ""
-    if "mvsa01" in mnemonic or "mva01s" in mnemonic:
-        src_0 = xc.get_int_reg(10)  # a0
-        src_1 = xc.get_int_reg(11)  # a1
-    else:
-        src_0 = xc.get_int_reg(8)  # s0
-        src_1 = xc.get_int_reg(9)  # s1
+    V-5d: spec-driven, like every other reader - the
+    pre-V-5d fill hardcoded a0/a1 for both classes, which
+    was wrong for cm.mva01s (its sources are the RP-field
+    registers). The classes declared no specs until the
+    V-5d declaration, which is what the hardcoded fill was
+    compensating for.
+    """
+    vals = []
+    for i in range(inst.numSrcRegs):
+        vals.append(xc.get_int_reg(inst.get_src_reg_idx(i)))
+    while len(vals) < 2:
+        vals.append(0)
     return IntAluCmMVSAOperands(
-        src_val_0=src_0,
-        src_val_1=src_1,
+        src_val_0=vals[0],
+        src_val_1=vals[1],
     )
 
 
@@ -449,27 +463,68 @@ def _read_vec_alu_vv(inst, xc):
     """Phase A: read vector registers and CSRs for VV ALU ops."""
     vl_val = xc.get_vl()
     vtype_val = xc.get_vtype()
-    vm = getattr(inst, "vm", 1)
-    vs1_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
-    vs2_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
     from pyisa.riscv.phase_dataclasses import VecBits
+    from pyisa.riscv.runtime import bits
 
-    vec_src_0_val = (
-        VecBits.from_bytes(xc.get_vec_reg(vs1_idx))
-        if vs1_idx > 0
-        else VecBits()
-    )
-    vec_src_1_val = (
-        VecBits.from_bytes(xc.get_vec_reg(vs2_idx))
-        if vs2_idx > 0
-        else VecBits()
-    )
+    # vm is bit 25 of the machine word (the Instruction carries no
+    # vm attribute; the dialect sources it from the word as well).
+    vm = bits(inst.machInst, 25, 25)
+    # v0 is the mask register: architectural register 0, never an
+    # instruction source. Masked carry/merge bodies and the slide1
+    # pair read it as operands.v0 — fill it unconditionally.
+    v0_val = VecBits.from_bytes(xc.get_vec_reg(0))
+    # Fill by SPEC POSITION, not by source order: VS1 -> vec_src_0,
+    # VS2 -> vec_src_1, VS3 -> vec_src_2 (the MAC forms' old-vd
+    # source), RS1 -> scalar_val/src_val_0 (the .vx forms
+    # categorized VV). A bare source index is not a bound check:
+    # arch reg 0 is a genuine source (vs1/vs2 = v0), so the only
+    # bound is numSrcRegs itself.
+    specs = getattr(inst, "srcRegSpecs", None) or []
+    vec_src_0_val = VecBits()
+    vec_src_1_val = VecBits()
+    vec_src_2_val = VecBits()
+    scalar_val = 0
+    for i in range(inst.numSrcRegs):
+        spec = specs[i] if i < len(specs) else ""
+        idx = inst.get_src_reg_idx(i)
+        if spec == "RS1":
+            scalar_val = xc.get_int_reg(idx)
+        elif spec == "VD":
+            # The widening-MAC accumulator: vd read as a
+            # source lands in the third slot (V-4b; pairs
+            # with the isa_parser rule-8 correction - the
+            # phased bodies read it from vec_src_2).
+            vec_src_2_val = VecBits.from_bytes(xc.get_vec_reg(idx))
+        elif spec == "VS2" or (not spec and i == 1):
+            vec_src_1_val = VecBits.from_bytes(xc.get_vec_reg(idx))
+        elif spec == "VS3" or (not spec and i == 2):
+            vec_src_2_val = VecBits.from_bytes(xc.get_vec_reg(idx))
+        else:
+            vec_src_0_val = VecBits.from_bytes(xc.get_vec_reg(idx))
+    # The old vd (V-5b): destRegSpecs[0] is the VD dest for
+    # the VV classes; its current architectural value seeds
+    # the phased result so undisturbed elements survive.
+    dest_specs = getattr(inst, "destRegSpecs", None) or []
+    vd_val = VecBits()
+    if (
+        inst.numDestRegs > 0
+        and dest_specs
+        and dest_specs[0] == "VD"
+    ):
+        vd_val = VecBits.from_bytes(
+            xc.get_vec_reg(inst.get_dest_reg_idx(0))
+        )
     return VecAluVVOperands(
         vec_src_0=vec_src_0_val,
         vec_src_1=vec_src_1_val,
         vl=vl_val,
         vtype=vtype_val,
         vm=vm,
+        v0=v0_val,
+        scalar_val=scalar_val,
+        src_val_0=scalar_val,
+        vec_src_2=vec_src_2_val,
+        vd=vd_val,
     )
 
 
@@ -486,7 +541,7 @@ def _read_vec_alu_vx(inst, xc):
 
     vec_src_val = (
         VecBits.from_bytes(xc.get_vec_reg(vs2_idx))
-        if vs2_idx > 0
+        if inst.numSrcRegs > 1
         else VecBits()
     )
     return VecAluVXOperands(
@@ -495,6 +550,7 @@ def _read_vec_alu_vx(inst, xc):
         vl=vl_val,
         vtype=vtype_val,
         vm=vm,
+        v0=VecBits.from_bytes(xc.get_vec_reg(0)),
     )
 
 
@@ -507,18 +563,19 @@ def _read_vec_mask(inst, xc):
 
     vec_src_0_val = (
         VecBits.from_bytes(xc.get_vec_reg(vs1_idx))
-        if vs1_idx > 0
+        if inst.numSrcRegs > 0
         else VecBits()
     )
     vec_src_1_val = (
         VecBits.from_bytes(xc.get_vec_reg(vs2_idx))
-        if vs2_idx > 0
+        if inst.numSrcRegs > 1
         else VecBits()
     )
     return VecMaskOperands(
         vec_src_0=vec_src_0_val,
         vec_src_1=vec_src_1_val,
         vl=vl_val,
+        v0=VecBits.from_bytes(xc.get_vec_reg(0)),
     )
 
 
@@ -528,7 +585,9 @@ def _read_vec_whole_reg_move(inst, xc):
     from pyisa.riscv.phase_dataclasses import VecBits
 
     vec_src_val = (
-        VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
+        VecBits.from_bytes(xc.get_vec_reg(vs_idx))
+        if inst.numSrcRegs > 0
+        else VecBits()
     )
     return VecWholeRegMoveOperands(vec_src=vec_src_val)
 
@@ -548,45 +607,114 @@ def _read_vec_scalar_move(inst, xc):
 
 
 def _read_vec_extract(inst, xc):
-    """Phase A: read vector register for extract to scalar."""
+    """Phase A: read vector register for extract to scalar.
+
+    Completed at V-5c: the bodies read the source as
+    vec_src_1 (the transform's vs2 mapping), the mask forms
+    read v0, and vcpop/vfirst read vl - all filled here.
+    """
     vtype_val = xc.get_vtype()
+    vl_val = xc.get_vl()
     vs_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
     from pyisa.riscv.phase_dataclasses import VecBits
 
     vec_src_val = (
-        VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
+        VecBits.from_bytes(xc.get_vec_reg(vs_idx))
+        if inst.numSrcRegs > 0
+        else VecBits()
     )
     return VecExtractToScalarOperands(
-        vec_src=vec_src_val,
+        vec_src_1=vec_src_val,
+        v0=VecBits.from_bytes(xc.get_vec_reg(0)),
+        vl=vl_val,
         vtype=vtype_val,
     )
 
 
 def _read_vec_lsu_load(inst, xc):
-    """Phase A: read base address for vector load."""
+    """Phase A: read operands for a vector load (V-3a completion).
+
+    Fills by spec position, the _read_vec_alu_vv pattern: RS1 ->
+    base/src_val_0/scalar_val, RS2 -> src_val_1 (the strided
+    forms' stride register), VS2 -> vec_src_1 (the indexed
+    forms' index vector). v0 is architectural register 0,
+    filled unconditionally (no categorized body reads it; the
+    dataclass carries it for completeness). vtype rides for
+    the indexed forms' sew derivation."""
+    from pyisa.riscv.phase_dataclasses import VecBits
+
     vl_val = xc.get_vl()
-    base_val = (
-        xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    vtype_val = xc.get_vtype()
+    specs = getattr(inst, "srcRegSpecs", None) or []
+    base_val = 0
+    src_val_1 = 0
+    vec_src_1_val = VecBits()
+    for i in range(inst.numSrcRegs):
+        spec = specs[i] if i < len(specs) else ""
+        idx = inst.get_src_reg_idx(i)
+        if spec == "RS2":
+            src_val_1 = xc.get_int_reg(idx)
+        elif spec == "VS2":
+            vec_src_1_val = VecBits.from_bytes(xc.get_vec_reg(idx))
+        else:
+            base_val = xc.get_int_reg(idx)
+    return VecLsuUnitStrideLoadOperands(
+        base=base_val,
+        vl=vl_val,
+        v0=VecBits.from_bytes(xc.get_vec_reg(0)),
+        src_val_0=base_val,
+        src_val_1=src_val_1,
+        scalar_val=base_val,
+        vtype=vtype_val,
+        vec_src_1=vec_src_1_val,
     )
-    return VecLsuUnitStrideLoadOperands(base=base_val, vl=vl_val)
 
 
 def _read_vec_lsu_store(inst, xc):
-    """Phase A: read base address + vector data for vector store."""
-    vl_val = xc.get_vl()
-    base_val = (
-        xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
-    )
-    vs_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
+    """Phase A: read operands for a vector store (V-3a
+    completion; V-5e strided/indexed completion).
+
+    Fills by spec position, mirroring _read_vec_lsu_load:
+    RS1 -> base/src_val_0/scalar_val, RS2 -> src_val_1
+    (the strided forms' stride register), VS2 ->
+    vec_src_1 (the indexed forms' index vector), VS3 ->
+    the store data, carried in BOTH vec_src (the field
+    this reader historically filled) and vec_src_0 (the
+    field the compute bodies read). v0 filled
+    unconditionally, as in the load reader; vtype rides
+    for the indexed forms' sew derivation."""
     from pyisa.riscv.phase_dataclasses import VecBits
 
-    vec_src_val = (
-        VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
-    )
+    vl_val = xc.get_vl()
+    vtype_val = xc.get_vtype()
+    specs = getattr(inst, "srcRegSpecs", None) or []
+    base_val = 0
+    src_val_1 = 0
+    vec_src_val = VecBits()
+    vec_src_1_val = VecBits()
+    for i in range(inst.numSrcRegs):
+        spec = specs[i] if i < len(specs) else ""
+        idx = inst.get_src_reg_idx(i)
+        if spec == "VS3":
+            vec_src_val = VecBits.from_bytes(xc.get_vec_reg(idx))
+        elif spec == "VS2":
+            vec_src_1_val = VecBits.from_bytes(
+                xc.get_vec_reg(idx))
+        elif spec == "RS2":
+            src_val_1 = xc.get_int_reg(idx)
+        else:
+            base_val = xc.get_int_reg(idx)
     return VecLsuUnitStrideStoreOperands(
         base=base_val,
         vec_src=vec_src_val,
         vl=vl_val,
+        v0=VecBits.from_bytes(xc.get_vec_reg(0)),
+        src_val_0=base_val,
+        src_val_1=src_val_1,
+        scalar_val=base_val,
+        vtype=vtype_val,
+        vec_src_0=vec_src_val,
+        vec_src_1=vec_src_1_val,
     )
 
 
@@ -748,11 +876,13 @@ def _write_system_fence_i(inst, xc, result):
 
 def _write_system_vsetvl(inst, xc, result):
     """Write vsetvl result including vl and vtype CSRs."""
-    xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
-    if result.new_vtype != 0:
-        xc.setMiscReg(0x0C1, result.new_vtype)  # MISCREG_VTYPE
-    if result.new_vl != 0:
-        xc.setMiscReg(0xC20, result.new_vl)  # MISCREG_VL
+    from pyisa.riscv.runtime import bits
+
+    # destRegSpecs is empty for this family (see the reader);
+    # the dest register is the machInst RD field.
+    xc.set_int_reg(bits(inst.machInst, 11, 7), result.result_0)
+    xc.setMiscReg(0xC21, result.new_vtype)  # MISCREG_VTYPE
+    xc.setMiscReg(0xC20, result.new_vl)  # MISCREG_VL
 
 
 def _write_system_misc_stub(inst, xc, result):
@@ -860,9 +990,18 @@ def _write_vec_scalar_move(inst, xc, result):
 
 
 def _write_vec_extract(inst, xc, result):
-    """Write back vector extract to scalar."""
+    """Write back vector extract to scalar.
+
+    V-5c: vfmv.f.s's dest is an FD spec - write the float
+    file for it; the int extracts keep set_int_reg.
+    """
     if inst.numDestRegs > 0:
-        xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
+        if inst.destRegSpecs and inst.destRegSpecs[0] == "FD":
+            xc.set_float_reg(
+                inst.get_dest_reg_idx(0), result.result_0)
+        else:
+            xc.set_int_reg(
+                inst.get_dest_reg_idx(0), result.result_0)
 
 
 def _write_vec_lsu_load(inst, xc, result):

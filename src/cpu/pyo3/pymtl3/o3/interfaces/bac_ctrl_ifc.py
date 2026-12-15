@@ -65,7 +65,7 @@ class BACBackwardCtrlBus:
     bc_bb_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )  # BasicBlockIdxWidth per thread (for squash)
-    bc_commit_bb_idx: List[int] = field(
+    bc_commit_bb_idx: List[Optional[int]] = field(
         default_factory=lambda: [None] * P.MaxThreads
     )  # BasicBlockIdxWidth per thread (for training walk boundary); None means not provided
     # Serialize-after (fence.i / CSR / sfence) squash pending, per thread.

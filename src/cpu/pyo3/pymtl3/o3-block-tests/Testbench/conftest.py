@@ -53,7 +53,12 @@ from pymtl3 import DefaultPassGroup
 # ADR 0038 relocated MISCREG_PRV from key 1 (fflags collision) to
 # MISCREG_PRV_KEY = 0x80000001. The trap handler below reads/writes priv_mode
 # via this key; stale key 1 read fflags (0x001) instead.
-from o3.csr_file_cl import MISCREG_PRV_KEY
+from o3.csr_file_cl import (
+    MISCREG_PRV_KEY,
+    csr_state_lookup,
+    csr_state_read,
+    csr_state_write,
+)
 
 # ---------------------------------------------------------------------------
 # Inter-test state cleanup
@@ -146,39 +151,42 @@ def make_testbench(**kwargs):
 
         if fc > 0:
             # Exception (ecall, ebreak, illegal instruction, etc.)
-            current_prv = csr._state_csr[tid].get(prv_key, 3)
-            csr._state_csr[tid][mcause_csr] = fc
-            csr._state_csr[tid][mepc_csr] = fault_pc
-            csr._state_csr[tid][prv_key] = 3  # Enter M-mode
-            mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
+            _prv_p, _prv_v = csr_state_lookup(csr._state_csr[tid], prv_key)
+            current_prv = _prv_v if _prv_p else 3
+            csr_state_write(csr._state_csr[tid], mcause_csr, fc)
+            csr_state_write(csr._state_csr[tid], mepc_csr, fault_pc)
+            csr_state_write(csr._state_csr[tid], prv_key, 3)  # Enter M-mode
+            mstatus = csr_state_read(csr._state_csr[tid], mstatus_csr)
             mstatus = (mstatus & ~(0x3 << 11)) | (current_prv << 11)
             mpie = (mstatus >> 3) & 0x1
             mstatus = (mstatus & ~(1 << 7)) | (mpie << 7)
             mstatus &= ~(1 << 3)  # MIE = 0
-            # Direct dict write bypasses CSRFileCL._write_method, so apply
-            # the same UXL/SXL WARL preservation here (RISC-V §3.1.6.1),
-            # matching o3_core_bare_metal_tb_cl.py's _cpu_trap_handler.
+            # Direct storage write bypasses CSRFileCL._write_method, so
+            # apply the same UXL/SXL WARL preservation here
+            # (RISC-V §3.1.6.1), matching o3_core_bare_metal_tb_cl.py's
+            # _cpu_trap_handler.
             mstatus = (mstatus & ~0xA00000000) | (
-                csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
+                csr_state_read(csr._state_csr[tid], mstatus_csr) & 0xA00000000
             )
-            csr._state_csr[tid][mstatus_csr] = mstatus
+            csr_state_write(csr._state_csr[tid], mstatus_csr, mstatus)
             # Return mtvec so Commit redirects to the actual trap vector.
-            return csr._state_csr[tid].get(mtvec_csr, 0x80000004)
+            _vec_p, _vec_v = csr_state_lookup(csr._state_csr[tid], mtvec_csr)
+            return _vec_v if _vec_p else 0x80000004
         elif fc == 0:
             # Return-from-trap (mret, sret, mnret)
-            mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
+            mstatus = csr_state_read(csr._state_csr[tid], mstatus_csr)
             mpp = (mstatus >> 11) & 0x3
             mpie = (mstatus >> 7) & 0x1
-            csr._state_csr[tid][prv_key] = mpp
+            csr_state_write(csr._state_csr[tid], prv_key, mpp)
             mstatus = (mstatus & ~(1 << 3)) | (mpie << 3)  # MIE = MPIE
             mstatus |= 1 << 7  # MPIE = 1
             mstatus &= ~(0x3 << 11)  # MPP = 0
             # Same UXL/SXL WARL preservation as the exception path above
-            # (direct dict write bypasses CSRFileCL._write_method).
+            # (direct storage write bypasses CSRFileCL._write_method).
             mstatus = (mstatus & ~0xA00000000) | (
-                csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
+                csr_state_read(csr._state_csr[tid], mstatus_csr) & 0xA00000000
             )
-            csr._state_csr[tid][mstatus_csr] = mstatus
+            csr_state_write(csr._state_csr[tid], mstatus_csr, mstatus)
             return None
 
     dut.core.cpu_trap.method = _cpu_trap_handler

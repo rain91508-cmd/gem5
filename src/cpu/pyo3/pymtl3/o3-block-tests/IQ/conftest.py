@@ -54,11 +54,11 @@ def reset_pymtl3_test_state():
 
 def make_int_iq(**kwargs):
     """Create a standalone IntIQCL with mocked outputs for unit testing."""
-    from o3.int_iq_cl import IntIQCL
+    from o3.int_iq_cl import IntIQCL, IntIQCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = IntIQCL(**defaults)
+    dut = IntIQCL(cfg=IntIQCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).
@@ -77,6 +77,12 @@ def make_int_iq(**kwargs):
     if hasattr(dut, "sre_decrement"):
         dut.sre_decrement.method = lambda *args: None
         dut.sre_decrement.rdy.method = lambda: True
+    # Backref replacement (Route B): mock the sb_insert_ready
+    # query caller (connected to ScoreboardCL only inside IEW).
+    # Not-ready (0): standalone behavior is "no recheck" -
+    # rename's ready bits stand, as before the replacement.
+    dut.sb_insert_ready.method = lambda flat: 0
+    dut.sb_insert_ready.rdy.method = lambda: True
     return dut
 
 
@@ -86,11 +92,11 @@ def make_mem_iq(**kwargs):
     Mocks iq_issue, broadcast_wakeup, broadcast_nack CallerIfcCLs.
     Used by ADR 0033 tests (test_mem_iq_cl_adr0033.py).
     """
-    from o3.mem_iq_cl import MemIQCL
+    from o3.mem_iq_cl import MemIQCL, MemIQCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = MemIQCL(**defaults)
+    dut = MemIQCL(cfg=MemIQCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).
@@ -108,6 +114,12 @@ def make_mem_iq(**kwargs):
     if hasattr(dut, "sre_decrement"):
         dut.sre_decrement.method = lambda *args: None
         dut.sre_decrement.rdy.method = lambda: True
+    # Backref replacement (Route B): mock the sb_insert_ready
+    # query caller (connected to ScoreboardCL only inside IEW).
+    # Not-ready (0): standalone behavior is "no recheck" -
+    # rename's ready bits stand, as before the replacement.
+    dut.sb_insert_ready.method = lambda flat: 0
+    dut.sb_insert_ready.rdy.method = lambda: True
     return dut
 
 
@@ -139,13 +151,13 @@ def make_iq(**kwargs):
     construct creates the IQCL child (triggering its construct) and
     immediately connects the port, all before the schedule pass runs.
     """
-    from o3.iq_cl import IQCL
+    from o3.iq_cl import IQCL, IQCfg
 
     class _IQCLHarness(Component):
         """Thin wrapper that wires rob_sre_query for standalone IQCL tests."""
 
         def construct(s, **kw):
-            s.dut = IQCL(**kw)
+            s.dut = IQCL(cfg=IQCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in kw.items()}))
             s.sre_stub = CalleeIfcCL(method=lambda: [], rdy=lambda: True)
             s.dut.rob_sre_query //= s.sre_stub
 
@@ -180,4 +192,17 @@ def make_iq(**kwargs):
         port = getattr(dut, name)
         port.method = lambda req: None
         port.rdy.method = lambda: True
+    # Backref replacement (Route B): the cluster IQs'
+    # sb_insert_ready callers are unwired standalone (IEW
+    # connects them to the scoreboard); mock not-ready (0) so
+    # the insert-time recheck never fires - see make_int_iq.
+    for _ciq in (
+        dut.int_iq,
+        dut.float_iq,
+        dut.branch_iq,
+        dut.vector_iq,
+        dut.mem_iq,
+    ):
+        _ciq.sb_insert_ready.method = lambda flat: 0
+        _ciq.sb_insert_ready.rdy.method = lambda: True
     return dut

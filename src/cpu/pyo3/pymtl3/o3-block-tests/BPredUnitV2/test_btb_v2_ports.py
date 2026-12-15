@@ -59,7 +59,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import tick  # noqa: E402
-from o3.btb_v2_cl import BTBv2CL  # noqa: E402
+from o3.btb_v2_cl import BTBv2CL, BTBv2Cfg
+  # noqa: E402
 from o3.interfaces.bpu_btb_ifc_v2 import (  # noqa: E402
     last2byte_key,
     BTBWindowRecord,
@@ -81,14 +82,7 @@ W2 = BASE + 2 * FT_SIZE
 
 
 def make_btb(cfg_num_sets=16, cfg_ways=4, cfg_num_banks=1, cfg_tag_bits=16):
-    dut = BTBv2CL(
-        cfg_num_sets=cfg_num_sets,
-        cfg_ways=cfg_ways,
-        cfg_tag_bits=cfg_tag_bits,
-        cfg_ft_size=FT_SIZE,
-        cfg_num_threads=1,
-        cfg_num_banks=cfg_num_banks,
-    )
+    dut = BTBv2CL(cfg=BTBv2Cfg(num_sets=cfg_num_sets, ways=cfg_ways, tag_bits=cfg_tag_bits, ft_size=FT_SIZE, num_threads=1, num_banks=cfg_num_banks))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

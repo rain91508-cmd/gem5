@@ -6,9 +6,11 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
+from .rename_types import RenameInstRecord
 from .types import (
     PhysRegId,
     RegId,
@@ -34,7 +36,7 @@ class RenameROBInsertReq:
         default_factory=lambda: [False] * P.MaxWidth
     )
     rob_insert_thread: int = 0
-    rob_insert_inst: List[dict] = field(
+    rob_insert_inst: List[Optional[RenameInstRecord]] = field(
         default_factory=lambda: [None] * P.MaxWidth
     )
     rob_insert_set_can_commit: List[bool] = field(
@@ -56,7 +58,7 @@ class RenameROBInsertReq:
             ],
             "rob_insert_thread": self.rob_insert_thread,
             "rob_insert_inst": [
-                dict(d) if d is not None else None
+                d.to_dict() if d is not None else None
                 for d in self.rob_insert_inst
             ],
             "rob_insert_set_can_commit": [
@@ -77,7 +79,10 @@ class RenameROBInsertReq:
                 "rob_insert_req_valid", [False] * P.MaxWidth
             ),
             rob_insert_thread=d.get("rob_insert_thread", 0),
-            rob_insert_inst=d.get("rob_insert_inst", [None] * P.MaxWidth),
+            rob_insert_inst=[
+                RenameInstRecord.from_dict(x) if x is not None else None
+                for x in d.get("rob_insert_inst", [None] * P.MaxWidth)
+            ],
             rob_insert_set_can_commit=d.get(
                 "rob_insert_set_can_commit", [False] * P.MaxWidth
             ),

@@ -84,13 +84,13 @@ class TestT19OverlapSweep:
             h.dut._state_dtlb, h.dut._cfg_dtlb_size,
             inner, 0, 1,  # vaddr, size 4K, asid 1
         )
-        assert len(plan["overlaps"]) == 1
-        victim_idx, victim = plan["overlaps"][0]
+        assert len(plan) == 1
+        victim_idx, victim = plan[0]
         assert victim.size == 1 and victim.vtag == region >> 12
 
         # Committing the plan (evict + fill) leaves exactly one entry
         # covering the inner VA: the new 4K one.
-        h.dut._state_dtlb[victim_idx] = plan["entry_proto"](inner, 0, 1)
+        h.dut._state_dtlb[victim_idx] = h.dut._l1_entry_proto(inner, 0, 1)
         covering = [
             e
             for e in dtlb_valid(h)
@@ -115,8 +115,8 @@ class TestT19OverlapSweep:
             h.dut._state_dtlb, h.dut._cfg_dtlb_size,
             region, 1, 1,  # vaddr, size 2M, asid 1
         )
-        assert len(plan["overlaps"]) == 1
-        assert plan["overlaps"][0][1].size == 0
+        assert len(plan) == 1
+        assert plan[0][1].size == 0
 
     def test_sweep_scopes_by_asid(self):
         # D15: the sweep only names same-tag-scope overlaps.  An entry of
@@ -138,7 +138,7 @@ class TestT19OverlapSweep:
             h.dut._state_dtlb, h.dut._cfg_dtlb_size,
             region + 0x4000, 0, 2,
         )
-        assert len(plan["overlaps"]) == 0, (
+        assert len(plan) == 0, (
             "overlap eviction is same-tag-scope only (D15): the other "
             "ASID's entry is not a victim"
         )
@@ -162,8 +162,8 @@ class TestT19OverlapSweep:
 
         # A 2M fill covering ONLY r0's range must not name r1's entry.
         plan = h.dut._plan_l1_fill(h.dut._state_dtlb, h.dut._cfg_dtlb_size, r0, 1, 1)
-        assert len(plan["overlaps"]) == 1
-        assert plan["overlaps"][0][1].ppn == 0x71
+        assert len(plan) == 1
+        assert plan[0][1].ppn == 0x71
 
     def test_itlb_sweep_symmetric(self):
         h, mem, pl2 = make_mmu_harness()
@@ -185,8 +185,8 @@ class TestT19OverlapSweep:
             h.dut._state_itlb, h.dut._cfg_itlb_size,
             region + 0x8000, 0, 1,
         )
-        assert len(plan["overlaps"]) == 1
-        assert plan["overlaps"][0][1].size == 1
+        assert len(plan) == 1
+        assert plan[0][1].size == 1
 
 
 # ---------------------------------------------------------------------------

@@ -339,7 +339,7 @@ class BackwardCtrlBus:
     # field + Decode BPU correction. Supersedes the separate
     # BACBackwardCtrlBus.bc_bb_idx external input pattern.
     bc_bb_idx: List[int] = field(default_factory=lambda: [0] * P.MaxThreads)
-    bc_commit_bb_idx: List[int] = field(
+    bc_commit_bb_idx: List[Optional[int]] = field(
         default_factory=lambda: [None] * P.MaxThreads
     )
     bc_rename_block: List[bool] = field(

@@ -97,7 +97,7 @@ from pymtl3 import DefaultPassGroup
 
 def make_fetch(**kwargs):
     """Create a FetchCL DUT with real pymtl3 simulation setup."""
-    from o3.fetch_cl import FetchCL
+    from o3.fetch_cl import FetchCL, FetchCfg
 
     defaults = {
         "cfg_fetch_width": 8,
@@ -109,7 +109,7 @@ def make_fetch(**kwargs):
         "cfg_decode_width": 8,
     }
     defaults.update(kwargs)
-    fetch = FetchCL(**defaults)
+    fetch = FetchCL(cfg=FetchCfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in defaults.items()}))
     fetch.apply(DefaultPassGroup())
     fetch.sim_reset()
     return fetch
@@ -117,7 +117,10 @@ def make_fetch(**kwargs):
 
 def make_per_thread_fetch(**kwargs):
     """Create a PerThreadFetchCL DUT with real pymtl3 simulation setup."""
-    from o3.per_thread_fetch_cl import PerThreadFetchCL
+    from o3.per_thread_fetch_cl import (
+        PerThreadFetchCfg,
+        PerThreadFetchCL,
+    )
 
     defaults = {
         "cfg_tid": 0,
@@ -128,7 +131,7 @@ def make_per_thread_fetch(**kwargs):
         "cfg_inst_size": 4,
     }
     defaults.update(kwargs)
-    pt = PerThreadFetchCL(**defaults)
+    pt = PerThreadFetchCL(cfg=PerThreadFetchCfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in defaults.items()}))
     pt.apply(DefaultPassGroup())
     pt.sim_reset()
     return pt

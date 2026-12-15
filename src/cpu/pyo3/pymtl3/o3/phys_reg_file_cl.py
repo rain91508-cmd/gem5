@@ -27,6 +27,8 @@ _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
+from dataclasses import dataclass
+
 from pymtl3 import *
 
 from .interfaces.types import (
@@ -43,8 +45,58 @@ from .interfaces.wb_physreg_ifc import PhysRegFileWritePort
 from .params import O3Params as P
 
 
+# ADR 0025 flat-index bases and class maps for the write-port
+# factory (module constants: one definition, read by every
+# _make_write_method call).
+_CLS_TO_BASE = {
+    "int":     P.FlatIndexBase_Int,
+    "float":   P.FlatIndexBase_Float,
+    "vec":     P.FlatIndexBase_Vec,
+    "vecelem": P.FlatIndexBase_VecElem,
+    "vecpred": P.FlatIndexBase_VecPred,
+    "mat":     P.FlatIndexBase_Mat,
+    "cc":      P.FlatIndexBase_CC,
+}
+_CLS_TO_REG_CLASS = {
+    "int":     REG_CLASS_INT,
+    "float":   REG_CLASS_FLOAT,
+    "vec":     REG_CLASS_VEC,
+    "vecelem": REG_CLASS_VEC_ELEM,
+    "vecpred": REG_CLASS_VEC_PRED,
+    "mat":     REG_CLASS_MAT,
+    "cc":      REG_CLASS_CC,
+}
+_CLS_TO_PENDING_ROW = {
+    "int": 0,
+    "float": 1,
+    "vec": 2,
+    "vecelem": 3,
+    "vecpred": 4,
+    "mat": 5,
+    "cc": 6,
+}
+
+
 # Per-spec §3.4 / §3.1: classes that have SRAM storage.
 # (MiscReg never has SRAM in PhysRegFile — lives in CSR file per §2.3.)
+
+
+@dataclass(frozen=True)
+class PhysRegFileCfg:
+    num_int_regs: int = P.NumPhysIntRegs
+    num_float_regs: int = P.NumPhysFloatRegs
+    num_vec_regs: int = P.NumPhysVecRegs
+    num_vecelem_regs: int = P.NumPhysVecElemRegs
+    num_vecpred_regs: int = P.NumPhysVecPredRegs
+    num_mat_regs: int = P.NumPhysMatRegs
+    num_cc_regs: int = P.NumPhysCCRegs
+    write_ports_int: int = P.WritePorts_Int
+    write_ports_float: int = P.WritePorts_Float
+    write_ports_vec: int = P.WritePorts_Vec
+    write_ports_vecelem: int = P.WritePorts_VecElem
+    write_ports_vecpred: int = P.WritePorts_VecPred
+    write_ports_mat: int = P.WritePorts_Mat
+    write_ports_cc: int = P.WritePorts_CC
 
 
 class PhysRegFileCL(Component):
@@ -60,52 +112,36 @@ class PhysRegFileCL(Component):
     (ADR 0010 per-class derivation, not uniform WritebackWidth).
     """
 
-    def construct(
-        s,
-        cfg_num_int_regs=P.NumPhysIntRegs,
-        cfg_num_float_regs=P.NumPhysFloatRegs,
-        cfg_num_vec_regs=P.NumPhysVecRegs,
-        cfg_num_vecelem_regs=P.NumPhysVecElemRegs,
-        cfg_num_vecpred_regs=P.NumPhysVecPredRegs,
-        cfg_num_mat_regs=P.NumPhysMatRegs,
-        cfg_num_cc_regs=P.NumPhysCCRegs,
-        cfg_write_ports_int=P.WritePorts_Int,
-        cfg_write_ports_float=P.WritePorts_Float,
-        cfg_write_ports_vec=P.WritePorts_Vec,
-        cfg_write_ports_vecelem=P.WritePorts_VecElem,
-        cfg_write_ports_vecpred=P.WritePorts_VecPred,
-        cfg_write_ports_mat=P.WritePorts_Mat,
-        cfg_write_ports_cc=P.WritePorts_CC,
-    ):
+    def construct(s, cfg: PhysRegFileCfg = PhysRegFileCfg()):
         # -------------------------------------------------------------------
         # Per-class sizes & write-port counts (Spec §7, ADR 0010).
         # Stored as cfg_* (configuration metadata — only assigned in
         # construct(), never modified in @update_ff / @update_once).
         # -------------------------------------------------------------------
-        s.cfg_num_int = cfg_num_int_regs
-        s.cfg_num_float = cfg_num_float_regs
-        s.cfg_num_vec = cfg_num_vec_regs
-        s.cfg_num_vecelem = cfg_num_vecelem_regs
-        s.cfg_num_vecpred = cfg_num_vecpred_regs
-        s.cfg_num_mat = cfg_num_mat_regs
-        s.cfg_num_cc = cfg_num_cc_regs
-        s.cfg_write_ports_int = cfg_write_ports_int
-        s.cfg_write_ports_float = cfg_write_ports_float
-        s.cfg_write_ports_vec = cfg_write_ports_vec
-        s.cfg_write_ports_vecelem = cfg_write_ports_vecelem
-        s.cfg_write_ports_vecpred = cfg_write_ports_vecpred
-        s.cfg_write_ports_mat = cfg_write_ports_mat
-        s.cfg_write_ports_cc = cfg_write_ports_cc
+        s.cfg_num_int = cfg.num_int_regs
+        s.cfg_num_float = cfg.num_float_regs
+        s.cfg_num_vec = cfg.num_vec_regs
+        s.cfg_num_vecelem = cfg.num_vecelem_regs
+        s.cfg_num_vecpred = cfg.num_vecpred_regs
+        s.cfg_num_mat = cfg.num_mat_regs
+        s.cfg_num_cc = cfg.num_cc_regs
+        s.cfg_write_ports_int = cfg.write_ports_int
+        s.cfg_write_ports_float = cfg.write_ports_float
+        s.cfg_write_ports_vec = cfg.write_ports_vec
+        s.cfg_write_ports_vecelem = cfg.write_ports_vecelem
+        s.cfg_write_ports_vecpred = cfg.write_ports_vecpred
+        s.cfg_write_ports_mat = cfg.write_ports_mat
+        s.cfg_write_ports_cc = cfg.write_ports_cc
 
         # Per-class instantiation flags (Spec §3.1: classes with
         # NumPhysRegs > 0 are instantiated). Misc never has SRAM (§2.3).
-        s.cfg_has_int = cfg_num_int_regs > 0
-        s.cfg_has_float = cfg_num_float_regs > 0
-        s.cfg_has_vec = cfg_num_vec_regs > 0
-        s.cfg_has_vecelem = cfg_num_vecelem_regs > 0
-        s.cfg_has_vecpred = cfg_num_vecpred_regs > 0
-        s.cfg_has_mat = cfg_num_mat_regs > 0
-        s.cfg_has_cc = cfg_num_cc_regs > 0
+        s.cfg_has_int = cfg.num_int_regs > 0
+        s.cfg_has_float = cfg.num_float_regs > 0
+        s.cfg_has_vec = cfg.num_vec_regs > 0
+        s.cfg_has_vecelem = cfg.num_vecelem_regs > 0
+        s.cfg_has_vecpred = cfg.num_vecpred_regs > 0
+        s.cfg_has_mat = cfg.num_mat_regs > 0
+        s.cfg_has_cc = cfg.num_cc_regs > 0
 
         # Per-class constants for read_reg dispatch (Spec §3.4)
         s.cfg_cls_const_int = REG_CLASS_INT
@@ -197,6 +233,21 @@ class PhysRegFileCL(Component):
             return result
 
         # cl_check: const_func
+        def _make_pending_writes():
+            # Run-able R-2 (B.1b): the indexed container over the
+            # per-class pending buffers (rows ARE the per-class
+            # lists). Pure: reads the just-built fields, no writes.
+            return [
+                s.pending_int,
+                s.pending_float,
+                s.pending_vec,
+                s.pending_vecelem,
+                s.pending_vecpred,
+                s.pending_mat,
+                s.pending_cc,
+            ]
+
+        # cl_check: const_func
         def _make_pending_cc():
             result = [None] * s.cfg_write_ports_cc
             for i in range(s.cfg_write_ports_cc):
@@ -224,6 +275,13 @@ class PhysRegFileCL(Component):
         s.pending_vecpred = _make_pending_vecpred()
         s.pending_mat = _make_pending_mat()
         s.pending_cc = _make_pending_cc()
+        # Run-able R-2 (B.1b): the write-port factory indexes the
+        # per-class pending buffers through this container instead
+        # of a dynamic-name getattr. The rows ARE the per-class
+        # lists above; the container is rebuilt wherever they are
+        # (construct here, the reset branch of up_commit below),
+        # so it never goes stale.
+        s.pending_writes = _make_pending_writes()
 
         # -------------------------------------------------------------------
         # Layer 1: read_reg combinational CalleeIfcCL (Spec §2.1, §4.1)
@@ -258,9 +316,18 @@ class PhysRegFileCL(Component):
 
         s.read_reg = CalleeIfcCL(method=read_reg_method, rdy=read_reg_rdy)
         # G4: per-cluster read_reg aliases for IEWCL wiring (5→1 fan-out)
-        for cluster in ["int", "float", "branch", "vector", "mem"]:
-            setattr(s, f"read_reg_{cluster}",
-                    CalleeIfcCL(method=read_reg_method, rdy=read_reg_rdy))
+        # SM static-members: plain assignment (was setattr);
+        # names unchanged, each a fresh CalleeIfcCL as before.
+        s.read_reg_int = CalleeIfcCL(
+            method=read_reg_method, rdy=read_reg_rdy)
+        s.read_reg_float = CalleeIfcCL(
+            method=read_reg_method, rdy=read_reg_rdy)
+        s.read_reg_branch = CalleeIfcCL(
+            method=read_reg_method, rdy=read_reg_rdy)
+        s.read_reg_vector = CalleeIfcCL(
+            method=read_reg_method, rdy=read_reg_rdy)
+        s.read_reg_mem = CalleeIfcCL(
+            method=read_reg_method, rdy=read_reg_rdy)
 
         # -------------------------------------------------------------------
         # Layer 1: writeReg_<cls>_<w> per-class per-port CalleeIfcCL
@@ -270,42 +337,25 @@ class PhysRegFileCL(Component):
         # ADR 0025: WriteBack passes dest_phys_reg[d] as a flat_index (int),
         # not a PhysRegId. Normalize here to a PhysRegId so downstream
         # up_commit can uniformly access .index (per-class index).
-        _cls_to_base = {
-            "int":     P.FlatIndexBase_Int,
-            "float":   P.FlatIndexBase_Float,
-            "vec":     P.FlatIndexBase_Vec,
-            "vecelem": P.FlatIndexBase_VecElem,
-            "vecpred": P.FlatIndexBase_VecPred,
-            "mat":     P.FlatIndexBase_Mat,
-            "cc":      P.FlatIndexBase_CC,
-        }
-        _cls_to_reg_class = {
-            "int":     REG_CLASS_INT,
-            "float":   REG_CLASS_FLOAT,
-            "vec":     REG_CLASS_VEC,
-            "vecelem": REG_CLASS_VEC_ELEM,
-            "vecpred": REG_CLASS_VEC_PRED,
-            "mat":     REG_CLASS_MAT,
-            "cc":      REG_CLASS_CC,
-        }
-
         def _make_write_method(cls_name, port_idx):
-            _base = _cls_to_base[cls_name]
-            _reg_class = _cls_to_reg_class[cls_name]
+            _base = _CLS_TO_BASE[cls_name]
+            _reg_class = _CLS_TO_REG_CLASS[cls_name]
+            _pending_row = _CLS_TO_PENDING_ROW[cls_name]
 
             def method(phys_reg, value, byte_enable=None):
                 if byte_enable is None:
                     # Default ALL_ONES (Spec §2.2)
                     byte_enable = (1 << (P.MaxDataWidth // 8)) - 1
-                # ADR 0025: accept int (flat_index) or PhysRegId
-                if isinstance(phys_reg, int):
-                    flat = phys_reg
-                    phys_reg = PhysRegId(
-                        reg_class=_reg_class,
-                        index=flat - _base,
-                        flat_index=flat,
-                    )
-                buf = getattr(s, f"pending_{cls_name}")[port_idx]
+                # ADR 0025: phys_reg is a flat_index (int) — producer
+                # normalization (2026-12-03) removed the legacy PhysRegId
+                # arm; class/index derive from the port itself.
+                flat = phys_reg
+                phys_reg = PhysRegId(
+                    reg_class=_reg_class,
+                    index=flat - _base,
+                    flat_index=flat,
+                )
+                buf = s.pending_writes[_pending_row][port_idx]
                 # Buffer into pending_* (Layer 1 writes pending only — R19)
                 buf.valid = True
                 buf.phys_reg = phys_reg
@@ -319,76 +369,66 @@ class PhysRegFileCL(Component):
             # port oversubscription (Spec §2.2, §5.4).
             return True
 
+        # Write ports are named interface arrays, one per register
+        # class: s.writeReg_<cls>[w] is the port the pre-array form
+        # installed as writeReg_<cls>_<w>. Each class's array exists
+        # only when the class is configured (the cfg_has_<cls> guard).
         if s.cfg_has_int:
-            for w in range(cfg_write_ports_int):
-                setattr(
-                    s,
-                    f"writeReg_int_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("int", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_int = [
+                CalleeIfcCL(
+                    method=_make_write_method("int", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg.write_ports_int)
+            ]
         if s.cfg_has_float:
-            for w in range(cfg_write_ports_float):
-                setattr(
-                    s,
-                    f"writeReg_float_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("float", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_float = [
+                CalleeIfcCL(
+                    method=_make_write_method("float", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg.write_ports_float)
+            ]
         if s.cfg_has_vec:
-            for w in range(cfg_write_ports_vec):
-                setattr(
-                    s,
-                    f"writeReg_vec_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("vec", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_vec = [
+                CalleeIfcCL(
+                    method=_make_write_method("vec", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg.write_ports_vec)
+            ]
         if s.cfg_has_vecelem:
-            for w in range(cfg_write_ports_vecelem):
-                setattr(
-                    s,
-                    f"writeReg_vecelem_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("vecelem", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_vecelem = [
+                CalleeIfcCL(
+                    method=_make_write_method("vecelem", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg.write_ports_vecelem)
+            ]
         if s.cfg_has_vecpred:
-            for w in range(cfg_write_ports_vecpred):
-                setattr(
-                    s,
-                    f"writeReg_vecpred_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("vecpred", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_vecpred = [
+                CalleeIfcCL(
+                    method=_make_write_method("vecpred", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg.write_ports_vecpred)
+            ]
         if s.cfg_has_mat:
-            for w in range(cfg_write_ports_mat):
-                setattr(
-                    s,
-                    f"writeReg_mat_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("mat", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_mat = [
+                CalleeIfcCL(
+                    method=_make_write_method("mat", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg.write_ports_mat)
+            ]
         if s.cfg_has_cc:
-            for w in range(cfg_write_ports_cc):
-                setattr(
-                    s,
-                    f"writeReg_cc_{w}",
-                    CalleeIfcCL(
-                        method=_make_write_method("cc", w),
-                        rdy=_write_rdy_true,
-                    ),
+            s.writeReg_cc = [
+                CalleeIfcCL(
+                    method=_make_write_method("cc", w),
+                    rdy=_write_rdy_true,
                 )
+                for w in range(cfg.write_ports_cc)
+            ]
 
         # -------------------------------------------------------------------
         # Layer 5: @update_ff up_commit (Spec §4.3, §4.4)
@@ -419,6 +459,7 @@ class PhysRegFileCL(Component):
                 s.pending_vecpred = _make_pending_vecpred()
                 s.pending_mat = _make_pending_mat()
                 s.pending_cc = _make_pending_cc()
+                s.pending_writes = _make_pending_writes()
             else:
                 # Spec §4.3 N-2 invariant assertion: no two valid entries
                 # share the same (cls, index) in a single cycle.

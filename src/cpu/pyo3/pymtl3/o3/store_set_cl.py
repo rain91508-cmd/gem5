@@ -51,7 +51,21 @@ from pymtl3 import (
     update_ff,
 )
 
+from dataclasses import dataclass
+
 from .params import O3Params as P
+
+from typing import Optional, Tuple
+
+
+@dataclass(frozen=True)
+class StoreSetCfg:
+    SSITSize: int = P.SSITSize
+    SSITAssoc: int = P.SSITAssoc
+    LFSTSize: int = P.LFSTSize
+    store_set_clear_period: int = P.store_set_clear_period
+    sq_size: int = P.SQSize
+    sq_per_thread: int = P.SQSize // P.MaxThreads
 
 
 class StoreSetCL(Component):
@@ -66,31 +80,23 @@ class StoreSetCL(Component):
     Layer 5: up_commit @update_ff — commits pending_* → state_*
     """
 
-    def construct(
-        s,
-        cfg_SSITSize=P.SSITSize,
-        cfg_SSITAssoc=P.SSITAssoc,
-        cfg_LFSTSize=P.LFSTSize,
-        cfg_store_set_clear_period=P.store_set_clear_period,
-        cfg_sq_size=P.SQSize,
-        cfg_sq_per_thread=P.SQSize // P.MaxThreads,
-    ):
+    def construct(s, cfg: StoreSetCfg = StoreSetCfg()):
         # -------------------------------------------------------------------
         # Configuration parameters (Spec §2). Stored as cfg_* (only
         # assigned in construct, never modified in @update_ff).
         # -------------------------------------------------------------------
-        s.cfg_SSITSize = cfg_SSITSize
-        s.cfg_SSITAssoc = cfg_SSITAssoc
-        s.cfg_LFSTSize = cfg_LFSTSize
-        s.cfg_store_set_clear_period = cfg_store_set_clear_period
-        s.cfg_sq_size = cfg_sq_size
+        s.cfg_SSITSize = cfg.SSITSize
+        s.cfg_SSITAssoc = cfg.SSITAssoc
+        s.cfg_LFSTSize = cfg.LFSTSize
+        s.cfg_store_set_clear_period = cfg.store_set_clear_period
+        s.cfg_sq_size = cfg.sq_size
         # P5: per-thread SQ partition width — the squash walk's ring-descent
         # (and the positional LFST recompute) are confined to one partition.
         # Derived from the same params the parent uses (P.SQSize/P.MaxThreads).
-        s.cfg_sq_per_thread = cfg_sq_per_thread
+        s.cfg_sq_per_thread = cfg.sq_per_thread
 
         # Derived constants
-        s.cfg_SSITNumSets = cfg_SSITSize // cfg_SSITAssoc  # 1024 direct-mapped
+        s.cfg_SSITNumSets = cfg.SSITSize // cfg.SSITAssoc  # 1024 direct-mapped
 
         # -------------------------------------------------------------------
         # const_func helpers for state/pending initialization.
@@ -185,8 +191,12 @@ class StoreSetCL(Component):
         s.pending_squash_valid = False
         s.pending_squash_sq_base = None
         s.pending_squash_tail_local = None
-        s.pending_squash_first_off = None
-        s.pending_squash_last_off = None
+        # cl_check: const_func
+        def _make_pending_off() -> Optional[int]:
+            return None
+
+        s.pending_squash_first_off = _make_pending_off()
+        s.pending_squash_last_off = _make_pending_off()
         s.pending_squash_tid = None
 
         # -------------------------------------------------------------------
@@ -198,21 +208,33 @@ class StoreSetCL(Component):
             """Compute SSIT set index (direct-mapped). Spec §2.1."""
             return (pc >> 2) % s.cfg_SSITNumSets
 
-        def _ssit_lookup(pc):
+        def _ssit_lookup(pc) -> Tuple[bool, int]:
             """Combinational SSIT read. Returns (valid, ssid). Spec §2.1."""
             idx = _ssit_idx(pc)
             if s.state_SSIT_valid[idx]:
                 return (True, s.state_SSIT_ssid[idx])
             return (False, 0)
 
-        def _lfst_lookup(ssid):
+        def _lfst_lookup(ssid) -> Tuple[bool, int]:
             """Combinational LFST read. Returns (valid, sq_idx). Spec §2.2.
 
             ADR 0024 D5 REVERSAL: LFST[ssid] stores the producer's sq_idx
             (was seqnum).  check_inst returns sq_idx as the 3rd tuple element.
             """
             if s.state_validLFST[ssid]:
-                return (True, s.state_LFST[ssid])
+                # BT2-2: the LFST element is an int whenever
+                # the valid flag is set (the populate path's
+                # Optional is the idle value of the pending
+                # register, consumed under its own valid
+                # flag); the narrowing read states that at
+                # the producing site.
+                # BT3-B: the narrowing is bound under the declared
+                # element type -- the annotated binding is the form
+                # whose IfExp arm narrows (the Stop E mechanism);
+                # the bare tuple-embedded IfExp keeps the Optional.
+                _sq = s.state_LFST[ssid]
+                _sq_v: int = _sq if _sq is not None else 0
+                return (True, _sq_v)
             return (False, 0)
 
         def _calc_ssid(pc):
@@ -242,7 +264,7 @@ class StoreSetCL(Component):
         # R26 waiver is needed.  The parent calls s.store_set.check_inst(pc)
         # directly to get the prediction same-cycle.
         # -------------------------------------------------------------------
-        def _check_inst(pc):
+        def _check_inst(pc) -> Tuple[bool, int, int]:
             """Combinational SSIT+LFST read. Spec §3.1, ADR 0024 D5 REVERSAL."""
             valid, ssid = _ssit_lookup(pc)
             if not valid:
@@ -460,7 +482,16 @@ class StoreSetCL(Component):
                 # -----------------------------------------------------------
                 if s.pending_populate_valid:
                     ssid = s.pending_populate_ssid
-                    sq_idx = s.pending_populate_sq_idx
+                    # BT2-2: the pending register's None is
+                    # its idle value, consumed only under
+                    # pending_populate_valid; the narrowing
+                    # read states the int at the producing
+                    # site so the LFST element stays int.
+                    sq_idx = (
+                        s.pending_populate_sq_idx
+                        if s.pending_populate_sq_idx is not None
+                        else 0
+                    )
                     # Direct-index storeList by sq_idx (each SQ slot is unique
                     # per in-flight store).  Overwrites prior entry (entry
                     # reuse: prior store was cleared/squashed → valid=False).

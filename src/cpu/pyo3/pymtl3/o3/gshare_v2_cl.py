@@ -48,7 +48,18 @@ Layer discipline (CL 5-layer pattern)
   so L5 must never clear a `_pending_*` the L1 methods just wrote.
 """
 
+from dataclasses import dataclass
+
 from pymtl3 import *
+from typing import List, Optional, Tuple
+
+from .tage_v2_cl import (
+    BPChkptEntry,
+    TageCheckpoint,
+    WindowResult,
+    _bp_ckpt_entry,
+    path_folds,
+)
 
 from .interfaces.bpu_cpred_ifc_v2 import (
     CPredBatchLookupReq,
@@ -67,7 +78,20 @@ from .interfaces.bpu_cpred_ifc_v2 import (
 from .interfaces.bpu_btb_ifc_v2 import (
     last2byte_key as contract_last2byte_key,
 )
-from .storage_manager_cl import StorageManager
+from .storage_manager_cl import StorageManager, StorageManagerCfg
+
+
+@dataclass(frozen=True)
+class GshareV2Cfg:
+    ghr_width: int = 20
+    num_counters: int = 4096
+    inst_shift: int = 2
+    num_threads: int = 1
+    hist_depth: int = 64
+    num_banks: int = 1
+    port_class: str = "2R1W"
+    train_buf_depth: int = 2
+    shared_chkpt: bool = False
 
 
 class GshareV2CL(Component):
@@ -107,16 +131,19 @@ class GshareV2CL(Component):
         so the slot bit separates them.  The residual is a PORT collision, counted,
         never an alias — see `_counter_index` for both rulings and what each
         measured like.
-    cfg_chkpt_reader : callable or None
+    cfg_shared_chkpt : bool
         2A.4' T6: "one list of images, two readers, not a second parallel
-        chain".  `None` (default) = THIS instance owns the checkpoint
-        StorageManager, exactly as the cPred-L1 always has.  A callable
-        `(tid, idx) -> image` = the list lives elsewhere (the L1 cPred) and this
-        instance allocates NOTHING, truncates NOTHING and holds NO StorageManager
-        of its own — `s.chkpt is None` is the structural proof, not a comment.
-        The reader is the §1.6.2 query port `chkpt_ghr_at` of the owning cPred,
-        so the H0 image a shared reader resolves is the SAME value the owner's
-        own training resolves, by identity of the list rather than by a copy.
+        chain".  False (default) = THIS instance owns the checkpoint
+        StorageManager, exactly as the cPred-L1 always has.  True = the
+        list lives elsewhere (the L1 cPred) and this instance allocates
+        NOTHING, truncates NOTHING and holds NO StorageManager of its
+        own -- `s.chkpt is None` is the structural proof, not a comment.
+        The reads themselves arrive through the `chkpt_reader` /
+        `ghr_reader` caller ports, wired by the BPU to the owning
+        cPred's query interfaces (the owner's `chkpt_ghr_at` among
+        them), so the H0 image a shared reader resolves is the SAME
+        value the owner's own training resolves, by identity of the
+        list rather than by a copy.
 
     State invariants
     ----------------
@@ -128,47 +155,34 @@ class GshareV2CL(Component):
       later truncation (§1.6.2: squash_to writes no register)
     """
 
-    def construct(
-        s,
-        cfg_ghr_width=20,
-        cfg_num_counters=4096,
-        cfg_inst_shift=2,
-        cfg_num_threads=1,
-        cfg_hist_depth=64,
-        cfg_max_pending_updates=None,
-        cfg_num_banks=1,
-        cfg_port_class="2R1W",
-        cfg_train_buf_depth=2,
-        cfg_chkpt_reader=None,
-        cfg_ghr_reader=None,
-    ):
-        s._cfg_ghr_width = cfg_ghr_width
-        s._cfg_num_counters = cfg_num_counters
-        if cfg_num_counters & (cfg_num_counters - 1) != 0:
+    def construct(s, cfg: GshareV2Cfg = GshareV2Cfg()):
+        s._cfg_ghr_width = cfg.ghr_width
+        s._cfg_num_counters = cfg.num_counters
+        if cfg.num_counters & (cfg.num_counters - 1) != 0:
             raise ValueError(
-                f"cfg_num_counters must be a power of 2, got {cfg_num_counters}"
+                f"cfg_num_counters must be a power of 2, got {cfg.num_counters}"
             )
         # 2A.4' T6 / ADR-0049 §10: the bank field's WIDTH, derived by explicit
         # halving (no `/`, no `bit_length()` in the model's style) and required
         # to be a power of two not larger than the table.
-        if cfg_num_banks & (cfg_num_banks - 1) != 0 or cfg_num_banks < 1:
+        if cfg.num_banks & (cfg.num_banks - 1) != 0 or cfg.num_banks < 1:
             raise ValueError(
-                f"cfg_num_banks must be a power of 2 >= 1, got {cfg_num_banks}"
+                f"cfg_num_banks must be a power of 2 >= 1, got {cfg.num_banks}"
             )
-        if cfg_num_banks > cfg_num_counters:
+        if cfg.num_banks > cfg.num_counters:
             raise ValueError(
-                f"cfg_num_banks ({cfg_num_banks}) cannot exceed "
-                f"cfg_num_counters ({cfg_num_counters})"
+                f"cfg_num_banks ({cfg.num_banks}) cannot exceed "
+                f"cfg_num_counters ({cfg.num_counters})"
             )
         bank_bits = 0
-        _t = cfg_num_banks
+        _t = cfg.num_banks
         for _i in range(32):
             if _t > 1:
                 bank_bits = bank_bits + 1
                 _t = _t // 2
-        s._cfg_num_banks = cfg_num_banks
+        s._cfg_num_banks = cfg.num_banks
         s._cfg_bank_bits = bank_bits
-        s._cfg_bank_mask = cfg_num_banks - 1
+        s._cfg_bank_mask = cfg.num_banks - 1
         # ADR-0050 R10: the PORT CLASS is a second, independent fact about a bank,
         # and it is the reason `cfg_num_banks` alone never answered the banking
         # question. `2R1W` = two read ports plus a write port (L1, register
@@ -181,19 +195,19 @@ class GshareV2CL(Component):
         # whether a write consumes one of them, which is the whole difference
         # between the classes and the reason a `1RW` table can be saturated by its
         # own maintenance. Census-only: neither changes a value or a decision.
-        if cfg_port_class == "2R1W":
+        if cfg.port_class == "2R1W":
             s._cfg_read_ports = 2
             s._cfg_write_shares_port = False
-        elif cfg_port_class == "1RW":
+        elif cfg.port_class == "1RW":
             s._cfg_read_ports = 1
             s._cfg_write_shares_port = True
         else:
             raise ValueError(
-                f"cfg_port_class must be '2R1W' or '1RW', got {cfg_port_class!r} "
+                f"cfg_port_class must be '2R1W' or '1RW', got {cfg.port_class!r} "
                 "(ADR-0050 R10: the port class is ruled per level, so an unknown "
                 "name cannot be defaulted without picking an SRAM style)"
             )
-        s._cfg_port_class = cfg_port_class
+        s._cfg_port_class = cfg.port_class
         # --- ADR-0050 D3: the per-bank TRAIN BUFFER --------------------------
         # R9 made a training occurrence a read-modify-write, and R10 made the L2's
         # banks a single shared port, so a predict read and a maintenance read can
@@ -210,17 +224,17 @@ class GshareV2CL(Component):
         # it is not rejected — R1's point is that depth >1 only becomes affordable
         # BECAUSE of the bypass, and a sweep has to be able to sit at 1.
         if (
-            cfg_train_buf_depth < 1
-            or (cfg_train_buf_depth & (cfg_train_buf_depth - 1)) != 0
+            cfg.train_buf_depth < 1
+            or (cfg.train_buf_depth & (cfg.train_buf_depth - 1)) != 0
         ):
             raise ValueError(
                 f"cfg_train_buf_depth must be a power of 2 >= 1, got "
-                f"{cfg_train_buf_depth} (ADR-0050 R3: the knob names a bank's "
+                f"{cfg.train_buf_depth} (ADR-0050 R3: the knob names a bank's "
                 "buffer, so a non-power-of-two would silently truncate the slot "
                 "arithmetic)"
             )
-        s._cfg_train_buf_depth = cfg_train_buf_depth
-        s._cfg_train_buf_entries = cfg_num_banks * cfg_train_buf_depth
+        s._cfg_train_buf_depth = cfg.train_buf_depth
+        s._cfg_train_buf_entries = cfg.num_banks * cfg.train_buf_depth
         # The queue is REAL STATE, not a pending latch: an entry can sit here for
         # more than one cycle, and the bypass (R1) has to see it at any age. That
         # is why it is `_next_*`/`_state_*` and not `_pending_*` — a pending
@@ -270,21 +284,35 @@ class GshareV2CL(Component):
         s._next_train_buf_overflow = 0
         s._next_train_buf_residual = 0
         s._next_train_buf_peak = 0
-        # The shared-list mode (T6): `None` = this instance owns the list.
-        s._cfg_chkpt_reader = cfg_chkpt_reader
-        # 2A.4' T6: the live-register fallback in `_do_train` reads the OWNER's
-        # register for a shared reader; a shared reader that never advances its
-        # own GHR would otherwise fall back to 0 and train a cell no lookup
-        # consulted — the I1 defect, silently.
-        s._cfg_ghr_reader = cfg_ghr_reader
-        s._cfg_inst_shift = cfg_inst_shift
+        # The shared-list mode (T6): False = this instance owns the list.
+        s._cfg_shared_chkpt = cfg.shared_chkpt
+        # The shared-mode reads: the checkpoint images and the owner's
+        # live GHR arrive through these caller ports (wired by the BPU
+        # to the owning cPred's query interfaces).  2A.4' T6: the
+        # live-register fallback in `_do_train` reads the OWNER's
+        # register for a shared reader; a shared reader that never
+        # advances its own GHR would otherwise fall back to 0 and train
+        # a cell no lookup consulted -- the I1 defect, silently.
+        # BT2-3(i)(b): the two checkpoint queries are two
+        # ports (the owner's two services - shared_chkpt_ghr /
+        # shared_chkpt_payload - were conflated into one port
+        # whose two call sites demand Optional[int] and
+        # Optional[TageCheckpoint] from a single signature;
+        # in shared mode the payload query today returns the
+        # owner's ghr int against its own contract - a latent
+        # wrong-value path no consumer exercises: the only
+        # payload consumer is the owner's L1-wired
+        # cpred_chkpt_payload, census 2026-12-10).
+        s.chkpt_ghr_reader = CallerIfcCL()  # @export
+        s.chkpt_payload_reader = CallerIfcCL()  # @export
+        s.ghr_reader = CallerIfcCL()  # @export
+        s._cfg_inst_shift = cfg.inst_shift
         # §1.6.2 / S21: the odd fold term, reduced into this table's addresses.
-        s._cfg_slot_fold = slot_fold_for(cfg_num_counters)
-        s._cfg_num_threads = cfg_num_threads
-        s._cfg_hist_depth = cfg_hist_depth
-        if cfg_max_pending_updates is None:
-            cfg_max_pending_updates = cfg_hist_depth + 4
-        s._cfg_max_pending_updates = cfg_max_pending_updates
+        s._cfg_slot_fold = slot_fold_for(cfg.num_counters)
+        s._cfg_num_threads = cfg.num_threads
+        s._cfg_hist_depth = cfg.hist_depth
+        _max_pending_updates = cfg.hist_depth + 4
+        s._cfg_max_pending_updates = _max_pending_updates
         # §7 `cfg_ft_max_branches` = 16 FT slots = the batch width.
         s._cfg_bl_max = 16
         # SPEC GAP (reported, same reading as `bimodal_v2_cl.py`): §1.6.2's
@@ -296,13 +324,13 @@ class GshareV2CL(Component):
         # invention.
         s._cfg_tid_implicit = 0
         # constant: GHR bitmask, never modified after construct
-        s._cfg_ghr_mask = (1 << cfg_ghr_width) - 1
+        s._cfg_ghr_mask = (1 << cfg.ghr_width) - 1
 
         # --- Checkpoint storage (spec §2.2, the shared design) ---
         # `insert_after` is not wired: §2.2 deletes it (its only user was the
         # v1 clone path, which v2's set_ghr + train split replaces).
         #
-        # 2A.4' T6: this block is the OWNER's block.  With `cfg_chkpt_reader`
+        # 2A.4' T6: this block is the OWNER's block.  With `cfg_shared_chkpt`
         # the list lives in another cPred instance, so NOTHING here is built —
         # not one StorageManager, not one alloc/truncate leg.  A shared reader
         # that silently kept its own list is exactly the "second parallel chain"
@@ -310,21 +338,37 @@ class GshareV2CL(Component):
         # of cycles and then wrong; making `s.chkpt` literally `None` is the
         # strongest possible statement that the list is not duplicated.
         #
-        # The `None` placeholder is set with `setattr` for the same reason
-        # `frontend_cl.py` builds its child placeholders that way: `chkpt` is an
+        # The `None` placeholder is a plain assignment: `chkpt` is an
         # established NAME (every cPred test reaches the list as `dut.chkpt.*`),
-        # not a pending/next/state variable, and R_VAR has no waiver path for a
-        # non-component placeholder assignment — `# cl_check: allow=R_VAR` was
-        # tried and is not honored on this shape (the BPU's `_l1_fill_claim`
-        # carries the same unsuppressible finding in the canonical tree).
-        if cfg_chkpt_reader is not None:
-            setattr(s, "chkpt", None)  # noqa: B010 — see the note above
-        if cfg_chkpt_reader is None:
+        # not a pending/next/state variable. SM static-members landing:
+        # cl_checker R_VAR carries a placeholder-None waiver arm for
+        # exactly this shape - a member whose construct assignments
+        # are only a None placeholder and a component construction -
+        # and the `# cl_check: allow=R_VAR` comment on the placeholder
+        # line below is honored through it. (An earlier form wrote
+        # the placeholder with `setattr`, when R_VAR had no such
+        # waiver path.)
+        if cfg.shared_chkpt:
+            s.chkpt = None  # cl_check: allow=R_VAR
+        if not cfg.shared_chkpt:
             s.chkpt = StorageManager(  # cl_check: allow=R30
-                cfg_depth=cfg_hist_depth,
-                cfg_num_threads=cfg_num_threads,
-                cfg_entry_factory=lambda: None,
-                cfg_max_allocs_per_cycle=8,
+                StorageManagerCfg(
+                    depth=cfg.hist_depth,
+                    num_threads=cfg.num_threads,
+                    support_squash_at_idx=True,
+                    max_allocs_per_cycle=8,
+                    max_inserts_per_cycle=1,
+                    max_squashes_per_cycle=1,
+                    max_releases_per_cycle=1,
+                    max_pops_per_cycle=1,
+                    max_clears_per_cycle=1,
+                    max_resets_per_cycle=1,
+                    max_write_entries_per_cycle=1,
+                    enable_peek_port=False,
+                    max_peek_advances=1,
+                    pair_tag="",
+                ),
+                cfg_entry_factory=_bp_ckpt_entry,
             )
             # The §1.6.2 port surface owns the name `chkpt_alloc` ({ghr} -> idx),
             # so the raw SM forwarding port is named `chkpt_alloc_sm`.
@@ -354,16 +398,16 @@ class GshareV2CL(Component):
             s.chkpt_is_full //= s.chkpt.is_full
 
         # --- Per-type pending buffers (R14a: one writer per type) ---
-        s._pending_update_hist = [None] * cfg_max_pending_updates
+        s._pending_update_hist = [None] * _max_pending_updates
         s._pending_update_hist_count = 0
-        s._pending_advance_front = [None] * cfg_max_pending_updates
+        s._pending_advance_front = [None] * _max_pending_updates
         s._pending_advance_front_count = 0
-        s._pending_train_req = [None] * cfg_max_pending_updates
-        s._pending_train_ghr = [None] * cfg_max_pending_updates
+        s._pending_train_req = [None] * _max_pending_updates
+        s._pending_train_ghr = [None] * _max_pending_updates
         s._pending_train_count = 0
-        s._pending_set_ghr = [None] * cfg_max_pending_updates
+        s._pending_set_ghr = [None] * _max_pending_updates
         s._pending_set_ghr_count = 0
-        s._pending_squash_to_req = [None] * cfg_max_pending_updates
+        s._pending_squash_to_req = [None] * _max_pending_updates
         s._pending_squash_to_count = 0
         # 2A.6 T7b B2b — the two RETRY legs. `retry_restore` is a single LEVEL
         # because it is one event per cycle at most (3.9 retries the OLDEST window
@@ -371,12 +415,12 @@ class GshareV2CL(Component):
         # consumed) and an array would invite two of them in one cycle. `fill`
         # is an array because a window has k members and each is one cell.
         s._pending_retry_restore = False
-        s._pending_fill_req = [None] * cfg_max_pending_updates
+        s._pending_fill_req = [None] * _max_pending_updates
         s._pending_fill_count = 0
 
         # --- Committed state ---
-        s._state_counters = [0] * cfg_num_counters
-        s._state_ghr = [0] * cfg_num_threads
+        s._state_counters = [0] * cfg.num_counters
+        s._state_ghr = [0] * cfg.num_threads
         # ADR-0049 5 / 2A.6 T7b: the TWO history views. `_state_ghr` is the
         # LOOKAHEAD view -- the speculative front edge, which is what `curr_ghr`
         # answers, what every accept-time H0 capture reads and what 1.8's I1 check
@@ -386,12 +430,12 @@ class GshareV2CL(Component):
         # package there was one register and the accept advanced it -- which is why
         # 3.9's RETRY line had nothing to restore from, and why the census could
         # report `retry_total` without any consequence.
-        s._state_ghr_front = [0] * cfg_num_threads
+        s._state_ghr_front = [0] * cfg.num_threads
         # --- Next-state shadows (written by @update_once, committed by
         #     @update_ff) ---
-        s._next_counters = [0] * cfg_num_counters
-        s._next_ghr = [0] * cfg_num_threads
-        s._next_ghr_front = [0] * cfg_num_threads
+        s._next_counters = [0] * cfg.num_counters
+        s._next_ghr = [0] * cfg.num_threads
+        s._next_ghr_front = [0] * cfg.num_threads
 
         # --- ADR-0050 D2: the per-bank PORT census --------------------------
         # §7.1 declares this table "1R1W **per bank**", and the law is about the
@@ -421,8 +465,8 @@ class GshareV2CL(Component):
         # distinct everywhere else, so merging them into one accumulator would
         # make the census answer "how busy was bank b" and lose "which path made
         # it busy" — the one question a sweep at two levels still needs to ask.
-        s._pending_batch_reads = [0] * cfg_num_banks
-        s._pending_cell_reads = [0] * cfg_num_banks
+        s._pending_batch_reads = [0] * cfg.num_banks
+        s._pending_cell_reads = [0] * cfg.num_banks
         # A TRAIN IS A READ TOO. `_do_train` reads the cell to compute
         # `min(c+1,3)`/`max(c-1,0)`, so a training occurrence occupies the bank's
         # READ port as well as its write port — which on a 1R1W array is a third
@@ -433,15 +477,15 @@ class GshareV2CL(Component):
         # never as prediction throughput. A census that filed the train under
         # writes alone reported a bank's read demand ~4% low on `median` and made
         # read-first sound vacuous.
-        s._pending_rmw_reads = [0] * cfg_num_banks
+        s._pending_rmw_reads = [0] * cfg.num_banks
         # R14a again, arriving the same way it did for `cell` vs `batch`: the
         # window fetch is a SECOND writer to the read side, so it gets its own
         # vector rather than sharing `_pending_batch_reads` with the accept leg.
         # They are also different facts — one is the accept path's parallel BTB
         # read at the live register, the other is §1.8's finalize read at the
         # window's carried image.
-        s._pending_window_reads = [0] * cfg_num_banks
-        s._pending_bank_writes = [0] * cfg_num_banks
+        s._pending_window_reads = [0] * cfg.num_banks
+        s._pending_bank_writes = [0] * cfg.num_banks
         # ADR-0050 D3: DEMAND and LANDING are two different facts, and collapsing
         # them into one column is what would have made this package destroy the
         # number it exists to explain. `bank_writes` stays "write accesses asked
@@ -451,7 +495,7 @@ class GshareV2CL(Component):
         # still shows up as demand (the port was asked) and stops showing up as a
         # landing, which is exactly the gap the census used to paper over by
         # writing the cell anyway.
-        s._pending_bank_writes_landed = [0] * cfg_num_banks
+        s._pending_bank_writes_landed = [0] * cfg.num_banks
         # R1's bypass hits, ONE VECTOR PER READ PATH. `_buf_lookup` cannot count
         # them itself: it runs inside a CalleeIfcCL, and R_FV05 forbids a callee
         # writing `_next_*` — the same wall the read censuses already work around by
@@ -460,15 +504,15 @@ class GshareV2CL(Component):
         # shared counter because R14a gives one pending variable one writer, and
         # these are three callees; it also keeps "which path saw buffered work"
         # answerable, which is the same reason the read vectors are split.
-        s._pending_batch_hits = [0] * cfg_num_banks
-        s._pending_cell_hits = [0] * cfg_num_banks
-        s._pending_window_hits = [0] * cfg_num_banks
-        s._state_bank_reads = [0] * cfg_num_banks
-        s._state_bank_writes = [0] * cfg_num_banks
-        s._next_bank_reads = [0] * cfg_num_banks
-        s._next_bank_writes = [0] * cfg_num_banks
-        s._state_bank_writes_landed = [0] * cfg_num_banks
-        s._next_bank_writes_landed = [0] * cfg_num_banks
+        s._pending_batch_hits = [0] * cfg.num_banks
+        s._pending_cell_hits = [0] * cfg.num_banks
+        s._pending_window_hits = [0] * cfg.num_banks
+        s._state_bank_reads = [0] * cfg.num_banks
+        s._state_bank_writes = [0] * cfg.num_banks
+        s._next_bank_reads = [0] * cfg.num_banks
+        s._next_bank_writes = [0] * cfg.num_banks
+        s._state_bank_writes_landed = [0] * cfg.num_banks
+        s._next_bank_writes_landed = [0] * cfg.num_banks
         # 2A.6 T7b B2b: a FILL is a THIRD writer on this array and it is not a train,
         # so it gets its own column and its own collision name. `bank_installs` counts
         # cells installed by §3.9's retry repair; `fill_train_collisions` counts the
@@ -476,9 +520,9 @@ class GshareV2CL(Component):
         # `fill -> update` priority, named at the bank that lost, exactly the way
         # `btb_l1_fill_port_lost` names it on the BTB. It is counted, not asserted:
         # one write port per bank, so a collision costs the update, permanently (D5).
-        s._pending_bank_installs = [0] * cfg_num_banks
-        s._state_bank_installs = [0] * cfg_num_banks
-        s._next_bank_installs = [0] * cfg_num_banks
+        s._pending_bank_installs = [0] * cfg.num_banks
+        s._state_bank_installs = [0] * cfg.num_banks
+        s._next_bank_installs = [0] * cfg.num_banks
         s._state_fill_train_collisions = 0
         s._next_fill_train_collisions = 0
         s._state_cpred_fills = 0
@@ -503,9 +547,9 @@ class GshareV2CL(Component):
         # all inside one pass. A register would name LAST cycle's fills, which is
         # not the cycle the `fill -> update` law is about.
         s._ledger_idx = [0] * (
-            cfg_num_banks * cfg_max_pending_updates
+            cfg.num_banks * _max_pending_updates
         )  # cl_check: allow=R_VAR
-        s._ledger_n = [0] * cfg_num_banks  # cl_check: allow=R_VAR
+        s._ledger_n = [0] * cfg.num_banks  # cl_check: allow=R_VAR
         # The collision, finally counted at the OUTCOME. D5's whole argument is one
         # name per resource, and `fill_train_collisions` had been carrying a
         # bank-cycle count for what are two different fates for an occurrence: it
@@ -616,8 +660,16 @@ class GshareV2CL(Component):
                 s._pending_cell_hits[bank] = s._pending_cell_hits[bank] + 1
             return value
 
-        def _window_at_method(keys, count, ghr):
+        def _window_at_method(keys: List[int], count: int, ghr: int,
+                              path_mode: bool = False):
             """ADR-0050 R10: the WINDOW read at an explicit image — §1.8's L2 stage.
+
+            BT4 (companion to T3-alpha): `path_mode` states TAGE's
+            `window_at` tail on this surface too — the BPU's TAGE-accept
+            call passes it positionally, and this engine's window read
+            is image-addressed only, so the parameter is accepted and
+            ignored (the same interchangeability law as the `ghr`
+            argument on the bimodal surface).
 
             Same law as `batch_lookup_req` (which reads the window at the LIVE
             register because the accept leg owns that image), but the armed L2
@@ -736,7 +788,7 @@ class GshareV2CL(Component):
             # (`cpred_train_release_head`).  `req.squashed` is now unused and is
             # deleted with the CPredTrainReqV2 field.
 
-        def _set_ghr_req_method(req):
+        def _set_ghr_req_method(req: CPredSetGhrReq):
             """Buffer `{g}` (corrective §3.4-3) for `up_process`."""
             slot = s._pending_set_ghr_count
             assert slot < s._cfg_max_pending_updates, (
@@ -870,15 +922,18 @@ class GshareV2CL(Component):
         # 2A.4' T6: allocation is the OWNER's event.  A shared reader exposes no
         # `chkpt_alloc` at all, so a second chain cannot be built by accident —
         # the call fails loudly instead of quietly double-listing the H0.
-        if cfg_chkpt_reader is None:
+        if not cfg.shared_chkpt:
             s.chkpt_alloc = CalleeIfcCL(
                 method=lambda req: s._do_chkpt_alloc(req.ghr),
                 rdy=lambda: not s._chkpt_full(),
                 Type=CPredChkptAllocReq,
             )
             # The finalize's field update into the entry it just allocated.
+            def _chkpt_write_method(idx: int, data: BPChkptEntry):
+                return s._do_chkpt_write(idx, data)
+
             s.chkpt_write = CalleeIfcCL(
-                method=lambda idx, data: s._do_chkpt_write(idx, data),
+                method=_chkpt_write_method,
                 rdy=lambda: s.chkpt_write_sm.rdy(),
                 Type=None,
             )
@@ -911,11 +966,109 @@ class GshareV2CL(Component):
         s.window_at = CalleeIfcCL(
             method=_window_at_method, rdy=lambda: True, Type=None
         )
+        def _flush_pipeline_method():
+            # BT3-A (latent surface completion): the BPU's cpred_l2
+            # surface is polymorphic over {gshare, bimodal, TAGE};
+            # the flush command belongs to the TAGE's pipelined
+            # stages, and this engine has none -- the command is
+            # accepted and does nothing, in the TAGE declaration's
+            # own shape (a command, always accepted).
+            pass
+
+        # cl_check: allow=R20  (the flush is a command: always accepted)
+        s.flush_pipeline = CalleeIfcCL(
+            Type=None, method=_flush_pipeline_method, rdy=lambda: True
+        )
+        def _finalize_path_method(keys):
+            # BT4 (T3-alpha, TAGE stage-port facade): the BPU's cpred_l2
+            # surface is polymorphic over {gshare, bimodal, TAGE}; the
+            # path commands belong to the TAGE's pipelined stages, and
+            # this engine has none -- the commands are accepted and do
+            # nothing, in the TAGE declaration's own shape.  Never
+            # called in this configuration in Python: every BPU call
+            # site is is_tage-guarded.
+            pass
+
+        def _retry_path_method():
+            pass
+
+        def _squash_path_method(ckpt, leading_keys, z_key):
+            pass
+
+        # cl_check: allow=R20  (a command: always accepted)
+        s.finalize_path = CalleeIfcCL(
+            Type=None, method=_finalize_path_method, rdy=lambda: True
+        )
+        # cl_check: allow=R20  (a command: always accepted)
+        s.retry_path = CalleeIfcCL(
+            Type=None, method=_retry_path_method, rdy=lambda: True
+        )
+        # cl_check: allow=R20  (a command: always accepted)
+        s.squash_path = CalleeIfcCL(
+            Type=None, method=_squash_path_method, rdy=lambda: True
+        )
+
+        def _make_window_result() -> Optional[WindowResult]:
+            # The stage-3 result slot, typed by this annotated factory
+            # (the M1 idiom): the slot's value is None on every cycle --
+            # a combinational predictor has no stage-3 result, ever --
+            # and None alone cannot carry the type the BPU's guarded
+            # reads demand, so the type is stated here, not invented.
+            return None
+
+        s._state_window_result = _make_window_result()
+
+        def _window_result_method():
+            return s._state_window_result
+
+        def _checkpoint_image_method():
+            # The folds of the zero path: a well-defined value of the
+            # exact type, computed by the TAGE module's own function.
+            return (0, path_folds(0))
+
+        s.window_result = CalleeIfcCL(
+            Type=None, method=_window_result_method, rdy=lambda: False
+        )
+        s.checkpoint_image = CalleeIfcCL(
+            Type=None, method=_checkpoint_image_method, rdy=lambda: False
+        )
+
+        def _window_accept_method(keys: List[int], count: int,
+                                  member_keys: List[int],
+                                  path_mode: bool = False):
+            # BT5 (T3-delta, cpred_l2 port split facade): the accept
+            # read is the TAGE window pipeline's entry; this engine
+            # is combinational and never accepts a TAGE window -- the
+            # port exists so the BPU's accept port has a stated home
+            # in every tree, and it refuses (rdy False).  Never
+            # called in this configuration in Python: the accept
+            # path is populated only by the TAGE accept leg.
+            pass
+
+        def _train_tage_method(key: int, taken: bool, ckpt_idx: int,
+                               d6_sat: bool = False) -> bool:
+            # BT5 (T3-delta) facade: the TAGE form of the training
+            # write -- four scalars with ADR-0050 D5's bool refusal.
+            # A non-TAGE engine's honest answer to a TAGE train is
+            # the refusal value itself: False, with rdy False.
+            return False
+
+        # cl_check: allow=R20  (a facade: never ready, never called here)
+        s.window_accept = CalleeIfcCL(
+            Type=None, method=_window_accept_method, rdy=lambda: False
+        )
+        # cl_check: allow=R20  (a facade: never ready, never called here)
+        s.train_tage = CalleeIfcCL(
+            Type=None, method=_train_tage_method, rdy=lambda: False
+        )
         # The two list-shape queries are the owner's too: with a shared reader
         # there is no list HERE to ask about (2A.4' T6).
-        if cfg_chkpt_reader is None:
+        if not cfg.shared_chkpt:
+            def _checkpoint_empty_req(tid: int) -> bool:
+                return s.chkpt_is_empty(tid)
+
             s.checkpoint_empty_req = CalleeIfcCL(
-                method=lambda tid: s.chkpt_is_empty(tid),
+                method=_checkpoint_empty_req,
                 rdy=lambda: True,
                 Type=None,
             )
@@ -1229,47 +1382,47 @@ class GshareV2CL(Component):
             reset arm, so no explicit reset call exists here.
             """
             if s.reset:
-                s._state_counters = [0] * cfg_num_counters
-                s._next_counters = [0] * cfg_num_counters
+                s._state_counters = [0] * cfg.num_counters
+                s._next_counters = [0] * cfg.num_counters
                 # §3.7: BOTH register images are seeded, or the first
                 # `up_process` re-initialises `_next_ghr` from a stale
                 # `_state_ghr` (v1 does this at `gshare_cl.py:548`).
-                s._state_ghr = [0] * cfg_num_threads
-                s._next_ghr = [0] * cfg_num_threads
-                s._state_ghr_front = [0] * cfg_num_threads
-                s._next_ghr_front = [0] * cfg_num_threads
-                s._pending_update_hist = [None] * cfg_max_pending_updates
+                s._state_ghr = [0] * cfg.num_threads
+                s._next_ghr = [0] * cfg.num_threads
+                s._state_ghr_front = [0] * cfg.num_threads
+                s._next_ghr_front = [0] * cfg.num_threads
+                s._pending_update_hist = [None] * _max_pending_updates
                 s._pending_update_hist_count = 0
-                s._pending_advance_front = [None] * cfg_max_pending_updates
+                s._pending_advance_front = [None] * _max_pending_updates
                 s._pending_advance_front_count = 0
-                s._pending_train_req = [None] * cfg_max_pending_updates
-                s._pending_train_ghr = [None] * cfg_max_pending_updates
+                s._pending_train_req = [None] * _max_pending_updates
+                s._pending_train_ghr = [None] * _max_pending_updates
                 s._pending_train_count = 0
-                s._pending_set_ghr = [None] * cfg_max_pending_updates
+                s._pending_set_ghr = [None] * _max_pending_updates
                 s._pending_set_ghr_count = 0
-                s._pending_squash_to_req = [None] * cfg_max_pending_updates
+                s._pending_squash_to_req = [None] * _max_pending_updates
                 s._pending_squash_to_count = 0
                 # 2A.6 T7b B2b: R17 — the two retry legs' buffers mirror construct.
                 s._pending_retry_restore = False
-                s._pending_fill_req = [None] * cfg_max_pending_updates
+                s._pending_fill_req = [None] * _max_pending_updates
                 s._pending_fill_count = 0
                 # R17: the reset arm mirrors `construct` exactly, census included
                 # — a port census that survives a reset would report a run that
                 # never happened.
-                s._pending_batch_reads = [0] * cfg_num_banks
-                s._pending_cell_reads = [0] * cfg_num_banks
-                s._pending_rmw_reads = [0] * cfg_num_banks
-                s._pending_window_reads = [0] * cfg_num_banks
-                s._pending_bank_writes = [0] * cfg_num_banks
-                s._pending_bank_writes_landed = [0] * cfg_num_banks
-                s._pending_batch_hits = [0] * cfg_num_banks
-                s._pending_cell_hits = [0] * cfg_num_banks
-                s._pending_window_hits = [0] * cfg_num_banks
-                s._state_bank_writes_landed = [0] * cfg_num_banks
-                s._next_bank_writes_landed = [0] * cfg_num_banks
-                s._pending_bank_installs = [0] * cfg_num_banks
-                s._state_bank_installs = [0] * cfg_num_banks
-                s._next_bank_installs = [0] * cfg_num_banks
+                s._pending_batch_reads = [0] * cfg.num_banks
+                s._pending_cell_reads = [0] * cfg.num_banks
+                s._pending_rmw_reads = [0] * cfg.num_banks
+                s._pending_window_reads = [0] * cfg.num_banks
+                s._pending_bank_writes = [0] * cfg.num_banks
+                s._pending_bank_writes_landed = [0] * cfg.num_banks
+                s._pending_batch_hits = [0] * cfg.num_banks
+                s._pending_cell_hits = [0] * cfg.num_banks
+                s._pending_window_hits = [0] * cfg.num_banks
+                s._state_bank_writes_landed = [0] * cfg.num_banks
+                s._next_bank_writes_landed = [0] * cfg.num_banks
+                s._pending_bank_installs = [0] * cfg.num_banks
+                s._state_bank_installs = [0] * cfg.num_banks
+                s._next_bank_installs = [0] * cfg.num_banks
                 s._state_fill_train_collisions = 0
                 s._next_fill_train_collisions = 0
                 s._state_cpred_fills = 0
@@ -1280,10 +1433,10 @@ class GshareV2CL(Component):
                 s._next_fill_train_composed = 0
                 s._state_fill_train_deferred = 0
                 s._next_fill_train_deferred = 0
-                s._state_bank_reads = [0] * cfg_num_banks
-                s._state_bank_writes = [0] * cfg_num_banks
-                s._next_bank_reads = [0] * cfg_num_banks
-                s._next_bank_writes = [0] * cfg_num_banks
+                s._state_bank_reads = [0] * cfg.num_banks
+                s._state_bank_writes = [0] * cfg.num_banks
+                s._next_bank_reads = [0] * cfg.num_banks
+                s._next_bank_writes = [0] * cfg.num_banks
                 s._state_port_read_accesses = 0
                 s._state_port_read_collisions = 0
                 s._state_port_write_collisions = 0
@@ -1666,8 +1819,8 @@ class GshareV2CL(Component):
         """
         ghr = s._pending_train_ghr[slot]
         if ghr is None:
-            if s._cfg_ghr_reader is not None:
-                ghr = s._cfg_ghr_reader(s._cfg_tid_implicit)
+            if s._cfg_shared_chkpt:
+                ghr = s.ghr_reader(s._cfg_tid_implicit)
             else:
                 ghr = s._state_ghr[s._cfg_tid_implicit]
         idx = s._counter_index(req.key, ghr)
@@ -1968,7 +2121,8 @@ class GshareV2CL(Component):
         without v1's redundant `tid`).
         """
         return s.chkpt_alloc_sm(
-            s._cfg_tid_implicit, (True, ghr & s._cfg_ghr_mask)
+            s._cfg_tid_implicit,
+            BPChkptEntry(valid=True, ghr=ghr & s._cfg_ghr_mask),
         )
 
     def _do_chkpt_write(s, idx, data):
@@ -1989,27 +2143,27 @@ class GshareV2CL(Component):
         Only the TAGE finalize appends a map; every other entry is the
         `(valid, ghr)` pair, so the reader is total over both shapes.
         """
-        if s._cfg_chkpt_reader is not None:
-            return s._cfg_chkpt_reader(tid, idx)
+        if s._cfg_shared_chkpt:
+            return s.chkpt_payload_reader(tid, idx)
         if 0 <= idx < s.chkpt_depth():
             entry = s.chkpt_get_by_index(idx)
-            if entry is not None and entry[0] and len(entry) >= 3:
-                return entry[2]
+            if entry is not None and entry.valid and entry.ckpt is not None:
+                return entry.ckpt
         return None
 
-    def _chkpt_ghr_at(s, tid, idx):
+    def _chkpt_ghr_at(s, tid, idx) -> Optional[int]:
         """Stored H0 image at `idx`, or None when the slot is not live.
 
         2A.4' T6: with a shared reader this returns the OWNER's image at the
         same index — the same list, so the two counter tables train at the same
         H0 a lookup consulted (I1), and there is nothing here to keep in sync.
         """
-        if s._cfg_chkpt_reader is not None:
-            return s._cfg_chkpt_reader(tid, idx)
+        if s._cfg_shared_chkpt:
+            return s.chkpt_ghr_reader(tid, idx)
         if 0 <= idx < s.chkpt_depth():
             entry = s.chkpt_get_by_index(idx)
-            if entry is not None and entry[0]:
-                return entry[1]
+            if entry is not None and entry.valid:
+                return entry.ghr
         return None
 
     def _do_update_hist(s, req):
@@ -2113,8 +2267,8 @@ class GshareV2CL(Component):
             # this instance's own register is never advanced (the H0 list and the
             # history it belongs to are the owner's), so falling back to it would
             # silently train at 0.
-            if s._cfg_ghr_reader is not None:
-                ghr = s._cfg_ghr_reader(s._cfg_tid_implicit)
+            if s._cfg_shared_chkpt:
+                ghr = s.ghr_reader(s._cfg_tid_implicit)
             else:
                 ghr = s._state_ghr[s._cfg_tid_implicit]
         idx = s._counter_index(req.key, ghr)

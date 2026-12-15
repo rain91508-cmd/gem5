@@ -16,7 +16,8 @@ from .conftest import (
     make_ftq_insert_req,
     tick_commit,
 )
-from o3.ftq_cl import FTQCL
+from o3.ftq_cl import FTQCL, FTQCfg
+
 
 
 # =====================================================================
@@ -210,7 +211,7 @@ class TestMaxThreadsDefaultChange:
         """
         from pymtl3 import DefaultPassGroup
 
-        ftq = FTQCL(cfg_ftq_entries=8)
+        ftq = FTQCL(cfg=FTQCfg(ftq_entries=8))
         ftq.apply(DefaultPassGroup())
         ftq.sim_reset()
         assert ftq._cfg_max_threads == 1, (

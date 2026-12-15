@@ -79,22 +79,22 @@ class TestL1SpeculationShiftRegisterADR0033:
         # Simulate parent's up_process pushing to L1 shift register at T_issue.
         # Push-side is the last slot (slot[-1] = slot[1] for depth=2).
         push_slot = dut.state_l1_spec_shift_reg[-1]
-        push_slot["valid"] = True
-        push_slot["cluster_id"] = 4  # Mem cluster
-        push_slot["iq_local_id"] = 7
+        push_slot.valid = True
+        push_slot.cluster_id = 4  # Mem cluster
+        push_slot.iq_local_id = 7
 
         # Verify push: L1 shift register push-side slot should have the entry.
         # Re-read to confirm the push persisted.
         push_slot_after = dut.state_l1_spec_shift_reg[-1]
         assert (
-            push_slot_after["valid"] is True
+            push_slot_after.valid is True
         ), "L1 shift register push-side slot must be valid after push"
         assert (
-            push_slot_after["cluster_id"] == 4
-        ), f"Pushed cluster_id must be 4 (Mem cluster); got {push_slot_after['cluster_id']}"
+            push_slot_after.cluster_id == 4
+        ), f"Pushed cluster_id must be 4 (Mem cluster); got {push_slot_after.cluster_id}"
         assert (
-            push_slot_after["iq_local_id"] == 7
-        ), f"Pushed iq_local_id must be 7; got {push_slot_after['iq_local_id']}"
+            push_slot_after.iq_local_id == 7
+        ), f"Pushed iq_local_id must be 7; got {push_slot_after.iq_local_id}"
 
     def test_l1_shift_register_pop_fires_fu_early_complete(self):
         """After L1_HIT_LAT - ISS_LAT cycles, shift register pop fires fu_early_complete.
@@ -109,9 +109,9 @@ class TestL1SpeculationShiftRegisterADR0033:
 
         # T_issue: push to slot[-1] (slot[1] for depth=2)
         push_slot = dut.state_l1_spec_shift_reg[-1]
-        push_slot["valid"] = True
-        push_slot["cluster_id"] = 4
-        push_slot["iq_local_id"] = 7
+        push_slot.valid = True
+        push_slot.cluster_id = 4
+        push_slot.iq_local_id = 7
         fired_acks.clear()  # ignore any spurious fires during push
 
         # Tick (L1_HIT_LAT - ISS_LAT) = 2 cycles. After 2 ticks, pop fires.
@@ -145,9 +145,9 @@ class TestL1SpeculationShiftRegisterADR0033:
 
         # Push to slot[-1]
         push_slot = dut.state_l1_spec_shift_reg[-1]
-        push_slot["valid"] = True
-        push_slot["cluster_id"] = 4
-        push_slot["iq_local_id"] = 7
+        push_slot.valid = True
+        push_slot.cluster_id = 4
+        push_slot.iq_local_id = 7
 
         # Tick twice to fire pop
         dut.sim_tick()
@@ -156,7 +156,7 @@ class TestL1SpeculationShiftRegisterADR0033:
 
         # Verify all shift register slots are now empty (released)
         for i, slot in enumerate(dut.state_l1_spec_shift_reg):
-            assert slot["valid"] is False, (
+            assert slot.valid is False, (
                 f"Shift register slot[{i}] must be released (valid=False) "
-                f"after pop; got valid={slot['valid']}"
+                f"after pop; got valid={slot.valid}"
             )

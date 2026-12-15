@@ -9,6 +9,8 @@ from dataclasses import (
     field,
 )
 from enum import IntEnum
+
+from .isa_config import VLEN
 from typing import (
     Any,
     List,
@@ -23,7 +25,7 @@ class VecBits:
     read_vec_element/write_vec_element in runtime.py.
     """
 
-    def __init__(self, value: int = 0, vlen: int = 128, sew: int = 8):
+    def __init__(self, value: int = 0, vlen: int = VLEN, sew: int = 8):
         self._value = int(value)
         self._vlen = vlen
         self._sew = sew
@@ -55,7 +57,7 @@ class VecBits:
         return [self.get_element(i, sew) for i in range(num_elements)]
 
     @staticmethod
-    def from_list(elements: list, vlen: int = 128, sew: int = 8) -> "VecBits":
+    def from_list(elements: list, vlen: int = VLEN, sew: int = 8) -> "VecBits":
         """Create VecBits from list of element values."""
         vb = VecBits(0, vlen, sew)
         for i, val in enumerate(elements):
@@ -64,7 +66,7 @@ class VecBits:
         return vb
 
     @staticmethod
-    def from_bytes(b: bytes, vlen: int = 128) -> "VecBits":
+    def from_bytes(b: bytes, vlen: int = VLEN) -> "VecBits":
         """Create VecBits from bytes (little-endian, as stored by get_vec_reg)."""
         if not b:
             return VecBits(0, vlen)
@@ -249,14 +251,14 @@ class JumpJalrOperands:
     src_val_0: int = 0
     npc_val: int = 0
     imm: int = 0
-    jvt: int = 0  # JVT CSR value (cm.jalt); reader filling deferred
+    jvt: int = 0  # JVT CSR value (cm.jalt); filled by _read_jump_jalr
 
 
 @dataclass
 class JumpCJOperands:
     pc_val: int = 0
     imm: int = 0
-    jvt: int = 0  # JVT CSR value (cm.jt); reader filling deferred
+    jvt: int = 0  # JVT CSR value (cm.jt); filled by _read_jump_cj
 
 
 @dataclass
@@ -327,13 +329,23 @@ class VecAluVVOperands:
     # Scalar operand of the VX/VI forms, which are categorized
     # VEC_ALU_VV: bodies read it as operands.scalar_val (vector
     # transform) or operands.src_val_0 (scalar-style prologues).
-    # Declared so those bodies can run; the Phase A reader does
-    # not fill either field yet.
+    # The Phase A reader fills both from the RS1 source when the
+    # form declares one (V-2.5a); v0 and vec_src_2 are filled
+    # there as well.
     scalar_val: int = 0
     src_val_0: int = 0
     # Third source of the FMA forms: transform rule 7 rewrites
     # xc.read_vec_element(vs3, ...) to operands.vec_src_2.
     vec_src_2: VecBits = field(default_factory=lambda: VecBits())
+    # The OLD vd value (V-5b, V5-R2 (a)): the phased prologue
+    # seeds result_vec from it, so elements outside a body's
+    # write set keep their architectural values - the
+    # monolithic bodies' whole-register preservation -
+    # instead of the zero base the prologue used before.
+    # Filled by the Phase A reader from the VD dest spec;
+    # the dialect sources it from the pack's vd lanes
+    # (operands_data[9..10]).
+    vd: VecBits = field(default_factory=lambda: VecBits())
 
 
 @dataclass
@@ -368,7 +380,13 @@ class VecScalarMoveOperands:
 
 @dataclass
 class VecExtractToScalarOperands:
-    vec_src: "VecBits" = field(default_factory=lambda: VecBits())
+    # The fields the phased bodies read, in the transform's
+    # own mapping (vs2 -> vec_src_1, reg 0 -> v0): completed
+    # at V-5c, when the category's first classes were
+    # admitted - the Phase A reader fills all four.
+    vec_src_1: "VecBits" = field(default_factory=lambda: VecBits())
+    v0: "VecBits" = field(default_factory=lambda: VecBits())
+    vl: int = 0
     vtype: int = 0
 
 
@@ -382,7 +400,7 @@ class VecLsuUnitStrideLoadOperands:
     # the RS1/RS2 sources, scalar_val is the transform target of
     # xc.get_int_reg, vtype carries the data width for the
     # indexed forms, and vec_src_1 is their index vector. The
-    # Phase A reader fills only base/vl/v0 today.
+    # Phase A reader fills every field (V-3a completion).
     src_val_0: int = 0
     src_val_1: int = 0
     scalar_val: int = 0
@@ -397,10 +415,17 @@ class VecLsuUnitStrideStoreOperands:
     vl: int = 0
     v0: "VecBits" = field(default_factory=lambda: VecBits())
     # See VecLsuUnitStrideLoadOperands: fields the compute
-    # bodies read, not yet filled by the Phase A reader.
+    # bodies read, filled by the Phase A reader (V-3a).
+    # V-5e adds the strided/indexed stores' fields in the
+    # load dataclass's shape: src_val_1 (the stride),
+    # vtype (the indexed forms' sew derivation),
+    # vec_src_1 (the index vector).
     src_val_0: int = 0
+    src_val_1: int = 0
     scalar_val: int = 0
+    vtype: int = 0
     vec_src_0: "VecBits" = field(default_factory=lambda: VecBits())
+    vec_src_1: "VecBits" = field(default_factory=lambda: VecBits())
 
 
 @dataclass

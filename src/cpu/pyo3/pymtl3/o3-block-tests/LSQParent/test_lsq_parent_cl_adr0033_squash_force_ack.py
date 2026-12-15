@@ -38,6 +38,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lsq_parent
+from o3.interfaces.types import FaultInfo
 
 
 class TestLSQParentSquashForceAckL1:
@@ -100,7 +101,7 @@ class TestLSQParentSquashForceAckL1:
             f"silent (no fire); got {fired_acks}"
         )
         for s in dut.lq_core.state_l1_spec_shift_reg:
-            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+            assert not (s.valid and s.cluster_id == 4 and s.iq_local_id == 7), (
                 f"L1 slot holding (4,7) must be cleared after squash; "
                 f"got {s}"
             )
@@ -143,7 +144,7 @@ class TestLSQParentSquashForceAckL1:
 
         # Verify the slot that held (4,7) is cleared.
         for s in dut.lq_core.state_l1_spec_shift_reg:
-            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+            assert not (s.valid and s.cluster_id == 4 and s.iq_local_id == 7), (
                 f"L1 slot holding (4,7) must be cleared after squash; got {s}"
             )
 
@@ -177,7 +178,7 @@ class TestLSQParentSquashForceAckL2:
         dut.sim_tick()  # T_issue: DTLB req fires (no L1 push, depth=0)
         # T_tlb: VA probe returns L1 miss.
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         dut.sim_tick()  # T_tlb+1: L2 push + shift; entry in flight
         fired_acks.clear()
@@ -200,7 +201,7 @@ class TestLSQParentSquashForceAckL2:
             f"silent; got {fired_acks}"
         )
         for s in dut.lq_core.state_l2_spec_shift_reg:
-            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+            assert not (s.valid and s.cluster_id == 4 and s.iq_local_id == 7), (
                 f"L2 slot holding (4,7) must be cleared after squash; got {s}"
             )
 
@@ -219,7 +220,7 @@ class TestLSQParentSquashForceAckL2:
         )
         dut.sim_tick()
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         dut.sim_tick()  # L2 entry in flight
         fired_acks.clear()
@@ -239,7 +240,7 @@ class TestLSQParentSquashForceAckL2:
         )
 
         for s in dut.lq_core.state_l2_spec_shift_reg:
-            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+            assert not (s.valid and s.cluster_id == 4 and s.iq_local_id == 7), (
                 f"L2 slot holding (4,7) must be cleared after squash; got {s}"
             )
 
@@ -315,9 +316,9 @@ class TestLSQParentSquashForceAckNegativeCases:
         dut.sim_tick()
         b_cleared = True
         for s in dut.lq_core.state_l1_spec_shift_reg:
-            if s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 20:
+            if s.valid and s.cluster_id == 4 and s.iq_local_id == 20:
                 b_cleared = False
         assert b_cleared, (
             f"Force-ack walk must clear Load B's (4,20) L1 slot; "
-            f"got {[ (s['valid'], s['cluster_id'], s['iq_local_id']) for s in dut.lq_core.state_l1_spec_shift_reg ]}"
+            f"got {[ (s.valid, s.cluster_id, s.iq_local_id) for s in dut.lq_core.state_l1_spec_shift_reg ]}"
         )

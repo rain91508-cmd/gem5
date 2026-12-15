@@ -46,11 +46,11 @@ def reset_pymtl3_test_state():
 
 
 def make_lq_core(**kwargs):
-    from o3.lq_core_cl import LQCoreCL
+    from o3.lq_core_cl import LQCoreCL, LQCoreCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = LQCoreCL(**defaults)
+    dut = LQCoreCL(cfg=LQCoreCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     # C9: unconnected CallerIfcCLs raise TypeError when called.

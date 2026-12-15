@@ -294,16 +294,6 @@ def _f16_bits_to_fraction(bits):
     return -val if sign else val
 
 
-def _fdiv_diag(op, a_bits, b_bits, result, flags):
-    """Env-gated (BGE_DEBUG) diagnostic for IEEE-division special cases."""
-    import os
-
-    if os.environ.get("BGE_DEBUG") and flags:
-        print(
-            f"[fp-div] {op}(0x{a_bits:x}, 0x{b_bits:x}) -> "
-            f"0x{int(result):x} fflags=0x{flags:x}",
-            flush=True,
-        )
 
 
 def _is_snan_fmt(bits, fmt):
@@ -351,10 +341,8 @@ def _div_bits(a_bits, b_bits, fmt, rm=RM_RNE):
             if (_is_snan_fmt(a_bits, fmt) or _is_snan_fmt(b_bits, fmt))
             else 0
         )
-        _fdiv_diag("div", a_bits, b_bits, nan_bits, nv)
         return _FpResult(nan_bits, nv)
     if a_zero and b_zero:
-        _fdiv_diag("div", a_bits, b_bits, nan_bits, FFLAG_NV)
         return _FpResult(nan_bits, FFLAG_NV)  # 0/0 -> canonical NaN
     if b_zero:
         # Finite nonzero x/0 -> +-Inf + DZ; Inf/0 -> +-Inf with NO
@@ -362,13 +350,6 @@ def _div_bits(a_bits, b_bits, fmt, rm=RM_RNE):
         # pre-SIG-B code returned NaN+NV for Inf/0; ACT4 fdiv.d-03
         # test 3253 pins the IEEE result +-Inf, flags 0.
         _dz = 0 if a_inf else FFLAG_DZ
-        _fdiv_diag(
-            "div",
-            a_bits,
-            b_bits,
-            (sign << sign_shift) | (inf_exp << frac_bits),
-            _dz,
-        )
         return _FpResult((sign << sign_shift) | (inf_exp << frac_bits), _dz)
     if a_inf and b_inf:
         return _FpResult(nan_bits, FFLAG_NV)  # Inf/Inf -> NaN
@@ -383,7 +364,6 @@ def _div_bits(a_bits, b_bits, fmt, rm=RM_RNE):
     _dsa, _ma, _ea = _decode_finite(a_bits, fmt)
     _dsb, _mb, _eb = _decode_finite(b_bits, fmt)
     result_bits, flags = _round_ratio(sign, _ma, _mb, _ea - _eb, fmt, rm)
-    _fdiv_diag("div", a_bits, b_bits, result_bits, flags)
     return _FpResult(result_bits, flags)
 
 

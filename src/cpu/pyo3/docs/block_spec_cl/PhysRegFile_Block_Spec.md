@@ -52,7 +52,7 @@ Registered write. The method buffers the write into `pending_*` (Layer 1); `@upd
 
 | Signal / Method Arg | Width | Direction | Description |
 |---------------------|-------|-----------|-------------|
-| `writeReg_<w>(phys_reg_id, value)` for `w = 0 .. WritePorts[class]-1` | — | Caller → PhysRegFile | Per-port `CalleeIfcCL` methods. Each `writeReg_<w>` is hardwired to pending slot `w` (fixed port mapping); no runtime slot parameter. Buffers a write to `pending_*[cls][w]` for commit by `@update_ff` at the next clock edge. |
+| `writeReg_<cls>[w](phys_reg_id, value)` for `w = 0 .. WritePorts[class]-1` | — | Caller → PhysRegFile | Per-port `CalleeIfcCL` methods. Each `writeReg_<cls>[w]` element is hardwired to pending slot `w` (fixed port mapping); no runtime slot parameter. Buffers a write to `pending_*[cls][w]` for commit by `@update_ff` at the next clock edge. |
 | `phys_reg_id.classValue()` | RegClassWidth (3) | in | Register class selector — selects SRAM array |
 | `phys_reg_id.index()` | log2(NumPhysRegsPerClass) | in | Per-class SRAM row index |
 | `value` | DataWidth[class] | in | Data to write |
@@ -197,15 +197,15 @@ def readReg(phys_reg_id):
 
 **Description:** Buffers a write for commit at the next clock edge. Invoked by Writeback Phase C for each destination register.
 
-**Trigger:** Caller (Writeback) invokes the `writeReg_<w>` CalleeIfcCL method for the destination register's writeback slot `w` (one method per port; no runtime slot parameter). **Second caller (LoadUnit, split-load partial write — (B-high) (a), RULED 2026-11-19):** the LoadUnit invokes `writeReg_<w>` for a split-load half's masked partial write (LoadUnit §1.2 — the `rf_partial_write` call), following the MergeBuffer's `vrf_partial_write` precedent (MergeBuffer §1.2); the PhysRegFile-side writer-caller naming for direct partial-write callers is stated in this section (the neighbor item MergeBuffer §8 #14 recorded is closed by U-007, RULED 2026-11-22). **Third caller (MergeBuffer, vector-load destination writes — U-007, RULED 2026-11-22):** the MergeBuffer invokes `writeReg_<w>` for the VecReg class directly — its `vrf_partial_write` port (MergeBuffer §1.2) in both forms: the data form (a beat's keyed bytes) and the initialising form (policy-fill ranges: the first-arrival fill, the vacuous fill, the fault re-initialisation, the completion-time restore) — with `byte_enable` = the write's byte-key set and `value` = the scattered `VLENB` data. The MergeBuffer bounds its own stream at its port (≤ `LoadPorts` grants/cycle through its write queue, MergeBuffer §1.2/§2); `WritePorts[Vec]` is derived to carry that stream in addition to WriteBack's (§7).
+**Trigger:** Caller (Writeback) invokes the `writeReg_<cls>[w]` CalleeIfcCL method for the destination register's writeback slot `w` (one method per port; no runtime slot parameter). **Second caller (LoadUnit, split-load partial write — (B-high) (a), RULED 2026-11-19):** the LoadUnit invokes `writeReg_<cls>[w]` for a split-load half's masked partial write (LoadUnit §1.2 — the `rf_partial_write` call), following the MergeBuffer's `vrf_partial_write` precedent (MergeBuffer §1.2); the PhysRegFile-side writer-caller naming for direct partial-write callers is stated in this section (the neighbor item MergeBuffer §8 #14 recorded is closed by U-007, RULED 2026-11-22). **Third caller (MergeBuffer, vector-load destination writes — U-007, RULED 2026-11-22):** the MergeBuffer invokes `writeReg_<cls>[w]` for the VecReg class directly — its `vrf_partial_write` port (MergeBuffer §1.2) in both forms: the data form (a beat's keyed bytes) and the initialising form (policy-fill ranges: the first-arrival fill, the vacuous fill, the fault re-initialisation, the completion-time restore) — with `byte_enable` = the write's byte-key set and `value` = the scattered `VLENB` data. The MergeBuffer bounds its own stream at its port (≤ `LoadPorts` grants/cycle through its write queue, MergeBuffer §1.2/§2); `WritePorts[Vec]` is derived to carry that stream in addition to WriteBack's (§7).
 
 **Pseudo-code:**
 ```
-# Per-class, per-port method: writeReg_<w>(phys_reg_id, value, byte_enable=ALL_ONES)
+# Per-class, per-port method: writeReg_<cls>[w](phys_reg_id, value, byte_enable=ALL_ONES)
 # w is the port index, fixed at construction; no runtime slot parameter.
 # Fixed port mapping: writeback slot w ↔ pending slot w (no runtime arbitration;
 # the Writeback stage structurally guarantees ≤ WritePorts[class] writes/cycle)
-def writeReg_w(phys_reg_id, value, byte_enable=ALL_ONES):   # w ∈ [0, WritePorts[class])
+def writeReg(phys_reg_id, value, byte_enable=ALL_ONES):   # the [w] element of the class's writeReg_<cls> array; w ∈ [0, WritePorts[class])
     cls = phys_reg_id.classValue()
     idx = phys_reg_id.index()
     pending_*[cls][w].valid       = 1

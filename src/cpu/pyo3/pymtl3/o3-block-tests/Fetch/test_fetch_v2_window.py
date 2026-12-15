@@ -1112,23 +1112,15 @@ class TestDownstreamTerminalInference:
         from pymtl3 import Component, DefaultPassGroup
 
         from o3.interfaces.decode_rename_ifc import DecodeToRenameReq
-        from o3.rename_cl import RenameCL
-        from o3.rob_cl import ROBCL
+        from o3.rename_cl import RenameCL, RenameCfg
+
+        from o3.rob_cl import ROBCL, ROBCfg
+
 
         class Top(Component):
             def construct(s):
-                s.rm = ROBCL(
-                    cfg_rob_size=16,
-                    cfg_max_threads=1,
-                    cfg_insert_width=4,
-                    cfg_commit_width=4,
-                )
-                s.ren = RenameCL(
-                    cfg_rename_width=8,
-                    cfg_max_threads=1,
-                    cfg_num_phys_regs_per_class=[16, 16, 8, 8, 4, 2, 0, 8],
-                    cfg_num_arch_regs_per_class=[8, 8, 4, 4, 2, 1, 0, 1],
-                )
+                s.rm = ROBCL(cfg=ROBCfg(rob_size=16, max_threads=1, insert_width=4, commit_width=4))
+                s.ren = RenameCL(cfg=RenameCfg(rename_width=8, max_threads=1, num_phys_regs_per_class=[16, 16, 8, 8, 4, 2, 0, 8], num_arch_regs_per_class=[8, 8, 4, 4, 2, 1, 0, 1]))
                 s.ren.rob_insert //= s.rm.rob_insert
 
         top = Top()

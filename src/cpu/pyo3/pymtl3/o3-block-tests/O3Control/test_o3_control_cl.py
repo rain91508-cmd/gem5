@@ -52,31 +52,32 @@ def make_decode_req(insts, tid=0):
 
 
 def make_rob_inst(seqnum, tid=0, pc=0, num_dests=0, bb_idx=0):
-    """Create an instruction dict for ROB insertion.
+    """Create a RenameInstRecord for ROB insertion (R-4).
 
     `bb_idx` defaults to row 0 because Commit asserts that every committing
     entry names the BB row it was predicted in (commit_cl §3.4, 2026-09-25
-    ruling 5); the ROB reads it as `ri_inst_bb_idx` or `bb_idx`."""
+    ruling 5); the ROB reads it as `ri_inst_bb_idx`.  (The old dict's
+    `prev_phys_reg` key had no reader and is not carried.)"""
+    from o3.interfaces.rename_types import RenameInstRecord
     from o3.interfaces.types import (
         PhysRegId,
         RegId,
     )
     from o3.params import O3Params as P
 
-    return {
-        "seqnum": seqnum,
-        "tid": tid,
-        "pc": pc,
-        "bb_idx": bb_idx,
-        "num_dests": num_dests,
-        "flat_dest_reg": [RegId() for _ in range(P.MaxDestRegs)],
-        "phys_dest_reg": [PhysRegId() for _ in range(P.MaxDestRegs)],
-        "prev_phys_reg": [PhysRegId() for _ in range(P.MaxDestRegs)],
-        "is_store": False,
-        "serialize_after": False,
-        "num_misc_dests": 0,
-        "dest_misc_reg_idx": [0] * P.MaxMiscRegs,
-    }
+    return RenameInstRecord(
+        ri_inst_seqnum=seqnum,
+        ri_inst_tid=tid,
+        ri_inst_pc=pc,
+        ri_inst_bb_idx=bb_idx,
+        ri_inst_num_dests=num_dests,
+        ri_inst_flat_dest_reg=[RegId() for _ in range(P.MaxDestRegs)],
+        ri_inst_phys_dest_reg=[PhysRegId() for _ in range(P.MaxDestRegs)],
+        ri_inst_is_store=False,
+        ri_inst_serialize_after=False,
+        num_misc_dests=0,
+        dest_misc_reg_idx=[0] * P.MaxMiscRegs,
+    )
 
 
 def make_rob_insert_req(

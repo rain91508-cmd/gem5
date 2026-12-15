@@ -40,7 +40,7 @@ class TestSTDRouting:
     """IEW-1: STD micro-ops must route to LSQ execute_store_data, NOT fu_operand."""
 
     def test_std_calls_lsq_execute_store_data(self):
-        """IEW-1 RED: STD op must call cfg_lsq_execute_store_data."""
+        """IEW-1 RED: STD op must call the execute_store_data port."""
         dut = make_read_operand_mem()
         dut.rf_read.method = lambda reg: 0xDEAD
 

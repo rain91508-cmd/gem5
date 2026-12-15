@@ -84,9 +84,9 @@ class TestLSQParentExecuteLoadPushesToL1ShiftRegister:
         found = False
         for i, slot in enumerate(dut.lq_core.state_l1_spec_shift_reg):
             if (
-                slot["valid"]
-                and slot["cluster_id"] == 4
-                and slot["iq_local_id"] == 7
+                slot.valid
+                and slot.cluster_id == 4
+                and slot.iq_local_id == 7
             ):
                 found = True
                 break
@@ -115,9 +115,9 @@ class TestLSQParentExecuteLoadPushesToL1ShiftRegister:
 
         # Shift register should be empty (no push for squashed path)
         for i, slot in enumerate(dut.lq_core.state_l1_spec_shift_reg):
-            assert not slot["valid"], (
+            assert not slot.valid, (
                 f"Squashed execute_load must NOT push to L1 shift register; "
-                f"slot[{i}] is valid with cluster_id={slot['cluster_id']}"
+                f"slot[{i}] is valid with cluster_id={slot.cluster_id}"
             )
 
     def test_predicated_execute_load_does_not_push(self):
@@ -135,7 +135,7 @@ class TestLSQParentExecuteLoadPushesToL1ShiftRegister:
         dut.sim_tick()
 
         for i, slot in enumerate(dut.lq_core.state_l1_spec_shift_reg):
-            assert not slot["valid"], (
+            assert not slot.valid, (
                 f"Predicated execute_load must NOT push to L1 shift register; "
                 f"slot[{i}] is valid"
             )

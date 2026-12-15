@@ -73,7 +73,8 @@ def make_bimodal_v2(
 
     there is no train-mode knob (ADR-0048: one writer, §3.8)
     """
-    from o3.bimodal_v2_cl import BimodalV2CL
+    from o3.bimodal_v2_cl import BimodalV2CL, BimodalV2Cfg
+
     from pymtl3 import DefaultPassGroup
 
     kwargs = {
@@ -82,7 +83,7 @@ def make_bimodal_v2(
         "cfg_num_threads": num_threads,
         "cfg_hist_depth": hist_depth,
     }
-    dut = BimodalV2CL(**kwargs)
+    dut = BimodalV2CL(cfg=BimodalV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (kwargs).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -606,10 +607,11 @@ class TestBpuConfigSurface:
     """
 
     def test_the_bpu_config_gate_accepts_bimodal(self):
-        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
         from pymtl3 import DefaultPassGroup
 
-        dut = BPredUnitV2CL(cfg_cpred_type="bimodal")
+        dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(cpred_type="bimodal"))
         dut.apply(DefaultPassGroup())
         dut.sim_reset()
         assert dut.cfg_cpred_type == "bimodal"
@@ -630,10 +632,11 @@ class TestBpuConfigSurface:
         assert not missing, f"the BPU's bimodal implementation is missing {missing}"
 
     def test_the_bpu_with_bimodal_composes_a_cpred_child(self):
-        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
         from pymtl3 import DefaultPassGroup
 
-        dut = BPredUnitV2CL(cfg_cpred_type="bimodal")
+        dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(cpred_type="bimodal"))
         dut.apply(DefaultPassGroup())
         dut.sim_reset()
         assert hasattr(dut, "cpred"), (

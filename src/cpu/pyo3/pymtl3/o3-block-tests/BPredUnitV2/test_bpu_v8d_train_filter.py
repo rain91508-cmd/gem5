@@ -267,7 +267,7 @@ def test_a_stale_bit_costs_one_step_and_the_next_train_pays_it_back(cold):
     ), "precondition: the intervening train moved 3->2"
     row = b.hist_get_by_index(resp.bb_idx)
     assert (
-        int(row["sat_bitmap"]) >> SLOT
+        int(row.sat_bitmap) >> SLOT
     ) & 1, (
         "the row's bit must still say saturated for this to be the stale case"
     )
@@ -285,7 +285,7 @@ def test_a_stale_bit_costs_one_step_and_the_next_train_pays_it_back(cold):
     resp2 = one_member_bb(b, WBASE, 0x9000, rec_offset=SLOT)
     row2 = b.hist_get_by_index(resp2.bb_idx)
     assert (
-        int(row2["sat_bitmap"]) >> SLOT
+        int(row2.sat_bitmap) >> SLOT
     ) & 1 == 0, (
         "a cell of 2 must not present as saturated in the taken direction (R4)"
     )
@@ -346,7 +346,7 @@ def _warm_row(b, l1_value=None, l2_value=None):
 
 def _bit_of(b, row_idx):
     row = b.hist_get_by_index(row_idx)
-    return (int(row.get("sat_bitmap", 0)) >> SLOT_TERMINAL) & 1
+    return (int(row.sat_bitmap) >> SLOT_TERMINAL) & 1
 
 
 def test_one_table_unsaturated_clears_the_shared_bit(armed):

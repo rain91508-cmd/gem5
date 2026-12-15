@@ -61,18 +61,10 @@ def make_gshare(
     port_class="2R1W",
     train_buf_depth=2,
 ):
-    from o3.gshare_v2_cl import GshareV2CL
+    from o3.gshare_v2_cl import GshareV2CL, GshareV2Cfg
 
-    dut = GshareV2CL(
-        cfg_ghr_width=ghr_width,
-        cfg_num_counters=num_counters,
-        cfg_inst_shift=2,
-        cfg_num_threads=1,
-        cfg_hist_depth=hist_depth,
-        cfg_num_banks=num_banks,
-        cfg_port_class=port_class,
-        cfg_train_buf_depth=train_buf_depth,
-    )
+
+    dut = GshareV2CL(cfg=GshareV2Cfg(ghr_width=ghr_width, num_counters=num_counters, inst_shift=2, num_threads=1, hist_depth=hist_depth, num_banks=num_banks, port_class=port_class, train_buf_depth=train_buf_depth))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -85,17 +77,10 @@ def make_bimodal(
     port_class="2R1W",
     train_buf_depth=2,
 ):
-    from o3.bimodal_v2_cl import BimodalV2CL
+    from o3.bimodal_v2_cl import BimodalV2CL, BimodalV2Cfg
 
-    dut = BimodalV2CL(
-        cfg_num_entries=num_entries,
-        cfg_inst_shift=2,
-        cfg_num_threads=1,
-        cfg_hist_depth=hist_depth,
-        cfg_num_banks=num_banks,
-        cfg_port_class=port_class,
-        cfg_train_buf_depth=train_buf_depth,
-    )
+
+    dut = BimodalV2CL(cfg=BimodalV2Cfg(num_entries=num_entries, inst_shift=2, num_threads=1, hist_depth=hist_depth, num_banks=num_banks, port_class=port_class, train_buf_depth=train_buf_depth))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -739,13 +724,10 @@ def test_bimodal_performs_the_bank_count_it_used_to_refuse():
     banks, four distinct bank numbers over a 2-byte-spaced window, and each index's
     low bits agreeing with the projection.
     """
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
 
-    b = BPredUnitV2CL(
-        cfg_cpred_type="bimodal",
-        cfg_num_counters=256,
-        cfg_cpred_num_banks=4,
-    )
+
+    b = BPredUnitV2CL(cfg=BPredUnitV2Cfg(cpred_type="bimodal", num_counters=256, cpred_num_banks=4))
     b.apply(DefaultPassGroup())
     b.sim_reset()
     assert b.cpred._cfg_num_banks == 4, (
@@ -768,16 +750,10 @@ def test_the_bpu_reports_both_levels_bank_counts_separately():
     Two knobs the sweep can move independently is the whole content of the ruling;
     a derived default would make one axis invisible.
     """
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
 
-    b = BPredUnitV2CL(
-        cfg_cpred_type="gshare",
-        cfg_num_counters=256,
-        cfg_cpred_num_banks=4,
-        cfg_l2_enable=True,
-        cfg_cpred_l2_num_counters=512,
-        cfg_cpred_l2_num_banks=2,
-    )
+
+    b = BPredUnitV2CL(cfg=BPredUnitV2Cfg(cpred_type="gshare", num_counters=256, cpred_num_banks=4, l2_enable=True, cpred_l2_num_counters=512, cpred_l2_num_banks=2))
     b.apply(DefaultPassGroup())
     b.sim_reset()
     assert b.cpred._cfg_num_banks == 4

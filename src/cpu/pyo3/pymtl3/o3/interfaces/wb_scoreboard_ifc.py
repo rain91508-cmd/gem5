@@ -6,10 +6,11 @@ ADR-0057 §7: pending_wb_set is partitioned PER REGISTER CLASS, each
 partition sized at the class's production peak (SbWbSetPeak_<class>).
 A set request is routed to its class's partition by the flat-index
 range of its phys_reg; the legacy positional slot formula
-(wb_slot * MaxDestRegs + d) survives only as the per-slot port naming.
-One SBSetReq record per slot; the CL Scoreboard consumes one CalleeIfcCL
-`setReg_<w>_<d>` method per (wb_slot, d) pair, plus the two bundle ports
-(wb_set_req / wb_set_req_from_lsq) the producers actually fire.
+(wb_slot * MaxDestRegs + d) survives only as the (wb_slot, d) element
+indexing of the setReg interface array. One SBSetReq record per slot;
+the CL Scoreboard consumes one CalleeIfcCL `setReg[w][d]` element per
+(wb_slot, d) pair, plus the two bundle ports (wb_set_req /
+wb_set_req_from_lsq) the producers actually fire.
 """
 
 from dataclasses import (

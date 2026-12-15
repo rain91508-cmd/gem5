@@ -49,11 +49,11 @@ def reset_pymtl3_test_state():
 
 
 def make_dispatch(**kwargs):
-    from o3.dispatch_cl import DispatchCL
+    from o3.dispatch_cl import DispatchCL, DispatchCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = DispatchCL(**defaults)
+    dut = DispatchCL(cfg=DispatchCfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     # W4: bc_contribution fires every cycle - mock before sim_reset.
     dut.bc_contribution.method = lambda *a, **kw: None
@@ -82,4 +82,19 @@ def make_dispatch(**kwargs):
         lambda producer_global_id, consumer_global_id: None
     )
     dut.iq_set_dependency.rdy = lambda: True
+    # Backref replacement (Route A): the per-cluster free-count
+    # capacity check now runs through the iq_free_count_*
+    # CallerIfcCL ports in standalone tests too (it was skipped
+    # while _iq_parent_ref was None). Mock an effectively
+    # unbounded count so standalone batch decisions are
+    # unchanged (capacity never blocks).
+    for _fc in (
+        dut.iq_free_count_int,
+        dut.iq_free_count_float,
+        dut.iq_free_count_branch,
+        dut.iq_free_count_vector,
+        dut.iq_free_count_mem,
+    ):
+        _fc.method = lambda: 1 << 30
+        _fc.rdy = lambda: True
     return dut

@@ -54,7 +54,8 @@ INST_SHIFT = 2
 
 
 def build(**over):
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
     cfg = dict(
         cfg_cpred_type="gshare",
@@ -72,7 +73,7 @@ def build(**over):
         cfg_cpred_l2_num_banks=L2_BANKS,
     )
     cfg.update(over)
-    dut = BPredUnitV2CL(**cfg)
+    dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (cfg).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
@@ -177,15 +178,15 @@ class TestReadyPort:
         b = build()
         assert b._cfg_inflight_bound == 2
         arm(b)
-        assert b.predict_ft.rdy() is True
+        assert b.predict_ft_accept.rdy() is True
         drive(b)
         # Accepted, one window outstanding, still below the bound.
         assert (
             b._next_inflight_occupancy[0] + b._pending_inflight_count[0] == 1
         )
-        assert b.predict_ft.rdy() is True
+        assert b.predict_ft_accept.rdy() is True
         drive(b)
-        assert b.predict_ft.rdy() is False, (
+        assert b.predict_ft_accept.rdy() is False, (
             "the ring is at the bound and `ready` still says yes — the port is "
             "not the bound's face"
         )
@@ -197,9 +198,9 @@ class TestReadyPort:
         arm(b)
         drive(b)
         drive(b)
-        assert b.predict_ft.rdy() is False
+        assert b.predict_ft_accept.rdy() is False
         settle(b, extra=2)
-        assert b.predict_ft.rdy() is True
+        assert b.predict_ft_accept.rdy() is True
         perf = b.get_perf()
         # RESTATED by 2A.6 T7b B2b: this used to require `finalize_count >= 2`, i.e.
         # that a full ring always DRAINS into the emit path. The pin's subject is
@@ -234,12 +235,12 @@ class TestReadyPort:
         arm(b)
         bound = b._cfg_inflight_bound
         for _i in range(bound):
-            assert b.predict_ft.rdy() is True
+            assert b.predict_ft_accept.rdy() is True
             assert drive(b).accepted is True
-        assert b.predict_ft.rdy() is False
+        assert b.predict_ft_accept.rdy() is False
         allocs0 = b._next_alloc_total
         with pytest.raises(
-            RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"
+            RuntimeError, match="while `predict_ft_accept.rdy\\(\\)` is False"
         ):
             drive(b)
         assert (
@@ -258,7 +259,7 @@ class TestReadyPort:
         # FTQ-full is the stall's OTHER term; it must NOT reach `ready` directly.
         b.notify_ftq_full(0, True)
         settle(b, extra=0)
-        assert b.predict_ft.rdy() is True, (
+        assert b.predict_ft_accept.rdy() is True, (
             "`ready` went low on a finalize-stall term instead of on the bound — "
             "the transitiveness in §1.8 is the ring filling, not a second test"
         )
@@ -366,7 +367,7 @@ class TestStatusNames:
             # A CORRECT caller: `ready` first, issue only if it holds.  (The
             # callee now raises instead of declining, so a probe loop that
             # ignored the level would end the run rather than sample it.)
-            if b.predict_ft.rdy():
+            if b.predict_ft_accept.rdy():
                 drive(b)
             b.sim_tick()
             perf = b.get_perf()
@@ -433,7 +434,7 @@ class TestBacHoldsOnReady:
         # BOTH images: a lone `_state_*` write is overwritten at the next edge by
         # the shadow, which is why every harness in this tree seeds pairs.
         dut.bpu._next_inflight_occupancy[0] = bound
-        assert dut.bpu.predict_ft.rdy() is False
+        assert dut.bpu.predict_ft_accept.rdy() is False
         dut.sim_tick()
         assert len(dut._harness_bpu.predict_calls) == n_p0, (
             "BAC issued a predict while `ready` was low — the port is advisory "
@@ -492,8 +493,8 @@ class TestBacHoldsOnReady:
         # premise (`ready` low) and lets the model draw the conclusion.
         # §1.8's `ready` IS this port's guard (2A.6 fold, R20 waived), so the
         # premise is forced on the guard itself.
-        dut.bpu.predict_ft.rdy.method = lambda: False
-        assert dut.bpu.predict_ft.rdy() is False
+        dut.bpu.predict_ft_accept.rdy.method = lambda: False
+        assert dut.bpu.predict_ft_accept.rdy() is False
         hold0 = dut._state_ready_hold_cycles
         hold_next = dut._next_ready_hold_cycles
         cycle(dut, make_tick_req())

@@ -13,6 +13,8 @@ from .fp import (
     FFLAG_UF,
 )
 
+from .isa_config import VLENB
+
 
 class RiscvISA:
     """RISC-V ISA constants and helpers."""
@@ -93,6 +95,7 @@ class RiscvISA:
     MISCREG_VL = 0xC20
     MISCREG_VTYPE = 0xC21
     MISCREG_VLENB = 0xC22
+    MISCREG_JVT = 0x017  # JVT CSR (Zcmt); CSR-numbered key, like VL/VTYPE
     MISCREG_MEPC = 3
     MISCREG_SEPC = 4
     MISCREG_MCAUSE = 5
@@ -176,7 +179,7 @@ class RiscvISA:
         # Initialize vector CSRs
         self._csrs[self.MISCREG_VL] = 0
         self._csrs[self.MISCREG_VTYPE] = 0
-        self._csrs[self.MISCREG_VLENB] = 16
+        self._csrs[self.MISCREG_VLENB] = VLENB
         # Initialize FP CSR
         self._csrs[self.CSR_FFLAGS] = 0
         self._csrs[self.CSR_FRM] = 0  # Round to nearest, ties to even

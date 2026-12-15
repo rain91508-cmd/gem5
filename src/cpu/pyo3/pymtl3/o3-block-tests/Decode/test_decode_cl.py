@@ -2291,10 +2291,16 @@ class TestDecodeErrorHandling:
         with pytest.raises(TypeError, match="simulated RegId bug"):
             dut.sim_tick()
 
-    def test_decode2_typeerror_from_decode_inst_propagates(self, monkeypatch):
-        """DECODE-2 RED: TypeError from _decode_inst_fn (full decoder) must
-        propagate, not be swallowed by ``except Exception`` in
-        _compute_branch_target.
+    def test_decode2_typeerror_from_decode_inst_isolated(self, monkeypatch):
+        """DECODE-2 successor (seam S-E): the lazy full-decoder arm of
+        _compute_branch_target is retired — the branch target comes
+        from the static decode tables (sb_branch_target), so a
+        TypeError inside the full decoder can no longer reach
+        branch-target computation at all. DECODE-2's original
+        contract (a decoder TypeError must propagate rather than
+        be swallowed) guarded that arm; with the arm gone, the
+        successor property is isolation, asserted here: the tick
+        proceeds and the mispredict is still detected.
         """
         from riscv.decoder import Decoder as RiscvDecoder
 
@@ -2304,18 +2310,22 @@ class TestDecodeErrorHandling:
         # Patch BEFORE make_decode so the bound method closure captures it.
         monkeypatch.setattr(RiscvDecoder, "decode_inst", _raise_typeerror)
         dut = make_decode()
-        # JAL x0, 8 with wrong pred_pc → triggers _compute_branch_target
-        # which calls _decode_inst_fn(machInst).
+        # JAL x0, 8 with wrong pred_pc → triggers _compute_branch_target,
+        # which no longer consults _decode_inst_fn.
         inst = make_jal_inst(seqnum=1, pc=0x1000, pred_pc=0x2000)
         req = make_fetch_req([inst])
         dut.fetch_from(req)
-        with pytest.raises(TypeError, match="simulated decode_inst bug"):
-            dut.sim_tick()
+        # Must NOT raise — the table arm computes target = 0x1008
+        # != 0x2000 → squash, exactly as the KeyError case below.
+        dut.sim_tick()
+        assert dut.get_status(0) == DecodeStatus.Squashing
 
     def test_decode2_keyerror_from_decode_inst_does_not_propagate(self, monkeypatch):
-        """DECODE-2: KeyError (expected decode failure) must still be caught
-        gracefully — the manual RISC-V immediate extraction fallback handles
-        direct branches without the full decoder.
+        """DECODE-2: a KeyError raised inside the full decoder must not
+        propagate into Decode — since seam S-E the full decoder is not
+        consulted for branch targets at all; the static-table arm
+        (sb_branch_target) computes the target, with the manual
+        RISC-V immediate extraction as its fallback.
         """
         from riscv.decoder import Decoder as RiscvDecoder
 
@@ -2325,11 +2335,12 @@ class TestDecodeErrorHandling:
         monkeypatch.setattr(RiscvDecoder, "decode_inst", _raise_keyerror)
         dut = make_decode()
         # JAL x0, 8: actual target = 0x1008, pred_pc = 0x2000 (wrong)
-        # → mispredict detected via manual fallback extraction.
+        # → mispredict detected via the static-table arm.
         inst = make_jal_inst(seqnum=1, pc=0x1000, pred_pc=0x2000)
         req = make_fetch_req([inst])
         dut.fetch_from(req)
-        # Must NOT raise — KeyError caught, manual extraction used.
+        # Must NOT raise — the decoder is never consulted; the
+        # table arm computes the target.
         dut.sim_tick()
         # Manual extraction computes target = 0x1008 != 0x2000 → squash.
         assert dut.get_status(0) == DecodeStatus.Squashing

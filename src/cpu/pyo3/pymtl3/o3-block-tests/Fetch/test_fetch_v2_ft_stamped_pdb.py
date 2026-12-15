@@ -208,7 +208,7 @@ class TestEntryNamesItsFetchTarget:
         idx = _peek_request(pt, _peek_req(pt))
         stamp = pt._pending_next_icache_buf_ft[idx]
         assert isinstance(stamp, FetchTargetStamp)
-        assert (stamp.start_pc, stamp.end_pc, stamp.ft_len) == (
+        assert (stamp.start_pc, stamp.end_pc, stamp.ft_len()) == (
             0x2000,
             0x2030,
             0x30,
@@ -245,7 +245,7 @@ class TestEntryNamesItsFetchTarget:
         assert pt._pending_next_icache_buf_ft[idx_b].bb_idx == 9
         assert (
             pt._pending_next_icache_buf_ft[idx_b].end_pc,
-            pt._pending_next_icache_buf_ft[idx_b].ft_len,
+            pt._pending_next_icache_buf_ft[idx_b].ft_len(),
         ) == (0x3010, 0x10)
 
     # REMOVED: test_a_demand_entry_names_the_ft_the_walk_stands_on.  Its subject

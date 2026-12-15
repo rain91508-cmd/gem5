@@ -12,6 +12,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import make_phys_reg_file
+from o3.params import O3Params as P
 
 # `make_phys_reg_file` is a plain helper function (not a pytest fixture),
 # matching the BAC test pattern. Tests call it directly.
@@ -188,7 +189,7 @@ class TestWriteRegAndCommit:
         # Initial read = 0
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=10)) == 0
         # Write 0xDEAD at cycle N (buffers to pending_*)
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=10), 0xDEAD)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 10), 0xDEAD)
         # Same-cycle read still returns 0 (no bypass — §5.3)
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=10)) == 0
         # Tick — pending_* commits to state_*
@@ -201,8 +202,8 @@ class TestWriteRegAndCommit:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_phys_reg_file()
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=1), 0x11)
-        dut.writeReg_int_1(PhysRegId(reg_class=REG_CLASS_INT, index=2), 0x22)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 1), 0x11)
+        dut.writeReg_int[1]((P.FlatIndexBase_Int + 2), 0x22)
         dut.sim_tick()
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=1)) == 0x11
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=2)) == 0x22
@@ -217,9 +218,9 @@ class TestWriteRegAndCommit:
         )
 
         dut = make_phys_reg_file()
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=3), 0xCAFE)
-        dut.writeReg_float_0(PhysRegId(reg_class=REG_CLASS_FLOAT, index=3), 0xBEEF)
-        dut.writeReg_vec_0(PhysRegId(reg_class=REG_CLASS_VEC, index=3), 0xFEED)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 3), 0xCAFE)
+        dut.writeReg_float[0]((P.FlatIndexBase_Float + 3), 0xBEEF)
+        dut.writeReg_vec[0]((P.FlatIndexBase_Vec + 3), 0xFEED)
         dut.sim_tick()
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=3)) == 0xCAFE
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_FLOAT, index=3)) == 0xBEEF
@@ -238,12 +239,12 @@ class TestWriteRegAndCommit:
         )
 
         dut = make_phys_reg_file()
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=1), 0xA1)
-        dut.writeReg_float_0(PhysRegId(reg_class=REG_CLASS_FLOAT, index=1), 0xA2)
-        dut.writeReg_vec_0(PhysRegId(reg_class=REG_CLASS_VEC, index=1), 0xA3)
-        dut.writeReg_vecelem_0(PhysRegId(reg_class=REG_CLASS_VEC_ELEM, index=1), 0xA4)
-        dut.writeReg_vecpred_0(PhysRegId(reg_class=REG_CLASS_VEC_PRED, index=1), 0xA5)
-        dut.writeReg_mat_0(PhysRegId(reg_class=REG_CLASS_MAT, index=1), 0xA6)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 1), 0xA1)
+        dut.writeReg_float[0]((P.FlatIndexBase_Float + 1), 0xA2)
+        dut.writeReg_vec[0]((P.FlatIndexBase_Vec + 1), 0xA3)
+        dut.writeReg_vecelem[0]((P.FlatIndexBase_VecElem + 1), 0xA4)
+        dut.writeReg_vecpred[0]((P.FlatIndexBase_VecPred + 1), 0xA5)
+        dut.writeReg_mat[0]((P.FlatIndexBase_Mat + 1), 0xA6)
         dut.sim_tick()
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=1)) == 0xA1
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_FLOAT, index=1)) == 0xA2
@@ -257,10 +258,10 @@ class TestWriteRegAndCommit:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_phys_reg_file()
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=5), 0x111)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 5), 0x111)
         dut.sim_tick()
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=5)) == 0x111
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=5), 0x222)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 5), 0x222)
         dut.sim_tick()
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=5)) == 0x222
 
@@ -279,8 +280,8 @@ class TestDuplicateIndexAssertion:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_phys_reg_file()
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=5), 0xAA)
-        dut.writeReg_int_1(PhysRegId(reg_class=REG_CLASS_INT, index=5), 0xBB)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 5), 0xAA)
+        dut.writeReg_int[1]((P.FlatIndexBase_Int + 5), 0xBB)
         with pytest.raises(AssertionError):
             dut.sim_tick()
 
@@ -289,8 +290,8 @@ class TestDuplicateIndexAssertion:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT, REG_CLASS_FLOAT
 
         dut = make_phys_reg_file()
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=7), 0xAA)
-        dut.writeReg_float_0(PhysRegId(reg_class=REG_CLASS_FLOAT, index=7), 0xBB)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 7), 0xAA)
+        dut.writeReg_float[0]((P.FlatIndexBase_Float + 7), 0xBB)
         dut.sim_tick()
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=7)) == 0xAA
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_FLOAT, index=7)) == 0xBB
@@ -305,10 +306,9 @@ class TestCCClassOmission:
     """Group 6: CC class omitted when NumPhysCCRegs=0 (Spec §3.1, §4.4)."""
 
     def test_cc_class_omitted_when_zero(self):
-        """No writeReg_cc_* methods when NumPhysCCRegs=0 (Spec §3.1)."""
+        """No writeReg_cc array when NumPhysCCRegs=0 (Spec §3.1)."""
         dut = make_phys_reg_file(cfg_num_cc_regs=0)
-        assert not hasattr(dut, "writeReg_cc_0")
-        assert not hasattr(dut, "writeReg_cc_1")
+        assert not hasattr(dut, "writeReg_cc")
 
     def test_cc_read_returns_zero_when_omitted(self):
         """Defensive zero-return for CC read when NumPhysCCRegs=0 (Spec §2.1)."""
@@ -323,8 +323,8 @@ class TestCCClassOmission:
         from o3.interfaces.types import PhysRegId, REG_CLASS_CC
 
         dut = make_phys_reg_file(cfg_num_cc_regs=64)
-        assert hasattr(dut, "writeReg_cc_0")
-        dut.writeReg_cc_0(PhysRegId(reg_class=REG_CLASS_CC, index=4), 0xCC)
+        assert hasattr(dut, "writeReg_cc")
+        dut.writeReg_cc[0]((P.FlatIndexBase_CC + 4), 0xCC)
         dut.sim_tick()
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_CC, index=4)) == 0xCC
 
@@ -342,7 +342,7 @@ class TestResetClearsPending:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_phys_reg_file()
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=10), 0xDEAD)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 10), 0xDEAD)
         # Reset mid-cycle clears pending
         dut.sim_reset()
         dut.sim_tick()
@@ -359,9 +359,9 @@ class TestResetClearsPending:
         )
 
         dut = make_phys_reg_file()
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=1), 0x1)
-        dut.writeReg_float_0(PhysRegId(reg_class=REG_CLASS_FLOAT, index=1), 0x2)
-        dut.writeReg_vec_0(PhysRegId(reg_class=REG_CLASS_VEC, index=1), 0x3)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 1), 0x1)
+        dut.writeReg_float[0]((P.FlatIndexBase_Float + 1), 0x2)
+        dut.writeReg_vec[0]((P.FlatIndexBase_Vec + 1), 0x3)
         dut.sim_reset()
         dut.sim_tick()
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=1)) == 0
@@ -408,28 +408,18 @@ class TestPerClassWritePortsParams:
         assert P.WritePorts_FFlags == P.WritebackWidth_FFlags
 
     def test_write_ports_match_constructed_methods(self):
-        """PhysRegFileCL exposes WritePorts[cls] writeReg_<cls>_<w> methods per class."""
+        """PhysRegFileCL exposes WritePorts[cls] writeReg_<cls>[w] ports per class."""
         from o3.params import O3Params as P
 
         dut = make_phys_reg_file()
-        # Int: WritePorts_Int methods
-        for w in range(P.WritePorts_Int):
-            assert hasattr(dut, f"writeReg_int_{w}")
-        assert not hasattr(dut, f"writeReg_int_{P.WritePorts_Int}")
-        # Float
-        for w in range(P.WritePorts_Float):
-            assert hasattr(dut, f"writeReg_float_{w}")
-        # Vec, VecElem, VecPred, Mat
-        for w in range(P.WritePorts_Vec):
-            assert hasattr(dut, f"writeReg_vec_{w}")
-        for w in range(P.WritePorts_VecElem):
-            assert hasattr(dut, f"writeReg_vecelem_{w}")
-        for w in range(P.WritePorts_VecPred):
-            assert hasattr(dut, f"writeReg_vecpred_{w}")
-        for w in range(P.WritePorts_Mat):
-            assert hasattr(dut, f"writeReg_mat_{w}")
+        assert len(dut.writeReg_int) == P.WritePorts_Int
+        assert len(dut.writeReg_float) == P.WritePorts_Float
+        assert len(dut.writeReg_vec) == P.WritePorts_Vec
+        assert len(dut.writeReg_vecelem) == P.WritePorts_VecElem
+        assert len(dut.writeReg_vecpred) == P.WritePorts_VecPred
+        assert len(dut.writeReg_mat) == P.WritePorts_Mat
         # CC default = 0 (RISC-V)
-        assert not hasattr(dut, "writeReg_cc_0")
+        assert not hasattr(dut, "writeReg_cc")
 
 
 # ---------------------------------------------------------------------------
@@ -454,7 +444,7 @@ class TestTiming:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_phys_reg_file()
-        dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=2), 0xBEEF)
+        dut.writeReg_int[0]((P.FlatIndexBase_Int + 2), 0xBEEF)
         # Before tick: not visible
         assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=2)) == 0
         dut.sim_tick()
@@ -467,6 +457,6 @@ class TestTiming:
 
         dut = make_phys_reg_file()
         for i in range(4):
-            dut.writeReg_int_0(PhysRegId(reg_class=REG_CLASS_INT, index=i), 0x10 + i)
+            dut.writeReg_int[0]((P.FlatIndexBase_Int + i), 0x10 + i)
             dut.sim_tick()
             assert dut.read_reg(PhysRegId(reg_class=REG_CLASS_INT, index=i)) == 0x10 + i

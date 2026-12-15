@@ -49,11 +49,11 @@ def reset_pymtl3_test_state():
 
 
 def make_dtlb_probe(**kwargs):
-    from o3.dtlb_probe_cl import DTLBProbeCL
+    from o3.dtlb_probe_cl import DTLBProbeCL, DTLBProbeCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = DTLBProbeCL(**defaults)
+    dut = DTLBProbeCL(cfg=DTLBProbeCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     # C9: Default no-op mocks for external CallerIfcCLs that are not yet

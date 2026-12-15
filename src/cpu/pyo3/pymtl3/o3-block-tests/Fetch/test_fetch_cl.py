@@ -1332,7 +1332,7 @@ def _hist_is_reachable(bac, bb_idx):
     `hist` list is in age order (head = oldest) and `is_reachable` walks it, so
     this is the same function the counter is built from -- not a re-derivation.
     """
-    return bool(bac.bpu.hist_is_reachable(0, bb_idx))
+    return bool(bac.bpu.is_reachable(0, bb_idx))
 
 
 def _rv64ui_p_add_elf():

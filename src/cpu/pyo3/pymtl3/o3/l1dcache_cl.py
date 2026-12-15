@@ -3,8 +3,7 @@
 Spec: docs/block_spec_cl/L1DCache_Block_Spec.md — §0 (invariants I1–I10 and
 shared protocol rules P1–P8) and §1 (the complete 15-port census) are
 normative.  Field semantics ride the LSQv2 §3.1 census of ADR 0044
-(`cflow_hint := lrq_idx`, echoed end-to-end; `bank_map` consumed here and
-not forwarded — empty list only this round; load-req `data` unpopulated).
+(`cflow_hint := lrq_idx`, echoed end-to-end; load-req `data` unpopulated).
 
 Purpose
 -------
@@ -119,7 +118,7 @@ note; the constant-bound guard form above needs none.
 """
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from pymtl3 import *
 
@@ -437,15 +436,23 @@ class L1DCacheCL(Component):
             return result
 
         # cl_check: const_func
-        def _make_probe_slots():
+        def _make_probe_req_slots() -> List[Optional[_ProbeEntry]]:
             return [None] * s._cfg_read_ports
 
         # cl_check: const_func
-        def _make_load_slots():
+        def _make_probe_pa_slots() -> List[Optional[VAProbePA]]:
             return [None] * s._cfg_read_ports
 
         # cl_check: const_func
-        def _make_store_slots():
+        def _make_probe_cancel_slots() -> List[Optional[VAProbeCancel]]:
+            return [None] * s._cfg_read_ports
+
+        # cl_check: const_func
+        def _make_load_slots() -> List[Optional[LoadToDCacheReq]]:
+            return [None] * s._cfg_read_ports
+
+        # cl_check: const_func
+        def _make_store_slots() -> List[Optional[StoreToDCacheReq]]:
             return [None] * s._cfg_write_ports
 
         # cl_check: const_func
@@ -497,8 +504,7 @@ class L1DCacheCL(Component):
 
         # cl_check: const_func
         def _make_touches():
-            n_touch = s._cfg_read_ports + s._cfg_write_ports
-            result = [None] * n_touch
+            result = [None] * (s._cfg_read_ports + s._cfg_write_ports)
             for i in range(s._cfg_read_ports + s._cfg_write_ports):
                 result[i] = _TouchOp()
             return result
@@ -631,12 +637,12 @@ class L1DCacheCL(Component):
         # Layer-1 pending buffers (§2.3/§2.4/§2.7) — written by recv only
         # ------------------------------------------------------------------
         s.pending_refill = None
-        s.pending_probe_req = _make_probe_slots()
-        s.pending_probe_pa = _make_probe_slots()
+        s.pending_probe_req = _make_probe_req_slots()
+        s.pending_probe_pa = _make_probe_pa_slots()
         # ADR 0059 cancel leg: N_rd intake slots for probe cancellations
         # (consumed by up_once_classify — frees the track entry and stages
         # the synthesized hit=False abort).
-        s.pending_probe_cancel = _make_probe_slots()
+        s.pending_probe_cancel = _make_probe_cancel_slots()
         s.pending_load_req = _make_load_slots()
         s.pending_store_req = _make_store_slots()
         s.pending_pl2_load_resp = None
@@ -704,16 +710,16 @@ class L1DCacheCL(Component):
         def _extract_bytes(line: int, addr: int, size: int) -> int:
             """The `size` bytes at `addr`, right-justified, upper bits zero (§1.6)."""
             off = _byte_offset(addr)
-            return (line >> (off * 8)) & ((1 << (size * 8)) - 1)
+            return (line >> (off * 8)) & (((1 << (size * 4)) - 1) * ((1 << (size * 4)) + 1))
 
         def _extract_word(line: int, addr: int) -> int:
             """The 64-bit word containing `addr` (§1.3 / §11.2 decision 3)."""
             off = _byte_offset(addr) & ~(s._cfg_data_width // 8 - 1)
-            return (line >> (off * 8)) & ((1 << s._cfg_data_width) - 1)
+            return (line >> (off * 8)) & (((1 << (s._cfg_data_width // 2)) - 1) * ((1 << (s._cfg_data_width // 2)) + 1))
 
         def _merge_bytes(line: int, addr: int, size: int, data: int) -> int:
             off = _byte_offset(addr)
-            mask = ((1 << (size * 8)) - 1) << (off * 8)
+            mask = (((1 << (size * 4)) - 1) * ((1 << (size * 4)) + 1)) << (off * 8)
             return (line & ~mask) | ((data << (off * 8)) & mask)
 
         def _store_effect(req):
@@ -800,7 +806,7 @@ class L1DCacheCL(Component):
             a = s.next_sbuf_absorb
             if a is not None and a.line_addr == line_addr:
                 # Absorbed this tick: its bytes are the entry's at the edge.
-                m = ((1 << (a.size * 8)) - 1) << (a.offset * 8)
+                m = (((1 << (a.size * 4)) - 1) * ((1 << (a.size * 4)) + 1)) << (a.offset * 8)
                 data = (data & ~m) | ((a.data << (a.offset * 8)) & m)
                 mask |= m
             # P3R (revision round 1): the intake arm is NOT conditioned
@@ -817,7 +823,7 @@ class L1DCacheCL(Component):
             ):
                 ea, es, ed = _store_effect(st)
                 off = _byte_offset(ea)
-                m = ((1 << (es * 8)) - 1) << (off * 8)
+                m = (((1 << (es * 4)) - 1) * ((1 << (es * 4)) + 1)) << (off * 8)
                 data = (data & ~m) | ((ed << (off * 8)) & m)
                 mask |= m
             return data, mask
@@ -988,19 +994,19 @@ class L1DCacheCL(Component):
                 s.next_plru_touch[i].way = way
                 s.next_plru_touch_count = i + 1
 
-        def _overlay_payload(r):
+        def _overlay_payload(r: Optional[L1DPL2LoadResp]):
             """Freshest-view overlay of a miss-response payload (§3.5 step
             2; span echo — gap ruling 2026-11-08): map the payload's `size`
             right-justified bytes onto line bytes at `phys_addr mod 64` and
             overlay the live Sbuffer + intake bytes on exactly that span
             (buffer wins where masked; the payload fills the rest)."""
             off = _byte_offset(r.phys_addr)
-            span = ((1 << (r.size * 8)) - 1) << (off * 8)
+            span = (((1 << (r.size * 4)) - 1) * ((1 << (r.size * 4)) + 1)) << (off * 8)
             fd, fm = _sbuf_fresh(_line_addr_of(r.phys_addr))
             use = fm & span
             payload_line = (r.data << (off * 8)) & span
             merged = (payload_line & ~use) | (fd & use)
-            return (merged >> (off * 8)) & ((1 << (r.size * 8)) - 1)
+            return (merged >> (off * 8)) & (((1 << (r.size * 4)) - 1) * ((1 << (r.size * 4)) + 1))
 
         def _stage_evict(line_addr: int):
             """Stage one evict_notify, deduped by line_addr (§3.7/I8).
@@ -1119,7 +1125,6 @@ class L1DCacheCL(Component):
                 MemoryType.NC.value,
                 MemoryType.IO.value,
             )
-            assert not msg.bank_map  # non-empty vector beats = §10 follow-up
             for i in range(s._cfg_read_ports):
                 if s.pending_load_req[i] is None:
                     s.pending_load_req[i] = msg  # R14a: one writer
@@ -1155,7 +1160,6 @@ class L1DCacheCL(Component):
                 CboType.FLUSH.value,
                 CboType.ZERO.value,
             )
-            assert not msg.bank_map
             for i in range(s._cfg_write_ports):
                 if s.pending_store_req[i] is None:
                     s.pending_store_req[i] = msg
@@ -1547,7 +1551,7 @@ class L1DCacheCL(Component):
                 # buffer covers the whole queried size-byte span.
                 fd, fm = _sbuf_fresh(_line_addr_of(req.paddr))
                 off = _byte_offset(req.paddr)
-                span = ((1 << (req.size * 8)) - 1) << (off * 8)
+                span = (((1 << (req.size * 4)) - 1) * ((1 << (req.size * 4)) + 1)) << (off * 8)
                 if hit or (fm & span) == span:
                     base = line if hit else 0
                     fresh = (base & ~fm) | (fd & fm)
@@ -1579,27 +1583,27 @@ class L1DCacheCL(Component):
                     s.pending_load_req[i] = None
 
             # ---- store classification (§3.2 — Sbuffer absorb, P1) ----
-            req = s.pending_store_req[0] if s._cfg_write_ports == 1 else None
-            if req is not None:
-                if req.memory_type != MemoryType.CACHEABLE.value:
+            st = s.pending_store_req[0] if s._cfg_write_ports == 1 else None
+            if st is not None:
+                if st.memory_type != MemoryType.CACHEABLE.value:
                     # NC/IO (§3.2 step 2a, §3.9 (d)/(e)): never buffered;
                     # the one-shot beat issues only after every older live
                     # entry has drained (device-visible order).
                     if _sbuf_oldest_clear() and s.l1d_pl2_store_req.rdy():
                         s.l1d_pl2_store_req(
                             _make_l1d_pl2_store_req(
-                                phys_addr=req.phys_addr,
-                                size=req.size,
-                                data=req.data,
-                                cbo_type=req.cbo_type,
-                                idx=req.idx,
-                                is_frag1=req.is_frag1,
-                                memory_type=req.memory_type,
+                                phys_addr=st.phys_addr,
+                                size=st.size,
+                                data=st.data,
+                                cbo_type=st.cbo_type,
+                                idx=st.idx,
+                                is_frag1=st.is_frag1,
+                                memory_type=st.memory_type,
                             )
                         )
                         s.next_store_beat = True
                         s.pending_store_req[0] = None
-                elif req.cbo_type in (
+                elif st.cbo_type in (
                     CboType.INVAL.value,
                     CboType.CLEAN.value,
                     CboType.FLUSH.value,
@@ -1608,16 +1612,16 @@ class L1DCacheCL(Component):
                     # pre-reaction (P8) THEN the scalar maintenance beat
                     # (§1.10 kind 2); completion via the §3.5 relay — NOT
                     # absorb-completed (I7: fault = the PL2 fault).
-                    line = _line_addr_of(req.phys_addr)
+                    line = _line_addr_of(st.phys_addr)
                     eidx = _sbuf_cam(line)
-                    if req.cbo_type == CboType.INVAL.value:
+                    if st.cbo_type == CboType.INVAL.value:
                         # INVAL: drop the line's entry (Zicbom-legal
                         # discard), then the local reaction (§3.6 table).
                         if s.l1d_pl2_store_req.rdy():
                             if eidx >= 0:
                                 s.next_sbuf_drop_idx = eidx
                             _cbo_react(
-                                req.cbo_type,
+                                st.cbo_type,
                                 line,
                                 ack=False,
                                 ack_tag=0,
@@ -1625,13 +1629,13 @@ class L1DCacheCL(Component):
                             )
                             s.l1d_pl2_store_req(
                                 _make_l1d_pl2_store_req(
-                                    phys_addr=req.phys_addr,
-                                    size=req.size,
-                                    data=req.data,
-                                    cbo_type=req.cbo_type,
-                                    idx=req.idx,
-                                    is_frag1=req.is_frag1,
-                                    memory_type=req.memory_type,
+                                    phys_addr=st.phys_addr,
+                                    size=st.size,
+                                    data=st.data,
+                                    cbo_type=st.cbo_type,
+                                    idx=st.idx,
+                                    is_frag1=st.is_frag1,
+                                    memory_type=st.memory_type,
                                 )
                             )
                             s.next_store_beat = True
@@ -1644,7 +1648,7 @@ class L1DCacheCL(Component):
                             s.next_sbuf_prio_idx = eidx  # hold the slot
                         elif s.l1d_pl2_store_req.rdy():
                             _cbo_react(
-                                req.cbo_type,
+                                st.cbo_type,
                                 line,
                                 ack=False,
                                 ack_tag=0,
@@ -1652,13 +1656,13 @@ class L1DCacheCL(Component):
                             )
                             s.l1d_pl2_store_req(
                                 _make_l1d_pl2_store_req(
-                                    phys_addr=req.phys_addr,
-                                    size=req.size,
-                                    data=req.data,
-                                    cbo_type=req.cbo_type,
-                                    idx=req.idx,
-                                    is_frag1=req.is_frag1,
-                                    memory_type=req.memory_type,
+                                    phys_addr=st.phys_addr,
+                                    size=st.size,
+                                    data=st.data,
+                                    cbo_type=st.cbo_type,
+                                    idx=st.idx,
+                                    is_frag1=st.is_frag1,
+                                    memory_type=st.memory_type,
                                 )
                             )
                             s.next_store_beat = True
@@ -1669,9 +1673,9 @@ class L1DCacheCL(Component):
                     # traffic, no plru_touch at absorb; the completion
                     # certifies absorption + program-order merge only.
                     if _fifo_push(
-                        _CHAN_STORE, req.idx, req.is_frag1, 0, False, 0, 0
+                        _CHAN_STORE, st.idx, st.is_frag1, 0, False, 0, 0
                     ):
-                        _stage_sbuf_absorb(req)
+                        _stage_sbuf_absorb(st)
                         s.pending_store_req[0] = None
 
             # ---- two-phase VIPT probe (§3.3, P6) ----
@@ -1703,7 +1707,7 @@ class L1DCacheCL(Component):
                     woff = _byte_offset(pa.paddr) & ~(
                         s._cfg_data_width // 8 - 1
                     )
-                    span = ((1 << s._cfg_data_width) - 1) << (woff * 8)
+                    span = (((1 << (s._cfg_data_width // 2)) - 1) * ((1 << (s._cfg_data_width // 2)) + 1)) << (woff * 8)
                     if a_hit or (fm & span) == span:
                         base = line if a_hit else 0
                         fresh = (base & ~fm) | (fd & fm)
@@ -2003,9 +2007,9 @@ class L1DCacheCL(Component):
                 s.state_ack_count = 0
 
                 s.pending_refill = None
-                s.pending_probe_req = _make_probe_slots()
-                s.pending_probe_pa = _make_probe_slots()
-                s.pending_probe_cancel = _make_probe_slots()
+                s.pending_probe_req = _make_probe_req_slots()
+                s.pending_probe_pa = _make_probe_pa_slots()
+                s.pending_probe_cancel = _make_probe_cancel_slots()
                 s.pending_load_req = _make_load_slots()
                 s.pending_store_req = _make_store_slots()
                 s.pending_pl2_load_resp = None

@@ -20,6 +20,8 @@ import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_mem_iq
 from o3.interfaces.dispatch_iq_ifc import IQDispatchReq
+from o3.interfaces.inst_snapshot_ifc import InstSnapshot
+from o3.rob_cl import SreShadowEntry
 from o3.interfaces.iq_issue_ifc import MemUopType
 from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
@@ -42,16 +44,16 @@ def _make_mem_req(seqnum=42, tid=0, is_store=False, is_load=False,
         ready_src_idx=ready_src,
         is_store=is_store, is_load=is_load,
     )
-    req.inst = type('MockInst', (), {
-        'seqnum': seqnum, 'tid': tid,
-        'op_class': 'LSU_INT_STORE' if is_store else (
+    # A real InstSnapshot, not a duck-typed MockInst bag (see
+    # test_iq_cl_adr0033.py). P7: ROB identity keys - fixture
+    # convention: identity mapping (allocation position = seqnum).
+    req.inst = InstSnapshot(
+        seqnum=seqnum, tid=tid,
+        op_class='LSU_INT_STORE' if is_store else (
             'LSU_INT_LOAD' if is_load else 'INT_ALU_RR'),
-        'phys_src_reg': src_regs, 'phys_dest_reg': dest_regs,
-        # P7: ROB identity keys. Fixture convention: identity mapping
-        # (allocation position ≡ seqnum; the ROB slot is the position mod
-        # the ROB size — tests use small rob_idx values).
-        'rob_idx': seqnum, 'alloc_no': seqnum,
-    })()
+        phys_src_reg=src_regs, phys_dest_reg=dest_regs,
+        rob_idx=seqnum, alloc_no=seqnum,
+    )
     return req
 
 
@@ -103,9 +105,9 @@ class TestBatchedDispatch:
         dut.sim_tick()
 
         sta_count = sum(1 for e in dut.state_entries
-                        if e["valid"] and e.get("uop_type") == "STA")
+                        if e.valid and e.uop_type == "STA")
         std_count = sum(1 for e in dut.state_entries
-                        if e["valid"] and e.get("uop_type") == "STD")
+                        if e.valid and e.uop_type == "STD")
         assert sta_count == 1
         assert std_count == 1
 
@@ -118,7 +120,7 @@ class TestBatchedDispatch:
         dut.sim_tick()
 
         lda_count = sum(1 for e in dut.state_entries
-                        if e["valid"] and e.get("uop_type") == "LDA")
+                        if e.valid and e.uop_type == "LDA")
         assert lda_count == 1
 
     def test_batched_dispatch_two_loads_returns_two_indices(self):
@@ -143,7 +145,7 @@ class TestBatchedDispatch:
         dut.sim_tick()
 
         for idx in indices:
-            assert dut.state_entries[idx]["valid"] is True
+            assert dut.state_entries[idx].valid is True
 
     def test_batched_dispatch_empty_list(self):
         """Empty batch returns empty list."""
@@ -193,11 +195,11 @@ class TestEntryFields:
         dut.sim_tick()
 
         entry = dut.state_entries[indices[0]]
-        assert "consumer_mask" in entry
-        assert "pending_src_count" in entry
-        assert "issued" in entry
-        assert "acked_mask" in entry
-        assert "last_ack_mask" in entry
+        assert hasattr(entry, "consumer_mask")
+        assert hasattr(entry, "pending_src_count")
+        assert hasattr(entry, "issued")
+        assert hasattr(entry, "acked_mask")
+        assert hasattr(entry, "last_ack_mask")
 
     def test_lda_entry_fields_initialized_to_zero(self):
         """LDA entry's ADR 0033 fields are initialized to 0/False."""
@@ -208,11 +210,11 @@ class TestEntryFields:
         dut.sim_tick()
 
         entry = dut.state_entries[indices[0]]
-        assert entry["consumer_mask"] == 0
-        assert entry["pending_src_count"] == 0
-        assert entry["issued"] is False
-        assert entry["acked_mask"] == 0
-        assert entry["last_ack_mask"] == 0
+        assert entry.consumer_mask == 0
+        assert entry.pending_src_count == 0
+        assert entry.issued is False
+        assert entry.acked_mask == 0
+        assert entry.last_ack_mask == 0
 
     def test_sta_entry_has_adr0033_fields_after_dispatch(self):
         """STA entry also has ADR 0033 fields (init to 0; not used for STA)."""
@@ -224,14 +226,14 @@ class TestEntryFields:
 
         sta_entry = None
         for e in dut.state_entries:
-            if e["valid"] and e.get("uop_type") == "STA":
+            if e.valid and e.uop_type == "STA":
                 sta_entry = e
                 break
         assert sta_entry is not None
-        assert sta_entry["consumer_mask"] == 0
-        assert sta_entry["issued"] is False
-        assert sta_entry["acked_mask"] == 0
-        assert sta_entry["last_ack_mask"] == 0
+        assert sta_entry.consumer_mask == 0
+        assert sta_entry.issued is False
+        assert sta_entry.acked_mask == 0
+        assert sta_entry.last_ack_mask == 0
 
 
 # =========================================================================
@@ -259,7 +261,7 @@ class TestAddConsumer:
         dut.add_consumer(producer_local_idx, 7)
         dut.sim_tick()
 
-        assert dut.state_entries[producer_local_idx]["consumer_mask"] == (1 << 7)
+        assert dut.state_entries[producer_local_idx].consumer_mask == (1 << 7)
 
     def test_add_consumer_accumulates_bits(self):
         """Multiple add_consumer calls accumulate bits in consumer_mask."""
@@ -276,7 +278,7 @@ class TestAddConsumer:
         dut.sim_tick()
 
         expected = (1 << 5) | (1 << 10) | (1 << 63)
-        assert dut.state_entries[producer_local_idx]["consumer_mask"] == expected
+        assert dut.state_entries[producer_local_idx].consumer_mask == expected
 
     def test_add_consumer_idempotent_same_bit(self):
         """Setting the same bit twice is idempotent."""
@@ -291,7 +293,7 @@ class TestAddConsumer:
         dut.add_consumer(producer_local_idx, 3)
         dut.sim_tick()
 
-        assert dut.state_entries[producer_local_idx]["consumer_mask"] == (1 << 3)
+        assert dut.state_entries[producer_local_idx].consumer_mask == (1 << 3)
 
     def test_add_consumer_rdy_when_producer_valid(self):
         """add_consumer.rdy() is True when producer entry is valid."""
@@ -330,10 +332,10 @@ class TestFuRealComplete:
         dut.sim_tick()
 
         entry = dut.state_entries[producer_local_idx]
-        assert entry["valid"] is False
-        assert entry["consumer_mask"] == 0
-        assert entry["acked_mask"] == 0
-        assert entry["last_ack_mask"] == 0
+        assert entry.valid is False
+        assert entry.consumer_mask == 0
+        assert entry.acked_mask == 0
+        assert entry.last_ack_mask == 0
 
     def test_fu_real_complete_broadcasts_wakeup_mask(self):
         """fu_real_complete broadcasts consumer_mask & ~acked_mask."""
@@ -371,7 +373,7 @@ class TestFuRealComplete:
         dut.add_consumer(producer_local_idx, 10)
         dut.sim_tick()
         # Mark bit 5 as already acked
-        dut.state_entries[producer_local_idx]["acked_mask"] = (1 << 5)
+        dut.state_entries[producer_local_idx].acked_mask = (1 << 5)
 
         wakeup_calls = []
         dut.broadcast_wakeup.method = lambda *args: wakeup_calls.append(args[-1])
@@ -402,15 +404,15 @@ class TestWbWakeup:
         indices = dut.iq_dispatch([req])
         dut.sim_tick()
         consumer_idx = indices[0]
-        dut.state_entries[consumer_idx]["pending_src_count"] = 2
-        dut.state_entries[consumer_idx]["producer_mask"] = 1 << 24
-        dut.state_entries[consumer_idx]["producer_seqnums"] = {24: 1}
+        dut.state_entries[consumer_idx].pending_src_count = 2
+        dut.state_entries[consumer_idx].producer_mask = 1 << 24
+        dut.state_entries[consumer_idx].producer_seqnums = [-1] * 24 + [1] + [-1] * 39  # F3 array form of {24: 1}
 
         # Wakeup bit 24 (consumer's global ID)
         dut.wb_wakeup(24, 1, 1 << 24)
         dut.sim_tick()
 
-        assert dut.state_entries[consumer_idx]["pending_src_count"] == 1
+        assert dut.state_entries[consumer_idx].pending_src_count == 1
 
     def test_wb_wakeup_sets_all_srcs_ready_when_count_reaches_zero(self):
         """When pending_src_count reaches 0, all_srcs_ready becomes True."""
@@ -420,17 +422,17 @@ class TestWbWakeup:
         indices = dut.iq_dispatch([req])
         dut.sim_tick()
         consumer_idx = indices[0]
-        dut.state_entries[consumer_idx]["pending_src_count"] = 1
-        dut.state_entries[consumer_idx]["all_srcs_ready"] = False
-        dut.state_entries[consumer_idx]["producer_mask"] = 1 << 24
-        dut.state_entries[consumer_idx]["producer_seqnums"] = {24: 1}
+        dut.state_entries[consumer_idx].pending_src_count = 1
+        dut.state_entries[consumer_idx].all_srcs_ready = False
+        dut.state_entries[consumer_idx].producer_mask = 1 << 24
+        dut.state_entries[consumer_idx].producer_seqnums = [-1] * 24 + [1] + [-1] * 39  # F3 array form of {24: 1}
 
         dut.wb_wakeup(24, 1, 1 << 24)
         dut.sim_tick()
 
         entry = dut.state_entries[consumer_idx]
-        assert entry["pending_src_count"] == 0
-        assert entry["all_srcs_ready"] is True
+        assert entry.pending_src_count == 0
+        assert entry.all_srcs_ready is True
 
     def test_wb_wakeup_only_affects_matching_entries(self):
         """Entries whose bit is NOT set in wakeup_mask are unaffected."""
@@ -443,17 +445,17 @@ class TestWbWakeup:
         indices = dut.iq_dispatch([req1, req2])
         dut.sim_tick()
         c0_idx, c1_idx = indices[0], indices[1]
-        dut.state_entries[c0_idx]["pending_src_count"] = 2
-        dut.state_entries[c0_idx]["producer_mask"] = 1 << 24
-        dut.state_entries[c0_idx]["producer_seqnums"] = {24: 1}
-        dut.state_entries[c1_idx]["pending_src_count"] = 2
+        dut.state_entries[c0_idx].pending_src_count = 2
+        dut.state_entries[c0_idx].producer_mask = 1 << 24
+        dut.state_entries[c0_idx].producer_seqnums = [-1] * 24 + [1] + [-1] * 39  # F3 array form of {24: 1}
+        dut.state_entries[c1_idx].pending_src_count = 2
 
         # Wakeup only consumer 0 (global 24)
         dut.wb_wakeup(24, 1, 1 << 24)
         dut.sim_tick()
 
-        assert dut.state_entries[c0_idx]["pending_src_count"] == 1
-        assert dut.state_entries[c1_idx]["pending_src_count"] == 2
+        assert dut.state_entries[c0_idx].pending_src_count == 1
+        assert dut.state_entries[c1_idx].pending_src_count == 2
 
     def test_wb_wakeup_no_match_leaves_unchanged(self):
         """Wakeup mask with no matching entries is a no-op."""
@@ -463,13 +465,13 @@ class TestWbWakeup:
         indices = dut.iq_dispatch([req])
         dut.sim_tick()
         consumer_idx = indices[0]
-        dut.state_entries[consumer_idx]["pending_src_count"] = 3
+        dut.state_entries[consumer_idx].pending_src_count = 3
 
         # Wakeup bit 7 (no entry at global ID 31; cluster_base=24 + 7=31)
         dut.wb_wakeup(24, 1, 1 << 7)
         dut.sim_tick()
 
-        assert dut.state_entries[consumer_idx]["pending_src_count"] == 3
+        assert dut.state_entries[consumer_idx].pending_src_count == 3
 
 
 # =========================================================================
@@ -505,7 +507,7 @@ class TestLazySquash:
         indices = dut.iq_dispatch([req])
         dut.sim_tick()
         entry_idx = indices[0]
-        assert dut.state_entries[entry_idx]["valid"] is True
+        assert dut.state_entries[entry_idx].valid is True
 
         # ADR 0034: Set SRE shadow to SQUASHING with boundary=5
         # Entry seqnum=10 > boundary=5 → squashed
@@ -514,19 +516,17 @@ class TestLazySquash:
         # Identity mapping (position ≡ seqnum): entry seqnum=10 → alloc_no
         # =10, so alloc_count=11 and tail_ptr=11 (large max_entries).
         sre_shadow = [
-            {
-                "state": 2, "oldest": 5, "youngest": 10, "boundary": 5,
-                "counter": 1,
-                "boundary_pos": 5, "max_entries": 4096,
-                "alloc_count": 11, "tail_ptr": 11,
-            },
+            SreShadowEntry(
+                state=2, boundary=5, boundary_pos=5, max_entries=4096,
+                alloc_count=11, tail_ptr=11,
+            ),
         ]
         dut.set_sre_shadow(sre_shadow, 0)
         dut.sim_tick()
 
         # Lazy squash: entry MUST still be valid (not eagerly invalidated)
-        assert dut.state_entries[entry_idx]["valid"] is True
-        assert dut.state_entries[entry_idx]["inst"] is not None
+        assert dut.state_entries[entry_idx].valid is True
+        assert dut.state_entries[entry_idx].inst is not None
 
     def test_sre_shadow_squashing_state_detected(self):
         """SRE shadow SQUASHING state with seqnum > boundary marks entry squashed."""
@@ -540,18 +540,16 @@ class TestLazySquash:
         # Set SRE shadow to SQUASHING
         # P7: position meta (identity mapping, entry seqnum=10 → alloc_no=10).
         sre_shadow = [
-            {
-                "state": 2, "oldest": 5, "youngest": 10, "boundary": 5,
-                "counter": 1,
-                "boundary_pos": 5, "max_entries": 4096,
-                "alloc_count": 11, "tail_ptr": 11,
-            },
+            SreShadowEntry(
+                state=2, boundary=5, boundary_pos=5, max_entries=4096,
+                alloc_count=11, tail_ptr=11,
+            ),
         ]
         dut.set_sre_shadow(sre_shadow, 0)
         dut.sim_tick()
 
         # Entry should still be valid (lazy squash)
-        assert dut.state_entries[0]["valid"] is True
+        assert dut.state_entries[0].valid is True
 
     def test_sre_shadow_dispatching_state_not_squashed(self):
         """SRE shadow DISPATCHING state does NOT mark entry as squashed."""
@@ -564,13 +562,13 @@ class TestLazySquash:
 
         # Set SRE shadow to DISPATCHING (not squashing)
         sre_shadow = [
-            {"state": 1, "oldest": 5, "youngest": 10, "boundary": 0, "counter": 1},
+            SreShadowEntry(state=1, boundary=0),
         ]
         dut.set_sre_shadow(sre_shadow, 0)
         dut.sim_tick()
 
         # Entry should still be valid and NOT squashed
-        assert dut.state_entries[0]["valid"] is True
+        assert dut.state_entries[0].valid is True
 
 
 # =========================================================================
@@ -625,9 +623,9 @@ class TestIssuedField:
         entry_idx = indices[0]
 
         entry = dut.state_entries[entry_idx]
-        assert entry["valid"] is True   # NOT deallocated
-        assert entry["issued"] is True  # marked issued
-        assert entry["uop_type"] == "LDA"
+        assert entry.valid is True   # NOT deallocated
+        assert entry.issued is True  # marked issued
+        assert entry.uop_type == "LDA"
 
     def test_sta_deallocated_at_issue(self):
         """ADR 0020 narrowed: STA entry deallocated at issue (valid=False).
@@ -651,8 +649,8 @@ class TestIssuedField:
                 break
         assert sta_idx is not None
         # STA should be deallocated at issue
-        assert dut.state_entries[sta_idx]["valid"] is False
-        assert dut.state_entries[sta_idx]["uop_type"] is None
+        assert dut.state_entries[sta_idx].valid is False
+        assert dut.state_entries[sta_idx].uop_type is None
 
     def test_std_deallocated_at_issue(self):
         """ADR 0020 narrowed: STD entry deallocated at issue (valid=False)."""
@@ -671,7 +669,7 @@ class TestIssuedField:
             dut.sim_tick()
 
         std_count = sum(1 for e in dut.state_entries
-                        if e["valid"] and e.get("uop_type") == "STD")
+                        if e.valid and e.uop_type == "STD")
         assert std_count == 0  # STD eventually deallocated at issue
 
     def test_fu_real_complete_clears_issued_field_lda(self):
@@ -683,14 +681,14 @@ class TestIssuedField:
         dut.sim_tick()  # insert + select
         dut.sim_tick()  # mark issued=True
         entry_idx = indices[0]
-        assert dut.state_entries[entry_idx]["issued"] is True
+        assert dut.state_entries[entry_idx].issued is True
 
         dut.fu_real_complete(entry_idx)
         dut.sim_tick()
 
         entry = dut.state_entries[entry_idx]
-        assert entry["valid"] is False
-        assert entry["issued"] is False  # cleared on dealloc
+        assert entry.valid is False
+        assert entry.issued is False  # cleared on dealloc
 
     def test_fu_real_complete_on_sta_std_is_noop(self):
         """fu_real_complete on STA/STD (already deallocated) is a no-op.
@@ -712,7 +710,7 @@ class TestIssuedField:
         dut.sim_tick()
 
         # STA entry remains invalid (no crash, no spurious broadcast)
-        assert dut.state_entries[indices[0]]["valid"] is False
+        assert dut.state_entries[indices[0]].valid is False
 
     def test_select_skips_issued_lda_entries(self):
         """Select logic skips LDA entries with issued=True."""
@@ -732,8 +730,8 @@ class TestIssuedField:
         dut.iq_issue.method = lambda req: issue_calls.append(req)
         dut.sim_tick()  # select entry 1 (entry 0 skipped due to issued=True)
 
-        assert dut.state_entries[indices[0]]["issued"] is True
-        assert dut.state_entries[indices[1]]["issued"] is True
+        assert dut.state_entries[indices[0]].issued is True
+        assert dut.state_entries[indices[1]].issued is True
 
 
 # =========================================================================
@@ -786,7 +784,7 @@ class TestFuEarlyComplete:
         dut.sim_tick()
 
         expected_acked = (1 << 5) | (1 << 10)
-        assert dut.state_entries[p_idx]["acked_mask"] == expected_acked
+        assert dut.state_entries[p_idx].acked_mask == expected_acked
 
     def test_fu_early_complete_snapshots_last_ack_mask(self):
         """fu_early_complete snapshots last_ack_mask = current consumer_mask."""
@@ -804,7 +802,7 @@ class TestFuEarlyComplete:
         dut.sim_tick()
 
         expected_mask = (1 << 5) | (1 << 10)
-        assert dut.state_entries[p_idx]["last_ack_mask"] == expected_mask
+        assert dut.state_entries[p_idx].last_ack_mask == expected_mask
 
     def test_fu_real_complete_after_early_complete_only_broadcasts_unacked(self):
         """After fu_early_complete, fu_real_complete only broadcasts unacked."""
@@ -889,12 +887,12 @@ class TestFuNack:
 
         dut.fu_early_complete(p_idx)
         dut.sim_tick()
-        assert dut.state_entries[p_idx]["acked_mask"] != 0
+        assert dut.state_entries[p_idx].acked_mask != 0
 
         dut.fu_nack(p_idx)
         dut.sim_tick()
 
-        assert dut.state_entries[p_idx]["acked_mask"] == 0
+        assert dut.state_entries[p_idx].acked_mask == 0
 
     def test_fu_nack_uses_last_ack_mask_not_current(self):
         """fu_nack uses last_ack_mask snapshot, NOT current consumer_mask."""
@@ -947,14 +945,14 @@ class TestWbNack:
         indices = dut.iq_dispatch([req])
         dut.sim_tick()
         consumer_idx = indices[0]
-        dut.state_entries[consumer_idx]["pending_src_count"] = 1
-        dut.state_entries[consumer_idx]["producer_mask"] = 1 << 24
-        dut.state_entries[consumer_idx]["producer_seqnums"] = {24: 1}
+        dut.state_entries[consumer_idx].pending_src_count = 1
+        dut.state_entries[consumer_idx].producer_mask = 1 << 24
+        dut.state_entries[consumer_idx].producer_seqnums = [-1] * 24 + [1] + [-1] * 39  # F3 array form of {24: 1}
 
         dut.wb_nack(24, 1, 1 << 24)
         dut.sim_tick()
 
-        assert dut.state_entries[consumer_idx]["pending_src_count"] == 2
+        assert dut.state_entries[consumer_idx].pending_src_count == 2
 
     def test_wb_nack_only_affects_matching_entries(self):
         """Entries whose bit is NOT set in nack_mask are unaffected."""
@@ -966,13 +964,13 @@ class TestWbNack:
         indices = dut.iq_dispatch([req1, req2])
         dut.sim_tick()
         c0_idx, c1_idx = indices[0], indices[1]
-        dut.state_entries[c0_idx]["pending_src_count"] = 1
-        dut.state_entries[c0_idx]["producer_mask"] = 1 << 24
-        dut.state_entries[c0_idx]["producer_seqnums"] = {24: 1}
-        dut.state_entries[c1_idx]["pending_src_count"] = 1
+        dut.state_entries[c0_idx].pending_src_count = 1
+        dut.state_entries[c0_idx].producer_mask = 1 << 24
+        dut.state_entries[c0_idx].producer_seqnums = [-1] * 24 + [1] + [-1] * 39  # F3 array form of {24: 1}
+        dut.state_entries[c1_idx].pending_src_count = 1
 
         dut.wb_nack(24, 1, 1 << 24)  # only consumer 0 (global 24)
         dut.sim_tick()
 
-        assert dut.state_entries[c0_idx]["pending_src_count"] == 2
-        assert dut.state_entries[c1_idx]["pending_src_count"] == 1
+        assert dut.state_entries[c0_idx].pending_src_count == 2
+        assert dut.state_entries[c1_idx].pending_src_count == 1

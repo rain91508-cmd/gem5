@@ -17,6 +17,7 @@ import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_dispatch
 from o3.interfaces.rename_iew_ifc import RenameToIEWReq
+from o3.interfaces.rename_types import RenameInstRecord
 from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
 
@@ -37,28 +38,33 @@ def _make_rename_req(insts, thread_id=0):
     req.ri_size = len(insts)
     for i, d in enumerate(insts):
         req.ri_valid[i] = True
-        d2 = dict(d)
-        d2.setdefault("tid", thread_id)
-        req.ri_insts[i] = d2
+        req.ri_insts[i] = d
     return req
 
 
 def _make_inst_dict(seqnum=42, tid=0, op_class='IntAluOp',
                     phys_src=None, phys_dest=None, ready_idx=None,
                     is_load=False, is_store=False, num_srcs=None, num_dests=None):
-    d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
+    # R-4: record form (bare spellings folded onto ri_inst_* fields).
+    d = RenameInstRecord(
+        ri_inst_seqnum=seqnum,
+        ri_inst_tid=tid,
+        op_class_str=op_class,
+        ri_inst_is_load=is_load,
+        ri_inst_is_store=is_store,
+        ri_inst_pc=0x1000,
+        ri_inst_src_ready=(
+            ready_idx if ready_idx is not None else [True, True]
+        ),
+    )
     if phys_src is not None:
-        d["phys_src_reg"] = [r.to_dict() for r in phys_src]
+        d.ri_inst_phys_src_reg = list(phys_src)
     if phys_dest is not None:
-        d["phys_dest_reg"] = [r.to_dict() for r in phys_dest]
-    d["readySrcIdx"] = ready_idx if ready_idx is not None else [True, True]
-    d["IsLoad"] = is_load
-    d["IsStore"] = is_store
-    d["pc"] = 0x1000
+        d.ri_inst_phys_dest_reg = list(phys_dest)
     if num_srcs is not None:
-        d["ri_inst_num_srcs"] = num_srcs
+        d.ri_inst_num_srcs = num_srcs
     if num_dests is not None:
-        d["ri_inst_num_dests"] = num_dests
+        d.ri_inst_num_dests = num_dests
     return d
 
 

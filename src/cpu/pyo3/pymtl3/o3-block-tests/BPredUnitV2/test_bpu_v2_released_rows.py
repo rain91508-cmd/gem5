@@ -49,16 +49,16 @@ class TestCatchupReleaseRecord:
         b.sim_tick()
         assert rows(b) == 2
         # Nothing freed yet: the record is empty.
-        assert b.released_rows_tid(0) == set()
+        assert set(b.released_rows_tid(0)) == set()
 
         # The commit naming r1 releases the head r0 (catch-up site).
         commit(b, r1.bb_idx)
         b.sim_tick()
         b.sim_tick()
         assert rows(b) == 1
-        assert b.released_rows_tid(0) == {r0.bb_idx}
+        assert set(b.released_rows_tid(0)) == {r0.bb_idx}
         # Consume-on-read: a second pull sees nothing.
-        assert b.released_rows_tid(0) == set()
+        assert set(b.released_rows_tid(0)) == set()
 
     def test_unconsumed_record_is_held_not_a_pulse(self):
         b = make_bpu_v2()
@@ -72,14 +72,14 @@ class TestCatchupReleaseRecord:
         for _ in range(5):
             b.sim_tick()
         assert rows(b) == 1
-        assert b.released_rows_tid(0) == {r0.bb_idx}
+        assert set(b.released_rows_tid(0)) == {r0.bb_idx}
 
 
 class TestTruncationRecord:
     def test_truncated_rows_recorded_anchor_never_recorded(self):
         b = make_bpu_v2(hist_depth=16)
         r0, r1, r2 = _three_rows(b)
-        assert b.released_rows_tid(0) == set()
+        assert set(b.released_rows_tid(0)) == set()
 
         # Corrective at r0 truncates r1 and r2 (strictly younger).
         squash(b, r0.bb_idx, 0x1000, 0x9000, True)
@@ -87,9 +87,9 @@ class TestTruncationRecord:
         b.sim_tick()
         assert rows(b) == 1
         got = b.released_rows_tid(0)
-        assert got == {r1.bb_idx, r2.bb_idx}
+        assert set(got) == {r1.bb_idx, r2.bb_idx}
         # The anchor frees later, at its retire commit — a squash
         # must never name it, or the squashing branch's own buffered
         # training would be invalidated by its own corrective.
         assert r0.bb_idx not in got
-        assert b.released_rows_tid(0) == set()
+        assert set(b.released_rows_tid(0)) == set()

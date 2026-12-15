@@ -13,10 +13,26 @@ materialized here as a plain dataclass:
   in the rename dict or re-decoded from the machInst word.
 - Dispatch / IQ / ReadOperand stamp their metadata onto the
   snapshot exactly where they used to stamp the Instruction.
-- The one remaining dynamic seam is compute(): the snapshot keeps
-  a pyisa_inst back-reference (excluded from the static contract)
-  so FUPool can still delegate execution semantics to pyisa.
-  Replacing that seam is the F2 program (static decode + compute).
+- Compute has NO dynamic seam (no-handle contract, user ruling
+  2026-12-06): the snapshot is pure flat data and carries no
+  back-reference to the pyisa object.  The static backend is the
+  only compute path; an instruction class it does not cover
+  raises AssertionError at execute time (see
+  interfaces/static_isa.py compute_or_fault and the dialect
+  wrapper's sb_compute_or_fault).  The assertion is the
+  discovery mechanism for what the tests depend on.
+
+- Decode failure is a class in the taxonomy, not an absence:
+  when the decoder produces no instruction (pyisa's base
+  Instruction, the only category-less decode product), the
+  factory stamps the UNKNOWN class (UNKNOWN_CLASS /
+  UNKNOWN_CATEGORY below; reserved tag SB_UNKNOWN_TAG in the
+  generated abi tables).  compute_or_fault serves that class
+  by contract - the illegal-instruction fault result - ahead
+  of the coverage question, so the assertion above names
+  exactly a KNOWN class the backend does not serve.  A
+  snapshot whose class is still empty was never stamped by
+  any factory: a construction error, and it asserts as one.
 
 The snapshot rides the same object-only channel the Instruction
 did: the interface dict forms drop it (``"inst": None``), so no
@@ -24,9 +40,37 @@ to_dict/from_dict is provided.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, List
+from typing import List, Optional
 
-from .types import RegId
+from ..params import O3Params as P
+from .types import PhysRegId
+
+
+@dataclass
+class TriggerData:
+    """Committed MCONTROL trigger slot payload (plan-set Problem 1).
+
+    Carried as CSRFile's _state_triggers storage and as the
+    read_triggers snapshot element (InstSnapshot.trigger_snapshot; a
+    fresh copy per snapshot, as the former dict copy was).  Defined
+    here, with the snapshot it rides on (S-A, 2026-12-05); CSRFile
+    imports it from this module.
+    """
+
+    tdata1: int = 0
+    tdata2: int = 0
+    tdata3: int = 0
+
+
+# The decoder-unknown class (decode failure, stamped by
+# snapshot_from_pyisa and the seam's population paths - see
+# the module docstring).  The class/category values follow
+# the model's conventions (pyisa class-name style / the
+# UPPER_SNAKE category style; the mnemonic is pyisa's own
+# "unknown"); the generated abi tables carry the same class
+# under the reserved tag SB_UNKNOWN_TAG.
+UNKNOWN_CLASS = "Unknown"
+UNKNOWN_CATEGORY = "UNKNOWN"
 
 
 @dataclass
@@ -34,6 +78,9 @@ class InstSnapshot:
     """Everything the execute region reads or stamps on an inst."""
 
     # --- pyisa-derived (populated by snapshot_from_pyisa) -----------
+    # (UNKNOWN_CATEGORY / UNKNOWN_CLASS for a decoder-produced
+    # no-instruction; empty only on a hand-built snapshot that
+    # no factory stamped.)
     category: str = ""  # pyisa category (e.g. "INT_ALU_RR", "CSR")
     pyisa_class: str = ""  # pyisa class name (Fmv_x_h) — width keys
     mnemonic: str = ""
@@ -53,8 +100,9 @@ class InstSnapshot:
     old_vl: int = 0
     old_vtype: int = 0
     flags: int = 0
-    # Set by pyisa compute() as a side effect; FUPool refreshes it
-    # from pyisa_inst after the compute call (the F2 seam).
+    # Set by compute as a side effect; the bridge / dialect
+    # wrapper mirrors it onto the snapshot after the compute
+    # call (the seam mirror, S-B/S-C).
     csr_write_valid: bool = False
 
     # --- Dispatch stamps (at the re-decode funnel) ------------------
@@ -63,8 +111,32 @@ class InstSnapshot:
     rob_idx: int = 0
     alloc_no: int = -1  # -1 = unstamped (RO's squash-scan default)
     op_class: str = ""
-    phys_src_reg: List[RegId] = field(default_factory=list)
-    phys_dest_reg: List[RegId] = field(default_factory=list)
+    phys_src_reg: List[PhysRegId] = field(
+        default_factory=lambda: [PhysRegId() for _ in range(P.MaxSrcRegs)]
+    )
+    phys_dest_reg: List[PhysRegId] = field(
+        default_factory=lambda: [PhysRegId() for _ in range(P.MaxDestRegs)]
+    )
+    # The mask register's (v0's) phys reg, for vector categories:
+    # v0 is never a declared source, so phys_src_reg has no slot
+    # for it, but the operand channel needs its value (masked
+    # carry/merge forms, slide1). Stamped by Rename in the real
+    # flow exactly like phys_src_reg (the harness stamps it in
+    # fixtures); the default PhysRegId (REG_CLASS_INT) marks it
+    # unstamped, which ReadOperandVectorCL's pack guards on.
+    phys_mask_reg: PhysRegId = field(default_factory=PhysRegId)
+    # The OLD dest phys reg (the mapping dest 0 replaced at
+    # Rename), for vector categories: the operand packs read
+    # the old vd value through it (bypass first, then rf_read,
+    # the v0 pattern) so the dialect's compute seeds its
+    # result with the undisturbed elements (V-5b, V5-R2 (a)).
+    # Stamped through the phys_dest_reg chain (Rename fills
+    # ri_inst_phys_old_dest_reg from the rename response's
+    # prev phys regs; Dispatch's funnel copies dest 0 here);
+    # the default PhysRegId marks it unstamped, which the
+    # packs guard on exactly like phys_mask_reg.
+    phys_old_dest_reg: PhysRegId = field(
+        default_factory=PhysRegId)
     num_src_regs: int = 0
     num_dest_regs: int = 0
     pc: int = 0
@@ -89,26 +161,54 @@ class InstSnapshot:
     mstatus_tvm: int = 0
     mstatus_tsr: int = 0
     mstatus_fs: int = 0
-    fp_raw_read: int = 0
+    fp_raw_read: bool = False
     misa_c: int = 1  # FUPool's unstamped getattr default is 1
     csr_val: int = 0
-    trigger_snapshot: list = field(default_factory=list)
+    # JVT CSR value (0x017) for the Zcmt table jumps
+    # (Cm_jt / Cm_jalt), stamped by ReadOperand at Execute
+    # time on the same rail as csr_val; their computes form
+    # the table-entry address from this base.
+    jvt: int = 0
+    # 4 = csr_file_cl.TRIGGER_COUNT (this interface module cannot
+    # import the component module that owns the constant; CSRFile.
+    # read_triggers always returns exactly this many slots, unarmed
+    # slots carrying the disabled encoding tdata1 = 0xF << 60).
+    trigger_snapshot: List[TriggerData] = field(
+        default_factory=lambda: [
+            TriggerData(tdata1=0xF << 60) for _ in range(4)
+        ]
+    )
     mepc: int = 0
     sepc: int = 0
 
-    # --- F2 seam ------------------------------------------------------
-    # Back-reference to the live pyisa Instruction, used ONLY for
-    # compute() delegation in FUPool.  Not part of the static
-    # contract: a compiled engine has no pyisa object.
-    pyisa_inst: Any = None
+
+def codon_cl_python_only(arg=None):
+    """Marker for the codon_cl translator (see gen_engine):
+    a def carrying this decorator exists only in Python
+    land - the translator never walks its body and emits a
+    stub in its place. The bare form's stub returns the
+    return type's zero value; the string form
+    (@codon_cl_python_only("message")) makes the stub
+    raise AssertionError with that message instead - a
+    loud, named boundary rather than a silent zero."""
+    if callable(arg):
+        return arg
+
+    def wrap(fn):
+        return fn
+
+    return wrap
 
 
-def snapshot_from_pyisa(inst, mach_inst=0):
+@codon_cl_python_only
+def snapshot_from_pyisa(inst, mach_inst=0) -> Optional[InstSnapshot]:
     """Populate an InstSnapshot from a decoded pyisa Instruction.
 
     This is the one sanctioned place that reads the pyisa object
     through getattr: pyisa sets attributes per category, so each
     read carries the same default the model's read sites used.
+    The snapshot does NOT retain the object (no-handle contract,
+    2026-12-06): population is the object's last touch.
     """
     if inst is None:
         return None
@@ -118,7 +218,7 @@ def snapshot_from_pyisa(inst, mach_inst=0):
             mach_inst = int(getattr(_mv, "_value", _mv))
         except (TypeError, ValueError):
             mach_inst = 0
-    return InstSnapshot(
+    snap = InstSnapshot(
         category=getattr(inst, "category", "") or "",
         pyisa_class=type(inst).__name__,
         mnemonic=getattr(inst, "mnemonic", "") or "",
@@ -152,5 +252,13 @@ def snapshot_from_pyisa(inst, mach_inst=0):
         fault_addr=getattr(inst, "fault_addr", 0),
         fault_addr2=getattr(inst, "fault_addr2", 0),
         fault_inst=getattr(inst, "fault_inst", 0),
-        pyisa_inst=inst,
     )
+    if not snap.category:
+        # The decoder produced no instruction: pyisa's base
+        # Instruction (mnemonic "unknown") is the only
+        # category-less decode product.  Stamp the UNKNOWN
+        # class - decode failure is a class in the taxonomy,
+        # not an absence (see the module docstring).
+        snap.category = UNKNOWN_CATEGORY
+        snap.pyisa_class = UNKNOWN_CLASS
+    return snap

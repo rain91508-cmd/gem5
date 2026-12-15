@@ -19,6 +19,8 @@ from pyisa.riscv.runtime import (
     unsigned_dword,
     StackPointerReg,
     ReturnAddrReg,
+    A0Reg,
+    A1Reg,
     IllegalInstFault,
     BreakpointFault,
     NoFault,
@@ -579,7 +581,7 @@ def SIMM5(machInst):
 
 
 def SIMM3(machInst):
-    return bits(machInst, 12, 10)
+    return bits(machInst, 17, 15)
 
 
 def ZIMM_VSETVLI(machInst):
@@ -3117,12 +3119,12 @@ class Cm_jalt(Instruction):
 class Cm_mvsa01(Instruction):
     def __init__(self, machInst):
         super().__init__("cm_mvsa01", machInst)
-
+        self.IsInteger = True
         self.opClass = "IntAluOp"
-        self.numSrcRegs = 0
-        self.numDestRegs = 0
-        self.srcRegSpecs = []
-        self.destRegSpecs = []
+        self.numSrcRegs = 2
+        self.numDestRegs = 2
+        self.srcRegSpecs = ["A0Reg", "A1Reg"]
+        self.destRegSpecs = ["RP1", "RP2 + 8"]
         self.category = "ZCMP_MV"
 
     def execute(self, xc=None, trace_data=None):
@@ -3139,22 +3141,28 @@ class Cm_mvsa01(Instruction):
         if "operands" in dir():
             val_a0 = operands.src_val_0
             val_a1 = operands.src_val_1
+            Rp1b = val_a0
+            Rp2 = val_a1
             result_0 = val_a0
             result_1 = val_a1
         else:
             val_a0 = xc.get_int_reg(10)
             val_a1 = xc.get_int_reg(11)
-            xc.set_int_reg(rdrs1, val_a0)
-            xc.set_int_reg(rdrs2 + 8, val_a1)
+            Rp1b = val_a0
+            Rp2 = val_a1
             result_0 = val_a0
             result_1 = val_a1
 
         # Write destination operands
+        xc.set_int_reg(RP1(self.machInst), Rp1b)
+        xc.set_int_reg(RP2(self.machInst) + 8, Rp2)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass
+        a0 = operands.src_val_0
+        a1 = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
 
@@ -3167,20 +3175,20 @@ class Cm_mvsa01(Instruction):
         if "operands" in dir():
             val_a0 = operands.src_val_0
             val_a1 = operands.src_val_1
+            Rp1b = val_a0
+            Rp2 = val_a1
             result_0 = val_a0
             result_1 = val_a1
         else:
             val_a0 = xc.get_int_reg(10)
             val_a1 = xc.get_int_reg(11)
-            xc.set_int_reg(rdrs1, val_a0)
-            xc.set_int_reg(rdrs2 + 8, val_a1)
+            Rp1b = val_a0
+            Rp2 = val_a1
             result_0 = val_a0
             result_1 = val_a1
 
         # Construct and return result dataclass
-        _result = IntAluCmMVSAResult()
-        _result.result_0 = result_0
-        _result.result_1 = result_1
+        _result = IntAluCmMVSAResult(result_0=Rp1b, result_1=Rp2)
 
         return _result
 
@@ -3188,12 +3196,12 @@ class Cm_mvsa01(Instruction):
 class Cm_mva01s(Instruction):
     def __init__(self, machInst):
         super().__init__("cm_mva01s", machInst)
-
+        self.IsInteger = True
         self.opClass = "IntAluOp"
-        self.numSrcRegs = 0
-        self.numDestRegs = 0
-        self.srcRegSpecs = []
-        self.destRegSpecs = []
+        self.numSrcRegs = 2
+        self.numDestRegs = 2
+        self.srcRegSpecs = ["RP1", "RP2 + 8"]
+        self.destRegSpecs = ["A0Reg", "A1Reg"]
         self.category = "ZCMP_MV"
 
     def execute(self, xc=None, trace_data=None):
@@ -3210,22 +3218,28 @@ class Cm_mva01s(Instruction):
         if "operands" in dir():
             val_s0 = operands.src_val_0
             val_s1 = operands.src_val_1
+            a0 = val_s0
+            a1 = val_s1
             result_0 = val_s0
             result_1 = val_s1
         else:
             val_s0 = xc.get_int_reg(rdrs1)
             val_s1 = xc.get_int_reg(rdrs2 + 8)
-            xc.set_int_reg(10, val_s0)
-            xc.set_int_reg(11, val_s1)
+            a0 = val_s0
+            a1 = val_s1
             result_0 = val_s0
             result_1 = val_s1
 
         # Write destination operands
+        xc.set_int_reg(A0Reg(self.machInst), a0)
+        xc.set_int_reg(A1Reg(self.machInst), a1)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass
+        Rp1b = operands.src_val_0
+        Rp2 = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
 
@@ -3238,20 +3252,20 @@ class Cm_mva01s(Instruction):
         if "operands" in dir():
             val_s0 = operands.src_val_0
             val_s1 = operands.src_val_1
+            a0 = val_s0
+            a1 = val_s1
             result_0 = val_s0
             result_1 = val_s1
         else:
             val_s0 = xc.get_int_reg(rdrs1)
             val_s1 = xc.get_int_reg(rdrs2 + 8)
-            xc.set_int_reg(10, val_s0)
-            xc.set_int_reg(11, val_s1)
+            a0 = val_s0
+            a1 = val_s1
             result_0 = val_s0
             result_1 = val_s1
 
         # Construct and return result dataclass
-        _result = IntAluCmMVSAResult()
-        _result.result_0 = result_0
-        _result.result_1 = result_1
+        _result = IntAluCmMVSAResult(result_0=a0, result_1=a1)
 
         return _result
 
@@ -4412,7 +4426,7 @@ class Vlseg2e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4448,7 +4462,7 @@ class Vlseg3e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4484,7 +4498,7 @@ class Vlseg4e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4520,7 +4534,7 @@ class Vlseg5e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4556,7 +4570,7 @@ class Vlseg6e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4592,7 +4606,7 @@ class Vlseg7e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4628,7 +4642,7 @@ class Vlseg8e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4646,29 +4660,57 @@ class Vlseg8e8_v(Instruction):
 class Vl1re8_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vl1re8_v", machInst)
+        self.IsInteger = True
+        self.IsLoad = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
-        self.numDestRegs = 0
-        self.srcRegSpecs = []
-        self.destRegSpecs = []
+        self.opClass = "MemReadOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_LOAD"
+        self.numSrcRegs = 1
+        self.numDestRegs = 1
+        self.srcRegSpecs = ["RS1"]
+        self.destRegSpecs = ["VD"]
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector whole-register load (1 register(s), 8-bit elements)
+        vd = VD(self.machInst)
+        rs1 = RS1(self.machInst)
+        base_addr = xc.get_int_reg(rs1)
+        eew = 8
+        eewb = 1
+        for i in range(16):
+            addr = base_addr + i * eewb
+            elem_val = xc.read_memory(addr, eewb)
+            xc.write_vec_element(vd, i, eew, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector whole-register load (1 register(s), 8-bit elements)
+        vd = VD(self.machInst)
+        rs1 = RS1(self.machInst)
+        base_addr = operands.scalar_val
+        eew = 8
+        eewb = 1
+        for i in range(16):
+            addr = base_addr + i * eewb
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            elem_val = 0
+            None
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -4676,7 +4718,7 @@ class Vl1re8_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vl2re8_v(Instruction):
@@ -4700,7 +4742,7 @@ class Vl2re8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4736,7 +4778,7 @@ class Vl4re8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4772,7 +4814,7 @@ class Vl8re8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4790,29 +4832,55 @@ class Vl8re8_v(Instruction):
 class Vlm_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vlm_v", machInst)
+        self.IsInteger = True
+        self.IsLoad = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
-        self.numDestRegs = 0
-        self.srcRegSpecs = []
-        self.destRegSpecs = []
+        self.opClass = "MemReadOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_LOAD"
+        self.numSrcRegs = 1
+        self.numDestRegs = 1
+        self.srcRegSpecs = ["RS1"]
+        self.destRegSpecs = ["VD"]
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector mask load (byte-granular, ceil(vl/8) bytes)
+        vd = VD(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = xc.get_vl()
+        base_addr = xc.get_int_reg(rs1)
+        nbytes = (vl + 7) // 8
+        for i in range(nbytes):
+            elem_val = xc.read_memory(base_addr + i, 1)
+            xc.write_vec_element(vd, i, 8, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector mask load (byte-granular, ceil(vl/8) bytes)
+        vd = VD(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        base_addr = operands.scalar_val
+        nbytes = (vl + 7) // 8
+        for i in range(nbytes):
+            eff_addrs.append(base_addr + i)
+            elem_sizes.append(1)
+            elem_val = 0
+            None
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -4820,7 +4888,7 @@ class Vlm_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vle8ff_v(Instruction):
@@ -4912,7 +4980,7 @@ class Vlseg2e8ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4948,7 +5016,7 @@ class Vlseg3e8ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -4984,7 +5052,7 @@ class Vlseg4e8ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -5020,7 +5088,7 @@ class Vlseg5e8ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -5056,7 +5124,7 @@ class Vlseg6e8ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -5092,7 +5160,7 @@ class Vlseg7e8ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -5128,7 +5196,7 @@ class Vlseg8e8ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -5265,7 +5333,7 @@ class Vlse8_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 8
         eewb = 1
         for i in range(vl):
@@ -5337,7 +5405,7 @@ class Vlsseg2e8_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 8
         eewb = 1
         for i in range(vl):
@@ -5410,7 +5478,7 @@ class Vlsseg3e8_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 8
         eewb = 1
         for i in range(vl):
@@ -5483,7 +5551,7 @@ class Vlsseg4e8_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 8
         eewb = 1
         for i in range(vl):
@@ -5556,7 +5624,7 @@ class Vlsseg5e8_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 8
         eewb = 1
         for i in range(vl):
@@ -5629,7 +5697,7 @@ class Vlsseg6e8_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 8
         eewb = 1
         for i in range(vl):
@@ -5702,7 +5770,7 @@ class Vlsseg7e8_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 8
         eewb = 1
         for i in range(vl):
@@ -5775,7 +5843,7 @@ class Vlsseg8e8_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 8
         eewb = 1
         for i in range(vl):
@@ -5960,7 +6028,7 @@ class Vlseg2e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -5996,7 +6064,7 @@ class Vlseg3e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6032,7 +6100,7 @@ class Vlseg4e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6068,7 +6136,7 @@ class Vlseg5e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6104,7 +6172,7 @@ class Vlseg6e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6140,7 +6208,7 @@ class Vlseg7e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6176,7 +6244,7 @@ class Vlseg8e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6534,7 +6602,7 @@ class Vlseg2e16ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6570,7 +6638,7 @@ class Vlseg3e16ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6606,7 +6674,7 @@ class Vlseg4e16ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6642,7 +6710,7 @@ class Vlseg5e16ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6678,7 +6746,7 @@ class Vlseg6e16ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6714,7 +6782,7 @@ class Vlseg7e16ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6750,7 +6818,7 @@ class Vlseg8e16ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -6887,7 +6955,7 @@ class Vlse16_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 16
         eewb = 2
         for i in range(vl):
@@ -6959,7 +7027,7 @@ class Vlsseg2e16_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 16
         eewb = 2
         for i in range(vl):
@@ -7032,7 +7100,7 @@ class Vlsseg3e16_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 16
         eewb = 2
         for i in range(vl):
@@ -7105,7 +7173,7 @@ class Vlsseg4e16_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 16
         eewb = 2
         for i in range(vl):
@@ -7178,7 +7246,7 @@ class Vlsseg5e16_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 16
         eewb = 2
         for i in range(vl):
@@ -7251,7 +7319,7 @@ class Vlsseg6e16_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 16
         eewb = 2
         for i in range(vl):
@@ -7324,7 +7392,7 @@ class Vlsseg7e16_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 16
         eewb = 2
         for i in range(vl):
@@ -7397,7 +7465,7 @@ class Vlsseg8e16_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 16
         eewb = 2
         for i in range(vl):
@@ -7582,7 +7650,7 @@ class Vlseg2e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -7618,7 +7686,7 @@ class Vlseg3e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -7654,7 +7722,7 @@ class Vlseg4e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -7690,7 +7758,7 @@ class Vlseg5e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -7726,7 +7794,7 @@ class Vlseg6e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -7762,7 +7830,7 @@ class Vlseg7e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -7798,7 +7866,7 @@ class Vlseg8e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -8156,7 +8224,7 @@ class Vlseg2e32ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -8192,7 +8260,7 @@ class Vlseg3e32ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -8228,7 +8296,7 @@ class Vlseg4e32ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -8264,7 +8332,7 @@ class Vlseg5e32ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -8300,7 +8368,7 @@ class Vlseg6e32ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -8336,7 +8404,7 @@ class Vlseg7e32ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -8372,7 +8440,7 @@ class Vlseg8e32ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -8509,7 +8577,7 @@ class Vlse32_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 32
         eewb = 4
         for i in range(vl):
@@ -8581,7 +8649,7 @@ class Vlsseg2e32_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 32
         eewb = 4
         for i in range(vl):
@@ -8654,7 +8722,7 @@ class Vlsseg3e32_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 32
         eewb = 4
         for i in range(vl):
@@ -8727,7 +8795,7 @@ class Vlsseg4e32_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 32
         eewb = 4
         for i in range(vl):
@@ -8800,7 +8868,7 @@ class Vlsseg5e32_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 32
         eewb = 4
         for i in range(vl):
@@ -8873,7 +8941,7 @@ class Vlsseg6e32_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 32
         eewb = 4
         for i in range(vl):
@@ -8946,7 +9014,7 @@ class Vlsseg7e32_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 32
         eewb = 4
         for i in range(vl):
@@ -9019,7 +9087,7 @@ class Vlsseg8e32_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 32
         eewb = 4
         for i in range(vl):
@@ -9204,7 +9272,7 @@ class Vlseg2e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9240,7 +9308,7 @@ class Vlseg3e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9276,7 +9344,7 @@ class Vlseg4e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9312,7 +9380,7 @@ class Vlseg5e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9348,7 +9416,7 @@ class Vlseg6e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9384,7 +9452,7 @@ class Vlseg7e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9420,7 +9488,7 @@ class Vlseg8e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9778,7 +9846,7 @@ class Vlseg2e64ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9814,7 +9882,7 @@ class Vlseg3e64ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9850,7 +9918,7 @@ class Vlseg4e64ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9886,7 +9954,7 @@ class Vlseg5e64ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9922,7 +9990,7 @@ class Vlseg6e64ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9958,7 +10026,7 @@ class Vlseg7e64ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -9994,7 +10062,7 @@ class Vlseg8e64ff_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -10131,7 +10199,7 @@ class Vlse64_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 64
         eewb = 8
         for i in range(vl):
@@ -10203,7 +10271,7 @@ class Vlsseg2e64_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 64
         eewb = 8
         for i in range(vl):
@@ -10276,7 +10344,7 @@ class Vlsseg3e64_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 64
         eewb = 8
         for i in range(vl):
@@ -10349,7 +10417,7 @@ class Vlsseg4e64_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 64
         eewb = 8
         for i in range(vl):
@@ -10422,7 +10490,7 @@ class Vlsseg5e64_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 64
         eewb = 8
         for i in range(vl):
@@ -10495,7 +10563,7 @@ class Vlsseg6e64_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 64
         eewb = 8
         for i in range(vl):
@@ -10568,7 +10636,7 @@ class Vlsseg7e64_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 64
         eewb = 8
         for i in range(vl):
@@ -10641,7 +10709,7 @@ class Vlsseg8e64_v(Instruction):
         rs2 = RS2(self.machInst)
         vl = operands.vl
         base_addr = operands.scalar_val
-        stride = operands.scalar_val
+        stride = operands.src_val_1
         eew = 64
         eewb = 8
         for i in range(vl):
@@ -13625,7 +13693,7 @@ class Vsseg2e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -13661,7 +13729,7 @@ class Vsseg3e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -13697,7 +13765,7 @@ class Vsseg4e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -13733,7 +13801,7 @@ class Vsseg5e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -13769,7 +13837,7 @@ class Vsseg6e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -13805,7 +13873,7 @@ class Vsseg7e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -13841,7 +13909,7 @@ class Vsseg8e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -13877,7 +13945,7 @@ class Vs1r_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -13913,7 +13981,7 @@ class Vs2r_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -13949,7 +14017,7 @@ class Vs4r_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -13985,7 +14053,7 @@ class Vs8r_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14003,29 +14071,55 @@ class Vs8r_v(Instruction):
 class Vsm_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsm_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 2
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector mask store (byte-granular, ceil(vl/8) bytes)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = xc.get_vl()
+        base_addr = xc.get_int_reg(rs1)
+        nbytes = (vl + 7) // 8
+        for i in range(nbytes):
+            elem_val = xc.read_vec_element(vs3, i, 8)
+            xc.write_memory(base_addr + i, 1, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector mask store (byte-granular, ceil(vl/8) bytes)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        base_addr = operands.scalar_val
+        nbytes = (vl + 7) // 8
+        for i in range(nbytes):
+            elem_val = operands.vec_src_0.get_element(i, 8)
+            eff_addrs.append(base_addr + i)
+            elem_sizes.append(1)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -14033,35 +14127,73 @@ class Vsm_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vsuxei8_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsuxei8_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "VS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector indexed unordered store (8-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = xc.get_vl()
+        vtype = xc.get_vtype()
+        sew = get_sew_from_vtype(vtype)
+        base_addr = xc.get_int_reg(rs1)
+        eew = 8
+        eewb = sew // 8
+        for i in range(vl):
+            idx = xc.read_vec_element(vs2, i, eew)
+            addr = base_addr + idx
+            elem_val = xc.read_vec_element(vs3, i, sew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector indexed unordered store (8-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        base_addr = operands.scalar_val
+        eew = 8
+        eewb = sew // 8
+        for i in range(vl):
+            idx = operands.vec_src_1.get_element(i, eew)
+            addr = base_addr + idx
+            elem_val = operands.vec_src_0.get_element(i, sew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -14069,35 +14201,70 @@ class Vsuxei8_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vsse8_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsse8_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "RS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector strided store (8-bit elements)
+        rs1 = RS1(self.machInst)
+        rs2 = RS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = xc.get_vl()
+        base_addr = xc.get_int_reg(rs1)
+        stride = xc.get_int_reg(rs2)
+        eew = 8
+        eewb = 1
+        for i in range(vl):
+            addr = base_addr + i * stride
+            elem_val = xc.read_vec_element(vs3, i, eew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector strided store (8-bit elements)
+        rs1 = RS1(self.machInst)
+        rs2 = RS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        base_addr = operands.scalar_val
+        stride = operands.src_val_1
+        eew = 8
+        eewb = 1
+        for i in range(vl):
+            addr = base_addr + i * stride
+            elem_val = operands.vec_src_0.get_element(i, eew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -14105,7 +14272,7 @@ class Vsse8_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vssseg2e8_v(Instruction):
@@ -14129,7 +14296,7 @@ class Vssseg2e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14165,7 +14332,7 @@ class Vssseg3e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14201,7 +14368,7 @@ class Vssseg4e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14237,7 +14404,7 @@ class Vssseg5e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14273,7 +14440,7 @@ class Vssseg6e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14309,7 +14476,7 @@ class Vssseg7e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14345,7 +14512,7 @@ class Vssseg8e8_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14363,29 +14530,67 @@ class Vssseg8e8_v(Instruction):
 class Vsoxei8_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsoxei8_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "VS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector indexed ordered store (8-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = xc.get_vl()
+        vtype = xc.get_vtype()
+        sew = get_sew_from_vtype(vtype)
+        base_addr = xc.get_int_reg(rs1)
+        eew = 8
+        eewb = sew // 8
+        for i in range(vl):
+            idx = xc.read_vec_element(vs2, i, eew)
+            addr = base_addr + idx
+            elem_val = xc.read_vec_element(vs3, i, sew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector indexed ordered store (8-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        base_addr = operands.scalar_val
+        eew = 8
+        eewb = sew // 8
+        for i in range(vl):
+            idx = operands.vec_src_1.get_element(i, eew)
+            addr = base_addr + idx
+            elem_val = operands.vec_src_0.get_element(i, sew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -14393,7 +14598,7 @@ class Vsoxei8_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vse16_v(Instruction):
@@ -14483,7 +14688,7 @@ class Vsseg2e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14519,7 +14724,7 @@ class Vsseg3e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14555,7 +14760,7 @@ class Vsseg4e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14591,7 +14796,7 @@ class Vsseg5e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14627,7 +14832,7 @@ class Vsseg6e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14663,7 +14868,7 @@ class Vsseg7e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14699,7 +14904,7 @@ class Vsseg8e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14717,29 +14922,67 @@ class Vsseg8e16_v(Instruction):
 class Vsuxei16_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsuxei16_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "VS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector indexed unordered store (16-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = xc.get_vl()
+        vtype = xc.get_vtype()
+        sew = get_sew_from_vtype(vtype)
+        base_addr = xc.get_int_reg(rs1)
+        eew = 16
+        eewb = sew // 8
+        for i in range(vl):
+            idx = xc.read_vec_element(vs2, i, eew)
+            addr = base_addr + idx
+            elem_val = xc.read_vec_element(vs3, i, sew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector indexed unordered store (16-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        base_addr = operands.scalar_val
+        eew = 16
+        eewb = sew // 8
+        for i in range(vl):
+            idx = operands.vec_src_1.get_element(i, eew)
+            addr = base_addr + idx
+            elem_val = operands.vec_src_0.get_element(i, sew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -14747,35 +14990,70 @@ class Vsuxei16_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vsse16_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsse16_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "RS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector strided store (16-bit elements)
+        rs1 = RS1(self.machInst)
+        rs2 = RS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = xc.get_vl()
+        base_addr = xc.get_int_reg(rs1)
+        stride = xc.get_int_reg(rs2)
+        eew = 16
+        eewb = 2
+        for i in range(vl):
+            addr = base_addr + i * stride
+            elem_val = xc.read_vec_element(vs3, i, eew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector strided store (16-bit elements)
+        rs1 = RS1(self.machInst)
+        rs2 = RS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        base_addr = operands.scalar_val
+        stride = operands.src_val_1
+        eew = 16
+        eewb = 2
+        for i in range(vl):
+            addr = base_addr + i * stride
+            elem_val = operands.vec_src_0.get_element(i, eew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -14783,7 +15061,7 @@ class Vsse16_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vssseg2e16_v(Instruction):
@@ -14807,7 +15085,7 @@ class Vssseg2e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14843,7 +15121,7 @@ class Vssseg3e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14879,7 +15157,7 @@ class Vssseg4e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14915,7 +15193,7 @@ class Vssseg5e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14951,7 +15229,7 @@ class Vssseg6e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -14987,7 +15265,7 @@ class Vssseg7e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15023,7 +15301,7 @@ class Vssseg8e16_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15041,29 +15319,67 @@ class Vssseg8e16_v(Instruction):
 class Vsoxei16_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsoxei16_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "VS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector indexed ordered store (16-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = xc.get_vl()
+        vtype = xc.get_vtype()
+        sew = get_sew_from_vtype(vtype)
+        base_addr = xc.get_int_reg(rs1)
+        eew = 16
+        eewb = sew // 8
+        for i in range(vl):
+            idx = xc.read_vec_element(vs2, i, eew)
+            addr = base_addr + idx
+            elem_val = xc.read_vec_element(vs3, i, sew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector indexed ordered store (16-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        base_addr = operands.scalar_val
+        eew = 16
+        eewb = sew // 8
+        for i in range(vl):
+            idx = operands.vec_src_1.get_element(i, eew)
+            addr = base_addr + idx
+            elem_val = operands.vec_src_0.get_element(i, sew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -15071,7 +15387,7 @@ class Vsoxei16_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vse32_v(Instruction):
@@ -15161,7 +15477,7 @@ class Vsseg2e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15197,7 +15513,7 @@ class Vsseg3e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15233,7 +15549,7 @@ class Vsseg4e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15269,7 +15585,7 @@ class Vsseg5e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15305,7 +15621,7 @@ class Vsseg6e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15341,7 +15657,7 @@ class Vsseg7e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15377,7 +15693,7 @@ class Vsseg8e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15395,29 +15711,67 @@ class Vsseg8e32_v(Instruction):
 class Vsuxei32_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsuxei32_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "VS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector indexed unordered store (32-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = xc.get_vl()
+        vtype = xc.get_vtype()
+        sew = get_sew_from_vtype(vtype)
+        base_addr = xc.get_int_reg(rs1)
+        eew = 32
+        eewb = sew // 8
+        for i in range(vl):
+            idx = xc.read_vec_element(vs2, i, eew)
+            addr = base_addr + idx
+            elem_val = xc.read_vec_element(vs3, i, sew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector indexed unordered store (32-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        base_addr = operands.scalar_val
+        eew = 32
+        eewb = sew // 8
+        for i in range(vl):
+            idx = operands.vec_src_1.get_element(i, eew)
+            addr = base_addr + idx
+            elem_val = operands.vec_src_0.get_element(i, sew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -15425,35 +15779,70 @@ class Vsuxei32_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vsse32_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsse32_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "RS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector strided store (32-bit elements)
+        rs1 = RS1(self.machInst)
+        rs2 = RS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = xc.get_vl()
+        base_addr = xc.get_int_reg(rs1)
+        stride = xc.get_int_reg(rs2)
+        eew = 32
+        eewb = 4
+        for i in range(vl):
+            addr = base_addr + i * stride
+            elem_val = xc.read_vec_element(vs3, i, eew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector strided store (32-bit elements)
+        rs1 = RS1(self.machInst)
+        rs2 = RS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        base_addr = operands.scalar_val
+        stride = operands.src_val_1
+        eew = 32
+        eewb = 4
+        for i in range(vl):
+            addr = base_addr + i * stride
+            elem_val = operands.vec_src_0.get_element(i, eew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -15461,7 +15850,7 @@ class Vsse32_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vssseg2e32_v(Instruction):
@@ -15485,7 +15874,7 @@ class Vssseg2e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15521,7 +15910,7 @@ class Vssseg3e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15557,7 +15946,7 @@ class Vssseg4e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15593,7 +15982,7 @@ class Vssseg5e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15629,7 +16018,7 @@ class Vssseg6e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15665,7 +16054,7 @@ class Vssseg7e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15701,7 +16090,7 @@ class Vssseg8e32_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15719,29 +16108,67 @@ class Vssseg8e32_v(Instruction):
 class Vsoxei32_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsoxei32_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "VS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector indexed ordered store (32-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = xc.get_vl()
+        vtype = xc.get_vtype()
+        sew = get_sew_from_vtype(vtype)
+        base_addr = xc.get_int_reg(rs1)
+        eew = 32
+        eewb = sew // 8
+        for i in range(vl):
+            idx = xc.read_vec_element(vs2, i, eew)
+            addr = base_addr + idx
+            elem_val = xc.read_vec_element(vs3, i, sew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector indexed ordered store (32-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        base_addr = operands.scalar_val
+        eew = 32
+        eewb = sew // 8
+        for i in range(vl):
+            idx = operands.vec_src_1.get_element(i, eew)
+            addr = base_addr + idx
+            elem_val = operands.vec_src_0.get_element(i, sew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -15749,7 +16176,7 @@ class Vsoxei32_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vse64_v(Instruction):
@@ -15839,7 +16266,7 @@ class Vsseg2e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15875,7 +16302,7 @@ class Vsseg3e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15911,7 +16338,7 @@ class Vsseg4e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15947,7 +16374,7 @@ class Vsseg5e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -15983,7 +16410,7 @@ class Vsseg6e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -16019,7 +16446,7 @@ class Vsseg7e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -16055,7 +16482,7 @@ class Vsseg8e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -16073,29 +16500,67 @@ class Vsseg8e64_v(Instruction):
 class Vsuxei64_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsuxei64_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "VS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector indexed unordered store (64-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = xc.get_vl()
+        vtype = xc.get_vtype()
+        sew = get_sew_from_vtype(vtype)
+        base_addr = xc.get_int_reg(rs1)
+        eew = 64
+        eewb = sew // 8
+        for i in range(vl):
+            idx = xc.read_vec_element(vs2, i, eew)
+            addr = base_addr + idx
+            elem_val = xc.read_vec_element(vs3, i, sew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector indexed unordered store (64-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        base_addr = operands.scalar_val
+        eew = 64
+        eewb = sew // 8
+        for i in range(vl):
+            idx = operands.vec_src_1.get_element(i, eew)
+            addr = base_addr + idx
+            elem_val = operands.vec_src_0.get_element(i, sew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -16103,35 +16568,70 @@ class Vsuxei64_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vsse64_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsse64_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "RS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector strided store (64-bit elements)
+        rs1 = RS1(self.machInst)
+        rs2 = RS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = xc.get_vl()
+        base_addr = xc.get_int_reg(rs1)
+        stride = xc.get_int_reg(rs2)
+        eew = 64
+        eewb = 8
+        for i in range(vl):
+            addr = base_addr + i * stride
+            elem_val = xc.read_vec_element(vs3, i, eew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector strided store (64-bit elements)
+        rs1 = RS1(self.machInst)
+        rs2 = RS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        base_addr = operands.scalar_val
+        stride = operands.src_val_1
+        eew = 64
+        eewb = 8
+        for i in range(vl):
+            addr = base_addr + i * stride
+            elem_val = operands.vec_src_0.get_element(i, eew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -16139,7 +16639,7 @@ class Vsse64_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Vssseg2e64_v(Instruction):
@@ -16163,7 +16663,7 @@ class Vssseg2e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -16199,7 +16699,7 @@ class Vssseg3e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -16235,7 +16735,7 @@ class Vssseg4e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -16271,7 +16771,7 @@ class Vssseg5e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -16307,7 +16807,7 @@ class Vssseg6e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -16343,7 +16843,7 @@ class Vssseg7e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -16379,7 +16879,7 @@ class Vssseg8e64_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         pass
 
@@ -16397,29 +16897,67 @@ class Vssseg8e64_v(Instruction):
 class Vsoxei64_v(Instruction):
     def __init__(self, machInst):
         super().__init__("vsoxei64_v", machInst)
+        self.IsInteger = True
+        self.IsStore = True
         self.IsVector = True
-        self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
-        self.numSrcRegs = 0
+        self.opClass = "MemWriteOp"
+        self.category = "VEC_LSU_UNIT_STRIDE_STORE"
+        self.numSrcRegs = 3
         self.numDestRegs = 0
-        self.srcRegSpecs = []
+        self.srcRegSpecs = ["RS1", "VS2", "VS3"]
         self.destRegSpecs = []
 
     def execute(self, xc=None, trace_data=None):
 
-        pass
+        # Vector indexed ordered store (64-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = xc.get_vl()
+        vtype = xc.get_vtype()
+        sew = get_sew_from_vtype(vtype)
+        base_addr = xc.get_int_reg(rs1)
+        eew = 64
+        eewb = sew // 8
+        for i in range(vl):
+            idx = xc.read_vec_element(vs2, i, eew)
+            addr = base_addr + idx
+            elem_val = xc.read_vec_element(vs3, i, sew)
+            xc.write_memory(addr, eewb, elem_val)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
         result_vec = VecBits(0, 128, 8)
+        eff_addrs = []
+        elem_sizes = []
+        store_data = []
 
-        pass
+        # Vector indexed ordered store (64-bit indices)
+        vs3 = VS3(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        base_addr = operands.scalar_val
+        eew = 64
+        eewb = sew // 8
+        for i in range(vl):
+            idx = operands.vec_src_1.get_element(i, eew)
+            addr = base_addr + idx
+            elem_val = operands.vec_src_0.get_element(i, sew)
+            eff_addrs.append(addr)
+            elem_sizes.append(eewb)
+            store_data.append(elem_val)
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecLsuUnitStrideStoreResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data
+        )
 
         return _result
 
@@ -16427,7 +16965,7 @@ class Vsoxei64_v(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return LsuEaResult()
 
 
 class Lr_w(Instruction):
@@ -29192,7 +29730,7 @@ class Vadd_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector add VV
         vd = VD(self.machInst)
@@ -29251,7 +29789,7 @@ class Vandn_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector AND-NOT VV
         vd = VD(self.machInst)
@@ -29311,7 +29849,7 @@ class Vsub_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector subtract VV
         vd = VD(self.machInst)
@@ -29370,7 +29908,7 @@ class Vminu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector unsigned min VV
         vd = VD(self.machInst)
@@ -29432,7 +29970,7 @@ class Vmin_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector signed min VV
         vd = VD(self.machInst)
@@ -29494,7 +30032,7 @@ class Vmaxu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector unsigned max VV
         vd = VD(self.machInst)
@@ -29556,7 +30094,7 @@ class Vmax_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector signed max VV
         vd = VD(self.machInst)
@@ -29618,7 +30156,7 @@ class Vand_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector AND VV
         vd = VD(self.machInst)
@@ -29676,7 +30214,7 @@ class Vor_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector OR VV
         vd = VD(self.machInst)
@@ -29734,7 +30272,7 @@ class Vxor_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector XOR VV
         vd = VD(self.machInst)
@@ -29795,7 +30333,7 @@ class Vrgather_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector gather VV
         vd = VD(self.machInst)
@@ -29859,7 +30397,7 @@ class Vrgatherei16_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector gather ei16 VV
         vd = VD(self.machInst)
@@ -29923,7 +30461,7 @@ class Vadc_vvm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector add with carry VVM
         vd = VD(self.machInst)
@@ -29986,7 +30524,7 @@ class Vsbc_vvm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector subtract with borrow VVM
         vd = VD(self.machInst)
@@ -30048,7 +30586,7 @@ class Vror_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector rotate right VV
         vd = VD(self.machInst)
@@ -30110,7 +30648,7 @@ class Vrol_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector rotate left VV
         vd = VD(self.machInst)
@@ -30171,7 +30709,7 @@ class Vmerge_vvm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector merge VVM
         vd = VD(self.machInst)
@@ -30227,7 +30765,7 @@ class Vmv_v_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector move V->V
         vd = VD(self.machInst)
@@ -30285,7 +30823,7 @@ class Vsaddu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating add unsigned VV
         vd = VD(self.machInst)
@@ -30356,7 +30894,7 @@ class Vsadd_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating add signed VV
         vd = VD(self.machInst)
@@ -30426,7 +30964,7 @@ class Vssubu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating subtract unsigned VV
         vd = VD(self.machInst)
@@ -30496,7 +31034,7 @@ class Vssub_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating subtract signed VV
         vd = VD(self.machInst)
@@ -30575,7 +31113,7 @@ class Vsmul_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating multiply VV (simplified)
         vd = VD(self.machInst)
@@ -30646,7 +31184,7 @@ class Vsll_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector shift left logical VV
         vd = VD(self.machInst)
@@ -30707,7 +31245,7 @@ class Vsrl_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector shift right logical VV
         vd = VD(self.machInst)
@@ -30770,7 +31308,7 @@ class Vsra_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector shift right arithmetic VV
         vd = VD(self.machInst)
@@ -30835,7 +31373,7 @@ class Vssrl_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating shift right logical VV
         vd = VD(self.machInst)
@@ -30901,7 +31439,7 @@ class Vssra_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating shift right arithmetic VV
         vd = VD(self.machInst)
@@ -30964,7 +31502,7 @@ class Vwredsumu_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening reduction unsigned sum
         vd = VD(self.machInst)
@@ -31023,7 +31561,7 @@ class Vwredsum_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening reduction signed sum
         vd = VD(self.machInst)
@@ -31084,7 +31622,7 @@ class Vmadc_vvm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask add with carry VVM
         vd = VD(self.machInst)
@@ -31145,7 +31683,7 @@ class Vmadc_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask add with carry VV
         vd = VD(self.machInst)
@@ -31205,7 +31743,7 @@ class Vmsbc_vvm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask subtract with borrow VVM
         vd = VD(self.machInst)
@@ -31264,7 +31802,7 @@ class Vmsbc_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask subtract with borrow VV
         vd = VD(self.machInst)
@@ -31322,7 +31860,7 @@ class Vmseq_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if equal VV
         vd = VD(self.machInst)
@@ -31380,7 +31918,7 @@ class Vmsne_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if not equal VV
         vd = VD(self.machInst)
@@ -31438,7 +31976,7 @@ class Vmsltu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if less than unsigned VV
         vd = VD(self.machInst)
@@ -31499,7 +32037,7 @@ class Vmslt_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if less than signed VV
         vd = VD(self.machInst)
@@ -31560,7 +32098,7 @@ class Vmsleu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if less than or equal unsigned VV
         vd = VD(self.machInst)
@@ -31621,7 +32159,7 @@ class Vmsle_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if less than or equal signed VV
         vd = VD(self.machInst)
@@ -31684,7 +32222,7 @@ class Vnsrl_wv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing shift right logical WV
         vd = VD(self.machInst)
@@ -31750,7 +32288,7 @@ class Vnsra_wv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing shift right arithmetic WV
         vd = VD(self.machInst)
@@ -31820,7 +32358,7 @@ class Vnclipu_wv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing unsigned clip WV
         vd = VD(self.machInst)
@@ -31898,7 +32436,7 @@ class Vnclip_wv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing signed clip WV
         vd = VD(self.machInst)
@@ -31972,7 +32510,7 @@ class Vwsll_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening shift left logical VV
         vd = VD(self.machInst)
@@ -32035,7 +32573,7 @@ class Vfadd_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float add VV
         vd = VD(self.machInst)
@@ -32098,7 +32636,7 @@ class Vfsub_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float sub VV
         vd = VD(self.machInst)
@@ -32161,7 +32699,7 @@ class Vfmin_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float min VV
         vd = VD(self.machInst)
@@ -32224,7 +32762,7 @@ class Vfmax_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float max VV
         vd = VD(self.machInst)
@@ -32287,7 +32825,7 @@ class Vfsgnj_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float sign inject VV
         vd = VD(self.machInst)
@@ -32350,7 +32888,7 @@ class Vfsgnjn_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float sign inject negate VV
         vd = VD(self.machInst)
@@ -32414,7 +32952,7 @@ class Vfsgnjx_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float sign inject xor VV
         vd = VD(self.machInst)
@@ -32477,7 +33015,7 @@ class Vfredusum_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float reduction unordered sum
         vd = VD(self.machInst)
@@ -32538,7 +33076,7 @@ class Vfredosum_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float reduction ordered sum
         vd = VD(self.machInst)
@@ -32600,7 +33138,7 @@ class Vfredmin_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float reduction min
         vd = VD(self.machInst)
@@ -32663,7 +33201,7 @@ class Vfredmax_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float reduction max
         vd = VD(self.machInst)
@@ -32697,11 +33235,11 @@ class Vfmv_f_s(Instruction):
         self.IsFloating = True
         self.IsVector = True
         self.opClass = "FloatAddOp"
-        self.category = "VEC_ALU_VV"
+        self.category = "VEC_EXTRACT_TO_SCALAR"
         self.numSrcRegs = 1
-        self.numDestRegs = 0
+        self.numDestRegs = 1
         self.srcRegSpecs = ["VS2"]
-        self.destRegSpecs = []
+        self.destRegSpecs = ["FD"]
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32729,7 +33267,7 @@ class Vfmv_f_s(Instruction):
         val = operands.vec_src_1.get_element(0, sew)
         result_0 = val
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecExtractToScalarResult(result_0=result_0)
 
         return _result
 
@@ -32737,7 +33275,7 @@ class Vfmv_f_s(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return VecExtractToScalarResult(result_0=Fd)
 
 
 class Vfcvt_xu_f_v(Instruction):
@@ -32775,7 +33313,7 @@ class Vfcvt_xu_f_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float to unsigned int convert
         vd = VD(self.machInst)
@@ -32838,7 +33376,7 @@ class Vfcvt_x_f_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float to signed int convert
         vd = VD(self.machInst)
@@ -32898,7 +33436,7 @@ class Vfcvt_f_xu_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector unsigned int to float convert
         vd = VD(self.machInst)
@@ -32957,7 +33495,7 @@ class Vfcvt_f_x_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector signed int to float convert
         vd = VD(self.machInst)
@@ -33019,7 +33557,7 @@ class Vfcvt_rtz_xu_f_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float to unsigned int convert round-to-zero
         vd = VD(self.machInst)
@@ -33082,7 +33620,7 @@ class Vfcvt_rtz_x_f_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float to signed int convert round-to-zero
         vd = VD(self.machInst)
@@ -33146,7 +33684,7 @@ class Vfwcvt_xu_f_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening float to unsigned int convert
         vd = VD(self.machInst)
@@ -33211,7 +33749,7 @@ class Vfwcvt_x_f_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening float to signed int convert
         vd = VD(self.machInst)
@@ -33273,7 +33811,7 @@ class Vfwcvt_f_xu_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned int to float convert
         vd = VD(self.machInst)
@@ -33334,7 +33872,7 @@ class Vfwcvt_f_x_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed int to float convert
         vd = VD(self.machInst)
@@ -33395,7 +33933,7 @@ class Vfwcvt_f_f_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening float to float convert
         vd = VD(self.machInst)
@@ -33457,7 +33995,7 @@ class Vfwcvt_rtz_xu_f_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening float to unsigned int convert RTZ
         vd = VD(self.machInst)
@@ -33522,7 +34060,7 @@ class Vfwcvt_rtz_x_f_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening float to signed int convert RTZ
         vd = VD(self.machInst)
@@ -33587,7 +34125,7 @@ class Vfncvt_xu_f_w(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing float to unsigned int convert
         vd = VD(self.machInst)
@@ -33652,7 +34190,7 @@ class Vfncvt_x_f_w(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing float to signed int convert
         vd = VD(self.machInst)
@@ -33714,7 +34252,7 @@ class Vfncvt_f_xu_w(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing unsigned int to float convert
         vd = VD(self.machInst)
@@ -33775,7 +34313,7 @@ class Vfncvt_f_x_w(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing signed int to float convert
         vd = VD(self.machInst)
@@ -33836,7 +34374,7 @@ class Vfncvt_f_f_w(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing float to float convert
         vd = VD(self.machInst)
@@ -33895,7 +34433,7 @@ class Vfncvt_rod_f_f_w(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing float to float convert (rod)
         vd = VD(self.machInst)
@@ -33957,7 +34495,7 @@ class Vfncvt_rtz_xu_f_w(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing float to unsigned int convert RTZ
         vd = VD(self.machInst)
@@ -34022,7 +34560,7 @@ class Vfncvt_rtz_x_f_w(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing float to signed int convert RTZ
         vd = VD(self.machInst)
@@ -34085,7 +34623,7 @@ class Vfsqrt_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float square root
         vd = VD(self.machInst)
@@ -34146,7 +34684,7 @@ class Vfrsqrt7_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float reciprocal square root estimate
         vd = VD(self.machInst)
@@ -34205,7 +34743,7 @@ class Vfrec7_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float reciprocal estimate
         vd = VD(self.machInst)
@@ -34275,7 +34813,7 @@ class Vfclass_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float classify
         vd = VD(self.machInst)
@@ -34348,7 +34886,7 @@ class Vmfeq_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mask set if equal VV
         vd = VD(self.machInst)
@@ -34411,7 +34949,7 @@ class Vmfle_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mask set if less than or equal VV
         vd = VD(self.machInst)
@@ -34474,7 +35012,7 @@ class Vmflt_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mask set if less than VV
         vd = VD(self.machInst)
@@ -34537,7 +35075,7 @@ class Vmfne_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mask set if not equal VV
         vd = VD(self.machInst)
@@ -34600,7 +35138,7 @@ class Vfdiv_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float div VV
         vd = VD(self.machInst)
@@ -34663,7 +35201,7 @@ class Vfmul_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mul VV
         vd = VD(self.machInst)
@@ -34729,7 +35267,7 @@ class Vfmadd_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mul-add VV
         vd = VD(self.machInst)
@@ -34798,7 +35336,7 @@ class Vfnmadd_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float neg mul-add VV
         vd = VD(self.machInst)
@@ -34867,7 +35405,7 @@ class Vfmsub_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mul-sub VV
         vd = VD(self.machInst)
@@ -34936,7 +35474,7 @@ class Vfnmsub_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float neg mul-sub VV
         vd = VD(self.machInst)
@@ -35005,7 +35543,7 @@ class Vfmacc_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mul-acc VV
         vd = VD(self.machInst)
@@ -35074,7 +35612,7 @@ class Vfnmacc_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float neg mul-acc VV
         vd = VD(self.machInst)
@@ -35143,7 +35681,7 @@ class Vfmsac_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mul-acc sub VV
         vd = VD(self.machInst)
@@ -35212,7 +35750,7 @@ class Vfnmsac_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float neg mul-acc sub VV
         vd = VD(self.machInst)
@@ -35278,7 +35816,7 @@ class Vfwredusum_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening reduction unordered sum
         vd = VD(self.machInst)
@@ -35341,7 +35879,7 @@ class Vfwredosum_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening reduction ordered sum
         vd = VD(self.machInst)
@@ -35405,7 +35943,7 @@ class Vfwadd_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening add VV
         vd = VD(self.machInst)
@@ -35470,7 +36008,7 @@ class Vfwsub_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening sub VV
         vd = VD(self.machInst)
@@ -35535,7 +36073,7 @@ class Vfwadd_wv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening add WV
         vd = VD(self.machInst)
@@ -35600,7 +36138,7 @@ class Vfwsub_wv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening sub WV
         vd = VD(self.machInst)
@@ -35665,7 +36203,7 @@ class Vfwmul_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening mul VV
         vd = VD(self.machInst)
@@ -35732,7 +36270,7 @@ class Vfwmacc_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening mul-acc VV
         vd = VD(self.machInst)
@@ -35745,7 +36283,7 @@ class Vfwmacc_vv(Instruction):
         for i in range(vl):
             vs1_val = operands.vec_src_0.get_element(i, sew)
             vs2_val = operands.vec_src_1.get_element(i, sew)
-            vd_val = operands.vec_src_0.get_element(i, dsew)
+            vd_val = operands.vec_src_2.get_element(i, dsew)
             f1 = bits_to_float(vs1_val, sew)
             f2 = bits_to_float(vs2_val, sew)
             fd = bits_to_float(vd_val, dsew)
@@ -35801,7 +36339,7 @@ class Vfwnmacc_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening neg mul-acc VV
         vd = VD(self.machInst)
@@ -35814,7 +36352,7 @@ class Vfwnmacc_vv(Instruction):
         for i in range(vl):
             vs1_val = operands.vec_src_0.get_element(i, sew)
             vs2_val = operands.vec_src_1.get_element(i, sew)
-            vd_val = operands.vec_src_0.get_element(i, dsew)
+            vd_val = operands.vec_src_2.get_element(i, dsew)
             f1 = bits_to_float(vs1_val, sew)
             f2 = bits_to_float(vs2_val, sew)
             fd = bits_to_float(vd_val, dsew)
@@ -35870,7 +36408,7 @@ class Vfwmsac_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening mul-sub VV
         vd = VD(self.machInst)
@@ -35883,7 +36421,7 @@ class Vfwmsac_vv(Instruction):
         for i in range(vl):
             vs1_val = operands.vec_src_0.get_element(i, sew)
             vs2_val = operands.vec_src_1.get_element(i, sew)
-            vd_val = operands.vec_src_0.get_element(i, dsew)
+            vd_val = operands.vec_src_2.get_element(i, dsew)
             f1 = bits_to_float(vs1_val, sew)
             f2 = bits_to_float(vs2_val, sew)
             fd = bits_to_float(vd_val, dsew)
@@ -35939,7 +36477,7 @@ class Vfwnmsac_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening neg mul-sub VV
         vd = VD(self.machInst)
@@ -35952,7 +36490,7 @@ class Vfwnmsac_vv(Instruction):
         for i in range(vl):
             vs1_val = operands.vec_src_0.get_element(i, sew)
             vs2_val = operands.vec_src_1.get_element(i, sew)
-            vd_val = operands.vec_src_0.get_element(i, dsew)
+            vd_val = operands.vec_src_2.get_element(i, dsew)
             f1 = bits_to_float(vs1_val, sew)
             f2 = bits_to_float(vs2_val, sew)
             fd = bits_to_float(vd_val, dsew)
@@ -36003,7 +36541,7 @@ class Vredsum_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector reduction sum
         vd = VD(self.machInst)
@@ -36062,7 +36600,7 @@ class Vredand_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector reduction AND
         vd = VD(self.machInst)
@@ -36120,7 +36658,7 @@ class Vredor_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector reduction OR
         vd = VD(self.machInst)
@@ -36178,7 +36716,7 @@ class Vredxor_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector reduction XOR
         vd = VD(self.machInst)
@@ -36237,7 +36775,7 @@ class Vredminu_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector reduction unsigned min
         vd = VD(self.machInst)
@@ -36300,7 +36838,7 @@ class Vredmin_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector reduction signed min
         vd = VD(self.machInst)
@@ -36363,7 +36901,7 @@ class Vredmaxu_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector reduction unsigned max
         vd = VD(self.machInst)
@@ -36426,7 +36964,7 @@ class Vredmax_vs(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector reduction signed max
         vd = VD(self.machInst)
@@ -36489,7 +37027,7 @@ class Vaaddu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector averaging add unsigned VV
         vd = VD(self.machInst)
@@ -36552,7 +37090,7 @@ class Vaadd_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector averaging add signed VV
         vd = VD(self.machInst)
@@ -36615,7 +37153,7 @@ class Vasubu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector averaging subtract unsigned VV
         vd = VD(self.machInst)
@@ -36678,7 +37216,7 @@ class Vasub_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector averaging subtract signed VV
         vd = VD(self.machInst)
@@ -36744,7 +37282,7 @@ class Vclmul_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector carry-less multiply VV (simplified)
         vd = VD(self.machInst)
@@ -36810,7 +37348,7 @@ class Vclmulh_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector carry-less multiply high VV (simplified)
         vd = VD(self.machInst)
@@ -36844,13 +37382,14 @@ class Vmv_x_s(Instruction):
     def __init__(self, machInst):
         super().__init__("vmv_x_s", machInst)
         self.IsFloating = True
+        self.IsInteger = True
         self.IsVector = True
         self.opClass = "FloatAddOp"
-        self.category = "VEC_ALU_VV"
+        self.category = "VEC_EXTRACT_TO_SCALAR"
         self.numSrcRegs = 1
-        self.numDestRegs = 0
+        self.numDestRegs = 1
         self.srcRegSpecs = ["VS2"]
-        self.destRegSpecs = []
+        self.destRegSpecs = ["RD"]
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36878,7 +37417,7 @@ class Vmv_x_s(Instruction):
         val = operands.vec_src_1.get_element(0, sew)
         result_0 = val
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecExtractToScalarResult(result_0=result_0)
 
         return _result
 
@@ -36886,19 +37425,20 @@ class Vmv_x_s(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return VecExtractToScalarResult(result_0=Rd)
 
 
 class Vcpop_m(Instruction):
     def __init__(self, machInst):
         super().__init__("vcpop_m", machInst)
+        self.IsInteger = True
         self.IsVector = True
         self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
+        self.category = "VEC_EXTRACT_TO_SCALAR"
         self.numSrcRegs = 1
-        self.numDestRegs = 0
+        self.numDestRegs = 1
         self.srcRegSpecs = ["VS2"]
-        self.destRegSpecs = []
+        self.destRegSpecs = ["RD"]
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36940,7 +37480,7 @@ class Vcpop_m(Instruction):
                 popcount += vs2_bit & v0_bit
         result_0 = popcount
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecExtractToScalarResult(result_0=result_0)
 
         return _result
 
@@ -36948,19 +37488,20 @@ class Vcpop_m(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return VecExtractToScalarResult(result_0=Rd)
 
 
 class Vfirst_m(Instruction):
     def __init__(self, machInst):
         super().__init__("vfirst_m", machInst)
+        self.IsInteger = True
         self.IsVector = True
         self.opClass = "SimdAddOp"
-        self.category = "VEC_ALU_VV"
+        self.category = "VEC_EXTRACT_TO_SCALAR"
         self.numSrcRegs = 1
-        self.numDestRegs = 0
+        self.numDestRegs = 1
         self.srcRegSpecs = ["VS2"]
-        self.destRegSpecs = []
+        self.destRegSpecs = ["RD"]
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37006,7 +37547,7 @@ class Vfirst_m(Instruction):
                 break
         result_0 = pos
 
-        _result = VecAluVVResult(vec_result=result_vec)
+        _result = VecExtractToScalarResult(result_0=result_0)
 
         return _result
 
@@ -37014,7 +37555,7 @@ class Vfirst_m(Instruction):
         try:
             return _result
         except NameError:
-            return VecAluVVResult()
+            return VecExtractToScalarResult(result_0=Rd)
 
 
 class Vzext_vf8(Instruction):
@@ -37048,7 +37589,7 @@ class Vzext_vf8(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector zero extend VF8 (1/8 width -> full width)
         vd = VD(self.machInst)
@@ -37107,7 +37648,7 @@ class Vsext_vf8(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector sign extend VF8 (1/8 width -> full width)
         vd = VD(self.machInst)
@@ -37166,7 +37707,7 @@ class Vzext_vf4(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector zero extend VF4 (1/4 width -> full width)
         vd = VD(self.machInst)
@@ -37225,7 +37766,7 @@ class Vsext_vf4(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector sign extend VF4 (1/4 width -> full width)
         vd = VD(self.machInst)
@@ -37284,7 +37825,7 @@ class Vzext_vf2(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector zero extend VF2 (1/2 width -> full width)
         vd = VD(self.machInst)
@@ -37343,7 +37884,7 @@ class Vsext_vf2(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector sign extend VF2 (1/2 width -> full width)
         vd = VD(self.machInst)
@@ -37406,7 +37947,7 @@ class Vmsbf_m(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set before first
         vd = VD(self.machInst)
@@ -37469,7 +38010,7 @@ class Vmsof_m(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set only first
         vd = VD(self.machInst)
@@ -37533,7 +38074,7 @@ class Vmsif_m(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set including first
         vd = VD(self.machInst)
@@ -37597,7 +38138,7 @@ class Viota_m(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector iota
         vd = VD(self.machInst)
@@ -37652,7 +38193,7 @@ class Vid_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector index
         vd = VD(self.machInst)
@@ -37710,7 +38251,7 @@ class Vcompress_vm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector compress
         vd = VD(self.machInst)
@@ -37771,7 +38312,7 @@ class Vmandn_mm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask AND-NOT
         vd = VD(self.machInst)
@@ -37825,7 +38366,7 @@ class Vmand_mm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask AND
         vd = VD(self.machInst)
@@ -37879,7 +38420,7 @@ class Vmor_mm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask OR
         vd = VD(self.machInst)
@@ -37933,7 +38474,7 @@ class Vmxor_mm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask XOR
         vd = VD(self.machInst)
@@ -37987,7 +38528,7 @@ class Vmorn_mm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask OR-NOT
         vd = VD(self.machInst)
@@ -38041,7 +38582,7 @@ class Vmnand_mm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask NAND
         vd = VD(self.machInst)
@@ -38095,7 +38636,7 @@ class Vmnor_mm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask NOR
         vd = VD(self.machInst)
@@ -38149,7 +38690,7 @@ class Vmxnor_mm(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask XNOR
         vd = VD(self.machInst)
@@ -38209,7 +38750,7 @@ class Vdivu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector unsigned divide VV
         vd = VD(self.machInst)
@@ -38280,7 +38821,7 @@ class Vdiv_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector signed divide VV
         vd = VD(self.machInst)
@@ -38350,7 +38891,7 @@ class Vremu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector unsigned remainder VV
         vd = VD(self.machInst)
@@ -38420,7 +38961,7 @@ class Vrem_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector signed remainder VV
         vd = VD(self.machInst)
@@ -38488,7 +39029,7 @@ class Vmulhu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply high unsigned VV
         vd = VD(self.machInst)
@@ -38548,7 +39089,7 @@ class Vmul_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply VV
         vd = VD(self.machInst)
@@ -38610,7 +39151,7 @@ class Vmulhsu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply high signed-unsigned VV
         vd = VD(self.machInst)
@@ -38675,7 +39216,7 @@ class Vmulh_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply high signed VV
         vd = VD(self.machInst)
@@ -38740,7 +39281,7 @@ class Vmadd_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply-add VV
         vd = VD(self.machInst)
@@ -38804,7 +39345,7 @@ class Vnmsub_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector negative multiply-subtract VV
         vd = VD(self.machInst)
@@ -38868,7 +39409,7 @@ class Vmacc_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply-accumulate VV
         vd = VD(self.machInst)
@@ -38932,7 +39473,7 @@ class Vnmsac_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector negative multiply-accumulate VV
         vd = VD(self.machInst)
@@ -38994,7 +39535,7 @@ class Vwaddu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned add VV
         vd = VD(self.machInst)
@@ -39059,7 +39600,7 @@ class Vwadd_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed add VV
         vd = VD(self.machInst)
@@ -39124,7 +39665,7 @@ class Vwsubu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned sub VV
         vd = VD(self.machInst)
@@ -39189,7 +39730,7 @@ class Vwsub_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed sub VV
         vd = VD(self.machInst)
@@ -39254,7 +39795,7 @@ class Vwaddu_wv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned add WV (widened dest)
         vd = VD(self.machInst)
@@ -39320,7 +39861,7 @@ class Vwadd_wv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed add WV (widened dest)
         vd = VD(self.machInst)
@@ -39386,7 +39927,7 @@ class Vwsubu_wv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned sub WV (widened dest)
         vd = VD(self.machInst)
@@ -39452,7 +39993,7 @@ class Vwsub_wv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed sub WV (widened dest)
         vd = VD(self.machInst)
@@ -39518,7 +40059,7 @@ class Vwmulu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned multiply VV
         vd = VD(self.machInst)
@@ -39581,7 +40122,7 @@ class Vwmulsu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed-unsigned multiply VV
         vd = VD(self.machInst)
@@ -39649,7 +40190,7 @@ class Vwmul_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed multiply VV
         vd = VD(self.machInst)
@@ -39716,7 +40257,7 @@ class Vwmaccu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned multiply-accumulate VV
         vd = VD(self.machInst)
@@ -39788,7 +40329,7 @@ class Vwmacc_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed multiply-accumulate VV
         vd = VD(self.machInst)
@@ -39866,7 +40407,7 @@ class Vwmaccsu_vv(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed-unsigned multiply-accumulate VV
         vd = VD(self.machInst)
@@ -39937,7 +40478,7 @@ class Vadd_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector add VI
         vd = VD(self.machInst)
@@ -40002,7 +40543,7 @@ class Vrsub_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector reverse subtract VI
         vd = VD(self.machInst)
@@ -40066,7 +40607,7 @@ class Vand_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector AND VI
         vd = VD(self.machInst)
@@ -40130,7 +40671,7 @@ class Vor_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector OR VI
         vd = VD(self.machInst)
@@ -40194,7 +40735,7 @@ class Vxor_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector XOR VI
         vd = VD(self.machInst)
@@ -40257,7 +40798,7 @@ class Vslideup_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector slide up VI
         vd = VD(self.machInst)
@@ -40319,7 +40860,7 @@ class Vslidedown_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector slide down VI
         vd = VD(self.machInst)
@@ -40382,7 +40923,7 @@ class Vrgather_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector gather VI
         vd = VD(self.machInst)
@@ -40445,7 +40986,7 @@ class Vadc_vim(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector add with carry VIM
         vd = VD(self.machInst)
@@ -40508,7 +41049,7 @@ class Vror_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector rotate right VI
         vd = VD(self.machInst)
@@ -40573,7 +41114,7 @@ class Vmerge_vim(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector merge VIM
         vd = VD(self.machInst)
@@ -40635,7 +41176,7 @@ class Vmv_v_i(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector move immediate
         vd = VD(self.machInst)
@@ -40698,7 +41239,7 @@ class Vsaddu_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating add unsigned VI
         vd = VD(self.machInst)
@@ -40771,7 +41312,7 @@ class Vsadd_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating add signed VI
         vd = VD(self.machInst)
@@ -40842,7 +41383,7 @@ class Vsll_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector shift left logical VI
         vd = VD(self.machInst)
@@ -40905,7 +41446,7 @@ class Vsrl_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector shift right logical VI
         vd = VD(self.machInst)
@@ -40968,7 +41509,7 @@ class Vssrl_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating shift right logical VI
         vd = VD(self.machInst)
@@ -41034,7 +41575,7 @@ class Vsra_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector shift right arithmetic VI
         vd = VD(self.machInst)
@@ -41102,7 +41643,7 @@ class Vssra_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating shift right arithmetic VI
         vd = VD(self.machInst)
@@ -41161,7 +41702,7 @@ class Vmv1r_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector move 1 register
         vd = VD(self.machInst)
@@ -41197,10 +41738,16 @@ class Vmv2r_v(Instruction):
     def execute(self, xc=None, trace_data=None):
 
         # Vector move 2 registers
+        # Form A (V-2.0): the phased contract
+        # carries a single VecBits dest (no
+        # LMUL>1), so this body copies the low
+        # register only; the vd+1 group tail
+        # is unimplemented until the LMUL
+        # uop-splitting plan lands.
         vd = VD(self.machInst)
         vs2 = VS2(self.machInst)
         vlen = 128
-        elems = (vlen * 2) // 8
+        elems = vlen // 8
         for i in range(elems):
             val = xc.read_vec_element(vs2, i, 8)
             xc.write_vec_element(vd, i, 8, val)
@@ -41211,13 +41758,19 @@ class Vmv2r_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector move 2 registers
+        # Form A (V-2.0): the phased contract
+        # carries a single VecBits dest (no
+        # LMUL>1), so this body copies the low
+        # register only; the vd+1 group tail
+        # is unimplemented until the LMUL
+        # uop-splitting plan lands.
         vd = VD(self.machInst)
         vs2 = VS2(self.machInst)
         vlen = 128
-        elems = (vlen * 2) // 8
+        elems = vlen // 8
         for i in range(elems):
             val = operands.vec_src_1.get_element(i, 8)
             result_vec.set_element(i, val, 8)
@@ -41247,10 +41800,16 @@ class Vmv4r_v(Instruction):
     def execute(self, xc=None, trace_data=None):
 
         # Vector move 4 registers
+        # Form A (V-2.0): the phased contract
+        # carries a single VecBits dest (no
+        # LMUL>1), so this body copies the low
+        # register only; the vd+1..vd+3 group tail
+        # is unimplemented until the LMUL
+        # uop-splitting plan lands.
         vd = VD(self.machInst)
         vs2 = VS2(self.machInst)
         vlen = 128
-        elems = (vlen * 4) // 8
+        elems = vlen // 8
         for i in range(elems):
             val = xc.read_vec_element(vs2, i, 8)
             xc.write_vec_element(vd, i, 8, val)
@@ -41261,13 +41820,19 @@ class Vmv4r_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector move 4 registers
+        # Form A (V-2.0): the phased contract
+        # carries a single VecBits dest (no
+        # LMUL>1), so this body copies the low
+        # register only; the vd+1..vd+3 group tail
+        # is unimplemented until the LMUL
+        # uop-splitting plan lands.
         vd = VD(self.machInst)
         vs2 = VS2(self.machInst)
         vlen = 128
-        elems = (vlen * 4) // 8
+        elems = vlen // 8
         for i in range(elems):
             val = operands.vec_src_1.get_element(i, 8)
             result_vec.set_element(i, val, 8)
@@ -41297,10 +41862,16 @@ class Vmv8r_v(Instruction):
     def execute(self, xc=None, trace_data=None):
 
         # Vector move 8 registers
+        # Form A (V-2.0): the phased contract
+        # carries a single VecBits dest (no
+        # LMUL>1), so this body copies the low
+        # register only; the vd+1..vd+7 group tail
+        # is unimplemented until the LMUL
+        # uop-splitting plan lands.
         vd = VD(self.machInst)
         vs2 = VS2(self.machInst)
         vlen = 128
-        elems = (vlen * 8) // 8
+        elems = vlen // 8
         for i in range(elems):
             val = xc.read_vec_element(vs2, i, 8)
             xc.write_vec_element(vd, i, 8, val)
@@ -41311,13 +41882,19 @@ class Vmv8r_v(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector move 8 registers
+        # Form A (V-2.0): the phased contract
+        # carries a single VecBits dest (no
+        # LMUL>1), so this body copies the low
+        # register only; the vd+1..vd+7 group tail
+        # is unimplemented until the LMUL
+        # uop-splitting plan lands.
         vd = VD(self.machInst)
         vs2 = VS2(self.machInst)
         vlen = 128
-        elems = (vlen * 8) // 8
+        elems = vlen // 8
         for i in range(elems):
             val = operands.vec_src_1.get_element(i, 8)
             result_vec.set_element(i, val, 8)
@@ -41366,7 +41943,7 @@ class Vmadc_vim(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask add with carry VIM
         vd = VD(self.machInst)
@@ -41425,7 +42002,7 @@ class Vmadc_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask add with carry VI
         vd = VD(self.machInst)
@@ -41484,7 +42061,7 @@ class Vmseq_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if equal VI
         vd = VD(self.machInst)
@@ -41544,7 +42121,7 @@ class Vmsne_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if not equal VI
         vd = VD(self.machInst)
@@ -41605,7 +42182,7 @@ class Vmsleu_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if less than or equal unsigned VI
         vd = VD(self.machInst)
@@ -41668,7 +42245,7 @@ class Vmsle_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if less than or equal signed VI
         vd = VD(self.machInst)
@@ -41731,7 +42308,7 @@ class Vmsgtu_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if greater than unsigned VI
         vd = VD(self.machInst)
@@ -41794,7 +42371,7 @@ class Vmsgt_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if greater than signed VI
         vd = VD(self.machInst)
@@ -41855,7 +42432,7 @@ class Vnsrl_wi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing shift right logical WI
         vd = VD(self.machInst)
@@ -41916,7 +42493,7 @@ class Vnsra_wi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing shift right arithmetic WI
         vd = VD(self.machInst)
@@ -41980,7 +42557,7 @@ class Vnclipu_wi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing unsigned clip WI
         vd = VD(self.machInst)
@@ -42051,7 +42628,7 @@ class Vnclip_wi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing signed clip WI
         vd = VD(self.machInst)
@@ -42119,7 +42696,7 @@ class Vwsll_vi(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening shift left logical VI
         vd = VD(self.machInst)
@@ -42180,7 +42757,7 @@ class Vadd_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector add VX
         vd = VD(self.machInst)
@@ -42242,7 +42819,7 @@ class Vandn_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector AND-NOT VX
         vd = VD(self.machInst)
@@ -42304,7 +42881,7 @@ class Vsub_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector subtract VX
         vd = VD(self.machInst)
@@ -42366,7 +42943,7 @@ class Vrsub_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector reverse subtract VX
         vd = VD(self.machInst)
@@ -42428,7 +43005,7 @@ class Vminu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector min unsigned VX
         vd = VD(self.machInst)
@@ -42493,7 +43070,7 @@ class Vmin_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector min signed VX
         vd = VD(self.machInst)
@@ -42558,7 +43135,7 @@ class Vmaxu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector max unsigned VX
         vd = VD(self.machInst)
@@ -42623,7 +43200,7 @@ class Vmax_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector max signed VX
         vd = VD(self.machInst)
@@ -42688,7 +43265,7 @@ class Vand_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector AND VX
         vd = VD(self.machInst)
@@ -42750,7 +43327,7 @@ class Vor_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector OR VX
         vd = VD(self.machInst)
@@ -42812,7 +43389,7 @@ class Vxor_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector XOR VX
         vd = VD(self.machInst)
@@ -42876,7 +43453,7 @@ class Vslideup_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector slide up VX
         vd = VD(self.machInst)
@@ -42942,7 +43519,7 @@ class Vslidedown_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector slide down VX
         vd = VD(self.machInst)
@@ -43009,7 +43586,7 @@ class Vrgather_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector gather VX
         vd = VD(self.machInst)
@@ -43075,7 +43652,7 @@ class Vadc_vxm(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector add with carry VXM
         vd = VD(self.machInst)
@@ -43139,7 +43716,7 @@ class Vsbc_vxm(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector subtract with borrow VXM
         vd = VD(self.machInst)
@@ -43203,7 +43780,7 @@ class Vror_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector rotate right VX
         vd = VD(self.machInst)
@@ -43267,7 +43844,7 @@ class Vrol_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector rotate left VX
         vd = VD(self.machInst)
@@ -43331,7 +43908,7 @@ class Vmerge_vxm(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector merge VXM
         vd = VD(self.machInst)
@@ -43391,7 +43968,7 @@ class Vmv_v_x(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector move from scalar
         vd = VD(self.machInst)
@@ -43452,7 +44029,7 @@ class Vsaddu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating add unsigned VX
         vd = VD(self.machInst)
@@ -43525,7 +44102,7 @@ class Vsadd_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating add signed VX
         vd = VD(self.machInst)
@@ -43598,7 +44175,7 @@ class Vssubu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating subtract unsigned VX
         vd = VD(self.machInst)
@@ -43671,7 +44248,7 @@ class Vssub_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating subtract signed VX
         vd = VD(self.machInst)
@@ -43752,7 +44329,7 @@ class Vsmul_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating multiply VX (simplified)
         vd = VD(self.machInst)
@@ -43825,7 +44402,7 @@ class Vsll_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector shift left logical VX
         vd = VD(self.machInst)
@@ -43888,7 +44465,7 @@ class Vsrl_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector shift right logical VX
         vd = VD(self.machInst)
@@ -43953,7 +44530,7 @@ class Vsra_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector shift right arithmetic VX
         vd = VD(self.machInst)
@@ -44019,7 +44596,7 @@ class Vssrl_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating shift right logical VX
         vd = VD(self.machInst)
@@ -44085,7 +44662,7 @@ class Vssra_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector saturating shift right arithmetic VX
         vd = VD(self.machInst)
@@ -44150,7 +44727,7 @@ class Vnsrl_wx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing shift right logical WX
         vd = VD(self.machInst)
@@ -44215,7 +44792,7 @@ class Vnsra_wx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing shift right arithmetic WX
         vd = VD(self.machInst)
@@ -44283,7 +44860,7 @@ class Vnclipu_wx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing unsigned clip WX
         vd = VD(self.machInst)
@@ -44358,7 +44935,7 @@ class Vnclip_wx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector narrowing signed clip WX
         vd = VD(self.machInst)
@@ -44431,7 +45008,7 @@ class Vmadc_vxm(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask add with carry VXM
         vd = VD(self.machInst)
@@ -44494,7 +45071,7 @@ class Vmadc_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask add with carry VX
         vd = VD(self.machInst)
@@ -44556,7 +45133,7 @@ class Vmsbc_vxm(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask subtract with borrow VXM
         vd = VD(self.machInst)
@@ -44617,7 +45194,7 @@ class Vmsbc_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask subtract with borrow VX
         vd = VD(self.machInst)
@@ -44677,7 +45254,7 @@ class Vmseq_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if equal VX
         vd = VD(self.machInst)
@@ -44737,7 +45314,7 @@ class Vmsne_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if not equal VX
         vd = VD(self.machInst)
@@ -44797,7 +45374,7 @@ class Vmsltu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if less than unsigned VX
         vd = VD(self.machInst)
@@ -44860,7 +45437,7 @@ class Vmslt_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if less than signed VX
         vd = VD(self.machInst)
@@ -44923,7 +45500,7 @@ class Vmsleu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if less than or equal unsigned VX
         vd = VD(self.machInst)
@@ -44986,7 +45563,7 @@ class Vmsle_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if less than or equal signed VX
         vd = VD(self.machInst)
@@ -45049,7 +45626,7 @@ class Vmsgtu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if greater than unsigned VX
         vd = VD(self.machInst)
@@ -45112,7 +45689,7 @@ class Vmsgt_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector mask set if greater than signed VX
         vd = VD(self.machInst)
@@ -45176,7 +45753,7 @@ class Vwsll_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening shift left logical VX
         vd = VD(self.machInst)
@@ -45240,7 +45817,7 @@ class Vfadd_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float add VF
         vd = VD(self.machInst)
@@ -45305,7 +45882,7 @@ class Vfsub_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float sub VF
         vd = VD(self.machInst)
@@ -45370,7 +45947,7 @@ class Vfmin_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float min VF
         vd = VD(self.machInst)
@@ -45435,7 +46012,7 @@ class Vfmax_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float max VF
         vd = VD(self.machInst)
@@ -45500,7 +46077,7 @@ class Vfsgnj_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float sign inject VF
         vd = VD(self.machInst)
@@ -45565,7 +46142,7 @@ class Vfsgnjn_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float sign inject negate VF
         vd = VD(self.machInst)
@@ -45631,7 +46208,7 @@ class Vfsgnjx_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float sign inject xor VF
         vd = VD(self.machInst)
@@ -45699,7 +46276,7 @@ class Vfslide1up_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float slide 1 up VF
         vd = VD(self.machInst)
@@ -45768,7 +46345,7 @@ class Vfslide1down_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float slide 1 down VF
         vd = VD(self.machInst)
@@ -45832,7 +46409,7 @@ class Vfmv_s_f(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float move to scalar
         vd = VD(self.machInst)
@@ -45897,7 +46474,7 @@ class Vfmerge_vfm(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float merge VF
         vd = VD(self.machInst)
@@ -45962,7 +46539,7 @@ class Vfmv_v_f(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float move VF
         vd = VD(self.machInst)
@@ -46024,7 +46601,7 @@ class Vmfeq_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mask set if equal VF
         vd = VD(self.machInst)
@@ -46089,7 +46666,7 @@ class Vmfle_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mask set if less than or equal VF
         vd = VD(self.machInst)
@@ -46154,7 +46731,7 @@ class Vmflt_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mask set if less than VF
         vd = VD(self.machInst)
@@ -46219,7 +46796,7 @@ class Vmfne_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mask set if not equal VF
         vd = VD(self.machInst)
@@ -46284,7 +46861,7 @@ class Vmfgt_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mask set if greater than VF
         vd = VD(self.machInst)
@@ -46349,7 +46926,7 @@ class Vmfge_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mask set if greater than or equal VF
         vd = VD(self.machInst)
@@ -46414,7 +46991,7 @@ class Vfdiv_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float div VF
         vd = VD(self.machInst)
@@ -46479,7 +47056,7 @@ class Vfrdiv_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float reverse div VF
         vd = VD(self.machInst)
@@ -46544,7 +47121,7 @@ class Vfmul_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mul VF
         vd = VD(self.machInst)
@@ -46609,7 +47186,7 @@ class Vfrsub_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float reverse sub VF
         vd = VD(self.machInst)
@@ -46679,7 +47256,7 @@ class Vfmadd_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mul-add VF
         vd = VD(self.machInst)
@@ -46754,7 +47331,7 @@ class Vfnmadd_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float neg mul-add VF
         vd = VD(self.machInst)
@@ -46829,7 +47406,7 @@ class Vfmsub_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mul-sub VF
         vd = VD(self.machInst)
@@ -46904,7 +47481,7 @@ class Vfnmsub_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float neg mul-sub VF
         vd = VD(self.machInst)
@@ -46979,7 +47556,7 @@ class Vfmacc_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mul-acc VF
         vd = VD(self.machInst)
@@ -47054,7 +47631,7 @@ class Vfnmacc_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float neg mul-acc VF
         vd = VD(self.machInst)
@@ -47129,7 +47706,7 @@ class Vfmsac_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float mul-acc sub VF
         vd = VD(self.machInst)
@@ -47204,7 +47781,7 @@ class Vfnmsac_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float neg mul-acc sub VF
         vd = VD(self.machInst)
@@ -47275,7 +47852,7 @@ class Vfwadd_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening add VF
         vd = VD(self.machInst)
@@ -47342,7 +47919,7 @@ class Vfwsub_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening sub VF
         vd = VD(self.machInst)
@@ -47409,7 +47986,7 @@ class Vfwadd_wf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening add WF
         vd = VD(self.machInst)
@@ -47476,7 +48053,7 @@ class Vfwsub_wf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening sub WF
         vd = VD(self.machInst)
@@ -47543,7 +48120,7 @@ class Vfwmul_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening mul VF
         vd = VD(self.machInst)
@@ -47612,7 +48189,7 @@ class Vfwmacc_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening mul-acc VF
         vd = VD(self.machInst)
@@ -47626,7 +48203,7 @@ class Vfwmacc_vf(Instruction):
         f1 = bits_to_float(rs1_val, sew)
         for i in range(vl):
             vs2_val = operands.vec_src_1.get_element(i, sew)
-            vd_val = operands.vec_src_0.get_element(i, dsew)
+            vd_val = operands.vec_src_2.get_element(i, dsew)
             f2 = bits_to_float(vs2_val, sew)
             fd = bits_to_float(vd_val, dsew)
             result = float_to_bits((f1 * f2) + fd, dsew)
@@ -47683,7 +48260,7 @@ class Vfwnmacc_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening neg mul-acc VF
         vd = VD(self.machInst)
@@ -47697,7 +48274,7 @@ class Vfwnmacc_vf(Instruction):
         f1 = bits_to_float(rs1_val, sew)
         for i in range(vl):
             vs2_val = operands.vec_src_1.get_element(i, sew)
-            vd_val = operands.vec_src_0.get_element(i, dsew)
+            vd_val = operands.vec_src_2.get_element(i, dsew)
             f2 = bits_to_float(vs2_val, sew)
             fd = bits_to_float(vd_val, dsew)
             result = float_to_bits((-f1 * f2) - fd, dsew)
@@ -47754,7 +48331,7 @@ class Vfwmsac_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening mul-sub VF
         vd = VD(self.machInst)
@@ -47768,7 +48345,7 @@ class Vfwmsac_vf(Instruction):
         f1 = bits_to_float(rs1_val, sew)
         for i in range(vl):
             vs2_val = operands.vec_src_1.get_element(i, sew)
-            vd_val = operands.vec_src_0.get_element(i, dsew)
+            vd_val = operands.vec_src_2.get_element(i, dsew)
             f2 = bits_to_float(vs2_val, sew)
             fd = bits_to_float(vd_val, dsew)
             result = float_to_bits((f1 * f2) - fd, dsew)
@@ -47825,7 +48402,7 @@ class Vfwnmsac_vf(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector float widening neg mul-sub VF
         vd = VD(self.machInst)
@@ -47839,7 +48416,7 @@ class Vfwnmsac_vf(Instruction):
         f1 = bits_to_float(rs1_val, sew)
         for i in range(vl):
             vs2_val = operands.vec_src_1.get_element(i, sew)
-            vd_val = operands.vec_src_0.get_element(i, dsew)
+            vd_val = operands.vec_src_2.get_element(i, dsew)
             f2 = bits_to_float(vs2_val, sew)
             fd = bits_to_float(vd_val, dsew)
             result = float_to_bits((-f1 * f2) + fd, dsew)
@@ -47891,7 +48468,7 @@ class Vaaddu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector averaging add unsigned VX
         vd = VD(self.machInst)
@@ -47956,7 +48533,7 @@ class Vaadd_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector averaging add signed VX
         vd = VD(self.machInst)
@@ -48024,7 +48601,7 @@ class Vclmul_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector carry-less multiply VX (simplified)
         vd = VD(self.machInst)
@@ -48092,7 +48669,7 @@ class Vclmulh_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector carry-less multiply high VX (simplified)
         vd = VD(self.machInst)
@@ -48159,7 +48736,7 @@ class Vslide1up_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector slide 1 up VX
         vd = VD(self.machInst)
@@ -48225,7 +48802,7 @@ class Vslide1down_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector slide 1 down VX
         vd = VD(self.machInst)
@@ -48287,7 +48864,7 @@ class Vmv_s_x(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector move scalar to element 0
         vd = VD(self.machInst)
@@ -48346,7 +48923,7 @@ class Vasubu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector averaging subtract unsigned VX
         vd = VD(self.machInst)
@@ -48411,7 +48988,7 @@ class Vasub_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector averaging subtract signed VX
         vd = VD(self.machInst)
@@ -48479,7 +49056,7 @@ class Vdivu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector unsigned divide VX
         vd = VD(self.machInst)
@@ -48552,7 +49129,7 @@ class Vdiv_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector signed divide VX
         vd = VD(self.machInst)
@@ -48624,7 +49201,7 @@ class Vremu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector unsigned remainder VX
         vd = VD(self.machInst)
@@ -48696,7 +49273,7 @@ class Vrem_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector signed remainder VX
         vd = VD(self.machInst)
@@ -48766,7 +49343,7 @@ class Vmulhu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply high unsigned VX
         vd = VD(self.machInst)
@@ -48828,7 +49405,7 @@ class Vmul_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply VX
         vd = VD(self.machInst)
@@ -48892,7 +49469,7 @@ class Vmulhsu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply high signed-unsigned VX
         vd = VD(self.machInst)
@@ -48959,7 +49536,7 @@ class Vmulh_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply high signed VX
         vd = VD(self.machInst)
@@ -49024,7 +49601,7 @@ class Vmadd_vx(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply-add VX
         vd = VD(self.machInst)
@@ -49088,7 +49665,7 @@ class Vnmsub_vx(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector negative multiply-subtract VX
         vd = VD(self.machInst)
@@ -49152,7 +49729,7 @@ class Vmacc_vx(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector multiply-accumulate VX
         vd = VD(self.machInst)
@@ -49216,7 +49793,7 @@ class Vnmsac_vx(Instruction):
         # Read from operand dataclass (pre-read at Phase A)
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector negative multiply-accumulate VX
         vd = VD(self.machInst)
@@ -49280,7 +49857,7 @@ class Vwaddu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned add VX
         vd = VD(self.machInst)
@@ -49347,7 +49924,7 @@ class Vwadd_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed add VX
         vd = VD(self.machInst)
@@ -49414,7 +49991,7 @@ class Vwsubu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned sub VX
         vd = VD(self.machInst)
@@ -49481,7 +50058,7 @@ class Vwsub_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed sub VX
         vd = VD(self.machInst)
@@ -49548,7 +50125,7 @@ class Vwaddu_wx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned add WX (widened dest)
         vd = VD(self.machInst)
@@ -49616,7 +50193,7 @@ class Vwadd_wx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed add WX (widened dest)
         vd = VD(self.machInst)
@@ -49684,7 +50261,7 @@ class Vwsubu_wx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned sub WX (widened dest)
         vd = VD(self.machInst)
@@ -49752,7 +50329,7 @@ class Vwsub_wx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed sub WX (widened dest)
         vd = VD(self.machInst)
@@ -49820,7 +50397,7 @@ class Vwmulu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned multiply VX
         vd = VD(self.machInst)
@@ -49885,7 +50462,7 @@ class Vwmulsu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed-unsigned multiply VX
         vd = VD(self.machInst)
@@ -49955,7 +50532,7 @@ class Vwmul_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed multiply VX
         vd = VD(self.machInst)
@@ -50024,7 +50601,7 @@ class Vwmaccu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned multiply-accumulate VX
         vd = VD(self.machInst)
@@ -50098,7 +50675,7 @@ class Vwmacc_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed multiply-accumulate VX
         vd = VD(self.machInst)
@@ -50178,7 +50755,7 @@ class Vwmaccus_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening unsigned-signed multiply-accumulate VX
         vd = VD(self.machInst)
@@ -50256,7 +50833,7 @@ class Vwmaccsu_vx(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
-        result_vec = VecBits(0, 128, 8)
+        result_vec = VecBits(operands.vd.value, 128, 8)
 
         # Vector widening signed-unsigned multiply-accumulate VX
         vd = VD(self.machInst)
@@ -50294,13 +50871,14 @@ class Vwmaccsu_vx(Instruction):
 class Vsetvli(Instruction):
     def __init__(self, machInst):
         super().__init__("vsetvli", machInst)
+        self.IsInteger = True
         self.IsVector = True
         self.opClass = "SimdAddOp"
         self.category = "SYSTEM_VSETVL"
-        self.numSrcRegs = 0
-        self.numDestRegs = 0
-        self.srcRegSpecs = []
-        self.destRegSpecs = []
+        self.numSrcRegs = 1
+        self.numDestRegs = 1
+        self.srcRegSpecs = ["RS1"]
+        self.destRegSpecs = ["RD"]
 
     def execute(self, xc=None, trace_data=None):
 
@@ -50332,6 +50910,7 @@ class Vsetvli(Instruction):
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
 
         # Execute computation (pure - no xc access)
 
@@ -50363,19 +50942,26 @@ class Vsetvli(Instruction):
         try:
             return _result
         except NameError:
-            return SystemVsetvlResult()
+            # VConfOp declares no operands, so phased_op_wb is
+            # empty; the bodies' phased branch sets the result
+            # fields as the locals result_0/new_vl/new_vtype --
+            # construct the result from them.
+            return SystemVsetvlResult(
+                result_0=result_0, new_vl=new_vl, new_vtype=new_vtype
+            )
 
 
 class Vsetvl(Instruction):
     def __init__(self, machInst):
         super().__init__("vsetvl", machInst)
+        self.IsInteger = True
         self.IsVector = True
         self.opClass = "SimdAddOp"
         self.category = "SYSTEM_VSETVL"
-        self.numSrcRegs = 0
-        self.numDestRegs = 0
-        self.srcRegSpecs = []
-        self.destRegSpecs = []
+        self.numSrcRegs = 2
+        self.numDestRegs = 1
+        self.srcRegSpecs = ["RS1", "RS2"]
+        self.destRegSpecs = ["RD"]
 
     def execute(self, xc=None, trace_data=None):
 
@@ -50408,6 +50994,8 @@ class Vsetvl(Instruction):
 
     def compute(self, operands):
         # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+        Rs2 = operands.src_val_1
 
         # Execute computation (pure - no xc access)
 
@@ -50440,19 +51028,26 @@ class Vsetvl(Instruction):
         try:
             return _result
         except NameError:
-            return SystemVsetvlResult()
+            # VConfOp declares no operands, so phased_op_wb is
+            # empty; the bodies' phased branch sets the result
+            # fields as the locals result_0/new_vl/new_vtype --
+            # construct the result from them.
+            return SystemVsetvlResult(
+                result_0=result_0, new_vl=new_vl, new_vtype=new_vtype
+            )
 
 
 class Vsetivli(Instruction):
     def __init__(self, machInst):
         super().__init__("vsetivli", machInst)
+        self.IsInteger = True
         self.IsVector = True
         self.opClass = "SimdAddOp"
         self.category = "SYSTEM_VSETVL"
         self.numSrcRegs = 0
-        self.numDestRegs = 0
+        self.numDestRegs = 1
         self.srcRegSpecs = []
-        self.destRegSpecs = []
+        self.destRegSpecs = ["RD"]
 
     def execute(self, xc=None, trace_data=None):
 
@@ -50513,7 +51108,13 @@ class Vsetivli(Instruction):
         try:
             return _result
         except NameError:
-            return SystemVsetvlResult()
+            # VConfOp declares no operands, so phased_op_wb is
+            # empty; the bodies' phased branch sets the result
+            # fields as the locals result_0/new_vl/new_vtype --
+            # construct the result from them.
+            return SystemVsetvlResult(
+                result_0=result_0, new_vl=new_vl, new_vtype=new_vtype
+            )
 
 
 class Beq(Instruction):

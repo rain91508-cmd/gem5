@@ -18,7 +18,11 @@ from conftest import (
     make_iew,
     mock_sre_squash,
 )
-from o3.csr_file_cl import MISCREG_PRV_KEY
+from o3.csr_file_cl import (
+    MISCREG_PRV_KEY,
+    csr_state_read,
+    csr_state_write,
+)
 from o3.interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     FUDestResult,
@@ -32,6 +36,7 @@ from o3.interfaces.lsq_dcache_ifc import (
     VAProbeResp,
 )
 from o3.interfaces.rename_iew_ifc import RenameToIEWReq
+from o3.interfaces.rename_types import RenameInstRecord
 from o3.interfaces.types import (
     REG_CLASS_FLOAT,
     REG_CLASS_INT,
@@ -39,6 +44,7 @@ from o3.interfaces.types import (
     PhysRegId,
 )
 from o3.params import O3Params as P
+from o3.interfaces.types import FaultInfo
 
 # ---------------------------------------------------------------------------
 # Instruction helpers
@@ -78,32 +84,36 @@ def _make_inst_dict(
     non-spec release payload is rob_idx-carrying). Defaults to the
     seqnum so existing release call sites keep targeting the entry.
     """
-    d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
-    d["ri_inst_rob_idx"] = seqnum if rob_idx is None else rob_idx
+    # R-4: record form (bare spellings folded onto ri_inst_* fields).
+    d = RenameInstRecord(
+        ri_inst_seqnum=seqnum,
+        ri_inst_tid=tid,
+        op_class_str=op_class,
+        ri_inst_is_load=is_load,
+        ri_inst_is_store=is_store,
+        ri_inst_is_non_speculative=IsNonSpeculative,
+        ri_inst_is_atomic=IsAtomic,
+        ri_inst_pc=pc,
+        ri_inst_size=inst_size,
+        mem_size=mem_size,
+        ri_inst_src_ready=ready_idx or [True, True],
+    )
+    d.ri_inst_rob_idx = seqnum if rob_idx is None else rob_idx
     # P7: allocation position (the squash/age range key). Fixture
     # convention: identity mapping — position ≡ the identity rob_idx.
-    d["ri_inst_alloc_no"] = d["ri_inst_rob_idx"]
+    d.ri_inst_alloc_no = d.ri_inst_rob_idx
     if phys_src:
-        d["phys_src_reg"] = [r.to_dict() for r in phys_src]
+        d.ri_inst_phys_src_reg = list(phys_src)
     if phys_dest:
-        d["phys_dest_reg"] = [r.to_dict() for r in phys_dest]
-    d["readySrcIdx"] = ready_idx or [True, True]
-    d["IsLoad"] = is_load
-    d["IsStore"] = is_store
-    d["IsNonSpeculative"] = IsNonSpeculative
-    d["IsAtomic"] = IsAtomic
-    d["pc"] = pc
-    d["ri_inst_pc"] = pc
-    d["ri_inst_size"] = inst_size
-    d["mem_size"] = mem_size
+        d.ri_inst_phys_dest_reg = list(phys_dest)
     # Predicted next PC: BPU-predicted target propagated through the
     # pipeline as ri_inst_pred_pc. Default = pc + inst_size (predicted
     # not-taken). Dispatch reads this to set inst.pred_target.
     if pred_pc is None:
         pred_pc = pc + inst_size
-    d["ri_inst_pred_pc"] = pred_pc
+    d.ri_inst_pred_pc = pred_pc
     if inst is not None:
-        d["inst"] = inst
+        d.inst = inst
     return d
 
 
@@ -112,9 +122,7 @@ def _make_rename_req(insts, thread_id=0):
     req.ri_size = len(insts)
     for i, d in enumerate(insts):
         req.ri_valid[i] = True
-        d2 = dict(d)
-        d2.setdefault("tid", thread_id)
-        req.ri_insts[i] = d2
+        req.ri_insts[i] = d
     return req
 
 
@@ -1029,7 +1037,7 @@ class TestE2ELoadMemoryPath:
 
         # Respond to DTLB: hit at paddr=0x1000, no fault, no miss
         tag = dtlb_args[0]
-        dut.dtlb_resp(tag, 0x1000, 0, False)  # tag, paddr, fault, miss
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)  # tag, paddr, fault, miss
 
         # Drive L1 VA-probe response (VIPT path). On a normal DTLB hit (no
         # fault, no miss), DTLBProbeCL sends dcache_va_probe_pa (PA for L1
@@ -1203,7 +1211,7 @@ class TestE2EStoreMemoryPath:
         ), f"DTLB req tag: expected {sq_tag}, got {dtlb_req_calls[0][0]}"
 
         # Drive DTLB response: hit at paddr=0x2000, no fault, no miss.
-        dut.dtlb_resp(sq_tag, 0x2000, 0, False)
+        dut.dtlb_resp(sq_tag, 0x2000, FaultInfo(), False)
 
         # Drive L1 VA-probe response (VIPT path).  DTLBProbeCL waits for
         # the L1 probe response before firing translate_result.
@@ -1213,15 +1221,13 @@ class TestE2EStoreMemoryPath:
         # Tick for DTLB → translate_result → set_phys_addr → fsm='executed'.
         for _ in range(8):
             dut.sim_tick()
-            if dut.lsq.sq_store.state_sq[0]["fsm"] == "executed":
+            if dut.lsq.sq_store.state_sq[0].fsm == "executed":
                 break
 
         assert (
-            dut.lsq.sq_store.state_sq[0]["fsm"] == "executed"
-        ), f"Store fsm never reached 'executed': {dut.lsq.sq_store.state_sq[0]['fsm']}"
-        assert dut.lsq.sq_store.state_sq[0][
-            "data_valid"
-        ], "STD did not set data_valid naturally"
+            dut.lsq.sq_store.state_sq[0].fsm == "executed"
+        ), f"Store fsm never reached 'executed': {dut.lsq.sq_store.state_sq[0].fsm}"
+        assert dut.lsq.sq_store.state_sq[0].data_valid, "STD did not set data_valid naturally"
 
         # Commit the store: commit_stores sets canWB=True for entries with
         # seqnum <= youngest_seqnum (Spec §3.5).  This is the first stage
@@ -1435,7 +1441,7 @@ class TestE2EVAProbePath:
         tag = dtlb_req_calls[0][0]
 
         # Respond with DTLB hit (tag, paddr, fault=0, miss=False)
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         # Drive L1 VA-probe response (VIPT path) — DTLBProbeCL waits for
         # the L1 probe response before firing translate_result (same as
         # Task 5).  hit=False forces a D-Cache lookup (no L1 hit shortcut).
@@ -1526,11 +1532,11 @@ class TestE2EVAProbePath:
         # the L1 hit/data stored (pending_l1_resp was processed).
         entry = dut.lsq.dtlb_probe.state_in_flight[tag]
         assert (
-            entry["l1_hit"] is True
-        ), f"dcache_va_probe_resp not accepted: l1_hit={entry['l1_hit']}"
+            entry.l1_hit is True
+        ), f"dcache_va_probe_resp not accepted: l1_hit={entry.l1_hit}"
         assert (
-            entry["l1_data"] == 0xBEEF
-        ), f"dcache_va_probe_resp not accepted: l1_data={entry['l1_data']}"
+            entry.l1_data == 0xBEEF
+        ), f"dcache_va_probe_resp not accepted: l1_data={entry.l1_data}"
 
 
 # ---------------------------------------------------------------------------
@@ -1680,8 +1686,11 @@ class TestE2EMemClusterFUExecution:
     FU_Mem config: ("AddressCalcFU", [OpClass_MemRead, ...], 1, True, 2) —
     2 AddressCalcFUs, latency 1. Computes effective address from base+offset.
 
-    R28+R29 (2026-07-13): FUPool's _build_operands now handles LSU_* categories
-    (LSU_INT_LOAD/STORE/FLOAT_LOAD/STORE) per ADR 0027 Routing B + ADR 0030.
+    R28+R29 (2026-07-13): LSU_* categories
+    (LSU_INT_LOAD/STORE/FLOAT_LOAD/STORE) are handled per ADR 0027
+    Routing B + ADR 0030 (then by FUPool._build_operands; since the
+    seam program by the static-ISA dialect — _build_operands was
+    deleted in V-2.5b).
     All 3 wires use transparent spying (capture + forward to original) —
     pure E2E under the strict bar.
 
@@ -1717,7 +1726,7 @@ class TestE2EMemClusterFUExecution:
         dut.ro_mem.rf_read.method = _cap_rf_read
 
         # Spy on ro_mem.fu_operand (CallerIfcCL side).  Transparent spy:
-        # capture + forward to FUPool.  FUPool's _build_operands handles
+        # capture + forward to FUPool.  The static-ISA dialect handles
         # LSU_INT_LOAD (computes eff_addr from base register value).
         fu_operand_calls = []
         _orig_fu_operand = dut.ro_mem.fu_operand.method
@@ -1903,13 +1912,13 @@ class TestE2EIcSquashFunctional:
         # Verify entry inserted with is_non_spec=True (blocks issue)
         iq_entry_idx = None
         for i, e in enumerate(dut.iq.int_iq.state_entries):
-            if e["valid"] and e["inst"] is not None and e["inst"].seqnum == 51:
+            if e.valid and e.inst is not None and e.inst.seqnum == 51:
                 iq_entry_idx = i
                 break
         assert (
             iq_entry_idx is not None
         ), "IQ should have valid entry with seqnum=51 before squash"
-        assert dut.iq.int_iq.state_entries[iq_entry_idx]["is_non_spec"], (
+        assert dut.iq.int_iq.state_entries[iq_entry_idx].is_non_spec, (
             "IQ entry should have is_non_spec=True (blocking issue until "
             "scheduleNonSpec releases it)"
         )
@@ -2000,7 +2009,7 @@ class TestE2EIcSquashFunctional:
         lq_idx = None
         for i in range(len(dut.lsq.lq_core.state_lq)):
             e = dut.lsq.lq_core.state_lq[i]
-            if e["valid"] and e["seqnum"] == 61:
+            if e.valid and e.seqnum == 61:
                 lq_idx = i
                 break
         assert (
@@ -2018,9 +2027,9 @@ class TestE2EIcSquashFunctional:
 
         # Verify LQ entry is invalidated
         entry = dut.lsq.lq_core.state_lq[lq_idx]
-        assert not entry["valid"], (
+        assert not entry.valid, (
             f"LQ entry [{lq_idx}] should be invalidated (valid=False) after "
-            f"squash, got valid={entry['valid']}"
+            f"squash, got valid={entry.valid}"
         )
 
 
@@ -2133,7 +2142,11 @@ class TestE2EFloatCluster:
         # (F3-safe); nothing is asserted about FS.
         from pyisa.riscv.fp import FPUStatus
 
-        dut.csr_file._state_csr[0][0x300] |= FPUStatus.INITIAL << 13
+        csr_state_write(
+            dut.csr_file._state_csr[0], 0x300,
+            csr_state_read(dut.csr_file._state_csr[0], 0x300)
+            | (FPUStatus.INITIAL << 13),
+        )
 
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         phys_src = [
@@ -2215,11 +2228,11 @@ class TestE2EVectorCluster:
         vector_iq_has_entry = (
             dut.iq.vector_iq.pending_inserts_count > 0
             or any(
-                e.get("valid", False) for e in dut.iq.vector_iq.state_entries
+                e.valid for e in dut.iq.vector_iq.state_entries
             )
         )
         int_iq_has_entry = dut.iq.int_iq.pending_inserts_count > 0 or any(
-            e.get("valid", False) for e in dut.iq.int_iq.state_entries
+            e.valid for e in dut.iq.int_iq.state_entries
         )
         assert vector_iq_has_entry, "VEC_ op_class did not route to VectorIQ"
         assert (
@@ -2279,7 +2292,7 @@ class TestE2EMemLoadPath:
         # as sources are ready). Verify routing by checking IntIQ has no
         # entry (LSU_ must not route to IntIQ).
         int_iq_has_entry = dut.iq.int_iq.pending_inserts_count > 0 or any(
-            e.get("valid", False) for e in dut.iq.int_iq.state_entries
+            e.valid for e in dut.iq.int_iq.state_entries
         )
         assert not int_iq_has_entry, "Load incorrectly routed to IntIQ"
 
@@ -2306,7 +2319,7 @@ class TestE2EMemLoadPath:
         dut.sim_tick()
 
         int_iq_has_entry = dut.iq.int_iq.pending_inserts_count > 0 or any(
-            e.get("valid", False) for e in dut.iq.int_iq.state_entries
+            e.valid for e in dut.iq.int_iq.state_entries
         )
         assert (
             not int_iq_has_entry
@@ -2361,7 +2374,7 @@ class TestE2EStorePath:
         # MemIQ entry is consumed quickly. Verify routing by checking
         # IntIQ has no entry (LSU_ must not route to IntIQ).
         int_iq_has_entry = dut.iq.int_iq.pending_inserts_count > 0 or any(
-            e.get("valid", False) for e in dut.iq.int_iq.state_entries
+            e.valid for e in dut.iq.int_iq.state_entries
         )
         assert not int_iq_has_entry, "Store incorrectly routed to IntIQ"
 
@@ -2407,7 +2420,7 @@ class TestInterSubBlockInterfaces:
 
         # IntIQ should have pending_inserts (batched, ADR 0033) or a valid entry
         assert dut.iq.int_iq.pending_inserts_count > 0 or any(
-            e.get("valid", False) for e in dut.iq.int_iq.state_entries
+            e.valid for e in dut.iq.int_iq.state_entries
         ), "dispatch.iq_dispatch → iq.iq_dispatch wire broken"
 
     def test_dispatch_to_lsq_insert_load_wire(self):
@@ -2757,7 +2770,11 @@ class TestInterSubBlockInterfaces:
         # FS=INITIAL (F3-safe); nothing asserted about FS.
         from pyisa.riscv.fp import FPUStatus
 
-        dut.csr_file._state_csr[0][0x300] |= FPUStatus.INITIAL << 13
+        csr_state_write(
+            dut.csr_file._state_csr[0], 0x300,
+            csr_state_read(dut.csr_file._state_csr[0], 0x300)
+            | (FPUStatus.INITIAL << 13),
+        )
 
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         phys_src = [
@@ -2866,7 +2883,7 @@ def _capture_iew_to_commit(dut):
 
     Note (R28+R29 2026-07-13 fix): the dead wb_mispredict CallerIfcCL was
     removed from WriteBackCL — IEWCL intercepts mispredicts via the G5
-    cfg_wb_mispredict_handler callable exclusively. No stub is needed.
+    wb_mispredict_handler port exclusively. No stub is needed.
     """
     calls = []
     _orig = dut.iew_to_commit.method
@@ -3564,7 +3581,9 @@ class TestE2EPureSRETFault:
         # Pre-set CSR priv_mode to U-mode (0) so ReadOperand reads it
         # as the current privilege level. MISCREG_PRV is stored at
         # MISCREG_PRV_KEY (0x80000001), not CSR key 1 (fflags).
-        dut.csr_file._state_csr[0][MISCREG_PRV_KEY] = 0  # PRV = U-mode
+        csr_state_write(
+            dut.csr_file._state_csr[0], MISCREG_PRV_KEY, 0
+        )  # PRV = U-mode
 
         # Spy on wb_fault (already mocked to no-op by conftest)
         fault_calls = []
@@ -3701,7 +3720,7 @@ class TestE2EPureCommitLoadsPath:
         tag = dtlb_req_calls[0][0]
 
         # Respond to DTLB + VA probe
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires
@@ -3731,7 +3750,7 @@ class TestE2EPureCommitLoadsPath:
         lq_idx = None
         for i in range(len(dut.lsq.lq_core.state_lq)):
             e = dut.lsq.lq_core.state_lq[i]
-            if e["valid"] and e["seqnum"] == 1:
+            if e.valid and e.seqnum == 1:
                 lq_idx = i
                 break
         assert (
@@ -3747,9 +3766,9 @@ class TestE2EPureCommitLoadsPath:
 
         # Verify LQ entry is freed
         entry = dut.lsq.lq_core.state_lq[lq_idx]
-        assert not entry["valid"], (
+        assert not entry.valid, (
             f"LQ entry [{lq_idx}] should be freed (valid=False) after "
-            f"commit_loads, got valid={entry['valid']}"
+            f"commit_loads, got valid={entry.valid}"
         )
         head_after = dut.lsq.lq_core.state_lq_head[0]
         assert (
@@ -3816,15 +3835,15 @@ class TestE2EPureNonSpecInstReady:
         sq_idx = None
         for i in range(len(dut.lsq.sq_store.state_sq)):
             e = dut.lsq.sq_store.state_sq[i]
-            if e["valid"] and e["seqnum"] == 1:
+            if e.valid and e.seqnum == 1:
                 sq_idx = i
                 break
         assert (
             sq_idx is not None
         ), "SQ entry with seqnum=1 not found after insert"
-        assert not dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
+        assert not dut.lsq.sq_store.state_sq[sq_idx].non_spec, (
             f"SQ entry should be speculative (non_spec=False) for a plain AMO "
-            f"per rv64ua D2, got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
+            f"per rv64ua D2, got non_spec={dut.lsq.sq_store.state_sq[sq_idx].non_spec}"
         )
 
         # Call nonSpecInstReady (external interface)
@@ -3832,9 +3851,9 @@ class TestE2EPureNonSpecInstReady:
         dut.sim_tick()
 
         # Verify non_spec is cleared
-        assert not dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
+        assert not dut.lsq.sq_store.state_sq[sq_idx].non_spec, (
             f"SQ entry non_spec should be False after nonSpecInstReady(1), "
-            f"got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
+            f"got non_spec={dut.lsq.sq_store.state_sq[sq_idx].non_spec}"
         )
 
 
@@ -3938,7 +3957,7 @@ class TestE2EPureTLBIInv:
         tag = dtlb_req_calls[0][0]
 
         # Respond to DTLB + VA probe to complete translation
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick for translation to complete (eff_addr_valid=True)
@@ -3949,13 +3968,11 @@ class TestE2EPureTLBIInv:
         lq_idx = None
         for i in range(len(dut.lsq.lq_core.state_lq)):
             e = dut.lsq.lq_core.state_lq[i]
-            if e["valid"] and e["seqnum"] == 1:
+            if e.valid and e.seqnum == 1:
                 lq_idx = i
                 break
         assert lq_idx is not None, "LQ entry with seqnum=1 not found"
-        assert dut.lsq.lq_core.state_lq[lq_idx][
-            "eff_addr_valid"
-        ], "Pre-condition: LQ entry should have eff_addr_valid=True after DTLB translation"
+        assert dut.lsq.lq_core.state_lq[lq_idx].eff_addr_valid, "Pre-condition: LQ entry should have eff_addr_valid=True after DTLB translation"
 
         # Call tlbi_inv (external interface)
         dut.tlbi_inv(tid=0)
@@ -3967,13 +3984,13 @@ class TestE2EPureTLBIInv:
 
         # Verify LQ entry is marked stale
         entry = dut.lsq.lq_core.state_lq[lq_idx]
-        assert entry["has_stale_translation"], (
+        assert entry.has_stale_translation, (
             f"LQ entry [{lq_idx}] should have has_stale_translation=True "
-            f"after tlbi_inv, got {entry['has_stale_translation']}"
+            f"after tlbi_inv, got {entry.has_stale_translation}"
         )
-        assert not entry["eff_addr_valid"], (
+        assert not entry.eff_addr_valid, (
             f"LQ entry [{lq_idx}] should have eff_addr_valid=False "
-            f"after tlbi_inv, got {entry['eff_addr_valid']}"
+            f"after tlbi_inv, got {entry.eff_addr_valid}"
         )
 
 
@@ -4050,7 +4067,7 @@ class TestE2EPureSnoopInv:
         tag = dtlb_req_calls[0][0]
 
         # Respond to DTLB + VA probe
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until first D-Cache load req fires (load is now in-flight)
@@ -4188,7 +4205,9 @@ class TestE2EPureWbFaultFullSignals:
         dut = make_iew()
 
         # Pre-set CSR priv_mode to U-mode (0) for FAULT_ILLEGAL_SRET
-        dut.csr_file._state_csr[0][MISCREG_PRV_KEY] = 0  # PRV = U-mode
+        csr_state_write(
+            dut.csr_file._state_csr[0], MISCREG_PRV_KEY, 0
+        )  # PRV = U-mode
 
         fault_calls = []
         _orig_fault = dut.wb_fault.method
@@ -4390,19 +4409,19 @@ class TestE2EPureMemViolationToCommit:
         # LQ entry[0]: in-flight load (translated, not completed)
         # Load is YOUNGER (seqnum=10) than the store (seqnum=5).
         lq = dut.lsq.lq_core.state_lq[0]
-        lq["valid"] = True
-        lq["eff_addr_valid"] = True
-        lq["completed"] = False
-        lq["phys_addr"] = 0x1000
-        lq["size"] = 4
-        lq["seqnum"] = 10
-        lq["pc"] = 0x2000
-        lq["tid"] = 0
-        lq["fsm"] = "translated"
+        lq.valid = True
+        lq.eff_addr_valid = True
+        lq.completed = False
+        lq.phys_addr = 0x1000
+        lq.size = 4
+        lq.seqnum = 10
+        lq.pc = 0x2000
+        lq.tid = 0
+        lq.fsm = "translated"
         # Design B (2026-09-26): the FUNCTIONAL age key is the SQ allocation
         # snapshot — this load is younger than the store iff
         # sq_snap > store_sq_alloc.
-        lq["sq_snap"] = 10
+        lq.sq_snap = 10
 
         # Per-thread head/tail/count so up_process scan loop works
         dut.lsq.lq_core.state_lq_head[0] = 0
@@ -4900,7 +4919,7 @@ class TestE2EPureLoadDataReturnPath:
         tag = dtlb_req_calls[0][0]
 
         # Complete DTLB + VA probe
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires
@@ -5189,14 +5208,14 @@ class TestE2EPureFenceExecution:
 
         # SQ[0] as a barrier placeholder entry with non_spec=True
         sq = dut.lsq.sq_store.state_sq[0]
-        sq["valid"] = True
-        sq["seqnum"] = 42
-        sq["rob_idx"] = 42  # P2: release payload is rob_idx-carrying
-        sq["tid"] = 0
-        sq["is_fence_store"] = True
-        sq["barrier"] = True
-        sq["non_spec"] = True
-        sq["completed"] = False
+        sq.valid = True
+        sq.seqnum = 42
+        sq.rob_idx = 42  # P2: release payload is rob_idx-carrying
+        sq.tid = 0
+        sq.is_fence_store = True
+        sq.barrier = True
+        sq.non_spec = True
+        sq.completed = False
         dut.lsq.sq_store.state_store_head[0] = 0
         dut.lsq.sq_store.state_store_tail[0] = 1
 
@@ -5204,13 +5223,9 @@ class TestE2EPureFenceExecution:
         dut.nonSpecInstReady(42)
         dut.sim_tick()
 
-        assert not dut.lsq.sq_store.state_sq[0][
-            "non_spec"
-        ], "SQ[0] non_spec should be False after nonSpecInstReady(42)"
-        assert dut.lsq.sq_store.state_sq[0][
-            "barrier"
-        ], "the placeholder stays active until its commit-disable"
-        assert "is_fence_load" not in dut.lsq.lq_core.state_lq[0], (
+        assert not dut.lsq.sq_store.state_sq[0].non_spec, "SQ[0] non_spec should be False after nonSpecInstReady(42)"
+        assert dut.lsq.sq_store.state_sq[0].barrier, "the placeholder stays active until its commit-disable"
+        assert not hasattr(dut.lsq.lq_core.state_lq[0], "is_fence_load"), (
             "the is_fence_load LQ flag is removed (ADR 0041)"
         )
 
@@ -5297,7 +5312,7 @@ class TestE2EPureSplitLoadPath:
         for i in range(2):
             tag = tags[i]
             paddr = paddrs[i]
-            dut.dtlb_resp(tag, paddr, 0, False)
+            dut.dtlb_resp(tag, paddr, FaultInfo(), False)
             dut.sim_tick()
             dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
             dut.sim_tick()
@@ -5421,7 +5436,7 @@ class TestE2EPureTLBMissDefer:
 
         # --- Phase 1: DTLB miss ---
         # Respond with miss=True — L1 probe is cancelled, load deferred
-        dut.dtlb_resp(tag, 0, 0, True)  # tag, paddr=0, fault=0, miss=True
+        dut.dtlb_resp(tag, 0, FaultInfo(), True)  # tag, paddr=0, fault=0, miss=True
 
         # Tick a few cycles to let the miss be processed
         for _ in range(5):
@@ -5445,7 +5460,7 @@ class TestE2EPureTLBMissDefer:
 
         # --- Phase 2: DTLB re-translation completes (miss=False) ---
         dut.dtlb_resp(
-            tag, 0x1000, 0, False
+            tag, 0x1000, FaultInfo(), False
         )  # tag, paddr=0x1000, fault=0, miss=False
 
         # Tick until dcache_load_pa_req fires
@@ -5519,11 +5534,10 @@ class TestE2EPureSCPath:
             is_load=True,
             mem_size=4,
         )
-        lr_dict["IsLR"] = True  # Set LR flag
+        lr_dict.ri_inst_is_lr = True  # Set LR flag
         # rv64ua: the reservation records the LR's PC — the SC's success check
         # requires the LR to be program-order-OLDER (lower pc) than the SC.
-        lr_dict["pc"] = 0x800
-        lr_dict["ri_inst_pc"] = 0x800  # dispatch reads ri_inst_pc first
+        lr_dict.ri_inst_pc = 0x800
         dut.rename_to_iew(_make_rename_req([lr_dict]))
 
         # Spy on DTLB req to capture tag
@@ -5545,7 +5559,7 @@ class TestE2EPureSCPath:
         lr_tag = dtlb_req_calls[0][0]
 
         # Complete DTLB + VA probe for LR
-        dut.dtlb_resp(lr_tag, 0x2000, 0, False)
+        dut.dtlb_resp(lr_tag, 0x2000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=lr_tag, hit=False, data=0))
 
         # Spy on dcache_load_pa_req
@@ -5605,8 +5619,8 @@ class TestE2EPureSCPath:
             is_store=True,
             mem_size=4,
         )
-        sc_dict["IsSC"] = True  # Set SC flag
-        sc_dict["pc"] = 0x1000  # > the LR's pc (0x800)
+        sc_dict.ri_inst_is_store_conditional = True  # Set SC flag
+        sc_dict.ri_inst_pc = 0x1000  # > the LR's pc (0x800)
         dut.rename_to_iew(_make_rename_req([sc_dict]))
 
         # Clear DTLB req spy for SC
@@ -5627,7 +5641,7 @@ class TestE2EPureSCPath:
         ), f"SC DTLB req tag: expected {sc_sq_tag}, got {dtlb_req_calls[0][0]}"
 
         # Complete DTLB + VA probe for SC
-        dut.dtlb_resp(sc_sq_tag, 0x2000, 0, False)
+        dut.dtlb_resp(sc_sq_tag, 0x2000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=sc_sq_tag, hit=False, data=0))
 
         # Tick until the SC's PA is set (eff_addr_valid) BEFORE un-gating it —
@@ -5635,7 +5649,7 @@ class TestE2EPureSCPath:
         # address-aware reservation check).
         for _ in range(10):
             dut.sim_tick()
-            if dut.lsq.sq_store.state_sq[0].get("eff_addr_valid"):
+            if dut.lsq.sq_store.state_sq[0].eff_addr_valid:
                 break
 
         # rv64ua D2-SC: the SC is non_spec — fire nonSpecInstReady to un-gate
@@ -5646,18 +5660,18 @@ class TestE2EPureSCPath:
         for _ in range(10):
             dut.sim_tick()
             sq_entry = dut.lsq.sq_store.state_sq[0]
-            if sq_entry.get("fsm") == "executed":
+            if sq_entry.fsm == "executed":
                 break
 
         # rv64ua D2-SC: after nonSpecInstReady the parent sets sc_released, so the
         # SC's writeback fires immediately — fsm may be 'executed' or already
         # 'issued' (the SC writes back at execute).
-        assert dut.lsq.sq_store.state_sq[0]["fsm"] in (
+        assert dut.lsq.sq_store.state_sq[0].fsm in (
             "executed",
             "issued",
         ), (
             f"SC store fsm should advance after nonSpecInstReady: "
-            f"{dut.lsq.sq_store.state_sq[0]['fsm']}"
+            f"{dut.lsq.sq_store.state_sq[0].fsm}"
         )
 
         # Commit the SC store: commit_stores excludes SC (already sc_released)
@@ -6093,7 +6107,7 @@ class TestE2EPureSquashDuringLsqExecute:
         tag = dtlb_req_calls[0][0]
 
         # Respond to DTLB + VA probe
-        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dtlb_resp(tag, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires (load now in-flight in LSQ)
@@ -6517,7 +6531,7 @@ class TestE2EPureFaultTranslationPath:
         tag = dtlb_req_calls[0][0]
 
         # Respond to DTLB with translation fault (fault=2)
-        dut.dtlb_resp(tag, 0, 2, False)
+        dut.dtlb_resp(tag, 0, FaultInfo(fault_valid=True, fault_code=2), False)
 
         # Tick until wb_fault fires
         for _ in range(15):
@@ -6665,18 +6679,18 @@ class TestE2EPureViolationBeatsMispredict:
         # Memory violation setup (same as TestE2EPureMemViolationToCommit)
         # Load is YOUNGER (seqnum=10) than the store (seqnum=5).
         lq = dut.lsq.lq_core.state_lq[0]
-        lq["valid"] = True
-        lq["eff_addr_valid"] = True
-        lq["completed"] = False
-        lq["phys_addr"] = 0x1000
-        lq["size"] = 4
-        lq["seqnum"] = 10
-        lq["pc"] = 0x2000
-        lq["tid"] = 0
-        lq["fsm"] = "translated"
+        lq.valid = True
+        lq.eff_addr_valid = True
+        lq.completed = False
+        lq.phys_addr = 0x1000
+        lq.size = 4
+        lq.seqnum = 10
+        lq.pc = 0x2000
+        lq.tid = 0
+        lq.fsm = "translated"
         # Design B: functional age key = SQ allocation snapshot (load younger
         # than the store iff sq_snap > store_sq_alloc).
-        lq["sq_snap"] = 10
+        lq.sq_snap = 10
 
         dut.lsq.lq_core.state_lq_head[0] = 0
         dut.lsq.lq_core.state_lq_tail[0] = 1
@@ -6805,7 +6819,7 @@ class TestE2EPureSCFailurePath:
             is_load=True,
             mem_size=4,
         )
-        lr_dict["IsLR"] = True
+        lr_dict.ri_inst_is_lr = True
         dut.rename_to_iew(_make_rename_req([lr_dict]))
 
         # Spy on DTLB req
@@ -6827,7 +6841,7 @@ class TestE2EPureSCFailurePath:
         lr_tag = dtlb_req_calls[0][0]
 
         # Complete DTLB + VA probe for LR
-        dut.dtlb_resp(lr_tag, 0x2000, 0, False)
+        dut.dtlb_resp(lr_tag, 0x2000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=lr_tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires (LR now in-flight)
@@ -6868,7 +6882,7 @@ class TestE2EPureSCFailurePath:
             is_store=True,
             mem_size=4,
         )
-        sc_dict["IsSC"] = True
+        sc_dict.ri_inst_is_store_conditional = True
         dut.rename_to_iew(_make_rename_req([sc_dict]))
 
         # Clear DTLB req spy for SC
@@ -6885,7 +6899,7 @@ class TestE2EPureSCFailurePath:
         assert dtlb_req_calls, "DTLB req never fired for SC"
 
         # Complete DTLB + VA probe for SC
-        dut.dtlb_resp(sc_sq_tag, 0x2000, 0, False)
+        dut.dtlb_resp(sc_sq_tag, 0x2000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=sc_sq_tag, hit=False, data=0))
 
         # Tick until SC reaches fsm='executed'
@@ -6895,18 +6909,18 @@ class TestE2EPureSCFailurePath:
         for _ in range(10):
             dut.sim_tick()
             sq_entry = dut.lsq.sq_store.state_sq[0]
-            if sq_entry.get("fsm") == "executed":
+            if sq_entry.fsm == "executed":
                 break
 
         # rv64ua D2-SC: after nonSpecInstReady the parent sets sc_released, so the
         # SC's writeback fires immediately — fsm may be 'executed' or already
         # 'issued' (the SC writes back at execute).
-        assert dut.lsq.sq_store.state_sq[0]["fsm"] in (
+        assert dut.lsq.sq_store.state_sq[0].fsm in (
             "executed",
             "issued",
         ), (
             f"SC store fsm should advance after nonSpecInstReady: "
-            f"{dut.lsq.sq_store.state_sq[0]['fsm']}"
+            f"{dut.lsq.sq_store.state_sq[0].fsm}"
         )
 
         # Commit the SC store: commit_stores excludes SC (already sc_released)
@@ -6916,7 +6930,7 @@ class TestE2EPureSCFailurePath:
         for _ in range(10):
             dut.sim_tick()
             sq_entry = dut.lsq.sq_store.state_sq[0]
-            if sq_entry.get("fsm") == "issued":
+            if sq_entry.fsm == "issued":
                 break
 
         # Assert: dcache_store_pa_req did NOT fire (SC failed)
@@ -6926,9 +6940,9 @@ class TestE2EPureSCFailurePath:
         )
 
         # Assert: SC entry reached fsm='issued' (fast-completed)
-        assert dut.lsq.sq_store.state_sq[0]["fsm"] == "issued", (
+        assert dut.lsq.sq_store.state_sq[0].fsm == "issued", (
             f"SC entry fsm: expected 'issued' (fast-complete on failure), "
-            f"got {dut.lsq.sq_store.state_sq[0]['fsm']}"
+            f"got {dut.lsq.sq_store.state_sq[0].fsm}"
         )
 
 
@@ -6960,10 +6974,10 @@ class TestE2EPureIqFullBackpressure:
         # (int_iq_cl.py:597-610) queries the scoreboard and finds all
         # registers ready by default (state_reg_scoreboard init = all
         # 1s), which overrides ready_idx=[False, False] and causes the
-        # entries to issue immediately, freeing IQ slots. unsetReg_0_0
+        # entries to issue immediately, freeing IQ slots. unsetReg[0][0]
         # marks the register not-ready at the next sim_tick (Spec §3.1).
-        dut.scoreboard.unsetReg_0_0(PhysRegId(REG_CLASS_INT, 10, 10))
-        dut.scoreboard.unsetReg_0_1(PhysRegId(REG_CLASS_INT, 11, 11))
+        dut.scoreboard.unsetReg[0][0](PhysRegId(REG_CLASS_INT, 10, 10))
+        dut.scoreboard.unsetReg[0][1](PhysRegId(REG_CLASS_INT, 11, 11))
         dut.sim_tick()  # commit unsetReg -> state_reg_scoreboard[10/11] = 0
 
         # Dispatch 24 ADDs with not-ready sources, 8 per batch.
@@ -7008,7 +7022,7 @@ class TestE2EPureIqFullBackpressure:
         ), "IntIQ iq_dispatch.rdy() should be False when IQ is full (24 entries)"
 
         # Verify entry count
-        valid_count = sum(1 for e in dut.iq.int_iq.state_entries if e["valid"])
+        valid_count = sum(1 for e in dut.iq.int_iq.state_entries if e.valid)
         assert (
             valid_count == 24
         ), f"IntIQ should have 24 valid entries, got {valid_count}"
@@ -7245,21 +7259,21 @@ class TestE2EPureAmoAddWord:
         sq_idx = None
         for i in range(len(dut.lsq.sq_store.state_sq)):
             e = dut.lsq.sq_store.state_sq[i]
-            if e["valid"] and e["seqnum"] == 1:
+            if e.valid and e.seqnum == 1:
                 sq_idx = i
                 break
         assert (
             sq_idx is not None
         ), "SQ entry with seqnum=1 not found after AMO dispatch"
-        assert dut.lsq.sq_store.state_sq[sq_idx]["is_atomic"], (
+        assert dut.lsq.sq_store.state_sq[sq_idx].is_atomic, (
             f"SQ entry should have is_atomic=True for AMO, got "
-            f"is_atomic={dut.lsq.sq_store.state_sq[sq_idx]['is_atomic']}"
+            f"is_atomic={dut.lsq.sq_store.state_sq[sq_idx].is_atomic}"
         )
         # rv64ua D2: plain atomics are SPECULATIVE (non_spec=False). Only SC
         # + fences keep the commit-gated non_spec path.
-        assert not dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
+        assert not dut.lsq.sq_store.state_sq[sq_idx].non_spec, (
             f"SQ entry should be speculative (non_spec=False) for AMO per "
-            f"rv64ua D2, got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
+            f"rv64ua D2, got non_spec={dut.lsq.sq_store.state_sq[sq_idx].non_spec}"
         )
 
         # 2. NO LQ entry for this SW-inst-with-IsAtomic (the SW encoding has
@@ -7268,8 +7282,8 @@ class TestE2EPureAmoAddWord:
         lq_entries_for_seq1 = [
             i
             for i in range(len(dut.lsq.lq_core.state_lq))
-            if dut.lsq.lq_core.state_lq[i]["valid"]
-            and dut.lsq.lq_core.state_lq[i]["seqnum"] == 1
+            if dut.lsq.lq_core.state_lq[i].valid
+            and dut.lsq.lq_core.state_lq[i].seqnum == 1
         ]
         assert not lq_entries_for_seq1, (
             f"Dispatch should NOT create LQ entry for a SW inst, "
@@ -7281,9 +7295,9 @@ class TestE2EPureAmoAddWord:
         dut.nonSpecInstReady(1)
         dut.sim_tick()
 
-        assert not dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
+        assert not dut.lsq.sq_store.state_sq[sq_idx].non_spec, (
             f"SQ entry non_spec should stay False, "
-            f"got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
+            f"got non_spec={dut.lsq.sq_store.state_sq[sq_idx].non_spec}"
         )
 
 
@@ -7293,7 +7307,7 @@ class TestE2EPureStrictlyOrderedLoadReplay:
     Per Spec §3.10, a strictly-ordered load must not execute (issue D-Cache
     req) until it reaches the LQ commit head. LQCoreCL implements this in
     up_once_load_translated (lq_core_cl.py line 997-1006): if
-    entry["strictly_ordered"] is True and local_idx != state_lq_head[tid],
+    entry.strictly_ordered is True and local_idx != state_lq_head[tid],
     the load polls internally (keeps fsm='translated', re-checks each cycle).
 
     GAP: Dispatch (dispatch_cl.py) does NOT pass strictly_ordered to
@@ -7367,7 +7381,7 @@ class TestE2EPureStrictlyOrderedLoadReplay:
         tag1 = dtlb_req_calls[0][0]
 
         # Respond to DTLB + VA probe for load 1
-        dut.dtlb_resp(tag1, 0x1000, 0, False)
+        dut.dtlb_resp(tag1, 0x1000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag1, hit=False, data=0))
 
         # Tick until D-Cache req fires for load 1
@@ -7391,12 +7405,8 @@ class TestE2EPureStrictlyOrderedLoadReplay:
             dut.sim_tick()
 
         # Verify load 1 is completed, head still 0 (not yet committed)
-        assert dut.lsq.lq_core.state_lq[0][
-            "valid"
-        ], "Load 1 LQ entry should be valid"
-        assert dut.lsq.lq_core.state_lq[0][
-            "completed"
-        ], "Load 1 should be completed"
+        assert dut.lsq.lq_core.state_lq[0].valid, "Load 1 LQ entry should be valid"
+        assert dut.lsq.lq_core.state_lq[0].completed, "Load 1 should be completed"
         assert (
             dut.lsq.lq_core.state_lq_head[0] == 0
         ), "Head should still be 0 before commit_loads"
@@ -7432,20 +7442,18 @@ class TestE2EPureStrictlyOrderedLoadReplay:
         tag2 = dtlb_req_calls[-1][0]
 
         # Verify load 2 is at LQ idx=1
-        assert dut.lsq.lq_core.state_lq[1][
-            "valid"
-        ], "Load 2 LQ entry should be valid"
+        assert dut.lsq.lq_core.state_lq[1].valid, "Load 2 LQ entry should be valid"
         assert (
-            dut.lsq.lq_core.state_lq[1]["seqnum"] == 2
+            dut.lsq.lq_core.state_lq[1].seqnum == 2
         ), "Load 2 seqnum mismatch"
 
         # --- Step 3: Set strictly_ordered=True on load 2's entry (one-time setup) ---
         # GAP: Dispatch doesn't pass strictly_ordered to insert_load
-        dut.lsq.lq_core.state_lq[1]["strictly_ordered"] = True
+        dut.lsq.lq_core.state_lq[1].strictly_ordered = True
 
         # --- Step 4: Respond to DTLB for load 2 → fsm='translated' ---
         dcache_count_before = len(dcache_load_calls)
-        dut.dtlb_resp(tag2, 0x2000, 0, False)
+        dut.dtlb_resp(tag2, 0x2000, FaultInfo(), False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=tag2, hit=False, data=0))
 
         # Tick a few cycles — load 2 should poll (NOT issue D-Cache req)
@@ -7460,9 +7468,9 @@ class TestE2EPureStrictlyOrderedLoadReplay:
         )
 
         # Verify load 2 is still in 'translated' fsm (polling)
-        assert dut.lsq.lq_core.state_lq[1]["fsm"] == "translated", (
+        assert dut.lsq.lq_core.state_lq[1].fsm == "translated", (
             f"Load 2 should be polling in fsm='translated', got "
-            f"fsm={dut.lsq.lq_core.state_lq[1]['fsm']}"
+            f"fsm={dut.lsq.lq_core.state_lq[1].fsm}"
         )
 
         # --- Step 5: commit_loads to advance head past load 1 ---
@@ -7474,9 +7482,7 @@ class TestE2EPureStrictlyOrderedLoadReplay:
             f"Head should be 1 after commit_loads, got "
             f"{dut.lsq.lq_core.state_lq_head[0]}"
         )
-        assert not dut.lsq.lq_core.state_lq[0][
-            "valid"
-        ], "Load 1 LQ entry should be freed after commit_loads"
+        assert not dut.lsq.lq_core.state_lq[0].valid, "Load 1 LQ entry should be freed after commit_loads"
 
         # --- Step 6: Tick — load 2 now at head → D-Cache req fires ---
         for _ in range(5):
@@ -7615,25 +7621,26 @@ class TestE2EPureBackwardBusIewBlock:
         # Create dummy entries with unready srcs (won't issue from IQ,
         # avoiding FUPool involvement). Format matches _build_iq_req.
         def _make_fifo_entry(seq):
-            return {
-                "seqnum": seq,
-                "tid": 0,
-                "op_class": "INT_ALU_RR",
-                "phys_src_reg": [
-                    {"reg_class": 0, "index": 10, "flat_index": 10}
+            # R-4: record form (the FIFO carries RenameInstRecords).
+            return RenameInstRecord(
+                ri_inst_seqnum=seq,
+                ri_inst_tid=0,
+                op_class_str="INT_ALU_RR",
+                ri_inst_phys_src_reg=[
+                    PhysRegId(reg_class=0, index=10, flat_index=10)
                 ],
-                "phys_dest_reg": [
-                    {"reg_class": 0, "index": 20, "flat_index": 20}
+                ri_inst_phys_dest_reg=[
+                    PhysRegId(reg_class=0, index=20, flat_index=20)
                 ],
-                "readySrcIdx": [False],
-                "IsLoad": False,
-                "IsStore": False,
-            }
+                ri_inst_src_ready=[False],
+                ri_inst_is_load=False,
+                ri_inst_is_store=False,
+            )
 
         # Mark source reg (10) as not-ready in Scoreboard to prevent IQ
         # from issuing (lost-wakeup fix queries scoreboard; default is
         # all-ready which overrides readySrcIdx=[False]).
-        dut.scoreboard.unsetReg_0_0(PhysRegId(REG_CLASS_INT, 10, 10))
+        dut.scoreboard.unsetReg[0][0](PhysRegId(REG_CLASS_INT, 10, 10))
         dut.sim_tick()  # commit unsetReg
 
         # Dispatch FIFO capacity = 2 * cfg_rename_width = 16.

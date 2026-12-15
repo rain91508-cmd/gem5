@@ -44,27 +44,27 @@ class TestF33ShiftCancelOrdering:
     def _setup_waiting_resp_load(dut):
         """Park LQ entry[0] at fsm='waiting_resp' with mem-IQ identity (4,7)."""
         e = dut.state_lq[0]
-        e["valid"] = True
-        e["fsm"] = "waiting_resp"
-        e["cluster_id"] = 4
-        e["iq_local_id"] = 7
-        e["seqnum"] = 100
-        e["tid"] = 0
-        e["size"] = 4
-        e["is_signed"] = False
-        e["dest_phys_reg"] = 5
-        e["is_lr"] = False
-        e["is_atomic"] = False
-        e["sq_idx"] = -1
-        e["split"] = None
-        e["completed"] = False
-        e["has_stale_translation"] = False
-        e["phys_addr"] = 0x1000
-        e["eff_addr_valid"] = True
-        e["sq_head"] = 0
-        e["strictly_ordered"] = False
-        e["vaddr"] = 0x1000
-        e["pending_producers"] = 0
+        e.valid = True
+        e.fsm = "waiting_resp"
+        e.cluster_id = 4
+        e.iq_local_id = 7
+        e.seqnum = 100
+        e.tid = 0
+        e.size = 4
+        e.is_signed = False
+        e.dest_phys_reg = 5
+        e.is_lr = False
+        e.is_atomic = False
+        e.sq_idx = -1
+        e.split = None
+        e.completed = False
+        e.has_stale_translation = False
+        e.phys_addr = 0x1000
+        e.eff_addr_valid = True
+        e.sq_head = 0
+        e.strictly_ordered = False
+        e.vaddr = 0x1000
+        e.pending_producers = 0
 
     def _run_collision(self, dut, which):
         """Drive the same-cycle cancel-vs-pop collision; return fired acks."""
@@ -94,7 +94,7 @@ class TestF33ShiftCancelOrdering:
             f"shift depth must be 2 with L1_HIT_LAT=3, ISS_LAT=1; "
             f"got {len(shift_reg)}"
         )
-        assert shift_reg[0]["valid"] is True, (
+        assert shift_reg[0].valid is True, (
             "push_l1_spec/push_l2_spec must land the entry at slot[0] after "
             "one tick (shift machinery active); got "
             f"slot[0]={shift_reg[0]}"
@@ -114,9 +114,9 @@ class TestF33ShiftCancelOrdering:
         # The load must have completed via the response (completion path
         # activated) — otherwise the cancel never ran and the assertion
         # below would be vacuous.
-        assert dut.state_lq[0]["fsm"] == "complete", (
+        assert dut.state_lq[0].fsm == "complete", (
             f"D-Cache response must complete the load (fsm='complete'); "
-            f"got fsm={dut.state_lq[0]['fsm']}"
+            f"got fsm={dut.state_lq[0].fsm}"
         )
         return fired
 

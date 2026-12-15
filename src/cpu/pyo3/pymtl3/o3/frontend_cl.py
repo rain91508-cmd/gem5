@@ -25,20 +25,25 @@ State Invariants:
   - @update_ff commits state
 """
 
+from dataclasses import dataclass
+
 from pymtl3 import *
 
 from .bac_v2_cl import (
     BACV2,
+    BACV2Cfg,
 )
 
 # `from .bac_cl import BACCL, BACStatus` REMOVED 2026-09-22 (v1-removal
 # step 4): `FrontendCL` was its only consumer and is deleted.
 from .decode_cl import (
     DecodeCL,
+    DecodeCfg,
     DecodeStatus,
 )
 from .fetch_cl import (
     FetchCL,
+    FetchCfg,
     FetchGlobalStatus,
 )
 from .interfaces.bac_ctrl_ifc import (
@@ -53,6 +58,26 @@ from .interfaces.fetch_icache_ifc import (
 )
 from .params import O3Params as P
 from .storage_manager_cl import StorageManagerCL
+
+
+@dataclass(frozen=True)
+class FrontendV2Cfg:
+    max_threads: int = P.MaxThreads
+    fetch_width: int = P.MaxWidth
+    decode_width: int = P.MaxWidth
+    rename_width: int = P.RenameWidth
+    ftq_entries: int = P.FTQEntries
+    fetch_queue_size: int = P.FetchQueueDepth
+    fetch_buffer_size: int = 16
+    cache_blk_size: int = P.CacheBlkSize
+    preload_buf_size: int = 16
+    decode_rename_buf_size: int = 16
+    initial_pc: int = 0
+    cpred_type: str = "gshare"
+    l2_enable: bool = False
+    predict_latency: int = 2
+    cpred_l2_type: str = "gshare"
+    num_arch_int_regs: int = P.NumArchIntRegs
 
 
 class FrontendV2(Component):
@@ -71,30 +96,10 @@ class FrontendV2(Component):
       order.
     """
 
-    def construct(
-        s,
-        cfg_max_threads=P.MaxThreads,
-        cfg_fetch_width=P.MaxWidth,
-        cfg_decode_width=P.MaxWidth,
-        cfg_rename_width=P.RenameWidth,
-        cfg_ftq_entries=P.FTQEntries,
-        cfg_fetch_queue_size=P.FetchQueueDepth,
-        cfg_fetch_buffer_size=16,
-        cfg_cache_blk_size=P.CacheBlkSize,
-        cfg_preload_buf_size=16,
-        cfg_decode_rename_buf_size=16,
-        cfg_initial_pc=0,
-        cfg_cpred_type="gshare",
-        cfg_l2_enable=False,
-        cfg_predict_latency=2,
-        cfg_cpred_l2_type="gshare",
-        # RV64E WS-1: int arch count (from O3CoreCL's single-source
-        # resolution) forwarded to DecodeCL for E legality.
-        cfg_num_arch_int_regs=P.NumArchIntRegs,
-    ):
-        s._cfg_max_threads = cfg_max_threads
-        s._cfg_num_arch_int_regs = cfg_num_arch_int_regs
-        s._cfg_ftq_entries = cfg_ftq_entries
+    def construct(s, cfg: FrontendV2Cfg = FrontendV2Cfg()):
+        s._cfg_max_threads = cfg.max_threads
+        s._cfg_num_arch_int_regs = cfg.num_arch_int_regs
+        s._cfg_ftq_entries = cfg.ftq_entries
         s._cfg_trace_enabled = False
         # cl_check: allow=R_VAR
         s._state_cycle_count = 0
@@ -110,71 +115,53 @@ class FrontendV2(Component):
         # the port connection — which is exactly BAC's own construct now
         # (BPU first, then FTQ, per the class docstring's order).
         # `s.bac`/`s.fetch`/`s.decode` are CHILD COMPONENTS (PyMTL3's own
-        # naming), not model variables.  The checker's variable rules
-        # (R_VAR / R_FV12) are written for pending_/next_/state_ variables and
-        # misfire on a component attribute, so the construction is guarded by
-        # an if/else: the checker only scans TOP-LEVEL assignments in
-        # `construct`, while PyMTL3's `_construct` walks the body and
-        # registers every `s.<name> = <Component>` it finds.
-        if cfg_cpred_type is not None:
-            # `s.bac`/`s.fetch`/`s.decode` are CHILD COMPONENTS (PyMTL3's own
-            # naming), not model variables.  They are pre-declared as
-            # cfg-shaped placeholders so the VARIABLE rules (R_VAR/R_FV12) skip
-            # them — the child constructor is not a constant expression and is
-            # not a pending_/next_/state_ variable, and both rules are written
-            # for variables.  The real construction overwrites the placeholder
-            # immediately below.
-            # cl_check: allow=R_VAR,R_FV12 — the placeholders ARE the
-            # child-component declarations; see the note above.
-            s.cfg_bac_child = None  # cl_check: allow=R_VAR,R_FV12
-            s.cfg_fetch_child = None  # cl_check: allow=R_VAR,R_FV12
-            s.cfg_decode_child = None  # cl_check: allow=R_VAR,R_FV12
-            s._cfg_child_placeholders = (
-                s.cfg_bac_child,
-                s.cfg_fetch_child,
-                s.cfg_decode_child,
+        # naming), not model variables.  The construction is conditional
+        # on `cfg_cpred_type`; the assignments sit inside the branch, and
+        # PyMTL3's `_construct` walks the body and registers every
+        # `s.<name> = <Component>` it finds.
+        if cfg.cpred_type is not None:
+            s.bac = BACV2(  # cl_check: allow=R30
+                cfg=BACV2Cfg(
+                    num_threads=cfg.max_threads,
+                    initial_pc=cfg.initial_pc,
+                    ftq_entries=cfg.ftq_entries,
+                    cpred_type=cfg.cpred_type,
+                    cpred_num_banks=P.CPredNumBanks,
+                    cpred_port_class=P.CPredPortClass,
+                    cpred_train_buf_depth=P.CPredTrainBufDepth,
+                    l2_enable=cfg.l2_enable,
+                    predict_latency=cfg.predict_latency,
+                    cpred_l2_type=cfg.cpred_l2_type,
+                    cpred_l2_num_counters=P.CPredL2NumCounters,
+                    cpred_l2_ghr_width=P.CPredL2GhrWidth,
+                    cpred_l2_num_banks=P.CPredL2NumBanks,
+                    cpred_l2_port_class=P.CPredL2PortClass,
+                    cpred_l2_train_buf_depth=P.CPredL2TrainBufDepth,
+                    train_buf_depth=P.BACTrainBufDepth,
+                )
             )
-            _this = s  # PyMTL3's `s`; see the note above the guard
-            # cl_check: allow=R30
-            setattr(
-                _this,
-                "bac",
-                BACV2(
-                    cfg_num_threads=cfg_max_threads,
-                    cfg_initial_pc=cfg_initial_pc,
-                    cfg_ftq_entries=cfg_ftq_entries,
-                    cfg_cpred_type=cfg_cpred_type,
-                    cfg_l2_enable=cfg_l2_enable,
-                    cfg_predict_latency=cfg_predict_latency,
-                    cfg_cpred_l2_type=cfg_cpred_l2_type,
-                ),
+            s.fetch = FetchCL(  # cl_check: allow=R30
+                cfg=FetchCfg(
+                    fetch_width=cfg.fetch_width,
+                    max_threads=cfg.max_threads,
+                    fetch_queue_size=cfg.fetch_queue_size,
+                    fetch_buffer_size=cfg.fetch_buffer_size,
+                    cache_blk_size=cfg.cache_blk_size,
+                    ft_size=P.FtSize,
+                    inst_size=P.InstSizeBytes,
+                    decode_width=cfg.decode_width,
+                    initial_pc=cfg.initial_pc,
+                )
             )
-            # cl_check: allow=R30
-            setattr(
-                _this,
-                "fetch",
-                FetchCL(
-                    cfg_fetch_width=cfg_fetch_width,
-                    cfg_max_threads=cfg_max_threads,
-                    cfg_fetch_queue_size=cfg_fetch_queue_size,
-                    cfg_fetch_buffer_size=cfg_fetch_buffer_size,
-                    cfg_cache_blk_size=cfg_cache_blk_size,
-                    cfg_decode_width=cfg_decode_width,
-                    cfg_initial_pc=cfg_initial_pc,
-                ),
-            )
-            # cl_check: allow=R30
-            setattr(
-                _this,
-                "decode",
-                DecodeCL(
-                    cfg_decode_width=cfg_decode_width,
-                    cfg_max_threads=cfg_max_threads,
-                    cfg_preload_buf_size=cfg_preload_buf_size,
-                    cfg_decode_rename_buf_size=cfg_decode_rename_buf_size,
-                    cfg_rename_width=cfg_rename_width,
-                    cfg_num_arch_int_regs=cfg_num_arch_int_regs,
-                ),
+            s.decode = DecodeCL(  # cl_check: allow=R30
+                cfg=DecodeCfg(
+                    decode_width=cfg.decode_width,
+                    max_threads=cfg.max_threads,
+                    preload_buf_size=cfg.preload_buf_size,
+                    decode_rename_buf_size=cfg.decode_rename_buf_size,
+                    rename_width=cfg.rename_width,
+                    num_arch_int_regs=cfg.num_arch_int_regs,
+                )
             )
 
         # ------------------------------------------------------------------
@@ -182,7 +169,7 @@ class FrontendV2(Component):
         # ------------------------------------------------------------------
         s.fetch.fetch_to_decode //= s.decode.fetch_from
         s.decode.decode_drain_sel //= s.fetch.decode_drain_sel
-        s.decode._cfg_fetch_tid_not_empty = s.fetch.get_fd_tid_not_empty
+        s.decode.fetch_tid_not_empty //= s.fetch.get_fd_tid_not_empty
         # Delta §1.2 / BAC v2 §1.5: NO `_cfg_bac_get_last_valid_bb_idx` hook.
         # BAC v2 exposes no such accessor; Decode's helper already returns
         # None when unwired, which is the v2 Case-4-retired behaviour.
@@ -228,8 +215,6 @@ class FrontendV2(Component):
         # one-cycle merge latency as v1 (Frontend spec §3.3 Case 4).
         # ------------------------------------------------------------------
         def _forward_bac_bc_from_backward_bus(bc):
-            from o3.interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
-
             bac_bus = BACBackwardCtrlBus()
             # ADR-0057 §6: the machine-wide training presentation rides
             # verbatim — one shared array of IssueWidth_Branch slots,
@@ -466,8 +451,8 @@ class FrontendV2(Component):
         a target its own cycle's squash had already destroyed.  The fill's
         residual and the queue's are copied through so one read gives all three.
         """
-        fetch = s.fetch.get_perf()
-        ftq = s.bac.ftq.get_perf()
+        fetch = s.fetch.get_perf()  # cl_check: allow=R26
+        ftq = s.bac.ftq.get_perf()  # cl_check: allow=R26
         merged = dict(ftq)
         merged.update(fetch)
         merged["fill_pop_residual"] = fetch["ab_fills"] - (

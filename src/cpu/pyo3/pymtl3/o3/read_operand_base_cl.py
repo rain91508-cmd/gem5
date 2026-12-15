@@ -9,6 +9,8 @@ ReadOperandMemCL overrides handoff routing for STA/STD/LDA.
 
 import os
 import sys
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -30,6 +32,8 @@ from .interfaces.fu_complete_ifc import (
     WBInfo,
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
+from .interfaces.iq_issue_ifc import IQIssueReq
+from .interfaces.inst_snapshot_ifc import InstSnapshot
 from .interfaces.types import (
     REG_CLASS_FFLAGS,
     FaultInfo,
@@ -38,7 +42,8 @@ from .params import O3Params as P
 
 
 def _make_direct_fault_info(
-    fault_code, fault_addr, fault_addr2=0, fault_inst=0
+    fault_code: int, fault_addr: int, fault_addr2: int = 0,
+    fault_inst: int = 0
 ):
     return FaultInfo(
         fault_valid=True,
@@ -47,6 +52,13 @@ def _make_direct_fault_info(
         fault_addr2=fault_addr2,
         fault_inst=fault_inst,
     )
+
+
+@dataclass(frozen=True)
+class ReadOperandCfg:
+    max_src_regs: int = P.MaxSrcRegs
+    max_dest_regs: int = P.MaxDestRegs
+    max_threads: int = P.MaxThreads
 
 
 class ReadOperandBaseCL(Component):
@@ -72,7 +84,7 @@ class ReadOperandBaseCL(Component):
             tid=inst.tid if inst else 0,
             rob_idx=rob_idx,
             # P7: alloc position (dispatch-stamped inst attribute).
-            alloc_no=getattr(inst, "alloc_no", 0),
+            alloc_no=inst.alloc_no,
             sre_id=sre_id,
             dest_count=inst.num_dest_regs if inst else 0,
             wbinfo=wbinfo,
@@ -81,10 +93,10 @@ class ReadOperandBaseCL(Component):
             fault_info=(
                 _make_direct_fault_info(
                     fault,
-                    getattr(inst, "fault_addr", 0)
-                    or getattr(inst, "pc", 0),
-                    getattr(inst, "fault_addr2", 0),
-                    getattr(inst, "fault_inst", 0),
+                    inst.fault_addr
+                    or inst.pc,
+                    inst.fault_addr2,
+                    inst.fault_inst,
                 )
                 if fault is not None
                 else None
@@ -98,7 +110,7 @@ class ReadOperandBaseCL(Component):
     def _stamp_trigger_metadata(s,inst):
         if inst is None:
             return
-        _tid = getattr(inst, "tid", 0)
+        _tid = inst.tid
         inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
         # ADR 0040 Mechanism 2: stamp the mstatus/medeleg/mtvec snapshot
         # on EVERY instruction (not just SYSTEM_PRIV) so the FUPool's
@@ -124,20 +136,18 @@ class ReadOperandBaseCL(Component):
     # --- Layer 2-4: @update_once ---
     # Reads committed state_fromiq (set by @update_ff from previous
     # tick's fromIQ() calls). This is a 1-tick buffered path.
-    # CL 5-layer pattern: after processing, sets _pending_fromiq_clear
-    # (a next_ variable). @update_ff consumes the flag to clear
-    # state_fromiq, preserving 1-tick back-to-back latency via the
-    # rdy check that includes _pending_fromiq_clear.
+    # CL 5-layer pattern: after processing, sets _pending_fromiq_clear.
+    # The flag is a SAME-PHASE signal, not a next_ variable: RO's
+    # @update_once sets it and the IQ's _fromiq_rdy reads it in the
+    # same update phase (the RAW-mandated constraint in IEWCL orders
+    # ro_<X>.up_process before iq_<X>.up_process), which is what
+    # preserves 1-tick back-to-back latency; @update_ff then consumes
+    # the flag at the flip to clear state_fromiq.
 
-    def construct(
-        s,
-        cfg_max_src_regs=P.MaxSrcRegs,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_max_threads=P.MaxThreads,
-    ):
-        s.cfg_max_src_regs = cfg_max_src_regs
-        s.cfg_max_dest_regs = cfg_max_dest_regs
-        s.cfg_max_threads = cfg_max_threads
+    def construct(s, cfg: ReadOperandCfg = ReadOperandCfg()):
+        s.cfg_max_src_regs = cfg.max_src_regs
+        s.cfg_max_dest_regs = cfg.max_dest_regs
+        s.cfg_max_threads = cfg.max_threads
 
         # --- State ---
         # 1-tick buffered path: fromIQ() stores into pending_fromiq,
@@ -150,8 +160,19 @@ class ReadOperandBaseCL(Component):
         # pending_fromiq. The rdy check includes _pending_fromiq_clear so IQ
         # can issue a new request in the same cycle (preserving 1-tick
         # back-to-back latency).
-        s.state_fromiq = None  # committed IQIssueReq (read by @update_once)
-        s.pending_fromiq = None  # pending from this tick's fromIQ() calls
+        # S-B2 (2026-12-06): the slots' type comes from a typed-slot
+        # seed (the SIP/S-B const_func idiom). The slots hold None or
+        # an IQIssueReq; the seed's declared return is the typing
+        # source the harvest reads. The bare None seeds left the
+        # fields to the no-evidence int default while _fromiq_method
+        # stores IQIssueReq bundles whole into them.
+        # cl_check: const_func
+        def _make_fromiq_slot() -> Optional[IQIssueReq]:
+            """Initial fromIQ slot value (None = no request)."""
+            return None
+
+        s.state_fromiq = _make_fromiq_slot()  # committed IQIssueReq (read by @update_once)
+        s.pending_fromiq = _make_fromiq_slot()  # pending from this tick's fromIQ() calls
         s._pending_fromiq_clear = False  # set by @update_once after processing
 
         # --- CallerIfcCL outputs (wired by parent) ---
@@ -274,6 +295,26 @@ class ReadOperandBaseCL(Component):
 
         s._route_handoff = _route_handoff
 
+        # --- Pack hook (overridden by ReadOperandVectorCL
+        # --- and ReadOperandMemCL) ---
+        def _pack_operands(inst: Optional[InstSnapshot], operands: List[int], num_src: int) -> Tuple[List[int], int]:
+            """Default: identity — the req carries the source
+            values exactly as read. ReadOperandVectorCL overrides
+            this to pack a VEC_ALU_VV instruction's sources into
+            the dialect's lane layout (see that class);
+            ReadOperandMemCL overrides it for the vec-LSU
+            categories (V-3b, see that class). Called
+            between the source-read loop and the handoff; its
+            (operands, num_src) result feeds FUOperandReq
+            construction. ReadOperandMemCL's _route_handoff
+            sees the PACKED operands for vec-LSU instructions
+            (its STD intercept keys on uop_type, not values,
+            so the order is inert there).
+            """
+            return operands, num_src
+
+        s._pack_operands = _pack_operands
+
         # R32: construct-local helper — stamp priv_mode + MCONTROL trigger
         # snapshot on a dispatched instruction (plan-set Problem 1, GRILL
         # DECISION 1). The csr_read / read_triggers ports are always
@@ -297,7 +338,7 @@ class ReadOperandBaseCL(Component):
             # R_FV02: range bound must be a cfg_ constant; break early when
             # all actual source registers are processed.
             # R24: pre-allocate to max size (no dynamic append).
-            operands = [None] * s.cfg_max_src_regs
+            operands = [0] * s.cfg_max_src_regs
             num_src = inst.num_src_regs if inst else 0
             for s_idx in range(s.cfg_max_src_regs):
                 if s_idx >= num_src:
@@ -306,8 +347,8 @@ class ReadOperandBaseCL(Component):
                 src_flat = src_phys_reg.flat_index
                 bq_hit, bq_data = s.bypass_query(src_flat)
                 if bq_hit:
-                    operands[s_idx] = bq_data
-                elif getattr(src_phys_reg, "reg_class", 0) == REG_CLASS_FFLAGS:
+                    operands[s_idx] = int(bq_data)
+                elif src_phys_reg.reg_class == REG_CLASS_FFLAGS:
                     # D9: the fflags class's physical SRAM lives in
                     # CSRFileCL (2R+2W), not PhysRegFileCL. Read the
                     # 8-bit composite from the fflags read port.
@@ -336,10 +377,10 @@ class ReadOperandBaseCL(Component):
             # key 1 is the FP CSR fflags 0x001).
             if (
                 inst is not None
-                and getattr(inst, "category", "") == "SYSTEM_PRIV"
+                and inst.category == "SYSTEM_PRIV"
             ):
                 if s.csr_read.method is not None:
-                    _tid = getattr(inst, "tid", 0)
+                    _tid = inst.tid
                     # Standard CSR numbers for mepc/sepc
                     inst.mepc = s.csr_read(_tid, 0x341)
                     inst.sepc = s.csr_read(_tid, 0x141)
@@ -370,7 +411,7 @@ class ReadOperandBaseCL(Component):
                     # mepc[1] mask on MRET (priv §3.1.6.4). Mirror the
                     # mstatus_fs pattern — MRET only; SRET does NOT mask
                     # sepc. FUPool reads inst.misa_c via getattr default 1.
-                    if getattr(inst, "mnemonic", "") == "mret":
+                    if inst.mnemonic == "mret":
                         inst.misa_c = (s.csr_read(_tid, 0x301) >> 2) & 0x1
 
             # CSR instructions (CSRRW/CSRRS/CSRRC + imm variants): read the
@@ -383,9 +424,9 @@ class ReadOperandBaseCL(Component):
             # trap_vector mcause check (mcause != 8 falls through to the
             # other_exception path which ORs TESTNUM with 1337).
             # The CSR number is encoded in machInst bits[31:20].
-            if inst is not None and getattr(inst, "category", "") == "CSR":
+            if inst is not None and inst.category == "CSR":
                 if s.csr_read.method is not None:
-                    _tid = getattr(inst, "tid", 0)
+                    _tid = inst.tid
                     raw_mach = inst.mach_inst
                     _csr_num = (raw_mach >> 20) & 0xFFF
                     # D9: fcsr-family CSR ops (0x001/0x002/0x003) read the
@@ -428,6 +469,46 @@ class ReadOperandBaseCL(Component):
                     # uses.  Single _mstatus_csr read, no extra CSR read.
                     inst.mstatus_fs = (_mstatus_csr >> 13) & 0x3
 
+            # cm.jt / cm.jalt (Zcmt table jumps): read the JVT
+            # CSR (0x017) at Execute time so FUPool's compute
+            # forms the table-entry address from the real base
+            # - the csr_val rail above, class-gated on the two
+            # cm classes (their categories JUMP_CJ / JUMP_JALR
+            # are shared with C_j / C_jalr / Jalr, whose
+            # computes ignore this operand). Unstamped, jvt
+            # defaults 0 in every land and the jump silently
+            # targets the table at base 0.
+            if inst is not None and inst.pyisa_class in ("Cm_jt", "Cm_jalt"):
+                if s.csr_read.method is not None:
+                    _tid = inst.tid
+                    inst.jvt = s.csr_read(_tid, 0x017)
+
+            # V-2.6: vl/vtype stamps -- the two categories whose
+            # dialect arms read snap.old_vl/old_vtype (the
+            # vec-LSU arms since V-3a). vsetvl
+            # routes to the Int cluster and never passes
+            # ReadOperandVectorCL, so the stamp lives here in
+            # the base: one site serving both consumers (vsetvl
+            # via Int RO, VV via Vector RO, both inherit this
+            # up_process). Committed state only -- program order
+            # against younger readers is guaranteed by vsetvl's
+            # serialize-after squash (Decode's mark), not by
+            # this timing. Extension rule: any category whose
+            # dialect arm starts reading these fields joins
+            # this gate in the same landing that admits it
+            # (the V-3/V-4 families) -- not stamped
+            # speculatively before then.
+            if inst is not None and inst.category in (
+                "VEC_ALU_VV",
+                "SYSTEM_VSETVL",
+                "VEC_LSU_UNIT_STRIDE_LOAD",
+                "VEC_LSU_UNIT_STRIDE_STORE",
+            ):
+                if s.csr_read.method is not None:
+                    _tid = inst.tid
+                    inst.old_vl = s.csr_read(_tid, 0xC20)
+                    inst.old_vtype = s.csr_read(_tid, 0xC21)
+
             # mstatus.FS for floating-point ops (plan-set 2026-08-12 FS-trap
             # gap): read mstatus.FS bits [14:13] at Execute time so FUPool's
             # up_execute can raise an illegal-instruction trap when FS=OFF
@@ -437,23 +518,27 @@ class ReadOperandBaseCL(Component):
             # attribute — FUPool's check relies on the getattr default.
             if inst is not None and inst.is_floating:
                 if s.csr_read.method is not None:
-                    _tid = getattr(inst, "tid", 0)
+                    _tid = inst.tid
                     inst.mstatus_fs = (s.csr_read(_tid, 0x300) >> 13) & 0x3
 
             # R6: stamp the raw-read marker for the FMV.X family. These
             # are raw bit transfers (not FP reads), so FUPool must not
             # apply D8 NaN-box unboxing to their source. Class identity
-            # against the generated classes -- no mnemonic matching --
-            # and the marker defaults OFF on the Instruction base class.
-            if inst is not None and getattr(inst, "category", "") == "FPU_FLOAT_TO_INT":
-                try:
-                    from riscv.isa_header import Fmv_x_d, Fmv_x_h, Fmv_x_w
-
-                    inst.fp_raw_read = isinstance(
-                        inst, (Fmv_x_h, Fmv_x_w, Fmv_x_d)
-                    )
-                except Exception:
-                    inst.fp_raw_read = False
+            # via the snapshot's pyisa_class name -- no mnemonic
+            # matching -- and the marker defaults OFF (InstSnapshot
+            # declares fp_raw_read = False).
+            # S-B (seam program) NAMED BEHAVIOR FIX: the previous
+            # form tested the snapshot with isinstance() against
+            # the pyisa classes, which is always False for a
+            # snapshot — the marker was dead, and FUPool applied
+            # the D8 NaN-box unboxing to FMV.X sources. The name
+            # check ACTIVATES the marker, per the R6 intent above.
+            if inst is not None and inst.category == "FPU_FLOAT_TO_INT":
+                inst.fp_raw_read = inst.pyisa_class in (
+                    "Fmv_x_h",
+                    "Fmv_x_w",
+                    "Fmv_x_d",
+                )
 
             # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: pre-read
             # misa.C for control-flow instructions (branches/jumps/calls/
@@ -464,7 +549,7 @@ class ReadOperandBaseCL(Component):
             # (MRET's own pre-read lives in the SYSTEM_PRIV block above.)
             if inst is not None and inst.is_control:
                 if s.csr_read.method is not None:
-                    _tid = getattr(inst, "tid", 0)
+                    _tid = inst.tid
                     inst.misa_c = (s.csr_read(_tid, 0x301) >> 2) & 0x1
 
             # Build WBInfo from Instruction object (D1)
@@ -479,11 +564,9 @@ class ReadOperandBaseCL(Component):
             wbinfo = WBInfo(dest_phys_reg=_dest_phys_reg)
             # Populate CSR/flags fields from instruction object
             if inst:
-                wbinfo.csr_num = getattr(inst, "csr_num", 0)
-                wbinfo.csr_write_valid = getattr(
-                    inst, "csr_write_valid", False
-                )
-                wbinfo.flags = getattr(inst, "flags", 0)
+                wbinfo.csr_num = inst.csr_num
+                wbinfo.csr_write_valid = inst.csr_write_valid
+                wbinfo.flags = inst.flags
                 # CSR instructions: decode csr_num from machInst if not
                 # already set, and always set csr_write_valid=True.
                 # CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI have category='CSR'.
@@ -491,11 +574,8 @@ class ReadOperandBaseCL(Component):
                 # csr_num was 0 (not yet decoded). If the decoder already
                 # set csr_num but not csr_write_valid, the CSR write was
                 # silently skipped.
-                if getattr(inst, "category", "") == "CSR":
-                    try:
-                        raw_mach = inst.mach_inst
-                    except (AttributeError, TypeError, ValueError):
-                        raw_mach = None
+                if inst.category == "CSR":
+                    raw_mach = inst.mach_inst
                     if not wbinfo.csr_num and raw_mach is not None:
                         wbinfo.csr_num = (raw_mach >> 20) & 0xFFF
                     # Spec (unpriv): CSRRS/CSRRC with rs1=x0 and
@@ -518,27 +598,24 @@ class ReadOperandBaseCL(Component):
                     else:
                         wbinfo.csr_write_valid = True
                 # ADR 0033 §10: stamp cluster_id + iq_local_id from inst
-                # (set at Dispatch per ADR 0033 §1). Use getattr for default
-                # 0 when inst doesn't carry these fields (older test mocks).
-                wbinfo.cluster_id = getattr(inst, "cluster_id", 0)
-                wbinfo.iq_local_id = getattr(inst, "iq_local_id", 0)
+                # (set at Dispatch per ADR 0033 §1; both are declared
+                # InstSnapshot fields, so direct access is exact).
+                wbinfo.cluster_id = inst.cluster_id
+                wbinfo.iq_local_id = inst.iq_local_id
 
             # Notify WriteBack
             s.ro_inst_issued(inst.tid)
 
             # P1 (plan-set 2026-09-05): ROB slot index carried from the IQ
-            # issue bundle (fallback: dispatch-stamped inst attribute, then 0
-            # for older test mocks). Copied onto the FU operand / direct
-            # complete bundles so the ROB update matches on rob_idx.
-            _rob_idx = getattr(
-                req, "rob_idx", getattr(inst, "rob_idx", 0) if inst else 0
-            )
+            # issue bundle (rob_idx/alloc_no/sre_id are declared fields
+            # of both the issue req and the FU operand req). Copied onto
+            # the FU operand / direct complete bundles so the ROB update
+            # matches on rob_idx.
+            _rob_idx = req.rob_idx
             # P7: alloc position (mirrors _rob_idx's fallback chain).
-            _alloc_no = getattr(
-                req, "alloc_no", getattr(inst, "alloc_no", 0) if inst else 0
-            )
+            _alloc_no = req.alloc_no
             # SRE-cancel: SRE id (mirrors the _alloc_no fallback chain).
-            _sre_id = getattr(req, "sre_id", -1)
+            _sre_id = req.sre_id
 
             # direct_complete: short-circuit for NoNeedFU / pre-exec fault /
             # predicate-false (bypasses FUPool compute).
@@ -594,6 +671,12 @@ class ReadOperandBaseCL(Component):
                 s._pending_fromiq_clear = True
                 return
 
+            # Pack hook: the Vector cluster repacks a VV
+            # instruction's sources into the dialect's lane
+            # layout here; every other cluster's hook is the
+            # identity (see construct).
+            operands, num_src = s._pack_operands(inst, operands, num_src)
+
             # Handoff: ask routing hook whether to send to fu_operand.
             # ReadOperandMemCL overrides _route_handoff to intercept STD
             # and route to LSQ execute_store_data instead.
@@ -636,8 +719,8 @@ class ReadOperandBaseCL(Component):
         @update_ff
         def up_commit():
             if s.reset:
-                s.state_fromiq = None
-                s.pending_fromiq = None
+                s.state_fromiq = _make_fromiq_slot()
+                s.pending_fromiq = _make_fromiq_slot()
                 s._pending_fromiq_clear = False
             else:
                 # CL 5-layer pattern: if @update_once signaled clear

@@ -31,6 +31,66 @@ class RVarPrefix(BaseRule):
     4. Prefix-usage mismatch → error
     """
 
+    def _placeholder_none_waived(self, comp, var_name,
+                                 source_lines, no_suppress):
+        """SM checker arm (static-members landing): the
+        placeholder-None waiver. A member whose construct
+        assignments are ONLY a None placeholder (plain or via
+        setattr) and component constructions (Call values)
+        is a conditionally-instantiated component slot, not a
+        state variable - e.g. gshare_v2_cl's chkpt, which is a
+        StorageManager when the checkpoint is local and a
+        None placeholder when it lives on the parent. For
+        exactly that shape, a '# cl_check: allow=R_VAR'
+        comment on ANY of the member's construct assignment
+        lines waives the prefix requirement. Any real data
+        assignment disqualifies the member, and without the
+        comment the violation stands."""
+        values = []
+        lines = []
+
+        def collect(node):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if (isinstance(t, ast.Attribute)
+                            and isinstance(t.value, ast.Name)
+                            and t.value.id == "s"
+                            and t.attr == var_name):
+                        values.append(node.value)
+                        lines.append(node.lineno)
+            elif isinstance(node, ast.Expr) \
+                    and isinstance(node.value, ast.Call):
+                call = node.value
+                if (isinstance(call.func, ast.Name)
+                        and call.func.id == "setattr"
+                        and len(call.args) == 3
+                        and isinstance(call.args[0], ast.Name)
+                        and call.args[0].id == "s"
+                        and isinstance(call.args[1], ast.Constant)
+                        and call.args[1].value == var_name):
+                    values.append(call.args[2])
+                    lines.append(node.lineno)
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef,
+                                      ast.AsyncFunctionDef,
+                                      ast.Lambda, ast.ClassDef)):
+                    continue
+                collect(child)
+
+        for stmt in comp.construct_body:
+            collect(stmt)
+        if not values:
+            return False
+        for v in values:
+            if isinstance(v, ast.Constant) and v.value is None:
+                continue
+            if isinstance(v, ast.Call):
+                continue
+            return False
+        return any(
+            is_suppressed(source_lines, ln, "R_VAR", no_suppress)
+            for ln in lines)
+
     def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
         violations = []
         # no_suppress is set by CLChecker.__init__ (defaults to False if
@@ -80,6 +140,9 @@ class RVarPrefix(BaseRule):
 
             line = var_info.line
             if is_suppressed(source_lines, line, "R_VAR", no_suppress):
+                continue
+            if self._placeholder_none_waived(
+                    comp, var_name, source_lines, no_suppress):
                 continue
 
             # Determine suggested prefix based on usage

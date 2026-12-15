@@ -202,7 +202,11 @@ class PerThreadFetchTickResp:
     # the one path that destroys the prefetch buffer -- a squash (ADR-0052 D10) --
     # and issued by the requester once a head exists to seat on.
     pt_ftq_peek_reset: bool = False
-    pt_dyninsts: List[DynInstFetchDecode] = field(default_factory=list)
+    pt_dyninsts: List[Optional[DynInstFetchDecode]] = field(
+        default_factory=lambda: [
+            DynInstFetchDecode() for _ in range(P.MaxWidth)
+        ]
+    )
     pt_status_change: bool = False
     pt_activity: bool = False
 

@@ -5,6 +5,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_dtlb_probe
+from o3.interfaces.types import FaultInfo
 from o3.interfaces.lsq_dcache_ifc import (
     VAProbePA,
     VAProbeReq,
@@ -16,7 +17,7 @@ class TestReset:
     def test_after_reset_all_inactive(self):
         dut = make_dtlb_probe()
         for i in range(dut.cfg_max_tags):
-            assert dut.state_in_flight[i]["active"] is False
+            assert dut.state_in_flight[i].active is False
 
     def test_after_reset_no_pending(self):
         dut = make_dtlb_probe()
@@ -30,16 +31,16 @@ class TestTranslateReq:
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         assert len(dut.pending_translate_reqs) == 1
-        assert dut.pending_translate_reqs[0]["tag"] == 0
-        assert dut.pending_translate_reqs[0]["vaddr"] == 0x1000
+        assert dut.pending_translate_reqs[0].tag == 0
+        assert dut.pending_translate_reqs[0].vaddr == 0x1000
 
     def test_translate_req_processed_after_tick(self):
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["active"] is True
-        assert dut.state_in_flight[0]["vaddr"] == 0x1000
-        assert dut.state_in_flight[0]["l1_probed"] is True
+        assert dut.state_in_flight[0].active is True
+        assert dut.state_in_flight[0].vaddr == 0x1000
+        assert dut.state_in_flight[0].l1_probed is True
 
 
 class TestDTLBResp:
@@ -47,28 +48,28 @@ class TestDTLBResp:
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        dut.dtlb_resp(tag=0, paddr=0x2000, fault=0, miss=False)
+        dut.dtlb_resp(tag=0, paddr=0x2000, fault=FaultInfo(), miss=False)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["paddr"] == 0x2000
-        assert dut.state_in_flight[0]["dtlb_done"] is True
+        assert dut.state_in_flight[0].paddr == 0x2000
+        assert dut.state_in_flight[0].dtlb_done is True
 
     def test_dtlb_miss_keeps_waiting(self):
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        dut.dtlb_resp(tag=0, paddr=0, fault=0, miss=True)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(), miss=True)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["dtlb_done"] is False
-        assert dut.state_in_flight[0]["active"] is True
+        assert dut.state_in_flight[0].dtlb_done is False
+        assert dut.state_in_flight[0].active is True
 
     def test_dtlb_fault_sends_result(self):
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        dut.dtlb_resp(tag=0, paddr=0, fault=5, miss=False)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(fault_valid=True, fault_code=5), miss=False)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["fault"] == 5
-        assert dut.state_in_flight[0]["result_sent"] is True
+        assert dut.state_in_flight[0].fault == 5
+        assert dut.state_in_flight[0].result_sent is True
 
 
 class TestL1Probe:
@@ -76,24 +77,24 @@ class TestL1Probe:
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        dut.dtlb_resp(tag=0, paddr=0x2000, fault=0, miss=False)
+        dut.dtlb_resp(tag=0, paddr=0x2000, fault=FaultInfo(), miss=False)
         dut.sim_tick()
         dut.dcache_va_probe_resp(VAProbeResp(tag=0, hit=True, data=0xDEAD))
         dut.sim_tick()
-        assert dut.state_in_flight[0]["l1_hit"] is True
-        assert dut.state_in_flight[0]["l1_data"] == 0xDEAD
-        assert dut.state_in_flight[0]["result_sent"] is True
+        assert dut.state_in_flight[0].l1_hit is True
+        assert dut.state_in_flight[0].l1_data == 0xDEAD
+        assert dut.state_in_flight[0].result_sent is True
 
     def test_l1_miss_sends_result_no_data(self):
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        dut.dtlb_resp(tag=0, paddr=0x2000, fault=0, miss=False)
+        dut.dtlb_resp(tag=0, paddr=0x2000, fault=FaultInfo(), miss=False)
         dut.sim_tick()
         dut.dcache_va_probe_resp(VAProbeResp(tag=0, hit=False, data=0))
         dut.sim_tick()
-        assert dut.state_in_flight[0]["l1_hit"] is False
-        assert dut.state_in_flight[0]["result_sent"] is True
+        assert dut.state_in_flight[0].l1_hit is False
+        assert dut.state_in_flight[0].result_sent is True
 
 
 class TestVIPTCancellation:
@@ -102,18 +103,18 @@ class TestVIPTCancellation:
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        dut.dtlb_resp(tag=0, paddr=0, fault=0, miss=True)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(), miss=True)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["l1_cancelled"] is True
+        assert dut.state_in_flight[0].l1_cancelled is True
 
     def test_l1_cancelled_on_dtlb_fault(self):
         """On DTLB fault, L1 probe is cancelled (ADR 0015)."""
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        dut.dtlb_resp(tag=0, paddr=0, fault=5, miss=False)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(fault_valid=True, fault_code=5), miss=False)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["l1_cancelled"] is True
+        assert dut.state_in_flight[0].l1_cancelled is True
 
     def test_dtlb_miss_recovery_sends_translate_result_l1_hit_false(self):
         """After DTLB miss + page-walk re-response, translate_result is sent
@@ -130,12 +131,12 @@ class TestVIPTCancellation:
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
         # DTLB miss — page walk starts
-        dut.dtlb_resp(tag=0, paddr=0, fault=0, miss=True)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(), miss=True)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["l1_cancelled"] is True
+        assert dut.state_in_flight[0].l1_cancelled is True
         assert len(results) == 0  # no result yet
         # DTLB re-response with PA (page walk complete)
-        dut.dtlb_resp(tag=0, paddr=0x4000, fault=0, miss=False)
+        dut.dtlb_resp(tag=0, paddr=0x4000, fault=FaultInfo(), miss=False)
         dut.sim_tick()
         # translate_result is a REGISTERED output queue (dtlb_probe_cl.py,
         # batch 5): up_process appends to pending_result_queue, @update_ff
@@ -167,10 +168,10 @@ class TestVIPTCancellation:
         dut.dcache_va_probe_pa.method = capture_pa
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        dut.dtlb_resp(tag=0, paddr=0, fault=0, miss=True)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(), miss=True)
         dut.sim_tick()
         # DTLB re-response — should NOT send dcache_va_probe_pa
-        dut.dtlb_resp(tag=0, paddr=0x4000, fault=0, miss=False)
+        dut.dtlb_resp(tag=0, paddr=0x4000, fault=FaultInfo(), miss=False)
         dut.sim_tick()
         assert len(pa_calls) == 0  # no va_probe_pa after miss recovery
 
@@ -187,12 +188,12 @@ class TestVIPTCancellation:
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
         # DTLB miss cancels L1 probe
-        dut.dtlb_resp(tag=0, paddr=0, fault=0, miss=True)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(), miss=True)
         dut.sim_tick()
         # Late L1 probe response with hit=True — must be ignored
         dut.dcache_va_probe_resp(VAProbeResp(tag=0, hit=True, data=0xDEAD))
         dut.sim_tick()
-        assert dut.state_in_flight[0]["l1_hit"] is False  # not updated
+        assert dut.state_in_flight[0].l1_hit is False  # not updated
         assert len(results) == 0  # no translate_result from L1 path
 
     def test_translate_req_resets_l1_cancelled(self):
@@ -201,13 +202,13 @@ class TestVIPTCancellation:
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        dut.dtlb_resp(tag=0, paddr=0, fault=0, miss=True)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(), miss=True)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["l1_cancelled"] is True
+        assert dut.state_in_flight[0].l1_cancelled is True
         # Re-use tag 0 for a new translation
         dut.translate_req(tag=0, vaddr=0x2000, tid=0, is_load=True)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["l1_cancelled"] is False
+        assert dut.state_in_flight[0].l1_cancelled is False
 
     def test_cancel_leg_fires_on_miss_recovery(self):
         """ADR 0059 cancel leg: miss recovery completes the parked probe
@@ -233,11 +234,11 @@ class TestVIPTCancellation:
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
         # DTLB miss — page walk starts; no completion leg fires yet.
-        dut.dtlb_resp(tag=0, paddr=0, fault=0, miss=True)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(), miss=True)
         dut.sim_tick()
         assert cancel_calls == []  # nothing at miss time
         # Walk completes (miss-recovery arm).
-        dut.dtlb_resp(tag=0, paddr=0x4000, fault=0, miss=False)
+        dut.dtlb_resp(tag=0, paddr=0x4000, fault=FaultInfo(), miss=False)
         dut.sim_tick()
         assert pa_calls == []  # no va_probe_pa after miss recovery
         assert cancel_calls == [0]  # exactly one cancel, keyed by tag
@@ -262,7 +263,7 @@ class TestVIPTCancellation:
         dut.dcache_va_probe_cancel.method = capture_cancel
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        dut.dtlb_resp(tag=0, paddr=0, fault=5, miss=False)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(fault_valid=True, fault_code=5), miss=False)
         dut.sim_tick()
         assert pa_calls == []  # a cancelled probe never gets a PA
         assert cancel_calls == [0]  # exactly one cancel, keyed by tag
@@ -281,13 +282,13 @@ class TestVIPTCancellation:
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
         # DTLB fault — probe cancelled (cancel leg fires).
-        dut.dtlb_resp(tag=0, paddr=0, fault=5, miss=False)
+        dut.dtlb_resp(tag=0, paddr=0, fault=FaultInfo(fault_valid=True, fault_code=5), miss=False)
         dut.sim_tick()
         # Late real L1 probe response with hit=True — must be ignored.
         dut.dcache_va_probe_resp(VAProbeResp(tag=0, hit=True, data=0xDEAD))
         dut.sim_tick()
         dut.sim_tick()  # registered result queue drains
-        assert dut.state_in_flight[0]["l1_hit"] is False  # not updated
+        assert dut.state_in_flight[0].l1_hit is False  # not updated
         # Exactly one result: the fault result.  Nothing from the L1 path.
         assert len(results) == 1
         assert results[0][2].fault_code == 5
@@ -347,8 +348,8 @@ class TestMultiThread:
         # tid=0 LQ entry at local_idx=0 -> global tag 0
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["active"] is True
-        assert dut.state_in_flight[0]["tid"] == 0
+        assert dut.state_in_flight[0].active is True
+        assert dut.state_in_flight[0].tid == 0
 
     def test_translate_req_tid1_uses_tag_in_lq_partition(self):
         """tid=1 LQ entries use tags [lq_per_thread, 2*lq_per_thread)."""
@@ -356,9 +357,9 @@ class TestMultiThread:
         # tid=1 LQ entry at local_idx=0 -> global tag 4 (lq_per_thread=4)
         dut.translate_req(tag=4, vaddr=0x2000, tid=1, is_load=True)
         dut.sim_tick()
-        assert dut.state_in_flight[4]["active"] is True
-        assert dut.state_in_flight[4]["tid"] == 1
-        assert dut.state_in_flight[4]["vaddr"] == 0x2000
+        assert dut.state_in_flight[4].active is True
+        assert dut.state_in_flight[4].tid == 1
+        assert dut.state_in_flight[4].vaddr == 0x2000
 
     def test_both_threads_independent(self):
         """Both threads can have in-flight translations without interference.
@@ -368,18 +369,18 @@ class TestMultiThread:
         # Cycle 1: tid=0 translate_req
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
-        assert dut.state_in_flight[0]["active"] is True
-        assert dut.state_in_flight[0]["tid"] == 0
-        assert dut.state_in_flight[0]["vaddr"] == 0x1000
+        assert dut.state_in_flight[0].active is True
+        assert dut.state_in_flight[0].tid == 0
+        assert dut.state_in_flight[0].vaddr == 0x1000
         # Cycle 2: tid=1 translate_req (tid=0 still in flight)
         dut.translate_req(tag=4, vaddr=0x2000, tid=1, is_load=True)
         dut.sim_tick()
         # Both in flight, no interference
-        assert dut.state_in_flight[0]["active"] is True
-        assert dut.state_in_flight[0]["tid"] == 0
-        assert dut.state_in_flight[4]["active"] is True
-        assert dut.state_in_flight[4]["tid"] == 1
-        assert dut.state_in_flight[4]["vaddr"] == 0x2000
+        assert dut.state_in_flight[0].active is True
+        assert dut.state_in_flight[0].tid == 0
+        assert dut.state_in_flight[4].active is True
+        assert dut.state_in_flight[4].tid == 1
+        assert dut.state_in_flight[4].vaddr == 0x2000
 
 
 class TestADR0019Ports:

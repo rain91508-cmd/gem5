@@ -10,6 +10,7 @@ from typing import (
 
 from ..params import O3Params as P
 from .types import (
+    Int,
     _u16,
     _u64,
     _uLine,
@@ -104,7 +105,7 @@ class ICacheToFetchResp:
     """
 
     icache_resp_valid: bool = False
-    icache_resp_data: int = 0
+    icache_resp_data: Int[P.CacheBlkSize * 8] = 0
     icache_resp_txn_id: int = 0
     icache_resp_fault: int = 0
     icache_resp_fault_addr: int = 0

@@ -384,11 +384,74 @@ jobs:
                   retention-days: 7
                   if-no-files-found: error
 
+    # libstatic_isa.so is not in git either: it is the Codon-compiled
+    # static-ISA library the Python model loads through the ctypes seam
+    # (pymtl3/o3/interfaces/static_isa.py), and the seam does not degrade
+    # without it -- compute_or_fault asserts on the first executed
+    # instruction. One job compiles it from the checked-in
+    # static_isa.codon (build_static_isa.sh, Codon pinned to 0.20.8) and
+    # hands it to the -p-/-v-/block-tests jobs as an artifact, mirroring
+    # the ELF flow above; the consumers drop it at the loader's default
+    # path, pymtl3/pyisa/out/riscv/, next to the checked-in abi.json.
+    # The script makes the product portable -- a bare codon build
+    # bakes an absolute RUNPATH to the build machine's Codon install
+    # and loads nowhere else (run 49430436260) -- by bundling the
+    # Codon runtime closure beside the library, rewriting rpaths to
+    # $ORIGIN, and load-checking the result under consumer conditions,
+    # so the artifact below carries the whole product, not just the
+    # library.
+    pyo3-static-isa-build:
+        name: pyo3 / build Codon static-ISA library
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Install Codon 0.20.8
+              run: |
+                  # Official exaloop/codon release, pinned to the version
+                  # the standing library is built with; build_static_isa.sh
+                  # enforces the same pin. The tarball's top-level
+                  # directory is stripped so bin/codon lands directly
+                  # under $RUNNER_TEMP/codon.
+                  mkdir -p "$RUNNER_TEMP/codon"
+                  curl -fsSL \
+                      https://github.com/exaloop/codon/releases/download/v0.20.8/codon-linux-x86_64.tar.gz \
+                      -o "$RUNNER_TEMP/codon.tar.gz"
+                  echo "523e59e9cd9dc55c08eccf478214968aa1c71f93455ae502c2658c08040e7672  $RUNNER_TEMP/codon.tar.gz" \
+                      | sha256sum -c -
+                  tar -xzf "$RUNNER_TEMP/codon.tar.gz" \
+                      -C "$RUNNER_TEMP/codon" --strip-components=1
+                  echo "$RUNNER_TEMP/codon/bin" >> "$GITHUB_PATH"
+                  "$RUNNER_TEMP/codon/bin/codon" --version
+
+            - name: Install patchelf
+              run: |
+                  # build_static_isa.sh rewrites the product's rpaths
+                  # to $ORIGIN with patchelf and refuses to run
+                  # without it.
+                  if ! command -v patchelf >/dev/null 2>&1; then
+                      sudo apt-get update
+                      sudo apt-get install -y patchelf
+                  fi
+                  patchelf --version
+
+            - name: Build libstatic_isa.so
+              working-directory: src/cpu/pyo3
+              run: ./build_static_isa.sh
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: pyo3-static-isa
+                  path: src/cpu/pyo3/pymtl3/pyisa/out/riscv/*.so*
+                  retention-days: 7
+                  if-no-files-found: error
+
     pyo3-riscv-tests-p:
         name: pyo3 / riscv-tests -p- (machine mode)
         runs-on: ubuntu-24.04
         timeout-minutes: 120
-        needs: [pyo3-riscv-tests-build]
+        needs: [pyo3-riscv-tests-build, pyo3-static-isa-build]
         steps:
             - uses: actions/checkout@v4
 
@@ -399,6 +462,13 @@ jobs:
               with:
                   name: pyo3-riscv-tests-isa
                   path: src/cpu/pyo3/riscv-tests/isa
+
+            # The loader's default path: pymtl3/pyisa/out/riscv/, where
+            # the checked-in abi.json already sits.
+            - uses: actions/download-artifact@v4
+              with:
+                  name: pyo3-static-isa
+                  path: src/cpu/pyo3/pymtl3/pyisa/out/riscv
 
             # All 204 *-p-* ELFs: rv64ui/um/uc/ua/uf/ud/uz*, mi, si,
             # ssvnapot, mzicbo and hypervisor/svadu. Exits non-zero if any
@@ -429,7 +499,7 @@ jobs:
         name: pyo3 / riscv-tests -v- (Sv39) shard ${{ matrix.shard }}/4
         runs-on: ubuntu-24.04
         timeout-minutes: 240
-        needs: [pyo3-riscv-tests-build]
+        needs: [pyo3-riscv-tests-build, pyo3-static-isa-build]
         strategy:
             fail-fast: false
             # 4 shards x 4 cores. The shard count below must match the /4 in
@@ -446,6 +516,13 @@ jobs:
               with:
                   name: pyo3-riscv-tests-isa
                   path: src/cpu/pyo3/riscv-tests/isa
+
+            # The loader's default path: pymtl3/pyisa/out/riscv/, where
+            # the checked-in abi.json already sits.
+            - uses: actions/download-artifact@v4
+              with:
+                  name: pyo3-static-isa
+                  path: src/cpu/pyo3/pymtl3/pyisa/out/riscv
 
             # Every 4th of the 173 *-v-* ELFs at the 200K-cycle cap.
             - name: Run the -v- regression (this shard)
@@ -469,7 +546,7 @@ jobs:
         timeout-minutes: 120
         # The Testbench suite replays ISA ELFs through pytest, so it needs the
         # built tests too.
-        needs: [pyo3-riscv-tests-build]
+        needs: [pyo3-riscv-tests-build, pyo3-static-isa-build]
         steps:
             - uses: actions/checkout@v4
 
@@ -480,6 +557,13 @@ jobs:
               with:
                   name: pyo3-riscv-tests-isa
                   path: src/cpu/pyo3/riscv-tests/isa
+
+            # The loader's default path: pymtl3/pyisa/out/riscv/, where
+            # the checked-in abi.json already sits.
+            - uses: actions/download-artifact@v4
+              with:
+                  name: pyo3-static-isa
+                  path: src/cpu/pyo3/pymtl3/pyisa/out/riscv
 
             - name: Run every o3-block-tests suite
               working-directory: src/cpu/pyo3
@@ -638,7 +722,7 @@ jobs:
         # to its timeout; 75 leaves setup/download headroom. Passing tests
         # finish far below the timeout.
         timeout-minutes: 75
-        needs: [pyo3-arch-tests-build, pyo3-arch-tests-plan]
+        needs: [pyo3-arch-tests-build, pyo3-arch-tests-plan, pyo3-static-isa-build]
         strategy:
             fail-fast: false
             matrix:
@@ -653,6 +737,13 @@ jobs:
               with:
                   name: pyo3-arch-tests-elfs
                   path: src/cpu/pyo3/riscv-arch-test/work/pyo3-o3cl-rv64/elfs
+
+            # The loader's default path: pymtl3/pyisa/out/riscv/, where
+            # the checked-in abi.json already sits.
+            - uses: actions/download-artifact@v4
+              with:
+                  name: pyo3-static-isa
+                  path: src/cpu/pyo3/pymtl3/pyisa/out/riscv
 
             # One ACT4 ELF per worker process (same isolation as the -p-
             # suite). 300K-cycle cap and a 900s wall timeout per test: the

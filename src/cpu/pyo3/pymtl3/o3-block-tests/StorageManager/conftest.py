@@ -36,31 +36,48 @@ if "o3" not in sys.modules:
 # Step 3: Factory function — creates an elaborated StorageManagerCL
 # ---------------------------------------------------------------------------
 
-from o3.storage_manager_cl import StorageManagerCL
+from o3.storage_manager_cl import (
+    StorageManagerCfg,
+    StorageManagerCL,
+)
 
 def make_storage_manager(**kwargs):
     """Create a fully-elaborated StorageManagerCL with sim_reset/sim_tick.
 
-    Translates short parameter names (used in tests) to cfg_ prefixed
-    parameter names (used in StorageManagerCL.construct).
+    Translates short parameter names (used in tests) to
+    StorageManagerCfg field names (bundle program); entry_factory
+    stays the flat cfg_entry_factory construct parameter.
     """
-    param_map = {
-        "depth": "cfg_depth",
-        "num_threads": "cfg_num_threads",
-        "entry_factory": "cfg_entry_factory",
-        "max_allocs_per_cycle": "cfg_max_allocs_per_cycle",
-        "max_inserts_per_cycle": "cfg_max_inserts_per_cycle",
-        "max_squashes_per_cycle": "cfg_max_squashes_per_cycle",
-        "max_releases_per_cycle": "cfg_max_releases_per_cycle",
-        "max_pops_per_cycle": "cfg_max_pops_per_cycle",
-        "max_clears_per_cycle": "cfg_max_clears_per_cycle",
-        "max_resets_per_cycle": "cfg_max_resets_per_cycle",
-        "support_squash_at_idx": "cfg_support_squash_at_idx",
+    field_map = {
+        "depth": "depth",
+        "num_threads": "num_threads",
+        "max_allocs_per_cycle": "max_allocs_per_cycle",
+        "max_inserts_per_cycle": "max_inserts_per_cycle",
+        "max_squashes_per_cycle": "max_squashes_per_cycle",
+        "max_releases_per_cycle": "max_releases_per_cycle",
+        "max_pops_per_cycle": "max_pops_per_cycle",
+        "max_clears_per_cycle": "max_clears_per_cycle",
+        "max_resets_per_cycle": "max_resets_per_cycle",
+        "support_squash_at_idx": "support_squash_at_idx",
+        "enable_peek_port": "enable_peek_port",
+        "max_peek_advances": "max_peek_advances",
+        "max_write_entries_per_cycle": "max_write_entries_per_cycle",
+        "pair_tag": "pair_tag",
     }
-    translated = {}
+    fields = {}
+    factory = None
+    have_factory = False
     for k, v in kwargs.items():
-        translated[param_map.get(k, k)] = v
-    sm = StorageManagerCL(**translated)
+        if k == "entry_factory":
+            factory = v
+            have_factory = True
+        else:
+            fields[field_map.get(k, k)] = v
+    if have_factory:
+        sm = StorageManagerCL(StorageManagerCfg(**fields),
+                              cfg_entry_factory=factory)
+    else:
+        sm = StorageManagerCL(StorageManagerCfg(**fields))
     sm.apply(DefaultPassGroup())
     sm.sim_reset()
     return sm

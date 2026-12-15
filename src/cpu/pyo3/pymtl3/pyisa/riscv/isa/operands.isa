@@ -69,12 +69,13 @@ def operands {{
     'Rc2': IntReg('ud', 'RC2', 'IsInteger', 3),
     'Rp1': IntReg('ud', 'RP1 + 8', 'IsInteger', 2),
     'Rp2': IntReg('ud', 'RP2 + 8', 'IsInteger', 3),
+    'Rp1b': IntReg('ud', 'RP1', 'IsInteger', 2),
     'ra': IntReg('ud', 'ReturnAddrReg', 'IsInteger', 1),
     'sp': IntReg('ud', 'StackPointerReg', 'IsInteger', 2),
     'spd': IntReg('ud', 'StackPointerReg', 'IsInteger', 1),
 
-    'a0': IntReg('ud', '10', 'IsInteger', 1),
-    'a1': IntReg('ud', '11', 'IsInteger', 2),
+    'a0': IntReg('ud', 'A0Reg', 'IsInteger', 1),
+    'a1': IntReg('ud', 'A1Reg', 'IsInteger', 2),
 
     'CmPushReg': IntReg('ud', 'push_reg', 'IsInteger', 3),
     'CmPopReg': IntReg('ud', 'pop_reg', 'IsInteger', 1),

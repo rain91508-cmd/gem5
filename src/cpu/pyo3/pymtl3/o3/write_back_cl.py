@@ -30,13 +30,30 @@ from .interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     LSQExecuteRespBundle,
 )
+from .interfaces.compute_result_ifc import VecValue
 from .interfaces.types import (
     REG_CLASS_FFLAGS,
     FaultInfo,
     PhysRegId,
+    TrapUpdateSet,
 )
 from .interfaces.wb_rob_ifc import WBToROBUpdate
 from .params import O3Params as P
+
+from dataclasses import dataclass
+from typing import List, Tuple
+
+
+@dataclass(frozen=True)
+class WriteBackCfg:
+    max_width: int = P.MaxWidth
+    max_dest_regs: int = P.MaxDestRegs
+    max_threads: int = P.MaxThreads
+    writeback_width_per_class: Tuple[int, int, int, int, int, int, int, int] = (P.WritebackWidth_Int, P.WritebackWidth_Float, P.WritebackWidth_Vec, P.WritebackWidth_VecElem, P.WritebackWidth_VecPred, P.WritebackWidth_Mat, P.WritebackWidth_CC, P.WritebackWidth_FFlags)
+    write_ports_per_class: Tuple[int, int, int, int, int, int, int, int] = (P.WritePorts_Int, P.WritePorts_Float, P.WritePorts_Vec, P.WritePorts_VecElem, P.WritePorts_VecPred, P.WritePorts_Mat, P.WritePorts_CC, P.WritePorts_FFlags)
+    resolve_drain_width: int = P.IssueWidth_Branch
+    control_width: int = P.WritebackWidth_Control
+    fflags_write_ports: int = P.WritePorts_FFlags
 
 
 class WriteBackCL(Component):
@@ -91,61 +108,29 @@ class WriteBackCL(Component):
         s.pending_issued[tid] += 1
 
 
-    def construct(
-        s,
-        cfg_max_width=P.MaxWidth,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_max_threads=P.MaxThreads,
-        cfg_writeback_width_per_class=None,
-        cfg_write_ports_per_class=None,
-        cfg_resolve_drain_width=P.IssueWidth_Branch,
-        cfg_control_width=P.WritebackWidth_Control,
-        cfg_wb_mispredict_handler=None,
-        cfg_wb_resolve_handler=None,
-        cfg_wb_report_query=None,
-    ):
-        s.cfg_max_width = cfg_max_width
-        s.cfg_max_dest_regs = cfg_max_dest_regs
-        s.cfg_max_threads = cfg_max_threads
+    def construct(s, cfg: WriteBackCfg = WriteBackCfg()):
+        s.cfg_max_width = cfg.max_width
+        s.cfg_max_dest_regs = cfg.max_dest_regs
+        s.cfg_max_threads = cfg.max_threads
         # ADR-0057 §1/§3: the global WritebackWidth processing cap is
         # DELETED; Phase 2 spends per-class widths (this list) and the
         # per-thread Control width (cfg_control_width, for no-write /
         # faulting completions).  Phase 1's branch drain spends
         # cfg_resolve_drain_width per thread, independent of both.
-        if cfg_writeback_width_per_class is None:
-            cfg_writeback_width_per_class = list(
-                WriteBackCL._WRITEBACK_WIDTH_PER_CLASS
-            )
         s.cfg_writeback_width_per_class = list(
-            cfg_writeback_width_per_class
+            cfg.writeback_width_per_class
         )
-        s.cfg_resolve_drain_width = cfg_resolve_drain_width
-        s.cfg_control_width = cfg_control_width
-        if cfg_write_ports_per_class is None:
-            cfg_write_ports_per_class = list(
-                WriteBackCL._WRITE_PORTS_PER_CLASS
-            )
-        s.cfg_write_ports_per_class = list(cfg_write_ports_per_class)
+        s.cfg_resolve_drain_width = cfg.resolve_drain_width
+        s.cfg_control_width = cfg.control_width
+        s.cfg_write_ports_per_class = list(cfg.write_ports_per_class)
         s.cfg_flat_index_bases = list(WriteBackCL._FLAT_INDEX_BASES)
         s.cfg_num_reg_classes = WriteBackCL._NUM_REG_CLASSES
-        # G5 pattern: optional handler for mispredict interception.
-        # When set (by IEW), called in addition to wb_mispredict CallerIfcCL.
-        s._cfg_wb_mispredict_handler = cfg_wb_mispredict_handler
-        # ADR-0048 P2.2: same G5 pattern for the RESOLVE event -- every branch
-        # completion, correct included.  Deliberately a SECOND callable rather
-        # than widening the mispredict one: the mispredict handler drives the
-        # corrective (squash + re-application), this drives training, and a
-        # branch that resolves correctly must train without squashing.
-        s._cfg_wb_resolve_handler = cfg_wb_resolve_handler
-        # ADR-0057 §3/§4: the drain's admission query, supplied by IEW.
-        # `_wb_report_query(tid, need_resolve, need_corrective) -> bool`
-        # answers whether the IEW per-source slots can accept this beat
-        # (a free resolve lane, and the branch-squash slot when a
-        # corrective rides).  The drain emits resolve + corrective as ONE
-        # beat only when the query passes; otherwise the branch is held
-        # unprocessed (producer hold, §4) and retried next cycle.  Absent
-        # query (standalone tests) = always admissible.
-        s._cfg_wb_report_query = cfg_wb_report_query
+        # The three IEW interception channels (mispredict, resolve,
+        # drain-admission query) are caller ports, declared with the
+        # other caller ports below and wired by IEW to its own callee
+        # interfaces.  Unwired (standalone tests) the wrappers below
+        # treat them as absent: the two reports are dropped and the
+        # admission query always passes.
 
         # R32: Local wrapper for the external handler callable.
         # Undecorated helpers in construct() are not checked by R32.
@@ -154,10 +139,10 @@ class WriteBackCL(Component):
         s._next_probe_b_wb_reports = 0
 
         def _report_gate(tid, need_resolve, need_corrective):
-            if s._cfg_wb_report_query is None:
+            if s.wb_report_query.rdy.method is None:
                 return True
             return bool(
-                s._cfg_wb_report_query(
+                s.wb_report_query(
                     tid, need_resolve, need_corrective
                 )
             )
@@ -167,8 +152,8 @@ class WriteBackCL(Component):
         def _invoke_mispredict_handler(
             seqnum, tid, actual_target, branch_taken, rob_idx=0, sre_id=-1
         ):
-            if s._cfg_wb_mispredict_handler is not None:
-                s._cfg_wb_mispredict_handler(
+            if s.wb_mispredict_handler.rdy.method is not None:
+                s.wb_mispredict_handler(
                     seqnum,
                     tid,
                     actual_target,
@@ -180,12 +165,12 @@ class WriteBackCL(Component):
         def _invoke_resolve_handler(tid, rob_idx, taken, target, mispredict):
             """ADR-0048 P2.2: report a resolved branch to the frontend trainer.
 
-            Mirrors `_invoke_mispredict_handler` (same G5 pattern, R32-exempt
+            Mirrors `_invoke_mispredict_handler` (same port pattern, R32-exempt
             helper).  An absent handler is a no-op, so the standalone WriteBack
             tests keep building a DUT with no IEW attached.
             """
-            if s._cfg_wb_resolve_handler is not None:
-                s._cfg_wb_resolve_handler(
+            if s.wb_resolve_handler.rdy.method is not None:
+                s.wb_resolve_handler(
                     tid, rob_idx, taken, target, mispredict
                 )
 
@@ -245,10 +230,19 @@ class WriteBackCL(Component):
         #     order (Phase 1's oldest-first drain).
         #   state_class_cand_count[cls]: occupied slots whose mask names
         #     cls — counts ONLY, for Phase 2's early exit.
-        s.state_cand_list = []
-        s.state_blist = []
-        for _tid in range(s.cfg_max_threads):
-            s.state_blist.append([])
+        # cl_check: const_func
+        def _make_cand_list() -> List[int]:
+            return []
+
+        # cl_check: const_func
+        def _make_blist() -> List[List[int]]:
+            result = []
+            for _tid in range(s.cfg_max_threads):
+                result.append([])
+            return result
+
+        s.state_cand_list = _make_cand_list()
+        s.state_blist = _make_blist()
         s.state_class_cand_count = [0] * s.cfg_num_reg_classes
         # Free-slot stack (ADR-0057 Supersessions: the insert-drop is an
         # explicit, counted point instead of a silent fall-through).
@@ -312,15 +306,29 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         # CallerIfcCL outputs
         # -------------------------------------------------------------------
-        s.rf_write = [
-            [CallerIfcCL() for _ in range(s.cfg_write_ports_per_class[cls])]
-            for cls in range(s.cfg_num_reg_classes)
-        ]
+        # cl_check: const_func
+        def _make_rf_write() -> List[List[CallerIfcCL]]:
+            return [
+                [
+                    CallerIfcCL()
+                    for _ in range(s.cfg_write_ports_per_class[cls])
+                ]
+                for cls in range(s.cfg_num_reg_classes)
+            ]
+
+        s.rf_write = _make_rf_write()
         # D9: fflags physical-register write ports — wired to the CSRFile's
-        # fflags_write_<w> CalleeIfcCL (the physical fflags SRAM lives in
+        # fflags_write[w] CalleeIfcCL (the physical fflags SRAM lives in
         # CSRFileCL per D9-1). The fflags class has no PhysRegFile storage,
         # so its dest writes route here instead of rf_write.
-        s.fflags_write = [CallerIfcCL() for _ in range(P.WritePorts_FFlags)]
+        # cl_check: const_func
+        def _make_fflags_write() -> List[CallerIfcCL]:
+            return [
+                CallerIfcCL()
+                for _ in range(cfg.fflags_write_ports)
+            ]
+
+        s.fflags_write = _make_fflags_write()
         # ADR 0033 §10 Primary path: sb_setReg CallerIfcCL REMOVED from
         # WriteBack. FU/LSQ now fires sb_setReg directly at cycle N (the
         # completion cycle). WriteBack's role is narrowed to: rf_write,
@@ -339,18 +347,17 @@ class WriteBackCL(Component):
         # overwrite. Wired to csr_file.read in iew_cl.py (//= at the IEW
         # level); @export documents that the parent wires this port.
         s.csr_read = CallerIfcCL()  # @export
-        # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL REMOVED.
-        # IEWCL (merged IEWControl per ADR 0020/0024) consumes mispredict
-        # events via the G5 cfg_wb_mispredict_handler callable passed in
-        # from the parent. The legacy CallerIfcCL was dead (never wired by
-        # IEWCL — only the G5 callable is consumed) and required test stubs
-        # to prevent NoneType crashes. See _invoke_mispredict_handler below.
+        # The IEW interception channels, as caller ports wired by IEW.
+        # History: the original wb_mispredict CallerIfcCL was REMOVED
+        # on 2026-07-13 (R28+R29) because IEWCL never wired it -- the
+        # G5 cfg callable was the consumed path, and the dead port only
+        # forced test stubs against NoneType crashes.  The channels
+        # return as caller ports that IEW actually wires (the G5
+        # callable form is retired with them).
+        s.wb_mispredict_handler = CallerIfcCL()
+        s.wb_resolve_handler = CallerIfcCL()
+        s.wb_report_query = CallerIfcCL()
         s.wb_fault = CallerIfcCL()
-        # G10-6 (2026-09-30): FUPool-fallback fault hit counter (see the
-        # fault_detect block in up_process). Always maintained; block
-        # tests may assert == 0 for pure-LSQ scenarios. PYO3_LSQ_WBCHK=1
-        # prints each hit; PYO3_LSQ_WBCHK=strict raises.
-        s._next_fu_fallback_hits = 0
         s.wb_rob_update = CallerIfcCL()
 
         # -------------------------------------------------------------------
@@ -358,7 +365,7 @@ class WriteBackCL(Component):
         # WB-NEW-1: buffers insert op → @update_ff applies to state.
         # -------------------------------------------------------------------
         def _fu_complete_method():
-            def method(bundle):
+            def method(bundle: FUCompleteBundle):
                 s._state_pending_completion_inserts.append(bundle)
                 s.pending_complete[bundle.tid] += 1
 
@@ -377,12 +384,18 @@ class WriteBackCL(Component):
         # 5 ReadOperand instances. The method body ignores the name.
         # -------------------------------------------------------------------
 
-        for cluster in ["int", "float", "branch", "vector", "mem"]:
-            setattr(
-                s,
-                f"ro_inst_issued_{cluster}",
-                CalleeIfcCL(method=s._ro_issued, rdy=lambda: True),
-            )
+        # (Declared statically, not via a setattr loop:
+        # the codon_cl harvest reads static assignments.)
+        s.ro_inst_issued_int = CalleeIfcCL(
+            method=s._ro_issued, rdy=lambda: True)
+        s.ro_inst_issued_float = CalleeIfcCL(
+            method=s._ro_issued, rdy=lambda: True)
+        s.ro_inst_issued_branch = CalleeIfcCL(
+            method=s._ro_issued, rdy=lambda: True)
+        s.ro_inst_issued_vector = CalleeIfcCL(
+            method=s._ro_issued, rdy=lambda: True)
+        s.ro_inst_issued_mem = CalleeIfcCL(
+            method=s._ro_issued, rdy=lambda: True)
 
         # -------------------------------------------------------------------
         # Layer 1: ic_squash CalleeIfcCL
@@ -427,7 +440,7 @@ class WriteBackCL(Component):
                                 "boundary position — the seqnum fallback "
                                 "was removed by directive"
                             )
-                        if getattr(b, "alloc_no", -1) > boundary_pos:
+                        if b.alloc_no > boundary_pos:
                             b.squashed = True
 
             return method
@@ -464,7 +477,7 @@ class WriteBackCL(Component):
         # WB-NEW-1: buffers insert op.
         # -------------------------------------------------------------------
         def _lsq_execute_resp_method():
-            def method(bundle):
+            def method(bundle: LSQExecuteRespBundle):
                 fu_bundle = bundle.to_fu_complete_bundle()
                 s._state_pending_completion_inserts.append(fu_bundle)
                 s.pending_complete[fu_bundle.tid] += 1
@@ -495,7 +508,7 @@ class WriteBackCL(Component):
         # WB-NEW-1: buffers insert op.
         # -------------------------------------------------------------------
         def _direct_complete_method():
-            def method(bundle):
+            def method(bundle: FUCompleteBundle):
                 s._state_pending_completion_inserts.append(bundle)
                 s.pending_complete[bundle.tid] += 1
 
@@ -513,15 +526,17 @@ class WriteBackCL(Component):
         # wrapper method (fresh _direct_complete_method() closure) so the
         # scheduler sees separate callees.  All append to the same
         # _state_pending_completion_inserts / pending_complete.
-        for _cluster in ("int", "float", "branch", "vector", "mem"):
-            setattr(
-                s,
-                f"direct_complete_{_cluster}",
-                CalleeIfcCL(
-                    method=_direct_complete_method(),
-                    rdy=lambda: True,
-                ),
-            )
+        # (Declared statically, as ro_inst_issued_* above.)
+        s.direct_complete_int = CalleeIfcCL(
+            method=_direct_complete_method(), rdy=lambda: True)
+        s.direct_complete_float = CalleeIfcCL(
+            method=_direct_complete_method(), rdy=lambda: True)
+        s.direct_complete_branch = CalleeIfcCL(
+            method=_direct_complete_method(), rdy=lambda: True)
+        s.direct_complete_vector = CalleeIfcCL(
+            method=_direct_complete_method(), rdy=lambda: True)
+        s.direct_complete_mem = CalleeIfcCL(
+            method=_direct_complete_method(), rdy=lambda: True)
 
         # -------------------------------------------------------------------
         # Layer 1: bypass_query CalleeIfcCL (ADR 0033 §10 Primary path)
@@ -547,7 +562,8 @@ class WriteBackCL(Component):
         # via a method call (not a combinational path through the
         # regfile macro).
         # -------------------------------------------------------------------
-        def _bypass_query_method(phys_reg_flat):
+        def _bypass_query_method(
+            phys_reg_flat: int) -> Tuple[bool, VecValue]:
             for slot in range(s.cfg_max_width):
                 bundle = s.next_completion_buf[slot]
                 if not bundle.valid:
@@ -560,14 +576,6 @@ class WriteBackCL(Component):
                     if d >= bundle.dest_count:
                         break
                     if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[BYPASS_HIT] pr={phys_reg_flat} src=state_buf "
-                                f"slot={slot} sn={bundle.seqnum} tid={bundle.tid} "
-                                f"data=0x{bundle.result_data[d].data:x} "
-                                f"processed={s.state_completion_processed[slot]}",
-                                flush=True,
-                            )
                         return (True, bundle.result_data[d].data)
             # Also scan pending_completion_inserts (current-cycle M-phase
             # inserts not yet committed to state_completion_buf by
@@ -596,13 +604,6 @@ class WriteBackCL(Component):
                     if d >= bundle.dest_count:
                         break
                     if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[BYPASS_HIT] pr={phys_reg_flat} src=pending "
-                                f"sn={bundle.seqnum} tid={bundle.tid} "
-                                f"data=0x{bundle.result_data[d].data:x}",
-                                flush=True,
-                            )
                         return (True, bundle.result_data[d].data)
             return (False, 0)
 
@@ -621,15 +622,17 @@ class WriteBackCL(Component):
         # Each ReadOperand cluster queries BEFORE reading PhysRegFile to
         # resolve the 1-cycle value-bypass hazard (sb_setReg at N,
         # rf_write visible at N+2).
-        for _cluster in ("int", "float", "branch", "vector", "mem"):
-            setattr(
-                s,
-                f"bypass_query_{_cluster}",
-                CalleeIfcCL(
-                    method=_bypass_query_method,
-                    rdy=_bypass_query_rdy,
-                ),
-            )
+        # (Declared statically, as ro_inst_issued_* above.)
+        s.bypass_query_int = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy)
+        s.bypass_query_float = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy)
+        s.bypass_query_branch = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy)
+        s.bypass_query_vector = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy)
+        s.bypass_query_mem = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy)
 
         # -------------------------------------------------------------------
         # @update_once: read state_completion_buf, process completions
@@ -739,19 +742,11 @@ class WriteBackCL(Component):
                     # P7: position-domain wrong-path filter.
                     if (
                         s.state_squash_pos[tid]
-                        < getattr(b, "alloc_no", -1)
+                        < b.alloc_no
                         <= s.state_squash_max_pos[tid]
                     ):
                         continue
-                _b_an = getattr(b, "alloc_no", None)
-                # P7: the seqnum pick was REMOVED by directive — a branch
-                # bundle without its alloc position is a hard error.
-                if _b_an is None:
-                    raise RuntimeError(
-                        "P7: WB mispredict prescan branch bundle without an "
-                        f"alloc position (seq={b.seqnum}) — the seqnum "
-                        "fallback was removed by directive"
-                    )
+                _b_an = b.alloc_no
                 if (
                     _oldest_mispredict_pos[tid] is None
                     or _b_an < _oldest_mispredict_pos[tid]
@@ -760,13 +755,6 @@ class WriteBackCL(Component):
                     _oldest_mispredict_pos[tid] = _b_an
                     _oldest_mispredict_tid = tid
 
-                    if os.environ.get("BGE_DBG", ""):
-                        print(
-                            f"[WB_PRESCAN] oldest mispredict: sn={b.seqnum}"
-                            f" tid={tid} actual_target=0x{b.actual_target:x}"
-                            f" taken={b.branch_taken}",
-                            flush=True,
-                        )
             # Mark all younger completions as squashed for each thread with
             # an oldest mispredict. ic_squash (called later by up_control)
             # would do this, but we need it NOW so the main loop sees it.
@@ -780,13 +768,7 @@ class WriteBackCL(Component):
                             continue
                         # P7: the seqnum mark was REMOVED by directive — a
                         # bundle without its alloc position is a hard error.
-                        _b_an = getattr(b, "alloc_no", None)
-                        if _b_an is None:
-                            raise RuntimeError(
-                                "P7: WB younger-mark bundle without an "
-                                f"alloc position (seq={b.seqnum}) — the "
-                                "seqnum fallback was removed by directive"
-                            )
+                        _b_an = b.alloc_no
                         if _b_an > _oldest_mispredict_pos[tid]:
                             b.squashed = True
 
@@ -810,11 +792,13 @@ class WriteBackCL(Component):
                 # Oldest-first: the branch list is walked in ALLOCATION
                 # order (alloc_no; the sort is stable, so bundles without
                 # a position keep placement order among themselves).
-                for slot in sorted(
-                    list(s.state_blist[tid]),
-                    key=lambda _sl: getattr(
-                        s.next_completion_buf[_sl], "alloc_no", -1
-                    ),
+                for _alloc_no, _pos, slot in sorted(
+                    (
+                        s.next_completion_buf[_sl].alloc_no,
+                        _pos,
+                        _sl,
+                    )
+                    for _pos, _sl in enumerate(list(s.state_blist[tid]))
                 ):
                     if _drained >= s.cfg_resolve_drain_width:
                         break
@@ -844,7 +828,7 @@ class WriteBackCL(Component):
                             )
                         if (
                             s.state_squash_pos[tid]
-                            < getattr(bundle, "alloc_no", -1)
+                            < bundle.alloc_no
                             <= s.state_squash_max_pos[tid]
                         ):
                             _sq = True
@@ -871,23 +855,13 @@ class WriteBackCL(Component):
                     if _need_corr:
                         s._next_probe_b_wb_reports += 1
 
-                        if os.environ.get("BGE_DBG", ""):
-                            print(
-                                f"[WB_MISPREDICT] sn={bundle.seqnum} tid={bundle.tid}"
-                                f" actual_target=0x{bundle.actual_target:x}"
-                                f" branch_taken={bundle.branch_taken}"
-                                f" squashed={bundle.squashed}",
-                                flush=True,
-                            )
                         _invoke_mispredict_handler(
                             bundle.seqnum,
                             bundle.tid,
                             bundle.actual_target,
                             bundle.branch_taken,
-                            bundle.rob_idx
-                            if hasattr(bundle, "rob_idx")
-                            else 0,
-                            getattr(bundle, "sre_id", -1),
+                            bundle.rob_idx,
+                            bundle.sre_id,
                         )
                     s.pending_report_emitted[slot] = True
                     _drained += 1
@@ -929,31 +903,12 @@ class WriteBackCL(Component):
                     # P7: position-domain window.
                     if (
                         s.state_squash_pos[bundle.tid]
-                        < getattr(bundle, "alloc_no", -1)
+                        < bundle.alloc_no
                         <= s.state_squash_max_pos[bundle.tid]
                     ):
                         is_squashed = True
-                    if os.environ.get("BGE_DEBUG"):
-                        print(
-                            f"[WB_SQUASH_CHK] sn={bundle.seqnum} tid={bundle.tid} "
-                            f"bnd={bnd} max_sn={max_sn} is_squashed={is_squashed} "
-                            f"dest={bundle.wbinfo.dest_phys_reg[:bundle.dest_count]}",
-                            flush=True,
-                        )
 
                 if is_squashed:
-                    if os.environ.get("BGE_DEBUG"):
-                        print(
-                            (
-                                f"[WB_SQUASHED] sn={bundle.seqnum} tid={bundle.tid} "
-                                f"dest_count={bundle.dest_count} "
-                                f"data0=0x{bundle.result_data[0].data:x}"
-                                if bundle.dest_count > 0
-                                else f"[WB_SQUASHED] sn={bundle.seqnum} tid={bundle.tid} "
-                                f"dest_count=0"
-                            ),
-                            flush=True,
-                        )
                     # ADR 0033 §10, §15: legacy wb_wake_destreg removed.
                     # Squashed completions do NOT fire wakeup — the IQ
                     # entry was already deallocated by fu_real_complete at
@@ -1001,7 +956,15 @@ class WriteBackCL(Component):
                     # Commit consumes the current message.
                     _defer = True
                 _mask = s.state_bundle_class_mask[slot]
-                _port_of = {}
+                # Dict elimination (Route E arm catch — a transient
+                # local the pricing census missed: it is an EMPTY
+                # dict literal, invisible to the Dict[.]/non-empty
+                # scans): the class->port map as an indexed list
+                # over range(cfg_num_reg_classes), -1 = absent
+                # (port_alloc values are >= 0).  Filled per slot
+                # from the slot's mask before any read, so the
+                # >= 0 test is the `in` test exactly.
+                _port_of = [-1] * s.cfg_num_reg_classes
                 if not _defer:
                     if _mask == 0:
                         if (
@@ -1045,7 +1008,7 @@ class WriteBackCL(Component):
                     # fault → ROB shared fault slot), wb_fault/
                     # wb_fault_detect forwarding to Commit, wakeup/
                     # wbOutstanding accounting (processed-slot marking).
-                    _fi_carrier = getattr(bundle, "fault_info", None)
+                    _fi_carrier = bundle.fault_info
                     _is_fault = bundle.fault_detect or (
                         _fi_carrier is not None and _fi_carrier.fault_valid
                     )
@@ -1074,7 +1037,7 @@ class WriteBackCL(Component):
                         # is one the classification did not count
                         # (cls == -1, outside the renameable ranges) and
                         # is skipped as before.
-                        if not _is_fault and cls >= 0 and cls in _port_of:
+                        if not _is_fault and cls >= 0 and _port_of[cls] >= 0:
                             w = _port_of[cls]
                             if cls == REG_CLASS_FFLAGS:
                                 s.fflags_write[w](
@@ -1083,13 +1046,6 @@ class WriteBackCL(Component):
                             else:
                                 s.rf_write[cls][w](
                                     phys_reg, bundle.result_data[d].data
-                                )
-                            if os.environ.get("BGE_DEBUG"):
-                                print(
-                                    f"[WB_RF_WRITE] sn={bundle.seqnum} "
-                                    f"pr={phys_reg} cls={cls} "
-                                    f"data=0x{bundle.result_data[d].data:x}",
-                                    flush=True,
                                 )
                     if not _is_fault and bundle.wbinfo.csr_write_valid:
                         # D9: fcsr-family CSR ops (csr_num ∈ {0x001, 0x002,
@@ -1145,29 +1101,19 @@ class WriteBackCL(Component):
                     # (_reported was computed at Phase-2 admission.)
                     if not _reported and bundle.branch_mispredict:
                         s._next_probe_b_wb_reports += 1
-                        # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
-                        # removed — IEWCL (merged IEWControl) consumes via the
-                        # G5 cfg_wb_mispredict_handler callable exclusively.
+                        # The mispredict report rides the
+                        # wb_mispredict_handler port exclusively (IEW's
+                        # callee interface behind it).
 
-                        if os.environ.get("BGE_DBG", ""):
-                            print(
-                                f"[WB_MISPREDICT] sn={bundle.seqnum} tid={bundle.tid}"
-                                f" actual_target=0x{bundle.actual_target:x}"
-                                f" branch_taken={bundle.branch_taken}"
-                                f" squashed={bundle.squashed}",
-                                flush=True,
-                            )
                         _invoke_mispredict_handler(
                             bundle.seqnum,
                             bundle.tid,
                             bundle.actual_target,
                             bundle.branch_taken,
                             # P1: ROB slot identity for commit recovery.
-                            bundle.rob_idx
-                            if hasattr(bundle, "rob_idx")
-                            else 0,
+                            bundle.rob_idx,
                             # SRE-cancel: epoch id for the commit cancel test.
-                            getattr(bundle, "sre_id", -1),
+                            bundle.sre_id,
                         )
                     # ADR-0048 P2.2: report EVERY resolved branch, correct
                     # included -- training is no longer a mispredict-only event.
@@ -1232,8 +1178,6 @@ class WriteBackCL(Component):
                         # for traces.
                         _rob_update.wb_rob_update_rob_idx[_wb_slot] = (
                             bundle.rob_idx
-                            if hasattr(bundle, "rob_idx")
-                            else 0
                         )
                         _rob_update.wb_rob_update_tid[_wb_slot] = bundle.tid
                         _rob_update.wb_rob_update_set_completed[_wb_slot] = (
@@ -1252,32 +1196,14 @@ class WriteBackCL(Component):
                         # redirect PC for return-from-trap instructions
                         # (mret/sret/mnret). For ecall/ebreak, actual_target
                         # is 0 (redirect uses mtvec instead).
-                        _bundle_fi = getattr(bundle, "fault_info", None)
+                        _bundle_fi = bundle.fault_info
                         # G10-6 (2026-09-30): guard the FUPool fallback
                         # below. Contract: fault_detect with empty/invalid
                         # fault_info means an FU-sourced fault (ALU/CSR).
                         # An LSQ fire site that forgets fault_info would
                         # land in the fallback SILENTLY (fault_addr
                         # semantics wrong, no error) -- batch-11's
-                        # lq_core:2939 lesson. Count always; print/raise
-                        # under PYO3_LSQ_WBCHK.
-                        if os.environ.get("PYO3_LSQ_WBCHK", "") and (
-                            _bundle_fi is None or not _bundle_fi.fault_valid
-                        ):
-                            s._next_fu_fallback_hits += 1
-                            _wbchk = os.environ["PYO3_LSQ_WBCHK"]
-                            if _wbchk == "strict":
-                                raise AssertionError(
-                                    "WBCHK: FUPool-fallback fault "
-                                    f"seqnum={bundle.seqnum} "
-                                    f"fault_type={bundle.fault_type}"
-                                )
-                            print(
-                                "[WBCHK] FUPool-fallback fault: "
-                                f"seqnum={bundle.seqnum} "
-                                f"fault_type={bundle.fault_type}",
-                                flush=True,
-                            )
+                        # lq_core:2939 lesson.
                         # R32: write the pre-allocated per-slot FaultInfo
                         # (WBToROBUpdate's default_factory builds one fresh
                         # FaultInfo per slot for THIS cycle's batch) instead
@@ -1317,7 +1243,7 @@ class WriteBackCL(Component):
                             _fi.fault_addr = (
                                 bundle.actual_target
                                 if bundle.fault_type == 0
-                                else getattr(_bundle_fi, "fault_addr", 0)
+                                else _bundle_fi.fault_addr
                             )
                     _rob_update.wb_rob_update_branch_taken[_wb_slot] = (
                         bundle.branch_taken
@@ -1345,12 +1271,6 @@ class WriteBackCL(Component):
                             )
                             break
 
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[WB_FFLAGS_VAL] sn={bundle.seqnum} "
-                                f"val=0x{bundle.result_data[1].data & 0xFF:x}",
-                                flush=True,
-                            )
                     _rob_update.wb_rob_update_branch_mispredict[_wb_slot] = (
                         bundle.branch_mispredict
                     )
@@ -1369,8 +1289,11 @@ class WriteBackCL(Component):
                     # (the old `_bfi2` builder is deleted). Copied (not
                     # aliased) — the completion buffer entry may be reused.
                     _trap_d = (
-                        dict(bundle.trap_updates)
-                        if bundle.trap_updates
+                        TrapUpdateSet(
+                            values=list(bundle.trap_updates.values),
+                            present=list(bundle.trap_updates.present),
+                        )
+                        if bundle.trap_updates is not None
                         else None
                     )
                     _rob_update.wb_rob_update_trap_updates[_wb_slot] = _trap_d
@@ -1427,10 +1350,8 @@ class WriteBackCL(Component):
                 s.state_bundle_is_branch = [False] * s.cfg_max_width
                 s.state_report_emitted = [False] * s.cfg_max_width
                 s.pending_report_emitted = [False] * s.cfg_max_width
-                s.state_cand_list = []
-                s.state_blist = []
-                for _tid in range(s.cfg_max_threads):
-                    s.state_blist.append([])
+                s.state_cand_list = _make_cand_list()
+                s.state_blist = _make_blist()
                 s.state_class_cand_count = [0] * s.cfg_num_reg_classes
                 s.state_free_slots = []
                 for _sl in range(s.cfg_max_width - 1, -1, -1):
@@ -1457,7 +1378,6 @@ class WriteBackCL(Component):
                 s.pending_squash_max_pos = [None] * s.cfg_max_threads
                 # R17: diag counters written by up_process (@update_once).
                 s._next_probe_b_wb_reports = 0
-                s._next_fu_fallback_hits = 0
             else:
                 s.state_completion_buf = (
                     s.next_completion_buf
@@ -1515,13 +1435,13 @@ class WriteBackCL(Component):
                             s.state_rob_squash_hold[_btid]
                             and s.state_squash_pos[_btid] is not None
                             and s.state_squash_pos[_btid]
-                            < getattr(bundle, "alloc_no", -1)
+                            < bundle.alloc_no
                             <= s.state_squash_max_pos[_btid]
                         ):
                             bundle.squashed = True
                     else:
                         # P7: position-domain insert mark.
-                        if getattr(bundle, "alloc_no", -1) > (
+                        if bundle.alloc_no > (
                             s.pending_squash_pos[_btid]
                         ):
                             bundle.squashed = True
@@ -1548,7 +1468,7 @@ class WriteBackCL(Component):
                         # and the dest-valid derivation folded in (only
                         # dests below dest_count, the producers'
                         # dest-valid-bit result, contribute).
-                        _fi_c = getattr(bundle, "fault_info", None)
+                        _fi_c = bundle.fault_info
                         _fault_c = bundle.fault_detect or (
                             _fi_c is not None and _fi_c.fault_valid
                         )
@@ -1732,12 +1652,21 @@ class WriteBackCL(Component):
             # same-cycle value-bypass ordering is not load-bearing for
             # direct_complete bundles (NoNeedFU / pre-exec-fault /
             # predicate-false carry no real dest data).
+            # SM static-members: the five direct_complete
+            # ports are enumerated explicitly (was a getattr
+            # loop over dynamic names).
             *(
                 c
-                for _c in ("int", "float", "branch", "vector", "mem")
+                for _port in (
+                    s.direct_complete_int,
+                    s.direct_complete_float,
+                    s.direct_complete_branch,
+                    s.direct_complete_vector,
+                    s.direct_complete_mem,
+                )
                 for c in (
-                    M(getattr(s, f"direct_complete_{_c}")) < U(up_process),
-                    M(getattr(s, f"direct_complete_{_c}").rdy) < U(up_process),
+                    M(_port) < U(up_process),
+                    M(_port.rdy) < U(up_process),
                 )
             ),
         )

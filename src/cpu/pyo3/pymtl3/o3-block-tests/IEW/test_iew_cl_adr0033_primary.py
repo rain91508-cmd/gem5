@@ -57,7 +57,7 @@ class TestSbSetRegWiringADR0033Primary:
         for slot in dut.scoreboard.pending_wb_set:
             slot.valid = False
         # Fire FUPool.sb_setReg (CallerIfcCL side)
-        dut.fu_pool.sb_setReg(PhysRegId(flat_index=42))
+        dut.fu_pool.sb_setReg(42)
         # Verify Scoreboard.pending_wb_set was updated
         hit = any(
             slot.valid and slot.phys_reg.flat_index == 42
@@ -78,7 +78,7 @@ class TestSbSetRegWiringADR0033Primary:
         dut = make_iew()
         for slot in dut.scoreboard.pending_wb_set:
             slot.valid = False
-        dut.lsq.sb_setReg(PhysRegId(flat_index=99))
+        dut.lsq.sb_setReg(99)
         hit = any(
             slot.valid and slot.phys_reg.flat_index == 99
             for slot in dut.scoreboard.pending_wb_set

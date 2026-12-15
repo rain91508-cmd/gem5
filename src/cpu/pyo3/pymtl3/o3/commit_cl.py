@@ -17,6 +17,8 @@ register reclamation. Produces backward control bus signals.
 
 import os
 import sys
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -25,15 +27,29 @@ if _pymtl3_dir not in sys.path:
 from pyisa.riscv.riscv_isa import RiscvISA
 from pymtl3 import *
 
-# PYO3_ILLEGAL_DBG stall diagnostic state (module-level, env-gated).
-_DIAG_STALL = {}
-
-from .csr_file_cl import MISCREG_PRV_KEY
+from .csr_file_cl import (
+    MISCREG_PRV_KEY,
+    TRAP_IDX_HTINST,
+    TRAP_IDX_HTVAL,
+    TRAP_IDX_MCAUSE,
+    TRAP_IDX_MEPC,
+    TRAP_IDX_MSTATUS,
+    TRAP_IDX_MTINST,
+    TRAP_IDX_MTVAL,
+    TRAP_IDX_MTVAL2,
+    TRAP_IDX_PRV,
+    TRAP_IDX_SCAUSE,
+    TRAP_IDX_SEPC,
+    TRAP_IDX_STVAL,
+    TRAP_IDX_VL,
+    TRAP_IDX_VTYPE,
+)
 from .interfaces.backward_ctrl_ifc import (
     BackwardCtrlBus,
     BcMispredictInst,
     BcSquashInst,
     BcStrictlyOrderedLoad,
+    BranchResolve,
     CommitInfo,
     TrainPresentationSlot,
 )
@@ -56,6 +72,7 @@ from .interfaces.commit_rob_ifc import (
     ROBSquashReq,
     ROBSquashResp,
     ROBToCommitResp,
+    SreThreadShadow,
 )
 from .interfaces.iew_commit_ifc import IEWToCommitReq
 from .interfaces.mmu_ifc import FENCE_SFENCE_VMA, MMUFence, MMUFenceScope
@@ -69,6 +86,7 @@ from .interfaces.types import (
     RegId,
     REG_CLASS_FFLAGS,
     REG_CLASS_FLOAT,
+    TrapUpdateSet,
 )
 from .params import O3Params as P
 from .interfaces.types import BranchType as _BT
@@ -99,9 +117,43 @@ COMMIT_POLICY_ROUND_ROBIN = 0
 # no seqnum read remains in arbitration.
 
 
+@dataclass
+class WinnerSlot:
+    """The §5 winner descriptor: one cycle's chosen squash
+    payload (branch or lsq), summarized to the scalar fields
+    the enactment cone reads. Promoted from the hand-rolled
+    dict the selection block used to build — the two payload
+    shapes (IEWCommitBranchSquash / IEWCommitLsqSquash) are
+    sibling records, so the winner is carried as these
+    extracted scalars, never as a merged slot object."""
+
+    kind: str = ""
+    seqnum: int = 0
+    rob_idx: int = 0
+    sre_id: int = 0
+    next_pc: int = 0
+    branch_taken: bool = False
+    include: bool = False
+
+
 # ---------------------------------------------------------------------------
 # CommitCL
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CommitCfg:
+    commit_width: int = P.commitWidth
+    max_threads: int = P.MaxThreads
+    commit_policy: str = P.CommitPolicy
+    trap_latency: int = P.trapLatency
+    max_width: int = P.MaxWidth
+    max_dest_regs: int = P.MaxDestRegs
+    squash_width: int = P.SquashWidth
+    rmap_squash_width: int = P.SquashWidth
+    rob_size: int = P.ROBSize
+    num_sres: int = 4
+    initial_pc: int = 0
 
 
 class CommitCL(Component):
@@ -116,53 +168,40 @@ class CommitCL(Component):
       - _next_* is written by @update_once, committed by @update_ff
     """
 
-    def construct(
-        s,
-        cfg_commit_width=P.commitWidth,
-        cfg_max_threads=P.MaxThreads,
-        cfg_commit_policy=P.CommitPolicy,
-        cfg_trap_latency=P.trapLatency,
-        cfg_max_width=P.MaxWidth,
-        cfg_max_dest_regs=P.MaxDestRegs,
-        cfg_squash_width=P.SquashWidth,
-        cfg_rmap_squash_width=P.SquashWidth,
-        cfg_rob_size=P.ROBSize,
-        cfg_num_sres=4,
-        cfg_initial_pc=0,
-    ):
+    def construct(s, cfg: CommitCfg = CommitCfg()):
 
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
         # ------------------------------------------------------------------
 
-        s._cfg_commit_width = cfg_commit_width
-        s._cfg_max_threads = cfg_max_threads
+        s._cfg_commit_width = cfg.commit_width
+        s._cfg_max_threads = cfg.max_threads
         # Plan-set 2026-09-25 P6 (ruling D2): OldestReady is deleted. The
         # parameter is retained for config compatibility; every value maps
         # to round-robin + inline backfill.
         s._cfg_commit_policy = COMMIT_POLICY_ROUND_ROBIN
-        s._cfg_trap_latency = cfg_trap_latency
-        s._cfg_max_width = cfg_max_width
+        s._cfg_trap_latency = cfg.trap_latency
+        s._cfg_max_width = cfg.max_width
         # P1 (plan-set 2026-09-29): the SRE count mirrors ROBCL's default so
         # the stale-resolve classification can bound its rob_sre_query scan
         # with a compile-time constant (R_FV02).  o3_control wires both from
         # the same default; a custom count must be passed to BOTH.
-        s._cfg_num_sres = cfg_num_sres
-        s._cfg_max_dest_regs = cfg_max_dest_regs
-        s._cfg_squash_width = cfg_squash_width
+        s._cfg_num_sres = cfg.num_sres
+        s._cfg_max_dest_regs = cfg.max_dest_regs
+        s._cfg_squash_width = cfg.squash_width
         # ADR 0005 §0.3 / Spec §1.5: N_fip tracks the RenameMap-side walk
         # width (RmapSquashWidth), not the ROB-side walk width.  Defaults
         # to SquashWidth; may be smaller when the skid buffer caps throughput.
-        s._cfg_rmap_squash_width = cfg_rmap_squash_width
-        s._cfg_rob_size = cfg_rob_size
-        s._cfg_n_free = cfg_max_width * cfg_max_dest_regs
-        s._cfg_n_fip = cfg_rmap_squash_width * cfg_max_dest_regs
-        s._cfg_initial_pc = cfg_initial_pc
+        s._cfg_rmap_squash_width = cfg.rmap_squash_width
+        s._cfg_rob_size = cfg.rob_size
+        s._cfg_n_free = cfg.max_width * cfg.max_dest_regs
+        s._cfg_n_fip = cfg.rmap_squash_width * cfg.max_dest_regs
+        s._cfg_initial_pc = cfg.initial_pc
         # FIP FIFO depth stays at 2 * SquashWidth * MaxDestRegs per ADR 0002.
-        s._cfg_fip_fifo_depth = 2 * cfg_squash_width * cfg_max_dest_regs
+        s._cfg_fip_fifo_depth = 2 * cfg.squash_width * cfg.max_dest_regs
         s._cfg_max_misc_regs = P.MaxMiscRegs
 
-        NT = cfg_max_threads
+        NT = cfg.max_threads
         NFREE = s._cfg_n_free
         NFIP = s._cfg_n_fip
 
@@ -182,12 +221,58 @@ class CommitCL(Component):
             return result
 
         # cl_check: const_func
-        def _make_fip_data():
-            """Pre-allocate 2D FIP ring-buffer data array [tid][slot]."""
-            result = [None] * s._cfg_max_threads
-            for i in range(s._cfg_max_threads):
-                result[i] = [None] * s._cfg_fip_fifo_depth
-            return result
+        def _make_fip_data() -> List[List[PhysRegId]]:
+            """Pre-allocate 2D FIP ring-buffer data array [tid][slot].
+
+            The slots carry PhysRegId values end to end (pushes
+            store cmt_fip_write_phys_reg elements, pops feed
+            cmt_fl_free_phys_reg); a slot is consumed only while
+            the ring count says it is live, so the PhysRegId()
+            seeds are never semantically read.
+            """
+            return [
+                [PhysRegId() for _ in range(s._cfg_fip_fifo_depth)]
+                for _ in range(s._cfg_max_threads)
+            ]
+
+        # cl_check: const_func
+        def _make_bc_train_companion() -> List[Optional[BranchResolve]]:
+            """ADR-0057 ride-along: per-thread companion beat slots."""
+            return [None] * s._cfg_max_threads
+
+        # cl_check: const_func
+        def _make_resolve_backlog() -> List[
+            List[Tuple[bool, BranchResolve]]
+        ]:
+            """ADR-0057 §6: per-thread (assembled, BranchResolve)
+            backlog lists."""
+            return [[] for _ in range(s._cfg_max_threads)]
+
+        # cl_check: const_func
+        def _make_winner_slot(
+            kind,
+            seqnum,
+            rob_idx,
+            sre_id,
+            next_pc,
+            branch_taken,
+            include,
+        ):
+            """The §5 winner descriptor for one thread/cycle."""
+            return WinnerSlot(
+                kind=kind,
+                seqnum=seqnum,
+                rob_idx=rob_idx,
+                sre_id=sre_id,
+                next_pc=next_pc,
+                branch_taken=branch_taken,
+                include=include,
+            )
+
+        # cl_check: const_func
+        def _make_train_companion_hold() -> List[Optional[BranchResolve]]:
+            """ADR-0057 ride-along: per-thread companion hold slots."""
+            return [None] * s._cfg_max_threads
 
         # cl_check: const_func
         def _make_bc_squash_inst():
@@ -272,7 +357,8 @@ class CommitCL(Component):
         s._state_rr_ptr = 0
         s._state_drain_pending = False
         s._state_drain_imminent = False
-        # ANALYZER-DIAG (env-gated, LRSC_DEBUG): commit-stall detector state.
+        # ANALYZER-DIAG: commit-stall detector state (LRSC_DEBUG apparatus;
+        # env gates removed 2026-12-04 — retained diag state).
         # fv-strict P6/R_VAR: the real write context is @update_once, so the
         # counters carry the _next_ prefix (R17 resets added in up_commit_ff).
         # SRE-cancel prototype counters.
@@ -334,7 +420,7 @@ class CommitCL(Component):
         # in-flight fold latch.  The batch walk fires the fp_dirty
         # CallerIfcCL in the SAME tick an FP-state-writing instruction
         # retires (dest reg_class REG_CLASS_FLOAT/REG_CLASS_FFLAGS) and sets
-        # this one-cycle marker; while it is set, _build_head_trap_dict folds
+        # this one-cycle marker; while it is set, _build_head_trap_updates folds
         # FS=Dirty into its 0x300 entry (same-tick invariant — the CSRFile's
         # pending FP-dirty application may not be visible to the head-time
         # mstatus read yet, and the trap dict must never clobber it).
@@ -394,7 +480,7 @@ class CommitCL(Component):
         # Set only by the accepted enactment arm and by the
         # SquashAfterPending Phase-2 fire (an absorbed companion);
         # cleared per cycle like _next_bc_mispredict_inst.
-        s._next_bc_train_companion = [None] * s._cfg_max_threads
+        s._next_bc_train_companion = _make_bc_train_companion()
         s._next_bc_squash_inst = [None] * s._cfg_max_threads
         s._next_bc_rename_squash = [False] * s._cfg_max_threads
         # Distinguishes trap/fault squash from branch-mispredict squash.
@@ -456,7 +542,12 @@ class CommitCL(Component):
         # ------------------------------------------------------------------
 
         s._pending_iew = None
-        s._pending_rob_resp = None
+        # cl_check: const_func
+        def _make_rob_resp_slot() -> Optional[ROBToCommitResp]:
+            """Initial rob_resp slot value (None = no response)."""
+            return None
+
+        s._pending_rob_resp = _make_rob_resp_slot()
         s._pending_fip = None
         s._pending_bc_in = None
         # Plan-set 2026-08-14 (SSIP delivery, Decision 1): the interrupt
@@ -585,7 +676,7 @@ class CommitCL(Component):
         # (Spec Section 3.11).
         # ------------------------------------------------------------------
 
-        def _interrupt_in_method(pending):
+        def _interrupt_in_method(pending: List[bool]):
             """Buffer a per-thread external interrupt-request bit from the
             interrupt controller (testbench).  `pending` is a list of
             booleans (per thread); the core computes eligibility itself."""
@@ -642,8 +733,8 @@ class CommitCL(Component):
         # The backlog lives in Commit because the IEW message is
         # consumed whole — partial consumption is not expressible on
         # that channel (translation note in the §4 block below).
-        s._state_resolve_backlog = [[] for _ in range(s._cfg_max_threads)]
-        s._next_resolve_backlog = [[] for _ in range(s._cfg_max_threads)]
+        s._state_resolve_backlog = _make_resolve_backlog()
+        s._next_resolve_backlog = _make_resolve_backlog()
         # ADR-0057 §6: the training presentation arbiter's round-robin
         # pointer (own state — NOT _state_rr_ptr, which is commit's
         # thread-selection pointer).
@@ -656,12 +747,8 @@ class CommitCL(Component):
         # the fence's Phase-2 fire emits the bulk squash beat, which it
         # then rides to BAC.  Held state (state/next pair), NOT a
         # pulse: the fence dwell can span cycles.
-        s._state_train_companion_hold = [
-            None
-        ] * s._cfg_max_threads
-        s._next_train_companion_hold = [
-            None
-        ] * s._cfg_max_threads
+        s._state_train_companion_hold = _make_train_companion_hold()
+        s._next_train_companion_hold = _make_train_companion_hold()
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
@@ -709,8 +796,20 @@ class CommitCL(Component):
         # normal commit to pop SQ entries up to the retiring head's allocation
         # position (P7, ADR 0010; pre-P7: seqnum <= youngest_seqnum).
         # SRE-cancel: combinational read of the ROB's SRE shadow
-        # (the same callee the IQ parent uses).
+        # (the same callee the IQ parent uses). B9: the return
+        # type is ROB's List[SreThreadShadow] (the payloads live
+        # in interfaces/commit_rob_ifc.py, this port's contract
+        # home). The port itself stays untyped - CallerIfcCL's
+        # Type= form cannot carry a List[...] return (PyMTL3's
+        # connectable attribute machinery instantiates the Type,
+        # and typing.List cannot be instantiated) - so the
+        # declared type rides the _rob_sre_query wrapper below,
+        # whose direct return gives the translator the port's
+        # return type.
         s.rob_sre_query = CallerIfcCL()
+
+        def _rob_sre_query() -> List[SreThreadShadow]:
+            return s.rob_sre_query()
         s.commit_stores = CallerIfcCL(Type=None)
         # commit_loads(tid, youngest_seqnum, retire_pos): fire after every
         # normal commit to pop LQ entries up to that position (P7).
@@ -771,7 +870,9 @@ class CommitCL(Component):
         # backlog; returns True iff a classification was consumed
         # (assembled or counted-stale), False for the TrapPending
         # silent drop.
-        def _assemble_resolve(_atid, _abr, _abnd, _divert_sink=None):
+        def _assemble_resolve(
+            _atid, _abr, _abnd, _divert_sink: Optional[List[BranchResolve]] = None
+        ):
             """Classify one resolve lane; append to the backlog
             as assembled on success.  Returns True iff a
             classification was consumed (assembled or stale).
@@ -831,26 +932,25 @@ class CommitCL(Component):
             # ADR-0048 §6 law preserved.
             _stale_drop = False
             if not _pk.found:
-                _st_sh = s.rob_sre_query()
+                _st_sh = _rob_sre_query()
                 _st_row = (
                     _st_sh[_atid] if _st_sh is not None else None
                 )
-                _st_bnd = None
+                _st_found = False
+                _st_bnd = 0
                 if _st_row is not None:
                     for _st_sid in range(s._cfg_num_sres):
-                        if _st_sid >= len(_st_row["sres"]):
+                        if _st_sid >= len(_st_row.sres):
                             continue
-                        _st_r = _st_row["sres"][_st_sid]
-                        if (
-                            _st_r is not None
-                            and _st_r["state"] == 2
-                        ):
+                        _st_r = _st_row.sres[_st_sid]
+                        if _st_r is not None and _st_r.state == 2:
                             if (
-                                _st_bnd is None
-                                or _st_r["boundary_pos"] < _st_bnd
+                                not _st_found
+                                or _st_r.boundary_pos < _st_bnd
                             ):
-                                _st_bnd = _st_r["boundary_pos"]
-                if _st_bnd is not None and _res_pos > _st_bnd:
+                                _st_found = True
+                                _st_bnd = _st_r.boundary_pos
+                if _st_found and _res_pos > _st_bnd:
                     _stale_drop = True
                     # resolve_stale_drop: diagnostic census counter
                     # (plan-set §2 P1) — reported, NOT gated.
@@ -1606,32 +1706,40 @@ class CommitCL(Component):
                     if _bs is None and _ls is None:
                         continue
                     _win_kind = None
-                    _win_slot = None
+                    _win_seqnum = 0
+                    _win_rob_idx = 0
+                    _win_sre_id = 0
+                    _win_next_pc = 0
+                    _win_branch_taken = False
                     _win_eff = None
                     if _bs is not None:
                         _win_kind = "branch"
-                        _win_slot = _bs
+                        _win_seqnum = _bs.seqnum
+                        _win_rob_idx = _bs.rob_idx
+                        _win_sre_id = _bs.sre_id
+                        _win_next_pc = _bs.next_pc
+                        _win_branch_taken = _bs.branch_taken
                         _win_eff = _p7_boundary_pos(tid, _bs.rob_idx, False)
                     if _ls is not None:
                         _ls_eff = _p7_boundary_pos(tid, _ls.rob_idx, True)
                         if _win_eff is None or _ls_eff < _win_eff:
                             _win_kind = "lsq"
-                            _win_slot = _ls
+                            _win_seqnum = _ls.seqnum
+                            _win_rob_idx = _ls.rob_idx
+                            _win_sre_id = _ls.sre_id
+                            _win_next_pc = _ls.next_pc
+                            _win_branch_taken = False
                             _win_eff = _ls_eff
                     _chosen_bnd[tid] = _win_eff
-                    _winner[tid] = {
-                        "kind": _win_kind,
-                        "seqnum": _win_slot.seqnum,
-                        "rob_idx": _win_slot.rob_idx,
-                        "sre_id": _win_slot.sre_id,
-                        "next_pc": _win_slot.next_pc,
-                        "branch_taken": (
-                            _win_slot.branch_taken
-                            if _win_kind == "branch"
-                            else False
-                        ),
-                        "include": _win_kind == "lsq",
-                    }
+                    _winner[tid] = _make_winner_slot(
+                        _win_kind,
+                        _win_seqnum,
+                        _win_rob_idx,
+                        _win_sre_id,
+                        _win_next_pc,
+                        _win_branch_taken,
+                        _win_kind == "lsq",
+                    )
                     # Subsumed-violation side-effect (ADR-0057 §5): the
                     # ack fires at SELECTION, regardless of the winner's
                     # later guard outcome — in every path the load is
@@ -1695,7 +1803,7 @@ class CommitCL(Component):
                 # (1) Z-lanes: the winning branch's own resolve first.
                 for tid in range(s._cfg_max_threads):
                     _w = _winner[tid]
-                    if _w is None or _w["kind"] != "branch":
+                    if _w is None or _w.kind != "branch":
                         continue
                     # RIDE-ALONG EXTRACTION (A2): if the winning slot
                     # carries a companion (IEW's join of the branch's
@@ -1719,7 +1827,7 @@ class CommitCL(Component):
                         _slot_comp is not None
                         and _slot_comp.bc_resolve_valid
                         and _slot_comp.bc_resolve_rob_idx
-                        == _w["rob_idx"]
+                        == _w.rob_idx
                         and _asm_budget > 0
                     ):
                         _sink = []
@@ -1738,7 +1846,7 @@ class CommitCL(Component):
                                 _e
                                 for _e in _bl
                                 if _e[1].bc_resolve_rob_idx
-                                != _w["rob_idx"]
+                                != _w.rob_idx
                             ]
                         for _li in range(len(iew.ic_resolve[tid])):
                             _lane = iew.ic_resolve[tid][_li]
@@ -1746,7 +1854,7 @@ class CommitCL(Component):
                                 _lane is not None
                                 and _lane.bc_resolve_valid
                                 and _lane.bc_resolve_rob_idx
-                                == _w["rob_idx"]
+                                == _w.rob_idx
                             ):
                                 _lane_done.add((tid, _li))
                     if _diverted:
@@ -1756,7 +1864,7 @@ class CommitCL(Component):
                         if (
                             _lane is not None
                             and _lane.bc_resolve_valid
-                            and _lane.bc_resolve_rob_idx == _w["rob_idx"]
+                            and _lane.bc_resolve_rob_idx == _w.rob_idx
                             and _asm_budget > 0
                         ):
                             if _assemble_resolve(
@@ -1798,26 +1906,6 @@ class CommitCL(Component):
                             s._next_resolve_backlog[_tid].append(
                                 (False, _lane)
                             )
-                if os.environ.get("BGE_DEBUG"):
-                    for tid in range(s._cfg_max_threads):
-                        _dbg_bs = iew.ic_squash_branch[tid]
-                        _dbg_ls = iew.ic_squash_lsq[tid]
-                        if _dbg_bs is not None:
-                            print(
-                                f"[CMT_IEW_SQUASH] tid={tid} kind=branch "
-                                f"seq={_dbg_bs.seqnum} "
-                                f"next_pc=0x{_dbg_bs.next_pc:x} "
-                                f"taken={_dbg_bs.branch_taken}",
-                                flush=True,
-                            )
-                        if _dbg_ls is not None:
-                            print(
-                                f"[CMT_IEW_SQUASH] tid={tid} "
-                                f"kind={_dbg_ls.kind} "
-                                f"seq={_dbg_ls.seqnum} "
-                                f"next_pc=0x{_dbg_ls.next_pc:x}",
-                                flush=True,
-                            )
 
                 # ======================================================
                 # Enactment: the §5 WINNER goes through the pre-ADR
@@ -1849,17 +1937,17 @@ class CommitCL(Component):
                     # unconditionally.  The seqnum boundary read below is
                     # never consulted for the decision — it is only a
                     # checker that must agree.
-                    _misp_rob = _w["rob_idx"]
+                    _misp_rob = _w.rob_idx
                     # The requesting instruction's SRE id, from the
                     # winning slot.  There is no seqnum fall-back: a
                     # missing id is a hard error (sre_id 0 is a legal
                     # epoch, so -1 is the sentinel).
-                    _sre_id = _w["sre_id"]
+                    _sre_id = _w.sre_id
                     if _sre_id < 0:
                         raise RuntimeError(
                             "Commit IEW-squash guard (commit_cl.py IEW "
                             "squash block): request carries no sre_id "
-                            f"(winner_kind={_w['kind']}, "
+                            f"(winner_kind={_w.kind}, "
                             f"sre_id={_sre_id}) "
                             "— the seqnum fall-back was removed by "
                             "directive; every squash report must name an SRE"
@@ -1868,18 +1956,15 @@ class CommitCL(Component):
                     _req_pos = _p7_boundary_pos(tid, _misp_rob, False)
                     _sre_rej = False
                     _row = None
-                    _sre_sh = s.rob_sre_query()
+                    _sre_sh = _rob_sre_query()
                     if _sre_sh is not None:
                         _row = _sre_sh[tid]
-                    if (
-                        _row is not None
-                        and _sre_id < len(_row["sres"])
-                    ):
-                        _r = _row["sres"][_sre_id]
+                    if _row is not None and _sre_id < len(_row.sres):
+                        _r = _row.sres[_sre_id]
                         if (
                             _r is not None
-                            and _r["state"] == 2
-                            and _req_pos > _r["boundary_pos"]
+                            and _r.state == 2
+                            and _req_pos > _r.boundary_pos
                         ):
                             _sre_rej = True
                     # GUARD DECISION: the SRE cancel test, unconditional.
@@ -1887,9 +1972,10 @@ class CommitCL(Component):
                     # ---- seqnum boundary: PURE CHECKER (always on) ----
                     # The retired 48-bit compare is computed on every
                     # request solely to CHECK the SRE verdict, and must
-                    # agree.  Counters are state (not env-dependent); only
-                    # the per-request trace print is env-gated.
-                    _sn_rej = _w["seqnum"] > rob_youngest
+                    # agree.  Counters are state (not env-dependent); the
+                    # per-request trace print was env-gated and is removed
+                    # (env-debug removal, 2026-12-04).
+                    _sn_rej = _w.seqnum > rob_youngest
                     s._next_probe_b_checks += 1
                     if _sn_rej:
                         s._next_probe_b_sn_rej += 1
@@ -1901,27 +1987,11 @@ class CommitCL(Component):
                             "Commit IEW-squash CHECKER MISMATCH: the SRE "
                             "cancel test and the seqnum boundary test "
                             "disagree "
-                            f"(sn={_w['seqnum']} "
+                            f"(sn={_w.seqnum} "
                             f"youngest={rob_youngest} sre_id={_sre_id} "
                             f"req_pos={_req_pos} "
                             f"sre_rej={int(_sre_rej)} "
                             f"sn_rej={int(_sn_rej)})"
-                        )
-                    if os.environ.get("SEQNUM_SRE_PROBE"):
-                        print(
-                            f"[SRE_CANCEL] sn={_w['seqnum']}"
-                            f" youngest={rob_youngest}"
-                            f" kind={_w['kind']}"
-                            f" sre_id={_sre_id}"
-                            f" req_pos={_req_pos}"
-                            f" sn_rej={int(_sn_rej)}"
-                            f" sre_rej={int(_sre_rej)}"
-                            f" chk={s._next_probe_b_checks}"
-                            f" snr={s._next_probe_b_sn_rej}"
-                            f" srer={s._next_probe_b_sre_rej}"
-                            f" dis={s._next_probe_b_disagree}",
-                            file=sys.stderr,
-                            flush=True,
                         )
                     if not _guard_reject:
                         # OPTION A INTERLOCK (Revision round 3 grill
@@ -1961,7 +2031,7 @@ class CommitCL(Component):
                             == CommitStatus.SquashAfterPending
                         ):
                             squash_src_txt[tid] = "iew-absorbed"
-                            if _w["kind"] == "lsq":
+                            if _w.kind == "lsq":
                                 if (
                                     s.violation_ack.rdy.method is not None
                                     and s.violation_ack.rdy()
@@ -1991,8 +2061,8 @@ class CommitCL(Component):
                                         tid
                                     ].append((True, _companion[tid]))
                             continue
-                        squashed_inst = _w["seqnum"]
-                        if _w["include"]:
+                        squashed_inst = _w.seqnum
+                        if _w.include:
                             squashed_inst -= 1
                         commit_squash_seqnum[tid] = squashed_inst
                         # Multi-normal-commit: the batch truncation
@@ -2001,21 +2071,21 @@ class CommitCL(Component):
                         iew_batch_stop_seqnum[tid] = squashed_inst
                         # P7: boundary = the squashing instruction's
                         # slot; include=True squashes it too (pos −1).
-                        commit_squash_rob_idx[tid] = _w["rob_idx"]
+                        commit_squash_rob_idx[tid] = _w.rob_idx
                         commit_squash_boundary_prev[tid] = bool(
-                            _w["include"]
+                            _w.include
                         )
                         s._next_bc_rename_squash_instr_rob_idx[tid] = (
-                            _w["rob_idx"]
+                            _w.rob_idx
                         )
                         s._next_bc_rename_squash_boundary_prev[tid] = bool(
-                            _w["include"]
+                            _w.include
                         )
                         s._next_bc_rename_squash_pos[tid] = (
                             _p7_boundary_pos(
                                 tid,
-                                _w["rob_idx"],
-                                bool(_w["include"]),
+                                _w.rob_idx,
+                                bool(_w.include),
                             )
                         )
                         # P2 (D3): ROB tail position at squash time (see
@@ -2050,18 +2120,18 @@ class CommitCL(Component):
                         # overwrites the pair with its own rob_idx.  The
                         # old P8 raw pre-decremented key is deleted
                         # (2026-11-20 P6 Q1).
-                        _p8_inc_off = 1 if _w["include"] else 0
+                        _p8_inc_off = 1 if _w.include else 0
                         s._next_bc_done_seqnum[tid] = squashed_inst
-                        s._next_bc_commit_pc[tid] = _w["next_pc"]
+                        s._next_bc_commit_pc[tid] = _w.next_pc
                         # Set bc_squash_inst for IEW squash.
                         sq_inst = _make_bc_squash_inst()
                         sq_inst.bc_sq_inst_seqnum = squashed_inst
                         sq_inst.bc_sq_inst_tid = tid
                         s._next_bc_squash_inst[tid] = sq_inst
                         # Set mispredict info if the winner is a branch.
-                        if _w["kind"] == "branch":
+                        if _w.kind == "branch":
                             mp_inst = _make_bc_mispredict_inst()
-                            mp_inst.bc_misp_inst_seqnum = _w["seqnum"]
+                            mp_inst.bc_misp_inst_seqnum = _w.seqnum
                             mp_inst.bc_misp_inst_tid = tid
                             mp_inst.bc_misp_inst_pc = 0
                             s._next_bc_mispredict_inst[tid] = mp_inst
@@ -2071,26 +2141,26 @@ class CommitCL(Component):
                             # keep the branch, squash younger — matches
                             # the seqnum boundary = the branch's own
                             # seqnum; _p8_inc_off is 0 on this arm).
-                            commit_squash_rob_idx[tid] = _w["rob_idx"]
+                            commit_squash_rob_idx[tid] = _w.rob_idx
                             commit_squash_boundary_prev[tid] = bool(
                                 _p8_inc_off
                             )
                             s._next_bc_rename_squash_instr_rob_idx[
                                 tid
-                            ] = _w["rob_idx"]
+                            ] = _w.rob_idx
                             s._next_bc_rename_squash_boundary_prev[
                                 tid
                             ] = bool(_p8_inc_off)
                             s._next_bc_rename_squash_pos[tid] = (
                                 _p7_boundary_pos(
                                     tid,
-                                    _w["rob_idx"],
+                                    _w.rob_idx,
                                     bool(_p8_inc_off),
                                 )
                             )
-                            s._next_bc_branch_taken[tid] = _w[
-                                "branch_taken"
-                            ]
+                            s._next_bc_branch_taken[tid] = bool(
+                                _w.branch_taken
+                            )
                             # bpred arc: recover the mispredicted
                             # branch's bb_idx from the ROB (via
                             # rob_find) so the corrective squash
@@ -2107,8 +2177,8 @@ class CommitCL(Component):
                                 # diagnostic payload.
                                 _find_req = _make_rob_find_req()
                                 _find_req.tid = tid
-                                _find_req.seqnum = _w["seqnum"]
-                                _find_req.rob_idx = _w["rob_idx"]
+                                _find_req.seqnum = _w.seqnum
+                                _find_req.rob_idx = _w.rob_idx
                                 _find_resp = s.rob_find(_find_req)
                                 if (
                                     _find_resp is not None
@@ -2169,7 +2239,7 @@ class CommitCL(Component):
                         # ADR 0008: fire violation_ack to clear LSQ's
                         # sticky violation flag when the enacted squash
                         # is a memory-ordering violation (the LSQ arm).
-                        if _w["kind"] == "lsq":
+                        if _w.kind == "lsq":
                             if (
                                 s.violation_ack.rdy.method is not None
                                 and s.violation_ack.rdy()
@@ -2194,7 +2264,7 @@ class CommitCL(Component):
                             ):
                                 _vreq = _make_rob_find_req()
                                 _vreq.tid = tid
-                                _vreq.rob_idx = _w["rob_idx"]
+                                _vreq.rob_idx = _w.rob_idx
                                 _vresp = s.rob_find(_vreq)
                                 if (
                                     _vresp is not None
@@ -2255,37 +2325,6 @@ class CommitCL(Component):
                 ) % s._cfg_max_threads
 
 
-            # ANALYZER-DIAG (env-gated, PYO3_SQUASHORIGIN=1): per-cycle commit
-            # squash origin. Diagnoses exactly which source (trap/squashAfter/
-            # iew) set _next_bc_squash, plus the squash pc/doneSeq/bb_idx that
-            # feed BAC's Simple/Corrective. Diagnostic only — no state change.
-            if os.environ.get("PYO3_SQUASHORIGIN"):
-                s._next_diag_cycle = s._next_diag_cycle + 1
-                _soc = s._next_diag_cycle
-                for _tid in range(s._cfg_max_threads):
-                    if s._next_bc_squash[_tid]:
-                        _spc = s._next_bc_commit_pc[_tid]
-                        if _spc is None:
-                            _spc = 0
-                        _tp = s._state_trap_pc[_tid]
-                        _hb = None
-                        _hsn = -1
-                        if rob_resp is not None and rob_resp.rob_head_valid:
-                            _hb = rob_resp.rob_head_inst.robhi_pc
-                            _hsn = rob_resp.rob_head_inst.robhi_seqnum
-                        print(
-                            f"[SQUASHORIGIN] cyc={_soc} tid={_tid} "
-                            f"src={squash_src_txt[_tid]} "
-                            f"sq_pc=0x{(_spc or 0):x} "
-                            f"doneSeq={s._next_bc_done_seqnum[_tid]} "
-                            f"bc_bb_idx={s._next_bc_bb_idx[_tid]} "
-                            f"commit_bb_idx={s._next_bc_commit_bb_idx[_tid]} "
-                            f"trap_pc=0x{(_tp or 0):x} "
-                            f"head_pc=0x{(_hb or 0):x} head_sn={_hsn} "
-                            f"status={s._next_commit_status[_tid]}",
-                            flush=True,
-                        )
-
             # --------------------------------------------------------------
             # 5. commitInsts() (Spec Section 3.2)
             # --------------------------------------------------------------
@@ -2339,85 +2378,6 @@ class CommitCL(Component):
                         squash_rob_rob_idx = commit_squash_rob_idx[tid]
                         squash_rob_boundary_prev = (
                             commit_squash_boundary_prev[tid]
-                        )
-                    if os.environ.get("DF_TRACE_P175"):
-                        s._next_diag_cycle = s._next_diag_cycle + 1
-                        _inc = "?"
-                        if s._pending_iew is not None:
-                            # ADR-0057 §4: include=True is the LSQ slot's
-                            # identity.
-                            _inc = (
-                                "Y"
-                                if s._pending_iew.ic_squash_lsq[tid]
-                                is not None
-                                else "N"
-                            )
-                        _pcs = (
-                            f"pc=0x{s._next_bc_commit_pc[tid]:x}"
-                            if s._next_bc_commit_pc[tid] is not None
-                            else "pc=None"
-                        )
-                        _trap_sq = s._state_trap_squash[tid]
-                        _iew_sq = (
-                            (
-                                s._pending_iew.ic_squash_branch[tid]
-                                is not None
-                                or s._pending_iew.ic_squash_lsq[tid]
-                                is not None
-                            )
-                            if s._pending_iew is not None
-                            else False
-                        )
-                        _iew_sn = (
-                            (
-                                s._pending_iew.ic_squash_branch[tid].seqnum
-                                if s._pending_iew.ic_squash_branch[tid]
-                                is not None
-                                else (
-                                    s._pending_iew.ic_squash_lsq[
-                                        tid
-                                    ].seqnum
-                                    if s._pending_iew.ic_squash_lsq[tid]
-                                    is not None
-                                    else -1
-                                )
-                            )
-                            if s._pending_iew is not None
-                            else -1
-                        )
-                        _hdr_sn = (
-                            rob_resp.rob_head_inst.robhi_seqnum
-                            if rob_resp is not None and rob_resp.rob_head_valid
-                            else -1
-                        )
-                        _trap_pc = (
-                            f"0x{s._state_trap_pc[tid]:x}"
-                            if s._state_trap_pc[tid] is not None
-                            else "None"
-                        )
-                        # Capture the IEW squash details BEFORE _pending_iew is
-                        # cleared (line ~1020). The print runs after the IEW
-                        # block, so copy them now.
-                        _mis = ""
-                        if s._pending_iew is not None:
-                            _mpr = s._pending_iew.ic_squash_branch[tid]
-                            if _mpr is not None:
-                                _mis = (
-                                    f"misp_sn={_mpr.seqnum} "
-                                    f"misp_pc=0x{_mpr.next_pc:x}"
-                                )
-                            else:
-                                _mis = "misp=None(MEM_VIOL?)"
-                        print(
-                            f"[CMT_SQUASH] cyc={s._next_diag_cycle} tid={tid} sq={commit_squash_seqnum[tid]} "
-                            f"src={squash_src_txt[tid]} inc={_inc} {_pcs} "
-                            f"trap_sq={_trap_sq} trap_pc={_trap_pc} "
-                            f"iew_sq={_iew_sq} iew_sn={_iew_sn} {_mis} "
-                            f"rob_head_sn={_hdr_sn} "
-                            f"last_cmt={s._state_last_committed_seqnum[tid]} "
-                            f"status={s._next_commit_status[tid]} "
-                            f"rob_squash_done={rob_resp.rob_squash_done[tid] if rob_resp is not None else None}",
-                            flush=True,
                         )
                     break
 
@@ -2483,22 +2443,6 @@ class CommitCL(Component):
                         )
                 commit_selected = selected_tid
 
-                if os.environ.get("PYO3_ILLEGAL_DBG"):
-                    _DIAG_STALL["n"] = _DIAG_STALL.get("n", 0) + 1
-                    if _DIAG_STALL["n"] % 100 == 0:
-                        print(
-                            f"[CMT-HEAD] cyc={s._next_diag_cycle} "
-                            f"status={s._next_commit_status[selected_tid]} "
-                            f"hvalid={rob_resp.rob_head_valid_per_thread[selected_tid]} "
-                            f"hpc=0x{rob_resp.rob_head_inst.robhi_pc:x} "
-                            f"hseq={rob_resp.rob_head_inst.robhi_seqnum} "
-                            f"hex={rob_resp.rob_head_inst.robhi_executed} "
-                            f"hst={rob_resp.rob_head_inst.robhi_status} "
-                            f"hfv={rob_resp.rob_head_inst.robhi_fault.fault_valid} "
-                            f"rob_free={rob_resp.rob_free_entries_per_thread[selected_tid]} "
-                            f"last_cmt={s._next_last_committed_seqnum[selected_tid]}",
-                            flush=True,
-                        )
 
                 if s._next_commit_status[selected_tid] == CommitStatus.Running:
                     # commitInsts loop (Spec Section 3.2)
@@ -2525,29 +2469,6 @@ class CommitCL(Component):
                     # instructions need to be released BEFORE they can execute.
                     if head_valid:
                         head = rob_resp.rob_head_inst
-                        if os.environ.get("PYO3_ILLEGAL_DBG"):
-                            _dl = _DIAG_STALL.setdefault("last_cmt", -1)
-                            if (
-                                s._next_last_committed_seqnum[selected_tid]
-                                == _dl
-                            ):
-                                _DIAG_STALL["cnt"] = (
-                                    _DIAG_STALL.get("cnt", 0) + 1
-                                )
-                            else:
-                                _DIAG_STALL["cnt"] = 0
-                            _DIAG_STALL["last_cmt"] = (
-                                s._next_last_committed_seqnum[selected_tid]
-                            )
-                            if _DIAG_STALL["cnt"] % 200 == 100:
-                                print(
-                                    f"[CMT-STALL] cyc={s._next_diag_cycle} "
-                                    f"head_pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
-                                    f"ex={head.robhi_executed} st={head.robhi_status} "
-                                    f"fv={head.robhi_fault.fault_valid} ready={head_ready} "
-                                    f"rob_free={rob_resp.rob_free_entries_per_thread[selected_tid]}",
-                                    flush=True,
-                                )
 
                         # Update PC to head instruction's PC
                         commit_new_pc[selected_tid] = head.robhi_pc
@@ -2594,10 +2515,10 @@ class CommitCL(Component):
                             # Plan-set 2026-08-25 (core-owned interrupt,
                             # G-A/G-C): reuse the §3.6 head-time trap path.
                             # The per-CSR trap-state dict is generated at the
-                            # ROB head via _build_head_trap_dict (bit-63 cause
+                            # ROB head via _build_head_trap_updates (bit-63 cause
                             # masking, mideleg delegation, M-mode vectored
-                            # mtvec _redirect) and applied via trap_write.
-                            # The dict's _redirect IS the interrupt entry PC
+                            # mtvec redirect) and applied via trap_write.
+                            # The pair's redirect IS the interrupt entry PC
                             # (vectored mtvec computed core-side from the
                             # committed mtvec CSR). No cpu_trap, no TB
                             # mutation. TrapPending, noSquashFromTC,
@@ -2624,22 +2545,19 @@ class CommitCL(Component):
                             )
                             s._next_no_squash_from_tc[selected_tid] = True
                             _int_fault = s._state_interrupt[selected_tid]
-                            _int_updates = _build_head_trap_dict(
-                                selected_tid,
-                                _int_fault,
-                                head.robhi_pc,
+                            _int_updates, _int_redirect_pc = (
+                                _build_head_trap_updates(
+                                    selected_tid,
+                                    _int_fault,
+                                    head.robhi_pc,
+                                )
                             )
-                            if _int_updates:
+                            if _int_updates is not None:
                                 if (
                                     s.trap_write.rdy.method is not None
                                     and s.trap_write.rdy()
                                 ):
                                     s.trap_write(selected_tid, _int_updates)
-                            _int_redirect_pc = None
-                            if _int_updates:
-                                _int_redirect_pc = _int_updates.get(
-                                    "_redirect"
-                                )
                             if _int_redirect_pc is not None:
                                 s._next_trap_pc[selected_tid] = (
                                     _int_redirect_pc
@@ -2702,10 +2620,10 @@ class CommitCL(Component):
                         # decode/issue-discovered fault recorded on the ROB
                         # entry (like other faults); at the head it follows
                         # the §3.6 head-time mechanism — build the per-CSR
-                        # dict via _build_head_trap_dict (the MCE sentinel
+                        # dict via _build_head_trap_updates (the MCE sentinel
                         # 0xFF maps to mcause 0x13 = CAUSE_HARDWARE_ERROR_
                         # FAULT), apply via trap_write, redirect via the
-                        # dict's `_redirect` (mtvec). No cpu_trap, no TB
+                        # pair's redirect (mtvec). No cpu_trap, no TB
                         # mutation.
                         elif head.robhi_status == 3:
                             mce_fault = s._pre_fault_info
@@ -2737,12 +2655,14 @@ class CommitCL(Component):
                                     else -1
                                 )
                                 s._next_no_squash_from_tc[selected_tid] = True
-                                _mce_updates = _build_head_trap_dict(
-                                    selected_tid,
-                                    mce_fault,
-                                    head.robhi_pc,
+                                _mce_updates, _mce_redirect = (
+                                    _build_head_trap_updates(
+                                        selected_tid,
+                                        mce_fault,
+                                        head.robhi_pc,
+                                    )
                                 )
-                                if _mce_updates:
+                                if _mce_updates is not None:
                                     if (
                                         s.trap_write.rdy.method is not None
                                         and s.trap_write.rdy()
@@ -2750,11 +2670,6 @@ class CommitCL(Component):
                                         s.trap_write(
                                             selected_tid, _mce_updates
                                         )
-                                _mce_redirect = None
-                                if _mce_updates:
-                                    _mce_redirect = _mce_updates.get(
-                                        "_redirect"
-                                    )
                                 if _mce_redirect is not None:
                                     s._next_trap_pc[selected_tid] = (
                                         _mce_redirect
@@ -2796,13 +2711,6 @@ class CommitCL(Component):
                             and head.robhi_status == 0
                             and not head.robhi_fault.fault_valid
                         ):
-                            if os.environ.get("PYO3_ILLEGAL_DBG"):
-                                print(
-                                    f"[CMT-NSREL] cyc={s._next_diag_cycle} "
-                                    f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
-                                    f"ex={head.robhi_executed} st={head.robhi_status}",
-                                    flush=True,
-                                )
                             # Non-speculative handling (Spec Section 3.5)
                             # Fix 11: rob_clear_can_commit removed — it
                             # cleared can_commit for the head, which is
@@ -2810,16 +2718,6 @@ class CommitCL(Component):
                             # instruction is released and executes,
                             # WriteBack sets can_commit=True; clearing it
                             # would prevent normal commit, causing deadlock.
-                            if (
-                                os.environ.get("SB_DBG")
-                                and iew_has_stores[selected_tid]
-                            ):
-                                print(
-                                    f"[SB_DBG] head_seq={head.robhi_seqnum} "
-                                    f"head_pc=0x{head.robhi_pc:x} iew_has_stores=True "
-                                    f"robhi_executed={head.robhi_executed} robhi_status={head.robhi_status}",
-                                    flush=True,
-                                )
                             if (
                                 rob_req.rob_retire_count == 0
                                 # Revision 6 (2026-08-29, rv64ua lrsc):
@@ -2849,13 +2747,6 @@ class CommitCL(Component):
                                     s.nonSpecInstReady.rdy.method is not None
                                     and s.nonSpecInstReady.rdy()
                                 ):
-                                    if os.environ.get("LRSC_DEBUG"):
-                                        print(
-                                            f"[CMT_NSREL] cyc={s._next_diag_cycle} "
-                                            f"seq={head.robhi_seqnum} rob={head.robhi_rob_idx} pc=0x{head.robhi_pc:x} "
-                                            f"is_store={head.robhi_is_store}",
-                                            flush=True,
-                                        )
                                     s.nonSpecInstReady(head.robhi_rob_idx)
                                 # Strictly-ordered load handling (Spec 3.5)
                                 # COMMIT-S1: use dedicated robhi_strictly_ordered
@@ -2865,17 +2756,6 @@ class CommitCL(Component):
                                         selected_tid
                                     ] = True
                         elif head.robhi_fault.fault_valid:
-                            if os.environ.get("PYO3_ILLEGAL_DBG") and (
-                                0x800000E0 <= head.robhi_pc <= 0x80000100
-                            ):
-                                print(
-                                    f"[CMT-FAULT] cyc={s._next_diag_cycle} "
-                                    f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
-                                    f"ex={head.robhi_executed} st={head.robhi_status} "
-                                    f"rc={rob_req.rob_retire_count} "
-                                    f"code={head.robhi_fault.fault_code}",
-                                    flush=True,
-                                )
                             # Fault/trap handling (Spec Section 3.6)
                             # The iew_has_stores guard from the spec is
                             # relaxed here: for bare-metal testing, the SQ
@@ -2953,20 +2833,50 @@ class CommitCL(Component):
                                 # FUPool-computed return dict (Mechanism 1)
                                 # carried in robhi_trap_updates.
                                 _head_fc = head.robhi_fault.fault_code
+                                # Dict elimination (Route B build fix):
+                                # the local is declared Optional - it
+                                # is bound from the builder's
+                                # Optional-carrying pair, from a bare
+                                # TrapUpdateSet (_ret_tu below), and
+                                # from None; without the declaration
+                                # the translator types it from the
+                                # bare assignment and the builder's
+                                # pair no longer matches.
+                                _head_trap_updates: Optional[
+                                    TrapUpdateSet
+                                ] = None
+                                _dict_redirect = None
                                 if _head_fc != 0:
                                     # Exception/fault: generate at head.
-                                    _head_trap_updates = _build_head_trap_dict(
+                                    (
+                                        _head_trap_updates,
+                                        _dict_redirect,
+                                    ) = _build_head_trap_updates(
                                         selected_tid,
                                         head.robhi_fault,
                                         head.robhi_pc,
                                     )
                                 else:
-                                    # Return-from-trap: FUPool-computed dict
-                                    # (Mechanism 1) applied unchanged.
-                                    _head_trap_updates = getattr(
-                                        head, "robhi_trap_updates", None
-                                    )
-                                if _head_trap_updates:
+                                    # Return-from-trap: FUPool-computed set
+                                    # (Mechanism 1) applied unchanged —
+                                    # rebuilt from the head-info scalars
+                                    # (PRV + mstatus slots).
+                                    if head.robhi_trap_prv is not None:
+                                        _ret_tu = TrapUpdateSet()
+                                        _ret_tu.values[TRAP_IDX_PRV] = int(
+                                            head.robhi_trap_prv
+                                        )
+                                        _ret_tu.present[TRAP_IDX_PRV] = True
+                                        _ret_tu.values[
+                                            TRAP_IDX_MSTATUS
+                                        ] = int(head.robhi_trap_mstatus)
+                                        _ret_tu.present[
+                                            TRAP_IDX_MSTATUS
+                                        ] = True
+                                        _head_trap_updates = _ret_tu
+                                    else:
+                                        _head_trap_updates = None
+                                if _head_trap_updates is not None:
                                     # The generator builds mepc@0x341 for
                                     # exceptions; the return dict has no mepc
                                     # (returns read mepc/sepc, never write
@@ -2978,21 +2888,16 @@ class CommitCL(Component):
                                         s.trap_write(
                                             selected_tid, _head_trap_updates
                                         )
-                                # ADR 0040: a delegated S-mode fault carries
-                                # its redirect PC ("_redirect" special key,
-                                # computed at head from committed stvec) so
+                                # ADR 0040: a fault carries its redirect
+                                # PC in the builder's pair return (computed
+                                # at head from committed stvec/mtvec) so
                                 # Commit redirects correctly WITHOUT the TB
                                 # (the TB cannot see the just-buffered
-                                # trap_write same-cycle). M-mode faults carry
-                                # no `_redirect` — the cpu_trap redirect-PC
-                                # handler below returns mtvec (pure
-                                # redirect-no-mutation; the TB exception path
-                                # never mutates CSR state per ADR 0040).
-                                _dict_redirect = None
-                                if _head_trap_updates:
-                                    _dict_redirect = _head_trap_updates.get(
-                                        "_redirect"
-                                    )
+                                # trap_write same-cycle). A None redirect
+                                # falls to the cpu_trap redirect-PC
+                                # handler below (pure redirect-no-mutation;
+                                # the TB exception path never mutates CSR
+                                # state per ADR 0040).
                                 _trap_redirect_pc = None
                                 if (
                                     _dict_redirect is not None
@@ -3106,17 +3011,6 @@ class CommitCL(Component):
                             # candidate); not can_commit; fetch-BB
                             # boundary (HD-4).  SerializeAfter retires as
                             # the batch TAIL (§4).
-                            if os.environ.get("PYO3_ILLEGAL_DBG") and (
-                                0x800000E0 <= head.robhi_pc <= 0x80000100
-                            ):
-                                print(
-                                    f"[CMT-COMMIT] cyc={s._next_diag_cycle} "
-                                    f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
-                                    f"ex={head.robhi_executed} st={head.robhi_status} "
-                                    f"fv={head.robhi_fault.fault_valid} "
-                                    f"rc={rob_req.rob_retire_count}",
-                                    flush=True,
-                                )
                             _batch_bb = None
                             _batch_count = 0
                             # F3: any retiring entry with a REG_CLASS_FLOAT /
@@ -3124,6 +3018,22 @@ class CommitCL(Component):
                             # the batch as an FP-state write (see batch-end
                             # side-port fire below).
                             _batch_fp_dirty = False
+                            # V-2.6: the retiring vsetvl's
+                            # (vl, vtype) pair, if any entry in
+                            # this batch carries one; fired via
+                            # trap_write at batch end (below).
+                            # Carried as a flag + two plain-int
+                            # locals, assembled into the
+                            # TrapUpdateSet record at the fire
+                            # site. (The historical note stood
+                            # here: an Optional-element tuple made
+                            # the old dict payload infer Optional
+                            # values the callee rejected — the
+                            # record form retires that constraint
+                            # with the dict kind, F2.)
+                            _batch_vl_update = False
+                            _batch_vl_val = 0
+                            _batch_vtype_val = 0
                             # Last RETIRED entry (the loop reassigns `head`
                             # per candidate; on a stop-condition break `head`
                             # names the UNRETired entry — the aggregate must
@@ -3189,6 +3099,26 @@ class CommitCL(Component):
                                     # guard, so the ROB retires exactly
                                     # _batch_count entries.
                                     break
+                                if (
+                                    head.robhi_trap_vl is not None
+                                    and s.trap_write.rdy.method is not None
+                                    and not s.trap_write.rdy()
+                                ):
+                                    # V-2.6 rdy-hold: a vsetvl whose
+                                    # trap_write slot is not rdy stops
+                                    # the batch BEFORE it (it retires
+                                    # next cycle, once the pending
+                                    # slot has drained at the edge) --
+                                    # the pair must never be dropped
+                                    # or applied late.
+                                    break
+                                if head.robhi_trap_vl is not None:
+                                    _vl_l = head.robhi_trap_vl
+                                    _vt_l = head.robhi_trap_vtype
+                                    if _vl_l is not None and _vt_l is not None:
+                                        _batch_vl_update = True
+                                        _batch_vl_val = _vl_l
+                                        _batch_vtype_val = _vt_l
                                 # HD-4: the batch NEVER spans a fetch-BB
                                 # boundary — bb_idx must be constant across
                                 # the batch (the BB's last instruction may
@@ -3204,13 +3134,6 @@ class CommitCL(Component):
                                 # rob_clear_can_commit from the non-spec
                                 # branch, can_commit is only set by
                                 # WriteBack (never cleared).
-                                if os.environ.get("BGE_DEBUG"):
-                                    print(
-                                        f"[CMT_COMMIT] seq={head.robhi_seqnum} "
-                                        f"pc=0x{head.robhi_pc:x} is_store={head.robhi_is_store} "
-                                        f"tid={selected_tid}",
-                                        flush=True,
-                                    )
                                 # Bulk one-call-per-cycle protocol (user
                                 # ruling 2026-09-28; supersedes the M6
                                 # Option B per-dest call pattern): the
@@ -3328,59 +3251,10 @@ class CommitCL(Component):
                                             old_phys.flat_index
                                             != new_reg.flat_index
                                         ):
-                                            if (
-                                                old_phys.flat_index == 180
-                                                and os.environ.get(
-                                                    "SB_TRACE_P180"
-                                                )
-                                            ):
-                                                print(
-                                                    f"[CMT_FREE] P180 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={_d_seq}",
-                                                    flush=True,
-                                                )
-                                            if (
-                                                old_phys.flat_index == 175
-                                                and os.environ.get(
-                                                    "DF_TRACE_P175"
-                                                )
-                                            ):
-                                                print(
-                                                    f"[CMT_FREE] P175 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={_d_seq}",
-                                                    flush=True,
-                                                )
-                                            if os.environ.get(
-                                                "BGE_DEBUG"
-                                            ) and old_phys.flat_index in (
-                                                208,
-                                                209,
-                                                206,
-                                                63,
-                                                80,
-                                            ):
-                                                _ar = (
-                                                    rmap_req.cmt_map_arch_reg[
-                                                        _i
-                                                    ]
-                                                )
-                                                print(
-                                                    f"[CMT_FREE] P{old_phys.flat_index} commit-freed new_reg=P{new_reg.flat_index} seqnum={_d_seq} arch_reg=rc{_ar.reg_class}i{_ar.index}",
-                                                    flush=True,
-                                                )
                                             commit_free_list[
                                                 commit_free_count
                                             ] = old_phys
                                             commit_free_count += 1
-                                            if (
-                                                os.environ.get("BGE_DEBUG")
-                                                and old_phys.reg_class == 7
-                                            ):
-                                                print(
-                                                    f"[CMT_FREE_FF] sn={_d_seq} "
-                                                    f"pc=0x{_d_pc:x} d={_i} "
-                                                    f"old=P{old_phys.flat_index} "
-                                                    f"new=P{new_reg.flat_index}",
-                                                    flush=True,
-                                                )
 
                                 # Aggregate per-thread per-cycle signals —
                                 # written ONCE, taking the LAST retired
@@ -3503,7 +3377,7 @@ class CommitCL(Component):
                                 # this tick; a deferred fire would land in
                                 # the NEXT instruction's record).  The
                                 # one-cycle _fp_dirty_req latch lets
-                                # _build_head_trap_dict fold FS=Dirty into
+                                # _build_head_trap_updates fold FS=Dirty into
                                 # a same-window head-time trap dict (the
                                 # CSRFile's RMW application is still one
                                 # edge away).  Only RETIRED batches fire —
@@ -3517,6 +3391,38 @@ class CommitCL(Component):
                                         and s.fp_dirty.rdy()
                                     ):
                                         s.fp_dirty(selected_tid)
+
+                                # V-2.6: the vsetvl state update --
+                                # fired in the vsetvl's own retire
+                                # tick, same rdy discipline as the
+                                # trap-branch sites (the batch-walk
+                                # rdy-hold above guarantees the slot
+                                # is rdy whenever a pair is present).
+                                # CSRFile applies it at this tick's
+                                # @update_ff edge, so it is visible
+                                # to every RO stamp from the next
+                                # cycle on; program order against
+                                # younger readers is guaranteed by
+                                # vsetvl's serialize-after squash
+                                # (V-2.6c), not by this timing.
+                                if _batch_vl_update:
+                                    if (
+                                        s.trap_write.rdy.method is not None
+                                        and s.trap_write.rdy()
+                                    ):
+                                        _vl_tu = TrapUpdateSet()
+                                        _vl_tu.values[TRAP_IDX_VL] = (
+                                            _batch_vl_val
+                                        )
+                                        _vl_tu.present[TRAP_IDX_VL] = True
+                                        _vl_tu.values[TRAP_IDX_VTYPE] = (
+                                            _batch_vtype_val
+                                        )
+                                        _vl_tu.present[TRAP_IDX_VTYPE] = True
+                                        s.trap_write(
+                                            selected_tid,
+                                            _vl_tu,
+                                        )
 
                                 # ADR 0050 (D9 revision): the D9-1 architectural
                                 # copy commit write (cmt_csr_write of the retired
@@ -3635,58 +3541,6 @@ class CommitCL(Component):
                         )
                     )
 
-            # ANALYZER-DIAG (env-gated, LRSC_DEBUG): commit-stall detector.
-            # Prints ROB head + non-spec release gate results once the
-            # committed seqnum stops advancing. Diagnostic only — no state.
-            if os.environ.get("LRSC_DEBUG"):
-                s._next_diag_cycle = s._next_diag_cycle + 1
-                _lcs = s._state_last_committed_seqnum[0]
-                if _lcs != s._next_diag_last_cmt:
-                    s._next_diag_last_cmt = _lcs
-                    s._next_diag_stall = 0
-                else:
-                    s._next_diag_stall = s._next_diag_stall + 1
-                if (
-                    s._next_diag_stall > 2000
-                    and (s._next_diag_cycle % 500) == 0
-                ):
-                    _tid = s._state_selected_thread
-                    _hv = (
-                        rob_resp is not None
-                        and rob_resp.rob_head_valid_per_thread[_tid]
-                    )
-                    _h = (
-                        rob_resp.rob_head_inst
-                        if rob_resp is not None
-                        else None
-                    )
-                    # Revision 6: the 08-29 barrier queries are deleted —
-                    # report the restored canonical gate instead.
-                    _gs = _gl = (
-                        rob_req.rob_retire_count == 0
-                        and not iew_has_stores[_tid]
-                    )
-                    print(
-                        f"[CMT_STALL] cyc={s._next_diag_cycle} last_cmt={_lcs} "
-                        f"sel={_tid} status="
-                        f"{s._next_commit_status[_tid]} "
-                        f"head_valid={_hv} iew_stores="
-                        f"{iew_has_stores[_tid]} "
-                        f"rob_free={rob_resp.rob_free_entries_per_thread[_tid] if rob_resp is not None else '?'} "
-                        f"retire_cnt={rob_req.rob_retire_count}",
-                        flush=True,
-                    )
-                    if _hv:
-                        print(
-                            f"[CMT_STALL] head seq={_h.robhi_seqnum} "
-                            f"pc=0x{_h.robhi_pc:x} exec={_h.robhi_executed} "
-                            f"st={_h.robhi_status} is_store={_h.robhi_is_store} "
-                            f"strict={_h.robhi_strictly_ordered} "
-                            f"fault={_h.robhi_fault.fault_valid} "
-                            f"gate_wbhead={_gs} gate_ldrained={_gl}",
-                            flush=True,
-                        )
-
             # --------------------------------------------------------------
             # 6. FIP drain to FreeList (Spec Section 3.10)
             # --------------------------------------------------------------
@@ -3773,24 +3627,6 @@ class CommitCL(Component):
                     break
             if fl_req_needed:
                 if s.cmt_fl_req.rdy.method is not None and s.cmt_fl_req.rdy():
-                    if os.environ.get("BGE_DEBUG"):
-                        # R_FV02: bound via s._cfg_n_free (cfg_ max); guard
-                        # against the runtime fl_free_idx count (which is
-                        # always <= s._cfg_n_free per the bounds checks above).
-                        for i in range(s._cfg_n_free):
-                            if i >= fl_free_idx:
-                                break
-                            _pf = fl_req.cmt_fl_free_phys_reg[i].flat_index
-                            if _pf in (63, 80, 206, 208, 240, 234, 236, 214):
-                                _src = (
-                                    "commit"
-                                    if i < commit_free_count
-                                    else "FIP"
-                                )
-                                print(
-                                    f"[FL_SEND] P{_pf} freed via {_src}",
-                                    flush=True,
-                                )
                     s.cmt_fl_req(fl_req)
 
             # Process FIP writes from Rename AFTER drain (Spec Section 1.5)
@@ -3873,12 +3709,8 @@ class CommitCL(Component):
                     # live ROB state.  Guarded for legacy/test resp
                     # objects whose per-thread lists may be shorter than
                     # cfg_max_threads (default 0 = "no window state").
-                    _p8_alloc_list = getattr(
-                        rob_resp, "rob_alloc_ptr_per_thread", []
-                    )
-                    _p8_gen_list = getattr(
-                        rob_resp, "rob_gen_per_thread", []
-                    )
+                    _p8_alloc_list = rob_resp.rob_alloc_ptr_per_thread
+                    _p8_gen_list = rob_resp.rob_gen_per_thread
                     s._next_bc_rob_alloc_ptr[tid] = (
                         _p8_alloc_list[tid]
                         if tid < len(_p8_alloc_list)
@@ -3889,15 +3721,9 @@ class CommitCL(Component):
                     )
                     # P7: refresh the position-domain window state (used by
                     # the squash-origin boundary_pos computation).
-                    _p7_ac_list = getattr(
-                        rob_resp, "rob_alloc_count_per_thread", []
-                    )
-                    _p7_me_list = getattr(
-                        rob_resp, "rob_max_entries_per_thread", []
-                    )
-                    _p7_lr_list = getattr(
-                        rob_resp, "rob_last_retired_alloc_no_per_thread", []
-                    )
+                    _p7_ac_list = rob_resp.rob_alloc_count_per_thread
+                    _p7_me_list = rob_resp.rob_max_entries_per_thread
+                    _p7_lr_list = rob_resp.rob_last_retired_alloc_no_per_thread
                     s._next_bc_rob_alloc_count[tid] = (
                         _p7_ac_list[tid] if tid < len(_p7_ac_list) else 0
                     )
@@ -3982,22 +3808,13 @@ class CommitCL(Component):
             Mirrors the write_back_cl `_bfi2` guard idiom (handles both the
             connected-CallerIfcCL and the mock-CalleeIfcCL shapes).
             """
-            _cm_r = getattr(s.csr_read, "method", None)
-            if _cm_r is not None and not hasattr(_cm_r, "method"):
+            if s.csr_read.rdy.method is not None:
                 try:
                     _rv = s.csr_read(tid, csr_num)
                     if _rv is not None:
                         return _rv & 0xFFFFFFFFFFFFFFFF
                 except Exception:
                     pass
-            elif _cm_r is not None:
-                if _cm_r.method is not None:
-                    try:
-                        _rv = _cm_r.method(tid, csr_num)
-                        if _rv is not None:
-                            return _rv & 0xFFFFFFFFFFFFFFFF
-                    except Exception:
-                        pass
             return default
 
         def _compute_eligible_interrupt(tid):
@@ -4053,8 +3870,14 @@ class CommitCL(Component):
                 fault_addr=0,
             )
 
-        def _build_head_trap_dict(tid, fault_info, fault_pc):
-            """Build the per-CSR exception-update dict at the ROB head.
+        def _build_head_trap_updates(
+            tid, fault_info, fault_pc
+        ) -> Tuple[Optional[TrapUpdateSet], Optional[int]]:
+            """Build the per-CSR exception-update set at the ROB head.
+
+            F2: the payload is the fixed-shape TrapUpdateSet record
+            (values/present indexed by TRAP_WRITE_KEYS position);
+            (None, None) is the fault_code==0 no-update value.
 
             Mirrors the FUPool exception dict (fu_pool_cl.py:1042-1141):
               - Enter-M dict: mcause@0x342, mepc@0x341 (= fault_pc),
@@ -4087,12 +3910,28 @@ class CommitCL(Component):
                 entry-PC computation).
             The misaligned-fetch sentinel (FAULT_TYPE_MISALIGNED_FETCH =
             0x100) maps to real mcause 0 (same as the FUPool branch).
-            Returns None for fault_code==0 (return-from-trap — the FUPool
-            computed return dict rides robhi_trap_updates unchanged).
+            Returns (None, None) for fault_code==0 (return-from-trap
+            — the FUPool computed return set rides the ROB head-info
+            scalars unchanged; None is the no-updates value every
+            call site tests with `is not None`).
+            Otherwise returns the pair (updates, redirect): the
+            per-CSR update record and the entry-PC
+            redirect, which travels separately from the record
+            (B16: it used to ride the dict under the '_redirect'
+            string key).
             """
             _fc = fault_info.fault_code
             if _fc == 0:
-                return None
+                # Dict elimination (Route B build fix): both
+                # returns carry the pair through Optional-typed
+                # locals - a Codon dataclass is a value type, so
+                # Tuple[Optional[TrapUpdateSet], ...] and
+                # Tuple[TrapUpdateSet, ...] are distinct,
+                # non-unifiable types (the dict form's None was
+                # the dict type's own null and unified freely).
+                _no_updates: Optional[TrapUpdateSet] = None
+                _no_redirect: Optional[int] = None
+                return (_no_updates, _no_redirect)
             _is_int = bool(_fc & RiscvISA.FAULT_TYPE_INTERRUPT)
             _cause = _fc & ~RiscvISA.FAULT_TYPE_INTERRUPT if _is_int else _fc
             _cur_prv = _csr_read_value(tid, MISCREG_PRV_KEY, RiscvISA.PRV_M)
@@ -4111,43 +3950,56 @@ class CommitCL(Component):
             _mpie = (_mst >> 3) & 0x1
             _new_mst = (_new_mst & ~(1 << 7)) | (_mpie << 7)
             _new_mst &= ~(1 << 3)  # MIE = 0
-            _updates = {
-                0x342: _mcause & 0xFFFFFFFFFFFFFFFF,  # mcause
-                0x341: fault_pc & 0xFFFFFFFFFFFFFFFF,  # mepc
-                MISCREG_PRV_KEY: RiscvISA.PRV_M,
-                0x300: _new_mst,
-            }
+            _updates = TrapUpdateSet()
+            _updates.values[TRAP_IDX_MCAUSE] = (
+                _mcause & 0xFFFFFFFFFFFFFFFF
+            )  # mcause
+            _updates.present[TRAP_IDX_MCAUSE] = True
+            _updates.values[TRAP_IDX_MEPC] = (
+                fault_pc & 0xFFFFFFFFFFFFFFFF
+            )  # mepc
+            _updates.present[TRAP_IDX_MEPC] = True
+            _updates.values[TRAP_IDX_PRV] = RiscvISA.PRV_M
+            _updates.present[TRAP_IDX_PRV] = True
+            _updates.values[TRAP_IDX_MSTATUS] = _new_mst
+            _updates.present[TRAP_IDX_MSTATUS] = True
+            _redirect = None
             # Interrupts delegate via mideleg; exceptions via medeleg.
             _del_csr = 0x303 if _is_int else 0x302
             _deleg = _csr_read_value(tid, _del_csr, 0)
             if _cur_prv != RiscvISA.PRV_M and (_deleg >> _cause) & 1:
                 # Delegated S-mode trap (mirror fu_pool_cl.py:1089-1128).
-                _updates[0x142] = _mcause  # scause
-                _updates[0x141] = (
+                _updates.values[TRAP_IDX_SCAUSE] = _mcause  # scause
+                _updates.present[TRAP_IDX_SCAUSE] = True
+                _updates.values[TRAP_IDX_SEPC] = (
                     fault_pc & 0xFFFFFFFFFFFFFFFF
                 )  # sepc = fault PC
+                _updates.present[TRAP_IDX_SEPC] = True
                 # F1 (grill Q2): stval/htval/htinst written UNCONDITIONALLY
                 # (Spike take_trap parity — the old `!= 0` / `not _is_int`
                 # gates are deleted; interrupts write 0).
-                _updates[0x143] = (
+                _updates.values[TRAP_IDX_STVAL] = (
                     fault_info.fault_addr & 0xFFFFFFFFFFFFFFFF
                 )  # stval
-                _updates[0x643] = (
+                _updates.present[TRAP_IDX_STVAL] = True
+                _updates.values[TRAP_IDX_HTVAL] = (
                     fault_info.fault_addr2 & 0xFFFFFFFFFFFFFFFF
                 )  # htval
-                _updates[0x64A] = (
+                _updates.present[TRAP_IDX_HTVAL] = True
+                _updates.values[TRAP_IDX_HTINST] = (
                     fault_info.fault_inst & 0xFFFFFFFFFFFFFFFF
                 )  # htinst
+                _updates.present[TRAP_IDX_HTINST] = True
                 # P7-M3 (grill Q2, 2026-11-20): the delegation branch
                 # REPLACES, not extends — Spike take_trap's HS branch writes
                 # NEITHER mcause NOR mepc on a delegated trap (scause/sepc/
-                # stval/htval/htinst only), so the base-dict entries are
+                # stval/htval/htinst only), so the base-set slots are
                 # overridden here (the old leak of mcause@0x342/mepc@0x341
                 # into the delegated dict failed the M11 CSR-write check;
                 # ADR 0040 §4 disjoint branch table).
-                del _updates[0x342]  # mcause (enter-M only)
-                del _updates[0x341]  # mepc (enter-M only)
-                _updates[MISCREG_PRV_KEY] = RiscvISA.PRV_S
+                _updates.present[TRAP_IDX_MCAUSE] = False  # enter-M only
+                _updates.present[TRAP_IDX_MEPC] = False  # enter-M only
+                _updates.values[TRAP_IDX_PRV] = RiscvISA.PRV_S
                 # P23 (plan-set 2026-11-24): a delegated (S-mode) trap entry
                 # touches ONLY SPP/SPIE/SIE — MPP/MPIE/MIE keep their pre-trap
                 # committed values (RISC-V priv §3.1.6.1; Spike take_trap's
@@ -4161,40 +4013,43 @@ class CommitCL(Component):
                 _spie = (_mst >> 1) & 0x1  # old SIE
                 _del_mst = (_del_mst & ~(1 << 5)) | (_spie << 5)
                 _del_mst &= ~(1 << 1)  # SIE = 0
-                _updates[0x300] = _del_mst
+                _updates.values[TRAP_IDX_MSTATUS] = _del_mst
                 # Redirect to stvec (mode-aware vectored).
                 _svec = _csr_read_value(tid, 0x105, 0x80000004)
                 if _svec & 0x3 == 1:
-                    _updates["_redirect"] = (_svec & ~0x3) + 4 * (
+                    _redirect = (_svec & ~0x3) + 4 * (
                         _cause & 0xFFFFFFFFFFFFFFFF
                     )
                 else:
-                    _updates["_redirect"] = _svec & ~0x3
+                    _redirect = _svec & ~0x3
             else:
                 # F1 (grill Q2): mtval/mtval2/mtinst written UNCONDITIONALLY
                 # (Spike take_trap parity — the old `!= 0` / `not _is_int` /
                 # fc 0x14-0x17 gates are deleted; non-two-stage entries carry
                 # fault_addr2/fault_inst = 0 and write 0, as Spike does).
-                _updates[0x343] = (
+                _updates.values[TRAP_IDX_MTVAL] = (
                     fault_info.fault_addr & 0xFFFFFFFFFFFFFFFF
                 )  # mtval
-                _updates[0x34B] = (
+                _updates.present[TRAP_IDX_MTVAL] = True
+                _updates.values[TRAP_IDX_MTVAL2] = (
                     fault_info.fault_addr2 & 0xFFFFFFFFFFFFFFFF
                 )  # mtval2
-                _updates[0x34A] = (
+                _updates.present[TRAP_IDX_MTVAL2] = True
+                _updates.values[TRAP_IDX_MTINST] = (
                     fault_info.fault_inst & 0xFFFFFFFFFFFFFFFF
                 )  # mtinst
+                _updates.present[TRAP_IDX_MTINST] = True
                 # Plan-set 2026-08-25 G-C: M-mode traps now carry `_redirect`
                 # = mode-aware vectored mtvec, computed core-side from the
                 # committed mtvec CSR. The TB cpu_trap no longer owns the
                 # entry-PC computation.
                 _mvec = _csr_read_value(tid, 0x305, 0x80000004)
                 if _mvec & 0x3 == 1:
-                    _updates["_redirect"] = (_mvec & ~0x3) + 4 * (
+                    _redirect = (_mvec & ~0x3) + 4 * (
                         _cause & 0xFFFFFFFFFFFFFFFF
                     )
                 else:
-                    _updates["_redirect"] = _mvec & ~0x3
+                    _redirect = _mvec & ~0x3
             # F3 (plan-set 2026-11-18 P4, grill Q4 — SAME-TICK INVARIANT,
             # mandatory): fold the batch's pending FP-dirty into the dict's
             # mstatus entry before it is consumed.  When the batch retiring
@@ -4210,10 +4065,15 @@ class CommitCL(Component):
             # fault arms all share this builder, so every trap entry is
             # covered (a trap entry must never UNDO a committed FS=Dirty).
             if s._state_fp_dirty_req[tid]:
-                _updates[0x300] = (
-                    _updates.get(0x300, 0) | 0x6000
+                # The mstatus slot is always present here (set in
+                # the base set, overwritten on the delegation
+                # branch) — the dict's .get(0x300, 0) never took
+                # its default on this path.
+                _updates.values[TRAP_IDX_MSTATUS] = (
+                    _updates.values[TRAP_IDX_MSTATUS] | 0x6000
                 ) & 0xFFFFFFFFFFFFFFFF
-            return _updates
+            _out_updates: Optional[TrapUpdateSet] = _updates
+            return (_out_updates, _redirect)
 
         # ==================================================================
         # Layer 5: @update_ff — commit next → state / reset
@@ -4250,25 +4110,17 @@ class CommitCL(Component):
                 s._state_selected_thread = 0
                 s._state_rr_ptr = 0
                 # R17: ADR-0057 §6 backlog/arbiter reset mirrors.
-                s._state_resolve_backlog = [
-                    [] for _ in range(s._cfg_max_threads)
-                ]
-                s._next_resolve_backlog = [
-                    [] for _ in range(s._cfg_max_threads)
-                ]
+                s._state_resolve_backlog = _make_resolve_backlog()
+                s._next_resolve_backlog = _make_resolve_backlog()
                 s._state_train_rr = 0
                 s._next_train_rr = 0
                 # R17: ride-along companion hold reset mirrors.
-                s._state_train_companion_hold = [
-                    None
-                ] * s._cfg_max_threads
-                s._next_train_companion_hold = [
-                    None
-                ] * s._cfg_max_threads
+                s._state_train_companion_hold = _make_train_companion_hold()
+                s._next_train_companion_hold = _make_train_companion_hold()
                 s._state_drain_pending = False
                 s._state_drain_imminent = False
                 s._pending_iew = None
-                s._pending_rob_resp = None
+                s._pending_rob_resp = _make_rob_resp_slot()
                 s._pending_fip = None
                 s._pending_bc_in = None
                 s._pending_interrupt = [False] * s._cfg_max_threads
@@ -4346,7 +4198,7 @@ class CommitCL(Component):
                 s._next_bc_clear_interrupt = [False] * s._cfg_max_threads
                 s._next_bc_trap_pending = [False] * s._cfg_max_threads
                 s._next_bc_mispredict_inst = [None] * s._cfg_max_threads
-                s._next_bc_train_companion = [None] * s._cfg_max_threads
+                s._next_bc_train_companion = _make_bc_train_companion()
                 s._next_bc_squash_inst = [None] * s._cfg_max_threads
                 s._next_bc_rename_squash = [False] * s._cfg_max_threads
                 # R17: reset bc_committed_pc to match construct init ([0]).

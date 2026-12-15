@@ -418,6 +418,13 @@ def emit_static(parser, out_path):
     )
     parts.append(fp_text)
 
+    # Configuration stamp (step-1 socket): the VLEN these
+    # artifacts were generated for, threaded from the config of
+    # record via the parser. Consumers already load this file;
+    # a stale artifact set (config edited, no regen) is
+    # detectable by comparing this key against isa_config.VLEN
+    # (regen_check.py does exactly that).
+    abi["vlen"] = parser.vlen
     abi["mnemonics"] = {
         name: rows[name]["mnemonic"] for name in tag_map if name in rows
     }
@@ -471,9 +478,13 @@ _STAGE1C_CATEGORIES = {
     "JUMP_CJR",
     "INT_ALU_CM_MV",
     # Stage 3: the fault channel (SBFault) plus the remaining
-    # non-vector categories. Vector categories stay deferred
+    # non-vector categories. Vector categories were deferred
     # (ruled (a) 2026-11-30: pyisa's phased vector compute is
-    # broken at the source and has no Python oracle).
+    # broken at the source and has no Python oracle); the (V)
+    # program re-opens them one class at a time - V-0 admits
+    # VEC_ALU_VV for its probe class only (the allowlist
+    # below), its VecBits values crossing the seam as VLEN/64
+    # i64 lanes (representation (a), 2026-12-07).
     "LSU_INT_LOAD",
     "LSU_INT_STORE",
     "LSU_FLOAT_LOAD",
@@ -488,7 +499,311 @@ _STAGE1C_CATEGORIES = {
     "ZCMP_STACK",
     "ZCMP_MV",
     "PSEUDO_OP",
+    "VEC_ALU_VV",
+    # V-3a: the two vec-LSU categories, admitted by name
+    # (the allowlist below) for the classes whose phased
+    # bodies the monolithic cross-check arbitrates clean.
+    "VEC_LSU_UNIT_STRIDE_LOAD",
+    "VEC_LSU_UNIT_STRIDE_STORE",
+    # V-5c: the extract category, admitted by name for the
+    # four dropped-scalar classes the recategorization
+    # (isa_parser) lands here.
+    "VEC_EXTRACT_TO_SCALAR",
 }
+
+
+# VTYPE-delegating runtime helpers (V-2a): runtime.py's free
+# get_sew / get_sew_from_vtype / get_vlmax delegate to the
+# VTYPE class (return VTYPE.get_sew(vtype) ...), a class the
+# emitted module never carries - a verbatim helper copy
+# fails the build with "no module named 'VTYPE'" at the
+# first get_sew realization (nearly every vector body calls
+# get_sew_from_vtype). The flat forms below replace those
+# copies in the helper closure: the sew logic inlined;
+# get_vlmax over the integer (num, den) lmul table -
+# (vlen * num) // (sew * den), identical to Python's
+# int((vlen * lmul) / sew) for every (vsew, vlmul) pair
+# (all dyadic-exact) - with the vlen default bound from
+# the generation VLEN ({vlen} at emission). Sew returns
+# are Int[128]: a plain-int sew fails at helper call
+# boundaries (no implicit widening, V-0). get_vflmul has
+# no flat form (its value is a fraction); nothing calls
+# it - get_vlmax's table inlines it.
+# V-2.6a adds get_new_vtype / get_new_vl: also VTYPE-delegating,
+# previously unrealized (their only callers are the vsetvl
+# bodies, dead under the dead-computation shortcut until the
+# VectorConfDeclare fix made them live).
+_VTYPE_FLAT_HELPERS = {
+    "get_sew": (
+        "def get_sew(vtype):\n"
+        "    vsew = (int(vtype) >> 3) & 7\n"
+        "    if vsew == 0:\n"
+        "        return Int[128](8)\n"
+        "    elif vsew == 1:\n"
+        "        return Int[128](16)\n"
+        "    elif vsew == 2:\n"
+        "        return Int[128](32)\n"
+        "    elif vsew == 3:\n"
+        "        return Int[128](64)\n"
+        "    return Int[128](8)",
+        (),
+    ),
+    "get_sew_from_vtype": (
+        "def get_sew_from_vtype(vtype):\n"
+        "    vsew = (int(vtype) >> 3) & 7\n"
+        "    if vsew == 0:\n"
+        "        return Int[128](8)\n"
+        "    elif vsew == 1:\n"
+        "        return Int[128](16)\n"
+        "    elif vsew == 2:\n"
+        "        return Int[128](32)\n"
+        "    elif vsew == 3:\n"
+        "        return Int[128](64)\n"
+        "    return Int[128](8)",
+        (),
+    ),
+    "get_vlmax": (
+        "def get_vlmax(vtype, vlen={vlen}):\n"
+        "    sew = get_sew_from_vtype(vtype)\n"
+        "    vlmul = int(vtype) & 7\n"
+        "    if vlmul == 0:\n"
+        "        num, den = 1, 1\n"
+        "    elif vlmul == 1:\n"
+        "        num, den = 2, 1\n"
+        "    elif vlmul == 2:\n"
+        "        num, den = 4, 1\n"
+        "    elif vlmul == 3:\n"
+        "        num, den = 8, 1\n"
+        "    elif vlmul == 5:\n"
+        "        num, den = 1, 8\n"
+        "    elif vlmul == 6:\n"
+        "        num, den = 1, 4\n"
+        "    elif vlmul == 7:\n"
+        "        num, den = 1, 2\n"
+        "    else:\n"
+        "        num, den = 1, 1\n"
+        "    return (vlen * num) // (sew * den)",
+        ("get_sew_from_vtype",),
+    ),
+    "get_new_vtype": (
+        "def get_new_vtype(old_vtype, new_vtype, elen=Int[128](0)):\n"
+        "    return Int[128](new_vtype)",
+        (),
+    ),
+    "get_new_vl": (
+        "def get_new_vl(current_vl, requested_vl, vlmax, rd_bits=Int[128](0), rs1_bits=Int[128](0)):\n"
+        "    if vlmax == Int[128](0):\n"
+        "        return Int[128](0)\n"
+        "    if rd_bits == Int[128](0) and rs1_bits == Int[128](0):\n"
+        "        return min(current_vl, vlmax)\n"
+        "    if rd_bits != Int[128](0) and rs1_bits == Int[128](0):\n"
+        "        return vlmax\n"
+        "    if rs1_bits != Int[128](0):\n"
+        "        return min(requested_vl, vlmax)\n"
+        "    return Int[128](0)",
+        (),
+    ),
+}
+
+# Width-edge helper (V-2b): 2**e in the Int[128] domain,
+# exact at e == 128 (2**128 == 0 mod 2**128) where the
+# plain shift is poison. Called only from the widening /
+# narrowing bodies' sew*2 shift sites (see _has_dbl_sew).
+_EXTRA_FLAT_HELPERS = {
+    "sb_vec_pow2": (
+        "def sb_vec_pow2(e):\n"
+        "    if e >= Int[128]({vlen}):\n"
+        "        return Int[128](0)\n"
+        "    return Int[128](1) << e",
+        (),
+    ),
+}
+
+_FLAT_HELPERS = {**_VTYPE_FLAT_HELPERS, **_EXTRA_FLAT_HELPERS}
+
+# Partial-category admission (V-0): a category named here is
+# admitted for the listed classes ONLY - the abi entry carries
+# just those tags, so coverage (the bridge's per-name check,
+# the generated tables' tag map) stays exact per class while
+# the rest of the category keeps declining. Vmv1r_v's phased
+# body is a pure single-register copy over VecBits element
+# accesses - every form question of the vector representation
+# (the VecBits ctor / get_element / set_element transform
+# surface, the lane-expanded exports) is exercised by it.
+# V-2 admits the integer set by name in sub-batches
+# (A: core/MAC/carry/merge/extend/scalar-move, B: width
+# forms, C: mask/permute). Never admitted under V-2,
+# whatever the emission probe says: Vmv2r/4r/8r (their
+# bodies are form-A low-register copies since V-2.0, but
+# a register-GROUP result has no representation under
+# the single-dest contract - the LMUL uop-splitting plan
+# owns the real semantics) and the 134 stub-bodied
+# LSU classes miscategorized into this category (V-3).
+# V-5c closes the two V-2 deferrals named here: Vmv_x_s /
+# Vcpop_m / Vfirst_m (+ Vfmv_f_s) are recategorized to
+# VEC_EXTRACT_TO_SCALAR (admitted below), and Vcompress_vm
+# is admitted into this allowlist (its body folds its own
+# list into result_vec; no .isa rewrite was needed).
+_STAGE1C_CLASS_ALLOWLIST = {"VEC_ALU_VV": {
+    "Vaadd_vv", "Vaadd_vx", "Vaaddu_vv", "Vaaddu_vx", "Vadc_vim",
+    "Vadc_vvm", "Vadc_vxm", "Vadd_vi", "Vadd_vv", "Vadd_vx", "Vand_vi",
+    "Vand_vv", "Vand_vx", "Vandn_vv", "Vandn_vx", "Vasub_vv", "Vasub_vx",
+    "Vasubu_vv", "Vasubu_vx", "Vclmul_vv", "Vclmul_vx", "Vclmulh_vv",
+    "Vclmulh_vx", "Vdiv_vv", "Vdiv_vx", "Vdivu_vv", "Vdivu_vx", "Vid_v",
+    "Viota_m", "Vmacc_vv", "Vmacc_vx", "Vmadc_vi", "Vmadc_vim", "Vmadc_vv",
+    "Vmadc_vvm", "Vmadc_vx", "Vmadc_vxm", "Vmadd_vv", "Vmadd_vx",
+    "Vmand_mm", "Vmandn_mm", "Vmax_vv", "Vmax_vx", "Vmaxu_vv", "Vmaxu_vx",
+    "Vmerge_vim", "Vmerge_vvm", "Vmerge_vxm", "Vmin_vv", "Vmin_vx",
+    "Vminu_vv", "Vminu_vx", "Vmnand_mm", "Vmnor_mm", "Vmor_mm", "Vmorn_mm",
+    "Vmsbc_vv", "Vmsbc_vvm", "Vmsbc_vx", "Vmsbc_vxm", "Vmsbf_m",
+    "Vmseq_vi", "Vmseq_vv", "Vmseq_vx", "Vmsgt_vi", "Vmsgt_vx",
+    "Vmsgtu_vi", "Vmsgtu_vx", "Vmsif_m", "Vmsle_vi", "Vmsle_vv",
+    "Vmsle_vx", "Vmsleu_vi", "Vmsleu_vv", "Vmsleu_vx", "Vmslt_vv",
+    "Vmslt_vx", "Vmsltu_vv", "Vmsltu_vx", "Vmsne_vi", "Vmsne_vv",
+    "Vmsne_vx", "Vmsof_m", "Vmul_vv", "Vmul_vx", "Vmulh_vv", "Vmulh_vx",
+    "Vmulhsu_vv", "Vmulhsu_vx", "Vmulhu_vv", "Vmulhu_vx", "Vmv1r_v",
+    "Vmv_s_x", "Vmv_v_i", "Vmv_v_v", "Vmv_v_x", "Vmxnor_mm", "Vmxor_mm",
+    "Vnclip_wi", "Vnclip_wv", "Vnclip_wx", "Vnclipu_wi", "Vnclipu_wv",
+    "Vnclipu_wx", "Vnmsac_vv", "Vnmsac_vx", "Vnmsub_vv", "Vnmsub_vx",
+    "Vnsra_wi", "Vnsra_wv", "Vnsra_wx", "Vnsrl_wi", "Vnsrl_wv", "Vnsrl_wx",
+    "Vor_vi", "Vor_vv", "Vor_vx", "Vredand_vs", "Vredmax_vs",
+    "Vredmaxu_vs", "Vredmin_vs", "Vredminu_vs", "Vredor_vs", "Vredsum_vs",
+    "Vredxor_vs", "Vrem_vv", "Vrem_vx", "Vremu_vv", "Vremu_vx",
+    "Vrgather_vi", "Vrgather_vv", "Vrgather_vx", "Vrgatherei16_vv",
+    "Vrol_vv", "Vrol_vx", "Vror_vi", "Vror_vv", "Vror_vx", "Vrsub_vi",
+    "Vrsub_vx", "Vsadd_vi", "Vsadd_vv", "Vsadd_vx", "Vsaddu_vi",
+    "Vsaddu_vv", "Vsaddu_vx", "Vsbc_vvm", "Vsbc_vxm", "Vsext_vf2",
+    "Vsext_vf4", "Vsext_vf8", "Vslide1down_vx", "Vslide1up_vx",
+    "Vslidedown_vi", "Vslidedown_vx", "Vslideup_vi", "Vslideup_vx",
+    "Vsll_vi", "Vsll_vv", "Vsll_vx", "Vsmul_vv", "Vsmul_vx", "Vsra_vi",
+    "Vsra_vv", "Vsra_vx", "Vsrl_vi", "Vsrl_vv", "Vsrl_vx", "Vssra_vi",
+    "Vssra_vv", "Vssra_vx", "Vssrl_vi", "Vssrl_vv", "Vssrl_vx", "Vssub_vv",
+    "Vssub_vx", "Vssubu_vv", "Vssubu_vx", "Vsub_vv", "Vsub_vx", "Vwadd_vv",
+    "Vwadd_vx", "Vwadd_wv", "Vwadd_wx", "Vwaddu_vv", "Vwaddu_vx",
+    "Vwaddu_wv", "Vwaddu_wx", "Vwmacc_vv", "Vwmacc_vx", "Vwmaccsu_vv",
+    "Vwmaccsu_vx", "Vwmaccu_vv", "Vwmaccu_vx", "Vwmaccus_vx", "Vwmul_vv",
+    "Vwmul_vx", "Vwmulsu_vv", "Vwmulsu_vx", "Vwmulu_vv", "Vwmulu_vx",
+    "Vwredsum_vs", "Vwredsumu_vs", "Vwsll_vi", "Vwsll_vv", "Vwsll_vx",
+    "Vwsub_vv", "Vwsub_vx", "Vwsub_wv", "Vwsub_wx", "Vwsubu_vv",
+    "Vwsubu_vx", "Vwsubu_wv", "Vwsubu_wx", "Vxor_vi", "Vxor_vv", "Vxor_vx",
+    "Vzext_vf2", "Vzext_vf4", "Vzext_vf8",
+    # V-5c (item 4b): Vcompress_vm, probe-proven emittable
+    # as-is.
+    "Vcompress_vm",
+},
+    # V-5c (item 4a): the recategorized extract family.
+    "VEC_EXTRACT_TO_SCALAR": {
+        "Vmv_x_s", "Vcpop_m", "Vfirst_m", "Vfmv_f_s",
+    },
+    # V-3a: population A of the vec-LSU census.
+    # V-5a: the strided families (vlse* / vlsseg*, 32
+    # classes) are admitted -- the V-3 STOP-4 defect
+    # (compute bodies reading operands.scalar_val for
+    # both base and stride) is fixed at the transform:
+    # isa_parser's _rewrite_xc_calls now dispatches
+    # xc.get_int_reg on the argument, rs2-shaped reads
+    # going to operands.src_val_1 (the field the V-3a
+    # reader fills from the RS2 spec).
+    "VEC_LSU_UNIT_STRIDE_LOAD": {
+        "Vl1re16_v", "Vl1re32_v", "Vl1re64_v", "Vl2re16_v",
+        # V-5e (item 1(c)): the authored single-dest
+        # population-B loads.
+        "Vl1re8_v", "Vlm_v",
+        "Vl2re32_v", "Vl2re64_v", "Vl4re16_v", "Vl4re32_v",
+        "Vl4re64_v", "Vl8re16_v", "Vl8re32_v", "Vl8re64_v",
+        "Vle16_v", "Vle16ff_v", "Vle32_v", "Vle32ff_v",
+        "Vle64_v", "Vle64ff_v", "Vle8_v", "Vle8ff_v",
+        "Vloxei16_v", "Vloxei32_v", "Vloxei64_v", "Vloxei8_v",
+        "Vlse16_v", "Vlse32_v", "Vlse64_v", "Vlse8_v",
+        "Vlsseg2e16_v", "Vlsseg2e32_v", "Vlsseg2e64_v",
+        "Vlsseg2e8_v", "Vlsseg3e16_v", "Vlsseg3e32_v",
+        "Vlsseg3e64_v", "Vlsseg3e8_v", "Vlsseg4e16_v",
+        "Vlsseg4e32_v", "Vlsseg4e64_v", "Vlsseg4e8_v",
+        "Vlsseg5e16_v", "Vlsseg5e32_v", "Vlsseg5e64_v",
+        "Vlsseg5e8_v", "Vlsseg6e16_v", "Vlsseg6e32_v",
+        "Vlsseg6e64_v", "Vlsseg6e8_v", "Vlsseg7e16_v",
+        "Vlsseg7e32_v", "Vlsseg7e64_v", "Vlsseg7e8_v",
+        "Vlsseg8e16_v", "Vlsseg8e32_v", "Vlsseg8e64_v",
+        "Vlsseg8e8_v",
+        "Vluxei16_v", "Vluxei32_v", "Vluxei64_v", "Vluxei8_v",
+    },
+    "VEC_LSU_UNIT_STRIDE_STORE": {
+        "Vse16_v", "Vse32_v", "Vse64_v", "Vse8_v",
+        # V-5e (item 1(c)): the authored single-dest
+        # population-B stores (strided, indexed ordered /
+        # unordered, mask).
+        "Vsse16_v", "Vsse32_v", "Vsse64_v", "Vsse8_v",
+        "Vsm_v",
+        "Vsoxei16_v", "Vsoxei32_v", "Vsoxei64_v",
+        "Vsoxei8_v",
+        "Vsuxei16_v", "Vsuxei32_v", "Vsuxei64_v",
+        "Vsuxei8_v",
+    },
+}
+
+# V-4: the vector FP classes of VEC_ALU_VV. Their bodies do
+# raw Python-float arithmetic over bits_to_float /
+# float_to_bits (never the fp.py helper set); the compiled
+# domain for that idiom is the stage-2 prologue's SBFloat,
+# reached through the vecfp transform surface in
+# _ComputeTranslator (the tag-form resolutions, the
+# sb_round_dbl intermediate-rounding wrap, the int/float()
+# rules). Admission is by name in two batches (V-4a arith,
+# V-4b FMA/converts/reductions). NEVER admitted here:
+# Vfmv_f_s - its body computes result_0 and returns a zero
+# VecAluVVResult (the dropped-scalar shape); it belongs to
+# the V-5 recategorization rider with Vmv_x_s / Vcpop_m /
+# Vfirst_m.
+_V4A_FP_CLASSES = {
+    # binary arith (20)
+    "Vfadd_vf", "Vfadd_vv", "Vfdiv_vf", "Vfdiv_vv",
+    "Vfmax_vf", "Vfmax_vv", "Vfmin_vf", "Vfmin_vv",
+    "Vfmul_vf", "Vfmul_vv", "Vfrdiv_vf", "Vfrsub_vf",
+    "Vfsgnj_vf", "Vfsgnj_vv", "Vfsgnjn_vf", "Vfsgnjn_vv",
+    "Vfsgnjx_vf", "Vfsgnjx_vv", "Vfsub_vf", "Vfsub_vv",
+    # widening arith (10)
+    "Vfwadd_vf", "Vfwadd_vv", "Vfwadd_wf", "Vfwadd_wv",
+    "Vfwmul_vf", "Vfwmul_vv", "Vfwsub_vf", "Vfwsub_vv",
+    "Vfwsub_wf", "Vfwsub_wv",
+    # compares (10)
+    "Vmfeq_vf", "Vmfeq_vv", "Vmfge_vf", "Vmfgt_vf",
+    "Vmfle_vf", "Vmfle_vv", "Vmflt_vf", "Vmflt_vv",
+    "Vmfne_vf", "Vmfne_vv",
+    # sqrt / estimates / class (4)
+    "Vfclass_v", "Vfrec7_v", "Vfrsqrt7_v", "Vfsqrt_v",
+    # moves / merge / slide (5)
+    "Vfmerge_vfm", "Vfmv_s_f", "Vfmv_v_f",
+    "Vfslide1down_vf", "Vfslide1up_vf",
+}
+
+_V4B_FP_CLASSES = {
+    # FMA (16)
+    "Vfmacc_vf", "Vfmacc_vv", "Vfmadd_vf", "Vfmadd_vv",
+    "Vfmsac_vf", "Vfmsac_vv", "Vfmsub_vf", "Vfmsub_vv",
+    "Vfnmacc_vf", "Vfnmacc_vv", "Vfnmadd_vf", "Vfnmadd_vv",
+    "Vfnmsac_vf", "Vfnmsac_vv", "Vfnmsub_vf", "Vfnmsub_vv",
+    # widening MAC (8)
+    "Vfwmacc_vf", "Vfwmacc_vv", "Vfwmsac_vf", "Vfwmsac_vv",
+    "Vfwnmacc_vf", "Vfwnmacc_vv", "Vfwnmsac_vf", "Vfwnmsac_vv",
+    # converts FP->int (12)
+    "Vfcvt_rtz_x_f_v", "Vfcvt_rtz_xu_f_v", "Vfcvt_x_f_v",
+    "Vfcvt_xu_f_v", "Vfncvt_rtz_x_f_w", "Vfncvt_rtz_xu_f_w",
+    "Vfncvt_x_f_w", "Vfncvt_xu_f_w", "Vfwcvt_rtz_x_f_v",
+    "Vfwcvt_rtz_xu_f_v", "Vfwcvt_x_f_v", "Vfwcvt_xu_f_v",
+    # converts int->FP (6) + FP->FP (3)
+    "Vfcvt_f_x_v", "Vfcvt_f_xu_v", "Vfncvt_f_x_w",
+    "Vfncvt_f_xu_w", "Vfwcvt_f_x_v", "Vfwcvt_f_xu_v",
+    "Vfncvt_f_f_w", "Vfncvt_rod_f_f_w", "Vfwcvt_f_f_v",
+    # reductions (6)
+    "Vfredmax_vs", "Vfredmin_vs", "Vfredosum_vs",
+    "Vfredusum_vs", "Vfwredosum_vs", "Vfwredusum_vs",
+}
+
+_VEC_FP_CLASSES = _V4A_FP_CLASSES | _V4B_FP_CLASSES
+
+# V-4a admission: the arith batch joins the VV allowlist.
+_STAGE1C_CLASS_ALLOWLIST["VEC_ALU_VV"] |= _V4A_FP_CLASSES
+_STAGE1C_CLASS_ALLOWLIST["VEC_ALU_VV"] |= _V4B_FP_CLASSES
 
 # The fault channel: compute bodies raise IllegalInstFault /
 # BreakpointFault; the static form raises SBFault with a code
@@ -541,7 +856,8 @@ def _riscvisa_constants(path):
 
 
 def _compute_export_lines(
-    cat, j, done, params, kind="scalar", imm_unsigned_tags=frozenset()
+    cat, j, done, params, kind="scalar", imm_unsigned_tags=frozenset(),
+    tuple_j=None, lane=0, vec_params=frozenset(), lanes=1,
 ):
     """One fault-wrapped @export dispatch function.
 
@@ -558,12 +874,30 @@ def _compute_export_lines(
     operands.imm, so their imm arg is zero-extended like every
     other operand; sign-extending it would hand the body
     Int[128](-1) and silently break its unsigned comparisons.
+
+    V-0 (vector representation (a)): j is the export SLOT index
+    and tuple_j the result-tuple index it serves - the same
+    number for every field of the 393, whose fields each occupy
+    one slot. A VecBits result field occupies `lanes`
+    consecutive slots; its slot j + k export (lane = k) returns
+    the value's k-th i64 lane. A VecBits OPERAND (in vec_params)
+    expands the signature the same way: `lanes` i64 args
+    <p>_0.. <p>_{lanes-1}, combined lo | hi<<64 .. into the
+    Int[128] parameter inside the wrapper.
     """
+    if tuple_j is None:
+        tuple_j = j
     extra = ", k: int" if kind == "list_at" else ""
     suffix = {"scalar": "", "list_len": "_len", "list_at": "_at"}[kind]
+    arg_names = []
+    for p in params:
+        if p in vec_params:
+            arg_names += [f"{p}_{k}" for k in range(lanes)]
+        else:
+            arg_names.append(p)
     sig = ", ".join(
         ["tag: int", "machInst: int", "rv_type: int"]
-        + [f"{p}: int" for p in params]
+        + [f"{a}: int" for a in arg_names]
     )
     lines = [
         f"@export\ndef sb_compute_{cat}_{j}{suffix}({sig}{extra}) -> int:",
@@ -571,27 +905,40 @@ def _compute_export_lines(
         "    try:",
     ]
     for tag, cls_name in done:
+
+        def conv_of(p):
+            if p in vec_params:
+                terms = []
+                for k in range(lanes):
+                    t = f"Int[128](UInt[64]({p}_{k}))"
+                    if k:
+                        t = f"({t} << {64 * k})"
+                    terms.append(t)
+                return "(" + " | ".join(terms) + ")"
+            if p == "imm" and tag not in imm_unsigned_tags:
+                return f"Int[128]({p})"
+            return f"Int[128](UInt[64]({p}))"
+
         conv = ", ".join(
-            ["machInst", "Int[128](rv_type)"]
-            + [
-                f"Int[128]({p})"
-                if p == "imm" and tag not in imm_unsigned_tags
-                else f"Int[128](UInt[64]({p}))"
-                for p in params
-            ]
+            ["machInst", "Int[128](rv_type)"] + [conv_of(p) for p in params]
         )
         lines.append(f"        if tag == {tag}:")
         if kind == "scalar":
-            lines.append(
-                f"            return int(UInt[64](compute_{cls_name}({conv})[{j}]))"
-            )
+            if lane:
+                lines.append(
+                    f"            return int(UInt[64](compute_{cls_name}({conv})[{tuple_j}] >> {64 * lane}))"
+                )
+            else:
+                lines.append(
+                    f"            return int(UInt[64](compute_{cls_name}({conv})[{tuple_j}]))"
+                )
         elif kind == "list_len":
             lines.append(
-                f"            return len(compute_{cls_name}({conv})[{j}])"
+                f"            return len(compute_{cls_name}({conv})[{tuple_j}])"
             )
         else:
             lines.append(
-                f"            lst = compute_{cls_name}({conv})[{j}]"
+                f"            lst = compute_{cls_name}({conv})[{tuple_j}]"
             )
             lines.append("            if k < len(lst):")
             lines.append("                return int(UInt[64](lst[k]))")
@@ -653,11 +1000,18 @@ def _dataclass_fields(path):
                 if isinstance(stmt, ast.AnnAssign) and isinstance(
                     stmt.target, ast.Name
                 ):
-                    tname = (
-                        stmt.annotation.id
-                        if isinstance(stmt.annotation, ast.Name)
-                        else None
-                    )
+                    if isinstance(stmt.annotation, ast.Name):
+                        tname = stmt.annotation.id
+                    elif (
+                        isinstance(stmt.annotation, ast.Constant)
+                        and isinstance(stmt.annotation.value, str)
+                        and stmt.annotation.value.isidentifier()
+                    ):
+                        # A quoted annotation ("VecBits") names
+                        # its type exactly as the bare form does.
+                        tname = stmt.annotation.value
+                    else:
+                        tname = None
                     fields.append(
                         (
                             stmt.target.id,
@@ -707,6 +1061,28 @@ def _body_result_class(cls_node, dataclasses, fallback):
             found.add(sub.func.id)
     if len(found) == 1:
         return next(iter(found))
+    # V-3a (B1): the vec-LSU bodies construct two result
+    # classes - the real one into the _result assignment,
+    # plus the stale category map's class (LsuEaResult) in
+    # the NameError fallback tail. The class constructed
+    # into _result is the body's ground truth; the tail's
+    # construction is the idiom's, not the body's.
+    assigned = set()
+    for sub in ast.walk(compute):
+        if isinstance(sub, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "_result"
+            for t in sub.targets
+        ):
+            for c in ast.walk(sub.value):
+                if (
+                    isinstance(c, ast.Call)
+                    and isinstance(c.func, ast.Name)
+                    and c.func.id.endswith("Result")
+                    and c.func.id in dataclasses
+                ):
+                    assigned.add(c.func.id)
+    if len(assigned) == 1:
+        return next(iter(assigned))
     return fallback
 
 
@@ -813,16 +1189,59 @@ _FPRESULT_FUNCS = {
 _FP_WRAPPERS = {"f32": "SBf32", "f64": "SBf64", "f16": "SBf16", "freg": "SBfreg"}
 
 
+def _has_dbl_sew(expr):
+    """True if expr contains a `sew * 2` / `2 * sew`
+    product - the shift sites that can reach the full
+    Int[128] width at sew=64 (V-2b width edge)."""
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.BinOp) and isinstance(
+            sub.op, ast.Mult
+        ):
+            sides = (sub.left, sub.right)
+            if any(
+                isinstance(s, ast.Name) and s.id == "sew"
+                for s in sides
+            ) and any(
+                isinstance(s, ast.Constant) and s.value == 2
+                for s in sides
+            ):
+                return True
+    return False
+
+
 class _ComputeTranslator(ast.NodeTransformer):
     def __init__(self, *, params, self_consts, self_exprs, members, allowed_calls,
                  fp=False, riscvisa_consts=None, self_locals=None,
-                 result_locals=None, local_renames=None):
+                 result_locals=None, local_renames=None, vlen=None,
+                 wide_unsigned=None, vec_params=None, vecfp=False):
         self.params = params
+        # V-4: the vec-FP surface (the admitted VEC_ALU_VV FP
+        # classes). Bodies do raw Python-float arithmetic over
+        # bits_to_float / float_to_bits; the transform resolves
+        # those to the prologue's SBFloat tag forms and tracks
+        # SBFloat-typed locals in fp_vars so FP BinOps can be
+        # wrapped in sb_round_dbl (Python rounds every step to
+        # double; SBFloat arithmetic is exact).
+        self.vecfp = vecfp
+        self.fp_vars = set()
+        # The seam's VLEN (V-0): the VecBits transform surface
+        # below is live only in the vector stage, which passes
+        # the generation VLEN (the parser's, from the step-1
+        # configuration of record); other stages leave it None
+        # and VecBits forms stay untranslatable there.
+        self.vlen = vlen
         # Body locals renamed because they share a name with an
         # operands field (see _translate_compute): bare Name uses
         # of the local take the fresh name, while operands.<field>
         # reads (visit_Attribute) still produce the parameter.
         self.local_renames = local_renames or {}
+        # Locals holding an unsigned sew*2-wide element
+        # read (V-2b): their right shifts are logical.
+        self.wide_unsigned = wide_unsigned or frozenset()
+        # The category's VecBits operand fields (V-2c):
+        # <field>.value is the parameter itself in the
+        # Int[128] domain.
+        self.vec_params = vec_params or frozenset()
         self.self_consts = self_consts
         self.self_exprs = self_exprs
         self.members = members  # extractor name -> parameter name
@@ -842,7 +1261,87 @@ class _ComputeTranslator(ast.NodeTransformer):
         # conditionality.
         self.result_locals = result_locals if result_locals is not None else {}
 
+    # ---- V-4 vec-FP surface ----
+
+    def _is_fp(self, node):
+        """True if the (already visited) expression carries an
+        SBFloat value in a vec FP body: an fp_vars local, a
+        prologue FP constructor/resolution call, abs/min/max
+        over an FP operand, or a composite over FP parts."""
+        if isinstance(node, ast.Name):
+            return node.id in self.fp_vars
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Name):
+                if f.id in (
+                    "sb_bits_to_float_tag", "sb_round_dbl",
+                    "sb_float_from_int", "sb_float_lit",
+                    "sb_sqrt_dbl", "sb_copysign", "sb_float_inf",
+                    "sb_float_nan", "sb_float_zero",
+                ):
+                    return True
+                if f.id in ("abs", "min", "max"):
+                    return any(self._is_fp(a) for a in node.args)
+            return False
+        if isinstance(node, ast.BinOp):
+            return self._is_fp(node.left) or self._is_fp(node.right)
+        if isinstance(node, ast.UnaryOp):
+            return self._is_fp(node.operand)
+        if isinstance(node, ast.IfExp):
+            return self._is_fp(node.body) or self._is_fp(node.orelse)
+        return False
+
+    def _fp_coerce(self, node):
+        """Coerce an int-domain expression into an FP
+        expression (vec FP bodies only): FP values pass
+        through; int shapes (constants, locals, int IfExp /
+        BinOp / unary forms) convert exactly via
+        sb_float_from_int. Anything else defers rather than
+        emitting a nonsense conversion."""
+        if self._is_fp(node):
+            return node
+        if isinstance(
+            node, (ast.Constant, ast.Name, ast.IfExp, ast.BinOp,
+                   ast.UnaryOp)
+        ):
+            return ast.Call(
+                func=ast.Name(id="sb_float_from_int", ctx=ast.Load()),
+                args=[node],
+                keywords=[],
+            )
+        raise _Untranslatable("uncoercible operand in a vec FP expression")
+
+    def visit_Constant(self, node):
+        if self.vecfp and isinstance(node.value, float):
+            # A float literal is an exact SBFloat constant,
+            # carried as its as_integer_ratio pair. The pair
+            # crosses as Int[128] arguments, so a literal
+            # whose ratio escapes that width defers (the
+            # censused literals are 0.0 and 1.0 only).
+            num, den = node.value.as_integer_ratio()
+            if not (-(1 << 127) <= num < (1 << 127)) or \
+                    not (0 < den < (1 << 127)):
+                raise _Untranslatable(
+                    "float literal ratio escapes Int[128]")
+            return ast.Call(
+                func=ast.Name(id="sb_float_lit", ctx=ast.Load()),
+                args=[ast.Constant(value=num),
+                      ast.Constant(value=den)],
+                keywords=[],
+            )
+        return node
+
     def visit_Attribute(self, node):
+        if node.attr == "value" and self.vlen is not None:
+            # VecBits.value (V-2c): operands.<vecfield>
+            # .value and body locals' .value are the
+            # Int[128] value itself.
+            inner = self.visit(node.value)
+            if isinstance(inner, ast.Name) and (
+                inner.id in self.vec_params
+                or isinstance(node.value, ast.Name)
+            ):
+                return inner
         if (
             isinstance(node.value, ast.Name)
             and node.value.id == "RiscvISA"
@@ -921,6 +1420,13 @@ class _ComputeTranslator(ast.NodeTransformer):
                                   "bits_to_float64")
             ):
                 self.float_vars.add(node.targets[0].id)
+        if (
+            self.vecfp
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and self._is_fp(node.value)
+        ):
+            self.fp_vars.add(node.targets[0].id)
         return node
 
     def visit_AugAssign(self, node):
@@ -935,6 +1441,38 @@ class _ComputeTranslator(ast.NodeTransformer):
 
     def visit_Compare(self, node):
         self.generic_visit(node)
+        if (
+            not self.fp
+            and self.wide_unsigned
+            and any(
+                isinstance(op, (ast.Gt, ast.GtE, ast.Lt, ast.LtE))
+                for op in node.ops
+            )
+            and any(
+                isinstance(s, ast.Name)
+                and s.id in self.wide_unsigned
+                for side in [node.left] + list(node.comparators)
+                for s in ast.walk(side)
+            )
+        ):
+            # Unsigned ordering compare over a wide
+            # element value: flip both sides' sign bits
+            # (2**127) - signed order then matches
+            # Python's unsigned order exactly.
+            def _flip(e):
+                return ast.BinOp(
+                    left=e,
+                    op=ast.BitXor(),
+                    right=ast.BinOp(
+                        left=ast.Constant(value=1),
+                        op=ast.LShift(),
+                        right=ast.Constant(value=127),
+                    ),
+                )
+
+            node.left = _flip(node.left)
+            node.comparators = [_flip(c) for c in node.comparators]
+            return node
         if self.fp and len(node.ops) == 1 and isinstance(node.ops[0], ast.In):
             right = node.comparators[0]
             if isinstance(right, ast.Tuple) and right.elts:
@@ -950,6 +1488,16 @@ class _ComputeTranslator(ast.NodeTransformer):
                 for c in cmps[1:]:
                     out = ast.BoolOp(op=ast.Or(), values=[out, c])
                 return out
+        if self.vecfp and len(node.ops) == 1:
+            # An FP compare: an int-domain side (a float
+            # literal is already an SBFloat by then; an int
+            # constant or local is not) coerces exactly.
+            sides = [node.left] + list(node.comparators)
+            if any(self._is_fp(s) for s in sides):
+                node.left = self._fp_coerce(node.left)
+                node.comparators = [
+                    self._fp_coerce(c) for c in node.comparators
+                ]
         return node
 
     def visit_Call(self, node):
@@ -964,6 +1512,93 @@ class _ComputeTranslator(ast.NodeTransformer):
                 node.args[0] = ast.Call(
                     func=ast.Name(id="int", ctx=ast.Load()),
                     args=[node.args[0]],
+                    keywords=[],
+                )
+            if self.vecfp and name == "bits_to_float" and len(node.args) == 2:
+                # fp.py's element decode -> the prologue's
+                # tag-form decoder. The bits argument widens
+                # to Int[4096] through the prologue's
+                # sb_widen4096 (Codon has no implicit
+                # Int[128] -> Int[4096] widening, and an
+                # Int[...] subscript in a body AST is
+                # rejected by name validation).
+                bits_arg = self.visit(node.args[0])
+                sew_arg = self.visit(node.args[1])
+                return ast.Call(
+                    func=ast.Name(id="sb_bits_to_float_tag", ctx=ast.Load()),
+                    args=[
+                        sew_arg,
+                        ast.Call(
+                            func=ast.Name(
+                                id="sb_widen4096", ctx=ast.Load()),
+                            args=[bits_arg],
+                            keywords=[],
+                        ),
+                    ],
+                    keywords=[],
+                )
+            if self.vecfp and name == "float_to_bits" and len(node.args) == 2:
+                # The prologue's encoder returns Int[4096];
+                # the int() marker narrows it to the seam's
+                # Int[128] (construction wraps mod 2**128 -
+                # exactly the element value).
+                f_arg = self.visit(node.args[0])
+                sew_arg = self.visit(node.args[1])
+                return ast.Call(
+                    func=ast.Name(id="int", ctx=ast.Load()),
+                    args=[
+                        ast.Call(
+                            func=ast.Name(
+                                id="sb_float_to_bits_tag", ctx=ast.Load()
+                            ),
+                            args=[sew_arg, f_arg],
+                            keywords=[],
+                        )
+                    ],
+                    keywords=[],
+                )
+            if self.vecfp and name == "float" and len(node.args) == 1:
+                # int -> FP convert (the int->FP convert
+                # bodies): exact construction, then the
+                # per-step double rounding Python applies.
+                a = self.visit(node.args[0])
+                if self._is_fp(a):
+                    return a
+                return ast.Call(
+                    func=ast.Name(id="sb_round_dbl", ctx=ast.Load()),
+                    args=[
+                        ast.Call(
+                            func=ast.Name(
+                                id="sb_float_from_int", ctx=ast.Load()
+                            ),
+                            args=[a],
+                            keywords=[],
+                        )
+                    ],
+                    keywords=[],
+                )
+            if (
+                self.vecfp
+                and name == "int"
+                and len(node.args) == 1
+                and self._is_fp(node.args[0])
+            ):
+                # FP -> int convert: Python's int() truncates
+                # toward zero - the prologue's sb_trunc,
+                # narrowed from Int[4096] to the seam width.
+                # (The oracle RAISES on NaN/inf inputs; that
+                # domain is out-of-grid, pinned by the
+                # fixture's boundary arms.)
+                a = self.visit(node.args[0])
+                return ast.Call(
+                    func=ast.Name(id="int", ctx=ast.Load()),
+                    args=[
+                        ast.Call(
+                            func=ast.Name(id="sb_trunc", ctx=ast.Load()),
+                            args=[a],
+                            keywords=[],
+                        )
+                    ],
                     keywords=[],
                 )
             if name in self.members:
@@ -996,6 +1631,8 @@ class _ComputeTranslator(ast.NodeTransformer):
                         keywords=[],
                     )
                 raise _Untranslatable("float() call in FP body")
+            if name == "VecBits":
+                return self._vecbits_ctor(node)
             if name not in self.allowed_calls and name not in _BUILTINS_OK:
                 raise _Untranslatable(f"call to {name}")
             self.called.add(name)
@@ -1030,8 +1667,335 @@ class _ComputeTranslator(ast.NodeTransformer):
                     args=[node.args[0]],
                     keywords=[],
                 )
+            if (
+                self.vecfp
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "math"
+            ):
+                # The vec FP bodies' math.* surface resolves
+                # to the prologue's SBFloat predicates and
+                # the double-rounded sqrt. (Negative-sqrt and
+                # NaN domains: the oracle raises or carries
+                # payloads - out-of-grid boundaries, pinned
+                # by the fixtures.)
+                attr = node.func.attr
+                if attr == "sqrt" and len(node.args) == 1:
+                    return ast.Call(
+                        func=ast.Name(id="sb_sqrt_dbl", ctx=ast.Load()),
+                        args=[self.visit(node.args[0])],
+                        keywords=[],
+                    )
+                if attr == "isinf" and len(node.args) == 1:
+                    return ast.Call(
+                        func=ast.Name(id="sb_isinf", ctx=ast.Load()),
+                        args=[self.visit(node.args[0])],
+                        keywords=[],
+                    )
+                if attr == "isnan" and len(node.args) == 1:
+                    return ast.Call(
+                        func=ast.Name(id="sb_isnan", ctx=ast.Load()),
+                        args=[self.visit(node.args[0])],
+                        keywords=[],
+                    )
+                if attr == "copysign" and len(node.args) == 2:
+                    return ast.Call(
+                        func=ast.Name(id="sb_copysign", ctx=ast.Load()),
+                        args=[self.visit(node.args[0]),
+                              self.visit(node.args[1])],
+                        keywords=[],
+                    )
+                raise _Untranslatable(f"math.{attr} in a vec FP body")
+            if node.func.attr == "get_element":
+                return self._vec_get_element(node, recv)
+            if node.func.attr == "append" and isinstance(
+                node.func.value, ast.Name
+            ):
+                # V-3a: the vec-LSU bodies accumulate their
+                # result lists (eff_addrs / elem_sizes /
+                # store_data) with .append on a local list;
+                # the emitted Codon keeps the call verbatim
+                # (the local is the List[Int[128]] result
+                # accumulator the export surface reads back
+                # through the _len/_at pairs).
+                return self.generic_visit(node)
             raise _Untranslatable("method call")
         return self.generic_visit(node)
+
+    def visit_Expr(self, node):
+        # VecBits.set_element is a statement in every body that
+        # uses it (the Python method returns None): rewrite the
+        # Expr statement into the mask-and/or assignment over
+        # the receiver's Int[128] value.
+        v = node.value
+        if (
+            isinstance(v, ast.Call)
+            and isinstance(v.func, ast.Attribute)
+            and v.func.attr == "set_element"
+        ):
+            return self._vec_set_element(v)
+        return self.generic_visit(node)
+
+    def _vec_sew_raw(self, node, first_arg):
+        """The raw sew argument node of a VecBits element
+        access (the positional argument after `first_arg`
+        visited ones, or the sew= keyword). The implicit form
+        - the receiver's own sew - is not modeled: the backend
+        value is a bare Int[128] carrying no sew, so a body
+        that relies on it defers rather than silently assuming
+        the construction sew."""
+        raw = None
+        if len(node.args) > first_arg + 1:
+            raw = node.args[first_arg + 1]
+        for kw in node.keywords:
+            if kw.arg == "sew":
+                raw = kw.value
+        if raw is None or (
+            isinstance(raw, ast.Constant) and raw.value is None
+        ):
+            raise _Untranslatable(
+                "VecBits element access with implicit sew"
+            )
+        return raw
+
+    def _vecbits_ctor(self, node):
+        """VecBits(value, vlen, sew) -> the value in the
+        Int[128] domain (an int() marker the _ToI128 pass
+        widens). The width argument must be the literal seam
+        VLEN: a VecBits of any other width has no seam form,
+        and a non-literal width cannot be checked here - both
+        defer. The sew argument is dropped: it is per-access
+        data (every element access carries its own sew), not
+        part of the value."""
+        if self.vlen is None:
+            raise _Untranslatable("VecBits outside the vector stage")
+        value = node.args[0] if node.args else ast.Constant(value=0)
+        width = node.args[1] if len(node.args) > 1 else None
+        for kw in node.keywords:
+            if kw.arg == "value":
+                value = kw.value
+            elif kw.arg == "vlen":
+                width = kw.value
+        if width is not None:
+            if not (
+                isinstance(width, ast.Constant)
+                and isinstance(width.value, int)
+            ):
+                raise _Untranslatable("VecBits with non-literal vlen")
+            if width.value != self.vlen:
+                raise _Untranslatable(
+                    f"VecBits width {width.value} != seam VLEN {self.vlen}"
+                )
+        return ast.Call(
+            func=ast.Name(id="int", ctx=ast.Load()),
+            args=[self.visit(value)],
+            keywords=[],
+        )
+
+    def _pow2_of(self, raw, visited):
+        """1 << visited, exact at the full width when the
+        raw shift expression carries a sew*2 product
+        (sb_vec_pow2); the plain shift otherwise."""
+        if _has_dbl_sew(raw):
+            self.called.add("sb_vec_pow2")
+            return ast.Call(
+                func=ast.Name(id="sb_vec_pow2", ctx=ast.Load()),
+                args=[visited],
+                keywords=[],
+            )
+        return ast.BinOp(
+            left=ast.Constant(value=1),
+            op=ast.LShift(),
+            right=visited,
+        )
+
+    def visit_BinOp(self, node):
+        # Body sites of the width edge: 1 << (sew * 2 ...)
+        # (the widening/narrowing mask and sign-dance
+        # forms) route through sb_vec_pow2.
+        if (
+            isinstance(node.op, ast.LShift)
+            and isinstance(node.left, ast.Constant)
+            and node.left.value == 1
+            and _has_dbl_sew(node.right)
+        ):
+            self.called.add("sb_vec_pow2")
+            return ast.Call(
+                func=ast.Name(id="sb_vec_pow2", ctx=ast.Load()),
+                args=[self.visit(node.right)],
+                keywords=[],
+            )
+        node = self.generic_visit(node)
+        if (
+            isinstance(node.op, ast.RShift)
+            and self.wide_unsigned
+            and any(
+                isinstance(s, ast.Name)
+                and s.id in self.wide_unsigned
+                for s in ast.walk(node.left)
+            )
+        ):
+            # Logical shift of an unsigned wide element:
+            # mask the arithmetic shift's sign fill.
+            self.called.add("sb_vec_pow2")
+            fill_mask = ast.BinOp(
+                left=ast.Call(
+                    func=ast.Name(
+                        id="sb_vec_pow2", ctx=ast.Load()),
+                    args=[
+                        ast.BinOp(
+                            left=ast.Constant(value=128),
+                            op=ast.Sub(),
+                            right=copy.deepcopy(node.right),
+                        )
+                    ],
+                    keywords=[],
+                ),
+                op=ast.Sub(),
+                right=ast.Constant(value=1),
+            )
+            return ast.BinOp(
+                left=node, op=ast.BitAnd(), right=fill_mask)
+        if (
+            self.vecfp
+            and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div))
+            and (self._is_fp(node.left) or self._is_fp(node.right))
+        ):
+            # An FP arithmetic step: coerce an int-domain
+            # side exactly, then round the exact SBFloat
+            # result to double - Python rounds every step,
+            # SBFloat arithmetic is exact, so the wrap is
+            # what makes compiled == Python by construction
+            # (single ops already coincide by Figueroa's
+            # bound; FMA chains and reduction accumulations
+            # genuinely diverge without it).
+            node.left = self._fp_coerce(node.left)
+            node.right = self._fp_coerce(node.right)
+            return ast.Call(
+                func=ast.Name(id="sb_round_dbl", ctx=ast.Load()),
+                args=[node],
+                keywords=[],
+            )
+        return node
+
+    def _vec_get_element(self, node, recv):
+        """x.get_element(i, sew) -> (x >> (i * sew)) &
+        ((1 << sew) - 1) over the Int[128] domain - VecBits'
+        own definition, inlined."""
+        if not node.args:
+            raise _Untranslatable("VecBits.get_element with no index")
+        i = self.visit(node.args[0])
+        raw = self._vec_sew_raw(node, 0)
+        sew_a = self.visit(copy.deepcopy(raw))
+        sew_b = self.visit(copy.deepcopy(raw))
+        mask = ast.BinOp(
+            left=self._pow2_of(raw, sew_b),
+            op=ast.Sub(),
+            right=ast.Constant(value=1),
+        )
+        shift = ast.BinOp(left=i, op=ast.Mult(), right=sew_a)
+        if _has_dbl_sew(raw):
+            # Logical shift at the wide width: mask off
+            # the arithmetic shift's sign-filled top bits
+            # (at sew == 128 the element mask is all-ones
+            # and cannot hide them).
+            self.called.add("sb_vec_pow2")
+            fill_mask = ast.BinOp(
+                left=ast.Call(
+                    func=ast.Name(
+                        id="sb_vec_pow2", ctx=ast.Load()),
+                    args=[
+                        ast.BinOp(
+                            left=ast.Constant(value=128),
+                            op=ast.Sub(),
+                            right=shift,
+                        )
+                    ],
+                    keywords=[],
+                ),
+                op=ast.Sub(),
+                right=ast.Constant(value=1),
+            )
+            shifted = ast.BinOp(
+                left=ast.BinOp(
+                    left=recv, op=ast.RShift(), right=shift),
+                op=ast.BitAnd(),
+                right=fill_mask,
+            )
+        else:
+            shifted = ast.BinOp(
+                left=recv, op=ast.RShift(), right=shift)
+        elem = ast.BinOp(
+            left=shifted,
+            op=ast.BitAnd(),
+            right=mask,
+        )
+        # Range guard (V-2c): Codon masks Int[128] shift
+        # amounts mod 128; Python's >> by >= the width
+        # yields 0. A read past the register (the ei16
+        # gather's 16-bit index elements under a sew=8
+        # vl) is exactly 0.
+        return ast.IfExp(
+            test=ast.Compare(
+                left=copy.deepcopy(shift),
+                ops=[ast.Lt()],
+                comparators=[ast.Constant(value=self.vlen)],
+            ),
+            body=elem,
+            orelse=ast.Constant(value=0),
+        )
+
+    def _vec_set_element(self, node):
+        """x.set_element(i, val, sew) as a statement ->
+        x = (x & ~(mask << (i * sew))) | ((val & mask) <<
+        (i * sew)) - VecBits' own definition, inlined. The
+        receiver must rewrite to a plain local (a parameter, a
+        body local, or a result local): anything else defers."""
+        recv = self.visit(node.func.value)
+        if not isinstance(recv, ast.Name):
+            raise _Untranslatable(
+                "VecBits.set_element on a non-local receiver"
+            )
+        if len(node.args) < 2:
+            raise _Untranslatable("VecBits.set_element with too few args")
+        i = self.visit(node.args[0])
+        val = self.visit(node.args[1])
+        raw = self._vec_sew_raw(node, 1)
+
+        def sew():
+            return self.visit(copy.deepcopy(raw))
+
+        def mask():
+            return ast.BinOp(
+                left=self._pow2_of(raw, sew()),
+                op=ast.Sub(),
+                right=ast.Constant(value=1),
+            )
+
+        def shift():
+            return ast.BinOp(left=i, op=ast.Mult(), right=sew())
+
+        name = recv.id
+        new = ast.BinOp(
+            left=ast.BinOp(
+                left=ast.Name(id=name, ctx=ast.Load()),
+                op=ast.BitAnd(),
+                right=ast.UnaryOp(
+                    op=ast.Invert(),
+                    operand=ast.BinOp(
+                        left=mask(), op=ast.LShift(), right=shift()
+                    ),
+                ),
+            ),
+            op=ast.BitOr(),
+            right=ast.BinOp(
+                left=ast.BinOp(left=val, op=ast.BitAnd(), right=mask()),
+                op=ast.LShift(),
+                right=shift(),
+            ),
+        )
+        return ast.Assign(
+            targets=[ast.Name(id=name, ctx=ast.Store())], value=new
+        )
 
     def _visit_getattr(self, node):
         """getattr on self / self.machInst resolves statically:
@@ -1211,7 +2175,8 @@ def _nameerror_tail(stmt, assigned_names, result_kwargs):
 
 def _translate_compute(cls_node, *, params, result_class, result_fields,
                        members, allowed_calls, fp=False,
-                       riscvisa_consts=None):
+                       riscvisa_consts=None, vlen=None,
+                       vec_params=None, vecfp=False):
     """Returns (body_statements, called_names)."""
     compute = next(
         (
@@ -1322,6 +2287,61 @@ def _translate_compute(cls_node, *, params, result_class, result_fields,
             fresh = "_" + fresh
         used_names.add(fresh)
         local_renames[nm] = fresh
+    # Wide-element locals (V-2b): a local read via
+    # get_element(i, sew * 2) holds an unsigned 128-bit
+    # quantity; if the body sign-dances it
+    # (x = x - (1 << (sew * 2))) it is signed from there
+    # and its shifts stay arithmetic - the undanced ones
+    # shift logically (see _ComputeTranslator.visit_BinOp).
+    _wide, _danced = set(), set()
+    for sub in ast.walk(compute):
+        if not isinstance(sub, ast.Assign) or len(sub.targets) != 1:
+            continue
+        t = sub.targets[0]
+        if not isinstance(t, ast.Name):
+            continue
+        v = sub.value
+        if (
+            isinstance(v, ast.Call)
+            and isinstance(v.func, ast.Attribute)
+            and v.func.attr == "get_element"
+            and len(v.args) >= 2
+            and _has_dbl_sew(v.args[1])
+        ):
+            _wide.add(t.id)
+        if (
+            isinstance(v, ast.BinOp)
+            and isinstance(v.op, ast.Sub)
+            and isinstance(v.left, ast.Name)
+            and v.left.id == t.id
+            and isinstance(v.right, ast.BinOp)
+            and isinstance(v.right.op, ast.LShift)
+            and _has_dbl_sew(v.right.right)
+        ):
+            _danced.add(t.id)
+    _tainted = set(_wide - _danced)
+    _assigns = [
+        sub for sub in ast.walk(compute)
+        if isinstance(sub, ast.Assign)
+    ]
+    _changed = True
+    while _changed:
+        _changed = False
+        for sub in _assigns:
+            for t in sub.targets:
+                if not isinstance(t, ast.Name):
+                    continue
+                if t.id in _tainted or t.id in _danced:
+                    continue
+                if any(
+                    isinstance(s, ast.Name) and s.id in _tainted
+                    for s in ast.walk(sub.value)
+                ):
+                    _tainted.add(t.id)
+                    _changed = True
+    wide_unsigned = frozenset(
+        local_renames.get(nm, nm) for nm in _tainted
+    )
     # First pass: a Result construction bound to a local becomes
     # one initialization assignment per result field, in place;
     # the result object is modeled as those locals.
@@ -1329,7 +2349,7 @@ def _translate_compute(cls_node, *, params, result_class, result_fields,
     result_locals = {}
     stmts = []
     for stmt in compute.body:
-        if fp and isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        if (fp or vecfp) and isinstance(stmt, (ast.Import, ast.ImportFrom)):
             continue
         if (
             isinstance(stmt, ast.Assign)
@@ -1369,18 +2389,25 @@ def _translate_compute(cls_node, *, params, result_class, result_fields,
         self_exprs=self_exprs,
         members=members,
         allowed_calls=allowed_calls,
+        wide_unsigned=wide_unsigned,
+        vec_params=vec_params,
         fp=fp,
         riscvisa_consts=riscvisa_consts,
         self_locals=self_locals,
         result_locals=result_locals,
         local_renames=local_renames,
+        vlen=vlen,
+        vecfp=vecfp,
     )
     # Dead-computation shortcut: a body whose only return is the
-    # NameError-idiom default (the vsetvl family) computes values
-    # that cannot reach the result -- no result is constructed,
-    # no other return exists, and nothing raises -- so the whole
-    # body is the default result. (Python semantics verified
-    # empirically: all-default fields.)
+    # NameError-idiom default computes values that cannot reach
+    # the result -- no result is constructed, no other return
+    # exists, and nothing raises -- so the whole body is the
+    # default result. The premise is the BARE default: the
+    # handler call must carry no keywords. (A handler that
+    # constructs the result from body locals -- the vsetvl
+    # family since the VectorConfDeclare fix -- is not dead:
+    # the general path below translates body + tail.)
     if (
         not result_kwargs
         and not seam_extras
@@ -1396,6 +2423,7 @@ def _translate_compute(cls_node, *, params, result_class, result_fields,
             and isinstance(hv, ast.Call)
             and isinstance(hv.func, ast.Name)
             and hv.func.id == result_class
+            and not hv.keywords
         ):
             kwargs = {kw.arg: kw.value for kw in hv.keywords}
             ret = ast.Return(value=_result_tuple(kwargs, result_fields, tr))
@@ -1555,8 +2583,23 @@ def _translate_compute(cls_node, *, params, result_class, result_fields,
                         assigned.add(t.id)
     known = assigned | allowed_calls | _BUILTINS_OK | set(members.values())
     known |= {"SBFault"}
+    if vlen is not None:
+        # sb_vec_pow2: the V-2b width-edge helper the
+        # translator itself emits at sew*2 shift sites.
+        known |= {"sb_vec_pow2"}
     if fp:
         known |= set(_FP_WRAPPERS.values()) | {"sb_float_inf", "sb_trunc"}
+    if vecfp:
+        # The prologue names the vec FP transform emits; the
+        # prologue text is part of the emitted file (the
+        # stage-2 section), so no closure wiring is needed -
+        # the names only have to pass validation here.
+        known |= {
+            "sb_bits_to_float_tag", "sb_float_to_bits_tag",
+            "sb_round_dbl", "sb_float_from_int", "sb_float_lit",
+            "sb_sqrt_dbl", "sb_isinf", "sb_isnan", "sb_copysign",
+            "sb_trunc", "sb_widen4096",
+        }
     for stmt in out:
         for sub in ast.walk(stmt):
             if (
@@ -1932,15 +2975,28 @@ def _emit_compute(parser, records, imm_unsigned_tags=frozenset()):
                     imported_helpers.add(alias.name)
     allowed_calls = extractor_names | imported_helpers | set(header_funcs)
 
+    # The seam's VLEN (V-0): the parser's, threaded from the
+    # step-1 configuration of record (isa_config.VLEN) - the
+    # same value emit_static stamps into the abi. VecBits
+    # values cross the export seam as VLEN/64 i64 lanes.
+    vlen = getattr(parser, "vlen", None)
+    if not isinstance(vlen, int) or vlen < 64 or vlen % 64:
+        raise ValueError(f"static backend: unusable VLEN {vlen!r}")
+    vec_lanes = vlen // 64
+
     by_cat = {}
     for rec in records.values():
         if rec["category"] in _STAGE1C_CATEGORIES:
+            allow = _STAGE1C_CLASS_ALLOWLIST.get(rec["category"])
+            if allow is not None and rec["class_name"] not in allow:
+                continue
             by_cat.setdefault(rec["category"], []).append(rec)
 
     tag_map = parser.class_tag_map()
     needed_helpers = set()
     failures = []
     emitted = {}  # category -> (params, result_fields, [(tag, cls_name)])
+    cat_vec = {}  # category -> (vec operand fields, vec result fields)
     cat_fields = {}
     cat_extras = {}
     cat_result_fields = {}
@@ -1951,6 +3007,10 @@ def _emit_compute(parser, records, imm_unsigned_tags=frozenset()):
             failures.append((cat, "no operands dataclass mapping"))
             continue
         params = [f for f, _, _ in dataclasses[operands_cls]]
+        cat_vec[cat] = (
+            [f for f, t, _ in dataclasses[operands_cls] if t == "VecBits"],
+            [],  # vec result fields: filled from the first class's shape
+        )
         done = []
         for rec in sorted(by_cat[cat], key=lambda r: r["class_name"]):
             cls_name = rec["class_name"]
@@ -1974,6 +3034,9 @@ def _emit_compute(parser, records, imm_unsigned_tags=frozenset()):
                     members=members,
                     allowed_calls=allowed_calls,
                     riscvisa_consts=riscvisa_consts,
+                    vlen=vlen,
+                    vec_params=frozenset(cat_vec[cat][0]),
+                    vecfp=cls_name in _VEC_FP_CLASSES,
                 )
             except _Untranslatable as exc:
                 failures.append((cls_name, str(exc)))
@@ -1993,10 +3056,17 @@ def _emit_compute(parser, records, imm_unsigned_tags=frozenset()):
                 cat_fields[cat] = [f for f, _, _ in result_fields]
                 cat_result_fields[cat] = result_fields
                 cat_extras[cat] = extras
+                cat_vec[cat] = (
+                    cat_vec[cat][0],
+                    [f for f, t, _ in result_fields if t == "VecBits"],
+                )
             # Header module functions are plain-domain (bitfield
             # extractors, already emitted; the two member bitfields
             # are parameters) — never Int[128] helpers.
-            needed_helpers |= {c for c in called if c in helper_funcs}
+            needed_helpers |= {
+                c for c in called
+                if c in helper_funcs or c in _FLAT_HELPERS
+            }
             body = [_ToI128(extractor_names).visit(s) for s in body]
             sig = ", ".join(
                 ["machInst: int", "rv_type: Int[128]"]
@@ -2022,7 +3092,10 @@ def _emit_compute(parser, records, imm_unsigned_tags=frozenset()):
     for src in (riscv_dir / "runtime.py", riscv_dir / "rvk.py"):
         module_consts.update(_module_constants(src))
     helper_texts = []
-    queue = list(needed_helpers)
+    # Sorted seed: set iteration order varies run to run, and the
+    # emitted helper order follows the closure walk from this queue
+    # (regen_check.py byte-compares consecutive regenerations).
+    queue = sorted(needed_helpers)
     seen = set()
     seen_fns = []
     while queue:
@@ -2030,6 +3103,13 @@ def _emit_compute(parser, records, imm_unsigned_tags=frozenset()):
         if name in seen:
             continue
         seen.add(name)
+        flat = _FLAT_HELPERS.get(name)
+        if flat is not None:
+            text, calls = flat
+            helper_texts.append(
+                text.replace("{vlen}", str(vlen)) + "\n")
+            queue.extend(calls)
+            continue
         fn = helper_funcs.get(name)
         if fn is None:
             continue
@@ -2094,12 +3174,40 @@ def _emit_compute(parser, records, imm_unsigned_tags=frozenset()):
             abi["categories"][cat]["bool_results"] = bool_fields
         if list_fields:
             abi["categories"][cat]["list_results"] = list_fields
+        vec_op_fields, vec_res_fields = cat_vec.get(cat, ([], []))
+        if vec_op_fields:
+            abi["categories"][cat]["vec_operands"] = vec_op_fields
+        if vec_res_fields:
+            abi["categories"][cat]["vec_results"] = vec_res_fields
+        # Export slots: every field occupies one slot, except a
+        # VecBits result, which occupies vec_lanes consecutive
+        # slots (one export per i64 lane). For the 393 the slot
+        # is the field index, exactly as before V-0.
+        slot = 0
         for j, rf in enumerate(rfields):
+            if rf in vec_res_fields:
+                for k in range(vec_lanes):
+                    parts.append(
+                        "\n".join(
+                            _compute_export_lines(
+                                cat, slot, done, params, "scalar",
+                                imm_unsigned_tags, tuple_j=j, lane=k,
+                                vec_params=frozenset(vec_op_fields),
+                                lanes=vec_lanes,
+                            )
+                        )
+                        + "\n"
+                    )
+                    slot += 1
+                continue
             if rf in list_fields:
                 parts.append(
                     "\n".join(
                         _compute_export_lines(
-                            cat, j, done, params, "list_len", imm_unsigned_tags
+                            cat, slot, done, params, "list_len",
+                            imm_unsigned_tags, tuple_j=j,
+                            vec_params=frozenset(vec_op_fields),
+                            lanes=vec_lanes,
                         )
                     )
                     + "\n"
@@ -2107,7 +3215,10 @@ def _emit_compute(parser, records, imm_unsigned_tags=frozenset()):
                 parts.append(
                     "\n".join(
                         _compute_export_lines(
-                            cat, j, done, params, "list_at", imm_unsigned_tags
+                            cat, slot, done, params, "list_at",
+                            imm_unsigned_tags, tuple_j=j,
+                            vec_params=frozenset(vec_op_fields),
+                            lanes=vec_lanes,
                         )
                     )
                     + "\n"
@@ -2116,11 +3227,15 @@ def _emit_compute(parser, records, imm_unsigned_tags=frozenset()):
                 parts.append(
                     "\n".join(
                         _compute_export_lines(
-                            cat, j, done, params, "scalar", imm_unsigned_tags
+                            cat, slot, done, params, "scalar",
+                            imm_unsigned_tags, tuple_j=j,
+                            vec_params=frozenset(vec_op_fields),
+                            lanes=vec_lanes,
                         )
                     )
                     + "\n"
                 )
+            slot += 1
 
     n_ok = sum(len(v[2]) for v in emitted.values())
     report = (

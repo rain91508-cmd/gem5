@@ -19,6 +19,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lsq_parent
+from o3.interfaces.types import FaultInfo
 
 
 class TestLSQParentL1HitCancelsL2:
@@ -39,15 +40,15 @@ class TestLSQParentL1HitCancelsL2:
         dut.sim_tick()  # T_issue
         # L1 hit — no L2 push needed
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=True, l1_data=0xDEAD
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=True, l1_data=0xDEAD
         )
         dut.sim_tick()  # T_tlb + 1
 
         # L2 shift register should be empty (no push on L1 hit)
         for i, slot in enumerate(dut.lq_core.state_l2_spec_shift_reg):
-            assert not slot["valid"], (
+            assert not slot.valid, (
                 f"L1 hit must NOT push to L2 shift register; "
-                f"slot[{i}] is valid with cluster_id={slot['cluster_id']}"
+                f"slot[{i}] is valid with cluster_id={slot.cluster_id}"
             )
 
     def test_l1_miss_pushes_to_l2_shift_register(self):
@@ -68,7 +69,7 @@ class TestLSQParentL1HitCancelsL2:
         # applied in the child's @update_ff, so the entry reaches the
         # register one cycle after the request.
         dut.translate_result(
-            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+            tag=lq_idx, paddr=0xABCD, fault=FaultInfo(), l1_hit=False, l1_data=0
         )
         dut.sim_tick()  # T_tlb: push_l2_spec buffered
         dut.sim_tick()  # T_tlb+1: @update_ff applies push; shift to slot[0]
@@ -77,9 +78,9 @@ class TestLSQParentL1HitCancelsL2:
         found = False
         for i, slot in enumerate(dut.lq_core.state_l2_spec_shift_reg):
             if (
-                slot["valid"]
-                and slot["cluster_id"] == 4
-                and slot["iq_local_id"] == 7
+                slot.valid
+                and slot.cluster_id == 4
+                and slot.iq_local_id == 7
             ):
                 found = True
                 break

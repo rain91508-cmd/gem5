@@ -22,6 +22,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 import pytest
+from o3.interfaces.types import FaultInfo
 from conftest import make_lsq_parent
 from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp
 from o3.params import O3Params as P
@@ -72,8 +73,8 @@ class TestExecuteLoadAcceptsClusterArgs:
         ]
         assert len(non_none) == 1
         slot = dut.pending_exec_load_slots[non_none[0]]
-        assert slot["cluster_id"] == P.Cluster_Mem
-        assert slot["iq_local_id"] == 5
+        assert slot.cluster_id == P.Cluster_Mem
+        assert slot.iq_local_id == 5
 
     def test_execute_load_defaults_cluster_args_to_zero(self):
         """execute_load defaults cluster_id=0 and iq_local_id=0 for
@@ -87,8 +88,8 @@ class TestExecuteLoadAcceptsClusterArgs:
             if dut.pending_exec_load_slots[p] is not None
         ]
         slot = dut.pending_exec_load_slots[non_none[0]]
-        assert slot["cluster_id"] == 0
-        assert slot["iq_local_id"] == 0
+        assert slot.cluster_id == 0
+        assert slot.iq_local_id == 0
 
     def test_execute_load_writes_cluster_id_to_lq_entry(self):
         """After up_process runs (one tick), cluster_id and iq_local_id
@@ -108,11 +109,11 @@ class TestExecuteLoadAcceptsClusterArgs:
         dut.sim_tick()  # execute_load fills entry
         entry = dut.lq_core.state_lq[lq_idx]
         assert (
-            entry["cluster_id"] == P.Cluster_Mem
-        ), f"LQ entry must store cluster_id; got {entry.get('cluster_id')}"
+            entry.cluster_id == P.Cluster_Mem
+        ), f"LQ entry must store cluster_id; got {entry.cluster_id}"
         assert (
-            entry["iq_local_id"] == 7
-        ), f"LQ entry must store iq_local_id; got {entry.get('iq_local_id')}"
+            entry.iq_local_id == 7
+        ), f"LQ entry must store iq_local_id; got {entry.iq_local_id}"
 
 
 class TestSquashedLDAFastPathQ13:
@@ -175,10 +176,10 @@ class TestSquashedLDAFastPathQ13:
         # LQ entry did not enter waiting_resp fsm.
         entry = dut.lq_core.state_lq[lq_idx]
         assert (
-            entry["completed"] is True
+            entry.completed is True
         ), "Squashed LDA must mark entry completed in bypass path"
         assert (
-            entry["fsm"] != "waiting_resp"
+            entry.fsm != "waiting_resp"
         ), "Squashed LDA must NOT enter waiting_resp (no D-Cache access)"
 
     def test_squashed_lda_no_duplicate_fu_real_complete_at_completion(self):
@@ -235,7 +236,7 @@ class TestNormalLDACompletionFiresFuRealComplete:
             "normal LDA"
         )
         # DTLB hit
-        dut.translate_result(0, 0x1000, 0, False, 0)
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()  # parent sets phys_addr on LQ entry
         # Still no fu_real_complete — waiting for D-Cache response
         assert len(fired) == 0
@@ -270,7 +271,7 @@ class TestNormalLDACompletionFiresFuRealComplete:
             iq_local_id=2,
         )
         dut.sim_tick()  # execute_load processed
-        dut.translate_result(0, 0x1000, 0, False, 0)
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()  # phys_addr set
         # Multiple ticks before D-Cache response — no fire
         dut.sim_tick()
@@ -304,7 +305,7 @@ class TestTranslationFaultLDAFiresFuRealComplete:
         assert len(fired) == 0
         # DTLB returns fault (non-zero fault code, 3rd positional arg).
         # Signature: translate_result(tag, paddr, fault, l1_hit, l1_data)
-        dut.translate_result(0, 0x1000, 0x42, False, 0)
+        dut.translate_result(0, 0x1000, FaultInfo(fault_valid=True, fault_code=0x42), False, 0)
         dut.sim_tick()  # parent up_process: fault path completes LQ entry
         # fu_real_complete must fire on the fault completion cycle
         assert len(fired) == 1, (

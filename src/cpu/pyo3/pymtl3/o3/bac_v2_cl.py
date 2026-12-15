@@ -20,7 +20,9 @@ The caller supplies only knobs (`cfg_ftq_entries`, `cfg_cpred_type`,
 widened by doing so.
 """
 
+from dataclasses import dataclass
 from enum import IntEnum
+from typing import List, Optional, Tuple
 
 from pymtl3 import (
     CalleeIfcCL,
@@ -34,9 +36,11 @@ from pymtl3 import (
 
 from .bpred_unit_v2_cl import (
     BPredUnitV2CL,
+    BPredUnitV2Cfg,
 )
 from .ftq_cl import (
     FTQCL,
+    FTQCfg,
 )
 from .interfaces.bpu_btb_ifc_v2 import (
     BTBFlushReq,
@@ -55,6 +59,8 @@ from .interfaces.ftq_ctrl_ifc import (
     TermKind,
     FTQInsertReq,
 )
+from .interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
+from .interfaces.backward_ctrl_ifc import BranchResolve
 from .params import O3Params as P
 
 #: BAC v2 §9: one aligned FT window in bytes (single source of truth, shared
@@ -137,6 +143,26 @@ def _slots_bitmap(recs, n):
 
 
 
+@dataclass(frozen=True)
+class BACV2Cfg:
+    num_threads: int = 1
+    initial_pc: int = 0
+    ftq_entries: int = P.FTQEntries
+    cpred_type: str = "gshare"
+    cpred_num_banks: int = P.CPredNumBanks
+    cpred_port_class: str = P.CPredPortClass
+    cpred_train_buf_depth: int = P.CPredTrainBufDepth
+    l2_enable: bool = False
+    predict_latency: int = 2
+    cpred_l2_type: str = P.CPredL2Type
+    cpred_l2_num_counters: int = P.CPredL2NumCounters
+    cpred_l2_ghr_width: int = P.CPredL2GhrWidth
+    cpred_l2_num_banks: int = P.CPredL2NumBanks
+    cpred_l2_port_class: str = P.CPredL2PortClass
+    cpred_l2_train_buf_depth: int = P.CPredL2TrainBufDepth
+    train_buf_depth: int = P.BACTrainBufDepth
+
+
 class BACV2(Component):
     """Branch Address Calculator — v2 combined-FT frontend.
 
@@ -151,33 +177,13 @@ class BACV2(Component):
         BPU each time it is needed.
     """
 
-    def construct(
-        s,
-        cfg_num_threads=1,
-        cfg_initial_pc=0,
-        cfg_ftq_entries=P.FTQEntries,
-        cfg_cpred_type="gshare",
-        cfg_cpred_num_banks=P.CPredNumBanks,
-        cfg_cpred_port_class=P.CPredPortClass,
-        cfg_cpred_train_buf_depth=P.CPredTrainBufDepth,
-        cfg_l2_enable=False,
-        cfg_predict_latency=2,
-        cfg_cpred_l2_type=P.CPredL2Type,
-        cfg_cpred_l2_num_counters=P.CPredL2NumCounters,
-        cfg_cpred_l2_ghr_width=P.CPredL2GhrWidth,
-        cfg_cpred_l2_num_banks=P.CPredL2NumBanks,
-        cfg_cpred_l2_port_class=P.CPredL2PortClass,
-        cfg_cpred_l2_train_buf_depth=P.CPredL2TrainBufDepth,
-        # ADR-0057 §6: the per-thread BAC training buffer depth
-        # (IssueWidth_Branch × CPredTrainBufDepth = 4).
-        cfg_train_buf_depth=P.BACTrainBufDepth,
-    ):
-        s._cfg_num_threads = cfg_num_threads
-        s._cfg_initial_pc = cfg_initial_pc
+    def construct(s, cfg: BACV2Cfg = BACV2Cfg()):
+        s._cfg_num_threads = cfg.num_threads
+        s._cfg_initial_pc = cfg.initial_pc
         # ADR-0049 §12 pass-through: BAC owns the BPU, so the L1/L2 knobs reach
         # it here. Defaults keep the one-cycle configuration.
-        s._cfg_l2_enable = cfg_l2_enable
-        s._cfg_predict_latency = cfg_predict_latency
+        s._cfg_l2_enable = cfg.l2_enable
+        s._cfg_predict_latency = cfg.predict_latency
         s.cfg_ft_size = FT_SIZE
         s.cfg_slot_count = FT_SIZE // MIN_INST_SIZE
         s.cfg_ft_max_branches = CFG_FT_MAX_BRANCHES
@@ -187,41 +193,63 @@ class BACV2(Component):
         # Construction order = the documented attachment contract
         # (BPU -> FTQ -> BAC -> Fetch -> Decode): BPU first, then FTQ.
         s.bpu = BPredUnitV2CL(  # cl_check: allow=R30
-            cfg_num_threads=cfg_num_threads,
-            cfg_cpred_type=cfg_cpred_type,
-            # ADR-0050 D2: L1's bank count travels the same route as L2's, so the
-            # composed tree declares both in `params.py` and a sweep patches ONE
-            # level (see `tools/diag/transport_census.py`).
-            cfg_cpred_num_banks=cfg_cpred_num_banks,
-            cfg_cpred_port_class=cfg_cpred_port_class,
-            cfg_cpred_train_buf_depth=cfg_cpred_train_buf_depth,
-            cfg_l2_enable=cfg_l2_enable,
-            cfg_predict_latency=cfg_predict_latency,
-            # 2A.4' T6: the second DIRECTION stage's geometry is a cfg block of
-            # its own (plan T6 point 1, ADR-0049 §12), reached the same way the
-            # L2 transport knobs are — BAC owns the BPU, so the knobs travel and
-            # the instances are built inside the BPU.  Defaults come from
-            # `params.py`, so a composed run reads the declared geometry without
-            # a new pass-through at every level.
-            cfg_cpred_l2_type=cfg_cpred_l2_type,
-            cfg_cpred_l2_num_counters=cfg_cpred_l2_num_counters,
-            cfg_cpred_l2_ghr_width=cfg_cpred_l2_ghr_width,
-            cfg_cpred_l2_num_banks=cfg_cpred_l2_num_banks,
-            cfg_cpred_l2_port_class=cfg_cpred_l2_port_class,
-            cfg_cpred_l2_train_buf_depth=cfg_cpred_l2_train_buf_depth,
+            cfg=BPredUnitV2Cfg(
+                cpred_type=cfg.cpred_type,
+                hist_depth=32,
+                ghr_width=20,
+                num_counters=4096,
+                inst_shift=2,
+                num_threads=cfg.num_threads,
+                ras_depth=32,
+                ipred_enabled=False,
+                ipred_num_entries=64,
+                ipred_assoc=4,
+                btb_num_sets=16,
+                btb_ways=4,
+                btb_tag_bits=16,
+                btb_l1_num_banks=1,
+                btb_l2_num_banks=1,
+                # ADR-0050 D2: L1's bank count travels the same
+                # route as L2's, so the composed tree declares
+                # both in `params.py` and a sweep patches ONE
+                # level (see `tools/diag/transport_census.py`).
+                cpred_num_banks=cfg.cpred_num_banks,
+                cpred_port_class=cfg.cpred_port_class,
+                cpred_train_buf_depth=cfg.cpred_train_buf_depth,
+                ft_size=FT_SIZE,
+                l2_enable=cfg.l2_enable,
+                predict_latency=cfg.predict_latency,
+                l2_sets_multiplier=16,
+                l2_ways=4,
+                # 2A.4' T6: the second DIRECTION stage's geometry
+                # is a cfg block of its own (plan T6 point 1,
+                # ADR-0049 §12), reached the same way the L2
+                # transport knobs are - BAC owns the BPU, so the
+                # knobs travel and the instances are built inside
+                # the BPU.  Defaults come from `params.py`, so a
+                # composed run reads the declared geometry
+                # without a new pass-through at every level.
+                cpred_l2_type=cfg.cpred_l2_type,
+                cpred_l2_num_counters=cfg.cpred_l2_num_counters,
+                cpred_l2_ghr_width=cfg.cpred_l2_ghr_width,
+                cpred_l2_num_banks=cfg.cpred_l2_num_banks,
+                cpred_l2_port_class=cfg.cpred_l2_port_class,
+                cpred_l2_train_buf_depth=cfg.cpred_l2_train_buf_depth,
+            )
         )
         s.ftq = FTQCL(  # cl_check: allow=R30
-            cfg_ftq_entries=cfg_ftq_entries,
-            cfg_max_threads=cfg_num_threads,
+            cfg=FTQCfg(
+                ftq_entries=cfg.ftq_entries,
+                max_threads=cfg.num_threads,
+            )
         )
 
         # F-72.1: BAC is the ONE place that holds both halves of a squash —
         # `_squash` issues `ftq_squash(tid)` AND `squash_req` together — so
-        # it wires the BPU's read handle to the FTQ's flush record.  BAC now
-        # always owns both children, so the attach is unconditional (it
-        # previously could not run under the BACV2 block tests, whose stub
-        # BPU had no detector to attach to).
-        s.bpu.attach_sq_pair_ftq(s.ftq)
+        # it wires the BPU's flush-record query port to the FTQ's
+        # `get_sq_flush` interface.  BAC now always owns both children, so
+        # the wiring is unconditional.
+        s.bpu.sq_flush_query //= s.ftq.get_sq_flush
 
         # --- Per-thread registered state (BAC v2 §2.1) ---------------------
         # R17: every construct initializer is mirrored exactly in the
@@ -274,6 +302,18 @@ class BACV2(Component):
         # and companion-less commit beats).
         s._state_pending_squash = [None] * s._cfg_num_threads
         s._next_pending_squash = [None] * s._cfg_num_threads
+        # cl_check: const_func
+        def _make_train_buffer() -> List[
+            List[Tuple[BranchResolve, bool]]
+        ]:
+            """ADR-0057 §6: per-thread (resolve, pinned) train buffers."""
+            return [[] for i in range(s._cfg_num_threads)]
+
+        # cl_check: const_func
+        def _make_train_companion_hold() -> List[Optional[BranchResolve]]:
+            """ADR-0057 ride-along: per-thread companion hold slots."""
+            return [None] * s._cfg_num_threads
+
         # ADR-0057 §6: the per-thread TRAINING BUFFER.  Commit presents
         # up to IssueWidth_Branch resolves per cycle machine-wide; BAC
         # filter-queries each against the BPU's live row (ADR-0050 D6),
@@ -284,9 +324,9 @@ class BACV2(Component):
         # arrival order; pinned = mispredict ∨ install-owing ∨
         # tage-owing (drop-oldest on enqueue-to-full selects ONLY
         # unpinned counter-write-only entries).
-        s._cfg_train_buf_depth = cfg_train_buf_depth
-        s._state_train_buffer = [[] for _ in range(s._cfg_num_threads)]
-        s._next_train_buffer = [[] for _ in range(s._cfg_num_threads)]
+        s._cfg_train_buf_depth = cfg.train_buf_depth
+        s._state_train_buffer = _make_train_buffer()
+        s._next_train_buffer = _make_train_buffer()
         # ADR-0057 train-path completion (ride-along): the companion
         # HOLD — one slot per thread on BAC's squash side.  A winning
         # squash's mispredict training resolve lives here between its
@@ -296,12 +336,8 @@ class BACV2(Component):
         # instead (its 6th element).  Being in this slot MEANS
         # awaiting-delivery.  The companion NEVER enters the train
         # buffer above.
-        s._state_train_companion_hold = [
-            None
-        ] * s._cfg_num_threads
-        s._next_train_companion_hold = [
-            None
-        ] * s._cfg_num_threads
+        s._state_train_companion_hold = _make_train_companion_hold()
+        s._next_train_companion_hold = _make_train_companion_hold()
         # ADR-0057 §6 census (state/next pairs, up_commit-committed).
         # Identity: presented == filtered_at_bac + drop_oldest +
         # drop_arrival + stale_drop + delivered + buffered_now
@@ -376,6 +412,8 @@ class BACV2(Component):
         # --- CallerIfcCL (outbound, BAC v2 §1.1/§1.2/§1.6) -----------------
         s.btb_window_req = CallerIfcCL(Type=None)
         s.predict_ft = CallerIfcCL(Type=None)
+        # BT3-A: the armed leg's caller twin (§1.8's accept port).
+        s.predict_ft_accept = CallerIfcCL(Type=None)
         s.update_req = CallerIfcCL(Type=None)
         s.squash_req = CallerIfcCL(Type=None)
         # ADR-0048 §1.7: the RESOLVE event's route to the BPU.  BAC is the only
@@ -418,6 +456,7 @@ class BACV2(Component):
 
         s.btb_window_req //= s.bpu.btb_window_req
         s.predict_ft //= s.bpu.predict_ft
+        s.predict_ft_accept //= s.bpu.predict_ft_accept
         s.update_req //= s.bpu.update_req
         s.squash_req //= s.bpu.squash_req
         # ADR-0048: by-name child connection, same pattern as the four above.
@@ -444,7 +483,7 @@ class BACV2(Component):
         # ONLY (R19/R_FV05).
         # =======================================================================
 
-        def _receive_tick_req(req):
+        def _receive_tick_req(req: BACBackwardCtrlBus):
             """Buffer this cycle's backward-control bundle (§1.7 tick_req_ifc)."""
             for tid in range(s._cfg_num_threads):
                 s._pending_tick_req[tid] = req
@@ -474,6 +513,16 @@ class BACV2(Component):
         )
         s.deactivate_thread_ifc = CalleeIfcCL(  # cl_check: allow=R20
             method=deactivate_thread, rdy=_deactivate_slot_rdy, Type=None
+        )
+
+        def _get_pending_squash(tid):
+            """The settled pending-squash slot for `tid` -- the BPU
+            forward-progress detector's squash conjunct, read through
+            its query port."""
+            return s._state_pending_squash[tid]
+
+        s.get_pending_squash = CalleeIfcCL(
+            method=_get_pending_squash, rdy=lambda: True, Type=None
         )
 
         def _hold_companion(tid, resolve):
@@ -535,8 +584,8 @@ class BACV2(Component):
             # remain and drain normally afterward.  This funnel is the
             # one issue point, so every squash leg (P1, P3a, retry)
             # clears exactly once, at issue.
-            _bb, _bpc = _squash_bound(anchor, payload)
-            _train_buffer_selective_clear(tid, _bb, _bpc)
+            _bb, _bpc, _bpc_valid = _squash_bound(anchor, payload)
+            _train_buffer_selective_clear(tid, _bb, _bpc, _bpc_valid)
             if companion is not None:
                 # Ride-along flip (C7): the selective clear above
                 # touched BUFFER entries only — the companion sits at
@@ -572,7 +621,7 @@ class BACV2(Component):
                 "causing instruction's row"
             )
             # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
-            assert s.bpu.hist_is_reachable(tid, val), (
+            assert s.bpu.is_reachable(tid, val), (
                 f"BACV2 {origin}: squash/resteer bb_idx={val} is not "
                 "reachable from head — the row is already released"
             )
@@ -610,7 +659,7 @@ class BACV2(Component):
             if latch is not None:
                 lat = int(latch)
                 # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
-                if lat >= 0 and s.bpu.hist_is_reachable(tid, lat):
+                if lat >= 0 and s.bpu.is_reachable(tid, lat):
                     return lat
             return _anchor_or_fail(
                 tid, latch, "P1 commit-origin type-0 (bc_bb_idx)"
@@ -642,13 +691,13 @@ class BACV2(Component):
             if latch is not None:
                 lat = int(latch)
                 # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
-                if lat >= 0 and s.bpu.hist_is_reachable(tid, lat):
+                if lat >= 0 and s.bpu.is_reachable(tid, lat):
                     return lat
             covered = s.ftq_bb_idx_covering(tid, pc)
             if covered is not None:
                 cov = int(covered)
                 # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
-                if cov >= 0 and s.bpu.hist_is_reachable(tid, cov):
+                if cov >= 0 and s.bpu.is_reachable(tid, cov):
                     return cov
             return _anchor_or_fail(
                 tid, latch, "P3a decode-origin type-0 (dec_bpu_bb_idx)"
@@ -816,7 +865,7 @@ class BACV2(Component):
                 _bb is None
                 or int(_bb) < 0
                 # cl_check: allow=R26  (child CallerIfcCL)
-                or not s.bpu.hist_is_reachable(tid, int(_bb))
+                or not s.bpu.is_reachable(tid, int(_bb))
             ):
                 s._next_train_companion_hold[tid] = None
                 s._next_bac_train_stale_drop += 1
@@ -850,7 +899,7 @@ class BACV2(Component):
                     _bb is None
                     or int(_bb) < 0
                     # cl_check: allow=R26  (child CallerIfcCL)
-                    or not s.bpu.hist_is_reachable(tid, int(_bb))
+                    or not s.bpu.is_reachable(tid, int(_bb))
                 ):
                     _buf.pop(0)
                     s._next_bac_train_stale_drop += 1
@@ -863,12 +912,17 @@ class BACV2(Component):
                 s._next_bac_train_delivered += 1
                 return
 
-        def _squash_bound(anchor, payload):
+        def _squash_bound(
+            anchor: int, payload: Optional[BPUSquashReq]
+        ) -> Tuple[int, int, bool]:
             """The selective-clear bound for an issuing squash: a
             corrective payload bounds at (its row, the branch's own
-            pc); anything else bounds at (anchor row, None) — the
+            pc); anything else bounds at (anchor row, no pc) — the
             whole anchor row is kept, matching hist_squash_to freeing
-            only strictly-younger rows."""
+            only strictly-younger rows.  R-6 (B.5): the bound pc rides
+            as (pc, pc_valid) — a shape without Optional elements,
+            because the Optional form's sentinel re-representation
+            cannot cross into the resolve port call."""
             if payload is not None:
                 if (
                     int(payload.bpu_squash_type)
@@ -877,11 +931,14 @@ class BACV2(Component):
                     return (
                         int(payload.bpu_squash_bb_idx),
                         int(payload.bpu_squash_pc),
+                        True,
                     )
-                return (int(payload.bpu_squash_bb_idx), None)
-            return (int(anchor), None)
+                return (int(payload.bpu_squash_bb_idx), 0, False)
+            return (int(anchor), 0, False)
 
-        def _train_buffer_selective_clear(tid, bound_bb_idx, bound_pc):
+        def _train_buffer_selective_clear(
+            tid: int, bound_bb_idx: int, bound_pc: int, bound_pc_valid: bool
+        ):
             """ADR-0057 §6 (Decision 15): clear from the thread's train
             buffer exactly the entries YOUNGER than the issuing
             squash's bound, counted in the stale class — the standing
@@ -900,14 +957,28 @@ class BACV2(Component):
             _cleared = 0
             for _entry in _buf:
                 _ev = _entry[0]
-                # cl_check: allow=R26  (child CallerIfcCL)
-                if s.bpu_resolve_entry_not_younger(
-                    tid,
-                    _ev.bc_resolve_bb_idx,
-                    _ev.bc_resolve_pc,
-                    bound_bb_idx,
-                    bound_pc,
-                ):
+                # R-6 (B.5): the bound pc crosses into the resolve port
+                # as a literal None on the invalid arm (the dialect
+                # narrows each arm; an Optional variable cannot cross).
+                if bound_pc_valid:
+                    # cl_check: allow=R26  (child CallerIfcCL)
+                    _not_younger = s.bpu_resolve_entry_not_younger(
+                        tid,
+                        _ev.bc_resolve_bb_idx,
+                        _ev.bc_resolve_pc,
+                        bound_bb_idx,
+                        bound_pc,
+                    )
+                else:
+                    # cl_check: allow=R26  (child CallerIfcCL)
+                    _not_younger = s.bpu_resolve_entry_not_younger(
+                        tid,
+                        _ev.bc_resolve_bb_idx,
+                        _ev.bc_resolve_pc,
+                        bound_bb_idx,
+                        None,
+                    )
+                if _not_younger:
                     _kept.append(_entry)
                 else:
                     _cleared += 1
@@ -1205,9 +1276,21 @@ class BACV2(Component):
             for _slot in tick_req.train_presentation:
                 if not _slot.valid or _slot.tid != tid:
                     continue
-                resolve = _slot.resolve
-                if resolve is None or not resolve.bc_resolve_valid:
+                _slot_resolve = _slot.resolve
+                if _slot_resolve is None or not _slot_resolve.bc_resolve_valid:
                     continue
+                # BT3-E: the guard above continues on None, so the
+                # resolve that reaches the training buffer is never
+                # None; the narrowing read states that at the
+                # producing site, under the declared bare type, so
+                # the buffered pair is born (BranchResolve, bool),
+                # the buffer's declared element (the BT2-2 idiom --
+                # the BranchResolve() arm restates the guard's own
+                # case and cannot be taken).
+                resolve: BranchResolve = (
+                    _slot_resolve if _slot_resolve is not None
+                    else BranchResolve()
+                )
                 s._next_bac_train_presented += 1
                 _anchor_or_fail(
                     tid,
@@ -1217,16 +1300,16 @@ class BACV2(Component):
                 # cl_check: allow=R26  (child CallerIfcCL)
                 _owed = s.bpu_train_filter_query(resolve)
                 if not (
-                    _owed["counter_write_owed"]
-                    or _owed["install_owed"]
-                    or _owed["tage_work_owed"]
+                    _owed.counter_write_owed
+                    or _owed.install_owed
+                    or _owed.tage_work_owed
                 ):
                     s._next_bac_train_filtered += 1
                     continue
                 _pinned = bool(
                     resolve.bc_resolve_mispredict
-                ) or bool(_owed["install_owed"]) or bool(
-                    _owed["tage_work_owed"]
+                ) or bool(_owed.install_owed) or bool(
+                    _owed.tage_work_owed
                 )
                 _tbuf = s._next_train_buffer[tid]
                 if len(_tbuf) >= s._cfg_train_buf_depth:
@@ -1254,16 +1337,16 @@ class BACV2(Component):
                     # installs nothing), so an arrival-dropped
                     # mispredict train is a real, counted loss, never
                     # a silent one.
-                    _victim = None
-                    _victim_pos = None
+                    _victim = -1
+                    _victim_pos = -1
                     for _vi in range(len(_tbuf)):
                         if _tbuf[_vi][1]:
                             continue
                         _pos = _tbuf[_vi][0].bc_resolve_alloc_pos
-                        if _victim is None or _pos < _victim_pos:
+                        if _victim < 0 or _pos < _victim_pos:
                             _victim = _vi
                             _victim_pos = _pos
-                    if _victim is None:
+                    if _victim < 0:
                         s._next_bac_train_drop_arrival += 1
                         continue
                     s._next_bac_train_drop_oldest += 1
@@ -1357,9 +1440,9 @@ class BACV2(Component):
                     # cl_check: allow=R26  (child CallerIfcCL)
                     _c_owed = s.bpu_train_filter_query(_companion)
                     if not (
-                        _c_owed["counter_write_owed"]
-                        or _c_owed["install_owed"]
-                        or _c_owed["tage_work_owed"]
+                        _c_owed.counter_write_owed
+                        or _c_owed.install_owed
+                        or _c_owed.tage_work_owed
                     ):
                         s._next_bac_train_filtered += 1
                         _companion = None
@@ -1704,7 +1787,14 @@ class BACV2(Component):
             # ring.  At `numThreads == 1` that is the same statement as the
             # per-thread level §1.8's row describes; a second thread makes the
             # coarser reading real, and that is what R20's waiver buys.
-            if not s.predict_ft.rdy():
+            # BT3-A: the guard asked is the called leg's --
+            # `predict_ft_accept.rdy()` armed (§1.8's `ready`),
+            # `predict_ft.rdy()` dark.
+            if s._cfg_l2_enable:
+                _predict_ready = s.predict_ft_accept.rdy()
+            else:
+                _predict_ready = s.predict_ft.rdy()
+            if not _predict_ready:
                 s._next_ready_hold_cycles += 1
                 # §1.8's `ready` is a level BAC reads before it issues, so a
                 # held cycle issues NOTHING — not even the window read, whose
@@ -1755,24 +1845,22 @@ class BACV2(Component):
             assert n <= s.cfg_ft_max_branches
 
             # --- PREDICT: once per FT, INCLUDING count == 0 (§1.6). ------------
-            presp = s.predict_ft(
-                BPUPredictFTReq(
-                    valid=True,
-                    tid=tid,
-                    start_pc=start_pc,
-                    window_base=wbase,
-                    count=n,
-                    records=recs,
-                )
+            _ft_req = BPUPredictFTReq(
+                valid=True,
+                tid=tid,
+                start_pc=start_pc,
+                window_base=wbase,
+                count=n,
+                records=recs,
             )
-            if presp is None or not presp.valid:
-                # hist_full reject = TRUE backpressure (§3.3/§4.5): emit NOTHING,
-                # hold `bacPC`, stay Running, end generation for the tick.  A
-                # fall-through FT through a rejected predict poisons the anchor
-                # chain and deadlocks, so it is never emitted.
-                return False
-
+            # BT3-A: BAC calls the leg its own configuration selects,
+            # and each leg's response is consumed in its own branch
+            # under its own name -- the two responses are distinct
+            # spec types (§1.1 vs §1.8) and never share a local.
             if s._cfg_l2_enable:
+                presp_a = s.predict_ft_accept(_ft_req)
+                if presp_a is None or not presp_a.valid:
+                    return False
                 # 2A.4' T2 §4.6: with the transport ARMED the response above is
                 # the PROVISIONAL one (BPU §1.8) — it ACCEPTED the window, it
                 # did not answer it.  Generation therefore advances
@@ -1788,14 +1876,22 @@ class BACV2(Component):
                 # leg stays because §1.8's response still carries the flag, and
                 # a refused lookahead must hold generation exactly as §4.5's
                 # reject holds the committed PC.
-                if not presp.accepted:
+                if not presp_a.accepted:
                     return False
                 s._next_lookaheadPC[tid] = (
-                    presp.pred_target
-                    if presp.terminal_idx >= 0
-                    else presp.end_pc
+                    presp_a.pred_target
+                    if presp_a.terminal_idx >= 0
+                    else presp_a.end_pc
                 )
                 s._next_windows_in_flight[tid] += 1
+                return False
+
+            presp = s.predict_ft(_ft_req)
+            if presp is None or not presp.valid:
+                # hist_full reject = TRUE backpressure (§3.3/§4.5): emit NOTHING,
+                # hold `bacPC`, stay Running, end generation for the tick.  A
+                # fall-through FT through a rejected predict poisons the anchor
+                # chain and deadlocks, so it is never emitted.
                 return False
 
             term = presp.terminal_idx
@@ -2198,12 +2294,8 @@ class BACV2(Component):
                 s._state_pending_squash = [None] * s._cfg_num_threads
                 s._next_pending_squash = [None] * s._cfg_num_threads
                 # R17: ADR-0057 §6 training buffer + census mirrors.
-                s._state_train_buffer = [
-                    [] for _ in range(s._cfg_num_threads)
-                ]
-                s._next_train_buffer = [
-                    [] for _ in range(s._cfg_num_threads)
-                ]
+                s._state_train_buffer = _make_train_buffer()
+                s._next_train_buffer = _make_train_buffer()
                 s._state_bac_train_presented = 0
                 s._next_bac_train_presented = 0
                 s._state_bac_train_filtered = 0
@@ -2217,12 +2309,8 @@ class BACV2(Component):
                 s._state_bac_train_delivered = 0
                 s._next_bac_train_delivered = 0
                 # R17: ride-along companion hold mirrors.
-                s._state_train_companion_hold = [
-                    None
-                ] * s._cfg_num_threads
-                s._next_train_companion_hold = [
-                    None
-                ] * s._cfg_num_threads
+                s._state_train_companion_hold = _make_train_companion_hold()
+                s._next_train_companion_hold = _make_train_companion_hold()
                 s._pending_tick_req = [None] * s._cfg_num_threads
                 s._pending_deactivate = [False] * s._cfg_num_threads
                 s._pending_squash_clear = [False] * s._cfg_num_threads

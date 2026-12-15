@@ -22,6 +22,7 @@ Tests verify (parent gray-box level):
 import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 import pytest
+from o3.interfaces.types import FaultInfo
 from conftest import make_lsq_parent
 from o3.params import O3Params as P
 from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp
@@ -77,7 +78,7 @@ class TestNormalLDACompletionFiresSbSetReg:
             f"sb_setReg must NOT fire before D-Cache response; got {sb_calls}"
         )
         # DTLB hit
-        dut.translate_result(0, 0x1000, 0, False, 0)
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()  # parent sets phys_addr on LQ entry
         assert sb_calls == [], (
             f"sb_setReg must NOT fire before D-Cache response; got {sb_calls}"
@@ -111,7 +112,7 @@ class TestNormalLDACompletionFiresSbSetReg:
             cluster_id=P.Cluster_Mem, iq_local_id=2,
         )
         dut.sim_tick()  # execute_load processed
-        dut.translate_result(0, 0x1000, 0, False, 0)
+        dut.translate_result(0, 0x1000, FaultInfo(), False, 0)
         dut.sim_tick()  # phys_addr set
         # Multiple ticks before D-Cache response — no fire
         dut.sim_tick(); dut.sim_tick()
@@ -204,7 +205,7 @@ class TestTranslationFaultLDAFiresSbSetReg:
         )
         # DTLB returns fault (non-zero fault code, 3rd positional arg).
         # Signature: translate_result(tag, paddr, fault, l1_hit, l1_data)
-        dut.translate_result(0, 0x1000, 0x42, False, 0)
+        dut.translate_result(0, 0x1000, FaultInfo(fault_valid=True, fault_code=0x42), False, 0)
         dut.sim_tick()  # parent up_process: fault path completes LQ entry
         # sb_setReg must fire on the fault completion cycle
         assert len(sb_calls) == 1, (

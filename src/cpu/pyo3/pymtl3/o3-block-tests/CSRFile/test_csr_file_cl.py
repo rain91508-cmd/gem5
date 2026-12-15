@@ -18,6 +18,7 @@ from pymtl3 import CalleeIfcCL
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import make_csr_file
+from o3.csr_file_cl import csr_state_read, csr_state_write
 from o3.params import O3Params as P
 
 
@@ -143,7 +144,7 @@ class TestMappedFflagsRead:
         _flat0 = P.FlatIndexBase_FFlags + 0
         # Write the 8-bit composite 0xAB (= frm 0b101 | fflags 0b01011) to
         # the committed phys fflags reg 0 (the reset arch mapping).
-        dut.fflags_write_0(_flat0, 0xAB)
+        dut.fflags_write[0](_flat0, 0xAB)
         dut.sim_tick()
         # Mapped read: fcsr composite view.
         assert dut.read(tid=0, csr_num=0x003) == 0xAB
@@ -162,8 +163,8 @@ class TestMappedFflagsRead:
         dut.fflags_arch_read.method.method = (
             lambda tid=0: P.FlatIndexBase_FFlags + 1
         )
-        dut.fflags_write_0(P.FlatIndexBase_FFlags + 0, 0x11)
-        dut.fflags_write_1(P.FlatIndexBase_FFlags + 1, 0x22)
+        dut.fflags_write[0](P.FlatIndexBase_FFlags + 0, 0x11)
+        dut.fflags_write[1](P.FlatIndexBase_FFlags + 1, 0x22)
         dut.sim_tick()
         assert dut.read(tid=0, csr_num=0x003) == 0x22
 
@@ -172,7 +173,7 @@ class TestMappedFflagsRead:
         land (successor of the retired two-writer-slot test)."""
         dut = make_csr_file()
         dut.write(tid=0, csr_num=0x340, value=0xDEADBEEF)
-        dut.fflags_write_0(P.FlatIndexBase_FFlags, 0xAB)
+        dut.fflags_write[0](P.FlatIndexBase_FFlags, 0xAB)
         # The WB pending slot is occupied → its rdy deasserts; the fflags
         # write port is a separate registered slot (2W per D9-1).
         assert dut.write.rdy() is False
@@ -360,10 +361,10 @@ class TestTriggerCSRs:
         dut.sim_tick()
         snap = dut.read_triggers(tid=0)
         assert len(snap) == 4
-        assert snap[0]["tdata1"] == store_val
-        assert snap[0]["tdata2"] == 0x80002000
+        assert snap[0].tdata1 == store_val
+        assert snap[0].tdata2 == 0x80002000
         # Slot 1 remains disabled.
-        assert snap[1]["tdata1"] == (0xF << 60)
+        assert snap[1].tdata1 == (0xF << 60)
 
     def test_reset_disables_all_triggers(self):
         """sim_reset() clears tselect and disables every slot."""
@@ -378,7 +379,7 @@ class TestTriggerCSRs:
         assert dut.read(tid=0, csr_num=0x7A2) == 0
         snap = dut.read_triggers(tid=0)
         for slot in snap:
-            assert slot["tdata1"] == (0xF << 60)
+            assert slot.tdata1 == (0xF << 60)
 
 
 class TestFpDirtySideEffect:
@@ -395,7 +396,7 @@ class TestFpDirtySideEffect:
         dut = make_csr_file()
         dut.fp_dirty(tid=0)
         dut.sim_tick()
-        raw = dut._state_csr[0][0x300]
+        raw = csr_state_read(dut._state_csr[0], 0x300)
         assert (raw >> 13) & 0x3 == 3  # FS = Dirty
         assert (raw >> 63) & 1 == 1  # SD derived at write (raw storage!)
         # Exact Spike-parity value: UXL=2/SXL=2 + FS=Dirty + SD.
@@ -405,10 +406,10 @@ class TestFpDirtySideEffect:
         dut = make_csr_file()
         # UXL=2/SXL=2, MPP=M(3), MPIE=1, MIE=1, FS=INITIAL(1).
         seed = 0xA00000000 | (3 << 11) | (1 << 7) | (1 << 3) | (1 << 13)
-        dut._state_csr[0][0x300] = seed
+        csr_state_write(dut._state_csr[0], 0x300, seed)
         dut.fp_dirty(tid=0)
         dut.sim_tick()
-        raw = dut._state_csr[0][0x300]
+        raw = csr_state_read(dut._state_csr[0], 0x300)
         # Only FS (14:13) and SD (63) move; every other field is preserved.
         assert raw == seed | 0x6000 | (1 << 63)
 
@@ -423,10 +424,10 @@ class TestFpDirtySideEffect:
         dut = make_csr_file()
         dut.fp_dirty(tid=0)
         dut.sim_tick()
-        raw1 = dut._state_csr[0][0x300]
+        raw1 = csr_state_read(dut._state_csr[0], 0x300)
         dut.fp_dirty(tid=0)
         dut.sim_tick()
-        raw2 = dut._state_csr[0][0x300]
+        raw2 = csr_state_read(dut._state_csr[0], 0x300)
         assert raw2 == raw1  # already Dirty — the RMW is idempotent
 
     def test_fp_dirty_pending_slot_carries_resolved_value(self):
@@ -540,15 +541,37 @@ class TestP16P17CsrWarlLegalization:
         assert dut.read(tid=0, csr_num=0x3B0) == 0x1234
 
     def test_pmpaddr_rlb_bypasses_lock(self):
-        """mseccfg.RLB set -> locked-entry writes land (lock bypass)."""
+        """mseccfg.RLB set -> locked-entry writes land (lock bypass).
+
+        Dict elimination F1 (Route D) re-bases the component-level
+        half of this test: mseccfg (0x747) is not a CSR of this
+        model — it is absent from _CSR_INFO (FUPool's legality
+        table traps guest accesses to it in the full core) and
+        Form B expanded gives it no storage slot, so the raw port
+        write that used to raise RLB through the dict form's
+        absorb-and-store is now DROPPED and the lock holds.  The
+        bypass itself is a pure function of the legalizer's rlb
+        input and is verified directly below.
+        """
+        from o3.csr_file_cl import legalize_pmpaddr_storage
+
         dut = make_csr_file()
         dut.write(tid=0, csr_num=0x3A0, value=0x80)  # entry 0: L=1
         dut.sim_tick()
-        dut.write(tid=0, csr_num=0x747, value=0x4)  # mseccfg.RLB (raw key)
+        dut.write(tid=0, csr_num=0x747, value=0x4)  # mseccfg.RLB: dropped
         dut.sim_tick()
         dut.write(tid=0, csr_num=0x3B0, value=0x5678)
         dut.sim_tick()
-        assert dut.read(tid=0, csr_num=0x3B0) == 0x5678
+        assert dut.read(tid=0, csr_num=0x3B0) == 0  # lock held
+        # The legalizer's RLB bypass, as a function of its input:
+        assert (
+            legalize_pmpaddr_storage(0, 0x5678, 0x80, 0, True, True)
+            == 0x5678
+        )
+        assert (
+            legalize_pmpaddr_storage(0, 0x5678, 0x80, 0, True, False)
+            == 0
+        )
 
     def test_mip_write_mask_0x222(self):
         """csrwi mip,2 stores 0x2 (SSIP writable; the mi-p-illegal @c111
@@ -563,7 +586,7 @@ class TestP16P17CsrWarlLegalization:
         """Non-writable mip bits (e.g. MTIP 0x80) are preserved from
         committed storage (Spike mip_csr_t write mask 0x222)."""
         dut = make_csr_file()
-        dut._state_csr[0][0x344] = 0x82  # MTIP set (device-sourced)
+        csr_state_write(dut._state_csr[0], 0x344, 0x82)  # MTIP set
         dut.write(tid=0, csr_num=0x344, value=0xFFFFFFFFFFFFFFFF)
         dut.sim_tick()
         assert dut.read(tid=0, csr_num=0x344) == 0x2A2  # 0x222 | 0x80

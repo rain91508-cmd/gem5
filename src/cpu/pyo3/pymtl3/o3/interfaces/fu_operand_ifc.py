@@ -23,13 +23,13 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
     TYPE_CHECKING,
 )
 
 from .fu_complete_ifc import WBInfo
-
-if TYPE_CHECKING:
-    from .iq_issue_ifc import MemUopType
+from .inst_snapshot_ifc import InstSnapshot
+from .iq_issue_ifc import MemUopType
 
 
 @dataclass
@@ -37,17 +37,27 @@ class FUOperandReq:
     """ReadOperand → FUPool Phase B compute request (Spec §1.1).
 
     One request per Execute-slot. FUPool latches the request into the
-    allocated FU's shift-register, calls inst.compute(operands_data),
-    then calls extract_results(result) to populate the completion bundle.
+    allocated FU's shift-register, computes the snapshot through the
+    static backend (sb_compute_or_fault), then calls
+    extract_results(result) to populate the completion bundle.
 
     Fields:
         valid:        request valid (non-squashed, non-faulted, predicate-true).
-        inst:         pyisa Instruction object reference (Python object, NOT
-                      a Bits wire). Carries decode-scope metadata + compute()
-                      method. ReadOperand dereferences instList_idx to obtain
-                      this reference (grilling session decision).
-        operands_data: packaged source operand values (MaxSrcRegs entries).
-                      FUPool indexes by the op's actual source count.
+        inst:         InstSnapshot reference (Python object, NOT a Bits
+                      wire). Carries the decode-scope metadata as flat
+                      fields (no pyisa back-reference — no-handle
+                      contract, 2026-12-06); FUPool computes it through
+                      the static backend. ReadOperand dereferences
+                      instList_idx to obtain this reference (grilling
+                      session decision).
+        operands_data: packaged source operand values in the
+                      dialect lane layout (the static-ISA
+                      compute's operand vector): scalar sources
+                      occupy one lane each; a vector source
+                      occupies VLEN//64 lanes, so the full
+                      layout is MaxSrcRegs x (VLEN//64) lanes
+                      (8 at VLEN=128). FUPool's compute reads
+                      the lanes its category's layout assigns.
         op_class:     instruction opClass (convenience mirror of inst.op_class;
                       used for cluster tagging, NOT for dispatch table indexing).
         seqnum:       instruction SeqNum (stored in completionSeqNum for
@@ -59,9 +69,23 @@ class FUOperandReq:
                       with squashed=True.
     """
     valid: bool = False
-    inst: object = None  # pyisa Instruction object (Python reference)
+    inst: Optional[InstSnapshot] = None  # the instruction's snapshot
     operands_data: List[int] = field(
-        default_factory=lambda: [0] * 4  # MaxSrcRegs
+        # Dialect lanes: MaxSrcRegs x (VLEN//64) = 4 x 2 at
+        # VLEN=128 (the V-2.5 pack writes all 8 lanes for
+        # vector categories; the compiled mirror's capacity
+        # is this default's length, so a shorter default
+        # silently drops the v0 / vec_src_2 lanes at the
+        # export surface). V-5 truth-up: the contract's
+        # true capacity is 11 -- the 8 dialect lanes
+        # [0..7], the scalar lane [8] (V-4c: the .vf FMA
+        # scalar, diverted past the vector lanes), and
+        # the vd pair [9..10] (V-5 item 3: the old-dest
+        # seed for the tail-undisturbed result). Capacity
+        # is a generation-time declaration in this
+        # toolchain (the compiled feed is sized from this
+        # default), so it is declared once, here.
+        default_factory=lambda: [0] * 11
     )
     op_class: str = "No_OpClass"
     seqnum: int = 0
@@ -71,7 +95,7 @@ class FUOperandReq:
     # ADR 0030: Mem micro-op routing info for FUPool->LSQ direct eff_addr.
     # Set by ReadOperandMem from IQIssueReq. FUPool copies to FUCompleteBundle
     # and uses uop_type to fire fu_complete_lsq_load/store at completion.
-    uop_type: "MemUopType" = None  # MemUopType.NONE/STA/STD/LDA
+    uop_type: MemUopType = None  # MemUopType.NONE/STA/STD/LDA
     lq_idx: int = -1               # for LDA: load queue index
     sq_idx: int = -1               # for STA: store queue index
     # P1 (plan-set 2026-09-05): ROB slot index of the instruction, carried
@@ -133,7 +157,7 @@ class FUOperandReq:
             valid=d.get("valid", False),
             inst=None,
             operands_data=[
-                int(x) for x in d.get("operands_data", [0] * 4)
+                int(x) for x in d.get("operands_data", [0] * 11)
             ],
             op_class=d.get("op_class", "No_OpClass"),
             seqnum=d.get("seqnum", 0),

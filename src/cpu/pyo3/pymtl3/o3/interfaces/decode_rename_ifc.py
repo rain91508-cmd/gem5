@@ -72,6 +72,12 @@ class DynInstDecodeRename:
     # upstream stage drives it today, so it rides defaulted
     # False until BAC is plumbed through.
     ri_inst_branch_confidence_high: bool = False
+    # P7: the ROB-assigned alloc position, stamped by Rename on
+    # the DR twin at ROB insert (rename_cl.py) because the
+    # serialize-hold path stores the queue object and its
+    # squash-survival test reads the position later. Declared
+    # here (it was a dynamic attribute in Python).
+    ri_inst_alloc_no: int = 0
     dr_inst_fault: int = 0
     # DECISION 1 (F3): faulting VA for a fetch fault (mtval no longer 0).
     dr_inst_fault_addr: int = 0
@@ -202,7 +208,11 @@ class DecodeToRenameReq:
     """Decode → Rename request (Section 3.1.4)"""
 
     dr_valid: List[bool] = field(default_factory=lambda: [False] * P.MaxWidth)
-    dr_insts: List[DynInstDecodeRename] = field(default_factory=list)
+    dr_insts: List[Optional[DynInstDecodeRename]] = field(
+        default_factory=lambda: [
+            DynInstDecodeRename() for _ in range(P.MaxWidth)
+        ]
+    )
     dr_size: int = 0
 
     def to_dict(self) -> Dict[str, Any]:

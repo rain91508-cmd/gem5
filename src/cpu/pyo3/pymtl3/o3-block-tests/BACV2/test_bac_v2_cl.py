@@ -46,6 +46,7 @@ from o3.interfaces.bpu_squash_ifc import (
     BPUSquashReq,
     BPUSquashResp,
 )
+from o3.bpred_unit_v2_cl import TrainFilterOwed
 from o3.interfaces.types import TermKind
 from pymtl3 import (
     CalleeIfcCL,
@@ -106,7 +107,7 @@ class StubBPU:
         s.resolve_calls = []
 
         # --- ADR-0057 §6 training-path reads ---
-        # filter_query_hook(ev) -> owed dict; None => everything owed
+        # filter_query_hook(ev) -> TrainFilterOwed; None => everything owed
         # (nothing BAC-filtered).  not_younger_hook(tid, bb, pc, bbb,
         # bpc) -> bool; None => True (the entry is in the drain prefix).
         s.filter_query_hook = None
@@ -264,13 +265,14 @@ def make_bac_v2(
     `frontend_cl.py:385`), which is what makes the finalize skid readable exactly
     one cycle after an accept — the latency every T2 pin below quotes.
     """
-    from o3.bac_v2_cl import BACV2
+    from o3.bac_v2_cl import BACV2, BACV2Cfg
+
 
     if bpu is None:
         bpu = StubBPU()
     if ftq is None:
         ftq = StubFTQ()
-    dut = BACV2(**kwargs)
+    dut = BACV2(cfg=BACV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (kwargs).items()}))
 
     # --- construct: real children built, F-72.1 attach runs --------------
     dut.elaborate()
@@ -328,6 +330,7 @@ def make_bac_v2(
     #     the child's own callee method stays untouched on its side of the
     #     net — only BAC's caller-side copy is replaced). ------------------
     orig_predict = dut.predict_ft.method.method
+    orig_predict_accept = dut.predict_ft_accept.method.method
 
     def _script_predict(req):
         bpu.predict_calls.append(req)
@@ -338,8 +341,17 @@ def make_bac_v2(
         bpu.predict_calls.append(req)
         return orig_predict(req)
 
+    def _record_predict_accept(req):
+        # BT3-A: the armed egress twin — record AND forward to the
+        # real BPU's accept leg (`predict_ft_accept`).
+        bpu.predict_calls.append(req)
+        return orig_predict_accept(req)
+
     dut.predict_ft.method.method = (
         _record_predict if real_predict else _script_predict
+    )
+    dut.predict_ft_accept.method.method = (
+        _record_predict_accept if real_predict else _script_predict
     )
 
     orig_window = dut.btb_window_req.method.method
@@ -375,11 +387,11 @@ def make_bac_v2(
     def _script_filter_query(ev):
         if bpu.filter_query_hook is not None:
             return bpu.filter_query_hook(ev)
-        return {
-            "counter_write_owed": True,
-            "install_owed": True,
-            "tage_work_owed": True,
-        }
+        return TrainFilterOwed(
+            counter_write_owed=True,
+            install_owed=True,
+            tage_work_owed=True,
+        )
 
     dut.bpu_train_filter_query.method.method = _script_filter_query
     dut.bpu_train_filter_query.rdy.method = lambda: True
@@ -541,9 +553,9 @@ class TestBACV2Construction:
 
         `cfg_bpu`/`cfg_ftq` injection is deleted; `dut.bpu`/`dut.ftq` must be
         the real components BAC constructs itself, and the F-72.1 squash-pair
-        attach must have run (previously impossible under this suite: the
-        StubBPU had no `attach_sq_pair_ftq`, so the guard skipped it and
-        `_sq_pair_ftq` stayed None — a count of 0 before).
+        wiring must have run (previously impossible under this suite: the
+        StubBPU had no `sq_flush_query` port, so the guard skipped it and
+        the query stayed unwired — a count of 0 before).
         """
         from o3.bpred_unit_v2_cl import BPredUnitV2CL
         from o3.ftq_cl import FTQCL
@@ -552,7 +564,8 @@ class TestBACV2Construction:
         dut = make_bac_v2(bpu=bpu, ftq=ftq)
         assert isinstance(dut.bpu, BPredUnitV2CL)
         assert isinstance(dut.ftq, FTQCL)
-        assert dut.bpu._sq_pair_ftq is dut.ftq
+        assert dut.bpu.sq_flush_query.rdy.method is not None
+        assert dut.bpu.sq_flush_query(0) == dut.ftq.get_sq_flush(0)
 
     def test_default_parameters_match_spec_9(self):
         """§9: FT_SIZE=32 (slot count 16), cfg_ft_max_branches=16, 1 FT/cycle."""

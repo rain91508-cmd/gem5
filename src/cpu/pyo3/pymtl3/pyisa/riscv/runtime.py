@@ -140,6 +140,7 @@ from .fp import (
 )
 
 # Import from extracted modules
+from .isa_config import VLEN
 from .riscv_isa import RiscvISA
 from .rvk import (
     _AES_INV_SBOX,
@@ -333,6 +334,19 @@ def StackPointerReg(machInst) -> int:
 def ReturnAddrReg(machInst) -> int:
     """Return the return address register index (x1)."""
     return 1
+
+
+def A0Reg(machInst) -> int:
+    """Return the a0 register index (x10). V-5d: the
+    fixed-register operand of the Cm_mv pair, in the
+    StackPointerReg constant-field form."""
+    return 10
+
+
+def A1Reg(machInst) -> int:
+    """Return the a1 register index (x11). V-5d: see
+    A0Reg."""
+    return 11
 
 
 def insertBits(dest: int, hi: int, lo: int, value: int) -> int:
@@ -736,6 +750,8 @@ class Instruction:
         _SPECIAL_REGS = {
             "StackPointerReg": 2,
             "ReturnAddrReg": 1,
+            "A0Reg": 10,
+            "A1Reg": 11,
         }
         if spec in _SPECIAL_REGS:
             return _SPECIAL_REGS[spec]
@@ -1894,7 +1910,7 @@ class VTYPE:
         return (vtype >> 6) & 0x1
 
     @staticmethod
-    def get_vlmax(vtype, vlen=128):
+    def get_vlmax(vtype, vlen=VLEN):
         """Get maximum vector length."""
         sew = VTYPE.get_sew(vtype)
         lmul = VTYPE.get_vflmul(vtype)
@@ -1961,7 +1977,7 @@ def get_sew_from_vtype(vtype):
     return VTYPE.get_sew(vtype)
 
 
-def get_vlmax(vtype, vlen=128):
+def get_vlmax(vtype, vlen=VLEN):
     """Get maximum vector length."""
     return VTYPE.get_vlmax(vtype, vlen)
 
@@ -2008,5 +2024,22 @@ def ctz64(x):
 
 
 def popCount(x):
-    """Count number of set bits (population count)."""
-    return bin(x).count("1")
+    """Count number of set bits (population count).
+
+    Width-safe: the count is taken over the low 64 bits with an
+    explicit shift loop.  The previous bin(x).count("1") form is
+    not width-safe in the Codon static backend -- bin() on a
+    value >= 2**63 counts the bits of the signed-i64
+    reinterpretation (popCount(0xffffffffffff8000) returned 1
+    instead of 49; rv64uzbb cpop test 5).  Every caller passes at
+    most 64 significant bits (cpop masks Rs1 to 64 bits, cpopw
+    extracts 32), so the mask below changes no legitimate input;
+    it only makes the helper correct for bit-63-set operands in
+    both the Python and Codon backends.
+    """
+    x &= 0xFFFFFFFFFFFFFFFF
+    count = 0
+    while x != 0:
+        count += x & 1
+        x >>= 1
+    return count

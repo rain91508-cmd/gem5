@@ -6,9 +6,11 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
+from .rename_types import RenameInstRecord
 from .types import PhysRegId, RegId
 
 
@@ -24,7 +26,7 @@ class RenameToIEWReq:
     ri_valid: List[bool] = field(
         default_factory=lambda: [False] * P.MaxWidth
     )
-    ri_insts: List[dict] = field(
+    ri_insts: List[Optional[RenameInstRecord]] = field(
         default_factory=lambda: [None] * P.MaxWidth
     )
     ri_size: int = 0
@@ -33,7 +35,7 @@ class RenameToIEWReq:
         return {
             "ri_valid": [bool(v) for v in self.ri_valid],
             "ri_insts": [
-                dict(d) if d is not None else None
+                d.to_dict() if d is not None else None
                 for d in self.ri_insts
             ],
             "ri_size": self.ri_size,
@@ -43,6 +45,9 @@ class RenameToIEWReq:
     def from_dict(cls, d: Dict[str, Any]) -> "RenameToIEWReq":
         return cls(
             ri_valid=d.get("ri_valid", [False] * P.MaxWidth),
-            ri_insts=d.get("ri_insts", [None] * P.MaxWidth),
+            ri_insts=[
+                RenameInstRecord.from_dict(x) if x is not None else None
+                for x in d.get("ri_insts", [None] * P.MaxWidth)
+            ],
             ri_size=d.get("ri_size", 0),
         )

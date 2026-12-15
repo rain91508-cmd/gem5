@@ -107,7 +107,7 @@ def make_free_list(**kwargs):
     Accepts short parameter names and translates to cfg_ prefixed names.
     Default config uses small phys reg counts for faster testing.
     """
-    from o3.free_list_cl import FreeListCL
+    from o3.free_list_cl import FreeListCL, FreeListCfg
 
     param_map = {
         "num_phys_regs_per_class": "cfg_num_phys_regs_per_class",
@@ -124,7 +124,7 @@ def make_free_list(**kwargs):
         "cfg_alloc_width": 16,
     }
     defaults.update(translated)
-    fl = FreeListCL(**defaults)
+    fl = FreeListCL(cfg=FreeListCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     fl.apply(DefaultPassGroup())
     fl.sim_reset()
     return fl
@@ -132,7 +132,7 @@ def make_free_list(**kwargs):
 
 def make_rename_map(**kwargs):
     """Create a RenameMapCL DUT with real pymtl3 simulation setup."""
-    from o3.rename_map_cl import RenameMapCL
+    from o3.rename_map_cl import RenameMapCL, RenameMapCfg
 
     param_map = {
         "num_phys_regs_per_class": "cfg_num_phys_regs_per_class",
@@ -151,7 +151,7 @@ def make_rename_map(**kwargs):
         "cfg_num_checkpoints": 8,
     }
     defaults.update(translated)
-    rmap = RenameMapCL(**defaults)
+    rmap = RenameMapCL(cfg=RenameMapCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     rmap.apply(DefaultPassGroup())
     rmap.sim_reset()
     return rmap
@@ -159,7 +159,7 @@ def make_rename_map(**kwargs):
 
 def make_rename(**kwargs):
     """Create a RenameCL DUT with real pymtl3 simulation setup."""
-    from o3.rename_cl import RenameCL
+    from o3.rename_cl import RenameCL, RenameCfg
 
     param_map = {
         "rename_width": "cfg_rename_width",
@@ -178,7 +178,7 @@ def make_rename(**kwargs):
         "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0, 1],
     }
     defaults.update(translated)
-    rename = RenameCL(**defaults)
+    rename = RenameCL(cfg=RenameCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     rename.apply(DefaultPassGroup())
     rename.sim_reset()
     return rename

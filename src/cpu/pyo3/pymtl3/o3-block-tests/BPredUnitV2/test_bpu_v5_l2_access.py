@@ -55,7 +55,8 @@ def build(**over):
     because every pin here is about the access path; the dark configuration is
     pinned by `test_bpu_v2_l2_config.py` and by the composed gate.
     """
-    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL, BPredUnitV2Cfg
+
 
     cfg = dict(
         cfg_cpred_type="gshare",
@@ -68,7 +69,7 @@ def build(**over):
         cfg_l2_enable=True,
     )
     cfg.update(over)
-    dut = BPredUnitV2CL(**cfg)
+    dut = BPredUnitV2CL(cfg=BPredUnitV2Cfg(**{k[4:] if k.startswith("cfg_") else k: v for k, v in (cfg).items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

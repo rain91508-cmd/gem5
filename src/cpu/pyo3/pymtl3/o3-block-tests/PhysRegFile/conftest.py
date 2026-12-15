@@ -83,11 +83,11 @@ def make_phys_reg_file(**kwargs):
 
     Spec reference: PhysRegFile_Block_Spec.md §1, §7.
     """
-    from o3.phys_reg_file_cl import PhysRegFileCL
+    from o3.phys_reg_file_cl import PhysRegFileCL, PhysRegFileCfg
 
     defaults = {}
     defaults.update(kwargs)
-    dut = PhysRegFileCL(**defaults)
+    dut = PhysRegFileCL(cfg=PhysRegFileCfg(**{k[4:] if k.startswith("cfg_") else k: (tuple(v) if k.endswith("_per_class") and isinstance(v, list) else v) for k, v in defaults.items()}))
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut

@@ -28,7 +28,10 @@ global history register.  Consequences, all normative here:
     H0 image even where the hash does not use one.
 """
 
+from dataclasses import dataclass
+
 from pymtl3 import *
+from typing import List, Optional
 
 from .interfaces.bpu_cpred_ifc_v2 import (
     CPredBatchLookupReq,
@@ -44,24 +47,26 @@ from .interfaces.bpu_cpred_ifc_v2 import (
     sat_in_dir,
     slot_fold_for,
 )
-from .storage_manager_cl import StorageManager
+from .storage_manager_cl import StorageManager, StorageManagerCfg
+from .tage_v2_cl import BPChkptEntry, WindowResult, _bp_ckpt_entry, path_folds
+
+
+@dataclass(frozen=True)
+class BimodalV2Cfg:
+    num_entries: int = 4096
+    inst_shift: int = 2
+    num_threads: int = 1
+    hist_depth: int = 64
+    num_banks: int = 1
+    port_class: str = "2R1W"
+    train_buf_depth: int = 2
 
 
 class BimodalV2CL(Component):
     """Bimodal conditional predictor (v2 port surface)."""
 
-    def construct(
-        s,
-        cfg_num_entries=4096,
-        cfg_inst_shift=2,
-        cfg_num_threads=1,
-        cfg_hist_depth=64,
-        cfg_max_pending_updates=None,
-        cfg_num_banks=1,
-        cfg_port_class="2R1W",
-        cfg_train_buf_depth=2,
-    ):
-        s._cfg_num_entries = cfg_num_entries
+    def construct(s, cfg: BimodalV2Cfg = BimodalV2Cfg()):
+        s._cfg_num_entries = cfg.num_entries
         # ADR-0050 D3 Phase A: the bank count was a hard-coded 1 here, with the
         # reason recorded below (`_counter_index` had no bank field, so a knob
         # would have reported banking the table does not perform). That premise
@@ -69,63 +74,63 @@ class BimodalV2CL(Component):
         # bank field is the PC's slot field, the fold lands strictly above it —
         # which is what makes §7.1's "per bank, both levels" one law for both
         # engines instead of an engine accident.
-        if cfg_num_entries & (cfg_num_entries - 1) != 0:
+        if cfg.num_entries & (cfg.num_entries - 1) != 0:
             raise ValueError(
-                f"cfg_num_entries must be a power of 2, got {cfg_num_entries}"
+                f"cfg_num_entries must be a power of 2, got {cfg.num_entries}"
             )
-        if cfg_num_banks & (cfg_num_banks - 1) != 0 or cfg_num_banks < 1:
+        if cfg.num_banks & (cfg.num_banks - 1) != 0 or cfg.num_banks < 1:
             raise ValueError(
-                f"cfg_num_banks must be a power of 2 >= 1, got {cfg_num_banks}"
+                f"cfg_num_banks must be a power of 2 >= 1, got {cfg.num_banks}"
             )
-        if cfg_num_banks > cfg_num_entries:
+        if cfg.num_banks > cfg.num_entries:
             raise ValueError(
-                f"cfg_num_banks ({cfg_num_banks}) cannot exceed "
-                f"cfg_num_entries ({cfg_num_entries})"
+                f"cfg_num_banks ({cfg.num_banks}) cannot exceed "
+                f"cfg_num_entries ({cfg.num_entries})"
             )
         # The width is derived by explicit halving, as gshare derives it: no `/`,
         # no `bit_length()` in this model's style.
         bank_bits = 0
-        _t = cfg_num_banks
+        _t = cfg.num_banks
         for _i in range(32):
             if _t > 1:
                 bank_bits = bank_bits + 1
                 _t = _t // 2
         s._cfg_bank_bits = bank_bits
-        s._cfg_bank_mask = cfg_num_banks - 1
+        s._cfg_bank_mask = cfg.num_banks - 1
         # ADR-0050 R10: the PORT CLASS is the second, independent fact about a
         # bank, and it is the reason `cfg_num_banks` alone never answered the
         # banking question. It is also why bimodal could not express a deferred
         # train before now: without a shared-port class there is no cycle in which
         # the read port is busy, so nothing can wait for it.
-        if cfg_port_class == "2R1W":
+        if cfg.port_class == "2R1W":
             s._cfg_read_ports = 2
             s._cfg_write_shares_port = False
-        elif cfg_port_class == "1RW":
+        elif cfg.port_class == "1RW":
             s._cfg_read_ports = 1
             s._cfg_write_shares_port = True
         else:
             raise ValueError(
-                f"cfg_port_class must be '2R1W' or '1RW', got {cfg_port_class!r} "
+                f"cfg_port_class must be '2R1W' or '1RW', got {cfg.port_class!r} "
                 "(ADR-0050 R10: the port class is ruled per level, so an unknown "
                 "name cannot be defaulted without picking an SRAM style)"
             )
-        s._cfg_port_class = cfg_port_class
+        s._cfg_port_class = cfg.port_class
         # ADR-0050 D3: the per-bank train buffer, the same structure gshare has.
         # Depth is per BANK (R3's `cpred_train_buf_depth`), power of two >= 1 — and
         # 1 stays legal because that is the depth the install-visibility gate needs
         # when there is no bypass, so a sweep must be able to sit on it.
         if (
-            cfg_train_buf_depth < 1
-            or (cfg_train_buf_depth & (cfg_train_buf_depth - 1)) != 0
+            cfg.train_buf_depth < 1
+            or (cfg.train_buf_depth & (cfg.train_buf_depth - 1)) != 0
         ):
             raise ValueError(
                 f"cfg_train_buf_depth must be a power of 2 >= 1, got "
-                f"{cfg_train_buf_depth} (ADR-0050 R3: the knob names a bank's "
+                f"{cfg.train_buf_depth} (ADR-0050 R3: the knob names a bank's "
                 "buffer, so a non-power-of-two would silently truncate the slot "
                 "arithmetic)"
             )
-        s._cfg_train_buf_depth = cfg_train_buf_depth
-        s._cfg_train_buf_entries = cfg_num_banks * cfg_train_buf_depth
+        s._cfg_train_buf_depth = cfg.train_buf_depth
+        s._cfg_train_buf_entries = cfg.num_banks * cfg.train_buf_depth
         # The queue is REAL STATE, not a pending latch: an entry can sit here for
         # more than one cycle and R1's bypass has to see it at any age. Slot fields
         # mirror `GshareV2CL` one for one, and the composition step is the
@@ -155,14 +160,13 @@ class BimodalV2CL(Component):
         s._next_train_buf_peak = 0
         s._state_bypass_hits = 0
         s._next_bypass_hits = 0
-        s._cfg_inst_shift = cfg_inst_shift
+        s._cfg_inst_shift = cfg.inst_shift
         # §1.6.2 / S21: the odd fold term, reduced into this table's addresses.
-        s._cfg_slot_fold = slot_fold_for(cfg_num_entries)
-        s._cfg_num_threads = cfg_num_threads
-        s._cfg_hist_depth = cfg_hist_depth
-        if cfg_max_pending_updates is None:
-            cfg_max_pending_updates = cfg_hist_depth + 4
-        s._cfg_max_pending_updates = cfg_max_pending_updates
+        s._cfg_slot_fold = slot_fold_for(cfg.num_entries)
+        s._cfg_num_threads = cfg.num_threads
+        s._cfg_hist_depth = cfg.hist_depth
+        _max_pending_updates = cfg.hist_depth + 4
+        s._cfg_max_pending_updates = _max_pending_updates
         # §7 `cfg_ft_max_branches` = 16 FT slots = the batch width.
         s._cfg_bl_max = 16
         # SPEC GAP (reported): §1.6.2's four request ports (`batch_lookup_req`,
@@ -177,10 +181,23 @@ class BimodalV2CL(Component):
 
         # --- Checkpoint storage (shared design; §2.2) ---
         s.chkpt = StorageManager(  # cl_check: allow=R30
-            cfg_depth=cfg_hist_depth,
-            cfg_num_threads=cfg_num_threads,
-            cfg_entry_factory=lambda: None,
-            cfg_max_allocs_per_cycle=8,
+            StorageManagerCfg(
+                depth=cfg.hist_depth,
+                num_threads=cfg.num_threads,
+                support_squash_at_idx=True,
+                max_allocs_per_cycle=8,
+                max_inserts_per_cycle=1,
+                max_squashes_per_cycle=1,
+                max_releases_per_cycle=1,
+                max_pops_per_cycle=1,
+                max_clears_per_cycle=1,
+                max_resets_per_cycle=1,
+                max_write_entries_per_cycle=1,
+                enable_peek_port=False,
+                max_peek_advances=1,
+                pair_tag="",
+            ),
+            cfg_entry_factory=_bp_ckpt_entry,
         )
 
         # NOTE: the SM-forwarding port is `chkpt_alloc_sm`, NOT `chkpt_alloc`:
@@ -209,30 +226,30 @@ class BimodalV2CL(Component):
         s.chkpt_is_full //= s.chkpt.is_full
 
         # --- Per-type pending buffers (R14a: one writer per type) ---
-        s._pending_train_req = [None] * cfg_max_pending_updates
+        s._pending_train_req = [None] * _max_pending_updates
         s._pending_train_count = 0
-        s._pending_squash_to_req = [None] * cfg_max_pending_updates
+        s._pending_squash_to_req = [None] * _max_pending_updates
         s._pending_squash_to_count = 0
-        s._pending_set_ghr = [None] * cfg_max_pending_updates
+        s._pending_set_ghr = [None] * _max_pending_updates
         s._pending_set_ghr_count = 0
         # 2A.6 T7b B2b: the two RETRY legs, same names and same shapes as
         # `GshareV2CL` — §1.6.2's frozen surface says the BPU composes either engine
         # without a per-engine port set. `retry_restore` is a LEVEL it must still
         # drain (a mark nobody clears is a mark that asserts on the second retry).
         s._pending_retry_restore = False
-        s._pending_fill_req = [None] * cfg_max_pending_updates
+        s._pending_fill_req = [None] * _max_pending_updates
         s._pending_fill_count = 0
 
         # --- Next-state shadows (written by @update_once, committed by
         #     @update_ff) ---
-        s._next_counters = [0] * cfg_num_entries
-        s._next_ghr = [0] * cfg_num_threads
+        s._next_counters = [0] * cfg.num_entries
+        s._next_ghr = [0] * cfg.num_threads
         # ADR-0050 D4 IN SHADOW — censuses only, no suppression (2A.8d).
         # Committed GHR image, per thread.  Bimodal does not feed the GHR
         # into its index; this image is the H0 a `chkpt_alloc` snapshots and a
         # `chkpt_ghr_at` reads back (§1.6.2).  Seeded in BOTH images on reset
         # (§3.7).
-        s._state_ghr = [0] * cfg_num_threads
+        s._state_ghr = [0] * cfg.num_threads
 
         # --- ADR-0050 D2: the per-bank PORT census --------------------------
         # Same four facts as `GshareV2CL`, same shape, so the two engines report
@@ -246,7 +263,7 @@ class BimodalV2CL(Component):
         # description. At the default of 1 bank every cell projects to bank 0 and
         # every number below is what it was before, which is the reduction the
         # port-surface pins hold.
-        s._cfg_num_banks = cfg_num_banks
+        s._cfg_num_banks = cfg.num_banks
         s._pending_batch_reads = [0] * s._cfg_num_banks
         s._pending_cell_reads = [0] * s._cfg_num_banks
         # A train is an RMW: `_do_train` reads the cell to compute the next value,
@@ -306,9 +323,9 @@ class BimodalV2CL(Component):
         # all inside one pass. A register would name LAST cycle's fills, which is
         # not the cycle the `fill -> update` law is about.
         s._ledger_idx = [0] * (
-            cfg_num_banks * cfg_max_pending_updates
+            cfg.num_banks * _max_pending_updates
         )  # cl_check: allow=R_VAR
-        s._ledger_n = [0] * cfg_num_banks  # cl_check: allow=R_VAR
+        s._ledger_n = [0] * cfg.num_banks  # cl_check: allow=R_VAR
         # The collision, finally counted at the OUTCOME. D5's whole argument is one
         # name per resource, and `fill_train_collisions` had been carrying a
         # bank-cycle count for what are two different fates for an occurrence: it
@@ -341,7 +358,7 @@ class BimodalV2CL(Component):
         # CalleeIfcCL method bodies (Layer 1 — combinational)
         # ------------------------------------------------------------------
 
-        def _update_hist_req_method(req):
+        def _update_hist_req_method(req: CPredUpdateHistReqV2):
             """NO-OP: bimodal has no GHR, so there is no consumer for the bit.
 
             §1.6.2 lists `update_hist_req` on the frozen surface, so the port
@@ -351,7 +368,7 @@ class BimodalV2CL(Component):
             """
             pass
 
-        def _advance_front_req_method(req):
+        def _advance_front_req_method(req: CPredUpdateHistReqV2):
             """NO-OP, for the same reason `_update_hist_req_method` is one.
 
             2A.6 T7b: ADR-0049 5 gives bimodal a FRONT history view only if it has
@@ -373,7 +390,7 @@ class BimodalV2CL(Component):
             """
             pass
 
-        def _fill_req_method(req):
+        def _fill_req_method(req: CPredFillReqV2):
             """Buffer one §3.9 cell install.
 
             `up_process`'s fill leg applies it BEFORE the arbitration, so a
@@ -409,7 +426,7 @@ class BimodalV2CL(Component):
                 and s._pending_squash_to_req is not None
             )
 
-        def _train_req_method(req):
+        def _train_req_method(req: CPredTrainReqV2):
             """Buffer a training request for `up_process`. Counter write ONLY.
 
             ADR-0048 §3.8 makes the resolve event the model's only train
@@ -456,7 +473,7 @@ class BimodalV2CL(Component):
             # BPU's `_do_squash` and release to its commit walk -- both already
             # issue it (`cpred_train_release_head`).
 
-        def _set_ghr_req_method(req):
+        def _set_ghr_req_method(req: CPredSetGhrReq):
             """Buffer `{g}` (corrective §3.4-3) for `up_process`."""
             slot = s._pending_set_ghr_count
             assert slot < s._cfg_max_pending_updates, (
@@ -466,7 +483,7 @@ class BimodalV2CL(Component):
             s._pending_set_ghr[slot] = req
             s._pending_set_ghr_count = slot + 1
 
-        def _squash_to_req_method(req):
+        def _squash_to_req_method(req: CPredSquashToReqV2):
             """Buffer `{ckpt_idx}`: truncate strictly-younger ONLY (F-6).
 
             No GHR field exists on the port (§1.6.2), so there is nothing to
@@ -574,15 +591,21 @@ class BimodalV2CL(Component):
             Type=CPredChkptAllocReq,
         )
         # The finalize's field update into the entry it just allocated.
+        def _chkpt_write_method(idx: int, data: BPChkptEntry):
+            return s._do_chkpt_write(idx, data)
+
         s.chkpt_write = CalleeIfcCL(
-            method=lambda idx, data: s._do_chkpt_write(idx, data),
+            method=_chkpt_write_method,
             rdy=lambda: s.chkpt_write_sm.rdy(),
             Type=None,
         )
 
         # Query set (debug / fv / drain; untyped, as v1).
+        def _curr_ghr(tid: int) -> int:
+            return s._state_ghr[tid]
+
         s.curr_ghr = CalleeIfcCL(
-            method=lambda tid: s._state_ghr[tid], rdy=lambda: True, Type=None
+            method=_curr_ghr, rdy=lambda: True, Type=None
         )
         s.chkpt_ghr_at = CalleeIfcCL(
             method=lambda tid, idx: s._chkpt_ghr_at(tid, idx),
@@ -618,7 +641,8 @@ class BimodalV2CL(Component):
             method=_counter_at_method, rdy=lambda: True, Type=None
         )
 
-        def _window_at_method(keys, count, ghr):
+        def _window_at_method(keys: List[int], count: int, ghr: int,
+                              path_mode: bool = False):
             """ADR-0050 R10: the window read, same port as `GshareV2CL.window_at`.
 
             `ghr` is accepted and ignored — bimodal's index is PC-only (§1.6.2),
@@ -626,6 +650,12 @@ class BimodalV2CL(Component):
             `tag_image` without knowing which engine it was given. §1.8 makes
             either engine a legal cPred-L2, so the surfaces must be interchangeable
             even where one of them has no use for an argument.
+
+            BT4 (companion to T3-alpha): `path_mode` is the same law one
+            parameter further — TAGE's `window_at` carries it (its window
+            read can be addressed by path), the BPU's TAGE-accept call
+            passes it positionally, and a combinational engine has no
+            path mode to select, so it is accepted and ignored here too.
 
             One bank (R10 leaves bimodal unbanked — `cfg_num_banks` is a gshare
             index rule), so the whole window is charged to bank 0: that IS the
@@ -654,8 +684,106 @@ class BimodalV2CL(Component):
         s.window_at = CalleeIfcCL(  # cl_check: allow=R20
             method=_window_at_method, rdy=lambda: True, Type=None
         )
+        def _flush_pipeline_method():
+            # BT3-A (latent surface completion): the BPU's cpred_l2
+            # surface is polymorphic over {gshare, bimodal, TAGE};
+            # the flush command belongs to the TAGE's pipelined
+            # stages, and this engine has none -- the command is
+            # accepted and does nothing, in the TAGE declaration's
+            # own shape (a command, always accepted).
+            pass
+
+        # cl_check: allow=R20  (the flush is a command: always accepted)
+        s.flush_pipeline = CalleeIfcCL(
+            Type=None, method=_flush_pipeline_method, rdy=lambda: True
+        )
+        def _finalize_path_method(keys):
+            # BT4 (T3-alpha, TAGE stage-port facade): the BPU's cpred_l2
+            # surface is polymorphic over {gshare, bimodal, TAGE}; the
+            # path commands belong to the TAGE's pipelined stages, and
+            # this engine has none -- the commands are accepted and do
+            # nothing, in the TAGE declaration's own shape.  Never
+            # called in this configuration in Python: every BPU call
+            # site is is_tage-guarded.
+            pass
+
+        def _retry_path_method():
+            pass
+
+        def _squash_path_method(ckpt, leading_keys, z_key):
+            pass
+
+        # cl_check: allow=R20  (a command: always accepted)
+        s.finalize_path = CalleeIfcCL(
+            Type=None, method=_finalize_path_method, rdy=lambda: True
+        )
+        # cl_check: allow=R20  (a command: always accepted)
+        s.retry_path = CalleeIfcCL(
+            Type=None, method=_retry_path_method, rdy=lambda: True
+        )
+        # cl_check: allow=R20  (a command: always accepted)
+        s.squash_path = CalleeIfcCL(
+            Type=None, method=_squash_path_method, rdy=lambda: True
+        )
+
+        def _make_window_result() -> Optional[WindowResult]:
+            # The stage-3 result slot, typed by this annotated factory
+            # (the M1 idiom): the slot's value is None on every cycle --
+            # a combinational predictor has no stage-3 result, ever --
+            # and None alone cannot carry the type the BPU's guarded
+            # reads demand, so the type is stated here, not invented.
+            return None
+
+        s._state_window_result = _make_window_result()
+
+        def _window_result_method():
+            return s._state_window_result
+
+        def _checkpoint_image_method():
+            # The folds of the zero path: a well-defined value of the
+            # exact type, computed by the TAGE module's own function.
+            return (0, path_folds(0))
+
+        s.window_result = CalleeIfcCL(
+            Type=None, method=_window_result_method, rdy=lambda: False
+        )
+        s.checkpoint_image = CalleeIfcCL(
+            Type=None, method=_checkpoint_image_method, rdy=lambda: False
+        )
+
+        def _window_accept_method(keys: List[int], count: int,
+                                  member_keys: List[int],
+                                  path_mode: bool = False):
+            # BT5 (T3-delta, cpred_l2 port split facade): the accept
+            # read is the TAGE window pipeline's entry; this engine
+            # is combinational and never accepts a TAGE window -- the
+            # port exists so the BPU's accept port has a stated home
+            # in every tree, and it refuses (rdy False).  Never
+            # called in this configuration in Python: the accept
+            # path is populated only by the TAGE accept leg.
+            pass
+
+        def _train_tage_method(key: int, taken: bool, ckpt_idx: int,
+                               d6_sat: bool = False) -> bool:
+            # BT5 (T3-delta) facade: the TAGE form of the training
+            # write -- four scalars with ADR-0050 D5's bool refusal.
+            # A non-TAGE engine's honest answer to a TAGE train is
+            # the refusal value itself: False, with rdy False.
+            return False
+
+        # cl_check: allow=R20  (a facade: never ready, never called here)
+        s.window_accept = CalleeIfcCL(
+            Type=None, method=_window_accept_method, rdy=lambda: False
+        )
+        # cl_check: allow=R20  (a facade: never ready, never called here)
+        s.train_tage = CalleeIfcCL(
+            Type=None, method=_train_tage_method, rdy=lambda: False
+        )
+        def _checkpoint_empty_req(tid: int) -> bool:
+            return s.chkpt_is_empty(tid)
+
         s.checkpoint_empty_req = CalleeIfcCL(
-            method=lambda tid: s.chkpt_is_empty(tid),
+            method=_checkpoint_empty_req,
             rdy=lambda: True,
             Type=None,
         )
@@ -663,7 +791,7 @@ class BimodalV2CL(Component):
             method=lambda tid: s.chkpt_head(tid), rdy=lambda: True, Type=None
         )
 
-        s._state_counters = [0] * cfg_num_entries
+        s._state_counters = [0] * cfg.num_entries
 
         # ------------------------------------------------------------------
         # @update_once — dispatch (Layer 4)
@@ -899,23 +1027,23 @@ class BimodalV2CL(Component):
         @update_ff
         def up_bimodal():
             if s.reset:
-                s._state_counters = [0] * cfg_num_entries
-                s._next_counters = [0] * cfg_num_entries
-                s._state_ghr = [0] * cfg_num_threads
-                s._next_ghr = [0] * cfg_num_threads
+                s._state_counters = [0] * cfg.num_entries
+                s._next_counters = [0] * cfg.num_entries
+                s._state_ghr = [0] * cfg.num_threads
+                s._next_ghr = [0] * cfg.num_threads
                 # §3.7 pending-op hygiene: a request buffered in the reset
                 # cycle must be DROPPED, not drained.  `@update_once` runs
                 # after the flip and re-applies the pending ops, so leaving
                 # them set would let a pre-flush train land in the shadow
                 # during the reset cycle itself.
-                s._pending_train_req = [None] * cfg_max_pending_updates
+                s._pending_train_req = [None] * _max_pending_updates
                 s._pending_train_count = 0
-                s._pending_squash_to_req = [None] * cfg_max_pending_updates
+                s._pending_squash_to_req = [None] * _max_pending_updates
                 s._pending_squash_to_count = 0
-                s._pending_set_ghr = [None] * cfg_max_pending_updates
+                s._pending_set_ghr = [None] * _max_pending_updates
                 s._pending_set_ghr_count = 0
                 s._pending_retry_restore = False
-                s._pending_fill_req = [None] * cfg_max_pending_updates
+                s._pending_fill_req = [None] * _max_pending_updates
                 s._pending_fill_count = 0
                 # R17: the reset arm restates `construct` exactly, census
                 # included — a port census that survives a reset reports a run
@@ -1071,7 +1199,9 @@ class BimodalV2CL(Component):
         the `{ghr}` the port was given, stored with the `valid` flag as a
         pair — the same shape v1 uses with its `{valid, tid, ghr}` entry.
         """
-        return s.chkpt_alloc_sm(s._cfg_tid_implicit, (True, ghr))
+        return s.chkpt_alloc_sm(
+            s._cfg_tid_implicit, BPChkptEntry(valid=True, ghr=ghr)
+        )
 
     def _do_chkpt_write(s, idx, data):
         """Complete an allocated checkpoint entry (TAGE terminal/path map).
@@ -1499,16 +1629,16 @@ class BimodalV2CL(Component):
         """Stored H0 image at `idx`, or None when the slot is not live."""
         if 0 <= idx < s.chkpt_depth():
             entry = s.chkpt_get_by_index(idx)
-            if entry is not None and entry[0]:
-                return entry[1]
+            if entry is not None and entry.valid:
+                return entry.ghr
         return None
 
     def _chkpt_payload_at(s, tid, idx):
         """The TAGE map stored at `idx`, or None (bimodal carries the prefix)."""
         if 0 <= idx < s.chkpt_depth():
             entry = s.chkpt_get_by_index(idx)
-            if entry is not None and entry[0] and len(entry) >= 3:
-                return entry[2]
+            if entry is not None and entry.valid and entry.ckpt is not None:
+                return entry.ckpt
         return None
 
     def _counter_index(s, key):

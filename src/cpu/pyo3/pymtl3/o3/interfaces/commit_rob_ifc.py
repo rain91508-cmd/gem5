@@ -689,7 +689,13 @@ class ROBHeadInst:
     # 2, from the shared oldest-non-squashed-fault slot). Commit applies it
     # via csr_file.trap_write(tid, dict) at the §3.6 fault-taken point.
     # None = no per-CSR update (e.g. fetch faults set at ROB insert).
-    robhi_trap_updates: dict = None
+    robhi_trap_prv: Optional[int] = None
+    robhi_trap_mstatus: Optional[int] = None
+    # V-2.6: the vsetvl writeback pair, flattened from the
+    # entry's trap_updates dict (0xC20/0xC21) by the ROB. None =
+    # no vl/vtype update (every benign instruction but vsetvl).
+    robhi_trap_vl: Optional[int] = None
+    robhi_trap_vtype: Optional[int] = None
     robhi_branch_type: int = 0
     robhi_is_uncond: bool = False
 
@@ -734,11 +740,10 @@ class ROBHeadInst:
             "robhi_dest_fflags_val": _u64(self.robhi_dest_fflags_val),
             "robhi_branch_type": self.robhi_branch_type & 0x7,
             "robhi_is_uncond": bool(self.robhi_is_uncond),
-            "robhi_trap_updates": (
-                dict(self.robhi_trap_updates)
-                if self.robhi_trap_updates
-                else None
-            ),
+            "robhi_trap_prv": self.robhi_trap_prv,
+            "robhi_trap_mstatus": self.robhi_trap_mstatus,
+            "robhi_trap_vl": self.robhi_trap_vl,
+            "robhi_trap_vtype": self.robhi_trap_vtype,
         }
 
     @classmethod
@@ -798,11 +803,10 @@ class ROBHeadInst:
             robhi_dest_fflags_val=d.get("robhi_dest_fflags_val", 0),
             robhi_branch_type=d.get("robhi_branch_type", 0),
             robhi_is_uncond=d.get("robhi_is_uncond", False),
-            robhi_trap_updates=(
-                dict(d["robhi_trap_updates"])
-                if d.get("robhi_trap_updates")
-                else None
-            ),
+            robhi_trap_prv=d.get("robhi_trap_prv", None),
+            robhi_trap_mstatus=d.get("robhi_trap_mstatus", None),
+            robhi_trap_vl=d.get("robhi_trap_vl", None),
+            robhi_trap_vtype=d.get("robhi_trap_vtype", None),
         )
 
 
@@ -955,3 +959,37 @@ class ROBToCommitResp:
             ),
             rob_clear_can_commit_ack=d.get("rob_clear_can_commit_ack", False),
         )
+
+
+# ---------------------------------------------------------------------------
+# SRE payloads -- ADR 0034 §2/§6 rob_sre_query + IQ shadow contract
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SreQueryEntry:
+    """One SRE as exported by ``rob_sre_query`` (per-thread row entry).
+
+    ``boundary`` mirrors ``boundary_pos`` (the seqnum-era name kept for
+    the consumers that still read it).
+    """
+
+    state: int = 0
+    boundary: int = 0
+    boundary_pos: int = 0
+
+
+@dataclass
+class SreThreadShadow:
+    """Per-thread ``rob_sre_query`` return: the SRE row plus the
+    thread's position meta (alloc counter / tail / ring size)."""
+
+    # 4 = the ROB's cfg_num_sres (rob_sre_query builds a row of
+    # exactly cfg_num_sres entries; every construct site in the
+    # tree uses the default 4).
+    sres: List[Optional[SreQueryEntry]] = field(
+        default_factory=lambda: [SreQueryEntry() for _ in range(4)]
+    )
+    alloc_count: int = 0
+    tail_ptr: int = 0
+    max_entries: int = 0
