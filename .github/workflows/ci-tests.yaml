@@ -390,9 +390,16 @@ jobs:
     # without it -- compute_or_fault asserts on the first executed
     # instruction. One job compiles it from the checked-in
     # static_isa.codon (build_static_isa.sh, Codon pinned to 0.20.8) and
-    # hands it to the -p-/-v- jobs as an artifact, mirroring the ELF
-    # flow above; the consumers drop it at the loader's default path,
-    # pymtl3/pyisa/out/riscv/, next to the checked-in abi.json.
+    # hands it to the -p-/-v-/block-tests jobs as an artifact, mirroring
+    # the ELF flow above; the consumers drop it at the loader's default
+    # path, pymtl3/pyisa/out/riscv/, next to the checked-in abi.json.
+    # The script makes the product portable -- a bare codon build
+    # bakes an absolute RUNPATH to the build machine's Codon install
+    # and loads nowhere else (run 49430436260) -- by bundling the
+    # Codon runtime closure beside the library, rewriting rpaths to
+    # $ORIGIN, and load-checking the result under consumer conditions,
+    # so the artifact below carries the whole product, not just the
+    # library.
     pyo3-static-isa-build:
         name: pyo3 / build Codon static-ISA library
         runs-on: ubuntu-24.04
@@ -418,6 +425,17 @@ jobs:
                   echo "$RUNNER_TEMP/codon/bin" >> "$GITHUB_PATH"
                   "$RUNNER_TEMP/codon/bin/codon" --version
 
+            - name: Install patchelf
+              run: |
+                  # build_static_isa.sh rewrites the product's rpaths
+                  # to $ORIGIN with patchelf and refuses to run
+                  # without it.
+                  if ! command -v patchelf >/dev/null 2>&1; then
+                      sudo apt-get update
+                      sudo apt-get install -y patchelf
+                  fi
+                  patchelf --version
+
             - name: Build libstatic_isa.so
               working-directory: src/cpu/pyo3
               run: ./build_static_isa.sh
@@ -425,7 +443,7 @@ jobs:
             - uses: actions/upload-artifact@v4
               with:
                   name: pyo3-static-isa
-                  path: src/cpu/pyo3/pymtl3/pyisa/out/riscv/libstatic_isa.so
+                  path: src/cpu/pyo3/pymtl3/pyisa/out/riscv/*.so*
                   retention-days: 7
                   if-no-files-found: error
 
