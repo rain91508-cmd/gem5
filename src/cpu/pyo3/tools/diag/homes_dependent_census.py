@@ -39,9 +39,11 @@ incl. id-less bullets.
 What this gate checks per ruling
 --------------------------------
   * NO HOMES CLAUSE — a ruling with no `Homes:` clause fails.
-  * VACUOUS — a ruling with zero extractable identifiers fails. A check that
-    examines nothing must never exit 0: it cannot distinguish "all dependents
-    listed" from "nothing was checked".
+  * VACUOUS — a ruling with zero extractable identifiers is verified by
+    CITE instead (ruled 2026-12-03): every `Homes:` section must cite the
+    ruling id. A ruling with neither identifiers nor a cite token fails:
+    a check that examines nothing must never exit 0 — it cannot distinguish
+    "all dependents listed" from "nothing was checked".
   * UNLISTED DEPENDENT — a file that states a rule about one of the ruling's
     identifiers but is neither named in its `Homes:` clause nor recorded as
     not-a-dependent fails. `NOT dependents` / `NOT a dependent: X` text is
@@ -640,12 +642,14 @@ def section_span(text: str, target: str) -> tuple[str | None, str | None]:
             return got
 
 
-ID_TOKEN_RE = re.compile(r"G-\d+|M\d+|R\d+|g-[A-Za-z][A-Za-z0-9-]*|`([^`]+)`")
+ID_TOKEN_RE = re.compile(r"G-\d+|M\d+|R\d+|F\d+-[A-Z]|g-[A-Za-z][A-Za-z0-9-]*|`([^`]+)`")
 
 
 def ruling_id_tokens(rid: str) -> list[str]:
     """Cite tokens a section may carry the ruling by (`G-1`, `R1`, `g-15`,
-    a backticked name like `accept_vec_uop`)."""
+    `F1-B` — the compound §14 form whose bracket alias `[g-22]` yields no
+    token, so the primary id itself must be one — or a backticked name
+    like `accept_vec_uop`)."""
     return [(m.group(1) or m.group(0)) for m in ID_TOKEN_RE.finditer(rid)]
 
 
@@ -732,8 +736,30 @@ def main() -> int:
             unlisted_total += 1
             continue
         if not ids:
-            # Vacuous: a check over zero identifiers proves nothing and must
-            # fail, not pass silently on an empty checked set.
+            # Zero identifiers: fall back to CITE verification (ruled
+            # 2026-12-03) — a ruling written in plain prose (G-64) is still
+            # checkable if every Homes section cites its id. Only a ruling
+            # with neither identifiers nor a cite token is VACUOUS: a check
+            # over nothing proves nothing and must fail, not pass silently.
+            id_tokens = ruling_id_tokens(r["id"])
+            entries = parse_homes_entries(r["homes"])
+            if id_tokens and entries:
+                defects, unvalidated = validate_homes_sections(
+                    entries, [], id_tokens, files, contents)
+                section_defects_total += len(defects)
+                report.append({
+                    "ruling": r["id"], "homes": r["homes"][:120],
+                    "listed_files": sorted(listed),
+                    "not_dependents": sorted(nd_whole),
+                    "not_dependent_sections": [{"file_stem": s, "section": sec}
+                                               for (s, sec) in sorted(nd_sect)],
+                    "identifiers_checked": 0,
+                    "ambient_dropped": [], "ambient_identifiers": [],
+                    "dependents": [], "test_obligations": [],
+                    "homes_section_defects": defects,
+                    "homes_section_unvalidated": unvalidated,
+                })
+                continue
             report.append({"ruling": r["id"], "homes": r["homes"][:120],
                            "flag": "VACUOUS — no identifiers to check",
                            "identifiers_checked": 0, "dependents": []})
