@@ -141,6 +141,12 @@ class BareMetalServices:
             )
         self._dcache_load_pending = []
         self._dcache_store_pending = []
+        # Deferred Svadu A/D writebacks (freshness gate; see
+        # _pte_wb_overlay): pte_spa -> {"value", "keys", "data_page"}.
+        self._pte_wb_pending = {}
+        # ((tid, pagefold), cgen) of the walk process_tlb is
+        # currently serving, else None.
+        self._walk_capture = None
         self._dcache_load_resp_fifo = []
         self._dcache_store_resp_fifo = []
         self.state_va_probe_phase = 0
@@ -361,10 +367,12 @@ class BareMetalServices:
 
     def dcache_load_pa(self, req):
         self._trace_req("lsq_dcache_load_pa_req", (req,))
+        self._flush_pte_wb_for_access(req.paddr, req.size, True)
         self._dcache_load_pending.append(req)
 
     def dcache_store_pa(self, req):
         self._trace_req("lsq_dcache_store_pa_req", (req,))
+        self._flush_pte_wb_for_access(req.phys_addr, req.size, False)
         self._dcache_store_pending.append(req)
 
     def va_probe_req(self, req):
@@ -391,6 +399,27 @@ class BareMetalServices:
         # — so the pair completes once without any action here.
         pass
 
+    @staticmethod
+    def _capture_key_of(req, token):
+        """The capture identity + generation a DTLB request carries,
+        decoded from its tlb_hint token (see dtlb_probe_cl: token =
+        ((cgen+1)<<44) | (pagefold<<12) | (ident+1), pagefold =
+        vaddr>>12): returns ((tid, pagefold), cgen), or None for an
+        unstamped request (token 0 -- the legacy no-capture
+        sentinel), whose walks keep the legacy immediate-writeback
+        behavior.  The token's ident field is per-capture unique
+        (the re-issued hsv.w request in the svadu timeline carries
+        ident 62 -> 96), so it cannot identify a re-issued capture;
+        the identity is the translation target (tid, pagefold) and
+        cgen -- the capture's translation-CSR generation, the same
+        axis the D-side consumer's capture-stale check uses -- is
+        the freshness order."""
+        if not token:
+            return None
+        cgen = (token >> 44) - 1
+        pagefold = (token >> 12) & 0xFFFFFFFF
+        return ((req.dtlb_req_tid, pagefold), cgen)
+
     def process_tlb(self):
         # Batch 5 (multi-port DTLB): the core's dtlb_resp is a dict
         # queue now (DTLBProbeCL.pending_dtlb_resps) and up_process
@@ -407,7 +436,14 @@ class BareMetalServices:
             # — the capture tie is echoed unchanged on the response.
             req, _token, _era = _pend
             if fired < self._cfg_dtlb_ports:
-                paddr, fault_info = self._sv39_walk(req)
+                cap = self._capture_key_of(req, _token)
+                if cap is not None:
+                    self._drop_superseded_pte_wb(cap[0], cap[1])
+                self._walk_capture = cap
+                try:
+                    paddr, fault_info = self._sv39_walk(req)
+                finally:
+                    self._walk_capture = None
                 # G10-5 wave-2: build the response through the
                 # DTLBToLSQResp dataclass (payload-shape carrier,
                 # mirroring LSQToDTLBReq on the request side);
@@ -698,6 +734,8 @@ class BareMetalServices:
             self.state_va_probe_phase = 0
             self.state_va_probe_tag = 0
             self._va_probe_fifo.clear()
+            self._pte_wb_pending.clear()
+            self._walk_capture = None
         else:
             # Decrement countdowns in all response FIFOs.  ROUND-2 FIX:
             # do not decrement below 0 — the icache_resp fifo now holds
@@ -736,6 +774,104 @@ class BareMetalServices:
                 self.state_va_probe_phase = 0
                 if self._va_probe_fifo:
                     self._va_probe_fifo.pop(0)
+
+    # --- deferred Svadu A/D writeback (freshness gate) ----------
+    #
+    # A two-stage walk's Svadu A/D writeback is an architecturally
+    # visible memory side effect: once it lands, every later reader
+    # sees the updated PTE.  The capture a request carries can be
+    # STALE -- the model re-issues the translation under a fresh
+    # capture and discards the stale request's result, but a
+    # writeback already performed under the stale capture cannot be
+    # discarded the same way.  (Hypervisor svadu tests: the first
+    # hsv.w translation request was captured with hgatp=0; the
+    # walker performed the writeback under that bare capture, the
+    # A/D bits landed, and the re-issued request's walk then saw
+    # them set and faulted on the data access instead of on the
+    # G-stage write denial -- wrong fault, mtval2 = 0.)
+    #
+    # So a writeback produced by a process_tlb-served walk is not
+    # written to memory at walk time.  It is registered here as a
+    # pending implicit update, keyed by the PTE's SPA and vouched
+    # for by the capture key(s) that produced or consumed it:
+    #
+    #   * PTE reads in every walker consult the pending table
+    #     (overlay), so the update is visible to translations
+    #     exactly as if it had landed -- and a walk that reads
+    #     through the overlay adopts (vouches for) the entry under
+    #     its own capture.
+    #   * A fresher request for the same capture identity
+    #     SUPERSEDES: serving it first drops the older generation's
+    #     vouch from every pending entry, and an entry left with no
+    #     vouching capture is dropped -- its writeback never lands.
+    #     That is what retires the stale hsv.w writeback: the
+    #     re-issued request is served before any data access
+    #     consumes the entry, and the fresh walk then faults on the
+    #     G-stage write denial before any writeback of its own.
+    #   * The entry lands in memory (flush) when the data access it
+    #     belongs to is actually issued on the D-cache PA path --
+    #     the implicit store is architecturally prior to the access
+    #     that needed the translation -- or when a load reads the
+    #     PTE itself.  An explicit store overlapping the PTE drops
+    #     the entry instead: the store's data replaces the PTE.
+    #
+    # Walks invoked directly (not served by process_tlb) carry no
+    # capture context: their writeback lands immediately, exactly
+    # as before.
+    def _pte_wb_overlay(self, addr):
+        """Pending Svadu writeback value for addr, or None."""
+        ent = self._pte_wb_pending.get(addr)
+        if ent is None:
+            return None
+        if self._walk_capture is not None:
+            key, cgen = self._walk_capture
+            ent["keys"][key] = cgen
+        return ent["value"]
+
+    def _register_pte_wb(self, pte_spa, value, data_page):
+        key, cgen = self._walk_capture
+        ent = self._pte_wb_pending.get(pte_spa)
+        if ent is None:
+            ent = {"value": value, "keys": {}, "data_page": None}
+            self._pte_wb_pending[pte_spa] = ent
+        ent["value"] = value
+        ent["keys"][key] = cgen
+        if data_page is not None:
+            ent["data_page"] = data_page
+
+    def _drop_superseded_pte_wb(self, key, cgen):
+        """Drop vouches held by older generations of capture `key`:
+        a request under (key, cgen) supersedes them, so a pending
+        writeback vouched for only by those generations is stale
+        and must never land."""
+        for pte_spa in list(self._pte_wb_pending):
+            ent = self._pte_wb_pending[pte_spa]
+            old = ent["keys"].get(key)
+            if old is not None and old < cgen:
+                del ent["keys"][key]
+                if not ent["keys"]:
+                    del self._pte_wb_pending[pte_spa]
+
+    def _flush_pte_wb_for_access(self, paddr, size, is_load):
+        """Land the pending Svadu writebacks a real access consumes:
+        entries whose translation this access uses (same data page)
+        flush before it; a load of the PTE itself flushes its
+        entry; an explicit store overlapping the PTE drops the
+        entry (the store's data supersedes the implicit update)."""
+        if not self._pte_wb_pending:
+            return
+        lo = self._norm_addr(paddr)
+        page = lo >> 12
+        hi = lo + max(size, 1)
+        for pte_spa in list(self._pte_wb_pending):
+            ent = self._pte_wb_pending[pte_spa]
+            if ent["data_page"] is not None and ent["data_page"] == page:
+                self.mem_write(pte_spa, 8, ent["value"])
+                del self._pte_wb_pending[pte_spa]
+            elif lo < pte_spa + 8 and pte_spa < hi:
+                if is_load:
+                    self.mem_write(pte_spa, 8, ent["value"])
+                del self._pte_wb_pending[pte_spa]
 
     def _sv39_walk(self, req):
         from o3.interfaces.types import FaultInfo
@@ -807,6 +943,8 @@ class BareMetalServices:
             # stores buffered in the TB D-Cache store path must be visible to
             # this PTE read even before writeback (see _dcache_fwd_probe).
             pte = self._fwd_probe(pte_paddr)
+            if pte is None:
+                pte = self._pte_wb_overlay(pte_paddr)
             if pte is None:
                 pte = self.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
             else:
@@ -890,6 +1028,9 @@ class BareMetalServices:
         # through the G-stage (faulting when the G-stage PTE denies write);
         # with HADE=0 no A/D writeback happens (the dirty.S D-bit stays clear).
         hade = bool(req.dtlb_req_hade_m) or bool(req.dtlb_req_hade_h)
+        # Svadu writebacks produced by this walk, deferred under a
+        # capture (freshness gate); registered at the walk's exits.
+        wb_stash = []
         # Guest-page-fault mcause (riscv-tests encoding.h): 0x15 load,
         # 0x17 store.  mtinst/htinst virtualized encoding: 0x3000 load,
         # 0x3020 store.
@@ -936,6 +1077,8 @@ class BareMetalServices:
                 # latent bug class as the single-stage walker: a pending
                 # D-Cache store to this G-stage PTE must be visible here.
                 pte = self._fwd_probe(pte_paddr)
+                if pte is None:
+                    pte = self._pte_wb_overlay(pte_paddr)
                 if pte is None:
                     pte = self.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
                 else:
@@ -1004,6 +1147,8 @@ class BareMetalServices:
                 # VS-stage PTE fetch must see pending D-Cache stores too.
                 pte = self._fwd_probe(pte_spa)
                 if pte is None:
+                    pte = self._pte_wb_overlay(pte_spa)
+                if pte is None:
                     pte = self.mem_read(pte_spa, 8) & ((1 << 64) - 1)
                 else:
                     pte &= (1 << 64) - 1
@@ -1061,8 +1206,14 @@ class BareMetalServices:
                     _, gfi_wb = _gwalk(pte_gpa, need_write=True)
                     if gfi_wb.fault_valid:
                         return (0, _gfault(pte_gpa >> 2))
-                    # Writeback succeeded: set the A/D bits in memory.
-                    self.mem_write(pte_spa, 8, pte | ad)
+                    # Writeback succeeded: set the A/D bits.  Under
+                    # a capture the update is deferred (freshness
+                    # gate -- see _pte_wb_overlay); a direct walk
+                    # writes it to memory immediately, as before.
+                    if self._walk_capture is None:
+                        self.mem_write(pte_spa, 8, pte | ad)
+                    else:
+                        wb_stash.append((pte_spa, pte | ad))
                 break
             if gpa is None:
                 # VS-stage walk failed → guest-page-fault, mtval2=0.
@@ -1071,9 +1222,14 @@ class BareMetalServices:
         # --- Final data access: GPA → SPA through the G-stage ---
         spa, gfi = _gwalk(gpa, need_write=not is_load)
         if gfi.fault_valid:
+            for pte_spa_wb, wb_val in wb_stash:
+                self._register_pte_wb(pte_spa_wb, wb_val, None)
             # G-stage fault on the final data access: mtval2=0 (not an
             # implicit PTE access).
             return (0, _gfault(0))
+        for pte_spa_wb, wb_val in wb_stash:
+            self._register_pte_wb(pte_spa_wb, wb_val,
+                                  self._norm_addr(spa) >> 12)
         return (spa, FaultInfo())
 
     def _sv39_walk_fetch(self, req):
@@ -1131,6 +1287,8 @@ class BareMetalServices:
             # stores buffered in the TB D-Cache store path must be visible to
             # this PTE read even before writeback (see _dcache_fwd_probe).
             pte = self._fwd_probe(pte_paddr)
+            if pte is None:
+                pte = self._pte_wb_overlay(pte_paddr)
             if pte is None:
                 pte = self.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
             else:

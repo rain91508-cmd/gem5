@@ -309,11 +309,11 @@ def _nan_box_fp_operand(val, width, seq=None):
     the low 16 bits.
     """
     if width == 32:
-        if (val >> 32) != 0xFFFFFFFF:
+        if ((val & 0xFFFFFFFFFFFFFFFF) >> 32) != 0xFFFFFFFF:
             return 0x7FC00000
         return val & 0xFFFFFFFF
     if width == 16:
-        if (val >> 16) != 0xFFFFFFFFFFFF:
+        if ((val & 0xFFFFFFFFFFFFFFFF) >> 16) != 0xFFFFFFFFFFFF:
             return 0x7E00
         return val & 0xFFFF
     return val

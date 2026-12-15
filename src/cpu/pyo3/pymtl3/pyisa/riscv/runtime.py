@@ -2024,5 +2024,22 @@ def ctz64(x):
 
 
 def popCount(x):
-    """Count number of set bits (population count)."""
-    return bin(x).count("1")
+    """Count number of set bits (population count).
+
+    Width-safe: the count is taken over the low 64 bits with an
+    explicit shift loop.  The previous bin(x).count("1") form is
+    not width-safe in the Codon static backend -- bin() on a
+    value >= 2**63 counts the bits of the signed-i64
+    reinterpretation (popCount(0xffffffffffff8000) returned 1
+    instead of 49; rv64uzbb cpop test 5).  Every caller passes at
+    most 64 significant bits (cpop masks Rs1 to 64 bits, cpopw
+    extracts 32), so the mask below changes no legitimate input;
+    it only makes the helper correct for bit-63-set operands in
+    both the Python and Codon backends.
+    """
+    x &= 0xFFFFFFFFFFFFFFFF
+    count = 0
+    while x != 0:
+        count += x & 1
+        x >>= 1
+    return count

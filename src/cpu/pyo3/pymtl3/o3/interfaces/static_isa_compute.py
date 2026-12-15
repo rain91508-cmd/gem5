@@ -207,11 +207,11 @@ def _sb_nan_box(val, width):
     """Port of fu_pool_cl._nan_box_fp_operand
     (its seq argument is a no-op hook there)."""
     if width == 32:
-        if (val >> 32) != 0xFFFFFFFF:
+        if ((val & 0xFFFFFFFFFFFFFFFF) >> 32) != 0xFFFFFFFF:
             return 0x7FC00000
         return val & 0xFFFFFFFF
     if width == 16:
-        if (val >> 16) != 0xFFFFFFFFFFFF:
+        if ((val & 0xFFFFFFFFFFFFFFFF) >> 16) != 0xFFFFFFFFFFFF:
             return 0x7E00
         return val & 0xFFFF
     return val

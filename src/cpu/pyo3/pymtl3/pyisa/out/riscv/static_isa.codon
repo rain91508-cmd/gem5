@@ -11999,8 +11999,25 @@ def rem(a: Int[128], b: Int[128]) -> Int[128]:
         q = -q
     return a - q * b
 def popCount(x):
-    """Count number of set bits (population count)."""
-    return bin(x).count('1')
+    """Count number of set bits (population count).
+
+    Width-safe: the count is taken over the low 64 bits with an
+    explicit shift loop.  The previous bin(x).count("1") form is
+    not width-safe in the Codon static backend -- bin() on a
+    value >= 2**63 counts the bits of the signed-i64
+    reinterpretation (popCount(0xffffffffffff8000) returned 1
+    instead of 49; rv64uzbb cpop test 5).  Every caller passes at
+    most 64 significant bits (cpop masks Rs1 to 64 bits, cpopw
+    extracts 32), so the mask below changes no legitimate input;
+    it only makes the helper correct for bit-63-set operands in
+    both the Python and Codon backends.
+    """
+    x &= Int[128](4294967295) + (Int[128](4294967295) << 32)
+    count = Int[128](0)
+    while x != Int[128](0):
+        count += x & Int[128](1)
+        x >>= Int[128](1)
+    return count
 def mulhu(a: Int[128], b: Int[128]) -> Int[128]:
     """Unsigned high-half multiply (MULHU).
     Returns bits [127:64] of the 128-bit unsigned product.

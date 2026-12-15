@@ -722,7 +722,7 @@ jobs:
         # to its timeout; 75 leaves setup/download headroom. Passing tests
         # finish far below the timeout.
         timeout-minutes: 75
-        needs: [pyo3-arch-tests-build, pyo3-arch-tests-plan]
+        needs: [pyo3-arch-tests-build, pyo3-arch-tests-plan, pyo3-static-isa-build]
         strategy:
             fail-fast: false
             matrix:
@@ -737,6 +737,13 @@ jobs:
               with:
                   name: pyo3-arch-tests-elfs
                   path: src/cpu/pyo3/riscv-arch-test/work/pyo3-o3cl-rv64/elfs
+
+            # The loader's default path: pymtl3/pyisa/out/riscv/, where
+            # the checked-in abi.json already sits.
+            - uses: actions/download-artifact@v4
+              with:
+                  name: pyo3-static-isa
+                  path: src/cpu/pyo3/pymtl3/pyisa/out/riscv
 
             # One ACT4 ELF per worker process (same isolation as the -p-
             # suite). 300K-cycle cap and a 900s wall timeout per test: the
