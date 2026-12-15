@@ -102,7 +102,7 @@ The low 6 bits (the 64 B line offset) are dropped. Bit *i* of each field is an X
 
 ```text
 low[i]  = paddr[6+i] ^ paddr[49−i]           for i = 0..4      # paddr[6..10] ⊕ paddr[49..45]
-high[i] = paddr[6+i] ^ paddr[17+i] ^ paddr[28+i] ^ paddr[39+i]  for i = 0..10     # covers paddr[6..49] once each
+high[i] = paddr[6+i] ^ paddr[17+i] ^ paddr[28+i] ^ paddr[39+i]  for i = 0..10     # covers paddr[6..49] once each within the high fold (the low fold re-folds [6..10] and [45..49]. The overlap is harmless: the hash stays a deterministic function of the PA, false positives only)
 result  = (high << 5) | low
 ```
 

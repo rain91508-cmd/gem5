@@ -43,6 +43,7 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | completion mark | noun | The VLQ uop completion edge that frees the uop's VLQ entry. |
 | completion record | noun | The record a clean completion enqueues at its slot's release, carrying the full completion payload to the fire. |
 | condemn | verb | To mark an outstanding translate request so that its result drops on landing and does not clear the entry's stale mark. |
+| continuation pass | noun | The second pass of one serialized two-beat NC read. The LRQ re-issues the entry after the head beat lands, and the pass issues the tail beat only. |
 | covered retry | noun | A same-class violation retry whose anchor is at or behind an older pending anchor |
 | credit | noun | One unit of the PSQ admission balance that a store uop reserves at dispatch. |
 | credit-blocked | adjective | Held only because the shared credit balance is below the entry's pre-decoded need |
@@ -78,6 +79,7 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | head walk | noun | The ROB-head scan that advances one queue's entries in program order and applies the retire, drain, and trap actions of the scan. |
 | held entry | noun | An entry a squash marks but does not free because a request under its index is still outstanding |
 | holder | noun | The NSQ entry that keeps a dispatched store uop's Instruction reference until release |
+| incarnation | noun | One issue of one uop. A replayed uop's re-issue is a new incarnation of the same uop, with its own delivery and completion. |
 | index-last sibling | noun | The sibling uop whose `uop_idx` equals `uopNum − 1`. |
 | initialising write | noun | A write in the policy-fill form: its byte-key set is an expanded fill range and its data is the policy value. |
 | injector | noun | A testbench surface that drives one frozen port or boundary input with scripted, deterministic events. |

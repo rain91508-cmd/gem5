@@ -102,6 +102,8 @@ One global shared structure `state_lrq = { entries, free_list }` of aggregate de
 | `entries[i].block_ref` | — | Written at `generation_alloc`, rewritten at s3 replay `enqueue`. | Wait target: VSQ id for `C_MA`/`C_FF`/`C_SMF`/`C_ST`/`C_RAW`, `lq_idx` for `C_RAR`, unused for `C_SO`/`C_TM`/`C_DM`. |
 | `entries[i].tlb_hint_id` | `None` | Written at s3 `enqueue` (`C_TM` replay only) as global `lrq_idx`. Never written at birth. | Per-request walk id polled by `C_TM` (`entry.tlb_hint_id == translate_result.tlb_hint`, §3.2). Globally unique across threads, held until response drops (§3.5). |
 | `entries[i].stale` | `False` | Set by `tlbi_inv` (§3.6) on translated entries of `tid`. Cleared by uncondemned fresh `write_resolved_addr` (§3.6). | Entry-durable TLBI stale mark. Exported via `stale_count` (§1.3). |
+| `entries[i].head_beat_data` | — | Written at the head beat's s3 landing (LoadUnit §3.4 row 5e). Cleared at the cflow's completion and at free. | The held head-beat bytes of a page-crossing NC two-beat read. The tail beat's landing reads them once to form the merged datum. No other class populates the field. |
+| `entries[i].head_beat_landed` | `False` | Set at the head beat's landing (LoadUnit §3.4 row 5e). Cleared at the cflow's completion and at free. | The two-beat continuation marker. Set means the head beat's bytes are held and the tail beat has not yet issued. The bit is the continuation-class candidacy term (§3.3). The entry needs no latched cause. Its cflow is mid-read, not failed. |
 | `entries[i].echo_pending` | `False` | Set by `dcache_echo_issued` (W39). Cleared by `dcache_echo_landed` (W40) and at free. | D-Cache response outstanding for this `lrq_idx`. At most one D-Cache echo can be in flight per entry. |
 | `entries[i].tlb_echo_pending` | `False` | Set by `tlb_echo_issued` (W43). Cleared by `tlb_echo_landed` (W44) and at free. | TLB walk outstanding for this `lrq_idx`. At most one TLB request can be in flight per entry. |
 | `entries[i].req_condemned` | `False` | Set by `tlbi_inv` at step (3a) when `tlb_echo_pending` is set. Cleared when condemned result drops or at free. | Marks an in-flight `translate_req` condemned by a TLBI mark so its answer drops without clearing `stale` (§3.6). |
@@ -143,7 +145,7 @@ Every frontier comparison below reads the entry owner's own per-thread frontier 
 | `C_TM` | This request's DTLB walk response | `entries[i].tlb_echo_pending` at s3 `enqueue` (born clear if answer landed first) | Per-request `translate_result` pulse matching `entry.tlb_hint_id == translate_result.tlb_hint` (`tlb_hint_id := lrq_idx`). Pulse clears `blocking` directly, edge-committed at `@update_ff` (§4). Unmatched pulses drop. |
 | `C_MA` | Predicted store's address (strict: `sq_snap`) | `True` unless wake already holds | `is_not_before(st_addr_ready, block_ref) ∨ mdp_wakeup-hit ∨ sq_empty` (strict and non-strict alike). `mdp_wakeup-hit` checks the bundled call's group for `uop.tid` containing `block_ref` at §4 step (0). |
 | `C_ST` | All older stores drained (including AMO-DRAIN, with `block_ref = uop.sq_snap` pre-own-reserve) | `True` | `is_not_before(drain, uop.sq_snap) ∨ sq_empty`. |
-| `C_SMF` | Blocking store visible (re-STA/STA) or drained | `True` | `is_not_before(drain, block_ref) ∨ is_not_before(visibility_frontier, block_ref)`. |
+| `C_SMF` | Blocking store visible (re-STA/STA) or drained | `True` | `is_not_before(drain, block_ref) ∨ is_not_before(visibility_frontier, block_ref)`. A blocker already visibility-passed at registration wakes on the drain term alone. The visibility term stands only for a blocker not yet visibility-passed. |
 | `C_SO` | Strictly-ordered load at ROB head | `True` | `uop.rob_idx == rob_head`. |
 | `C_RAR` | RAR space or become oldest | `True` | `¬rar_full ∨ ¬is_after(uop.lq_idx, ld_wb_ptr)` (compared at `LQIdW`, RAR §2, §3.5). |
 | `C_RAW` | RAW space or older stores visible | `True` | `¬raw_full ∨ is_not_before(visibility, uop.sq_snap)` (RAW §3.1 #4). |
@@ -154,6 +156,8 @@ Every frontier comparison below reads the entry owner's own per-thread frontier 
 ### 3.3 Selection and re-issue (banked age selection)
 
 **Normal candidate predicate:** `allocated ∧ ¬scheduled ∧ ¬blocking ∧ ¬pass_in_flight ∧ ¬head_gated ∧ ¬stale ∧ cause ≠ C_KILLED ∧ ¬ready_gated`.
+
+**Continuation candidate predicate:** `head_beat_landed ∧ allocated ∧ ¬scheduled ∧ ¬pass_in_flight`. The class needs no latched cause. Selection re-issues the entry for the tail beat only (LoadUnit §3.3 #3).
 
 **Stale-class candidate predicate:** `stale ∧ allocated ∧ ¬scheduled ∧ ¬pass_in_flight ∧ ¬tlb_echo_pending ∧ cause ≠ C_KILLED`. Neither `blocking`, `head_gated`, nor `ready_gated` gates the stale class. The `cause ≠ C_KILLED` term excludes first-pass entries killed while an echo is still outstanding.
 

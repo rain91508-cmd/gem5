@@ -317,7 +317,9 @@ def block31_rows(block_text: str) -> list[dict]:
             names = BACKTICK_RE.findall(live(cells[0]))
             ports = []
             for nm in names:
-                head = nm.split("(", 1)[0].strip()
+                # An indexed port name (`violation_signal[tid]`, the LSQ v2
+                # per-thread form) indexes under its base name.
+                head = nm.split("(", 1)[0].split("[", 1)[0].strip()
                 if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", head) and head not in ports:
                     ports.append(head)
             if not ports:
@@ -348,7 +350,7 @@ def block_candidates(payload: str, block_index: dict) -> list[str]:
         tok = tok.strip()
         if "§" in tok or tok.startswith("["):
             continue
-        head = tok.split("(", 1)[0].strip()
+        head = tok.split("(", 1)[0].split("[", 1)[0].strip()
         if (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", head)
                 and head in block_index and head not in out):
             out.append(head)

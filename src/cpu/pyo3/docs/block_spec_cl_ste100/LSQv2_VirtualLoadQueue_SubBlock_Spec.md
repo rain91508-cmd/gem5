@@ -211,7 +211,7 @@ This order closes four same-cycle hazards. A cancel lands before the scan (§3.3
 
 ### 4.3 Recovery timeline (matches Parent §4.2)
 
-Cycle 1: the cancel-mark (§3.4 step 1). The mark walk is single-pass. The mark is this structure's whole squash contribution. No rollback exists: allocation is forward-only (§3.4 step 2). Cycle 3: the report and the FSM exit. Step 3's combinational `state_enq_ptr` read is the report. The FSM's exit timing serves insert-NACK determinism and pointer re-report ordering. The timing does not serve walk speed.
+Cycle 1: the cancel-mark (§3.4 step 1). The mark walk is single-pass. The mark is this structure's whole squash contribution. No rollback exists: allocation is forward-only (§3.4 step 2). No later cycle exists in this timeline. The recovery state clears in the mark cycle itself (Parent §4.2). Inserts NACK in that cycle only.
 
 ## 5. Simplifications / Out of Scope
 

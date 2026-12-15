@@ -5146,3 +5146,114 @@ Landed from §3 of the audit record `audit_2026-12-06-ste100-2nd-round-and-fixes
 - MergeBuffer: ten statements the 2nd-round rewrite dropped are restored — §1.2 scoreboard ready-bit timing and offer/grant equality, the `WritePorts[Vec]` derivation, §1.1 the `ElemDataW` payload shape, §3.2 #3 the `wbOutstanding` drain tie, §3.1 #2 the same-cycle arrivals bound, §3.4 #5 the no-stall and no-cap sentences, §3.3 the vacuous no-completion-record sentence, §3.3 the `pass_in_flight` ground and the `cause = C_KILLED` free, §0 the LoadUnit/StoreUnit alignment check, §2 the shape-tuple home. The affected units' CARRIED dispositions are correct again as of this batch.
 - Ledger corrections: the I7 unit entry now reads DROPPED-provenance, and the §3.7 unit entry is split (future consequences CARRIED, authority order DROPPED-provenance).
 - Corrections to the 2nd-round appendix's mechanical claims: "stripped all remaining semicolons" did not hold at that commit — Block §3.5(a)'s code comments held 9 semicolons, and no §1 `C_SMF` semicolon existed at the baseline. The comment semicolons are removed by this batch, so the set is now semicolon-free. The "100% functional coverage" wording for the VSQ and LoadUnit compressions is qualified: load-bearing mechanisms were verified by spot audit, and the MergeBuffer losses above show that full certification was not achieved by that pass. The over-length prose sentences the audit named are split in this batch (MergeBuffer §3.2 #3 and §3.4 #5, Parent §3.1, StoreUnit's two named bullets, Block §2.1's decoder contract). Sentences whose length is notation enumeration stand under Q1 (a).
+
+## U5 landing — 2026-12-12 (revoke arm of the RAW annulment removed)
+
+Ruling: the December 2026 five-review consolidation's item U5, option (b prime), ruled 2026-12-12. The source RAW checker file's entry-release section no longer annuls a pending detection on a revoke: the selection fires as latched, in the pipeline and in the deferred register, because the nuke is keyed on the load's reorder-buffer slot and the re-executed load is cancelled by the fired squash in range, which also covers every younger load the merge dropped as covered. The squash arm of the annulment stands in full. The victim entry identities latched only as the revoke test's operand are removed from the pipeline result and from the deferred payload. Twin sections conformed in the same step: RAW sections 2, 3.2 item 3, 3.3 items 3 to 5, and 4. The source test rows for the squash-and-revoke test and the deferred-candidate test are restated to the new form. A dated note in the original set's ruling record carries the history.
+
+# Per-thread nuke path landing — 2026-12-12
+
+Ruling: the per-thread fire ruling of 2026-12-12. The RAW checker's violation firing path is per-thread from end to end. The checker output is one port for each thread. The detection output stage is one register pair for each thread. Each thread's candidate fires three cycles after the presentation on its own port. The parent violation register, its class-pending bits, and its arbiter are per-thread. The boundary violation ports are one for each thread. Training follows each presented payload once. The parent issues at most one training call in each cycle and alternates between threads when both are owed. Twin sections conformed in the same step: RAW sections 1.3, 1.4, 2, 3.2, 3.3, 3.4, 4, and 5; Parent sections 1.2b rows W7 to W9 and 3.5; Block sections 2.4a, 3.1, and 3.6.
+
+Tombstones (retired 2026-12-12; the names are never reused):
+- The deferred candidate register of the RAW checker (source RAW section 2 row, twin RAW section 2 row). The register held the cross-thread output merge's loser. No cross-thread merge exists, so the register has no successor.
+- The source test name `test_deferred_candidate.py`. The obligation is restated as `test_per_thread_nuke.py` in the source RAW test section. The old name is retired and never reused.
+
+# Violation signal LSQ v2 update — 2026-12-12
+
+Ruling: the violation signal port is updated for LSQ v2 (user, 2026-12-12). The Block section 3.1 name cell carries the per-thread form in both sets. The Parent W8 row names the same form. The frozen-port census pin carries the same form. The wiring census indexes an indexed port name under its base name. The payload and the sticky-with-acknowledgment discipline are unchanged.
+
+# U1 commit-gate landing — 2026-12-12
+
+Ruling: U1 ruled (a) (user, 2026-12-12). The commit fold holds on the unsettled check. The full-residency fold gains the check class at its PSQ definition home. A resident entry that has not drained and whose RAW check is incomplete holds the fold. The class reads the existing per-entry check-complete fact. An entry that owes no check does not hold the fold on this class. The hold is bounded by the check's fixed latency from the entry's last presentation. The hold clears when the outcome lands. The hold does not depend on drain. The Parent status section carries the class in its commit-pointer row and its commit-gate paragraph. Twin sections conformed in the same step: PSQ sections 2 and 3.8, Parent section 3.4.
+
+# U2 landing — 2026-12-13
+
+Ruling: U2 ruled (a) (user, 2026-12-13). The trap grant and the post-trap cancel classify siblings by chunk in both sets. The VSQ definition home states the trap order. The granted set is exactly the set of uops fully below the restart position. Siblings in the faulting chunk are cancelled and run again at re-execution. The Block layout item carries the exception as a reference. The load mirror carries the same classification.
+
+## Appendix — 2026-12-13 U25 landing (mapping restore for the wholly-truncated sibling)
+
+U25 (a), RULED 2026-12-13 (chat-raised item, not from the five reviews): a new member `dest_alias_old` on `create_vec_load`, defined at source Block §3.5(b) and its twin. Source MergeBuffer §3.2 #3 sets it at the release pass for a clean sibling whose whole range sits at or after the standing record's truncated length under an undisturbed tail, in place of the restore write; the completion queue record carries it (source §2, twin §3.2 #3). Source WriteBack carries the consumer half (§1.2 member row and census row, §3.4 third class); WriteBack has no twin. The ADR carries a dated plain-words note on the section 20 G-49 bullet. The pose's static half (a first-execution zero-participation uop) is NOT landed — see the landing record's J1. Test map: source MergeBuffer §6 gains the row `test_dest_alias_old.py` (new).
+
+## Appendix — 2026-12-13 U3 landing (vl_new carrier finality)
+
+U3 (a), RULED 2026-12-13: the carrying fire is finality-gated. Source MergeBuffer §3.4 #6a gains the gate (a fire that would carry the truncation value waits until every sibling uop has resolved — completed, fault-latched, or squashed — witnessed by the record's context bits and the slot census), §3.4 #3 states the hold on the carrying fire, §3.4 #5 counts the gate among the pre-readiness holds outside the recycle budget, and §2's pending-completion row enumerates the new hold; the twin carries the same statements in its §3.4 #3/#5/#6a. The earlier correction story (a provisional value corrected by a later fire) is deleted in both sets and superseded by a dated note in the ADR. Test map: source MergeBuffer §6 gains the row `test_vl_new_finality.py` (new).
+
+
+## Appendix — 2026-12-13 U4 landing (serialized page-crossing NC beats)
+
+U4 (b), RULED 2026-12-13: the two beats of a non-contiguous page-crossing NC read issue in sequence. Source LoadUnit §3.3 #3 gains the serialization (the head beat issues alone; its landing holds the bytes in the entry instead of completing; a continuation re-issue issues only the tail beat; the tail landing completes with the merged datum), and §3.4 gains row 5e (the hold-in-entry fate); source LRQ §2 gains the held-beat fields `head_beat_data`/`head_beat_landed` and the echo multiplicity proof is restated in its serialized form, §3.3 gains the continuation candidate class; the twins carry the same statements (LoadUnit §3.3 #3 and row 5e, LRQ §2 rows and §3.3 predicate). Test map: source LRQ §6 gains the row `test_two_beat_serialization.py` (new).
+
+## Appendix — 2026-12-14 U6 landing (ordered drain by generation order)
+
+U6, re-ruled 2026-12-14 in the user's own form (the posed (a)/(b) fixes are superseded): the analysis splits by the shape's `ordered` bit. Unordered uops take no change — drain order inside the uop is free, and the minimum faulting element is already recorded by the per-uop fault latch. For ordered uops the drain-time minimum-element comparison is DELETED: source StoreUnit §3.1a gains descending, run-bounded cflow formation (one continuous run of a line per cflow; only the indexed modes can split a line into runs), so the Q-11 prepend leaves the link list in strictly ascending element order; source PSQ §3.5's carve-out is replaced by link-order drain (no element-index state is read at drain), VectorLSQ §3.3 #6 conformed, and the fault latch (StoreUnit §2, §3.2 #4) becomes a minimum-fold over the formation run. The twins carry the same statements (StoreUnit §3.1a and §2/§3.2 #4, PSQ §3.5, VectorLSQ §3.3 #6). Test map: source VectorLSQ §6's `test_indexed_ordered_store.py` row is rewritten in the new form (no new test file).
+
+## Appendix — 2026-12-14 U7 landing (park decision reads arrival only)
+
+U7 RULED (a) 2026-12-14 and landed: the StoreUnit park decision (scalar §3.3 #1, vector §3.3 #2) no longer reads `cflow-resident`. Source PSQ §3.4 gains the `cflow-arrived` fact — the arrival triple (sta_done, full count, every linked cflow holding a real entry) without the stale/Nack validity term; StoreUnit §1.3 and both park arms read it, and a fully arrived chain with a stale or Nacked cflow routes into its entries instead of parking. `cflow-resident` is unchanged for the retire gate, the settled-outcome guard and the RAW vacuity boundary. Twins carry the same statements (PSQ §3.4 park-read paragraph; StoreUnit §1.3 and both arms). Test map: new source PSQ §6 row `test_park_arrival_only.py` (no twin test section per Q2 (c)).
+
+## Appendix — 2026-12-14 U8 landing (parks are replay-search victims)
+
+U8 RULED (a) 2026-12-14 and landed: a data-only park is an eligible replay-search victim. Source PSQ §3.1's selection and eligibility text gains the park arm (selected by its own entry's key in the youngest-in-window order; retire-mark term vacuous; freed slot-only, the victim life's credit closing on its chained entries and residual); §2's discriminator paragraph strikes the never-a-victim exclusion; §6's placement row is conformed and a new row `test_park_victim.py` covers the all-parks state. Twin: §3.1 selection conformed, §2 `data_only` paragraph conformed, and the §2 `psq_free_list` invariant sentence corrected as a judgment fix (the list is empty exactly when every slot is held by a live entry or an outstanding park; a park holds a slot and moves no credit). The source §2 row never carried the falsified sentence.
+
+## Appendix — 2026-12-15 U9 landing (the replay_freed kill mark)
+
+U9 RULED (b) 2026-12-15 and landed: a per-uop `replay_freed` mark (PSQ §2, both sets) is set at every replay-free — victim free, window cancel, self-replay — and cleared at the fresh reservation take. Source PSQ §3.1's backstop drop gains the mark arm (a call for a marked uop drops silently; the arrival counter's parenthetical conformed), and §3.9's reset paragraph states the set and the mark's coverage of what hint attribution cannot reach (a result already in the s1 register, the run's un-issued cflows). StoreUnit §3.2 #1a and §3.9 (both sets): the STA/STD pass dies on the mark. New source test row `test_replay_freed_mark.py`.
+
+## Appendix — 2026-12-15 U10 landing (the cancel return's k domain)
+
+U10 RULED (a) 2026-12-15 and landed: PSQ §3.7 defines `k` once, at the formula's head, as this cancel's own per-entry frees — the marked, resident, credit-carrying entries the cancel frees through the ordinary per-entry payment. A data-only park never enters `k` (its slot returns without a payment); an entry that already left by another edge is excluded (its credit already returned there). The payment is computed once per canceled uop under exactly one branch. Branch (b)'s gloss and branch (c)'s former lifetime definition conformed; the twin's branch (b) wording and one-payment statement conformed; the source `test_redirect_clean.py` row gains the domain case.
+
+## Appendix — 2026-12-15 U11 landing (the C_SMF wake split)
+
+U11 RULED (a) 2026-12-15 and landed: LRQ §3.2's `C_SMF` wake splits at registration — a blocker already visibility-passed registers drain-only (its visibility is an event already past; the arm could only re-fire the same `incomplete` at pipeline rate until drain); the visibility arm stands for a blocker not yet visibility-passed (still landing, or replay-freed into the neither-resident-nor-drained class awaiting re-fire). PSQ §3.3's partial-cover and type-blocked arms now cite the split; `test_smf_wake.py` gains case (d), the anti-spin case. Twins conformed.
+
+## Appendix — 2026-12-15 U23 landing (the verdict-pending free gate)
+
+U23 RULED (a) 2026-12-15 and landed: VSQ FREE/DEALLOC is gated on `sc_verdict_pending` — §3.2 #1a's dealloc advance holds at a verdict-pending entry, which frees on the advance that consumes the W45 clear, its trigger's other conjuncts already settled. VSQ §2's bit row states the gate; StoreUnit §3.4 #2's NC arm states that its live `dest_phys_reg` read at the delivery (and the F3 dest-release read at the same delivery) is sound under the gate. New source test row `test_nc_sc_verdict_free_gate.py`. Twins conformed. This closes Category A of the 2026-12-06 consolidation: every grill item U1–U11 and U23 is ruled and landed.
+
+## Appendix — 2026-12-15 judgment batch (U1 J3 + U12–U22, U24)
+
+Landed on the user's word ("Land both", 2026-12-15): the U1 J3 conform
+(source VSQ §2 fold restatement and §6 fold test row gain the U1 RAW-check
+class) and the consolidation's Category B+D judgment set. U12/U13/U14/U20
+conform TestbenchInjection §4 (one-directional publish contract; `tlb_hint`
+attribution; classify scoping; the `sbuf_empty` tie). U22 corrects the twin
+PSQ §2 byte-PA definition; U15 the twin StoreSetCL counter rule; U16 the
+PSQ §0 age-matrix housing (both sets). U17 sweeps the NC-vacuity claim out of
+Block in both sets (the vacuous case is `has_exception` alone). U18 runs the
+D1 pointer repair on StoreSetCL §3.4 #5's `free_store` edge; U19 states
+`sre_id` minting (caller-minted input to `insert_load`). U21 lands M5's
+`data_ready` truth, the Block §0 `addrValid` clearers, M15's cursor
+reconciliation, M32's `PhysVecRegW`/`VlmaxW` rows, M33's
+`T := NumEnabledThreads`, the Block §6.6 recovery/credit sentences, MN-22's
+table heading, MJ-28's per-incarnation delivery-done, the M-7 trap-arm scope,
+M-8's mask definition, M-10's StoreSet training statement, C3's ordinal, and
+C6's hash-comment scope. U24 corrects the twin Parent W10/W18/W19
+attributions, the twin LoadUnit row-6 W42 cite, the placeholder class (F13,
+with the cacheable-SC `set_executed` enumeration completed), `priv`'s
+producer (F17), the RAW bypass's named P0 matches and slot gate (F10), the
+segment cover's per-instruction scope (F5), the `amo_std_done` accept
+clarification (F8), the fault-record key note (M9), the V10 cite (M12), the
+VLQ recovery timeline (M6), and Parent §3.2's order-1/order-5 wording (M7).
+Full record: `docs/reviews/landing_2026-12-15-judgment-batch-DRAFT.md`.
+Gates at baseline after the batch (Gate 2 60/60, Gate 3 127/13, Gate 4 PASS,
+tests 10 passed).
+
+## Appendix — 2026-12-15 audit-fix landing (R1–R3 + minor conforms)
+
+Landed on the user's word after the consolidation-valid-items audit
+(`docs/reviews/audit_2026-12-15-consolidation-valid-items-DRAFT.md`):
+R1 — twin LRQ §2 gains the `head_beat_data` / `head_beat_landed` field
+rows (the U4 held-beat state, cited by twin LoadUnit §3.3 #3 and used by
+the twin LRQ §3.3 continuation predicate, was undeclared at its home).
+R3 — twin StoreSetCL §5's `free_store` row no longer states "(no pointer
+repair)"; it runs `clear_lfst` with the D1 pointer repair (§3.4 #5), per
+U18. U13 — twin TestbenchInjection §4 #7 gains the bookkeeping clause
+(`vaddr` keying is testbench bookkeeping of requests only). U20 — twin
+TestbenchInjection §4 #9's `sbuf_empty` bullet gains the L1DCache §1.17
+cite, the Block §0 I10 pin, and the aggregate/term names. Source-side
+companions (no twin text): R2 (PSQ §3.3 type-blocked poll passage and §6
+row conformed to the U11 split), U3 (MergeBuffer §6 case (ii) in gated
+terms), U12 (TB §4 #10 quotation without the equivalence glyph). U17's
+disposition labels were expressly left alone by the user's word.

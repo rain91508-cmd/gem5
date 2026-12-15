@@ -223,7 +223,7 @@ EXPECTED_ROWS = [
         ],
     },
     {
-        "ports": ["violation_signal"],
+        "ports": ["violation_signal[tid]"],
         "dir": "out",
         "transport": "CallerIfcCL",
         "sig": [
