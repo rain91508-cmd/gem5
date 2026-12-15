@@ -759,10 +759,33 @@ class LQCoreCL(Component):
         # ADR 0024 D3 (C3): pending dependents_update — buffered by the
         # dependents_update CalleeIfcCL (Layer 1); consumed by
         # up_once_dependents_unstall (Layer 2-4). Carries (sq_idx, dependents_bv)
-        # broadcast from SQStoreCL when an SQ entry reaches fsm='executed'.
-        s.pending_dependents_update = False
-        s.pending_dependents_update_sq_idx = 0
-        s.pending_dependents_update_dependents = None
+        # broadcasts from SQStoreCL when an SQ entry reaches fsm='executed'.
+        # LDST-FIX (2026-12-15): the buffer is a bounded FIFO (depth 8),
+        # not the original single slot. SQStoreCL may fire up to
+        # DependentBroadcastWidth (= 4) broadcasts in one cycle; the
+        # single slot silently overwrote all but the last, losing the
+        # wakeup of every dependent stalled on an earlier broadcast
+        # (rv64ui-p-ld_st test 50: SQ idx 9 and 10 broadcast in cycle
+        # 3220; the load stalled on idx 9 was never woken and the test
+        # hung). Depth 8 = 2x the per-cycle arrival bound, and the
+        # consumer drains the whole queue every cycle, so the queue
+        # returns to empty each tick. Static form: fixed arrays +
+        # head/tail/count, mirroring state_dcache_resp_fifo_*.
+        s.pending_dep_bcast_depth = 8
+
+        # cl_check: const_func
+        def _make_dep_bcast_fifo_dependents() -> List[List[bool]]:
+            result = []
+            for _i in range(s.pending_dep_bcast_depth):
+                result.append([False] * s.cfg_lq_size)
+            return result
+
+        s.pending_dep_bcast_sq_idx = [0] * s.pending_dep_bcast_depth
+        s.pending_dep_bcast_dependents = _make_dep_bcast_fifo_dependents()
+        s.pending_dep_bcast_has_bv = [False] * s.pending_dep_bcast_depth
+        s.pending_dep_bcast_head = 0
+        s.pending_dep_bcast_tail = 0
+        s.pending_dep_bcast_count = 0
 
         # Processed flags
         s.pending_insert_processed = False
@@ -1224,9 +1247,28 @@ class LQCoreCL(Component):
         # the counter reaches 0.
         def _dependents_update_method():
             def method(sq_idx=0, dependents: Optional[List[bool]] = None):
-                s.pending_dependents_update = True
-                s.pending_dependents_update_sq_idx = sq_idx
-                s.pending_dependents_update_dependents = dependents
+                # LDST-FIX: append to the pending FIFO (was: overwrite
+                # the single pending slot — a second broadcast in the
+                # same cycle silently dropped the first one's wakeup).
+                # The payload bitvector is snapshotted into the slot's
+                # fixed array; bits beyond len(dependents) read False,
+                # matching the consumer's len guard.
+                tail = s.pending_dep_bcast_tail
+                s.pending_dep_bcast_sq_idx[tail] = sq_idx
+                if dependents is None:
+                    s.pending_dep_bcast_has_bv[tail] = False
+                else:
+                    s.pending_dep_bcast_has_bv[tail] = True
+                    slot = s.pending_dep_bcast_dependents[tail]
+                    for i in range(s.cfg_lq_size):
+                        if i < len(dependents):
+                            slot[i] = dependents[i]
+                        else:
+                            slot[i] = False
+                s.pending_dep_bcast_tail = (
+                    tail + 1
+                ) % s.pending_dep_bcast_depth
+                s.pending_dep_bcast_count = s.pending_dep_bcast_count + 1
 
             return method
 
@@ -2550,10 +2592,19 @@ class LQCoreCL(Component):
         def up_once_dependents_unstall():
             # Chain seed: reconstruct from D's buffer.
             s.next_lq_dep = list(s.next_lq_D)
-            if s.pending_dependents_update:
-                bv = s.pending_dependents_update_dependents
-                sq_idx = s.pending_dependents_update_sq_idx
-                if bv is not None:
+            if s.pending_dep_bcast_count > 0:
+                # LDST-FIX (2026-12-15): drain ALL queued broadcasts in
+                # FIFO order (was: a single pending slot, so a second
+                # broadcast in the same cycle overwrote the first and
+                # its dependents were never woken).
+                for _q in range(s.pending_dep_bcast_count):
+                    _slot = (
+                        s.pending_dep_bcast_head + _q
+                    ) % s.pending_dep_bcast_depth
+                    if not s.pending_dep_bcast_has_bv[_slot]:
+                        continue
+                    bv = s.pending_dep_bcast_dependents[_slot]
+                    sq_idx = s.pending_dep_bcast_sq_idx[_slot]
                     for lq_idx in range(s.cfg_lq_size):
                         # C10: match if either the static bit vector has
                         # this LQ bit set OR the LQ entry's waiting_sq_idx
@@ -2575,9 +2626,9 @@ class LQCoreCL(Component):
                                 entry.fsm = (
                                     "translated"  # re-trigger Stage B/C
                                 )
-                s.pending_dependents_update = False
-                s.pending_dependents_update_sq_idx = 0
-                s.pending_dependents_update_dependents = None
+                s.pending_dep_bcast_head = 0
+                s.pending_dep_bcast_tail = 0
+                s.pending_dep_bcast_count = 0
 
         s.up_once_dependents_unstall = up_once_dependents_unstall
 
@@ -3342,9 +3393,9 @@ class LQCoreCL(Component):
                 s.pending_store_complete_notify = False
                 s.pending_store_complete_notify_seqnum = 0
                 # ADR 0024 D3 (C3): reset dependents_update pending state
-                s.pending_dependents_update = False
-                s.pending_dependents_update_sq_idx = 0
-                s.pending_dependents_update_dependents = None
+                s.pending_dep_bcast_head = 0
+                s.pending_dep_bcast_tail = 0
+                s.pending_dep_bcast_count = 0
                 # C3: reset tlbi_inv pending state
                 s.pending_tlbi_inv = [False] * s.cfg_max_threads
                 s.pending_insert_processed = False

@@ -2009,17 +2009,22 @@ class TestDependentLoadsIntegration:
     def test_dependents_broadcast_wired_to_dependents_update(self):
         """Parent wires sq_store.dependents_broadcast //= lq_core.dependents_update
         (Spec §1.13, ADR 0024 D3).  Calling dependents_broadcast must deliver
-        the payload to lq_core's pending_dependents_update buffer."""
+        the payload to lq_core's pending dependents-broadcast FIFO
+        (LDST-FIX: a bounded queue, formerly a single pending slot)."""
         dut = make_lsq_parent()
-        # When wired, calling sq_store.dependents_broadcast should buffer to
-        # lq_core.pending_dependents_update (the CalleeIfcCL method writes it).
+        # When wired, calling sq_store.dependents_broadcast should append to
+        # lq_core's pending dependents-broadcast FIFO (the CalleeIfcCL
+        # method writes it).
         bv = [False] * dut.cfg_lq_size
         bv[0] = True
         dut.sq_store.dependents_broadcast(0, bv)
         assert (
-            dut.lq_core.pending_dependents_update is True
+            dut.lq_core.pending_dep_bcast_count == 1
         ), "dependents_broadcast not wired to lq_core.dependents_update"
-        assert dut.lq_core.pending_dependents_update_sq_idx == 0
+        slot = dut.lq_core.pending_dep_bcast_head
+        assert dut.lq_core.pending_dep_bcast_sq_idx[slot] == 0
+        assert dut.lq_core.pending_dep_bcast_has_bv[slot] is True
+        assert dut.lq_core.pending_dep_bcast_dependents[slot][0] is True
 
     def test_insert_load_sets_pending_producers_when_producer_predicted(self):
         """When StoreSet predicts a producer at insert_load, the parent sets
