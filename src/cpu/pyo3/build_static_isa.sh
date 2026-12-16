@@ -310,8 +310,7 @@ bundled=""
 while read -r soname _arrow path _rest; do
     case "$path" in
         "$CODON_ROOT"/*)
-            if [ "$soname" != "libstatic_isa.so" ] && \
-               [ ! -e "$OUT_DIR/$soname" ]; then
+            if [ "$soname" != "libstatic_isa.so" ]; then
                 cp -L "$path" "$OUT_DIR/$soname"
                 bundled="$bundled $soname"
             fi
