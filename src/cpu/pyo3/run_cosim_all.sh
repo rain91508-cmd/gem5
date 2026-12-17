@@ -28,7 +28,10 @@
 # Env knobs: COSIM_TEST_TIMEOUT (per-test wall timeout, default 600 -- the
 #   driver costs ~34s/1K commits so long tests TIMEOUT as findings),
 #   COSIM_TESTS ("a b c" overrides ELF discovery), COSIM_SUITE (name header),
-#   COSIM_ISA_MAP (set-empty to disable the --isa widening), COSIM_JOBS.
+#   COSIM_ISA_MAP (set-empty to disable the --isa widening), COSIM_JOBS,
+#   COSIM_DUT (python|compiled; compiled selects the Codon-compiled core
+#   as the DUT via run_cosim.py --dut compiled, with the engine
+#   directory from PYO3_COSIM_ENGINE_DIR).
 cd "$(dirname "$0")"
 PYO3="$(pwd)"
 ISA_DIR="$PYO3/riscv-tests/isa"
@@ -164,12 +167,25 @@ run_one() {
     # run the same schedules as the pinned one.
     schedargs=(-u PYMTL3_DETERMINISTIC_SCHED -u PYMTL3_SCHED_PERM_SEED)
   fi
+  # DUT selection (compiled-cosim landing): COSIM_DUT=compiled runs
+  # the Codon-compiled core as the DUT; run_cosim.py names those
+  # rows cosim-compiled-* (report-only per STOP-4). The engine
+  # directory rides PYO3_COSIM_ENGINE_DIR, run_cosim.py's own env
+  # name for --engine-dir. Default (unset/python) is the historical
+  # Python-DUT behavior, byte-identical command line.
+  dutargs=()
+  if [ "${COSIM_DUT:-python}" = "compiled" ]; then
+    dutargs=(--dut compiled)
+    if [ -n "${PYO3_COSIM_ENGINE_DIR:-}" ]; then
+      dutargs+=(--engine-dir "$PYO3_COSIM_ENGINE_DIR")
+    fi
+  fi
   local t0 t1 el out rc line
   t0=$(date +%s)
   out=$(env "${schedargs[@]}" PYTHONHASHSEED=0 PYMTL3_SEED=0 SCHED_ORDER_RECORD=1 COSIM_PERM="$perm" \
         timeout "$TIMEOUT" python3 "$RUNNER" --elf "$elf" --test "$name" \
           --isa "$(cosim_isa "$name")" --max-cycles "$cap" \
-          --enable --quiet 2>&1)
+          --enable --quiet "${dutargs[@]}" 2>&1)
   rc=$?
   t1=$(date +%s); el=$((t1-t0))
   # Fold this run's schedule identity into the perm token so EVERY result row
@@ -215,11 +231,12 @@ export -f run_one perm_seed cosim_cap cosim_isa
 export ISA_DIR RUNNER TIMEOUT MAX_CYCLES SUITE_SUFFIX BASE_SEED \
        FENCE_I_CYCLES MA_DATA_CYCLES LRSC_CYCLES VV_CYCLES \
        PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY COSIM_ISA_MAP \
-       PYO3_SCHED_MODE
+       PYO3_SCHED_MODE COSIM_DUT PYO3_COSIM_ENGINE_DIR
 
 echo "=== pyo3 co-sim (-${SUITE_SUFFIX}-): ${#TESTS[@]} tests (D20 exclusions dropped the rest) ==="
 echo "per-test wall timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>}"
 echo "schedule mode=${PYO3_SCHED_MODE:-pinned} (pinned = det base order + per-test perm; nondet = pymtl3 default set-iteration order)"
+echo "dut=${COSIM_DUT:-python}${PYO3_COSIM_ENGINE_DIR:+ (engine: $PYO3_COSIM_ENGINE_DIR)}"
 echo ""
 
 TMP_RESULTS="$(mktemp "$PYO3/.cosim_results.XXXXXX")"

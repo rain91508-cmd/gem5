@@ -102,8 +102,23 @@ class ReadOperandMemCL(ReadOperandBaseCL):
                         # by _pack_operands (the STD uop
                         # shares the STA's snapshot and full
                         # source list, so the pack ran for
-                        # this req too).
-                        data = operands[4] | (operands[5] << 64)
+                        # this req too).  Only the low lane
+                        # is handed to the SQ: a vec entry's
+                        # store_data is consumed solely by
+                        # the forwarding CAM, whose range
+                        # covers element 0's bytes alone
+                        # (consumer census + instrumented
+                        # probe, fourth_instance_folding_
+                        # pricing.md, 2026-12-17); the
+                        # per-element datum rides
+                        # vec_store_data.  The high lane has
+                        # no reader, and the 128-bit pack
+                        # (operands[5] << 64) collapses in
+                        # compiled int64 - the idiom class's
+                        # fourth instance, retired by
+                        # dropping the pack to the operative
+                        # datum (shape (ii) of the pricing).
+                        data = operands[4]
                     else:
                         data = operands[num_src - 1] if num_src > 0 else 0
                     s.execute_store_data(

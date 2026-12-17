@@ -49,6 +49,8 @@ from typing import List, Optional
 
 from dataclasses import dataclass, field
 
+from .interfaces.compute_result_ifc import VecValue
+
 
 @dataclass
 class InsertLoadSlot:
@@ -124,7 +126,7 @@ class PendingExecSlot:
     data: int = 0
     eff_addrs: Optional[List[int]] = None
     elem_size: int = 0
-    old_vd: int = 0
+    old_vd: VecValue = 0
     vec_store_data: Optional[List[int]] = None
     tid: int = 0
     squashed: bool = False
@@ -148,7 +150,7 @@ class VecWalker:
     eff_addrs: List[int] = field(default_factory=list)
     elem_size: int = 0
     cursor: int = 0
-    assembled: int = 0
+    assembled: VecValue = 0
     cluster_id: int = 0
     iq_local_id: int = 0
     seqnum: int = 0
@@ -1688,7 +1690,8 @@ class LSQParentCL(Component):
         # V-3b: vec load completion - the walker completes
         # the instruction through the EXISTING resp currency
         # (LSQExecuteRespBundle.create_load; the assembled
-        # VecValue rides result -> WriteBack -> PRF), with
+        # VecValue rides the split vec_result channel ->
+        # WriteBack -> PRF), with
         # the LDA completion side effects the parent's own
         # fault_complete arm fires (fu_real_complete +
         # sb_setReg + force_complete marking the entry).
@@ -1715,7 +1718,7 @@ class LSQParentCL(Component):
                 resp = LSQExecuteRespBundle.create_load(
                     entry.seqnum,
                     walker.tid,
-                    walker.assembled,
+                    0,
                     entry.dest_phys_reg,
                     is_async=True,
                     rob_idx=entry.rob_idx,
@@ -1724,6 +1727,15 @@ class LSQParentCL(Component):
                     cluster_id=walker.cluster_id,
                     iq_local_id=walker.iq_local_id,
                 )
+                # The split vector channel (a2): set on the
+                # constructed bundle - create_load's plain
+                # signature cannot carry the wide value (the
+                # translator resolves the VecValue alias
+                # only in dataclass field/constructor
+                # positions, not in a plain method's
+                # signature or defaults).
+                resp.vec_result = walker.assembled
+                resp.vec_result_valid = True
             s.lsq_execute_resp(resp)
             # ADR 0033 SS9: LSQ owns fu_real_complete for LDA.
             s.fu_real_complete(
@@ -3068,15 +3080,22 @@ class LSQParentCL(Component):
                         )
                     else:
                         _sz = walker.elem_size
-                        _val = walker.dc_data & (
-                            (1 << (_sz * 8)) - 1
-                        )
+                        # Cast-led wide assembly: the mask is
+                        # built on a VecValue (in int64,
+                        # (1 << (_sz * 8)) - 1 collapses to 0
+                        # at _sz == 8 and a _shift >= 64
+                        # aliases onto a low field), and
+                        # dc_data is widened BEFORE masking
+                        # (masking in int64 first would zero
+                        # every EEW=64 element).
+                        _wmask = (VecValue(1) << (_sz * 8)) - 1
+                        _val = VecValue(walker.dc_data) & _wmask
                         # Masked placement, not an OR: the
                         # assembly is seeded with the old vd
                         # (V-5b), so the element's field is
                         # cleared before the loaded value lands.
                         _shift = walker.cursor * _sz * 8
-                        _emask = ((1 << (_sz * 8)) - 1) << _shift
+                        _emask = _wmask << _shift
                         walker.assembled = (
                             walker.assembled & ~_emask
                         ) | (_val << _shift)

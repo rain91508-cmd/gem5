@@ -275,11 +275,15 @@ class FUCompleteBundle:
     # branch moves it onto VecLsuPayload.old_vd and the LSQ
     # walker seeds its assembly from it (the uncovered
     # elements of a partially-covering load survive).
-    # Typed int, not VecValue: the value is assembled from
-    # int lanes here and consumed by the walker's int state;
-    # the VecValue annotation would type it Int[128] in the
-    # compiled mirror, which the lane assembly cannot feed.
-    vec_old_vd: int = 0
+    # Typed VecValue (Int[128] in the compiled mirror): the
+    # value IS a full vector register.  An earlier design note
+    # typed it int on the ground that the lane assembly could
+    # not feed Int[128]; that objection is answered by the
+    # cast-led assembly (lanes masked BEFORE widening -
+    # vector_walker_pricing.md S2.4, probe-verified), and the
+    # int form silently corrupted the seed's high half in the
+    # compiled core (lane7 << 64 collapses in int64).
+    vec_old_vd: VecValue = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -401,9 +405,9 @@ class VecLsuPayload:
     store_data: List[int] = field(
         default_factory=lambda: [0] * 16)
     # V-5b: the old vd value (loads only): the walker's
-    # assembly seed. 0 for stores. Typed int (see
+    # assembly seed. 0 for stores. Typed VecValue (see
     # FUCompleteBundle.vec_old_vd).
-    old_vd: int = 0
+    old_vd: VecValue = 0
 
 
 @dataclass
@@ -462,6 +466,15 @@ class LSQExecuteRespBundle:
     # P7: the instruction's alloc position (mirrors rob_idx threading).
     alloc_no: int = 0
     result: int = 0
+    # Split vector-completion channel (a2; the ComputeResult
+    # precedent - the wide value stays OUT of the scalar dest
+    # channel above, which is i64): a vector load's assembled
+    # register rides vec_result, stamped by
+    # LSQParentCL._vec_load_complete with vec_result_valid;
+    # to_fu_complete_bundle prefers it over result when set.
+    # Scalar loads/AMO/SC never set it.
+    vec_result: VecValue = 0
+    vec_result_valid: bool = False
     # DECISION 1 (2026-08-13): full fault descriptor (mcause/mtval/...)
     # for translation faults.  Carries fault_addr so mtval is no longer 0
     # (F3) and fault_code for the trap mcause.  WriteBack uses this when
@@ -492,6 +505,8 @@ class LSQExecuteRespBundle:
             "rob_idx": int(self.rob_idx),
             "alloc_no": int(self.alloc_no),
             "result": int(self.result),
+            "vec_result": int(self.vec_result),
+            "vec_result_valid": bool(self.vec_result_valid),
             "fault_info": self.fault_info.to_dict(),
             "is_sc": bool(self.is_sc),
             "is_async": bool(self.is_async),
@@ -512,6 +527,8 @@ class LSQExecuteRespBundle:
             rob_idx=d.get("rob_idx", 0),
             alloc_no=d.get("alloc_no", 0),
             result=d.get("result", 0),
+            vec_result=d.get("vec_result", 0),
+            vec_result_valid=d.get("vec_result_valid", False),
             fault_info=FaultInfo.from_dict(d.get("fault_info", {})),
             is_sc=d.get("is_sc", False),
             is_async=d.get("is_async", False),
@@ -568,7 +585,10 @@ class LSQExecuteRespBundle:
         bundle.wbinfo.iq_local_id = self.iq_local_id
         if _eff_dest_count > 0:
             bundle.result_data[0] = FUDestResult(
-                valid=True, data=VecValue(self.result))
+                valid=True,
+                data=(VecValue(self.vec_result)
+                      if self.vec_result_valid
+                      else VecValue(self.result)))
         return bundle
 
     # ------------------------------------------------------------------

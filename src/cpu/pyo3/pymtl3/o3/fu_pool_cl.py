@@ -309,11 +309,11 @@ def _nan_box_fp_operand(val, width, seq=None):
     the low 16 bits.
     """
     if width == 32:
-        if ((val & 0xFFFFFFFFFFFFFFFF) >> 32) != 0xFFFFFFFF:
+        if ((val >> 32) & 0xFFFFFFFF) != 0xFFFFFFFF:
             return 0x7FC00000
         return val & 0xFFFFFFFF
     if width == 16:
-        if ((val & 0xFFFFFFFFFFFFFFFF) >> 16) != 0xFFFFFFFFFFFF:
+        if ((val >> 16) & 0xFFFFFFFFFFFF) != 0xFFFFFFFFFFFF:
             return 0x7E00
         return val & 0xFFFF
     return val
@@ -980,10 +980,29 @@ class FUPoolCL(Component):
                         # vd at lanes 6..7 of the req; it seeds
                         # the LSQ walker's assembly through
                         # the payload built at fire time.
+                        # Cast-led recombine: the << 64 rides
+                        # a VecValue (in int64 it collapses
+                        # and the seed's high half is lost),
+                        # and lane 6 is taken as a bit pattern
+                        # by masking after widening (an
+                        # unmasked negative lane would
+                        # sign-extend across the high half).
+                        # The 64-bit mask constant folds
+                        # through the translator's limb path,
+                        # whose limbs are built from two
+                        # 32-bit halves since the folding
+                        # repair (fourth_instance_folding_
+                        # record.md, 2026-12-17); before that
+                        # repair the fold emitted the mask as
+                        # a wide literal the compiled form
+                        # evaluated as -1, and this site
+                        # carried the halves construction by
+                        # hand.
                         bundle.vec_old_vd = (
-                            req.operands_data[6]
-                            | (req.operands_data[7] << 64)
-                        ) if len(req.operands_data) > 7 else 0
+                            (VecValue(req.operands_data[7]) << 64)
+                            | (VecValue(req.operands_data[6])
+                               & 0xFFFFFFFFFFFFFFFF)
+                        ) if len(req.operands_data) > 7 else VecValue(0)
                 bundle.fault_detect = extracted.fault_detect
                 bundle.fault_type = extracted.fault_type
                 bundle.branch_taken = extracted.branch_taken

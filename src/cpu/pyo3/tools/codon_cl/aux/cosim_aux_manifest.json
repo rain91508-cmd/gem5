@@ -1,0 +1,201 @@
+{
+    "aux": {
+        "flatten_fn": "cosim_aux_flatten",
+        "functions": [
+            "cosim_aux_new",
+            "cosim_aux_flatten",
+            "cosim_aux_word",
+            "cosim_aux_h1_retire",
+            "cosim_aux_h1b_entry",
+            "cosim_aux_h2_write",
+            "cosim_aux_h3_stash",
+            "cosim_aux_h3_emit",
+            "cosim_aux_h4_trap",
+            "cosim_aux_h5_fpdirty"
+        ],
+        "module": "cosim_aux.py",
+        "state_factory": "cosim_aux_new",
+        "state_global": "COSIM_AUX",
+        "state_type": "CosimAuxState",
+        "word_fn": "cosim_aux_word"
+    },
+    "hooks": [
+        {
+            "anchor": {
+                "kind": "after_stmt",
+                "match": "_batch_count += 1",
+                "occurrence": 1
+            },
+            "args": [
+                "head",
+                "selected_tid",
+                "s.csr_read(selected_tid, 0x80000001)"
+            ],
+            "call": "cosim_aux_h1_retire",
+            "component": "control.commit",
+            "method": "up_commit",
+            "name": "h1_retire_batch"
+        },
+        {
+            "anchor": {
+                "kind": "after_stmt",
+                "match": "s._next_last_committed_seqnum[selected_tid] = head.robhi_seqnum",
+                "occurrence": 1
+            },
+            "args": [
+                "head",
+                "selected_tid",
+                "s.csr_read(selected_tid, 0x80000001)"
+            ],
+            "call": "cosim_aux_h1_retire",
+            "component": "control.commit",
+            "method": "up_commit",
+            "name": "h1_retire_single_interrupt"
+        },
+        {
+            "anchor": {
+                "kind": "after_stmt",
+                "match": "s._next_last_committed_seqnum[selected_tid] = head.robhi_seqnum",
+                "occurrence": 2
+            },
+            "args": [
+                "head",
+                "selected_tid",
+                "s.csr_read(selected_tid, 0x80000001)"
+            ],
+            "call": "cosim_aux_h1_retire",
+            "component": "control.commit",
+            "method": "up_commit",
+            "name": "h1_retire_single_mce"
+        },
+        {
+            "anchor": {
+                "kind": "after_stmt",
+                "match": "s._next_last_committed_seqnum[selected_tid] = head.robhi_seqnum",
+                "occurrence": 3
+            },
+            "args": [
+                "head",
+                "selected_tid",
+                "s.csr_read(selected_tid, 0x80000001)"
+            ],
+            "call": "cosim_aux_h1_retire",
+            "component": "control.commit",
+            "method": "up_commit",
+            "name": "h1_retire_single_fault"
+        },
+        {
+            "anchor": {
+                "kind": "after_stmt",
+                "match": "s._state_last_retired_alloc_no[rtid] = _alloc_no_of(rtid, lp)",
+                "occurrence": 1
+            },
+            "args": [
+                "entry",
+                "retire_req.squashed_only"
+            ],
+            "call": "cosim_aux_h1b_entry",
+            "component": "control.rob",
+            "method": "up_rob_ff",
+            "name": "h1b_entry"
+        },
+        {
+            "anchor": {
+                "kind": "after_call",
+                "match": "rf_write",
+                "occurrence": 1
+            },
+            "args": [
+                "3",
+                "bundle.seqnum",
+                "phys_reg",
+                "int(bundle.result_data[d].data)"
+            ],
+            "call": "cosim_aux_h2_write",
+            "component": "iew.write_back",
+            "method": "up_process",
+            "name": "h2_rf_write"
+        },
+        {
+            "anchor": {
+                "kind": "after_call",
+                "match": "fflags_write",
+                "occurrence": 1
+            },
+            "args": [
+                "4",
+                "bundle.seqnum",
+                "phys_reg",
+                "int(bundle.result_data[d].data)"
+            ],
+            "call": "cosim_aux_h2_write",
+            "component": "iew.write_back",
+            "method": "up_process",
+            "name": "h2_fflags_write"
+        },
+        {
+            "anchor": {
+                "kind": "before_call",
+                "match": "wb_csr_write",
+                "occurrence": 1
+            },
+            "args": [
+                "bundle.seqnum",
+                "bundle.tid",
+                "bundle.wbinfo.csr_num",
+                "bundle.wbinfo.new_csr_val"
+            ],
+            "call": "cosim_aux_h3_stash",
+            "component": "iew.write_back",
+            "method": "up_process",
+            "name": "h3_wb_stash"
+        },
+        {
+            "anchor": {
+                "kind": "after_stmt",
+                "match": "s._pending_write = (tid, csr_num, value)",
+                "occurrence": 1
+            },
+            "args": [
+                "tid",
+                "csr_num",
+                "value"
+            ],
+            "call": "cosim_aux_h3_emit",
+            "component": "iew.csr_file",
+            "method": "_write_method",
+            "name": "h3_csr_write"
+        },
+        {
+            "anchor": {
+                "kind": "after_stmt",
+                "match": "s._pending_trap_write = TrapWriteSlot(tid=tid, values=_clean_values, present=_clean_present)",
+                "occurrence": 1
+            },
+            "args": [
+                "tid",
+                "_clean_values",
+                "_clean_present"
+            ],
+            "call": "cosim_aux_h4_trap",
+            "component": "iew.csr_file",
+            "method": "_trap_write_method",
+            "name": "h4_trap_write"
+        },
+        {
+            "anchor": {
+                "kind": "after_stmt",
+                "match": "s._pending_fp_dirty[tid] = (tid, 768, _val)",
+                "occurrence": 1
+            },
+            "args": [
+                "tid",
+                "_val"
+            ],
+            "call": "cosim_aux_h5_fpdirty",
+            "component": "iew.csr_file",
+            "method": "_fp_dirty_method",
+            "name": "h5_fp_dirty"
+        }
+    ]
+}

@@ -76,7 +76,10 @@ class TestVecLoadWalk:
         dut.sim_tick()  # assemble + complete
         assert len(cap["resps"]) == 1
         resp = cap["resps"][0]
-        assert resp.result == 0xAAAA | (0xBBBB << 32)
+        # (a2) split channel: the assembled register rides
+        # vec_result, not the shared scalar result.
+        assert resp.vec_result_valid is True
+        assert resp.vec_result == 0xAAAA | (0xBBBB << 32)
         assert resp.fault_info.fault_valid is False
         assert (2, 3) in cap["frc"]
         assert dut.vec_walkers[0] is None
@@ -115,7 +118,8 @@ class TestVecLoadWalk:
         )
         dut.sim_tick()
         assert len(cap["resps"]) == 1
-        assert cap["resps"][0].result == (
+        assert cap["resps"][0].vec_result_valid is True
+        assert cap["resps"][0].vec_result == (
             (old_vd & ~0xFFFFFFFF) | 0xAAAA)
 
     def test_empty_load_returns_old_vd(self):
@@ -136,7 +140,8 @@ class TestVecLoadWalk:
         )
         dut.sim_tick()
         assert len(cap["resps"]) == 1
-        assert cap["resps"][0].result == old_vd
+        assert cap["resps"][0].vec_result_valid is True
+        assert cap["resps"][0].vec_result == old_vd
         assert cap["loads"] == []
 
     def test_fault_on_second_element_completes_faulted(self):

@@ -699,6 +699,7 @@ def read_committed_write_set(
     head_entry: CLHeadSnapshot,
     include_excluded_csrs: bool = False,
     observed_writes: Optional[Any] = None,
+    value_source: Optional[Any] = None,
 ) -> CLCommitRecord:
     """Build the CLCommitRecord for the instruction snapshotted in
     ``head_entry`` that retired during the tick since the capture.
@@ -728,8 +729,14 @@ def read_committed_write_set(
     tripping D8's ``trap.dest-writes``.  ``observed_writes=None`` (module
     legacy path) emits every declared dest unconditionally.
     """
-    prf = tb.core.iew.phys_reg_file
-    csr = tb.core.iew.csr_file
+    # Compiled-DUT seam (compiled-cosim landing): when a
+    # value_source is supplied, dest values come from it - a
+    # callable (cls, pidx, pflat) -> Optional[int] fed by the
+    # auxiliary-observer event stream - and the TB is never
+    # touched (tb may be a facade with no core at all). The
+    # Python path never passes one and is unchanged.
+    prf = tb.core.iew.phys_reg_file if value_source is None else None
+    csr = tb.core.iew.csr_file if value_source is None else None
     tid = head_entry.tid
     vals = head_entry.dest_values or []
 
@@ -751,6 +758,24 @@ def read_committed_write_set(
         val = vals[d] if d < len(vals) else None
         if val is not None:
             pass  # PRE-tick captured value -- the normal path
+        elif value_source is not None and cls in (
+            REG_CLASS_INT,
+            REG_CLASS_FLOAT,
+        ):
+            # Compiled DUT: the value is the observed write
+            # event's payload for this phys slot. No event
+            # means the dest is a phantom (allocated but
+            # never written - e.g. the rd slot of a trapping
+            # CSR instruction): the C2 gate below drops it,
+            # exactly as the Python path drops the same dest
+            # after reading its stale PRF value, so a
+            # placeholder is correct here. (In the compiled
+            # readout the observed set and the value source
+            # are built from the same event list, so an
+            # observed dest always has a value.)
+            val = value_source(cls, pidx, pflat)
+            if val is None:
+                val = 0
         elif cls == REG_CLASS_INT:
             val = int(prf.state_int[pidx]) & U64  # int base==0: idx==flat
         elif cls == REG_CLASS_FLOAT:
@@ -817,6 +842,11 @@ def read_committed_write_set(
         ]
 
     # PRE-tick priv: the privilege the retiring instruction executed in.
+    if head_entry.priv is None and csr is None:
+        raise CosimReadoutInvariant(
+            "snapshot priv is None and no TB CSR file is "
+            "available (value_source path)"
+        )
     priv = (
         head_entry.priv
         if head_entry.priv is not None
@@ -1394,6 +1424,7 @@ class CosimClReadout:
         self,
         head_entry: CLHeadSnapshot,
         include_excluded_csrs: bool = False,
+        value_source: Optional[Any] = None,
     ) -> CLCommitRecord:
         """Module-level readout + the ownership-tagged CSR-event drain (C4).
 
@@ -1419,6 +1450,7 @@ class CosimClReadout:
         rec = read_committed_write_set(
             self.tb, head_entry, include_excluded_csrs=True,
             observed_writes=observed,
+            value_source=value_source,
         )
         seen = {(w.csr_num, w.value) for w in rec.csr_writes}
         delivered = self._csr_by_tag.pop(head_entry.seqnum, [])

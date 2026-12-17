@@ -63,6 +63,24 @@ class SetPhysAddrReq:
 from .params import O3Params as P
 
 
+def _amo_unsigned_lt(a, b, size):
+    """Unsigned a < b for values already masked to size bytes.
+
+    Compared in two halves: a masked 64-bit value with bit 63 set
+    is negative as a Codon int64, so a direct < on the full width
+    compares signed where Python compares the unsigned masked
+    values.  Each half is at most 32 bits after the post-shift
+    mask, where the two semantics agree.
+    """
+    half = size * 4
+    hmask = (1 << half) - 1
+    ah = (a >> half) & hmask
+    bh = (b >> half) & hmask
+    if ah != bh:
+        return ah < bh
+    return (a & hmask) < (b & hmask)
+
+
 def _amo_compute_new(old, rs2, op, size):
     """Compute the AMO RMW new value — MUST match pyisa runtime.atomic_rmw:
     sign-extend W/D operands for signed ops, mask the result to size before the
@@ -83,7 +101,11 @@ def _amo_compute_new(old, rs2, op, size):
         rs2_s = rs2 & 0xFFFFFFFFFFFFFFFF
         if rs2_s & 0x8000000000000000:
             rs2_s |= ~0xFFFFFFFFFFFFFFFF
-    mask = (1 << (size * 8)) - 1
+    # The size-8 mask cannot be written (1 << 64) - 1: in Codon
+    # int64 the shift collapses (1 << 64 == 1) and the mask would
+    # be 0.  The literal is the exact mask in Python and -1 in
+    # int64, where new & -1 is the identity on a 64-bit value.
+    mask = 0xFFFFFFFFFFFFFFFF if size == 8 else (1 << (size * 8)) - 1
     if op == "add":
         new = old_s + rs2_s
     elif op == "swap":
@@ -101,11 +123,11 @@ def _amo_compute_new(old, rs2, op, size):
     elif op == "minu":
         _old_u = old & mask
         _rs2_u = rs2 & mask
-        new = _old_u if _old_u < _rs2_u else _rs2_u
+        new = _old_u if _amo_unsigned_lt(_old_u, _rs2_u, size) else _rs2_u
     elif op == "maxu":
         _old_u = old & mask
         _rs2_u = rs2 & mask
-        new = _old_u if _old_u > _rs2_u else _rs2_u
+        new = _rs2_u if _amo_unsigned_lt(_old_u, _rs2_u, size) else _old_u
     else:
         raise ValueError(f"Unknown AMO operation: {op}")
     return new & mask
@@ -340,9 +362,21 @@ class SQStoreCL(Component):
                     # bytes (e.g. sh 0x9b9a @ data+1 then lb @
                     # data+2 returned 0x9a instead of 0x9b).
                     _fwd_offset = req_s - st_s
+                    # The size-8 mask cannot be written
+                    # (1 << (size * 8)) - 1: in Codon int64
+                    # 1 << 64 is LLVM poison, so the compiled
+                    # form's value is an optimizer outcome,
+                    # not a semantics (the pre-fix bake landed
+                    # benign by luck).  The literal ternary is
+                    # exact in Python and -1 (identity AND)
+                    # in int64 - the _amo_compute_new form.
+                    _fwd_mask = (
+                        0xFFFFFFFFFFFFFFFF if size == 8
+                        else (1 << (size * 8)) - 1
+                    )
                     found_data = (
                         st_data >> (_fwd_offset * 8)
-                    ) & ((1 << (size * 8)) - 1)
+                    ) & _fwd_mask
                     break
                 else:
                     # C1: capture youngest partial stalling seqnum
@@ -2298,9 +2332,22 @@ class SQStoreCL(Component):
                             # _forward_method — forward data right-aligned to
                             # the load's start address (Spec §3.3 line 622).
                             _fwd_offset = req_s - st_s
+                            # Size-8 mask: see _forward - the
+                            # (1 << (size * 8)) - 1 form is
+                            # int64 poison at size == 8; the
+                            # literal ternary is the exact
+                            # dual-semantics form.  This site
+                            # is maintained as _forward's
+                            # mirror and is fixed with it.
+                            _fwd_mask = (
+                                0xFFFFFFFFFFFFFFFF
+                                if s.pending_forward_size == 8
+                                else (1 << (s.pending_forward_size
+                                           * 8)) - 1
+                            )
                             found_data = (
                                 entry.store_data >> (_fwd_offset * 8)
-                            ) & ((1 << (s.pending_forward_size * 8)) - 1)
+                            ) & _fwd_mask
                             break
                         else:
                             # C1: capture youngest partial stalling seqnum
