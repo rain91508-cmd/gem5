@@ -48,6 +48,27 @@ collect the final batch's drop payloads before reporting
 halted, and reports halted only once every batch is
 published and consumed.
 
+F1 repair (2026-12-17, compiled_cosimv_diagnosis.md): an
+empty update drain no longer discards a pending batch - the
+trap-redirect tick of the -v- preamble did exactly that and
+silently lost the demand-page-fault record at commit 1053.
+_try_complete reads batch membership as committed-ness (a
+member's ENTRY may carry the trap-flush squash flavor), and
+halted_and_drained reconciles the retire accounting before
+reporting halted, so any future silent batch loss fails
+loudly instead of vanishing.
+
+S1 repair (2026-12-17, fp_dirty_diagnosis.md): the
+completion snapshot travels with its batch into the
+completed slot and is installed as the oracle snapshot
+atomically with the window it was taken for. The pre-S1
+latest-wins slot let a younger batch completing during the
+processing tick - in -v-, the next demand-page trap -
+overwrite the snapshot before the published window's
+records were settled against it; the oracle now always
+answers the state as of the processed window's own batch,
+the Python oracle's discipline.
+
 Committed CSR state (the M11 oracle): scalar slots are read
 live through the regulated backdoor, snapshotted at each
 batch's completion (the ff edge that applies the walk tick's
@@ -178,7 +199,8 @@ def _make_readout_class():
             # -- stream state --------------------------------
             self._h1_pending = []     # in-flight batch (RETIRE)
             self._entries = {}        # seqnum -> ENTRY payload
-            self._completed = None    # (window, tail) to publish
+            self._completed = None    # (window, tail,
+            #                             snapshot) to publish
             self._published = {}
             # The model's _state_last_committed_seqnum starts
             # at 0 (probed on the Python DUT); the published
@@ -187,10 +209,16 @@ def _make_readout_class():
             self._event_values = {}   # (owner, phys_flat) -> value
             self._csr_fold = {}       # csr_num -> resolved value
             self._fflags_fold = 0     # committed fcsr composite
-            self._csr_snapshot = {}   # committed dict at last
-            #                             batch completion
+            self._csr_snapshot = {}   # committed dict of the
+            #                             ACTIVE published
+            #                             window, installed by
+            #                             capture_retire_window
+            #                             from that window's own
+            #                             completion snapshot
+            #                             (S1); seeded at build
             self.accounting = {
                 "retire_records": 0,
+                "published_records": 0,
                 "entry_records": 0,
                 "squashed_entries": 0,
                 "rf_events": 0,
@@ -211,8 +239,13 @@ def _make_readout_class():
 
         def capture_retire_window(self, tid: Optional[int] = None):
             if self._completed is not None:
-                self._published, self._published_tail = \
-                    self._completed
+                # S1: the window and its completion snapshot
+                # are installed atomically - the oracle serves
+                # this window's records from this snapshot
+                # until the next window publishes, whatever
+                # younger batch completes in between.
+                (self._published, self._published_tail,
+                 self._csr_snapshot) = self._completed
                 self._completed = None
             return self._published
 
@@ -251,14 +284,23 @@ def _make_readout_class():
                     f"of {len(words)} words")
             retire_batch = [p for k, p in recs if k == K_RETIRE]
             if phase == "update":
-                if retire_batch and self._h1_pending:
-                    raise CosimReadoutInvariant(
-                        "aux stream: a retire batch arrived "
-                        "while the previous batch never "
-                        "completed")
-                self._h1_pending = list(retire_batch)
-                self.accounting["retire_records"] += len(
-                    retire_batch)
+                if retire_batch:
+                    if self._h1_pending:
+                        raise CosimReadoutInvariant(
+                            "aux stream: a retire batch arrived "
+                            "while the previous batch never "
+                            "completed")
+                    # F1(i): only a non-empty batch may replace
+                    # the pending one. An empty update drain -
+                    # the trap-redirect tick, which retires
+                    # nothing while the fault batch still waits
+                    # for its ENTRY join - must leave a pending
+                    # batch untouched; assigning [] here was
+                    # the silent record loss of
+                    # compiled_cosimv_diagnosis.md.
+                    self._h1_pending = list(retire_batch)
+                    self.accounting["retire_records"] += len(
+                        retire_batch)
             elif retire_batch:
                 raise CosimReadoutInvariant(
                     "aux stream: RETIRE records in an ff drain")
@@ -360,11 +402,20 @@ def _make_readout_class():
                 sn for sn, e in self._entries.items()
                 if prev_tail < sn <= tail and not e[17]
             }
-            if dropped != members:
+            # F1(ii): batch members are committed by H1
+            # construction, so a member's ENTRY may carry the
+            # squash flavor - the trap-flush drop marks the
+            # committing head entry squashed_only=1 - and drop
+            # flavor does not bear on committed-ness. What
+            # must hold is the converse direction: every
+            # non-squashed drop in the range is a member.
+            # Anything else is a committed-looking record with
+            # no RETIRE payload - a genuine loss, still loud.
+            if not dropped <= members:
                 raise CosimReadoutInvariant(
                     f"aux stream: non-squashed ROB drops "
-                    f"{sorted(dropped)} != retire batch "
-                    f"{sorted(members)}")
+                    f"{sorted(dropped - members)} outside the "
+                    f"retire batch {sorted(members)}")
             window = {}
             for i, p in enumerate(batch):
                 sn = p[0]
@@ -414,11 +465,40 @@ def _make_readout_class():
                 e = self._entries.pop(sn)
                 if e[17] and sn not in members:
                     self.accounting["squashed_entries"] += 1
-            self._completed = (window, tail)
+            # S1: the completion snapshot is stored WITH
+            # the batch; it becomes the oracle snapshot only
+            # when capture_retire_window publishes this
+            # window (the pre-S1 code assigned it to the
+            # oracle slot here, at completion - the
+            # latest-wins pairing defect of
+            # fp_dirty_diagnosis.md).
+            self._completed = (window, tail,
+                               self.host.committed_csr_dict(self))
             self._h1_pending = []
+            self.accounting["published_records"] += len(batch)
             self.accounting["batches"] += 1
-            self._csr_snapshot = self.host.committed_csr_dict(
-                self)
+
+        def reconcile_finish(self):
+            """F1(iii): the finish-time accounting
+            reconciliation. At finish every ingested RETIRE
+            payload has been published: nothing is still
+            pending, nothing sits completed-but-unconsumed,
+            and the published count balances the ingested
+            count. A silent batch loss - the
+            compiled_cosimv_diagnosis failure shape - breaks
+            the balance and fails loudly here, naming the
+            counts, instead of vanishing."""
+            pending = len(self._h1_pending)
+            if self._completed is not None:
+                pending += len(self._completed[0])
+            published = self.accounting["published_records"]
+            ingested = self.accounting["retire_records"]
+            if pending or published != ingested:
+                raise CosimReadoutInvariant(
+                    f"aux stream: retire accounting unbalanced "
+                    f"at finish: ingested {ingested}, "
+                    f"published {published}, still pending "
+                    f"{pending}")
 
         def committed_fflags(self) -> int:
             return self._fflags_fold
@@ -617,11 +697,34 @@ class CompiledCoreHost:
         if not self.sv.halted:
             return False
         ro = self.readout
-        return (
-            ro is not None
-            and not ro._h1_pending
-            and ro._completed is None
-        )
+        if (
+            ro is None
+            or ro._h1_pending
+            or ro._completed is not None
+        ):
+            return False
+        if not self._flush_done:
+            # The readout is already drained, but the finish
+            # reconciliation (F1(iii)) must see the flush
+            # tick's drain ingested. Run the ff-only tick
+            # here rather than reporting not-halted and
+            # spending a driver iteration on it: the
+            # driver's cycle count is its iteration count,
+            # and an extra iteration would break the D22
+            # counter equivalence with the Python DUT. The
+            # tick retires nothing, and with no batch pending
+            # its drain cannot complete or publish anything.
+            self._f_tick_ff(self.h)
+            self._flush_done = True
+            ro.ingest(self.drain_aux(), "ff")
+            if ro._h1_pending or ro._completed is not None:
+                return False
+        # The stream is finished: reconcile the retire
+        # accounting before reporting halted, so a silently
+        # lost batch fails loudly here instead of passing as
+        # a clean halt (F1(iii)).
+        ro.reconcile_finish()
+        return True
 
 
 class _CompiledFacade:
