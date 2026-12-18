@@ -23,8 +23,9 @@
 # implementation), hypervisor/svadu (needs the H extension; D20 defers it).
 # A test whose ISA string Spike rejects also lands as SKIPPED, not ERROR.
 #
-# Usage: ./run_cosim_all.sh [-p|-v] [timeout_per_test] [max_cycles_default] [-j N]
-#   -p  co-sim the *-p-* ELFs (default),  -v  co-sim the *-v-* ELFs
+# Usage: ./run_cosim_all.sh [-p|-v|-a] [timeout_per_test] [max_cycles_default] [-j N]
+#   -p  co-sim the *-p-* ELFs (default),  -v  co-sim the *-v-* ELFs,
+#   -a  co-sim the ACT4 arch-test ELFs (see the -a note below)
 # Env knobs: COSIM_TEST_TIMEOUT (per-test wall timeout, default 600 -- the
 #   driver costs ~34s/1K commits so long tests TIMEOUT as findings),
 #   COSIM_TESTS ("a b c" overrides ELF discovery), COSIM_SUITE (name header),
@@ -32,6 +33,14 @@
 #   COSIM_DUT (python|compiled; compiled selects the Codon-compiled core
 #   as the DUT via run_cosim.py --dut compiled, with the engine
 #   directory from PYO3_COSIM_ENGINE_DIR).
+#   -a  co-sim the ACT4 arch-test ELFs instead of riscv-tests:
+#   discovery over ${PYO3_ARCH_ELF_DIR:-riscv-arch-test/work/
+#   pyo3-o3cl-rv64/elfs/rv64i} (the arch runner's own default),
+#   flattened to act4-<suite>-<stem> names; rows persist under suite
+#   cosim-act4 / cosim-compiled-act4. ACT4 defaults: per-test wall
+#   timeout 1500s; cycle caps mirror run_all_arch_tests.sh (caller
+#   cap, 1.5M for the Zfh/Zfhmin/Zfa big suites, which also get a
+#   longer wall timeout).
 cd "$(dirname "$0")"
 PYO3="$(pwd)"
 ISA_DIR="$PYO3/riscv-tests/isa"
@@ -40,11 +49,13 @@ RUNNER="$PYO3/tools/cosim/run_cosim.py"
 [ -f "$RUNNER" ] || { echo "ERROR: $RUNNER missing" >&2; exit 2; }
 
 SUITE_SUFFIX="p"
+ACT4_MODE=0
 POSITIONALS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -p) SUITE_SUFFIX="p"; shift ;;
     -v) SUITE_SUFFIX="v"; shift ;;
+    -a) ACT4_MODE=1; shift ;;
     -j)
       if [ -n "${2:-}" ] && [[ "$2" =~ ^[0-9]+$ ]]; then JOBS="$2"; shift 2; else shift; fi
       ;;
@@ -56,6 +67,24 @@ TIMEOUT=${POSITIONALS[0]:-${COSIM_TEST_TIMEOUT:-600}}
 MAX_CYCLES=${POSITIONALS[1]:-20000}
 [ -z "${JOBS:-}" ] && JOBS="${COSIM_MAX_JOBS:-${REGRESSION_MAX_JOBS:-$(nproc 2>/dev/null || echo 1)}}"
 [ "$JOBS" -lt 1 ] && JOBS=1
+
+# ACT4 (-a) mode: ELF dir is the arch runner's own env/default; the big
+# suites' caps mirror run_all_arch_tests.sh (CL-1: every completing
+# Zfh/Zfhmin/Zfa test finishes within 727,274 cycles, hence 1.5M); the
+# big-suite wall timeout is calibrated from the compiled-cosim FP rate
+# (~14.5 s/1K commits) against that cycle max, with CI slowdown margin.
+ACT4_ELF_DIR="${PYO3_ARCH_ELF_DIR:-$PYO3/riscv-arch-test/work/pyo3-o3cl-rv64/elfs/rv64i}"
+ACT4_BIG_CYCLES="${PYO3_COSIM_ACT4_BIG_CYCLES:-1500000}"
+ACT4_BIG_TIMEOUT="${PYO3_COSIM_ACT4_BIG_TIMEOUT:-5400}"
+# The standing 600s default is sized for riscv-tests; the arch suite's
+# FP tests run ~400s compiled on whss5 and CI runners are slower, so an
+# ACT4 run that named no timeout (positional or COSIM_TEST_TIMEOUT)
+# gets 1500s instead.
+[ "$ACT4_MODE" = 1 ] && [ -z "${POSITIONALS[0]:-}" ] && [ -z "${COSIM_TEST_TIMEOUT:-}" ] && TIMEOUT=1500
+# LR/SC reservation-granule parity with the arch runner (both ACT DUT
+# configs declare reservation_set_size_exp=3); a caller value wins,
+# exactly as in run_all_arch_tests.sh.
+[ "$ACT4_MODE" = 1 ] && export PYO3_LRSC_RESERVATION_SET_SIZE_EXP="${PYO3_LRSC_RESERVATION_SET_SIZE_EXP:-3}"
 
 # Per-test cycle caps: same overrides as run_regression_status.sh (cosim steps
 # the CL to its natural halt; a cap below the halt point yields a TIMEOUT row
@@ -80,6 +109,15 @@ perm_seed() {
 # ---- discovery + exclusions (D20) ----------------------------------------
 if [ -n "${COSIM_TESTS:-}" ]; then
   read -r -a TESTS <<< "$COSIM_TESTS"
+elif [ "$ACT4_MODE" = 1 ]; then
+  # ACT4 discovery: every *.elf under the arch ELF dir's suite
+  # subdirectories, flattened to act4-<stem> (the ELF file names
+  # already carry a suite prefix: <dir>/<Prefix>-<test>.elf).
+  # run_one locates the path from the name. COSIM_TESTS in this
+  # mode takes the same act4-* names.
+  mapfile -t TESTS < <(
+    find "$ACT4_ELF_DIR" -name '*.elf' 2>/dev/null \
+      | while read -r f; do printf 'act4-%s\n' "$(basename "$f" .elf)"; done | sort)
 else
   mapfile -t TESTS < <(
     ls "$ISA_DIR" 2>/dev/null | grep -E "(^|-)${SUITE_SUFFIX}-" \
@@ -96,6 +134,10 @@ for t in "${TESTS[@]}"; do
 done
 TESTS=("${KEEP[@]}")
 ALL_TESTS=("${TESTS[@]}")   # pre-shard count for the persist `# tests=` header
+if [ "$ACT4_MODE" = 1 ] && [ "${#TESTS[@]}" -eq 0 ]; then
+  echo "ERROR: ACT4 mode found no ELFs under $ACT4_ELF_DIR (PYO3_ARCH_ELF_DIR mis-pointed?)" >&2
+  exit 2
+fi
 
 # ---- deterministic shard --------------------------------------------------
 if [ -n "${PYO3_SHARD:-}" ]; then
@@ -109,6 +151,15 @@ fi
 
 cosim_cap() {
   local cap="$MAX_CYCLES"
+  if [ "$ACT4_MODE" = 1 ]; then
+    # Mirror the arch runner's per-population caps: the caller's cap
+    # (300000 in CI) everywhere, 1.5M for the big FP16/Zfa suites.
+    case "$1" in
+      act4-Zfa*|act4-Zfh*) cap="$ACT4_BIG_CYCLES" ;;
+    esac
+    printf '%s\n' "$cap"
+    return
+  fi
   case "$1" in
     rv64ui-p-fence_i) cap="$FENCE_I_CYCLES" ;;
     rv64ui-p-ma_data) cap="$MA_DATA_CYCLES" ;;
@@ -133,6 +184,7 @@ cosim_isa() {
   local t="$1"
   if [ -z "${COSIM_ISA_MAP:-1}" ]; then echo rv64gc_zicclsm; return; fi
   case "$t" in
+    act4-Zfa*)                       echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz_zfa ;;
     *uzba*|*uzbb*|*uzbc*)            echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz ;;
     *uzbkb*|*uzbkx*)                 echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz ;;
     *uzicond*)                       echo rv64gc_zicclsm_zba_zbb_zbc_zbs_zfh_zbkb_zbkx_zicond_zicntr_zicboz ;;
@@ -145,6 +197,22 @@ cosim_isa() {
 run_one() {
   local name="$1"
   local elf="$ISA_DIR/$name"
+  local tmo="$TIMEOUT"
+  if [ "$ACT4_MODE" = 1 ]; then
+    # Locate the ELF from the flattened act4-<stem> name. Stems are
+    # unique across the population (verified on the 601), but the
+    # suite directory is NOT the stem's first field for the split
+    # suites (Zfa holds ZfaD-*/ZfaF-*, Zfh holds ZfhD-*/ZfhF-*,
+    # Zicclsm likewise), so glob the suite dirs rather than deriving
+    # the directory from the name. The big suites also get their
+    # longer wall timeout (their names all start Zfa/Zfh).
+    local stem="${name#act4-}"
+    elf="$(ls "$ACT4_ELF_DIR"/*/"$stem.elf" 2>/dev/null | head -1)"
+    [ -n "$elf" ] || elf="$ACT4_ELF_DIR/$stem.elf"
+    case "$name" in
+      act4-Zfa*|act4-Zfh*) tmo="$ACT4_BIG_TIMEOUT" ;;
+    esac
+  fi
   local cap perm schedargs
   cap="$(cosim_cap "$name")"
   # Schedule mode. `pinned` (default) is the historical behavior: pymtl3's
@@ -183,7 +251,7 @@ run_one() {
   local t0 t1 el out rc line
   t0=$(date +%s)
   out=$(env "${schedargs[@]}" PYTHONHASHSEED=0 PYMTL3_SEED=0 SCHED_ORDER_RECORD=1 COSIM_PERM="$perm" \
-        timeout "$TIMEOUT" python3 "$RUNNER" --elf "$elf" --test "$name" \
+        timeout "$tmo" python3 "$RUNNER" --elf "$elf" --test "$name" \
           --isa "$(cosim_isa "$name")" --max-cycles "$cap" \
           --enable --quiet "${dutargs[@]}" 2>&1)
   rc=$?
@@ -231,9 +299,16 @@ export -f run_one perm_seed cosim_cap cosim_isa
 export ISA_DIR RUNNER TIMEOUT MAX_CYCLES SUITE_SUFFIX BASE_SEED \
        FENCE_I_CYCLES MA_DATA_CYCLES LRSC_CYCLES VV_CYCLES \
        PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY COSIM_ISA_MAP \
-       PYO3_SCHED_MODE COSIM_DUT PYO3_COSIM_ENGINE_DIR
+       PYO3_SCHED_MODE COSIM_DUT PYO3_COSIM_ENGINE_DIR \
+       ACT4_MODE ACT4_ELF_DIR ACT4_BIG_CYCLES ACT4_BIG_TIMEOUT
 
-echo "=== pyo3 co-sim (-${SUITE_SUFFIX}-): ${#TESTS[@]} tests (D20 exclusions dropped the rest) ==="
+MODE_LABEL="-${SUITE_SUFFIX}-"
+[ "$ACT4_MODE" = 1 ] && MODE_LABEL="ACT4"
+if [ "$ACT4_MODE" = 1 ]; then
+  echo "=== pyo3 co-sim (ACT4): ${#TESTS[@]} tests from $ACT4_ELF_DIR ==="
+else
+  echo "=== pyo3 co-sim (-${SUITE_SUFFIX}-): ${#TESTS[@]} tests (D20 exclusions dropped the rest) ==="
+fi
 echo "per-test wall timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>}"
 echo "schedule mode=${PYO3_SCHED_MODE:-pinned} (pinned = det base order + per-test perm; nondet = pymtl3 default set-iteration order)"
 echo "dut=${COSIM_DUT:-python}${PYO3_COSIM_ENGINE_DIR:+ (engine: $PYO3_COSIM_ENGINE_DIR)}"
@@ -249,7 +324,7 @@ NTIME=$(grep -cE "TIMEOUT(-ERR)? \(" "$TMP_RESULTS")
 NERR=$(grep -c "ERROR (" "$TMP_RESULTS")
 NFAIL=$(grep -c "FAIL (" "$TMP_RESULTS")
 echo ""
-echo "cosim summary (-${SUITE_SUFFIX}-): GREEN=$NPASS MISMATCH(FAIL)=$NFAIL TIMEOUT=$NTIME ERROR=$NERR of ${#TESTS[@]} (report-only: NEVER gates)"
+echo "cosim summary (${MODE_LABEL}): GREEN=$NPASS MISMATCH(FAIL)=$NFAIL TIMEOUT=$NTIME ERROR=$NERR of ${#TESTS[@]} (report-only: NEVER gates)"
 
 # ---- CI persist (make_ci_report.py grammar; suite=cosim-* => gate-excluded) --
 # NOTE: the `# tests=` header uses the PRE-shard ELF count (${#ALL_TESTS[@]})
@@ -263,8 +338,13 @@ persist_results() {
   local GEM5_SHA GEM5_REF
   GEM5_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
   GEM5_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  local SUITE_DEFAULT="cosim-${SUITE_SUFFIX}${PYO3_SCHED_MODE:+-}${PYO3_SCHED_MODE:-pinned}"
+  if [ "$ACT4_MODE" = 1 ]; then
+    SUITE_DEFAULT="cosim-act4${PYO3_SCHED_MODE:+-}${PYO3_SCHED_MODE:-pinned}"
+    [ "${COSIM_DUT:-python}" = "compiled" ] && SUITE_DEFAULT="cosim-compiled-act4${PYO3_SCHED_MODE:+-}${PYO3_SCHED_MODE:-pinned}"
+  fi
   {
-    echo "# suite=${PYO3_SUITE_NAME:-cosim-${SUITE_SUFFIX}${PYO3_SCHED_MODE:+-}${PYO3_SCHED_MODE:-pinned}}"
+    echo "# suite=${PYO3_SUITE_NAME:-$SUITE_DEFAULT}"
     echo "# sched_mode=${PYO3_SCHED_MODE:-pinned}"
     echo "# shard=${PYO3_SHARD:-none}"
     echo "# tests=${#ALL_TESTS[@]}"
