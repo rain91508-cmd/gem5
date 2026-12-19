@@ -17,6 +17,8 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | arrival | noun | The event of one cflow return beat or one cflow return fault reaching the MergeBuffer. |
 | arrival edge | noun | The single evaluation pass that processes all arrivals for one slot in one cycle, after the same-cycle merge. |
 | bank | noun | The selection partition of the LRQ entries by `lrq_idx mod LoadPorts`. Each bank selects independently and fires into its own LoadUnit instance. |
+| bank conflict | noun | The condition in which two flows of one uop in one cycle target one D-Cache bank. The uop’s formation splits on a bank conflict. |
+| barrier clause | noun | The barrier conjunct of the I18 forwarding condition (Block §0). |
 | beat | noun | One data transfer at the bank width, completed in one cycle. |
 | birth edge | noun | The `generation_alloc` edge at which a cflow's LRQ entry is allocated, in the cycle of the cflow's generation. |
 | bitmap | noun | The per-element valid record of a slot, one bit for each element of the uop's chunk. |
@@ -31,6 +33,7 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | cflow | noun | One portion of one vector memory uop, sized to one line, that the pipeline handles as one unit from its entry to its completion. |
 | cflow return beat | noun | The CalleeIfcCL call that delivers one cflow's data to the MergeBuffer. |
 | cflow return fault | noun | The CalleeIfcCL call that reports one cflow's fault to the MergeBuffer. |
+| cflow-resident | adjective | Of a store uop: every cflow of the uop is allocated in the PSQ. One of the two retire-gate facts. |
 | chain | noun | The sequence of one uop's PSQ entries, linked from the VSQ entry's `link_head` through each entry's `link_next`. |
 | chunk | noun | One uop's contiguous portion of a field, VLEN/SEW elements wide. |
 | class-pending bit | noun | A sticky bit that records that one violation class has a presentation waiting for the shared signal |
@@ -43,10 +46,10 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | completion mark | noun | The VLQ uop completion edge that frees the uop's VLQ entry. |
 | completion record | noun | The record a clean completion enqueues at its slot's release, carrying the full completion payload to the fire. |
 | condemn | verb | To mark an outstanding translate request so that its result drops on landing and does not clear the entry's stale mark. |
-| continuation pass | noun | The second pass of one serialized two-beat NC read. The LRQ re-issues the entry after the head beat lands, and the pass issues the tail beat only. |
 | covered retry | noun | A same-class violation retry whose anchor is at or behind an older pending anchor |
 | credit | noun | One unit of the PSQ admission balance that a store uop reserves at dispatch. |
 | credit-blocked | adjective | Held only because the shared credit balance is below the entry's pre-decoded need |
+| data-only park | noun | A PSQ entry that holds store data and nothing else, allocated before the uop’s STA lands. |
 | deferred candidate | noun | A thread's oldest violating load whose nuke lost the cross-thread merge and waits in the thread's deferred register for its next merge turn. |
 | delivery target | noun | A numbered fan-out row that names where a mark lands, with no sequence meaning |
 | dequeue scan | noun | The per-cycle scan that walks from the dequeue pointer and frees the maximal passable prefix of entries. |
@@ -69,13 +72,14 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | fire | verb | To emit a call or a signal in one pass. |
 | fire site | noun | One of the two sites that present store cflows for the RAW check: the STA s1 site or the deferred-fire site. |
 | first-arrival initialisation | noun | The write, made by a slot's first arrival, that fills every remaining element from the policy value. |
-| flow | noun | One element-sized unit of a uop before cflow formation. The flow count of a uop is its `nsLsElem`. |
+| flow | noun | One element-sized unit of a uop before cflow formation. The flow count of a uop is its `nsLsElem`. A store uop in unit-stride mode reserves a cflow bound instead. |
 | free edge | noun | The edge at which one uop's IQ entry residence ends and its tracking entry drops. |
 | frontier | noun | The prefix pointer of one queue: every entry below the pointer satisfies the frontier's condition, and no entry at or above the pointer does. |
 | generation | noun | The formation of one cycle's new cflows at their sources, where each new cflow allocates its LRQ entry. |
 | global park | noun | The condition in which one thread's credit-blocked head parks every later store dispatch in all threads |
 | grant | verb | To accept one queued write for issue in the current pass. |
 | head | noun | The oldest parked entry of one owner in the NSQ, read for promotion or release |
+| head grant | noun | The VSQ §3.2 #1b grant under which the ROB-head walk sets `canWB` on the finished head uop. |
 | head walk | noun | The ROB-head scan that advances one queue's entries in program order and applies the retire, drain, and trap actions of the scan. |
 | held entry | noun | An entry a squash marks but does not free because a request under its index is still outstanding |
 | holder | noun | The NSQ entry that keeps a dispatched store uop's Instruction reference until release |
@@ -85,6 +89,8 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | injector | noun | A testbench surface that drives one frozen port or boundary input with scripted, deterministic events. |
 | knob | noun | A test-only control on an injector, stub, or responder that selects an emitted value, a placement, or a watermark without adding a port or a functional path. |
 | latch | verb | To record a value in state at an edge, where it stays until a stated clear. |
+| link head | noun | The first entry of one store uop’s PSQ link list. The drain cursor enters the list at the link head. |
+| liveness gate | noun | The asserted live-window bound that keeps ring-id comparisons exact. No width change removes the gate. |
 | mark pass | noun | The one cycle in which the parent writes a squash mark to every child |
 | masked-off element | noun | An element the mask excludes: it forms no cflow and takes the mask policy value at initialisation. |
 | miss-born | adjective | Describing a storeList record that is inserted on an SSIT miss and carries no SSID. |
@@ -96,6 +102,7 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | owner filter | noun | A callee test that selects the shared-instance entries of one thread by the entry's tid field |
 | owner match | noun | The test that an LFST slot's owner tid equals the caller's tid, applied at the dependence match and at each clear site. |
 | park | verb | To hold an entry or a pass in place, not advancing, while a condition it waits on is unmet. |
+| park-reuse | noun | The consumption of a data-only park entry in place as one of the uop’s own cflow entries at its STA. |
 | parked | adjective | Held in place in the park state. |
 | participating element | noun | An element inside the vector-length window, mask-active, and inside the uop's own element range. |
 | participation set | noun | The set of a uop's elements that participate and so form cflows. |
@@ -107,6 +114,7 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | policy value | noun | The value an undisturbed element takes: all-ones, or the saved destination value, per the tail and mask policies. |
 | promotion | noun | The NSQ edge that takes credits for a parked head and makes the uop issuable |
 | promotion head | noun | The oldest parked entry of one owner, as the promotion candidate |
+| raw-check-complete | adjective | Of a store uop: the uop’s RAW check has settled. One of the two retire-gate facts. |
 | publication table | noun | The parent's per-thread table of frontiers and status values that consumers read through the mesh |
 | re-issue | noun | A second issue of a cflow or of a completion, for an item already issued once. |
 | re-translation | noun | A translate re-issue from a stale entry's stored VA after a TLBI mark, admitted by the stale selection class. |
@@ -132,6 +140,7 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | segment kind | noun | One of the three segment addressing forms: `SEGMENT`, `SEGMENT_STRIDED`, or `SEGMENT_INDEXED`. |
 | settle pulse | noun | The per-channel pulse the RAW checker emits 3 cycles after a presentation, signalling the check completed, violation or none. |
 | settled | adjective | Having reached the final outcome of a check, with the outcome recorded and not changeable by a later event in that check. |
+| settled escape | noun | The escape of a forward-data or address wait when the waited store’s data or address is settled (LRQ §3.8). |
 | sibling uop | noun | One of the uops of one instruction, which share one instruction identity and one fault record. |
 | skip term | noun | The frontier rule that a marked entry never holds a frontier and the walk advances over the mark |
 | slice | noun | One 8-byte portion of a whole-chunk uop, carried by its own cflow. |
@@ -148,12 +157,14 @@ Seed: the MergeBuffer pilot's terms. All batches merged 2026-12-05: the dictiona
 | tail policy | noun | The rule that selects the policy value for tail elements: agnostic (ones) or undisturbed (saved value). |
 | test probe | noun | A test-only read of DUT state with no functional reach: it observes a value and never drives or mutates the state it reads. |
 | tracking entry | noun | The per-uop latched record of the iq idx, `rob_idx`, and `tid` that the free edges and the squash drop use. |
+| trap grant | noun | The PSQ §3.5 guard’s grant of a fault edge to a trap-stepping head entry whose outcome is settled. |
 | translation generation | noun | One entry's translation round, advanced when a mark forces the entry to translate again, so that a response is matched to the translation round that issued its request. |
 | truncating uop | noun | The sibling uop whose fault sets an instruction's truncation point. |
 | untracked | adjective | Describing a store with no LFST presence: a miss-born store, or a vector store under a closed VEC_LFST_ENABLE gate. A scalar store always has a record. |
 | uop | noun | One dispatched portion of one instruction, with its own slot and its own completion. |
 | vacuous completion | noun | A completion whose participating set is empty, so its condition holds with no arrival. |
 | verdict | noun | The SC resolution outcome: the three-term reservation test for a cacheable SC, or the monitor's `exok` for an NC SC. |
+| visibility condition | noun | The RAW registration release test: `is_not_before(visibility_frontier, sq_snap)` (PSQ §3.8). |
 | wait-behind | noun | The rule that a parked head parks every later arrival of its own thread behind the head |
 | watermark | noun | A scripted fill level of a queue or credit pool, staged through emitted work, at which a test observes admission or drain behaviour. |
 | willRevoke mask | noun | The same-cycle P0 exclusion of entries that this cycle's `revoke` call names, whose registrations are thereby declared void. |

@@ -237,6 +237,10 @@ A CL **method call, NOT a port** — the TB's read-through visibility hook (§10
 
 > **Latency rationale:** combinational method read of committed + staged state — the TB observes the between-tick state exactly; it is not a port precisely so it cannot perturb the schedule (and cannot close the L1D↔PL2 scheduling loop).
 
+### 1.13 LSQ -> PL2: `dcache_load_pa_cancel` (CalleeIfcCL, registered) — REQUIRED FOR LSQ V2
+
+The LSQv2 set names this block as the target of the LSQ's PA read (`dcache_load_pa_req`, LoadUnit §1.2 there; the LSQ's VA probe targets the data L1, not this block). On `dcache_load_pa_cancel(cflow_hint)` (LSQv2 V57, RULED 2026-12-18): the tracked access whose `cflow_hint` matches — an MSHR waiter (§2.2) or an uncached slot (§2.5) — is dropped and **no** load response is emitted for it on any channel; §3.4's waiter emission is subject to this suppression. The fill, if already fetched, still installs and pushes under §3.6 (only the response is suppressed). A cancel whose response was already emitted is a no-op, as is a cancel naming no tracked access.
+
 ## 2. Internal Data Structures
 
 | Variable | Type | Description |

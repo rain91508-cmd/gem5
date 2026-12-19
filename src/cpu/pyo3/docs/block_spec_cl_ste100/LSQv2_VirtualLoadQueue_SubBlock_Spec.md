@@ -33,7 +33,7 @@ The LSQv2 variant is declared at Block §0. This file follows that declaration.
 
 All CalleeIfcCL inputs buffer into `pending_*` (Layer 1). The VLQ applies the inputs in its single `@update_once` pass (§4.1).
 
-Block §2 defines `LQIdxW` and `LQIdW` once, in its one width home table. This file cites the widths and defines neither locally. `LQIdxW` is the slot index: the returned `lq_idx` position `mod (VLQSize / NumEnabledThreads)`. `LQIdW` is the load age key. The returned id itself is the extended position at `LQIdW`.
+Block §2 defines `LQIdxW` and `LQIdW` once, in its one width home table. This file cites the widths and defines neither locally. `LQIdxW` is the slot index: the allocation counter's position `mod (VLQSize / NumEnabledThreads)`. The slot is a projection of the counter, never of the age key (Block §2). `LQIdW` is the load age key. The returned id itself is the extended position. The compares use its ring projection at `LQIdW` (Block §2).
 
 A stored reference can outlive the VLQ entry it names: a RAR registration stores an `lq_idx`. The age compares therefore run at `LQIdW`, over a safe distance of `2^(m−1)`. The internal pointers are extended counters in the `LQIdW` age-key space. An age key is a modulo-`2^m` sequence. Compares use the sign of the subtraction (Block §0).
 

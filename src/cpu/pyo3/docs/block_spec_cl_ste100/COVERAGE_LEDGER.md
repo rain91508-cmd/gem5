@@ -4962,8 +4962,8 @@ Disposition remains CARRIED for every unit.
   no second PA exists" (no body statement; `UnalignQueue` occurs in
   this file only in §0), "Each cflow has its own line PA and its own
   `memoryType`" (§4 #7 states the own line PA; it does not state the
-  per-cflow `memoryType`), and "The high line comes first, because
-  the high side is the link head" (no body statement anywhere in the
+  per-cflow `memoryType`), and "The low line comes first, because
+  the low side is the link head" (no body statement anywhere in the
   file).
 - §0 "A zero-participation load uop completes vacuously" — STANDS
   UNTOUCHED. §3, its only in-file pointer, homes only the emission
@@ -5257,3 +5257,31 @@ companions (no twin text): R2 (PSQ §3.3 type-blocked poll passage and §6
 row conformed to the U11 split), U3 (MergeBuffer §6 case (ii) in gated
 terms), U12 (TB §4 #10 quotation without the equivalence glyph). U17's
 disposition labels were expressly left alone by the user's word.
+
+## Appendix — 2026-12-18 CC-11 leg 1 landing (option (a′))
+
+Ruled by the user 2026-12-18: the page-crossing NC two-beat form
+(R-D Fk1 (a), U4 (b)) is deleted. The access takes the §3.6 split pair:
+two cflows, two LRQ entries, independent translations, per-half partial
+writes, one completion. The tail type gate stands at the tail s1 against
+`state_split_head_type`. Deleted with the form: the `tail_paddr` record
+component, the `head_beat_data` / `head_beat_landed` fields, LoadUnit
+§3.4 row 5e (tombstone kept), the LRQ §3.3 continuation class, and the
+dictionary term "continuation pass". U-005 stands within one page.
+Full record: `docs/reviews/landing_2026-12-18-cc11-two-entry-pair-DRAFT.md`.
+Gates at baseline after the landing (Gate 2 60/60, Gate 3 127/13,
+Gate 4 PASS, tests 10 passed).
+
+## Appendix — 2026-12-19 OPT-6 landing (option (a))
+
+Ruled by the user 2026-12-19: a store uop in UNIT_STRIDE mode reserves
+the cflow bound `ceil(VLENB/64)+1` credits instead of the flow count.
+`flowNum` stays the flow count. The bound is unconditional: one
+contiguous VLENB-byte interval touches at most that many 64 B lines,
+and no two of its bytes share a bank, so no bank-conflict split can
+occur. I15, the VectorLSQ §2 table and its contract assert, the VSQ
+restatements, and ADR §7a carry the arm. The load side and the
+segment, strided, and indexed modes are untouched.
+Full record: `docs/reviews/landing_2026-12-19-opt6-unit-stride-bound-DRAFT.md`.
+Gates at baseline after the landing (Gate 2 60/60, Gate 3 127/13,
+Gate 4 PASS, tests 10 passed).
