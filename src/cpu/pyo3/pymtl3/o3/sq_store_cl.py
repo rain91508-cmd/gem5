@@ -689,6 +689,14 @@ class SQStoreCL(Component):
         s.pending_clear_reservation = False
         s.pending_clear_reservation_tid = 0
         s.pending_clear_reservation_addr = 0  # rv64ua: address-aware clear
+        # Cause-#2 (ACT4 Zalrsc): SC-originated clear pending.  An SC
+        # executed by this hart clears its reservation UNCONDITIONALLY
+        # (any address, success or failure), so it pends on its own
+        # flag and bypasses the granule filter that scopes the
+        # snoop/store/AMO clears above.  No address field: the SC
+        # clear is not address-scoped.
+        s.pending_clear_reservation_sc = False
+        s.pending_clear_reservation_sc_tid = 0
         # LSQP-2: squash entry operations — parent buffers squash indices,
         # @update_ff applies them (instead of parent directly mutating state).
         s.pending_squash_entries = []  # list of SQ indices to invalidate
@@ -1477,6 +1485,21 @@ class SQStoreCL(Component):
             s.pending_clear_reservation = True
             s.pending_clear_reservation_tid = tid
             s.pending_clear_reservation_addr = addr
+
+        # Cause-#2 (ACT4 Zalrsc): SC-originated clear helper.  ISA "A"
+        # extension (Zalrsc): "Regardless of success or failure,
+        # executing an SC.W instruction invalidates any reservation
+        # held by this hart" (SC.D likewise) — and an SC must fail if
+        # another SC (to any address) intervenes between it and its
+        # LR, which is the same rule seen from the next SC.  An SC's
+        # own clear therefore pends on a separate flag that up_clear
+        # applies WITHOUT the granule filter; the filtered helper
+        # above scopes only clears that arrive as observed writes
+        # (the LQ snoop port, issued AMO writebacks), whose
+        # legitimate scope is the reservation set.
+        def _clear_reservation_sc(tid=0):
+            s.pending_clear_reservation_sc = True
+            s.pending_clear_reservation_sc_tid = tid
 
         def _clear_reservation_method():
             def method(addr, tid=0):
@@ -3059,7 +3082,18 @@ class SQStoreCL(Component):
                 # (set by set_amo_data at the paired LQ completion). Defensive —
                 # canWB(commit) already guarantees LQ completion, but gate
                 # explicitly so a schedule reordering can never write rs2.
-                if entry.is_atomic and not entry.amo_data_ready:
+                # F1 (ACT4 Zaamo, 2026-12-18): ALSO wait for the STA
+                # translation (eff_addr_valid) — the mirror image of the
+                # SC Fix-B gate below. amo_data_ready alone does not order
+                # the writeback after set_phys_addr: when the LQ leg wins
+                # the race against the STA, the writeback issued with
+                # phys_addr still at its insert-time 0, presenting a store
+                # to the D-Cache at PA 0 (Zaamo amoadd.w / amoxor.d cosim
+                # store-stream mismatch: CL frag_pa=0x0 vs Spike
+                # 0x8000c000, data identical).
+                if entry.is_atomic and not (
+                    entry.amo_data_ready and entry.eff_addr_valid
+                ):
                     tid += 1
                     continue  # retry next cycle
                 # Fix B (rv64ua lrsc): gate the SC reservation check on execution.
@@ -3101,7 +3135,11 @@ class SQStoreCL(Component):
                         s.state_reservation_valid[tid]
                         and s.state_reservation_pc[tid] < entry.pc
                     ):
-                        _clear_reservation(entry.phys_addr, tid)
+                        # Cause-#2: the SC's OWN clear is unconditional
+                        # (any granule — the ISA rule above); only the
+                        # pc guard stays, so a younger LR's reservation
+                        # still survives an older SC (WAR hazard).
+                        _clear_reservation_sc(tid)
                     # SC failure: fast-complete, no D-Cache write
                     # rv64ua: write result 1 to dest + wake IQ + scoreboard
                     # (SC write dependency — the dest 0/1 completes here).
@@ -3300,7 +3338,10 @@ class SQStoreCL(Component):
                 # write issue. Reservation clearing stays here (the write
                 # resolves the reservation).
                 if entry.is_sc:
-                    _clear_reservation(entry.phys_addr, tid)
+                    # Cause-#2: route by origin like the fail path —
+                    # the SC's own clear is unconditional (SC ALWAYS
+                    # yields), not granule-scoped.
+                    _clear_reservation_sc(tid)
                 entry.issued = True
                 # ADR 0023 (G6): completed is now set by the
                 # store_complete handler (D-Cache ack time), not here
@@ -3746,6 +3787,9 @@ class SQStoreCL(Component):
                 s.pending_clear_reservation = False
                 s.pending_clear_reservation_tid = 0
                 s.pending_clear_reservation_addr = 0  # rv64ua
+                # Cause-#2: reset the SC-originated clear pending too.
+                s.pending_clear_reservation_sc = False
+                s.pending_clear_reservation_sc_tid = 0
                 # C3: reset insert vaddr
                 s.pending_insert_vaddr = 0
                 s.pending_insert_pc = 0  # ADR 0024 D1
@@ -4147,6 +4191,19 @@ class SQStoreCL(Component):
                     s.pending_clear_reservation = False
                     s.pending_clear_reservation_tid = 0
                     s.pending_clear_reservation_addr = 0
+
+                # Cause-#2 (ACT4 Zalrsc): SC-originated clear.  An SC
+                # executed by this hart invalidates its reservation
+                # regardless of success, failure, or address (ISA "A"
+                # extension), so this pending applies WITHOUT the
+                # granule filter above.  The filter's scope is clears
+                # that arrive as observed writes (snoop port / AMO
+                # writeback) only.
+                if s.pending_clear_reservation_sc:
+                    sc_clr_tid = s.pending_clear_reservation_sc_tid
+                    s.state_reservation_valid[sc_clr_tid] = False
+                    s.pending_clear_reservation_sc = False
+                    s.pending_clear_reservation_sc_tid = 0
 
                 # ADR 0041: the fence_complete seqnum CAM (ADR 0029) is
                 # DELETED — the placeholder is disabled by its trigger's

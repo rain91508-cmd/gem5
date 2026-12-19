@@ -476,6 +476,21 @@ class CosimConfig:
     skew_window: int = 64  # D16 — commits of store-stream skew tolerated
     term_bound: int = 2000  # D-termination — extra Spike insns allowed
     max_absorb: int = 4000  # guard: Spike steps absorbed for one commit
+    # Q-B (2026-12-18): a pc-monotonic slide of ADR-0012-eligible NOPs —
+    # consecutive fall-through records, each record's pc the previous
+    # record's npc — absorbs under its OWN bound, separate from
+    # max_absorb.  ACT4 I-jal-00's inter-block padding slide is 4,077
+    # records (0x8001404c -> 0x80018000 at 4 B/record; the pre-fix guard
+    # tripped at exactly 4,000 absorbed with Spike at 0x80017ecc, and
+    # 4,000 + (0x80018000-0x80017ecc)/4 = 4,077), longer than max_absorb
+    # even though every record is a genuine dropped NOP.  A slide is
+    # verifiable as a slide, so its length is a property of the code
+    # layout, not of a desync: 8192 = 2x the observed slide, rounded up
+    # to a power of two.  The bound still bounds — a longer slide trips
+    # absorb-runaway — and an episode whose records break monotonicity
+    # is not a slide at all: it falls back to max_absorb over the
+    # episode total (see the absorb loop in on_commit).
+    max_absorb_slide: int = 8192  # guard: Spike steps in one NOP slide
     # D19 (REVISED 2026-09-12) — SC verdict source.  The DEFAULT is "spike":
     # leave Spike's own reservation in charge (nothing is armed), then the
     # generic int-write compare CHECKS Spike's SC rd against the CL's rd —
@@ -612,8 +627,16 @@ def adr0012_nop_eligible(insn_bits: int, insn_len: int) -> bool:
             return (
                 False  # dest field is not x0 -> the CL would have renamed it
             )
-        # c.addi (0x0001) / c.addiw (0x2001) / c.li (0x4001), mask 0xE003
-        if (insn_bits & 0xE003) in (0x0001, 0x2001, 0x4001):
+        # c.addi (0x0001) / c.addiw (0x2001) / c.li (0x4001) /
+        # c.lui (0x6001), mask 0xE003.  Q-C (2026-12-18): c.lui was
+        # omitted from this hand enumeration although decode's
+        # ADR-0012 predicate (LUI class, num_dests==0 at rd=x0)
+        # drops it -- ACT4 Zca-c.lui-00's c.lui x0 record proved
+        # the table narrower than the predicate it encodes.  The
+        # rd==x0 requirement is enforced by the dest-field check
+        # above: a c.lui with rd!=x0 writes a register, is
+        # compared, and never reaches this arm.
+        if (insn_bits & 0xE003) in (0x0001, 0x2001, 0x4001, 0x6001):
             return True
         # c.mv (0x8002) / c.add (0x9002) with rd=x0, excluding the c.jr /
         # c.jalr aliases (those are the same patterns with rs2 field == 0).
@@ -932,6 +955,17 @@ class CosimDriver:
         self.res.spike_serialize_absorbed += int(r.absorbed)
         absorbed_here: list[str] = []
         guard = 0
+        # Q-B (2026-12-18): slide accounting.  While every record
+        # absorbed for this commit forms one pc-monotonic chain — each
+        # record's pc is the previous record's npc (nop_like already
+        # guarantees that npc is the fall-through successor) — the
+        # episode is a NOP slide and absorbs under
+        # cfg.max_absorb_slide.  The first record whose pc breaks the
+        # chain ends the slide for the WHOLE episode: it falls back to
+        # the general cfg.max_absorb over the episode total, and the
+        # slide records do not keep their separate accounting.
+        prev_npc: int | None = None
+        slide = True
         while r.valid and self.norm(r.pc) != self.norm(rec.pc):
             if not self.nop_like(r):
                 raise self._fail(
@@ -975,13 +1009,17 @@ class CosimDriver:
             if len(self.absorb_examples) < 8:
                 self.absorb_examples.append(absorbed_here[-1])
             self._spike_mem_writes(rec_idx=-1, r=r, absorbed=True)
+            if prev_npc is not None and self.norm(r.pc) != self.norm(prev_npc):
+                slide = False
+            prev_npc = r.npc
             guard += 1
-            if guard > cfg.max_absorb:
+            bound = cfg.max_absorb_slide if slide else cfg.max_absorb
+            if guard > bound:
                 raise self._fail(
                     [
                         FieldDiff(
                             "absorb-runaway",
-                            f">{cfg.max_absorb} Spike steps absorbed without "
+                            f">{bound} Spike steps absorbed without "
                             f"reaching pc=0x{rec.pc:x}",
                             repr(r),
                         )

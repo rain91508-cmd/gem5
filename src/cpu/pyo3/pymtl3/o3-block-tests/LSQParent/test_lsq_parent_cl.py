@@ -4838,6 +4838,167 @@ class TestEndToEndIntegration:
         ), f"Reservation addr should be 0x{PA:x}, got 0x{dut.sq_store.state_reservation_addr[0]:x}"
 
     # ------------------------------------------------------------------
+    # Test 21b: LR completed by store forwarding sets reservation (Q-A)
+    # ------------------------------------------------------------------
+    def test_e2e_lr_forward_completion_sets_reservation(self):
+        """Q-A (ACT4 Zalrsc): an LR whose data forwards from an older SQ
+        store completes on the LQ forward-hit path. That path must set
+        the reservation exactly like a D-Cache-response completion does
+        (GAP-4A) — otherwise the reservation datum is never produced and
+        the paired SC checks a reservation that does not exist."""
+        dut = make_lsq_parent()
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dcache_load_fired = []
+        dut.dcache_load_pa_req.method = (
+            lambda *a, **k: dcache_load_fired.append(a)
+        )
+        PA = 0x2000
+        # Older store: the LR's forwarding source.
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        dut.sim_tick()
+        dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+        dut.execute_store_data(sq_idx, data=0xBEEF, tid=0)
+        dut.sim_tick()
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, PA, FaultInfo(), False, 0)
+        dut.sim_tick()
+        dut.sim_tick()  # store eff_addr_valid=True
+        # LR to the same PA: forward-hit completion, no D-Cache request.
+        lq_idx = dut.insert_load(
+            seqnum=2, tid=0, pc=0x200, mem_size=4, is_lr=True
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.execute_load(lq_idx, vaddr=PA, tid=0)
+        dut.sim_tick()
+        dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)
+        dut.sim_tick()  # set_phys_addr -> fsm='translated'
+        dut.sim_tick()  # up_once_load_translated: forward CAM hit
+        dut.sim_tick()  # settle (pending set -> @update_ff -> state)
+        assert (
+            dut.lq_core.state_lq[lq_idx].completed is True
+        ), "LR should complete via store forwarding"
+        assert (
+            len(dcache_load_fired) == 0
+        ), "Forwarded LR must not issue a D-Cache load request"
+        assert (
+            dut.sq_store.state_reservation_valid[0] is True
+        ), "Forward-completed LR should SET reservation (Q-A)"
+        assert dut.sq_store.state_reservation_addr[0] == PA, (
+            f"Reservation addr should be 0x{PA:x}, got "
+            f"0x{dut.sq_store.state_reservation_addr[0]:x}"
+        )
+        assert dut.sq_store.state_reservation_pc[0] == 0x200, (
+            f"Reservation pc should be the LR's pc 0x200, got "
+            f"0x{dut.sq_store.state_reservation_pc[0]:x}"
+        )
+
+    # ------------------------------------------------------------------
+    # Test 21c: SC after a forwarded LR — succeeds with the reservation,
+    # fails once it is cleared (Q-A, both directions)
+    # ------------------------------------------------------------------
+    def test_e2e_sc_after_forwarded_lr(self):
+        """Q-A: the ACT4 Zalrsc shape at block level. The LR forwards
+        from the preamble store; the paired SC must then succeed.
+        Control: with the reservation cleared before the SC releases,
+        the same SC must fail (no D-Cache write) — producing the datum
+        must not make SCs always succeed."""
+
+        def drive(clear_before_sc):
+            dut = make_lsq_parent()
+            store_fired = []
+            dut.dcache_store_pa_req.method = lambda req: store_fired.append(
+                req
+            )
+            dut.lsq_execute_resp.method = lambda *a, **k: None
+            dut.dcache_load_pa_req.method = lambda *a, **k: None
+            PA = 0x2000
+            # Preamble store (the LR's forwarding source).
+            sq_a = dut.insert_store(seqnum=1, tid=0, pc=0x100, mem_size=4)
+            dut.sim_tick()
+            dut.execute_store_addr(sq_a, vaddr=PA, tid=0)
+            dut.execute_store_data(sq_a, data=0xBEEF, tid=0)
+            dut.sim_tick()
+            tag_a = (1 << (dut.cfg_tag_n + 1)) | sq_a
+            dut.translate_result(tag_a, PA, FaultInfo(), False, 0)
+            dut.sim_tick()
+            dut.sim_tick()
+            # LR forwards from the preamble store and completes.
+            lq_idx = dut.insert_load(
+                seqnum=2, tid=0, pc=0x200, mem_size=4, is_lr=True
+            )
+            dut.sim_tick()
+            dut.sim_tick()
+            dut.execute_load(lq_idx, vaddr=PA, tid=0)
+            dut.sim_tick()
+            dut.translate_result(lq_idx, PA, FaultInfo(), False, 0)
+            dut.sim_tick()
+            dut.sim_tick()
+            dut.sim_tick()
+            assert dut.lq_core.state_lq[lq_idx].completed is True
+            if clear_before_sc:
+                dut.sq_store.clear_reservation(addr=PA, tid=0)
+                dut.sim_tick()
+                dut.sim_tick()
+                assert dut.sq_store.state_reservation_valid[0] is False
+            # Retire the preamble store: commit, write, ack, pop.
+            dut.commit_stores(tid=0, youngest_seqnum=1, retire_pos=1)
+            for _ in range(8):
+                dut.sim_tick()
+                if store_fired:
+                    break
+            assert store_fired, "preamble store should write back"
+            dut.dcache_store_resp(
+                StoreDCacheResp(idx=sq_a, is_frag1=False, fault=0)
+            )
+            for _ in range(6):
+                dut.sim_tick()
+                if dut.sq_store.state_store_head[0] == 1:
+                    break
+            assert dut.sq_store.state_store_head[0] == 1
+            # The paired SC.
+            sq_sc = dut.insert_store(
+                seqnum=3,
+                tid=0,
+                pc=0x300,
+                mem_size=4,
+                is_sc=True,
+                rob_idx=3,
+            )
+            dut.sim_tick()
+            dut.sim_tick()
+            dut.execute_store_addr(sq_sc, vaddr=PA, tid=0)
+            dut.execute_store_data(sq_sc, data=0xCAFE, tid=0)
+            dut.sim_tick()
+            tag_sc = (1 << (dut.cfg_tag_n + 1)) | sq_sc
+            dut.translate_result(tag_sc, PA, FaultInfo(), False, 0)
+            dut.sim_tick()
+            dut.sim_tick()  # fsm='executed'
+            dut.nonSpecInstReady(rob_idx=3)
+            dut.sim_tick()  # release -> sc_released=True
+            dut.sim_tick()  # writeback: reservation check
+            dut.sim_tick()  # settle
+            return dut, store_fired, sq_sc
+
+        # Live reservation from the forwarded LR -> SC succeeds.
+        dut, store_fired, sq_sc = drive(clear_before_sc=False)
+        sc_writes = [r for r in store_fired if r.data == 0xCAFE]
+        assert len(sc_writes) == 1 and sc_writes[0].phys_addr == 0x2000, (
+            f"SC after forwarded LR should issue its D-Cache write "
+            f"(store_fired={[(r.phys_addr, r.data) for r in store_fired]})"
+        )
+        # Reservation cleared -> the same SC fails, no write.
+        dut, store_fired, sq_sc = drive(clear_before_sc=True)
+        sc_writes = [r for r in store_fired if r.data == 0xCAFE]
+        assert len(sc_writes) == 0, (
+            f"SC with no live reservation must not write "
+            f"(store_fired={[(r.phys_addr, r.data) for r in store_fired]})"
+        )
+        assert dut.sq_store.state_sq[sq_sc].sc_failed is True, (
+            "SC with no live reservation should fast-complete as failed"
+        )
+
+    # ------------------------------------------------------------------
     # Test 22: Strictly-ordered load polls internally (GAP-4B)
     # ------------------------------------------------------------------
     def test_e2e_strictly_ordered_internal_poll(self):
