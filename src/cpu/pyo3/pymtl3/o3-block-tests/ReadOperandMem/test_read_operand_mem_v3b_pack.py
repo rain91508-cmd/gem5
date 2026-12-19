@@ -2,8 +2,10 @@
 
 The pack translates the snapshot's spec-position sources
 into the generated arms' lane layout (pricing SS3.1);
-the STD intercept recovers the full VecValue from the
-packed lanes.
+the STD intercept hands the SQ the operative low lane of
+the packed datum (shape (ii), fourth-instance landing
+2026-12-17: no consumer reads bits >= 64 of a vec entry's
+store_data - the walk drains per-element).
 """
 
 import os
@@ -131,7 +133,7 @@ class TestVecLsuPack:
             BASE, 0, 0, 0, 0xBEEF, 0xCAFE, 0, 0,
         ]
 
-    def test_store_std_recovers_full_vec_value(self):
+    def test_store_std_hands_off_low_lane(self):
         dut = make_read_operand_mem()
         inst = _inst(
             STORE_CAT,
@@ -143,7 +145,7 @@ class TestVecLsuPack:
             dut, inst, MemUopType.STD, {1: BASE, 4: DATA}, sq_idx=2
         )
         assert len(dut._test_lsq_calls) == 1
-        assert dut._test_lsq_calls[0]["data"] == DATA
+        assert dut._test_lsq_calls[0]["data"] == 0xBEEF
         assert dut._test_lsq_calls[0]["sq_idx"] == 2
 
     def test_load_unstamped_old_dest_asserts(self):

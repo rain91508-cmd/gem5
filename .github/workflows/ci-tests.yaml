@@ -436,6 +436,32 @@ jobs:
                   fi
                   patchelf --version
 
+            - name: Install Intel SDE 9.58.0 (AVX2 build mask)
+              run: |
+                  # Codon 0.20.8 derives its LLVM target from the
+                  # build host's CPU and its --mcpu flags are inert,
+                  # so a wide-vector build host (AMD Zen 4/5) yields a
+                  # product full of AVX-512 (zmm) code that crashes
+                  # test workers on AVX2-only runners (run
+                  # 49488934300). Intel SDE presents a Haswell CPUID
+                  # to the build, pinning the product to the AVX2
+                  # baseline from any build host (experiment verdict:
+                  # mask-takes, sde_experiment_record.md).
+                  # build_static_isa.sh wraps the codon invocation in
+                  # SDE when SDE_HOME is set and gates the shipped
+                  # product on a zero zmm count, so a masking failure
+                  # fails this job loudly instead of shipping.
+                  mkdir -p "$RUNNER_TEMP/sde"
+                  curl -fsSL \
+                      https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz \
+                      -o "$RUNNER_TEMP/sde.tar.xz"
+                  echo "f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0  $RUNNER_TEMP/sde.tar.xz" \
+                      | sha256sum -c -
+                  tar -xJf "$RUNNER_TEMP/sde.tar.xz" \
+                      -C "$RUNNER_TEMP/sde"
+                  echo "SDE_HOME=$RUNNER_TEMP/sde/sde-external-9.58.0-2025-06-16-lin" >> "$GITHUB_ENV"
+                  "$RUNNER_TEMP/sde/sde-external-9.58.0-2025-06-16-lin/sde64" --version
+
             - name: Build libstatic_isa.so
               working-directory: src/cpu/pyo3
               run: ./build_static_isa.sh
@@ -454,23 +480,6 @@ jobs:
         needs: [pyo3-riscv-tests-build, pyo3-static-isa-build]
         steps:
             - uses: actions/checkout@v4
-
-            - name: Preflight - runner CPU must have AVX-512
-              run: |
-                  # The Codon-compiled static-ISA stack (libstatic_isa.so
-                  # and the bundled libcodonrt.so) contains AVX-512 (zmm)
-                  # code with no runtime ISA dispatch. GitHub's
-                  # ubuntu-24.04 fleet is a per-job CPU lottery: some hosts
-                  # are AVX2-only, and there every test worker dies by
-                  # SIGILL within seconds, the deaths masquerading as test
-                  # FAILs (run 49488934300 lost two jobs this way). Fail
-                  # fast and explicitly instead -- re-running the job
-                  # draws a new runner.
-                  if ! grep -qw avx512f /proc/cpuinfo; then
-                      echo "::error::runner CPU lacks AVX-512 (avx512f), which the Codon static-ISA stack requires; every test in this job would crash. Re-run the job to draw a different runner."
-                      exit 1
-                  fi
-                  echo "preflight OK: avx512f present"
 
             - name: Set up the pyo3 environment
               uses: ./.github/actions/pyo3-env
@@ -526,23 +535,6 @@ jobs:
         steps:
             - uses: actions/checkout@v4
 
-            - name: Preflight - runner CPU must have AVX-512
-              run: |
-                  # The Codon-compiled static-ISA stack (libstatic_isa.so
-                  # and the bundled libcodonrt.so) contains AVX-512 (zmm)
-                  # code with no runtime ISA dispatch. GitHub's
-                  # ubuntu-24.04 fleet is a per-job CPU lottery: some hosts
-                  # are AVX2-only, and there every test worker dies by
-                  # SIGILL within seconds, the deaths masquerading as test
-                  # FAILs (run 49488934300 lost two jobs this way). Fail
-                  # fast and explicitly instead -- re-running the job
-                  # draws a new runner.
-                  if ! grep -qw avx512f /proc/cpuinfo; then
-                      echo "::error::runner CPU lacks AVX-512 (avx512f), which the Codon static-ISA stack requires; every test in this job would crash. Re-run the job to draw a different runner."
-                      exit 1
-                  fi
-                  echo "preflight OK: avx512f present"
-
             - name: Set up the pyo3 environment
               uses: ./.github/actions/pyo3-env
 
@@ -583,23 +575,6 @@ jobs:
         needs: [pyo3-riscv-tests-build, pyo3-static-isa-build]
         steps:
             - uses: actions/checkout@v4
-
-            - name: Preflight - runner CPU must have AVX-512
-              run: |
-                  # The Codon-compiled static-ISA stack (libstatic_isa.so
-                  # and the bundled libcodonrt.so) contains AVX-512 (zmm)
-                  # code with no runtime ISA dispatch. GitHub's
-                  # ubuntu-24.04 fleet is a per-job CPU lottery: some hosts
-                  # are AVX2-only, and there every test worker dies by
-                  # SIGILL within seconds, the deaths masquerading as test
-                  # FAILs (run 49488934300 lost two jobs this way). Fail
-                  # fast and explicitly instead -- re-running the job
-                  # draws a new runner.
-                  if ! grep -qw avx512f /proc/cpuinfo; then
-                      echo "::error::runner CPU lacks AVX-512 (avx512f), which the Codon static-ISA stack requires; every test in this job would crash. Re-run the job to draw a different runner."
-                      exit 1
-                  fi
-                  echo "preflight OK: avx512f present"
 
             - name: Set up the pyo3 environment
               uses: ./.github/actions/pyo3-env
@@ -780,23 +755,6 @@ jobs:
                 shard: ${{ fromJSON(needs.pyo3-arch-tests-plan.outputs.shards) }}
         steps:
             - uses: actions/checkout@v4
-
-            - name: Preflight - runner CPU must have AVX-512
-              run: |
-                  # The Codon-compiled static-ISA stack (libstatic_isa.so
-                  # and the bundled libcodonrt.so) contains AVX-512 (zmm)
-                  # code with no runtime ISA dispatch. GitHub's
-                  # ubuntu-24.04 fleet is a per-job CPU lottery: some hosts
-                  # are AVX2-only, and there every test worker dies by
-                  # SIGILL within seconds, the deaths masquerading as test
-                  # FAILs (run 49488934300 lost two jobs this way). Fail
-                  # fast and explicitly instead -- re-running the job
-                  # draws a new runner.
-                  if ! grep -qw avx512f /proc/cpuinfo; then
-                      echo "::error::runner CPU lacks AVX-512 (avx512f), which the Codon static-ISA stack requires; every test in this job would crash. Re-run the job to draw a different runner."
-                      exit 1
-                  fi
-                  echo "preflight OK: avx512f present"
 
             - name: Set up the pyo3 environment
               uses: ./.github/actions/pyo3-env

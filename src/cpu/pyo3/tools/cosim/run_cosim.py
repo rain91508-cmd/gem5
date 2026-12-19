@@ -38,14 +38,19 @@ SEED_SET = [
 ]
 
 
-def one(cfg, enabled: bool) -> int:
+def one(cfg, enabled: bool, dut: str = "python") -> int:
     if not (enabled or cosim.cosim_enabled()):  # D21
         print(
             "cosim is DISABLED (D21): set PYO3_COSIM=1 or pass --enable",
             file=sys.stderr,
         )
         return 2
-    res = cosim.run_cosim(cfg)
+    if dut == "compiled":
+        import cosim_compiled
+
+        res = cosim_compiled.run_cosim_compiled(cfg)
+    else:
+        res = cosim.run_cosim(cfg)
     print(res.report)
     if res.verdict == "GREEN":
         print(f"RESULT {cfg.name}: GREEN")
@@ -131,6 +136,22 @@ def main():
     )
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument(
+        "--dut",
+        choices=("python", "compiled"),
+        default="python",
+        help="DUT variant: 'compiled' runs the Codon-compiled "
+        "core as the DUT (compiled-cosim landing; rows are "
+        "named cosim-compiled-* and are report-only until "
+        "full-cosim-p equivalence is shown)",
+    )
+    ap.add_argument(
+        "--engine-dir",
+        default=None,
+        help="compiled DUT: the baked engine directory "
+        "(engine.so + fields.json; default: the "
+        "PYO3_COSIM_ENGINE_DIR env var or the landing bake)",
+    )
+    ap.add_argument(
         "--seed-set",
         action="store_true",
         help=f"run the D22 v1 bar {dict(SEED_SET)} in one "
@@ -171,6 +192,10 @@ def main():
                 "--sc-verdict",
                 str(args.sc_verdict),
             ]
+            if args.dut == "compiled":
+                cmd += ["--dut", "compiled"]
+                if args.engine_dir:
+                    cmd += ["--engine-dir", args.engine_dir]
             env = dict(os.environ)
             r = subprocess.run(cmd, env=env, capture_output=True, text=True)
             out = r.stdout + r.stderr
@@ -180,7 +205,11 @@ def main():
                     first_field = line.strip()
             rows.append(
                 dict(
-                    test=name,
+                    test=(
+                        f"cosim-compiled-{name}"
+                        if args.dut == "compiled"
+                        else name
+                    ),
                     rc=r.returncode,
                     verdict={0: "GREEN", 1: "MISMATCH", 2: "ERROR"}.get(
                         r.returncode, "?"
@@ -216,9 +245,15 @@ def main():
     if not os.path.isfile(elf):
         print(f"ERROR: ELF not found: {elf}", file=sys.stderr)
         return 2
+    if args.dut == "compiled" and args.engine_dir:
+        os.environ["PYO3_COSIM_ENGINE_DIR"] = args.engine_dir
     cfg = cosim.CosimConfig(
         elf=elf,
-        name=args.test,
+        name=(
+            f"cosim-compiled-{args.test}"
+            if args.dut == "compiled"
+            else args.test
+        ),
         isa=args.isa,
         start_pc=args.start_pc,
         priv=args.priv,
@@ -231,7 +266,7 @@ def main():
         sc_verdict_source=args.sc_verdict_source,
         sc_verdict=args.sc_verdict,
     )
-    return one(cfg, args.enable)
+    return one(cfg, args.enable, dut=args.dut)
 
 
 if __name__ == "__main__":

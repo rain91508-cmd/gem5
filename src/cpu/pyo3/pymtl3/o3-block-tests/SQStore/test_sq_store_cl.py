@@ -1538,6 +1538,131 @@ class TestSQStoreClearReservation:
         assert dut.state_reservation_valid[0] is True
 
 
+class TestSCReservationClearOrigin:
+    """Cause-#2 (ACT4 Zalrsc): reservation clears are origin-scoped.
+
+    ISA "A" extension (Zalrsc): "Regardless of success or failure,
+    executing an SC.W instruction invalidates any reservation held by
+    this hart" (SC.D likewise) — an SC executed by this hart clears
+    its reservation UNCONDITIONALLY, at any address.  Clears that
+    arrive as observed writes (the LQ snoop clear_reservation port)
+    keep the granule filter: they invalidate only when they hit the
+    reservation set.  These tests discriminate the two origins at the
+    SQStore level (default granule exp=6, so the reservation at
+    0x1000 spans [0x1000, 0x1040)).
+    """
+
+    def _set_reservation(self, dut):
+        dut.set_reservation(addr=0x1000, tid=0, pc=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_reservation_valid[0] is True
+
+    def test_failed_sc_other_granule_clears_reservation(self):
+        """(i) A FAILED SC to a different granule still consumes the
+        reservation — the ACT4 commit-5057 shape in miniature.  The
+        SC to 0x1040 must fail (outside the reservation granule), but
+        executing it invalidates the reservation for 0x1000, so it
+        does not survive for a later SC.  Pre-fix this test FAILS:
+        the SC's own clear was routed through the granule-filtered
+        pending slot, the 0x1040 clear was dropped, and the
+        reservation survived."""
+        dut = make_sq_store()
+        self._set_reservation(dut)
+        dut.insert(
+            0,
+            seqnum=1,
+            size=4,
+            sq_head=0,
+            is_atomic=False,
+            is_sc=True,
+            pc=0x2008,
+            rob_idx=1,
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1040)  # next granule
+        dut.sim_tick()
+        dut.sim_tick()  # fsm='waiting_data'
+        # Simulate STD arrival (parent STD path not exercised here).
+        dut.state_sq[0].data_valid = True
+        write_calls = []
+
+        def capture_write(req):
+            write_calls.append(req.phys_addr)
+
+        dut.dcache_store_pa_req.method = capture_write
+        dut.non_spec_release(rob_idx=1)
+        dut.sim_tick()  # release → sc_released + fsm='executed'
+        dut.sim_tick()  # WB walk: reservation check → SC fails
+        assert dut.state_sq[0].completed is True
+        assert dut.state_sq[0].sc_failed is True
+        assert len(write_calls) == 0  # failed SC writes nothing
+        dut.sim_tick()  # up_clear applies the pending SC clear
+        dut.sim_tick()
+        # The failed SC consumed the reservation anyway (ISA rule).
+        assert dut.state_reservation_valid[0] is False
+
+    def test_successful_sc_clears_reservation(self):
+        """(ii) A successful SC writes and consumes the reservation."""
+        dut = make_sq_store()
+        self._set_reservation(dut)
+        dut.insert(
+            0,
+            seqnum=1,
+            size=4,
+            sq_head=0,
+            is_atomic=False,
+            is_sc=True,
+            pc=0x2008,
+            rob_idx=1,
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)  # reserved granule
+        dut.sim_tick()
+        dut.sim_tick()  # fsm='waiting_data'
+        dut.state_sq[0].data_valid = True  # simulate STD arrival
+        write_calls = []
+
+        def capture_write(req):
+            write_calls.append(req.phys_addr)
+
+        dut.dcache_store_pa_req.method = capture_write
+        dut.commit_stores(tid=0, youngest_seqnum=1, retire_pos=1)
+        dut.non_spec_release(rob_idx=1)
+        for _ in range(6):
+            dut.sim_tick()
+            if write_calls:
+                break
+        assert len(write_calls) == 1  # SC succeeded: the write fired
+        assert write_calls[0] == 0x1000
+        dut.sim_tick()  # up_clear applies the pending SC clear
+        dut.sim_tick()
+        assert dut.state_reservation_valid[0] is False
+
+    def test_snoop_clear_other_granule_no_clear(self):
+        """(iii) A snoop-originated clear (clear_reservation port) to
+        a different granule does NOT clear — the granule filter's
+        legitimate scoping is preserved by the cause-#2 fix."""
+        dut = make_sq_store()
+        self._set_reservation(dut)
+        dut.clear_reservation(addr=0x1040, tid=0)  # next granule
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_reservation_valid[0] is True
+
+    def test_snoop_clear_reserved_granule_clears(self):
+        """(iv) A snoop-originated clear to the reserved granule
+        still clears."""
+        dut = make_sq_store()
+        self._set_reservation(dut)
+        dut.clear_reservation(addr=0x1020, tid=0)  # same granule
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_reservation_valid[0] is False
+
+
 class TestBitFieldTagScheme:
     """G5: ADR 0022 — dcache_store_pa_req must carry a 5th `tag` argument
     encoding the SQ entry index using the bit-field scheme
@@ -2443,3 +2568,80 @@ class TestM5StoreBackpressure:
         assert (
             write_calls[0][2] == 0xDEAD
         ), f"retried store data mismatch: expected 0xDEAD, got {write_calls[0][2]}"
+
+
+class TestAMOWritebackAddrGate:
+    """F1 (ACT4 Zaamo): the AMO writeback arm waits for the STA
+    translation (eff_addr_valid), not only for the RMW data
+    (amo_data_ready) — the mirror image of the SC Fix-B gate.
+
+    The race, deterministically: the paired LQ leg completes first
+    (set_amo_data lands, amo_data_ready=True) while the STA
+    translation has not (eff_addr_valid=False, phys_addr still at
+    its insert-time 0).  The writeback must NOT issue in that
+    window; once set_phys_addr lands, it issues with the real PA.
+    Pre-fix this test FAILS: the arm was gated on amo_data_ready
+    alone and issued one D-Cache write with phys_addr=0 — the
+    ACT4 Zaamo amoadd.w / amoxor.d cosim store-stream mismatch
+    (CL frag_pa=0x0 vs Spike 0x8000c000, data identical).
+    """
+
+    def _insert_amo(self, dut, size, amo_op, rs2):
+        dut.insert(
+            0,
+            seqnum=1,
+            size=size,
+            sq_head=0,
+            is_atomic=True,
+            amo_op=amo_op,
+            rob_idx=1,
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        # STD arrival (parent STD path not exercised here): the
+        # entry's store_data is the AMO's rs2 operand.
+        dut.state_sq[0].store_data = rs2
+        dut.state_sq[0].data_valid = True
+
+    def _run_race(self, dut, size, amo_op, rs2, old_val, new_val):
+        self._insert_amo(dut, size, amo_op, rs2)
+        # LQ leg wins the race: RMW data ready BEFORE the STA lands.
+        dut.set_amo_data(sq_idx=0, old_val=old_val)
+        dut.sim_tick()
+        dut.sim_tick()  # up_clear applies pending: amo_data_ready
+        assert dut.state_sq[0].amo_data_ready is True
+        assert dut.state_sq[0].store_data == new_val
+        assert dut.state_sq[0].eff_addr_valid is False
+        assert dut.state_sq[0].phys_addr == 0
+        write_calls = []
+
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data))
+
+        dut.dcache_store_pa_req.method = capture_write
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
+        dut.sim_tick()  # @update_ff: canWB lands
+        dut.sim_tick()  # WB walk: F1 gate holds the writeback
+        dut.sim_tick()  # and keeps holding it while the STA is out
+        assert len(write_calls) == 0  # pre-fix: one call, phys_addr=0
+        assert dut.state_sq[0].issued is False
+        # STA translation lands: the writeback issues with the real PA.
+        dut.set_phys_addr(idx=0, phys_addr=0x8000C000)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_sq[0].eff_addr_valid is True
+        dut.sim_tick()  # WB walk issues
+        assert len(write_calls) == 1
+        assert write_calls[0][0] == 0x8000C000
+        assert write_calls[0][1] == size
+        assert write_calls[0][2] == new_val
+
+    def test_amoadd_w_writeback_waits_for_eff_addr(self):
+        """amoadd.w shape: new = old + rs2 = 0x100 + 0x23 = 0x123."""
+        dut = make_sq_store()
+        self._run_race(dut, 4, "add", 0x23, 0x100, 0x123)
+
+    def test_amoxor_d_writeback_waits_for_eff_addr(self):
+        """amoxor.d shape: new = old ^ rs2 = 0xFF00 ^ 0x0FF0 = 0xF0F0."""
+        dut = make_sq_store()
+        self._run_race(dut, 8, "xor", 0x0FF0, 0xFF00, 0xF0F0)

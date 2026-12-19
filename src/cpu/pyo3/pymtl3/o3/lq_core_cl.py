@@ -2940,6 +2940,19 @@ class LQCoreCL(Component):
                     # value in the paired SQ.
                     if entry.is_atomic:
                         s.set_amo_data(entry.sq_idx, entry.data)
+                    # GAP-4A (Q-A): LR forward-hit completion sets the
+                    # reservation, mirroring the D-Cache response paths —
+                    # an LR that forwards from an older store still takes
+                    # its reservation. Without this the reservation datum
+                    # is never produced on this path and the paired SC
+                    # checks a reservation that does not exist (ACT4
+                    # Zalrsc: the LR forwards from the preamble store).
+                    if entry.is_lr:
+                        s.set_reservation(
+                            entry.phys_addr,
+                            entry.tid,
+                            entry.pc,
+                        )
                     # ADR 0033 §10 Primary path: fire sb_setReg at N
                     # (same cycle as fu_real_complete). See header comment.
                     # ACT4 x0-poison fix: no dest -> no sb_setReg.

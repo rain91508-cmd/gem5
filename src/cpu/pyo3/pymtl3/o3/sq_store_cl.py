@@ -63,6 +63,24 @@ class SetPhysAddrReq:
 from .params import O3Params as P
 
 
+def _amo_unsigned_lt(a, b, size):
+    """Unsigned a < b for values already masked to size bytes.
+
+    Compared in two halves: a masked 64-bit value with bit 63 set
+    is negative as a Codon int64, so a direct < on the full width
+    compares signed where Python compares the unsigned masked
+    values.  Each half is at most 32 bits after the post-shift
+    mask, where the two semantics agree.
+    """
+    half = size * 4
+    hmask = (1 << half) - 1
+    ah = (a >> half) & hmask
+    bh = (b >> half) & hmask
+    if ah != bh:
+        return ah < bh
+    return (a & hmask) < (b & hmask)
+
+
 def _amo_compute_new(old, rs2, op, size):
     """Compute the AMO RMW new value — MUST match pyisa runtime.atomic_rmw:
     sign-extend W/D operands for signed ops, mask the result to size before the
@@ -83,7 +101,11 @@ def _amo_compute_new(old, rs2, op, size):
         rs2_s = rs2 & 0xFFFFFFFFFFFFFFFF
         if rs2_s & 0x8000000000000000:
             rs2_s |= ~0xFFFFFFFFFFFFFFFF
-    mask = (1 << (size * 8)) - 1
+    # The size-8 mask cannot be written (1 << 64) - 1: in Codon
+    # int64 the shift collapses (1 << 64 == 1) and the mask would
+    # be 0.  The literal is the exact mask in Python and -1 in
+    # int64, where new & -1 is the identity on a 64-bit value.
+    mask = 0xFFFFFFFFFFFFFFFF if size == 8 else (1 << (size * 8)) - 1
     if op == "add":
         new = old_s + rs2_s
     elif op == "swap":
@@ -101,11 +123,11 @@ def _amo_compute_new(old, rs2, op, size):
     elif op == "minu":
         _old_u = old & mask
         _rs2_u = rs2 & mask
-        new = _old_u if _old_u < _rs2_u else _rs2_u
+        new = _old_u if _amo_unsigned_lt(_old_u, _rs2_u, size) else _rs2_u
     elif op == "maxu":
         _old_u = old & mask
         _rs2_u = rs2 & mask
-        new = _old_u if _old_u > _rs2_u else _rs2_u
+        new = _rs2_u if _amo_unsigned_lt(_old_u, _rs2_u, size) else _old_u
     else:
         raise ValueError(f"Unknown AMO operation: {op}")
     return new & mask
@@ -340,9 +362,21 @@ class SQStoreCL(Component):
                     # bytes (e.g. sh 0x9b9a @ data+1 then lb @
                     # data+2 returned 0x9a instead of 0x9b).
                     _fwd_offset = req_s - st_s
+                    # The size-8 mask cannot be written
+                    # (1 << (size * 8)) - 1: in Codon int64
+                    # 1 << 64 is LLVM poison, so the compiled
+                    # form's value is an optimizer outcome,
+                    # not a semantics (the pre-fix bake landed
+                    # benign by luck).  The literal ternary is
+                    # exact in Python and -1 (identity AND)
+                    # in int64 - the _amo_compute_new form.
+                    _fwd_mask = (
+                        0xFFFFFFFFFFFFFFFF if size == 8
+                        else (1 << (size * 8)) - 1
+                    )
                     found_data = (
                         st_data >> (_fwd_offset * 8)
-                    ) & ((1 << (size * 8)) - 1)
+                    ) & _fwd_mask
                     break
                 else:
                     # C1: capture youngest partial stalling seqnum
@@ -655,6 +689,14 @@ class SQStoreCL(Component):
         s.pending_clear_reservation = False
         s.pending_clear_reservation_tid = 0
         s.pending_clear_reservation_addr = 0  # rv64ua: address-aware clear
+        # Cause-#2 (ACT4 Zalrsc): SC-originated clear pending.  An SC
+        # executed by this hart clears its reservation UNCONDITIONALLY
+        # (any address, success or failure), so it pends on its own
+        # flag and bypasses the granule filter that scopes the
+        # snoop/store/AMO clears above.  No address field: the SC
+        # clear is not address-scoped.
+        s.pending_clear_reservation_sc = False
+        s.pending_clear_reservation_sc_tid = 0
         # LSQP-2: squash entry operations — parent buffers squash indices,
         # @update_ff applies them (instead of parent directly mutating state).
         s.pending_squash_entries = []  # list of SQ indices to invalidate
@@ -1443,6 +1485,21 @@ class SQStoreCL(Component):
             s.pending_clear_reservation = True
             s.pending_clear_reservation_tid = tid
             s.pending_clear_reservation_addr = addr
+
+        # Cause-#2 (ACT4 Zalrsc): SC-originated clear helper.  ISA "A"
+        # extension (Zalrsc): "Regardless of success or failure,
+        # executing an SC.W instruction invalidates any reservation
+        # held by this hart" (SC.D likewise) — and an SC must fail if
+        # another SC (to any address) intervenes between it and its
+        # LR, which is the same rule seen from the next SC.  An SC's
+        # own clear therefore pends on a separate flag that up_clear
+        # applies WITHOUT the granule filter; the filtered helper
+        # above scopes only clears that arrive as observed writes
+        # (the LQ snoop port, issued AMO writebacks), whose
+        # legitimate scope is the reservation set.
+        def _clear_reservation_sc(tid=0):
+            s.pending_clear_reservation_sc = True
+            s.pending_clear_reservation_sc_tid = tid
 
         def _clear_reservation_method():
             def method(addr, tid=0):
@@ -2298,9 +2355,22 @@ class SQStoreCL(Component):
                             # _forward_method — forward data right-aligned to
                             # the load's start address (Spec §3.3 line 622).
                             _fwd_offset = req_s - st_s
+                            # Size-8 mask: see _forward - the
+                            # (1 << (size * 8)) - 1 form is
+                            # int64 poison at size == 8; the
+                            # literal ternary is the exact
+                            # dual-semantics form.  This site
+                            # is maintained as _forward's
+                            # mirror and is fixed with it.
+                            _fwd_mask = (
+                                0xFFFFFFFFFFFFFFFF
+                                if s.pending_forward_size == 8
+                                else (1 << (s.pending_forward_size
+                                           * 8)) - 1
+                            )
                             found_data = (
                                 entry.store_data >> (_fwd_offset * 8)
-                            ) & ((1 << (s.pending_forward_size * 8)) - 1)
+                            ) & _fwd_mask
                             break
                         else:
                             # C1: capture youngest partial stalling seqnum
@@ -3012,7 +3082,18 @@ class SQStoreCL(Component):
                 # (set by set_amo_data at the paired LQ completion). Defensive —
                 # canWB(commit) already guarantees LQ completion, but gate
                 # explicitly so a schedule reordering can never write rs2.
-                if entry.is_atomic and not entry.amo_data_ready:
+                # F1 (ACT4 Zaamo, 2026-12-18): ALSO wait for the STA
+                # translation (eff_addr_valid) — the mirror image of the
+                # SC Fix-B gate below. amo_data_ready alone does not order
+                # the writeback after set_phys_addr: when the LQ leg wins
+                # the race against the STA, the writeback issued with
+                # phys_addr still at its insert-time 0, presenting a store
+                # to the D-Cache at PA 0 (Zaamo amoadd.w / amoxor.d cosim
+                # store-stream mismatch: CL frag_pa=0x0 vs Spike
+                # 0x8000c000, data identical).
+                if entry.is_atomic and not (
+                    entry.amo_data_ready and entry.eff_addr_valid
+                ):
                     tid += 1
                     continue  # retry next cycle
                 # Fix B (rv64ua lrsc): gate the SC reservation check on execution.
@@ -3054,7 +3135,11 @@ class SQStoreCL(Component):
                         s.state_reservation_valid[tid]
                         and s.state_reservation_pc[tid] < entry.pc
                     ):
-                        _clear_reservation(entry.phys_addr, tid)
+                        # Cause-#2: the SC's OWN clear is unconditional
+                        # (any granule — the ISA rule above); only the
+                        # pc guard stays, so a younger LR's reservation
+                        # still survives an older SC (WAR hazard).
+                        _clear_reservation_sc(tid)
                     # SC failure: fast-complete, no D-Cache write
                     # rv64ua: write result 1 to dest + wake IQ + scoreboard
                     # (SC write dependency — the dest 0/1 completes here).
@@ -3253,7 +3338,10 @@ class SQStoreCL(Component):
                 # write issue. Reservation clearing stays here (the write
                 # resolves the reservation).
                 if entry.is_sc:
-                    _clear_reservation(entry.phys_addr, tid)
+                    # Cause-#2: route by origin like the fail path —
+                    # the SC's own clear is unconditional (SC ALWAYS
+                    # yields), not granule-scoped.
+                    _clear_reservation_sc(tid)
                 entry.issued = True
                 # ADR 0023 (G6): completed is now set by the
                 # store_complete handler (D-Cache ack time), not here
@@ -3699,6 +3787,9 @@ class SQStoreCL(Component):
                 s.pending_clear_reservation = False
                 s.pending_clear_reservation_tid = 0
                 s.pending_clear_reservation_addr = 0  # rv64ua
+                # Cause-#2: reset the SC-originated clear pending too.
+                s.pending_clear_reservation_sc = False
+                s.pending_clear_reservation_sc_tid = 0
                 # C3: reset insert vaddr
                 s.pending_insert_vaddr = 0
                 s.pending_insert_pc = 0  # ADR 0024 D1
@@ -4100,6 +4191,19 @@ class SQStoreCL(Component):
                     s.pending_clear_reservation = False
                     s.pending_clear_reservation_tid = 0
                     s.pending_clear_reservation_addr = 0
+
+                # Cause-#2 (ACT4 Zalrsc): SC-originated clear.  An SC
+                # executed by this hart invalidates its reservation
+                # regardless of success, failure, or address (ISA "A"
+                # extension), so this pending applies WITHOUT the
+                # granule filter above.  The filter's scope is clears
+                # that arrive as observed writes (snoop port / AMO
+                # writeback) only.
+                if s.pending_clear_reservation_sc:
+                    sc_clr_tid = s.pending_clear_reservation_sc_tid
+                    s.state_reservation_valid[sc_clr_tid] = False
+                    s.pending_clear_reservation_sc = False
+                    s.pending_clear_reservation_sc_tid = 0
 
                 # ADR 0041: the fence_complete seqnum CAM (ADR 0029) is
                 # DELETED — the placeholder is disabled by its trigger's
