@@ -6710,3 +6710,319 @@ class TestGap1SingleGenerationRecord:
         dut.sim_tick()
         entry = dut.lq_core.state_lq[0]
         assert entry.eff_addr_valid is False
+
+
+class TestSQAllocNeverOverwritesLiveEntry:
+    """ACT4 Zicclsm fix (2026-12-19): SQ allocation must never claim a
+    slot that still holds a valid uncommitted entry.
+
+    The diagnosed deadlock shape at block level: a head store W is
+    parked waiting for its data operand while younger stores allocate,
+    get squashed (the squash frees the live count but does NOT roll
+    the allocation tail back -- the entries become holes), and fresh
+    allocations cycle the ring tail back onto W's slot.  A fresh
+    insert_store with a fresh seqnum is exactly the SRE re-dispatch
+    allocation shape at this level of the hierarchy.  The old
+    capacity gate read the live count (per_thread -
+    state_store_count), which reported room while the tail had
+    already lapped W, so the next insert overwrote W in place and
+    orphaned its ROB entry (the ZicclsmD-fld / ZicclsmF-flw
+    deadlock).  The gate now reads the allocatable distance from the
+    tail to the first valid entry, so allocation stalls until W
+    retires, and W completes once its data lands.
+    """
+
+    def test_waiting_store_survives_ring_churn_and_completes(self):
+        # Default ring (SQSize=32, one thread): the size the deadlock
+        # fired at in the full core.
+        dut = make_lsq_parent()
+        store_fired = []
+        dut.dcache_store_pa_req.method = lambda req: store_fired.append(req)
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        PA_W = 0x4000
+
+        # Phase 1: park W (seqnum 1) in slot 0 -- address translated,
+        # data operand deliberately withheld (the waiting_data shape).
+        sq_w = dut.insert_store(seqnum=1, tid=0, pc=0x100, mem_size=8)
+        assert sq_w == 0
+        dut.sim_tick()
+        dut.execute_store_addr(sq_w, vaddr=PA_W, tid=0)
+        dut.sim_tick()
+        tag_w = (1 << (dut.cfg_tag_n + 1)) | sq_w
+        dut.translate_result(tag_w, PA_W, FaultInfo(), False, 0)
+        dut.sim_tick()
+        dut.sim_tick()
+        w_entry = dut.sq_store.state_sq[sq_w]
+        assert w_entry.valid and w_entry.seqnum == 1
+        assert w_entry.eff_addr_valid  # address in, data still pending
+
+        # Phase 2: fill the rest of the ring (slots 1..31), then
+        # squash the younger stores.  The squash frees the live count
+        # (31 holes) but the tail stays at slot 0 -- lapped onto W.
+        for i in range(31):
+            dut.insert_store(
+                seqnum=2 + i, tid=0, pc=0x200 + 4 * i, mem_size=8
+            )
+            dut.sim_tick()
+            dut.sim_tick()
+        assert dut.sq_store.state_store_count[0] == 32
+        dut.ic_squash(squashed_num=1, tid=0)
+        for _ in range(4):
+            dut.sim_tick()
+        assert dut.sq_store.state_store_count[0] == 1  # only W lives
+        assert dut.sq_store.state_sq[sq_w].valid
+        assert dut.sq_store.state_sq[sq_w].seqnum == 1
+
+        # Phase 3 (the fix): the tail points at W's live slot, so the
+        # allocatable count is 0 and a fresh (re-dispatch-shaped)
+        # allocation stalls at the gate instead of overwriting W.
+        # Pre-fix this read 31 (the hole count) and the insert below
+        # landed on slot 0, clobbering W's entry in place.
+        assert dut.free_sq_entries(0) == 0
+        with pytest.raises(
+            RuntimeError, match="SQ per-thread capacity exceeded"
+        ):
+            dut.insert_store(seqnum=9, tid=0, pc=0x300, mem_size=8)
+        assert dut.sq_store.state_sq[sq_w].valid
+        assert dut.sq_store.state_sq[sq_w].seqnum == 1
+
+        # Phase 4: W's data finally lands; W completes end-to-end
+        # (writeback fires with W's address and data; the ack pops it).
+        dut.execute_store_data(sq_w, data=0xDA7A, tid=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.commit_stores(tid=0, youngest_seqnum=1, retire_pos=1)
+        for _ in range(10):
+            dut.sim_tick()
+            if store_fired:
+                break
+        assert store_fired, "parked store should write back once data lands"
+        assert store_fired[0].phys_addr == PA_W
+        assert store_fired[0].data == 0xDA7A
+        dut.dcache_store_resp(
+            StoreDCacheResp(idx=sq_w, is_frag1=False, fault=0)
+        )
+        for _ in range(6):
+            dut.sim_tick()
+            if dut.sq_store.state_store_count[0] == 0:
+                break
+        assert dut.sq_store.state_store_count[0] == 0
+
+        # Phase 5: with W retired, allocation resumes on the same slot.
+        sq_new = dut.insert_store(seqnum=9, tid=0, pc=0x300, mem_size=8)
+        assert sq_new == sq_w
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.sq_store.state_sq[sq_new].seqnum == 9
+
+
+class TestLQAllocNeverOverwritesLiveEntry:
+    """ACT4 Zicclsm LQ-twin fix (2026-12-19): LQ allocation must never
+    claim a slot that still holds a valid uncommitted entry.
+
+    The load-side twin of TestSQAllocNeverOverwritesLiveEntry.  A
+    head load W is parked with its address translated and its D-Cache
+    response deliberately withheld (the load-side waiting shape)
+    while younger loads allocate, get squashed (the squash frees the
+    live count but does NOT roll the allocation pointer back -- the
+    entries become holes), and fresh allocations cycle the pointer
+    back onto W's slot.  A fresh insert_load with a fresh seqnum is
+    exactly the SRE re-dispatch allocation shape at this level of
+    the hierarchy.  The old capacity gate read the live count
+    (per_thread - state_lq_count), which reported room while the
+    pointer had already lapped W, so the next insert would have
+    overwritten W in place and orphaned its ROB entry (the twin of
+    the ZicclsmD-fld / ZicclsmF-flw SQ deadlock).  The gate now
+    reads the allocatable distance from the allocation pointer to
+    the first valid entry, so allocation stalls until W retires,
+    and W completes once its data lands.
+    """
+
+    def test_waiting_load_survives_ring_churn_and_completes(self):
+        # Default ring (LQSize=32, one thread): the ring size the
+        # SQ deadlock fired at in the full core.
+        dut = make_lsq_parent()
+        PA_W = 0x4000
+
+        # Phase 1: park W (seqnum 1) in slot 0 -- address translated,
+        # issued to the D-Cache, response deliberately withheld (the
+        # waiting shape: address in, data still pending).
+        lq_w = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=8)
+        assert lq_w == 0
+        dut.sim_tick()
+        dut.execute_load(lq_w, vaddr=PA_W, tid=0)
+        dut.sim_tick()  # process insert + execute + DTLB req
+        dut.translate_result(0, PA_W, FaultInfo(), False, 0)  # DTLB hit
+        dut.sim_tick()  # parent routes -> set_phys_addr (buffered)
+        dut.sim_tick()  # commit -> up_once_load_translated -> D-Cache req
+        w_entry = dut.lq_core.state_lq[lq_w]
+        assert w_entry.valid and w_entry.seqnum == 1
+        assert w_entry.eff_addr_valid  # address in, data still pending
+        assert not w_entry.completed
+
+        # Phase 2: fill the rest of the ring (slots 1..31), then
+        # squash the younger loads.  The squash frees the live count
+        # (31 holes) but the allocation pointer stays at slot 0 --
+        # lapped onto W.
+        for i in range(31):
+            dut.insert_load(
+                seqnum=2 + i, tid=0, pc=0x200 + 4 * i, mem_size=8
+            )
+            dut.sim_tick()
+            dut.sim_tick()
+        assert dut.lq_core.state_lq_count[0] == 32
+        dut.ic_squash(squashed_num=1, tid=0)
+        for _ in range(4):
+            dut.sim_tick()
+        assert dut.lq_core.state_lq_count[0] == 1  # only W lives
+        assert dut.lq_core.state_lq[lq_w].valid
+        assert dut.lq_core.state_lq[lq_w].seqnum == 1
+        # The parent's committed allocation pointer and the child's
+        # mirror tail agree at the stall point: both have lapped
+        # onto W's slot.
+        assert dut.state_lq_alloc[0] == 0
+        assert dut.lq_core.state_lq_tail[0] == 0
+
+        # Phase 3 (the fix): the pointer points at W's live slot, so
+        # the allocatable count is 0 and a fresh (re-dispatch-shaped)
+        # allocation stalls at the gate instead of overwriting W.
+        # Pre-fix this read 31 (the hole count) and the insert below
+        # landed on slot 0, clobbering W's entry in place.
+        assert dut.free_lq_entries(0) == 0
+        with pytest.raises(
+            RuntimeError, match="LQ per-thread capacity exceeded"
+        ):
+            dut.insert_load(seqnum=9, tid=0, pc=0x300, mem_size=8)
+        assert dut.lq_core.state_lq[lq_w].valid
+        assert dut.lq_core.state_lq[lq_w].seqnum == 1
+
+        # Phase 4: W's data finally lands; W completes end-to-end
+        # (the D-Cache response marks the entry completed).
+        dut.dcache_load_resp(
+            LoadDCacheResp(idx=lq_w, is_frag1=False, data=0xCAFE, fault=0)
+        )
+        dut.sim_tick()  # dcache_resp processed, completed=True
+        assert dut.lq_core.state_lq[lq_w].completed is True
+        assert dut.lq_core.state_lq[lq_w].seqnum == 1
+
+        # Phase 5: retire W (commit_loads pops it); with W retired,
+        # allocation resumes on the same slot.
+        dut.commit_loads(tid=0, youngest_seqnum=1, retire_pos=1)
+        for _ in range(6):
+            dut.sim_tick()
+            if dut.lq_core.state_lq_count[0] == 0:
+                break
+        assert dut.lq_core.state_lq_count[0] == 0
+        lq_new = dut.insert_load(seqnum=9, tid=0, pc=0x300, mem_size=8)
+        assert lq_new == lq_w
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.lq_core.state_lq[lq_new].seqnum == 9
+
+
+class TestStoreSetPerThreadPropagation:
+    """StoreSet sq_per_thread propagation fix (2026-12-19): the
+    parent must construct StoreSetCL with its own derived
+    cfg_sq_per_thread (cfg.sq_size // cfg.max_threads), not the
+    params-hardcoded P.SQSize // P.MaxThreads (32).
+
+    StoreSet sizes its storeList from the propagated sq_size but
+    ran its squash walk (phase-1 invalidation + phase-2 positional
+    LFST recompute) with the hardcoded modulus, while the parent
+    reports the squashed run's offsets over the REAL partition.
+    Whenever cfg.sq_size // cfg.max_threads != 32 the two moduli
+    disagree: a small ring crashes out of range, a 2-thread ring
+    silently walks the other thread's partition.  In the shipped
+    configuration (SQSize=32, MaxThreads=1) the derived value IS
+    32, so the fix is the identity there.  No shipped/tested
+    configuration reached the failure modes before this test:
+    the small-ring LSQParent tests instantiate the misconfigured
+    StoreSet but never squash a run that removes a storeList
+    entry.
+    """
+
+    STORE_PC = 0x8000
+    LOAD_PC = 0x4000
+
+    def _train_ssid(self, dut):
+        """Train the SSIT so stores at STORE_PC carry a real SSID
+        (dispatch then populates the storeList via populate_lfst)."""
+        dut.store_set.violation(self.STORE_PC, self.LOAD_PC)
+        dut.sim_tick()
+        _valid, ssid, _prod = dut.store_set.check_inst(self.STORE_PC)
+        assert ssid != 0
+        return ssid
+
+    def _insert_stores(self, dut, tid, n, seq0):
+        idxs = []
+        for i in range(n):
+            idxs.append(
+                dut.insert_store(
+                    seqnum=seq0 + i, tid=tid, pc=self.STORE_PC, mem_size=4
+                )
+            )
+            dut.sim_tick()
+            dut.sim_tick()
+        return idxs
+
+    def test_shipped_config_propagation_is_identity(self):
+        """Default ring: the derived per-thread value equals the
+        old hardcoded 32 -- the fix cannot change shipped behavior."""
+        dut = make_lsq_parent()
+        assert dut.cfg_sq_per_thread == 32
+        assert dut.store_set.cfg_sq_per_thread == 32
+
+    def test_small_ring_wrapping_squash(self):
+        """sq_size=8, 1 thread (real per-thread 8): a squash whose
+        run wraps the ring must invalidate exactly the partition's
+        storeList entries.  Pre-fix the walk used modulus 32
+        against a length-8 storeList and raised IndexError."""
+        dut = make_lsq_parent(cfg_lq_size=8, cfg_sq_size=8, cfg_max_threads=1)
+        assert dut.store_set.cfg_sq_per_thread == 8
+        ssid = self._train_ssid(dut)
+        idxs = self._insert_stores(dut, tid=0, n=8, seq0=1)
+        assert idxs == list(range(8))  # ring filled, tail wrapped to 0
+        assert dut.store_set.state_storeList_valid == [True] * 8
+        assert dut.store_set.state_LFST[ssid] == 7
+        assert dut.store_set.state_validLFST[ssid] is True
+        # Squash the whole ring: the run wraps past slot 0.
+        dut.ic_squash(squashed_num=0, tid=0)
+        for _ in range(6):
+            dut.sim_tick()
+        assert dut.sq_store.state_store_count[0] == 0
+        # Every storeList entry invalidated, LFST dropped (no
+        # survivor in the partition) -- and no IndexError raised.
+        assert dut.store_set.state_storeList_valid == [False] * 8
+        assert dut.store_set.state_validLFST[ssid] is False
+
+    def test_two_thread_squash_confined_to_partition(self):
+        """sq_size=32, 2 threads (real per-thread 16): squashing
+        thread 0's full partition must invalidate thread 0's
+        storeList entries only.  Pre-fix the walk used modulus 32
+        from thread 0's base and invalidated thread 1's entries
+        instead, leaving thread 0's in place, and recomputed the
+        LFST onto a squashed thread-0 slot."""
+        dut = make_lsq_parent(cfg_lq_size=32, cfg_sq_size=32, cfg_max_threads=2)
+        assert dut.store_set.cfg_sq_per_thread == 16
+        ssid = self._train_ssid(dut)
+        idxs0 = self._insert_stores(dut, tid=0, n=16, seq0=1)
+        idxs1 = self._insert_stores(dut, tid=1, n=16, seq0=101)
+        assert idxs0 == list(range(0, 16))
+        assert idxs1 == list(range(16, 32))
+        assert dut.store_set.state_storeList_valid == [True] * 32
+        assert dut.store_set.state_LFST[ssid] == 31
+        # Squash thread 0's whole partition (its tail has wrapped
+        # to local slot 0, so the run wraps the partition).
+        dut.ic_squash(squashed_num=0, tid=0)
+        for _ in range(6):
+            dut.sim_tick()
+        assert dut.sq_store.state_store_count[0] == 0
+        assert dut.sq_store.state_store_count[1] == 16
+        v = dut.store_set.state_storeList_valid
+        assert v[0:16] == [False] * 16  # squashed partition cleared
+        assert v[16:32] == [True] * 16  # other partition untouched
+        # The LFST must not survive pointing at a squashed slot:
+        # the in-partition recompute finds no survivor and drops
+        # the prediction (a missed prediction is recovered by
+        # forward_query, not a correctness issue).
+        assert dut.store_set.state_validLFST[ssid] is False

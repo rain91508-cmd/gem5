@@ -529,7 +529,7 @@ class LSQParentCL(Component):
                 LFSTSize=P.LFSTSize,
                 store_set_clear_period=P.store_set_clear_period,
                 sq_size=cfg.sq_size,
-                sq_per_thread=P.SQSize // P.MaxThreads,
+                sq_per_thread=s.cfg_sq_per_thread,
             )
         )  # cl_check: allow=R30
 
@@ -3744,12 +3744,91 @@ class LSQParentCL(Component):
     # -------------------------------------------------------------------
 
     def free_lq_entries(s, tid):
-        """Exact free LQ entries for thread `tid` (Spec §1.4)."""
-        return s.cfg_lq_per_thread - s.lq_core.state_lq_count[tid]
+        """Exact allocatable LQ entries for thread `tid` (Spec §1.4).
+
+        ACT4 Zicclsm LQ-twin fix (2026-12-19): the allocatable count
+        is the cyclic distance from the allocation pointer to the
+        first still-valid entry -- NOT per_thread - state_lq_count.
+        Squash decrements the live count but does NOT roll the
+        allocation pointer back (squashed entries become holes), so
+        under squash / SRE re-dispatch churn the count can report
+        room while the pointer has already lapped a live entry;
+        allocating there would overwrite the live entry in place and
+        orphan its ROB entry (the load-side twin of the SQ deadlock
+        fixed in free_sq_entries below: a live load parked on a
+        translation / D-Cache wait, overwritten by a re-dispatched
+        younger load).  Allocation is strictly in pointer order --
+        insert_load claims state_lq_alloc[tid] + outstanding -- so
+        the binding constraint is the run of invalid slots starting
+        at the pointer.  Every allocation path (initial dispatch and
+        SRE re-dispatch alike) flows through the insert_load gate
+        that reads this value, so a valid entry at the pointer
+        position stalls allocation instead of being overwritten.
+
+        Pointer choice (the LQ asymmetry): insert_load CLAIMS from
+        the parent's state_lq_alloc, but that pointer is committed by
+        the parent's up_clear at the forward edge -- one edge BEFORE
+        the child's entry commits -- so during the forward window it
+        leads the committed entries by the in-flight inserts, and a
+        scan based on it would under-read by exactly those inserts
+        (the ones the callers separately net out via _outstanding;
+        the #122 guard pin reads that window).  The scan therefore
+        bases on the child's mirror tail, lq_core.state_lq_tail,
+        which lq_core's up_clear advances in the SAME @update_ff
+        that commits state_lq and state_lq_count -- both terms of
+        the expression commit atomically at one edge, exactly as in
+        the SQ form (sq_store.state_store_tail + state_sq).  The two
+        pointers agree at every settled point (both advance once per
+        insert); they differ only inside the forward window, by the
+        in-flight count.  Both terms are committed-state reads,
+        preserving the #122 rev-2 exactness property; same-cycle
+        pending inserts are still netted out by the existing
+        _outstanding term in _insert_load / _lq_insert_room.  The
+        distance never exceeds per_thread - state_lq_count and
+        equals it on any ring without squash holes, so correct
+        consumers are bit-identical.
+        """
+        base = tid * s.cfg_lq_per_thread
+        tail = s.lq_core.state_lq_tail[tid]
+        free = 0
+        for off in range(s.cfg_lq_per_thread):
+            if s.lq_core.state_lq[
+                base + (tail + off) % s.cfg_lq_per_thread
+            ].valid:
+                break
+            free += 1
+        return free
 
     def free_sq_entries(s, tid):
-        """Exact free SQ entries for thread `tid` (Spec §1.4)."""
-        return s.cfg_sq_per_thread - s.sq_store.state_store_count[tid]
+        """Exact allocatable SQ entries for thread `tid` (Spec §1.4).
+
+        ACT4 Zicclsm fix (2026-12-19): the allocatable count is the
+        cyclic distance from the allocation tail to the first
+        still-valid entry -- NOT per_thread - state_store_count.
+        Squash decrements the live count but does NOT roll the tail
+        back (squashed entries become holes), so under squash / SRE
+        re-dispatch churn the count can report room while the tail has
+        already lapped a live entry; allocating there overwrote the
+        live entry in place and orphaned its ROB entry (the
+        ZicclsmD-fld / ZicclsmF-flw deadlock: a waiting_data head store
+        overwritten by a re-dispatched younger store).  Allocation is
+        strictly in tail order, so the binding constraint is the run of
+        invalid slots starting at the tail.  Every allocation path
+        (initial dispatch and SRE re-dispatch alike) flows through the
+        insert_store gate that reads this value, so a valid entry at
+        the tail position stalls allocation instead of being
+        overwritten.
+        """
+        base = tid * s.cfg_sq_per_thread
+        tail = s.sq_store.state_store_tail[tid]
+        free = 0
+        for off in range(s.cfg_sq_per_thread):
+            if s.sq_store.state_sq[
+                base + (tail + off) % s.cfg_sq_per_thread
+            ].valid:
+                break
+            free += 1
+        return free
 
     def has_stores_to_wb(s):
         """Aggregate: any thread has committed stores pending D-Cache WB.

@@ -8,11 +8,15 @@ only checks pending-slot availability, so a one-cycle-stale free count
 over-admits a burst and the next insert crashes.
 
 Revision 2 removes the status registers entirely:
-``free_lq_entries(tid)`` / ``free_sq_entries(tid)`` are
-``cap - <child>.state_*_count[tid]`` computed at every use — the children's
-``@update_ff`` commits those counts at the clock edge, so the value is
-committed state, stable for the whole cycle, and already includes every
-allocation applied at that edge.  ``has_stores_to_wb()`` reads the level
+``free_lq_entries(tid)`` / ``free_sq_entries(tid)`` are computed at
+every use from committed state — the ``@update_ff`` commits at the clock
+edge, so the value is committed state, stable for the whole cycle, and
+already includes every allocation applied at that edge.  (As landed in
+revision 2 both were ``cap - <child>.state_*_count[tid]``; the ACT4
+Zicclsm fixes of 2026-12-19 redefined each as the allocatable distance
+from the allocation pointer / tail to the first valid entry — equal to
+``cap - count`` on any ring without squash holes, which is the regime
+this file's capacity pins exercise.)  ``has_stores_to_wb()`` reads the level
 sq_store publishes in ``up_once_publish_status`` (own state + own pendings)
 in the same cycle.
 
@@ -85,29 +89,51 @@ class TestExactFreeCount:
         """The queries ARE the expression, at every use (no register)."""
         dut = make_lsq_parent(cfg_lq_size=8, cfg_sq_size=8, cfg_max_threads=2)
         for tid in (0, 1):
+            # LQ (ACT4 Zicclsm LQ-twin fix, 2026-12-19): on a pristine
+            # ring the allocatable pointer-distance equals cap - count;
+            # the two expressions diverge only once squash holes exist.
             assert dut.free_lq_entries(tid) == (
                 4 - dut.lq_core.state_lq_count[tid]
             )
+            # SQ (ACT4 Zicclsm fix, 2026-12-19): on a pristine ring the
+            # allocatable tail-distance equals cap - count; the two
+            # expressions diverge only once squash holes exist.
             assert dut.free_sq_entries(tid) == (
                 4 - dut.sq_store.state_store_count[tid]
             )
         # A between-tick poke to the committed state is seen immediately:
         # there is no sample between the child's register and the query.
-        dut.lq_core.state_lq_count[0] = 3
-        dut.sq_store.state_store_count[1] = 1
-        assert dut.free_lq_entries(0) == 1
-        assert dut.free_sq_entries(1) == 3
+        # LQ: the query reads the child's committed ENTRIES and the
+        # parent's committed allocation pointer, not the count
+        # register -- an entry poked valid at tid=0's allocation
+        # position (partition base 0, alloc 0) is seen immediately,
+        # even though the count register still reads 0.  (Pre-twin-fix
+        # this half poked state_lq_count directly; the query no
+        # longer reads that register.)
+        dut.lq_core.state_lq[0].valid = True
+        assert dut.lq_core.state_lq_count[0] == 0
+        assert dut.free_lq_entries(0) == 0
+        # SQ: the query reads the child's committed ENTRIES and tail,
+        # not the count register -- an entry poked valid at tid=1's
+        # tail position (partition base 4, tail 0) is seen immediately,
+        # even though the count register still reads 0.
+        dut.sq_store.state_sq[4].valid = True
+        assert dut.sq_store.state_store_count[1] == 0
+        assert dut.free_sq_entries(1) == 0
 
     def test_lq_guard_is_exact_at_capacity(self):
         """Non-vacuity: fill the LQ to capacity; the guard is exact.
 
         Mechanism the assertions pin: each insert_load is buffered, forwarded
         by up_process, and committed by lq_core's @update_ff at the NEXT
-        edge.  The guard's base term is read from that committed count, so at
-        the cycle the last insert commits the exact free count is 0 — while a
-        register fed by the PREVIOUS cycle's publish (revision 1's design)
-        would still read cap - (cap - 1) == 1 and would over-admit one more
-        insert into a full LQ, which is exactly the crash class of #122.
+        edge.  The guard's base term is read from the child's committed
+        state (revision 2: the count; since the 2026-12-19 LQ-twin fix:
+        the entries, which commit at the forward edge, one edge before
+        the count), so by the cycle the last insert's count commits the
+        exact free count is 0 — while a register fed by the PREVIOUS
+        cycle's publish (revision 1's design) would still read
+        cap - (cap - 1) == 1 and would over-admit one more insert into a
+        full LQ, which is exactly the crash class of #122.
         """
         dut = make_lsq_parent()
         cap = dut.cfg_lq_per_thread
@@ -136,7 +162,17 @@ class TestExactFreeCount:
         dut.insert_load(seqnum=cap, tid=0, pc=0, mem_size=4)
         dut.sim_tick()  # forward: the insert is outstanding, not committed
         assert dut.lq_core.state_lq_count[0] == cap - 1
-        assert dut.free_lq_entries(0) == 1
+        # LQ-twin re-expression (2026-12-19): the distance form reads
+        # the child's committed ENTRIES, which commit at this forward
+        # edge -- one edge before the count and the allocation
+        # pointers -- so the base already reads 0 in this window: the
+        # in-flight insert's slot is occupied.  The count form read 1
+        # here and reached the same admission decision only through
+        # the callers' -outstanding term (the insert is still
+        # buffered in this window, outstanding == 1).  The two forms
+        # agree on every admission decision; they differ only in
+        # which committed term carries the in-flight insert.
+        assert dut.free_lq_entries(0) == 0
         dut.sim_tick()  # the allocating edge commits count = cap
 
         assert dut.lq_core.state_lq_count[0] == cap
@@ -160,16 +196,29 @@ class TestExactFreeCount:
             dut.insert_load(seqnum=cap + 2, tid=0, pc=0, mem_size=4)
 
     def test_sq_guard_reads_its_own_exact_expression(self):
-        """Same guard shape on the SQ side (no register to lag)."""
+        """Same guard shape on the SQ side (no register to lag).
+
+        ACT4 Zicclsm fix (2026-12-19): the guard's expression is the
+        allocatable distance from the tail to the first valid entry.
+        On a ring filled by plain inserts (no squash holes) that is
+        exactly cap - count, and the guard is exact at capacity.  (The
+        pre-fix version of this test poked state_store_count directly;
+        the query no longer reads that register, so the ring is now
+        filled for real.)
+        """
         dut = make_lsq_parent(cfg_lq_size=8, cfg_sq_size=8, cfg_max_threads=2)
         cap = dut.cfg_sq_per_thread
         assert dut.free_sq_entries(0) == cap
-        dut.sq_store.state_store_count[0] = cap
+        for i in range(cap):
+            dut.insert_store(seqnum=i + 1, tid=0, pc=0, mem_size=4)
+            dut.sim_tick()
+            dut.sim_tick()
+        assert dut.sq_store.state_store_count[0] == cap
         assert dut.free_sq_entries(0) == 0
         with pytest.raises(
             RuntimeError, match="insert_store: SQ per-thread capacity exceeded"
         ):
-            dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+            dut.insert_store(seqnum=cap + 1, tid=0, pc=0, mem_size=4)
 
 
 class TestHasStoresPublishIsLive:

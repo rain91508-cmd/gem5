@@ -132,12 +132,19 @@ class _FakeSpike:
 
 class _Rec:
     """A scripted CL commit record: on_commit's absorption
-    loop reads only .pc (and .is_sc at step 2)."""
+    loop reads only .pc (and .is_sc at step 2).  The M15 arm at
+    step (2b) also reads the record's counter face (.trapped,
+    .encoding, .insn_len, .reg_writes); the stub carries them
+    with non-counter values (a plain addi NOP), so nothing arms."""
 
     is_sc = False
+    trapped = False
 
     def __init__(self, pc):
         self.pc = pc
+        self.encoding = NOP
+        self.insn_len = 4
+        self.reg_writes = []
 
     def line(self):
         return f"CL cmt pc=0x{self.pc:x} (absorb-slide fixture)"

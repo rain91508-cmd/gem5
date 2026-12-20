@@ -442,6 +442,89 @@ MAPPINGS = [
         "rd=x0 — still data-compared); a mismatch fails normally via the "
         "int compare.",
     ),
+    (
+        "M14",
+        "counter-derived int writes (value-only excuse)",
+        "a value READ from a counter CSR (COUNTER_CSRS — M1's set) into "
+        "an integer register, and every integer write DERIVED from it "
+        "through integer ALU ops, can never agree between a CPI=1 Spike "
+        "and the cycle-accurate CL: the counters are free-running, "
+        "cycle/time are read-only so they cannot be anchored by a write, "
+        "and the two sides count different quantities (CL cycles vs "
+        "Spike retired instructions — 536 vs 173 at the Zicntr pair's "
+        "commit 174).  M1 only drops the CSR-write compare; the value "
+        "still lands in a general register and in the arithmetic the "
+        "program runs on it (ACT4 Zicntr anatomy: read, addi delay "
+        "chain on the value, second read, sub delta — only the final "
+        "slti boolean agrees).  The checker therefore keeps a per-run "
+        "TAINT SHADOW: a counter read taints its rd; an integer write "
+        "whose decoded value-sources include a tainted register "
+        "taints its rd; any other integer write (clean ALU result, "
+        "load, AMO, immediate/pc/CSR-sourced) clears the taint on its "
+        "rd.  At step (6) a VALUE diff on a tainted register is "
+        "suppressed and counted (m14_excused in the summary); a "
+        "PRESENCE diff still raises — existence is never excused.  "
+        "Cross-check: the excuse applies only when Spike's record at "
+        "the same commit carries the identical insn encoding (a "
+        "control-flow divergence already diffs at step (4) and gets "
+        "no excuse).  Stores are NOT excused (fail-closed): a "
+        "counter-derived value that reaches the store stream stays in "
+        "the lane compare, so a program that stores a counter value "
+        "on its passing path surfaces for its own ruling (in the 601 "
+        "such stores occur only on the Zicntr tests' failure-dump "
+        "path).  Census (act4_zicntr_pricing.md): in the 601 only "
+        "the two Zicntr ELFs read a counter into a register; in the "
+        "-p- population the only touchpoint is "
+        "rv64mi-p-instret_overflow's write-anchored minstret reads, "
+        "whose values agree anyway; -v- has no counter reads at all.",
+    ),
+    (
+        "M15",
+        "counter back-annotation into Spike",
+        "M14 excuses the VALUES a counter read lands in a register; "
+        "it cannot excuse the CONTROL FLOW a program builds on those "
+        "values.  The ACT4 Zicntr time section polls `time` in a "
+        "wait-for-change loop, and Spike's time never advances in "
+        "this harness (time_counter_csr_t's shadow is written only "
+        "by the CLINT tick, and the pycosim bring-up constructs "
+        "sim_t with no devices), so Spike spins the loop's full "
+        "2,000-iteration countdown while the CL exits after one "
+        "iteration -- a stream-length desync at commit 193 that no "
+        "per-commit excuse can absorb.  M15 therefore back-annotates "
+        "the counter itself: when the CL record at a commit is a "
+        "counter-CSR read (counter_read_rd, M14's helper), the "
+        "record's own rd value is ARMED, and applied via the "
+        "binding's set_counter (time through "
+        "time_counter_csr_t::sync -- put_csr(CSR_TIME) is a silent "
+        "no-op; cycle/instret through put_csr on the machine "
+        "counter) immediately before the step_one that retires the "
+        "paired Spike instruction, guarded by spk.pc() == rec.pc at "
+        "BOTH step sites in on_commit.  Applying at arm time would "
+        "be wrong: absorbed steps in between bump Spike's "
+        "minstret/mcycle off the annotated value before the read.  "
+        "Spike's read then returns the CL's value, so the read "
+        "value, everything derived from it, and the poll loop's "
+        "iteration count all agree by construction.  Keying on the "
+        "CL record makes the trap interaction exact: a counter read "
+        "that traps carries no rd write, so nothing is armed and "
+        "Spike's own permission path decides the trap identically "
+        "(rv64mi-p-csr: 0 annotations).  A write form on a writable "
+        "counter (csrrw minstret) arms the OLD value its rd write "
+        "carries -- Spike reads it, then performs its own write "
+        "(rv64mi-p-instret_overflow: 1 arm, a no-op).  rd=x0 reads "
+        "are not annotated: no rd write exists to source the value "
+        "from, and the value is discarded by definition.  Always "
+        "armed, like M14; applications are counted (m15_annotated "
+        "in the summary).  M14 stays armed underneath as the "
+        "canary: under M15 its excuse count on the Zicntr rows is "
+        "0, and a nonzero M14 count there means the annotation "
+        "missed a read -- a finding, not a pass.  Census "
+        "(act4_time_annotation_pricing.md): counter reads into a "
+        "register exist in exactly four binaries across the 601 + "
+        "370 populations (the two Zicntr ELFs, rv64mi-p-csr, "
+        "rv64mi-p-instret_overflow), so no other row can arm an "
+        "annotation.",
+    ),
 ]
 
 MAPPING_TEXT = "\n".join(
@@ -569,6 +652,8 @@ class CosimResult:
     sc_unjudgeable: int = 0
     sc_first_mismatch_pc: int = 0
     m11_unobservable: int = 0
+    m14_excused: int = 0
+    m15_annotated: int = 0
     mismatch_pc: int = 0
     mismatch_commit: int = 0
     mismatch_cycle: int = 0
@@ -660,6 +745,82 @@ def is_read_only_csr(enc: int, ln: int) -> int | None:
     return None
 
 
+def counter_read_rd(enc: int, ln: int) -> int | None:
+    """M14 support: the rd a CSR instruction reads a COUNTER CSR into.
+
+    Any CSR-access funct3 (1/2/3 register forms, 5/6/7 immediate
+    forms) delivers the CSR's old value to rd; when the CSR number
+    is in COUNTER_CSRS that value is a free-running counter sample.
+    Returns the rd field (0 when the encoding writes x0 — no
+    compared write exists then), or None when the encoding is not
+    a counter read.  CSR instructions are never compressed, so
+    ln != 4 is never a counter read.
+    """
+    if ln != 4 or (enc & 0x7F) != 0x73:
+        return None
+    if ((enc >> 12) & 0x7) not in (1, 2, 3, 5, 6, 7):
+        return None  # funct3 0: ecall/ebreak/xret/wfi — no CSR access
+    if ((enc >> 20) & 0xFFF) not in COUNTER_CSRS:
+        return None
+    return (enc >> 7) & 0x1F
+
+
+def int_value_sources(enc: int, ln: int) -> tuple[int, ...]:
+    """M14 support: integer registers whose VALUES feed the integer
+    result this instruction writes to its rd.
+
+    Only the integer ALU forms propagate a register value into the
+    result.  Everything else that writes an integer register takes
+    the value from somewhere the taint does not live: memory (loads,
+    AMO/LR), a success flag (SC), an immediate (lui, li), the pc
+    (auipc, jal/jalr link), a CSR (csr reads of non-counters), or an
+    FP/vector register (fmv.x, fcvt-to-int, vmv.x) — for taint
+    purposes those are all CLEAN overwrites, so they return ().
+    """
+    if ln == 4:
+        op = enc & 0x7F
+        if op in (0x33, 0x3B):  # OP / OP-32: rd = f(rs1, rs2)
+            return ((enc >> 15) & 0x1F, (enc >> 20) & 0x1F)
+        if op in (0x13, 0x1B):  # OP-IMM / OP-IMM-32: rd = f(rs1, imm)
+            return ((enc >> 15) & 0x1F,)
+        return ()
+    if ln == 2:
+        return _c_int_value_sources(enc)
+    return ()
+
+
+def _c_int_value_sources(enc: int) -> tuple[int, ...]:
+    """M14 support: the compressed (16-bit) half of
+    int_value_sources.  The 3-bit register fields name x8..x15."""
+    op = enc & 0x3
+    f3 = (enc >> 13) & 0x7
+    rd = (enc >> 7) & 0x1F  # full rd/rs1 field
+    rdp = 8 + ((enc >> 7) & 0x7)  # rd' field
+    rs2p = 8 + ((enc >> 2) & 0x7)  # rs2' field
+    rs2 = (enc >> 2) & 0x1F  # full rs2 field (c.mv / c.add)
+    if op == 0:
+        if f3 == 0:  # c.addi4spn: rd' = sp + imm
+            return (2,)
+        return ()  # c.lw/c.ld (memory); c.sw/c.sd write no rd
+    if op == 1:
+        if f3 in (0, 1):  # c.addi / c.addiw: rd = rd + imm
+            return (rd,)
+        if f3 == 4:  # the c.alu group
+            if ((enc >> 10) & 0x3) != 3:  # c.srli / c.srai / c.andi
+                return (rdp,)
+            return (rdp, rs2p)  # c.sub/c.xor/c.or/c.and (+ W forms)
+        return ()  # c.li / c.lui / c.jal / branches: no register source
+    if op == 2:
+        if f3 == 0:  # c.slli: rd = rd << imm
+            return (rd,)
+        if f3 == 4 and rs2 != 0:
+            if (enc >> 12) & 1:  # c.add: rd = rd + rs2
+                return (rd, rs2)
+            return (rs2,)  # c.mv: rd = rs2
+        return ()  # c.lwsp/c.ldsp (memory); c.jr/c.jalr (pc); stores
+    return ()
+
+
 # ---------------------------------------------------------------------------
 # The driver
 # ---------------------------------------------------------------------------
@@ -690,6 +851,16 @@ class CosimDriver:
         self.cl_lane_pos = 0
         self._mismatch_report = ""
         self._abort_pair: tuple[Any, Any] | None = None
+        # M14: integer registers whose current value derives from a
+        # counter CSR read (the taint shadow; advanced once per
+        # compared commit inside compare(), in commit order).
+        self._counter_taint: set[int] = set()
+        # M15: a counter annotation armed by on_commit for the
+        # current record -- (csr_num, value) from the record's own
+        # rd write -- or None.  Applied by
+        # _apply_counter_annotation immediately before the step_one
+        # whose pre-step pc is the record's pc.
+        self._pending_counter: tuple[int, int] | None = None
         self.cl_exit_events: list[Any] = []
         self.cur_cycle = 0
         self.spike_exit_lanes: list[Lane] = []
@@ -949,7 +1120,32 @@ class CosimDriver:
             # src == "spike" (the default), or "always" with sc_verdict=-1:
             # nothing is armed — Spike decides naturally, the rd is compared.
 
+        # (2b) M15: counter back-annotation.  When this record is a
+        # counter-CSR read, arm the record's own rd value for
+        # application immediately before the step_one that retires
+        # the paired Spike instruction (_apply_counter_annotation).
+        # A trapped read carries no rd write, so nothing arms and
+        # Spike's own permission path decides the trap; an rd=x0
+        # read makes counter_read_rd return 0 and likewise arms
+        # nothing (the value is discarded by definition).
+        self._pending_counter = None
+        if not rec.trapped:
+            rd = counter_read_rd(rec.encoding, rec.insn_len)
+            if rd:
+                val = next(
+                    (
+                        w.value
+                        for w in rec.reg_writes
+                        if w.reg_class == REG_INT and w.arch_num == rd
+                    ),
+                    None,
+                )
+                if val is not None:
+                    csr = (rec.encoding >> 20) & 0xFFF
+                    self._pending_counter = (csr, val & U64)
+
         # (3) D11/D12: step Spike to the instruction the CL just retired.
+        self._apply_counter_annotation(rec)
         r = self.spk.step_one()
         self.res.spike_steps += 1
         self.res.spike_serialize_absorbed += int(r.absorbed)
@@ -1028,6 +1224,7 @@ class CosimDriver:
                     r,
                     self.cur_cycle,
                 )
+            self._apply_counter_annotation(rec)
             r = self.spk.step_one()
             self.res.spike_steps += 1
             self.res.spike_serialize_absorbed += int(r.absorbed)
@@ -1077,6 +1274,60 @@ class CosimDriver:
                 f"{self.res.absorbed_nop})",
                 flush=True,
             )
+
+    def _apply_counter_annotation(self, rec) -> None:
+        """M15: if a counter annotation is armed for this record
+        and Spike is about to retire the paired instruction (its
+        pre-step pc is the record's pc), write the armed value into
+        Spike's counter and count the application.  Called
+        immediately before each step_one in on_commit -- never at
+        arm time: absorbed steps in between would bump Spike's
+        minstret/mcycle off the annotated value before the read."""
+        p = self._pending_counter
+        if p is not None and self.norm(self.spk.pc()) == self.norm(rec.pc):
+            self.spk.set_counter(p[0], p[1])
+            self.res.m15_annotated += 1
+            self._pending_counter = None
+
+    def _m14_excused_keys(self, rec, r, cl_regs) -> set[tuple[int, int]]:
+        """M14: advance the counter taint shadow over this record and
+        return the (REG_INT, num) keys whose VALUE diff is excused
+        for it.
+
+        Transitions are driven by the CL record's actual integer
+        writes (a write the record does not make — e.g. a counter
+        read that trapped, its rd write suppressed — changes
+        nothing): a write is DERIVED when the record's instruction
+        is a counter read into that register, or when a decoded
+        value-source of the instruction is tainted in the
+        pre-record shadow; a derived write taints its register,
+        any other integer write clears it.  The excuse itself
+        additionally requires Spike's record at this commit to
+        carry the identical insn encoding (same length, same bits)
+        — if the two sides retired different instructions, the
+        step-(4) encoding diff raises and no value diff of this
+        record is excused.
+        """
+        enc, ln = rec.encoding, rec.insn_len
+        same_insn = ln == r.insn_len and self.norm(enc) == self.norm(
+            r.insn_bits
+        )
+        rd_counter = counter_read_rd(enc, ln)
+        srcs = int_value_sources(enc, ln)
+        keys: set[tuple[int, int]] = set()
+        for cls, num in cl_regs:
+            if cls != REG_INT or num == 0:
+                continue
+            derived = (rd_counter is not None and num == rd_counter) or (
+                any(s in self._counter_taint for s in srcs)
+            )
+            if derived:
+                self._counter_taint.add(num)
+                if same_insn:
+                    keys.add((cls, num))
+            else:
+                self._counter_taint.discard(num)
+        return keys
 
     # -- the field-by-field compare (steps 4..7) -----------------------
     def compare(self, rec, r) -> list[FieldDiff]:
@@ -1213,6 +1464,11 @@ class CosimDriver:
                         "scope for v1",
                     )
                 )
+        # M14: counter-derived value excuse — computed before the
+        # diff loop (it consumes the pre-record taint shadow) and
+        # applied ONLY to the value-diff branch below; the presence
+        # branches are never excused.
+        m14_keys = self._m14_excused_keys(rec, r, cl_regs)
         for key in sorted(set(cl_regs) | set(sp_regs)):
             kind, num = key
             cv = cl_regs.get(key)
@@ -1234,6 +1490,9 @@ class CosimDriver:
                     )
                 )
             elif cv != sv:
+                if key in m14_keys:  # M14: value-only excuse
+                    self.res.m14_excused += 1
+                    continue
                 diffs.append(
                     FieldDiff(
                         f"{'x' if kind == REG_INT else 'f'}{num}",
@@ -2166,6 +2425,12 @@ class CosimDriver:
                 "whose committed state agrees; "
                 f"{r.m11_unobservable} to CSRs unaddressable in BOTH configs "
                 "(M11b)",
+                f"--- M14 excused        : {r.m14_excused} counter-derived "
+                "int writes whose VALUE compare was suppressed "
+                "(presence still checked; M14)",
+                f"--- M15 annotated      : {r.m15_annotated} counter "
+                "reads back-annotated into Spike from the CL record "
+                "(M15)",
                 f"--- int/FP writes      : {r.int_writes_compared} int, "
                 f"{r.fp_writes_compared} FP raw-64, "
                 f"{r.csr_entries_compared} CSR entries",
